@@ -1,5 +1,6 @@
 mod app;
 mod menu;
+mod render_bridge;
 mod runtime;
 
 use app::CosmosApp;

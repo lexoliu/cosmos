@@ -4,6 +4,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::app::{AppScreen, CosmosApp};
+use crate::render_bridge::RenderBridge;
 use cosmos_render::GpuContext;
 
 pub struct ClientRuntime {
@@ -12,6 +13,7 @@ pub struct ClientRuntime {
     window: Option<Window>,
     window_id: Option<WindowId>,
     gpu: Option<GpuContext>,
+    render_bridge: RenderBridge,
 }
 
 impl ClientRuntime {
@@ -23,6 +25,7 @@ impl ClientRuntime {
             window: None,
             window_id: None,
             gpu: None,
+            render_bridge: RenderBridge::new(),
         }
     }
 
@@ -51,6 +54,10 @@ impl ApplicationHandler for ClientRuntime {
             menu.move_prev();
             let _ = menu.selected();
             self.app.activate_menu_selection();
+        }
+
+        if let AppScreen::InGame { world } = &self.app.screen {
+            self.render_bridge.sync_world(world);
         }
 
         let (gpu, window) = self
@@ -84,7 +91,10 @@ impl ApplicationHandler for ClientRuntime {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let preset = self.app.render_preset();
+                let preset = match &self.app.screen {
+                    AppScreen::InGame { .. } if self.render_bridge.uploaded_chunk_count() > 0 => 1,
+                    _ => self.app.render_preset(),
+                };
                 if let Some(gpu) = &mut self.gpu {
                     gpu.present_compute(preset);
                 }

@@ -1,0 +1,20 @@
+[package]
+name = "cosmos-server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+cosmos-core = { path = "../core" }
+cosmos-voxel = { path = "../voxel" }
+cosmos-simulate = { path = "../simulate" }
+cosmos-physics = { path = "../physics" }
+cosmos-net = { path = "../net" }
+cosmos-script = { path = "../script" }
+cosmos-storage = { path = "../storage" }
+cosmos-planet = { path = "../planet" }
+cosmos-industry = { path = "../industry" }
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true

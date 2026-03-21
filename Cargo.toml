@@ -1,0 +1,86 @@
+[package]
+name = "cosmos"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+members = [
+    "core",
+    "voxel",
+    "simulate",
+    "physics",
+    "render",
+    "audio",
+    "net",
+    "script",
+    "storage",
+    "planet",
+    "industry",
+    "test-harness",
+    "server",
+]
+resolver = "3"
+
+[workspace.dependencies]
+wgpu = "29"
+winit = "0.30"
+naga_oil = "0.21"
+wgsl_bindgen = "0.21"
+encase = "0.12"
+bytemuck = { version = "1", features = ["derive"] }
+egui = "0.33"
+egui-wgpu = "0.33"
+egui-winit = "0.33"
+glam = { version = "0.32", features = ["fast-math", "bytemuck"] }
+half = { version = "2", features = ["bytemuck"] }
+fastnoise-lite = "1.1"
+hecs = "0.11"
+smallvec = "1.13"
+rustc-hash = "2"
+petgraph = "0.8"
+bumpalo = "3"
+rayon = "1.11"
+flume = "0.12"
+bitcode = "0.6"
+zstd = "0.13"
+lz4_flex = "0.13"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+quinn = "0.11"
+rcgen = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "fs", "macros"] }
+chitchat = "0.10"
+redb = "3"
+kira = "0.12"
+cpal = "0.17"
+opus = "0.3"
+wasmtime = "*"
+wasmtime-wasi = "*"
+wit-bindgen = "*"
+gltf = "1"
+gilrs = "0.11"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+puffin = "0.20"
+criterion = "0.8"
+proptest = "1"
+
+[dependencies]
+cosmos-core = { path = "core" }
+cosmos-voxel = { path = "voxel" }
+cosmos-render = { path = "render" }
+cosmos-audio = { path = "audio" }
+cosmos-net = { path = "net" }
+cosmos-planet = { path = "planet" }
+cosmos-industry = { path = "industry" }
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+cosmos-test-harness = { path = "test-harness" }

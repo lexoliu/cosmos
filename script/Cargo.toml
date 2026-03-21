@@ -1,0 +1,17 @@
+[package]
+name = "cosmos-script"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+bitcode.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+wit-bindgen.workspace = true
+rayon.workspace = true
+cosmos-core = { path = "../core" }
+cosmos-voxel = { path = "../voxel" }

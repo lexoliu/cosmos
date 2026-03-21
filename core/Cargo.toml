@@ -1,0 +1,14 @@
+[package]
+name = "cosmos-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+toml.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+encase.workspace = true
+rustc-hash.workspace = true

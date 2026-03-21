@@ -1,0 +1,12 @@
+[package]
+name = "cosmos-simulate"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+cosmos-core = { path = "../core" }
+cosmos-voxel = { path = "../voxel" }

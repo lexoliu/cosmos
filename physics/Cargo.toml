@@ -1,0 +1,16 @@
+[package]
+name = "cosmos-physics"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+glam.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+petgraph.workspace = true
+tokio.workspace = true
+cosmos-core = { path = "../core" }
+cosmos-voxel = { path = "../voxel" }

@@ -82,6 +82,7 @@ anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 winit.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 cosmos-test-harness = { path = "test-harness" }

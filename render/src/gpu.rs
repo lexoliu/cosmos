@@ -1,0 +1,99 @@
+use wgpu::{Backends, DeviceDescriptor, InstanceDescriptor, Limits, PowerPreference, RequestAdapterOptions};
+
+use crate::context::{RenderContext, SurfaceConfig};
+use crate::error::RenderError;
+
+#[derive(Debug)]
+pub struct GpuContext {
+    pub instance: wgpu::Instance,
+    pub surface: wgpu::Surface<'static>,
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub surface_config: wgpu::SurfaceConfiguration,
+    pub render_ctx: RenderContext,
+}
+
+impl GpuContext {
+    pub async fn new(window: winit::window::Window) -> Result<(Self, winit::window::Window), RenderError> {
+        let instance = wgpu::Instance::new(InstanceDescriptor {
+            backends: Backends::all(),
+            flags: wgpu::InstanceFlags::default(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            backend_options: wgpu::BackendOptions::default(),
+            display: None,
+        });
+
+        let window = std::sync::Arc::new(window);
+        let surface = instance
+            .create_surface(wgpu::SurfaceTarget::Window(Box::new(window.clone())))
+            .expect("failed to create surface");
+
+        let adapter = instance
+            .request_adapter(&RequestAdapterOptions {
+                power_preference: PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            })
+            .await
+            .expect("no suitable adapter found");
+
+        let capabilities = surface.get_capabilities(&adapter);
+        let size = window.inner_size();
+        let render_ctx = RenderContext::from_capabilities(size.width.max(1), size.height.max(1), &capabilities)?;
+
+        let (device, queue) = adapter
+            .request_device(&DeviceDescriptor {
+                label: Some("cosmos device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: Limits::default(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::default(),
+            })
+            .await
+            .expect("request_device failed");
+
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: render_ctx.surface.format,
+            width: render_ctx.surface.width,
+            height: render_ctx.surface.height,
+            present_mode: render_ctx.surface.present_mode,
+            alpha_mode: render_ctx.surface.alpha_mode,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &surface_config);
+
+        let ctx = Self {
+            instance,
+            surface,
+            adapter,
+            device,
+            queue,
+            surface_config,
+            render_ctx,
+        };
+
+        let window = std::sync::Arc::try_unwrap(window).expect("window Arc still has references");
+        Ok((ctx, window))
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
+        self.surface_config.width = width;
+        self.surface_config.height = height;
+        self.surface.configure(&self.device, &self.surface_config);
+        self.render_ctx = RenderContext {
+            surface: SurfaceConfig {
+                width,
+                height,
+                present_mode: self.surface_config.present_mode,
+                format: self.surface_config.format,
+                alpha_mode: self.surface_config.alpha_mode,
+            },
+        };
+    }
+}

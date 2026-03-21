@@ -5,7 +5,7 @@ struct Params {
     height: u32,
     bytes_per_row: u32,
     format_kind: u32, // 1=RGBA16_FLOAT
-    has_voxel: u32,
+    preset: u32,      // 0=clear, 1=first_voxel, 2=large_voxel
     _padding0: u32,
     _padding1: u32,
     _padding2: u32,
@@ -35,13 +35,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var color: vec4<f32> = background();
 
-    if (params.has_voxel != 0u) {
-        let cx: u32 = params.width / 2u;
-        let cy: u32 = params.height / 2u;
-        let dx: u32 = select(cx - gid.x, gid.x - cx, gid.x >= cx);
-        let dy: u32 = select(cy - gid.y, gid.y - cy, gid.y >= cy);
+    let cx: u32 = params.width / 2u;
+    let cy: u32 = params.height / 2u;
+    let dx: u32 = select(cx - gid.x, gid.x - cx, gid.x >= cx);
+    let dy: u32 = select(cy - gid.y, gid.y - cy, gid.y >= cy);
+
+    if (params.preset == 1u) {
         if (dx <= 64u && dy <= 64u) {
             color = voxel_color();
+        }
+    } else if (params.preset == 2u) {
+        if (dx <= 120u && dy <= 120u) {
+            color = vec4<f32>(0.72, 0.82, 0.95, 1.0);
         }
     }
 

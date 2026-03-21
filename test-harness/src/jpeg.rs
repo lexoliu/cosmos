@@ -5,6 +5,7 @@ use anyhow::Context;
 use bytemuck::{Pod, Zeroable};
 
 use crate::headless_gpu::HeadlessGpu;
+use crate::preset::ScenePreset;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -13,7 +14,7 @@ struct Params {
     height: u32,
     bytes_per_row: u32,
     format_kind: u32,
-    has_voxel: u32,
+    preset: u32,
     _padding0: u32,
     _padding1: u32,
     _padding2: u32,
@@ -28,7 +29,7 @@ pub async fn render_present_shader_to_jpeg(
     out_path: impl AsRef<Path>,
     width: u32,
     height: u32,
-    has_voxel: bool,
+    preset: ScenePreset,
 ) -> anyhow::Result<()> {
     let gpu = HeadlessGpu::new().await?;
 
@@ -62,7 +63,7 @@ pub async fn render_present_shader_to_jpeg(
         height,
         bytes_per_row,
         format_kind: 0,
-        has_voxel: u32::from(has_voxel),
+        preset: preset.as_u32(),
         _padding0: 0,
         _padding1: 0,
         _padding2: 0,

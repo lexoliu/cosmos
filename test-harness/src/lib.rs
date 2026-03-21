@@ -2,3 +2,4 @@
 
 pub mod headless_gpu;
 pub mod jpeg;
+pub mod preset;

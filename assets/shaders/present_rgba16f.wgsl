@@ -17,6 +17,9 @@ var<storage, read_write> out_words: array<u32>;
 @group(0) @binding(1)
 var<uniform> params: Params;
 
+@group(0) @binding(2)
+var<storage, read> scene_words: array<u32>;
+
 fn background() -> vec4<f32> {
     return vec4<f32>(0.02, 0.02, 0.03, 1.0);
 }
@@ -40,7 +43,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dx: u32 = select(cx - gid.x, gid.x - cx, gid.x >= cx);
     let dy: u32 = select(cy - gid.y, gid.y - cy, gid.y >= cy);
 
-    if (params.preset == 1u) {
+    let scene_nonempty: bool = scene_words[0] != 0u;
+
+    if (params.preset == 1u && scene_nonempty) {
         if (dx <= 64u && dy <= 64u) {
             color = voxel_color();
         }

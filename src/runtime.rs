@@ -98,6 +98,8 @@ impl ApplicationHandler for ClientRuntime {
                     _ => self.app.render_preset(),
                 };
                 if let Some(gpu) = &mut self.gpu {
+                    gpu.presenter
+                        .upload_scene_words(&gpu.device, &gpu.queue, self.render_bridge.payload_words());
                     gpu.present_compute(preset);
                 }
 

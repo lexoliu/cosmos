@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use bytemuck::{Pod, Zeroable};
+use bytemuck::{cast_slice, Pod, Zeroable};
 
 use crate::GpuContext;
 
@@ -51,6 +51,7 @@ pub struct ComputePresenter {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
+    scene_words: wgpu::Buffer,
     out: wgpu::Buffer,
     bytes_per_row: u32,
     width: u32,
@@ -109,6 +110,16 @@ impl ComputePresenter {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -144,11 +155,19 @@ impl ComputePresenter {
             mapped_at_creation: false,
         });
 
+        let scene_words = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("present scene words"),
+            size: std::mem::size_of::<u64>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let mut presenter = Self {
             format_kind,
             pipeline,
             bind_group_layout,
             params,
+            scene_words,
             out,
             bytes_per_row,
             width,
@@ -192,6 +211,20 @@ impl ComputePresenter {
         self.write_params(device, Some(queue));
     }
 
+    pub fn upload_scene_words(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene_words: &[u64]) {
+        let size = std::cmp::max(scene_words.len(), 1) * std::mem::size_of::<u64>();
+        if self.scene_words.size() != size as u64 {
+            self.scene_words = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("present scene words"),
+                size: size as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        let data: &[u64] = if scene_words.is_empty() { &[0] } else { scene_words };
+        queue.write_buffer(&self.scene_words, 0, cast_slice(data));
+    }
+
     pub fn encode_and_present(
         &mut self,
         device: &wgpu::Device,
@@ -212,6 +245,10 @@ impl ComputePresenter {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: self.params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.scene_words.as_entire_binding(),
                 },
             ],
         });

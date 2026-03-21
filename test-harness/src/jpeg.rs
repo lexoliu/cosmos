@@ -99,6 +99,16 @@ pub async fn render_present_shader_to_jpeg(
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     });
 
@@ -117,12 +127,22 @@ pub async fn render_present_shader_to_jpeg(
         cache: None,
     });
 
+    let scene_words: [u64; 1] = if matches!(preset, ScenePreset::Clear) { [0] } else { [1] };
+    let scene_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("present scene words"),
+        size: std::mem::size_of_val(&scene_words) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    gpu.queue.write_buffer(&scene_buf, 0, bytemuck::cast_slice(&scene_words));
+
     let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("present bg"),
         layout: &bgl,
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: out.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: params_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: scene_buf.as_entire_binding() },
         ],
     });
 

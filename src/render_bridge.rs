@@ -34,4 +34,9 @@ impl RenderBridge {
     pub fn uploaded_word_count(&self) -> usize {
         self.chunk_gpu.payload_words().len()
     }
+
+    #[must_use]
+    pub fn payload_words(&self) -> &[u64] {
+        self.chunk_gpu.payload_words()
+    }
 }

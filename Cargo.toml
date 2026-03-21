@@ -81,6 +81,7 @@ cosmos-industry = { path = "industry" }
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+winit.workspace = true
 
 [dev-dependencies]
 cosmos-test-harness = { path = "test-harness" }

@@ -3,6 +3,7 @@
 pub mod chunk_gpu;
 pub mod context;
 pub mod error;
+pub mod frame;
 pub mod gpu;
 pub mod pipeline;
 pub mod quality;

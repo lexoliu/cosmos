@@ -84,6 +84,15 @@ impl ApplicationHandler for ClientRuntime {
                 }
             }
             WindowEvent::RedrawRequested => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.render_clear(wgpu::Color {
+                        r: 0.02,
+                        g: 0.02,
+                        b: 0.03,
+                        a: 1.0,
+                    });
+                }
+
                 match &self.app.screen {
                     AppScreen::StartMenu(menu) => {
                         let _ = menu.selected();

@@ -56,7 +56,7 @@ impl ApplicationHandler for ClientRuntime {
             self.app.activate_menu_selection();
         }
 
-        if let AppScreen::InGame { world } = &self.app.screen {
+        if let AppScreen::InGame { world, .. } = &self.app.screen {
             self.render_bridge.sync_world(world);
         }
 
@@ -107,8 +107,8 @@ impl ApplicationHandler for ClientRuntime {
                     AppScreen::StartMenu(menu) => {
                         let _ = menu.selected();
                     }
-                    AppScreen::InGame { world } => {
-                        let _ = world.len();
+                    AppScreen::InGame { world, active_planet } => {
+                        let _ = (world.len(), active_planet.radius);
                     }
                     AppScreen::Settings | AppScreen::Exiting => {}
                 }

@@ -57,7 +57,7 @@ impl ApplicationHandler for ClientRuntime {
         }
 
         if let AppScreen::InGame { world, .. } = &self.app.screen {
-            self.render_bridge.sync_world(world);
+            self.render_bridge.sync_world(world.voxels());
         }
 
         let (gpu, window) = self

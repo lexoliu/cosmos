@@ -2,6 +2,7 @@ mod app;
 mod menu;
 mod render_bridge;
 mod runtime;
+mod world;
 
 use app::CosmosApp;
 use runtime::ClientRuntime;

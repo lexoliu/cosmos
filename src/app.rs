@@ -1,13 +1,13 @@
-use cosmos_core::coord::{ChunkCoord, WorldPos};
-use cosmos_planet::{generate_chunk, PlanetDef, PlanetRegistry};
-use cosmos_voxel::VoxelWorld;
+use cosmos_core::coord::WorldPos;
+use cosmos_planet::{PlanetDef, PlanetRegistry};
 
 use crate::menu::{StartMenuAction, StartMenuState};
+use crate::world::GameWorld;
 
 #[derive(Debug)]
 pub enum AppScreen {
     StartMenu(StartMenuState),
-    InGame { world: VoxelWorld, active_planet: PlanetDef },
+    InGame { world: GameWorld, active_planet: PlanetDef },
     Settings,
     Exiting,
 }
@@ -55,7 +55,7 @@ impl CosmosApp {
                     .expect("missing start planet definition")
                     .clone();
                 AppScreen::InGame {
-                    world: bootstrap_test_world(&active_planet),
+                    world: bootstrap_test_world(&self.planets, &active_planet),
                     active_planet,
                 }
             }
@@ -66,24 +66,8 @@ impl CosmosApp {
     }
 }
 
-fn bootstrap_test_world(planet: &PlanetDef) -> VoxelWorld {
-    let mut world = VoxelWorld::new();
-    let spawn = planet.spawn_point.expect("start planet must define spawn_point");
-    let (spawn_chunk, _) = spawn.to_chunk_and_local();
-
-    for dz in -1..=1 {
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let coord = ChunkCoord {
-                    x: spawn_chunk.x + dx,
-                    y: spawn_chunk.y + dy,
-                    z: spawn_chunk.z + dz,
-                };
-                let chunk = generate_chunk(planet, coord);
-                world.insert_chunk(chunk);
-            }
-        }
-    }
-
+fn bootstrap_test_world(planets: &PlanetRegistry, planet: &PlanetDef) -> GameWorld {
+    let mut world = GameWorld::new(planets.clone());
+    world.prewarm_spawn_area(planet, 1);
     world
 }

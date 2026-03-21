@@ -6,7 +6,10 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+bytemuck.workspace = true
+tokio.workspace = true
 wgpu.workspace = true
 glam.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

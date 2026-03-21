@@ -71,9 +71,18 @@ impl ComputePresenter {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, height: u32) -> Self {
         let format_kind = FormatKind::from_surface_format(format);
 
-        let shader_src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/present.wgsl"));
+        let (shader_label, shader_src) = match format_kind {
+            FormatKind::Bgra8Srgb => (
+                "present_bgra8.wgsl",
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/present_bgra8.wgsl")),
+            ),
+            FormatKind::Rgba16Float => (
+                "present_rgba16f.wgsl",
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/present_rgba16f.wgsl")),
+            ),
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("present.wgsl"),
+            label: Some(shader_label),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader_src)),
         });
 

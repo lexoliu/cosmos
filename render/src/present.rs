@@ -11,6 +11,10 @@ struct Params {
     height: u32,
     bytes_per_row: u32,
     format_kind: u32,
+    has_voxel: u32,
+    _padding0: u32,
+    _padding1: u32,
+    _padding2: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +55,7 @@ pub struct ComputePresenter {
     bytes_per_row: u32,
     width: u32,
     height: u32,
+    has_voxel: bool,
 }
 
 fn align_to(value: u32, alignment: u32) -> u32 {
@@ -139,6 +144,7 @@ impl ComputePresenter {
             bytes_per_row,
             width,
             height,
+            has_voxel: false,
         };
 
         presenter.write_params(device, None);
@@ -151,6 +157,10 @@ impl ComputePresenter {
             height: self.height,
             bytes_per_row: self.bytes_per_row,
             format_kind: self.format_kind.as_u32(),
+            has_voxel: u32::from(self.has_voxel),
+            _padding0: 0,
+            _padding1: 0,
+            _padding2: 0,
         };
         if let Some(queue) = queue {
             queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
@@ -178,7 +188,10 @@ impl ComputePresenter {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame: &wgpu::SurfaceTexture,
+        has_voxel: bool,
     ) {
+        self.has_voxel = has_voxel;
+        self.write_params(device, Some(queue));
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("present bg"),
             layout: &self.bind_group_layout,
@@ -237,7 +250,7 @@ impl ComputePresenter {
 }
 
 impl GpuContext {
-    pub fn present_compute(&mut self) {
+    pub fn present_compute(&mut self, has_voxel: bool) {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -261,7 +274,7 @@ impl GpuContext {
             self.surface_config.height,
         );
 
-        presenter.encode_and_present(&self.device, &self.queue, &frame);
+        presenter.encode_and_present(&self.device, &self.queue, &frame, has_voxel);
         frame.present();
     }
 }

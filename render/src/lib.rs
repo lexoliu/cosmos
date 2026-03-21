@@ -3,6 +3,7 @@
 pub mod chunk_gpu;
 pub mod context;
 pub mod error;
+pub mod pipeline;
 pub mod quality;
 pub mod s64;
 pub mod shader;
@@ -10,5 +11,6 @@ pub mod shader;
 pub use chunk_gpu::{ChunkGpu, ChunkGpuManager, ChunkUpload};
 pub use context::{RenderContext, SurfaceConfig};
 pub use error::RenderError;
+pub use pipeline::{ComputePipelineDesc, ComputeShaderKind, PHASE_ONE_PIPELINES};
 pub use quality::{DynamicResolutionController, RenderScale};
 pub use s64::{S64, S64Builder};

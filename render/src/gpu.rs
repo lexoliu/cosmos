@@ -2,6 +2,7 @@ use wgpu::{Backends, DeviceDescriptor, InstanceDescriptor, Limits, PowerPreferen
 
 use crate::context::{RenderContext, SurfaceConfig};
 use crate::error::RenderError;
+use crate::present::ComputePresenter;
 
 #[derive(Debug)]
 pub struct GpuContext {
@@ -12,6 +13,7 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
     pub surface_config: wgpu::SurfaceConfiguration,
     pub render_ctx: RenderContext,
+    pub presenter: ComputePresenter,
 }
 
 impl GpuContext {
@@ -66,6 +68,13 @@ impl GpuContext {
         };
         surface.configure(&device, &surface_config);
 
+        let presenter = ComputePresenter::new(
+            &device,
+            surface_config.format,
+            surface_config.width,
+            surface_config.height,
+        );
+
         let ctx = Self {
             instance,
             surface,
@@ -74,6 +83,7 @@ impl GpuContext {
             queue,
             surface_config,
             render_ctx,
+            presenter,
         };
 
         let window = std::sync::Arc::try_unwrap(window).expect("window Arc still has references");
@@ -86,6 +96,7 @@ impl GpuContext {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface.configure(&self.device, &self.surface_config);
+        self.presenter.resize(&self.device, &self.queue, width, height);
         self.render_ctx = RenderContext {
             surface: SurfaceConfig {
                 width,

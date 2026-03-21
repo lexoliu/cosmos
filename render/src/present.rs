@@ -274,16 +274,8 @@ impl GpuContext {
             }
         };
 
-        // Lazily create a presenter and keep it on the stack for now (Phase 1). We'll hoist it into
-        // GpuContext state once we have a full render graph.
-        let mut presenter = ComputePresenter::new(
-            &self.device,
-            self.surface_config.format,
-            self.surface_config.width,
-            self.surface_config.height,
-        );
-
-        presenter.encode_and_present(&self.device, &self.queue, &frame, preset);
+        self.presenter
+            .encode_and_present(&self.device, &self.queue, &frame, preset);
         frame.present();
     }
 }

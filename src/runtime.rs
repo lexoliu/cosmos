@@ -85,12 +85,7 @@ impl ApplicationHandler for ClientRuntime {
             }
             WindowEvent::RedrawRequested => {
                 if let Some(gpu) = &mut self.gpu {
-                    gpu.render_clear(wgpu::Color {
-                        r: 0.02,
-                        g: 0.02,
-                        b: 0.03,
-                        a: 1.0,
-                    });
+                    gpu.present_compute();
                 }
 
                 match &self.app.screen {

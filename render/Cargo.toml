@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 thiserror.workspace = true
 tracing.workspace = true
+bytemuck.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 cosmos-core = { path = "../core" }

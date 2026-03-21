@@ -18,7 +18,7 @@ pub struct ChunkUpload {
 #[derive(Debug, Default)]
 pub struct ChunkGpuManager {
     chunks: FxHashMap<ChunkCoord, ChunkGpu>,
-    next_offset_bytes: u64,
+    payload_words: Vec<u64>,
 }
 
 impl ChunkGpuManager {
@@ -29,12 +29,13 @@ impl ChunkGpuManager {
 
     pub fn apply_uploads(&mut self, uploads: impl IntoIterator<Item = ChunkUpload>) {
         for upload in uploads {
+            let start_words = self.payload_words.len();
+            self.payload_words.extend_from_slice(&upload.s64_data);
             let chunk = ChunkGpu {
                 coord: upload.coord,
-                s64_offset_bytes: self.next_offset_bytes,
+                s64_offset_bytes: (start_words * std::mem::size_of::<u64>()) as u64,
                 s64_words: upload.s64_words,
             };
-            self.next_offset_bytes += u64::from(upload.s64_words) * std::mem::size_of::<u64>() as u64;
             self.chunks.insert(upload.coord, chunk);
         }
     }
@@ -46,5 +47,10 @@ impl ChunkGpuManager {
 
     pub fn iter(&self) -> impl Iterator<Item = (&ChunkCoord, &ChunkGpu)> {
         self.chunks.iter()
+    }
+
+    #[must_use]
+    pub fn payload_words(&self) -> &[u64] {
+        &self.payload_words
     }
 }

@@ -92,7 +92,9 @@ impl ApplicationHandler for ClientRuntime {
             }
             WindowEvent::RedrawRequested => {
                 let preset = match &self.app.screen {
-                    AppScreen::InGame { .. } if self.render_bridge.uploaded_chunk_count() > 0 => 1,
+                    AppScreen::InGame { .. }
+                        if self.render_bridge.uploaded_chunk_count() > 0
+                            && self.render_bridge.uploaded_word_count() > 0 => 1,
                     _ => self.app.render_preset(),
                 };
                 if let Some(gpu) = &mut self.gpu {

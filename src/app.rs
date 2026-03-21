@@ -1,6 +1,5 @@
-use cosmos_core::coord::WorldPos;
-use cosmos_core::voxel::Voxel;
-use cosmos_planet::{PlanetDef, PlanetRegistry};
+use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_planet::{generate_chunk, PlanetDef, PlanetRegistry};
 use cosmos_voxel::VoxelWorld;
 
 use crate::menu::{StartMenuAction, StartMenuState};
@@ -70,20 +69,21 @@ impl CosmosApp {
 fn bootstrap_test_world(planet: &PlanetDef) -> VoxelWorld {
     let mut world = VoxelWorld::new();
     let spawn = planet.spawn_point.expect("start planet must define spawn_point");
-    let support_pos = WorldPos {
-        x: spawn.x,
-        y: spawn.y - 1,
-        z: spawn.z,
-    };
-    world.set_voxel(
-        support_pos,
-        Voxel {
-            material: planet.surface_material,
-            fluid_type: 0,
-            fluid_level: 0,
-            temperature: 293,
-            pressure: if planet.has_atmosphere { 101_325u32.min(u32::from(u16::MAX)) as u16 } else { 0 },
-        },
-    );
+    let (spawn_chunk, _) = spawn.to_chunk_and_local();
+
+    for dz in -1..=1 {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let coord = ChunkCoord {
+                    x: spawn_chunk.x + dx,
+                    y: spawn_chunk.y + dy,
+                    z: spawn_chunk.z + dz,
+                };
+                let chunk = generate_chunk(planet, coord);
+                world.insert_chunk(chunk);
+            }
+        }
+    }
+
     world
 }

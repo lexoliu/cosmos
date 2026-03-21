@@ -84,9 +84,9 @@ impl ApplicationHandler for ClientRuntime {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let has_voxel = matches!(&self.app.screen, AppScreen::InGame { .. });
+                let preset = self.app.render_preset();
                 if let Some(gpu) = &mut self.gpu {
-                    gpu.present_compute(has_voxel);
+                    gpu.present_compute(preset);
                 }
 
                 match &self.app.screen {

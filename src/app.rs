@@ -25,6 +25,18 @@ impl CosmosApp {
         }
     }
 
+    #[must_use]
+    pub fn render_preset(&self) -> u32 {
+        match &self.screen {
+            AppScreen::StartMenu(_) => 0,
+            AppScreen::InGame { world } => {
+                let voxel = world.get_voxel(WorldPos { x: 0, y: 0, z: 0 });
+                if voxel.material != 0 { 1 } else { 0 }
+            }
+            AppScreen::Settings | AppScreen::Exiting => 0,
+        }
+    }
+
     pub fn activate_menu_selection(&mut self) {
         let selected = match &self.screen {
             AppScreen::StartMenu(menu) => menu.selected(),

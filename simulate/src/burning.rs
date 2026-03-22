@@ -1,5 +1,158 @@
-use cosmos_core::coord::ChunkCoord;
+use rayon::prelude::*;
 
-pub fn step_burning(_active: &[ChunkCoord]) {
-    // Phase 3 implementation lands later.
+use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_core::material::MaterialRegistry;
+use cosmos_voxel::VoxelWorld;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BurningStepConfig {
+    pub heat_gain_kelvin: u16,
+    pub oxygen_pressure_cost: u16,
+}
+
+impl Default for BurningStepConfig {
+    fn default() -> Self {
+        Self {
+            heat_gain_kelvin: 120,
+            oxygen_pressure_cost: 20,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BurningStepStats {
+    pub ignited_neighbors: usize,
+    pub consumed_voxels: usize,
+}
+
+pub fn step_burning(
+    world: &mut VoxelWorld,
+    active: &[ChunkCoord],
+    materials: &MaterialRegistry,
+    config: BurningStepConfig,
+) -> BurningStepStats {
+    let mut consumed_voxels = 0usize;
+    let ignition_targets = active
+        .par_iter()
+        .map(|&coord| collect_burning_updates(world, coord, materials, config))
+        .reduce(Vec::new, |mut acc, mut next| {
+            acc.append(&mut next);
+            acc
+        });
+
+    for (burning_pos, oxygen_pos, ignite_pos) in &ignition_targets {
+        let mut burning = world.get_voxel(*burning_pos);
+        if burning.material == 0 {
+            continue;
+        }
+        burning.temperature = burning.temperature.saturating_add(config.heat_gain_kelvin);
+        let _ = world.set_voxel(*burning_pos, burning);
+
+        let mut oxygen = world.get_voxel(*oxygen_pos);
+        oxygen.pressure = oxygen.pressure.saturating_sub(config.oxygen_pressure_cost);
+        let _ = world.set_voxel(*oxygen_pos, oxygen);
+
+        let mut target = world.get_voxel(*ignite_pos);
+        target.temperature = target.temperature.saturating_add(config.heat_gain_kelvin / 2);
+        let ignition_point = materials[target.material].ignition_point.unwrap_or(0.0);
+        if ignition_point > 0.0 && f32::from(target.temperature) >= ignition_point {
+            target.material = 0;
+            target.fluid_type = 0;
+            target.fluid_level = 0;
+            target.pressure = 0;
+            consumed_voxels += 1;
+        }
+        let _ = world.set_voxel(*ignite_pos, target);
+    }
+
+    BurningStepStats {
+        ignited_neighbors: ignition_targets.len(),
+        consumed_voxels,
+    }
+}
+
+fn collect_burning_updates(
+    world: &VoxelWorld,
+    coord: ChunkCoord,
+    materials: &MaterialRegistry,
+    config: BurningStepConfig,
+) -> Vec<(WorldPos, WorldPos, WorldPos)> {
+    let mut updates = Vec::new();
+    let Some(chunk) = world.get_chunk(coord) else {
+        return updates;
+    };
+
+    for index in 0..cosmos_core::coord::CHUNK_VOLUME {
+        let local = cosmos_core::coord::LocalPos::from_index(index);
+        let burning_pos = coord.to_world_pos(local);
+        let burning = chunk.get(local);
+        if burning.material == 0 {
+            continue;
+        }
+        let Some(ignition_point) = materials[burning.material].ignition_point else {
+            continue;
+        };
+        if ignition_point <= 0.0 || f32::from(burning.temperature) < ignition_point {
+            continue;
+        }
+
+        for oxygen_pos in neighbors_6(burning_pos) {
+            let oxygen = world.get_voxel(oxygen_pos);
+            if oxygen.material != 0 || oxygen.pressure < config.oxygen_pressure_cost {
+                continue;
+            }
+            for ignite_pos in neighbors_6(burning_pos) {
+                if ignite_pos == oxygen_pos {
+                    continue;
+                }
+                let target = world.get_voxel(ignite_pos);
+                if target.material == 0 {
+                    continue;
+                }
+                if materials[target.material].ignition_point.unwrap_or(0.0) <= 0.0 {
+                    continue;
+                }
+                updates.push((burning_pos, oxygen_pos, ignite_pos));
+                break;
+            }
+            break;
+        }
+    }
+
+    updates
+}
+
+fn neighbors_6(world_pos: WorldPos) -> [WorldPos; 6] {
+    [
+        WorldPos {
+            x: world_pos.x + 1,
+            y: world_pos.y,
+            z: world_pos.z,
+        },
+        WorldPos {
+            x: world_pos.x - 1,
+            y: world_pos.y,
+            z: world_pos.z,
+        },
+        WorldPos {
+            x: world_pos.x,
+            y: world_pos.y + 1,
+            z: world_pos.z,
+        },
+        WorldPos {
+            x: world_pos.x,
+            y: world_pos.y - 1,
+            z: world_pos.z,
+        },
+        WorldPos {
+            x: world_pos.x,
+            y: world_pos.y,
+            z: world_pos.z + 1,
+        },
+        WorldPos {
+            x: world_pos.x,
+            y: world_pos.y,
+            z: world_pos.z - 1,
+        },
+    ]
 }

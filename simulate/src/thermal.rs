@@ -1,4 +1,8 @@
-use cosmos_core::coord::ChunkCoord;
+use rayon::prelude::*;
+
+use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos, WorldPos};
+use cosmos_core::material::{MaterialRegistry, Phase};
+use cosmos_voxel::VoxelWorld;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThermalStepConfig {
@@ -17,6 +21,243 @@ impl Default for ThermalStepConfig {
     }
 }
 
-pub fn step_thermal(_active: &[ChunkCoord], _config: ThermalStepConfig) {
-    // Phase 3 implementation lands later; scaffold keeps simulation API stable.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ThermalStepStats {
+    pub updated_voxels: usize,
+    pub convective_exchanges: usize,
+}
+
+pub fn step_thermal(
+    world: &mut VoxelWorld,
+    active: &[ChunkCoord],
+    materials: &MaterialRegistry,
+    config: ThermalStepConfig,
+) -> ThermalStepStats {
+    let conduction_updates = active
+        .par_iter()
+        .filter_map(|&coord| world.get_chunk(coord).map(|chunk| (coord, chunk)))
+        .map(|(coord, chunk)| {
+            let mut updates = Vec::new();
+            for index in 0..CHUNK_VOLUME {
+                let local = LocalPos::from_index(index);
+                let world_pos = coord.to_world_pos(local);
+                let voxel = chunk.get(local);
+                if voxel.material == 0 && voxel.temperature == 293 {
+                    continue;
+                }
+
+                let props = &materials[voxel.material];
+                let thermal_capacity = (props.density * props.specific_heat).max(0.001);
+                let current_temp = f32::from(voxel.temperature);
+                let mut delta = 0.0;
+                let mut radiating_faces = 0u8;
+
+                for neighbor_pos in neighbors_6(world_pos) {
+                    let neighbor = world.get_voxel(neighbor_pos);
+                    let neighbor_props = &materials[neighbor.material];
+                    let k_eff = (props.thermal_conductivity + neighbor_props.thermal_conductivity) * 0.5;
+                    let neighbor_temp = f32::from(neighbor.temperature);
+                    delta += k_eff * (neighbor_temp - current_temp) * config.dt_seconds / thermal_capacity * 0.05;
+                    if neighbor.material == 0 || (neighbor.material != 0 && neighbor_props.phase_at_293k == Phase::Gas) {
+                        radiating_faces += 1;
+                    }
+                }
+
+                if current_temp > 800.0 && radiating_faces > 0 {
+                    delta -= config.radiation_constant
+                        * f32::from(radiating_faces)
+                        * (current_temp / 1000.0).powi(4)
+                        * 50.0
+                        * config.dt_seconds;
+                }
+
+                let next_temp = (current_temp + delta).clamp(0.0, u16::MAX as f32).round() as u16;
+                if next_temp != voxel.temperature {
+                    updates.push((world_pos, next_temp));
+                }
+            }
+            updates
+        })
+        .reduce(Vec::new, |mut acc, mut updates| {
+            acc.append(&mut updates);
+            acc
+        });
+
+    let mut updated_voxels = 0usize;
+    for (world_pos, next_temp) in conduction_updates {
+        let mut voxel = world.get_voxel(world_pos);
+        if voxel.temperature == next_temp {
+            continue;
+        }
+        voxel.temperature = next_temp;
+        let _ = world.set_voxel(world_pos, voxel);
+        updated_voxels += 1;
+    }
+
+    let convection_swaps = collect_convection_swaps(world, active, materials, config.convection_threshold_kelvin);
+    for (lower_pos, upper_pos) in &convection_swaps {
+        let mut lower = world.get_voxel(*lower_pos);
+        let mut upper = world.get_voxel(*upper_pos);
+        std::mem::swap(&mut lower.temperature, &mut upper.temperature);
+        std::mem::swap(&mut lower.pressure, &mut upper.pressure);
+        let _ = world.set_voxel(*lower_pos, lower);
+        let _ = world.set_voxel(*upper_pos, upper);
+    }
+
+    ThermalStepStats {
+        updated_voxels,
+        convective_exchanges: convection_swaps.len(),
+    }
+}
+
+fn collect_convection_swaps(
+    world: &VoxelWorld,
+    active: &[ChunkCoord],
+    materials: &MaterialRegistry,
+    threshold_kelvin: f32,
+) -> Vec<(WorldPos, WorldPos)> {
+    let mut swaps = Vec::new();
+    for &coord in active {
+        let Some(chunk) = world.get_chunk(coord) else {
+            continue;
+        };
+        for index in 0..CHUNK_VOLUME {
+            let local = LocalPos::from_index(index);
+            let world_pos = coord.to_world_pos(local);
+            let upper_pos = WorldPos {
+                x: world_pos.x,
+                y: world_pos.y + 1,
+                z: world_pos.z,
+            };
+            let lower = chunk.get(local);
+            let upper = world.get_voxel(upper_pos);
+            if !supports_convection(lower, materials) || !supports_convection(upper, materials) {
+                continue;
+            }
+            if lower.material != upper.material {
+                continue;
+            }
+            if f32::from(lower.temperature) - f32::from(upper.temperature) > threshold_kelvin {
+                swaps.push((world_pos, upper_pos));
+            }
+        }
+    }
+    swaps
+}
+
+fn supports_convection(voxel: cosmos_core::voxel::Voxel, materials: &MaterialRegistry) -> bool {
+    voxel.material != 0
+        && matches!(materials[voxel.material].phase_at_293k, Phase::Liquid | Phase::Gas)
+}
+
+fn neighbors_6(world_pos: WorldPos) -> [WorldPos; 6] {
+    [
+        WorldPos {
+            x: world_pos.x + 1,
+            y: world_pos.y,
+            z: world_pos.z,
+        },
+        WorldPos {
+            x: world_pos.x - 1,
+            y: world_pos.y,
+            z: world_pos.z,
+        },
+        WorldPos {
+            x: world_pos.x,
+            y: world_pos.y + 1,
+            z: world_pos.z,
+        },
+        WorldPos {
+            x: world_pos.x,
+            y: world_pos.y - 1,
+            z: world_pos.z,
+        },
+        WorldPos {
+            x: world_pos.x,
+            y: world_pos.y,
+            z: world_pos.z + 1,
+        },
+        WorldPos {
+            x: world_pos.x,
+            y: world_pos.y,
+            z: world_pos.z - 1,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use cosmos_core::coord::{ChunkCoord, WorldPos};
+    use cosmos_core::voxel::Voxel;
+    use cosmos_voxel::VoxelWorld;
+
+    use super::{step_thermal, ThermalStepConfig};
+    use cosmos_core::material::MaterialRegistry;
+
+    #[test]
+    fn thermal_step_moves_temperatures_toward_equilibrium() {
+        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/materials.toml"
+        )))
+        .expect("parse materials");
+        let mut world = VoxelWorld::new();
+        let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+        let _ = world.set_voxel(
+            WorldPos { x: 0, y: 0, z: 0 },
+            Voxel {
+                material: 1,
+                temperature: 900,
+                ..Voxel::VACUUM
+            },
+        );
+        let _ = world.set_voxel(
+            WorldPos { x: 1, y: 0, z: 0 },
+            Voxel {
+                material: 1,
+                temperature: 300,
+                ..Voxel::VACUUM
+            },
+        );
+
+        let stats = step_thermal(&mut world, &[coord], &materials, ThermalStepConfig::default());
+        assert!(stats.updated_voxels >= 2);
+        assert!(world.get_voxel(WorldPos { x: 0, y: 0, z: 0 }).temperature < 900);
+        assert!(world.get_voxel(WorldPos { x: 1, y: 0, z: 0 }).temperature > 300);
+    }
+
+    #[test]
+    fn thermal_step_swaps_hotter_liquid_upward() {
+        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/materials.toml"
+        )))
+        .expect("parse materials");
+        let mut world = VoxelWorld::new();
+        let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+        let _ = world.set_voxel(
+            WorldPos { x: 0, y: 0, z: 0 },
+            Voxel {
+                material: 4,
+                fluid_type: 4,
+                fluid_level: u8::MAX,
+                temperature: 420,
+                ..Voxel::VACUUM
+            },
+        );
+        let _ = world.set_voxel(
+            WorldPos { x: 0, y: 1, z: 0 },
+            Voxel {
+                material: 4,
+                fluid_type: 4,
+                fluid_level: u8::MAX,
+                temperature: 300,
+                ..Voxel::VACUUM
+            },
+        );
+
+        let stats = step_thermal(&mut world, &[coord], &materials, ThermalStepConfig::default());
+        assert!(stats.convective_exchanges >= 1);
+        assert!(world.get_voxel(WorldPos { x: 0, y: 1, z: 0 }).temperature >= 420);
+    }
 }

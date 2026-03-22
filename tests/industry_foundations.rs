@@ -3,8 +3,9 @@ use cosmos_core::crop::{CropDef, CropRegistry, CropStageDef};
 use cosmos_core::recipe::{RecipeDef, RecipeRegistry, RecipeSlot};
 use cosmos_core::signal::{ActuatorKind, GateKind, SignalBehavior};
 use cosmos_industry::{
-    ChunkAgriData, CropState, ItemStack, LogisticsKind, LogisticsState, MachineState, MachineStatus,
-    MechanicalKind, MechanicalState, PowerNetwork, SignalNetworkState, SignalVoxelState, SoilState,
+    ChunkAgriData, CropState, ItemStack, LogisticsKind, LogisticsState, MachineState,
+    MachineStatus, MechanicalKind, MechanicalState, PowerNetwork, SignalNetworkState,
+    SignalVoxelState, SoilState,
 };
 use smallvec::smallvec;
 
@@ -13,7 +14,10 @@ fn machine_status_tracks_power_and_buffers() {
     let machine = MachineState {
         recipe: Some(1),
         progress: 10,
-        input_buffer: smallvec![ItemStack { material: 1, count: 1 }],
+        input_buffer: smallvec![ItemStack {
+            material: 1,
+            count: 1
+        }],
         output_buffer: smallvec![],
         powered: true,
         temperature: 300,
@@ -32,6 +36,7 @@ fn crop_and_soil_overlay_store_sparse_positions() {
             progress: 20,
             water_deficit: 0.0,
             nutrient_deficit: 0.0,
+            harvestable: false,
         },
     );
     agri.soils.insert(
@@ -68,23 +73,38 @@ fn core_registries_and_signal_types_exist() {
     let recipes = RecipeRegistry::new(vec![RecipeDef {
         name: "iron".into(),
         machine_material: 1,
-        inputs: vec![RecipeSlot { material: 2, count: 1 }],
-        outputs: vec![RecipeSlot { material: 3, count: 1 }],
+        inputs: vec![RecipeSlot {
+            material: 2,
+            count: 1,
+        }],
+        outputs: vec![RecipeSlot {
+            material: 3,
+            count: 1,
+        }],
         duration_ticks: 20,
         energy_per_tick: 5.0,
         min_temperature: Some(1000),
     }]);
     assert_eq!(recipes.get(0).expect("recipe").name, "iron");
 
-    assert_eq!(SignalBehavior::Gate(GateKind::And), SignalBehavior::Gate(GateKind::And));
-    assert_eq!(SignalBehavior::Actuator(ActuatorKind::Lamp), SignalBehavior::Actuator(ActuatorKind::Lamp));
+    assert_eq!(
+        SignalBehavior::Gate(GateKind::And),
+        SignalBehavior::Gate(GateKind::And)
+    );
+    assert_eq!(
+        SignalBehavior::Actuator(ActuatorKind::Lamp),
+        SignalBehavior::Actuator(ActuatorKind::Lamp)
+    );
 }
 
 #[test]
 fn industry_state_types_construct_cleanly() {
     let logistics = LogisticsState {
         kind: LogisticsKind::Container { capacity: 64 },
-        items: smallvec![ItemStack { material: 1, count: 8 }],
+        items: smallvec![ItemStack {
+            material: 1,
+            count: 8
+        }],
         powered: true,
     };
     assert!(matches!(logistics.kind, LogisticsKind::Container { .. }));

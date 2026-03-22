@@ -7,7 +7,9 @@ pub mod mechanical;
 pub mod power;
 pub mod signal_network;
 
-pub use agriculture::{ChunkAgriData, CropState, SoilState};
+pub use agriculture::{
+    AgricultureConfig, AgricultureStepStats, ChunkAgriData, CropState, SoilState, step_agriculture,
+};
 pub use logistics::{ItemStack, LogisticsKind, LogisticsState};
 pub use machine::{MachineState, MachineStatus};
 pub use mechanical::{MechanicalKind, MechanicalState};

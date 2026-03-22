@@ -90,3 +90,4 @@ tokio.workspace = true
 
 [dev-dependencies]
 cosmos-test-harness = { path = "test-harness" }
+smallvec.workspace = true

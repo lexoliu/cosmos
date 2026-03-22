@@ -9,6 +9,7 @@ thiserror.workspace = true
 serde.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
+smallvec.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
 cosmos-simulate = { path = "../simulate" }

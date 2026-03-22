@@ -728,6 +728,7 @@ dependencies = [
  "cosmos-test-harness",
  "cosmos-voxel",
  "serde",
+ "smallvec",
  "tokio",
  "toml 0.8.23",
  "tracing",
@@ -772,6 +773,7 @@ dependencies = [
  "rayon",
  "rustc-hash 2.1.1",
  "serde",
+ "smallvec",
  "thiserror 2.0.18",
 ]
 

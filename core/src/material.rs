@@ -3,6 +3,7 @@ use encase::ShaderType;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+use crate::signal::SignalBehavior;
 use crate::voxel::MaterialId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,10 +28,6 @@ pub struct OpticalProps {
     pub _padding: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SignalBehavior {
-    None,
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaterialDef {

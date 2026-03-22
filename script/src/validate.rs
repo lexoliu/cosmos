@@ -25,3 +25,41 @@ impl ScriptValidator {
         Ok(compiled)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use cosmos_core::coord::WorldPos;
+
+    use crate::{ScriptModule, ScriptQuota, ScriptValidator};
+
+    fn empty_wasm_module() -> Vec<u8> {
+        vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    }
+
+    #[test]
+    fn valid_wasm_module_passes_validation() {
+        let validator = ScriptValidator::new().expect("validator");
+        let module = ScriptModule {
+            processor_pos: WorldPos { x: 0, y: 0, z: 0 },
+            wasm_bytes: empty_wasm_module(),
+        };
+        validator
+            .validate_module(&module, ScriptQuota::default())
+            .expect("module should validate");
+    }
+
+    #[test]
+    fn oversized_module_is_rejected() {
+        let validator = ScriptValidator::new().expect("validator");
+        let module = ScriptModule {
+            processor_pos: WorldPos { x: 0, y: 0, z: 0 },
+            wasm_bytes: empty_wasm_module(),
+        };
+        let quota = ScriptQuota {
+            max_memory_bytes: 4,
+            ..ScriptQuota::default()
+        };
+        let error = validator.validate_module(&module, quota).expect_err("module should be rejected");
+        assert!(error.to_string().contains("exceeds max configured size"));
+    }
+}

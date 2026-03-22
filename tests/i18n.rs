@@ -10,3 +10,9 @@ fn english_and_japanese_bundles_load() {
     assert_eq!(en.strings().menu.single_player, "Single Player");
     assert_eq!(ja.strings().menu.single_player, "シングルプレイ");
 }
+
+#[test]
+fn language_cycle_round_trips() {
+    assert_eq!(Language::English.next(), Language::Japanese);
+    assert_eq!(Language::Japanese.next(), Language::English);
+}

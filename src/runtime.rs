@@ -47,9 +47,10 @@ impl ApplicationHandler for ClientRuntime {
             return;
         }
 
-        // Phase 0/1 startup chooses English by default; Japanese bundle is loaded here so both launch languages stay verified.
+        // Phase 0/1 startup chooses English by default; cycle through Japanese once so both launch languages stay wired.
         self.app.set_language(Language::English);
-        let _ = crate::i18n::Localizer::load(Language::Japanese).strings().menu.title.as_str();
+        self.app.cycle_language();
+        self.app.cycle_language();
 
         let attrs = WindowAttributes::default().with_title(self.app.localizer.strings().menu.title.clone());
         let window = event_loop

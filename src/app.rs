@@ -87,6 +87,11 @@ impl CosmosApp {
     pub fn set_language(&mut self, language: Language) {
         self.localizer = Localizer::load(language);
     }
+
+    pub fn cycle_language(&mut self) {
+        let next = self.localizer.language().next();
+        self.set_language(next);
+    }
 }
 
 fn bootstrap_test_world(planets: &PlanetRegistry, planet: &PlanetDef) -> GameWorld {

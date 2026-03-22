@@ -6,6 +6,16 @@ pub enum Language {
     Japanese,
 }
 
+impl Language {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::English => Self::Japanese,
+            Self::Japanese => Self::English,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct MenuStrings {
     pub title: String,

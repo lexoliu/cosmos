@@ -46,3 +46,66 @@ impl StorageFacade {
         self.tx.send(StorageCommand::AppendChat(record)).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc;
+
+    use crate::facade::{StorageCommand, StorageFacade};
+    use crate::record::{ChatRecord, ChunkRecord, ScriptRecord};
+
+    #[tokio::test]
+    async fn enqueue_commands_reach_channel() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let facade = StorageFacade::new(tx);
+
+        facade
+            .enqueue_event(vec![1, 2, 3])
+            .await
+            .expect("enqueue event");
+        match rx.recv().await.expect("receive event") {
+            StorageCommand::WriteEvent(bytes) => assert_eq!(bytes, vec![1, 2, 3]),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let chunk = ChunkRecord {
+            coord: cosmos_core::coord::ChunkCoord { x: 0, y: 0, z: 0 },
+            compressed_chunk: vec![9],
+        };
+        facade
+            .enqueue_dirty_chunk(chunk.clone())
+            .await
+            .expect("enqueue chunk");
+        match rx.recv().await.expect("receive chunk") {
+            StorageCommand::WriteChunk(dirty) => assert_eq!(dirty.record, chunk),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let script = ScriptRecord {
+            source_code: b"src".to_vec(),
+            wasm_bytes: b"wasm".to_vec(),
+        };
+        facade
+            .enqueue_script([0; 12], script.clone())
+            .await
+            .expect("enqueue script");
+        match rx.recv().await.expect("receive script") {
+            StorageCommand::WriteScript { key, record } => {
+                assert_eq!(key, [0; 12]);
+                assert_eq!(record, script);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let chat = ChatRecord {
+            timestamp_millis: 1,
+            sender: "a".into(),
+            content: "b".into(),
+        };
+        facade.append_chat(chat.clone()).await.expect("append chat");
+        match rx.recv().await.expect("receive chat") {
+            StorageCommand::AppendChat(record) => assert_eq!(record, chat),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+}

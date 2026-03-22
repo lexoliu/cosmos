@@ -92,10 +92,26 @@ pub mod sources {
     }
 
     #[must_use]
+    pub fn atmosphere_lut_wgsl() -> &'static str {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/atmosphere_lut.wgsl"
+        ))
+    }
+
+    #[must_use]
     pub fn atmosphere_wgsl() -> &'static str {
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../assets/shaders/atmosphere.wgsl"
+        ))
+    }
+
+    #[must_use]
+    pub fn aerial_perspective_wgsl() -> &'static str {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/aerial_perspective.wgsl"
         ))
     }
 
@@ -124,10 +140,42 @@ pub mod sources {
     }
 
     #[must_use]
+    pub fn clouds_wgsl() -> &'static str {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/clouds.wgsl"
+        ))
+    }
+
+    #[must_use]
     pub fn upscale_wgsl() -> &'static str {
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../assets/shaders/upscale.wgsl"
+        ))
+    }
+
+    #[must_use]
+    pub fn bloom_wgsl() -> &'static str {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/bloom.wgsl"
+        ))
+    }
+
+    #[must_use]
+    pub fn exposure_wgsl() -> &'static str {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/exposure.wgsl"
+        ))
+    }
+
+    #[must_use]
+    pub fn sss_wgsl() -> &'static str {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/sss.wgsl"
         ))
     }
 
@@ -149,11 +197,17 @@ pub fn source_for(kind: ComputeShaderKind) -> &'static str {
         ComputeShaderKind::Gi => sources::gi_wgsl(),
         ComputeShaderKind::Denoise => sources::denoise_wgsl(),
         ComputeShaderKind::Reflect => sources::reflect_wgsl(),
+        ComputeShaderKind::AtmosphereLut => sources::atmosphere_lut_wgsl(),
         ComputeShaderKind::Atmosphere => sources::atmosphere_wgsl(),
+        ComputeShaderKind::AerialPerspective => sources::aerial_perspective_wgsl(),
         ComputeShaderKind::Water => sources::water_wgsl(),
         ComputeShaderKind::ProceduralTex => sources::procedural_tex_wgsl(),
         ComputeShaderKind::Volumetric => sources::volumetric_wgsl(),
+        ComputeShaderKind::Clouds => sources::clouds_wgsl(),
         ComputeShaderKind::Upscale => sources::upscale_wgsl(),
+        ComputeShaderKind::Bloom => sources::bloom_wgsl(),
+        ComputeShaderKind::Exposure => sources::exposure_wgsl(),
+        ComputeShaderKind::Sss => sources::sss_wgsl(),
         ComputeShaderKind::Composite => sources::composite_wgsl(),
     }
 }

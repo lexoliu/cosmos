@@ -43,11 +43,18 @@ pub fn generate_chunk(planet: &PlanetDef, coord: ChunkCoord) -> ChunkData {
     chunk
 }
 
+pub fn generate_chunks<'a>(
+    planet: &'a PlanetDef,
+    coords: impl IntoIterator<Item = ChunkCoord> + 'a,
+) -> impl Iterator<Item = ChunkData> + 'a {
+    coords.into_iter().map(move |coord| generate_chunk(planet, coord))
+}
+
 #[cfg(test)]
 mod tests {
     use cosmos_core::coord::ChunkCoord;
 
-    use crate::{generate_chunk, PlanetRegistry};
+    use crate::{generate_chunk, generate_chunks, PlanetRegistry};
 
     #[test]
     fn generation_is_deterministic_for_same_chunk() {
@@ -58,5 +65,19 @@ mod tests {
         let a = generate_chunk(planet, coord);
         let b = generate_chunk(planet, coord);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn batch_generation_count_matches_input() {
+        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/planets.toml")))
+            .expect("parse planets.toml");
+        let planet = registry.get_by_name("start").expect("start planet");
+        let coords = vec![
+            ChunkCoord { x: 0, y: 0, z: 0 },
+            ChunkCoord { x: 1, y: 0, z: 0 },
+            ChunkCoord { x: 0, y: 1, z: 0 },
+        ];
+        let generated = generate_chunks(planet, coords).collect::<Vec<_>>();
+        assert_eq!(generated.len(), 3);
     }
 }

@@ -1,6 +1,6 @@
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::voxel::Voxel;
-use cosmos_planet::{generate_chunk, PlanetDef, PlanetRegistry};
+use cosmos_planet::{generate_chunk, generate_chunks, PlanetDef, PlanetRegistry};
 use cosmos_voxel::{ChunkData, VoxelWorld};
 
 #[derive(Debug)]
@@ -47,17 +47,22 @@ impl GameWorld {
     pub fn prewarm_spawn_area(&mut self, planet: &PlanetDef, radius_chunks: i32) {
         let spawn = planet.spawn_point.expect("planet spawn point required for prewarm");
         let (spawn_chunk, _) = spawn.to_chunk_and_local();
+
+        let mut coords = Vec::new();
         for dz in -radius_chunks..=radius_chunks {
             for dy in -radius_chunks..=radius_chunks {
                 for dx in -radius_chunks..=radius_chunks {
-                    let coord = ChunkCoord {
+                    coords.push(ChunkCoord {
                         x: spawn_chunk.x + dx,
                         y: spawn_chunk.y + dy,
                         z: spawn_chunk.z + dz,
-                    };
-                    let _ = self.ensure_chunk(coord);
+                    });
                 }
             }
+        }
+
+        for chunk in generate_chunks(planet, coords) {
+            self.voxels.insert_chunk(chunk);
         }
     }
 

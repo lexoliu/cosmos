@@ -30,11 +30,19 @@ impl CosmosApp {
     }
 
     #[must_use]
-    pub fn render_preset(&self) -> u32 {
+    pub fn spawn_point(&self) -> Option<WorldPos> {
         match &self.screen {
+            AppScreen::InGame { active_planet, .. } => active_planet.spawn_point,
+            AppScreen::StartMenu(_) | AppScreen::Settings | AppScreen::Exiting => None,
+        }
+    }
+
+    #[must_use]
+    pub fn render_preset(&mut self) -> u32 {
+        match &mut self.screen {
             AppScreen::StartMenu(_) => 0,
             AppScreen::InGame { world, .. } => {
-                let voxel = world.get_voxel(WorldPos { x: 0, y: 0, z: 0 });
+                let voxel = world.get_voxel_lazy(WorldPos { x: 0, y: 0, z: 0 });
                 if voxel.material != 0 { 1 } else { 0 }
             }
             AppScreen::Settings | AppScreen::Exiting => 0,

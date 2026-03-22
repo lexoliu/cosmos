@@ -4,6 +4,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::app::{AppScreen, CosmosApp};
+use crate::camera::CameraState;
 use crate::render_bridge::RenderBridge;
 use cosmos_render::GpuContext;
 
@@ -14,6 +15,7 @@ pub struct ClientRuntime {
     window_id: Option<WindowId>,
     gpu: Option<GpuContext>,
     render_bridge: RenderBridge,
+    camera: Option<CameraState>,
 }
 
 impl ClientRuntime {
@@ -26,6 +28,7 @@ impl ClientRuntime {
             window_id: None,
             gpu: None,
             render_bridge: RenderBridge::new(),
+            camera: None,
         }
     }
 
@@ -54,6 +57,10 @@ impl ApplicationHandler for ClientRuntime {
             menu.move_prev();
             let _ = menu.selected();
             self.app.activate_menu_selection();
+        }
+
+        if let Some(spawn) = self.app.spawn_point() {
+            self.camera = Some(CameraState::from_spawn(spawn));
         }
 
         if let AppScreen::InGame { world, .. } = &self.app.screen {
@@ -108,7 +115,7 @@ impl ApplicationHandler for ClientRuntime {
                         let _ = menu.selected();
                     }
                     AppScreen::InGame { world, active_planet } => {
-                        let _ = (world.len(), active_planet.radius);
+                        let _ = (world.len(), active_planet.radius, self.camera.map(|c| c.position));
                     }
                     AppScreen::Settings | AppScreen::Exiting => {}
                 }

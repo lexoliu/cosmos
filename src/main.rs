@@ -1,4 +1,5 @@
 mod app;
+mod camera;
 mod menu;
 mod render_bridge;
 mod runtime;

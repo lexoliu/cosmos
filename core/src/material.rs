@@ -1,4 +1,5 @@
 use bytemuck::{Pod, Zeroable};
+use encase::ShaderType;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +13,7 @@ pub enum Phase {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Pod, Zeroable, ShaderType)]
 pub struct OpticalProps {
     pub albedo: [f32; 3],
     pub roughness: f32,
@@ -66,24 +67,53 @@ impl MaterialRegistry {
     pub fn from_toml_str(input: &str) -> Result<Self, toml::de::Error> {
         #[derive(Deserialize)]
         struct MaterialTable {
-            materials: FxHashMap<String, MaterialDef>,
+            materials: FxHashMap<String, MaterialEntry>,
+        }
+
+        #[derive(Debug, Clone, Deserialize)]
+        struct MaterialEntry {
+            id: MaterialId,
+            #[serde(flatten)]
+            def: MaterialDef,
         }
 
         let parsed: MaterialTable = toml::from_str(input)?;
         let mut ordered = parsed.materials.into_iter().collect::<Vec<_>>();
-        ordered.sort_by(|a, b| a.0.cmp(&b.0));
+        ordered.sort_by(|a, b| a.1.id.cmp(&b.1.id));
 
-        let mut materials = Vec::with_capacity(ordered.len() + 1);
+        let max_id = ordered
+            .last()
+            .map(|(_, entry)| entry.id)
+            .unwrap_or(0);
+        let expected_count = usize::from(max_id);
+        assert_eq!(
+            ordered.len(),
+            expected_count,
+            "material ids must be contiguous from 1..={max_id}"
+        );
+
+        let mut materials: Vec<Option<MaterialDef>> = vec![None; expected_count + 1];
         let mut by_name = FxHashMap::default();
 
-        materials.push(MaterialDef::vacuum());
+        materials[0] = Some(MaterialDef::vacuum());
         by_name.insert("vacuum".to_owned(), 0);
 
-        for (index, (name, def)) in ordered.into_iter().enumerate() {
-            let material_id = u16::try_from(index + 1).expect("material registry exceeded u16 capacity");
-            by_name.insert(name, material_id);
-            materials.push(def);
+        for (name, entry) in ordered {
+            assert!(entry.id != 0, "material id 0 is reserved for vacuum");
+            let index = usize::from(entry.id);
+            let slot = materials
+                .get_mut(index)
+                .unwrap_or_else(|| panic!("material id out of bounds: {}", entry.id));
+            assert!(slot.is_none(), "duplicate material id: {}", entry.id);
+            by_name.insert(name, entry.id);
+            *slot = Some(entry.def);
         }
+
+        let materials = materials
+            .into_iter()
+            .enumerate()
+            .map(|(id, def)| def.unwrap_or_else(|| panic!("missing material definition for id {id}")))
+            .collect();
 
         Ok(Self { materials, by_name })
     }
@@ -144,5 +174,27 @@ impl MaterialDef {
             is_soil: false,
             is_farmland: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MaterialRegistry;
+
+    #[test]
+    fn materials_asset_loads_with_stable_ids() {
+        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/materials.toml"
+        )))
+        .expect("parse materials");
+
+        assert_eq!(materials.id_of("vacuum"), Some(0));
+        assert_eq!(materials.id_of("stone"), Some(1));
+        assert_eq!(materials.id_of("dirt"), Some(2));
+        assert_eq!(materials.id_of("iron"), Some(3));
+        assert_eq!(materials.id_of("water"), Some(4));
+        assert!(materials[1].density > 0.0);
+        assert!(materials[4].density > 0.0);
     }
 }

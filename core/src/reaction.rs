@@ -42,3 +42,36 @@ impl ReactionRegistry {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ReactionRegistry;
+
+    #[test]
+    fn reactions_asset_loads_and_matches_temperature_threshold() {
+        let reactions = ReactionRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/reactions.toml"
+        )))
+        .expect("parse reactions");
+
+        assert!(reactions.find(2, 4, 300).is_none());
+        let reaction = reactions.find(2, 4, 350).expect("dirt-water reaction");
+        assert_eq!(reaction.product_a, 2);
+        assert_eq!(reaction.product_b, 4);
+        assert_eq!(reaction.heat_delta, -25);
+    }
+
+    #[test]
+    fn reaction_lookup_is_symmetric() {
+        let reactions = ReactionRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/reactions.toml"
+        )))
+        .expect("parse reactions");
+
+        let a = reactions.find(1, 4, 1200).expect("stone-water reaction");
+        let b = reactions.find(4, 1, 1200).expect("stone-water reaction reversed");
+        assert_eq!(a, b);
+    }
+}

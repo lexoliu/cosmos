@@ -1,0 +1,15 @@
+[[reactions]]
+reactant_a = 2
+reactant_b = 4
+min_temp = 350
+product_a = 2
+product_b = 4
+heat_delta = -25
+
+[[reactions]]
+reactant_a = 1
+reactant_b = 4
+min_temp = 1200
+product_a = 2
+product_b = 4
+heat_delta = -180

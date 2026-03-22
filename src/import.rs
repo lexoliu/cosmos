@@ -18,6 +18,30 @@ impl ImportedScene {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{ImportedScene, ImportedTriangle, VoxelizationConfig};
+
+    #[test]
+    fn imported_scene_starts_empty() {
+        assert!(ImportedScene::new().triangles.is_empty());
+    }
+
+    #[test]
+    fn voxelization_config_has_nonzero_resolution() {
+        assert!(VoxelizationConfig::default().resolution > 0);
+    }
+
+    #[test]
+    fn imported_triangle_keeps_material() {
+        let tri = ImportedTriangle {
+            positions: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            material: 7,
+        };
+        assert_eq!(tri.material, 7);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoxelizationConfig {
     pub resolution: u32,

@@ -28,4 +28,11 @@ impl LoadingState {
     pub fn phase(&self) -> LoadingPhase {
         self.phase
     }
+
+    #[must_use]
+    pub fn label<'a>(&self, loading_text: &'a str) -> &'a str {
+        match self.phase {
+            LoadingPhase::GenerateWorld => loading_text,
+        }
+    }
 }

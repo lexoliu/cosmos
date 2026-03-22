@@ -121,15 +121,16 @@ impl ApplicationHandler for ClientRuntime {
                         let _ = (
                             menu.selected(),
                             strings.title.as_str(),
-                            strings.single_player.as_str(),
-                            strings.multi_player.as_str(),
-                            strings.settings.as_str(),
-                            strings.quit.as_str(),
+                            crate::menu::StartMenuState::ITEMS[0].label(strings),
+                            crate::menu::StartMenuState::ITEMS[1].label(strings),
+                            crate::menu::StartMenuState::ITEMS[2].label(strings),
+                            crate::menu::StartMenuState::ITEMS[3].label(strings),
                             self.app.localizer.language(),
                         );
                     }
                     AppScreen::Loading(state) => {
-                        let _ = (state.spinner(), state.phase(), self.app.localizer.strings().menu.loading.as_str());
+                        let loading = self.app.localizer.strings().menu.loading.as_str();
+                        let _ = (state.spinner(), state.phase(), state.label(loading));
                     }
                     AppScreen::InGame { world, active_planet } => {
                         let _ = (

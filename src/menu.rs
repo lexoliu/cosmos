@@ -1,3 +1,5 @@
+use crate::i18n::MenuStrings;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartMenuAction {
     SinglePlayer,
@@ -14,6 +16,18 @@ pub struct StartMenuState {
 impl Default for StartMenuState {
     fn default() -> Self {
         Self { selected: 0 }
+    }
+}
+
+impl StartMenuAction {
+    #[must_use]
+    pub fn label(self, strings: &MenuStrings) -> &str {
+        match self {
+            Self::SinglePlayer => &strings.single_player,
+            Self::MultiPlayer => &strings.multi_player,
+            Self::Settings => &strings.settings,
+            Self::Quit => &strings.quit,
+        }
     }
 }
 

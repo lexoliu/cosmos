@@ -1,32 +1,36 @@
-use cosmos_core::coord::{ChunkCoord, WorldPos};
+use bitcode::{Decode, Encode};
+use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, WorldPos};
+use cosmos_voxel::{ChunkData, ChunkExtData};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+use crate::protocol::{ChunkSnapshotField, ProtocolError};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
 pub struct SessionId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Encode, Decode)]
 pub struct Tick(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
 pub struct ScriptId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
 pub struct PlayerId(pub u64);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub struct ScriptData {
     pub pos: WorldPos,
     pub source_code: String,
     pub wasm_bytes: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub struct SubscribeRegion {
     pub center: ChunkCoord,
     pub radius: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct Vec3Wire {
     pub x: f32,
     pub y: f32,
@@ -40,7 +44,7 @@ impl Vec3Wire {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub struct ChunkDataPacket {
     pub coord: ChunkCoord,
     pub compressed_bytes: Vec<u8>,
@@ -58,10 +62,70 @@ impl ChunkDataPacket {
     pub fn decompress(&self) -> Result<Vec<u8>, lz4_flex::block::DecompressError> {
         lz4_flex::decompress_size_prepended(&self.compressed_bytes)
     }
+
+    pub fn encode_chunk(chunk: &ChunkData) -> Result<Self, ProtocolError> {
+        let ext = chunk.ext.as_deref();
+        let record = ChunkSnapshot {
+            material: chunk.material.as_slice().to_vec(),
+            fluid_type: ext.map_or_else(Vec::new, |ext| ext.fluid_type.to_vec()),
+            fluid_level: ext.map_or_else(Vec::new, |ext| ext.fluid_level.to_vec()),
+            temperature: ext.map_or_else(Vec::new, |ext| ext.temperature.to_vec()),
+            pressure: ext.map_or_else(Vec::new, |ext| ext.pressure.to_vec()),
+        };
+        Ok(Self::from_uncompressed(chunk.coord(), &bitcode::encode(&record)))
+    }
+
+    pub fn decode_chunk(&self) -> Result<ChunkData, ProtocolError> {
+        let bytes = self.decompress()?;
+        let record = bitcode::decode::<ChunkSnapshot>(&bytes)
+            .map_err(|error| ProtocolError::ChunkSnapshotDecode(error.to_string()))?;
+        record.into_chunk(self.coord)
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub struct VoxelChange {
     pub pos: WorldPos,
     pub material: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+struct ChunkSnapshot {
+    material: Vec<u16>,
+    fluid_type: Vec<u8>,
+    fluid_level: Vec<u8>,
+    temperature: Vec<u16>,
+    pressure: Vec<u16>,
+}
+
+impl ChunkSnapshot {
+    fn into_chunk(self, coord: ChunkCoord) -> Result<ChunkData, ProtocolError> {
+        let material: Box<[u16; CHUNK_VOLUME]> = self
+            .material
+            .try_into()
+            .map_err(|values: Vec<u16>| ProtocolError::chunk_snapshot_len(ChunkSnapshotField::Material, CHUNK_VOLUME, values.len()))?;
+        let ext = if self.fluid_type.is_empty()
+            && self.fluid_level.is_empty()
+            && self.temperature.is_empty()
+            && self.pressure.is_empty()
+        {
+            None
+        } else {
+            Some(Box::new(ChunkExtData {
+                fluid_type: self.fluid_type.try_into().map_err(|values: Vec<u8>| {
+                    ProtocolError::chunk_snapshot_len(ChunkSnapshotField::FluidType, CHUNK_VOLUME, values.len())
+                })?,
+                fluid_level: self.fluid_level.try_into().map_err(|values: Vec<u8>| {
+                    ProtocolError::chunk_snapshot_len(ChunkSnapshotField::FluidLevel, CHUNK_VOLUME, values.len())
+                })?,
+                temperature: self.temperature.try_into().map_err(|values: Vec<u16>| {
+                    ProtocolError::chunk_snapshot_len(ChunkSnapshotField::Temperature, CHUNK_VOLUME, values.len())
+                })?,
+                pressure: self.pressure.try_into().map_err(|values: Vec<u16>| {
+                    ProtocolError::chunk_snapshot_len(ChunkSnapshotField::Pressure, CHUNK_VOLUME, values.len())
+                })?,
+            }))
+        };
+        Ok(ChunkData::from_parts(coord, material, ext))
+    }
 }

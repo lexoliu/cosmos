@@ -1,10 +1,9 @@
 use cosmos_core::coord::WorldPos;
-use cosmos_planet::{generate_chunk, PlanetDef, PlanetRegistry};
+use cosmos_planet::{GameWorld, generate_chunk, PlanetDef, PlanetRegistry};
 
 use crate::i18n::{Language, Localizer};
 use crate::loading::{LoadingPhase, LoadingState};
 use crate::menu::{StartMenuAction, StartMenuState};
-use crate::world::GameWorld;
 
 #[derive(Debug)]
 pub enum AppScreen {

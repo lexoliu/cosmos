@@ -6,7 +6,6 @@ publish = false
 
 [dependencies]
 thiserror.workspace = true
-anyhow.workspace = true
 serde.workspace = true
 bitcode.workspace = true
 quinn.workspace = true

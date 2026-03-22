@@ -12,3 +12,4 @@ rustc-hash.workspace = true
 fastnoise-lite.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
+cosmos-simulate = { path = "../simulate" }

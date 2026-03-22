@@ -781,7 +781,6 @@ dependencies = [
 name = "cosmos-net"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "bitcode",
  "cosmos-core",
  "cosmos-physics",
@@ -816,6 +815,7 @@ name = "cosmos-planet"
 version = "0.1.0"
 dependencies = [
  "cosmos-core",
+ "cosmos-simulate",
  "cosmos-voxel",
  "fastnoise-lite",
  "rustc-hash 2.1.1",
@@ -870,6 +870,7 @@ dependencies = [
  "cosmos-simulate",
  "cosmos-storage",
  "cosmos-voxel",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]

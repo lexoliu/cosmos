@@ -1,11 +1,13 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+use bitcode::{Decode, Encode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode)]
 pub enum StreamClass {
     ReliableOrdered,
     ReliableUnordered,
     Unreliable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode)]
 pub enum StreamChannel {
     Chat,
     VoxelOps,
@@ -36,7 +38,7 @@ impl StreamChannel {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode)]
 pub struct StreamRoute {
     pub channel: StreamChannel,
     pub stream_index: u8,

@@ -49,6 +49,11 @@ impl ChunkData {
     }
 
     #[must_use]
+    pub fn from_parts(coord: ChunkCoord, material: Box<[MaterialId; CHUNK_VOLUME]>, ext: Option<Box<ChunkExtData>>) -> Self {
+        Self { coord, material, ext }
+    }
+
+    #[must_use]
     pub fn coord(&self) -> ChunkCoord {
         self.coord
     }

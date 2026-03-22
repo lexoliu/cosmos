@@ -1,9 +1,19 @@
 use std::net::SocketAddr;
 
-use anyhow::Context;
+use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rcgen::generate_simple_self_signed;
 
 use crate::transport::{StreamChannel, StreamRoute};
+
+#[derive(Debug, thiserror::Error)]
+pub enum EndpointError {
+    #[error("generate self-signed certificate: {0}")]
+    Certificate(#[from] rcgen::Error),
+    #[error("build quinn server config: {0}")]
+    ServerConfig(#[from] quinn::rustls::Error),
+    #[error("bind endpoint socket: {0}")]
+    Io(#[from] std::io::Error),
+}
 
 #[derive(Debug)]
 pub struct ServerEndpoint {
@@ -18,14 +28,11 @@ pub struct ClientEndpoint {
 }
 
 impl ServerEndpoint {
-    pub fn bind(bind_addr: SocketAddr) -> anyhow::Result<Self> {
-        let certified = generate_simple_self_signed(vec!["localhost".to_owned()])
-            .context("generate self-signed cert")?;
-        let server_config = quinn::ServerConfig::with_single_cert(
-            vec![certified.cert.der().clone()],
-            certified.signing_key.into(),
-        )
-        .context("build quinn server config")?;
+    pub fn bind(bind_addr: SocketAddr) -> Result<Self, EndpointError> {
+        let certified = generate_simple_self_signed(vec!["localhost".to_owned()])?;
+        let cert_chain = vec![CertificateDer::from(certified.cert.der().clone())];
+        let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+        let server_config = quinn::ServerConfig::with_single_cert(cert_chain, key.into())?;
         let endpoint = quinn::Endpoint::server(server_config, bind_addr)?;
         Ok(Self { bind_addr, endpoint })
     }
@@ -42,7 +49,7 @@ impl ServerEndpoint {
 }
 
 impl ClientEndpoint {
-    pub fn bind(local_addr: SocketAddr) -> anyhow::Result<Self> {
+    pub fn bind(local_addr: SocketAddr) -> Result<Self, EndpointError> {
         let endpoint = quinn::Endpoint::client(local_addr)?;
         Ok(Self { local_addr, endpoint })
     }

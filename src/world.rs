@@ -28,6 +28,16 @@ impl GameWorld {
         &self.voxels
     }
 
+    #[must_use]
+    pub fn planet_registry(&self) -> &PlanetRegistry {
+        &self.planets
+    }
+
+    #[must_use]
+    pub fn active_planet_for_chunk(&self, coord: ChunkCoord) -> Option<&PlanetDef> {
+        self.covering_planet(coord)
+    }
+
     pub fn ensure_chunk(&mut self, coord: ChunkCoord) -> Option<&ChunkData> {
         if self.voxels.get_chunk(coord).is_none() {
             if let Some(planet) = self.covering_planet(coord) {
@@ -92,6 +102,18 @@ mod tests {
         let mut world = GameWorld::new(registry);
         world.prewarm_spawn_area(&planet, 1);
         assert_eq!(world.len(), 27);
+    }
+
+    #[test]
+    fn active_planet_lookup_matches_spawn_chunk() {
+        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/planets.toml")))
+            .expect("parse planets");
+        let planet = registry.get_by_name("start").expect("start planet").clone();
+        let spawn = planet.spawn_point.expect("spawn");
+        let (coord, _) = spawn.to_chunk_and_local();
+        let world = GameWorld::new(registry);
+        let active = world.active_planet_for_chunk(coord).expect("covering planet");
+        assert_eq!(active.name, "start");
     }
 
     #[test]

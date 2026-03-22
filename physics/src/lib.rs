@@ -4,4 +4,4 @@ pub mod orbit;
 
 pub use body::VoxelBody;
 pub use mass::MassProperties;
-pub use orbit::KeplerOrbit;
+pub use orbit::{HohmannTransfer, KeplerOrbit};

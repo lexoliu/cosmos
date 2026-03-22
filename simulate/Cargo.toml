@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 thiserror.workspace = true
+glam.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
 cosmos-core = { path = "../core" }

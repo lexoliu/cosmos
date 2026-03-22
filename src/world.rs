@@ -28,11 +28,7 @@ impl GameWorld {
         &self.voxels
     }
 
-    #[must_use]
-    pub fn planet_registry(&self) -> &PlanetRegistry {
-        &self.planets
-    }
-
+    #[cfg(test)]
     #[must_use]
     pub fn active_planet_for_chunk(&self, coord: ChunkCoord) -> Option<&PlanetDef> {
         self.covering_planet(coord)

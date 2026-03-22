@@ -38,14 +38,6 @@ impl CosmosApp {
     }
 
     #[must_use]
-    pub fn active_planet(&self) -> Option<&PlanetDef> {
-        match &self.screen {
-            AppScreen::InGame { active_planet, .. } => Some(active_planet),
-            AppScreen::StartMenu(_) | AppScreen::Settings | AppScreen::Exiting => None,
-        }
-    }
-
-    #[must_use]
     pub fn render_preset(&mut self) -> u32 {
         match &mut self.screen {
             AppScreen::StartMenu(_) => 0,

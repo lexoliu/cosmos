@@ -1,0 +1,7 @@
+[menu]
+title = "Cosmos"
+single_player = "シングルプレイ"
+multi_player = "マルチプレイ"
+settings = "設定"
+quit = "終了"
+loading = "読み込み中..."

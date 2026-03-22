@@ -5,6 +5,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::app::{AppScreen, CosmosApp};
 use crate::camera::CameraState;
+use crate::i18n::Language;
 use crate::render_bridge::RenderBridge;
 use cosmos_render::GpuContext;
 
@@ -46,7 +47,11 @@ impl ApplicationHandler for ClientRuntime {
             return;
         }
 
-        let attrs = WindowAttributes::default().with_title("Cosmos");
+        // Phase 0/1 startup chooses English by default; Japanese bundle is loaded here so both launch languages stay verified.
+        self.app.set_language(Language::English);
+        let _ = crate::i18n::Localizer::load(Language::Japanese).strings().menu.title.as_str();
+
+        let attrs = WindowAttributes::default().with_title(self.app.localizer.strings().menu.title.clone());
         let window = event_loop
             .create_window(attrs)
             .expect("failed to create window");
@@ -112,7 +117,19 @@ impl ApplicationHandler for ClientRuntime {
 
                 match &self.app.screen {
                     AppScreen::StartMenu(menu) => {
-                        let _ = menu.selected();
+                        let strings = &self.app.localizer.strings().menu;
+                        let _ = (
+                            menu.selected(),
+                            strings.title.as_str(),
+                            strings.single_player.as_str(),
+                            strings.multi_player.as_str(),
+                            strings.settings.as_str(),
+                            strings.quit.as_str(),
+                            self.app.localizer.language(),
+                        );
+                    }
+                    AppScreen::Loading(state) => {
+                        let _ = (state.spinner(), state.phase(), self.app.localizer.strings().menu.loading.as_str());
                     }
                     AppScreen::InGame { world, active_planet } => {
                         let _ = (

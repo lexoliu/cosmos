@@ -1,5 +1,7 @@
 mod app;
 mod camera;
+mod i18n;
+mod loading;
 mod menu;
 mod render_bridge;
 mod runtime;

@@ -4,6 +4,7 @@ mod i18n;
 mod import;
 mod loading;
 mod menu;
+mod menu_view;
 mod render_bridge;
 mod runtime;
 mod world;

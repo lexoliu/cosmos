@@ -1,10 +1,12 @@
 use cosmos_core::coord::{ChunkCoord, LocalPos};
 use cosmos_voxel::ChunkData;
+use fastnoise_lite::{FastNoiseLite, FractalType, NoiseType};
 
-use crate::planet::PlanetDef;
+use crate::planet::{NoiseParams, PlanetDef};
 
 pub fn generate_chunk(planet: &PlanetDef, coord: ChunkCoord) -> ChunkData {
     let mut chunk = ChunkData::new(coord);
+    let noise = build_noise(planet.seed, planet.noise_params);
 
     for index in 0..cosmos_core::coord::CHUNK_VOLUME {
         let local = LocalPos::from_index(index);
@@ -14,17 +16,22 @@ pub fn generate_chunk(planet: &PlanetDef, coord: ChunkCoord) -> ChunkData {
         let dy = world.y - planet.center.y;
         let dz = world.z - planet.center.z;
         let dist2 = dx * dx + dy * dy + dz * dz;
-        let radius = planet.radius;
-        let radius2 = radius * radius;
+        let dist = (dist2 as f64).sqrt();
+        let radius = planet.radius as f64;
+        let height_offset = f64::from(noise.get_noise_3d(world.x as f32, world.y as f32, world.z as f32))
+            * f64::from(planet.noise_params.amplitude);
+        let surface_radius = radius + height_offset;
+        let subsurface_radius = (surface_radius - 5.0).max(0.0);
+        let core_radius = radius * 0.3;
 
-        let material = if dist2 <= radius2 / 9 {
+        let material = if dist <= core_radius {
             planet.core_material
-        } else if dist2 <= (radius - 5).max(0).pow(2) {
+        } else if dist <= subsurface_radius {
             planet.subsurface_material
-        } else if dist2 <= radius2 {
+        } else if dist <= surface_radius {
             planet.surface_material
         } else if let Some(sea_level) = planet.sea_level {
-            if world.y <= sea_level && dist2 <= (radius + 12).pow(2) {
+            if world.y <= sea_level && dist <= radius + 12.0 {
                 planet.sea_material
             } else {
                 0
@@ -41,6 +48,17 @@ pub fn generate_chunk(planet: &PlanetDef, coord: ChunkCoord) -> ChunkData {
     }
 
     chunk
+}
+
+fn build_noise(seed: u64, params: NoiseParams) -> FastNoiseLite {
+    let mut noise = FastNoiseLite::with_seed(i32::try_from(seed).unwrap_or(i32::MAX));
+    noise.set_noise_type(Some(NoiseType::OpenSimplex2));
+    noise.set_frequency(Some(params.frequency));
+    noise.set_fractal_type(Some(FractalType::FBm));
+    noise.set_fractal_octaves(Some(i32::from(params.octaves)));
+    noise.set_fractal_lacunarity(Some(params.lacunarity));
+    noise.set_fractal_gain(Some(params.gain));
+    noise
 }
 
 pub fn generate_chunks<'a>(
@@ -79,5 +97,15 @@ mod tests {
         ];
         let generated = generate_chunks(planet, coords).collect::<Vec<_>>();
         assert_eq!(generated.len(), 3);
+    }
+
+    #[test]
+    fn neighboring_chunks_are_not_identical_after_noise() {
+        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/planets.toml")))
+            .expect("parse planets.toml");
+        let planet = registry.get_by_name("start").expect("start planet");
+        let a = generate_chunk(planet, ChunkCoord { x: 0, y: 7, z: 0 });
+        let b = generate_chunk(planet, ChunkCoord { x: 1, y: 7, z: 0 });
+        assert_ne!(a.material[..], b.material[..]);
     }
 }

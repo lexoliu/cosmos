@@ -38,8 +38,9 @@ impl GameWorld {
         self.voxels.get_chunk(coord)
     }
 
-    #[must_use]
-    pub fn get_voxel(&self, world_pos: WorldPos) -> Voxel {
+    pub fn get_voxel_lazy(&mut self, world_pos: WorldPos) -> Voxel {
+        let (coord, _) = world_pos.to_chunk_and_local();
+        let _ = self.ensure_chunk(coord);
         self.voxels.get_voxel(world_pos)
     }
 

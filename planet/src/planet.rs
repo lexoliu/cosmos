@@ -73,3 +73,18 @@ impl PlanetRegistry {
         self.planets.iter()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::PlanetRegistry;
+
+    #[test]
+    fn loads_start_planet_from_assets() {
+        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/planets.toml")))
+            .expect("parse planets.toml");
+        let start = registry.get_by_name("start").expect("start planet");
+        assert_eq!(start.radius, 256);
+        assert!(start.has_atmosphere);
+        assert!(start.spawn_point.is_some());
+    }
+}

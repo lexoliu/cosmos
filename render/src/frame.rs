@@ -1,19 +1,26 @@
 use crate::GpuContext;
 
 impl GpuContext {
-    pub fn render_clear(&mut self, color: wgpu::Color) {
-        let frame = match self.surface.get_current_texture() {
+    #[must_use]
+    pub fn acquire_surface_frame(&mut self) -> Option<wgpu::SurfaceTexture> {
+        match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Timeout => return,
-            wgpu::CurrentSurfaceTexture::Occluded => return,
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+            wgpu::CurrentSurfaceTexture::Timeout => None,
+            wgpu::CurrentSurfaceTexture::Occluded => None,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.surface_config);
-                return;
+                None
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 panic!("surface texture acquisition failed validation")
             }
+        }
+    }
+
+    pub fn render_clear(&mut self, color: wgpu::Color) {
+        let Some(frame) = self.acquire_surface_frame() else {
+            return;
         };
 
         let view = frame

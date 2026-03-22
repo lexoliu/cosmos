@@ -4,4 +4,14 @@ single_player = "Single Player"
 multi_player = "Multi Player"
 settings = "Settings"
 quit = "Quit"
-loading = "Loading..."
+
+[loading]
+title = "Launching Cosmos"
+generate_world = "Generating world"
+
+[settings]
+title = "Settings"
+language = "Language"
+english = "English"
+japanese = "Japanese"
+back = "Back"

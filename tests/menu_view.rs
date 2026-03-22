@@ -13,10 +13,14 @@ fn start_menu_view_model_uses_localized_labels() {
 }
 
 #[test]
-fn loading_view_model_exposes_spinner_and_label() {
-    let state = LoadingState::new(LoadingPhase::GenerateWorld);
+fn loading_view_model_exposes_spinner_label_and_progress() {
+    let mut state = LoadingState::with_total(LoadingPhase::GenerateWorld, 4);
+    state.set_completed_steps(1);
     let localizer = Localizer::load(Language::English);
     let vm = LoadingViewModel::from_state(&state, &localizer);
-    assert_eq!(vm.label, "Loading...");
+    assert_eq!(vm.title, "Launching Cosmos");
+    assert_eq!(vm.label, "Generating world");
     assert_eq!(vm.spinner, '|');
+    assert_eq!(vm.progress_text, "1/4");
+    assert!((vm.progress_fraction - 0.25).abs() < f32::EPSILON);
 }

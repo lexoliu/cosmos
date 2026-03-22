@@ -44,6 +44,13 @@ impl StartMenuState {
         Self::ITEMS[self.selected]
     }
 
+    pub fn select(&mut self, action: StartMenuAction) {
+        self.selected = Self::ITEMS
+            .iter()
+            .position(|candidate| *candidate == action)
+            .expect("selected start menu action must exist in menu items");
+    }
+
     pub fn move_next(&mut self) {
         self.selected = (self.selected + 1) % Self::ITEMS.len();
     }

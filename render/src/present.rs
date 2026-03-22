@@ -12,9 +12,9 @@ struct Params {
     bytes_per_row: u32,
     format_kind: u32,
     preset: u32,
-    _padding0: u32,
-    _padding1: u32,
-    _padding2: u32,
+    frame_index: u32,
+    overlay_value: u32,
+    overlay_max: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +57,9 @@ pub struct ComputePresenter {
     width: u32,
     height: u32,
     preset: u32,
+    frame_index: u32,
+    overlay_value: u32,
+    overlay_max: u32,
 }
 
 fn align_to(value: u32, alignment: u32) -> u32 {
@@ -173,22 +176,25 @@ impl ComputePresenter {
             width,
             height,
             preset: 0,
+            frame_index: 0,
+            overlay_value: 0,
+            overlay_max: 1,
         };
 
-        presenter.write_params(device, None);
+        presenter.write_params(None);
         presenter
     }
 
-    fn write_params(&mut self, _device: &wgpu::Device, queue: Option<&wgpu::Queue>) {
+    fn write_params(&mut self, queue: Option<&wgpu::Queue>) {
         let params = Params {
             width: self.width,
             height: self.height,
             bytes_per_row: self.bytes_per_row,
             format_kind: self.format_kind.as_u32(),
             preset: self.preset,
-            _padding0: 0,
-            _padding1: 0,
-            _padding2: 0,
+            frame_index: self.frame_index,
+            overlay_value: self.overlay_value,
+            overlay_max: self.overlay_max,
         };
         if let Some(queue) = queue {
             queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
@@ -208,7 +214,15 @@ impl ComputePresenter {
             mapped_at_creation: false,
         });
 
-        self.write_params(device, Some(queue));
+        self.write_params(Some(queue));
+    }
+
+    pub fn set_overlay_state(&mut self, frame_index: u32, overlay_value: u32, overlay_max: u32) {
+        assert!(overlay_max > 0, "overlay_max must be greater than zero");
+        assert!(overlay_value <= overlay_max, "overlay_value exceeded overlay_max");
+        self.frame_index = frame_index;
+        self.overlay_value = overlay_value;
+        self.overlay_max = overlay_max;
     }
 
     pub fn upload_scene_words(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene_words: &[u64]) {
@@ -233,7 +247,7 @@ impl ComputePresenter {
         preset: u32,
     ) {
         self.preset = preset;
-        self.write_params(device, Some(queue));
+        self.write_params(Some(queue));
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("present bg"),
             layout: &self.bind_group_layout,
@@ -264,8 +278,8 @@ impl ComputePresenter {
             });
             cpass.set_pipeline(&self.pipeline);
             cpass.set_bind_group(0, &bind_group, &[]);
-            let gx = (self.width + 7) / 8;
-            let gy = (self.height + 7) / 8;
+            let gx = self.width.div_ceil(8);
+            let gy = self.height.div_ceil(8);
             cpass.dispatch_workgroups(gx, gy, 1);
         }
 
@@ -297,18 +311,8 @@ impl ComputePresenter {
 
 impl GpuContext {
     pub fn present_compute(&mut self, preset: u32) {
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Timeout => return,
-            wgpu::CurrentSurfaceTexture::Occluded => return,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.surface_config);
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                panic!("surface texture acquisition failed validation")
-            }
+        let Some(frame) = self.acquire_surface_frame() else {
+            return;
         };
 
         self.presenter

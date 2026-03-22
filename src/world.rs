@@ -22,6 +22,27 @@ impl GameWorld {
     }
 
     #[must_use]
+    pub fn spawn_area_chunk_coords(planet: &PlanetDef, radius_chunks: i32) -> Vec<ChunkCoord> {
+        let spawn = planet.spawn_point.expect("planet spawn point required for prewarm");
+        let (spawn_chunk, _) = spawn.to_chunk_and_local();
+
+        let mut coords = Vec::new();
+        for dz in -radius_chunks..=radius_chunks {
+            for dy in -radius_chunks..=radius_chunks {
+                for dx in -radius_chunks..=radius_chunks {
+                    coords.push(ChunkCoord {
+                        x: spawn_chunk.x + dx,
+                        y: spawn_chunk.y + dy,
+                        z: spawn_chunk.z + dz,
+                    });
+                }
+            }
+        }
+
+        coords
+    }
+
+    #[must_use]
     pub fn len(&self) -> usize {
         self.voxels.len()
     }
@@ -60,26 +81,14 @@ impl GameWorld {
     }
 
     pub fn prewarm_spawn_area(&mut self, planet: &PlanetDef, radius_chunks: i32) {
-        let spawn = planet.spawn_point.expect("planet spawn point required for prewarm");
-        let (spawn_chunk, _) = spawn.to_chunk_and_local();
-
-        let mut coords = Vec::new();
-        for dz in -radius_chunks..=radius_chunks {
-            for dy in -radius_chunks..=radius_chunks {
-                for dx in -radius_chunks..=radius_chunks {
-                    coords.push(ChunkCoord {
-                        x: spawn_chunk.x + dx,
-                        y: spawn_chunk.y + dy,
-                        z: spawn_chunk.z + dz,
-                    });
-                }
-            }
+        for chunk in generate_chunks(planet, Self::spawn_area_chunk_coords(planet, radius_chunks)) {
+            self.insert_generated_chunk(chunk);
         }
+    }
 
-        for chunk in generate_chunks(planet, coords) {
-            self.register_generated_chunk(&chunk);
-            self.voxels.insert_chunk(chunk);
-        }
+    pub fn insert_generated_chunk(&mut self, chunk: ChunkData) {
+        self.register_generated_chunk(&chunk);
+        self.voxels.insert_chunk(chunk);
     }
 
     fn register_generated_chunk(&mut self, chunk: &ChunkData) {

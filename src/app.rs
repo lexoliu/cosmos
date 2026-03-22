@@ -1,5 +1,5 @@
 use cosmos_core::coord::WorldPos;
-use cosmos_planet::{PlanetDef, PlanetRegistry};
+use cosmos_planet::{generate_chunk, PlanetDef, PlanetRegistry};
 
 use crate::i18n::{Language, Localizer};
 use crate::loading::{LoadingPhase, LoadingState};
@@ -9,10 +9,65 @@ use crate::world::GameWorld;
 #[derive(Debug)]
 pub enum AppScreen {
     StartMenu(StartMenuState),
-    Loading(LoadingState),
+    Loading(LoadingSession),
     InGame { world: GameWorld, active_planet: PlanetDef },
     Settings,
     Exiting,
+}
+
+#[derive(Debug)]
+pub struct LoadingSession {
+    state: LoadingState,
+    world: GameWorld,
+    active_planet: PlanetDef,
+    remaining_chunks: Vec<cosmos_core::coord::ChunkCoord>,
+}
+
+impl LoadingSession {
+    #[must_use]
+    pub fn new(planets: &PlanetRegistry, active_planet: PlanetDef, radius_chunks: i32) -> Self {
+        let remaining_chunks = GameWorld::spawn_area_chunk_coords(&active_planet, radius_chunks);
+        let total_steps = remaining_chunks.len();
+        assert!(total_steps > 0, "spawn area chunk list must not be empty");
+        Self {
+            state: LoadingState::with_total(LoadingPhase::GenerateWorld, total_steps),
+            world: GameWorld::new(planets.clone()),
+            active_planet,
+            remaining_chunks,
+        }
+    }
+
+    pub fn advance(&mut self, steps: usize) {
+        assert!(steps > 0, "loading advance steps must be greater than zero");
+        self.state.advance();
+        let step_count = steps.min(self.remaining_chunks.len());
+        let total = self.state.total_steps();
+        for _ in 0..step_count {
+            let coord = self
+                .remaining_chunks
+                .pop()
+                .expect("loading progress exceeded queued chunks");
+            let chunk = generate_chunk(&self.active_planet, coord);
+            self.world.insert_generated_chunk(chunk);
+        }
+        self.state.set_completed_steps(total - self.remaining_chunks.len());
+    }
+
+    #[must_use]
+    pub fn state(&self) -> &LoadingState {
+        &self.state
+    }
+
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.state.is_complete()
+    }
+
+    #[must_use]
+    pub fn into_game(self) -> (GameWorld, PlanetDef) {
+        assert!(self.is_complete(), "cannot enter game before loading completes");
+        (self.world, self.active_planet)
+    }
 }
 
 #[derive(Debug)]
@@ -46,8 +101,15 @@ impl CosmosApp {
     pub fn render_preset(&mut self) -> u32 {
         match &mut self.screen {
             AppScreen::StartMenu(_) => 0,
-            AppScreen::Loading(state) => {
-                state.advance();
+            AppScreen::Loading(session) => {
+                session.advance(1);
+                if session.is_complete() {
+                    let (world, active_planet) = match std::mem::replace(&mut self.screen, AppScreen::Exiting) {
+                        AppScreen::Loading(session) => session.into_game(),
+                        _ => unreachable!("loading screen swapped during loading completion"),
+                    };
+                    self.screen = AppScreen::InGame { world, active_planet };
+                }
                 0
             }
             AppScreen::InGame { world, .. } => {
@@ -64,8 +126,6 @@ impl CosmosApp {
             AppScreen::Loading(_) | AppScreen::InGame { .. } | AppScreen::Settings | AppScreen::Exiting => return,
         };
 
-        self.screen = AppScreen::Loading(LoadingState::new(LoadingPhase::GenerateWorld));
-
         self.screen = match selected {
             StartMenuAction::SinglePlayer => {
                 let active_planet = self
@@ -73,15 +133,16 @@ impl CosmosApp {
                     .get_by_name("start")
                     .expect("missing start planet definition")
                     .clone();
-                AppScreen::InGame {
-                    world: bootstrap_test_world(&self.planets, &active_planet),
-                    active_planet,
-                }
+                AppScreen::Loading(LoadingSession::new(&self.planets, active_planet, 1))
             }
             StartMenuAction::MultiPlayer => AppScreen::StartMenu(StartMenuState::default()),
             StartMenuAction::Settings => AppScreen::Settings,
             StartMenuAction::Quit => AppScreen::Exiting,
         };
+    }
+
+    pub fn return_to_start_menu(&mut self) {
+        self.screen = AppScreen::StartMenu(StartMenuState::default());
     }
 
     pub fn set_language(&mut self, language: Language) {
@@ -92,10 +153,4 @@ impl CosmosApp {
         let next = self.localizer.language().next();
         self.set_language(next);
     }
-}
-
-fn bootstrap_test_world(planets: &PlanetRegistry, planet: &PlanetDef) -> GameWorld {
-    let mut world = GameWorld::new(planets.clone());
-    world.prewarm_spawn_area(planet, 1);
-    world
 }

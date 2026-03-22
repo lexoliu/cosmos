@@ -26,19 +26,25 @@ impl StartMenuViewModel {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LoadingViewModel {
+    pub title: String,
     pub label: String,
     pub spinner: char,
+    pub progress_text: String,
+    pub progress_fraction: f32,
 }
 
 impl LoadingViewModel {
     #[must_use]
     pub fn from_state(state: &LoadingState, localizer: &Localizer) -> Self {
-        let loading = localizer.strings().menu.loading.as_str();
+        let loading = &localizer.strings().loading;
         Self {
-            label: state.label(loading).to_owned(),
+            title: loading.title.clone(),
+            label: state.label(&loading.generate_world).to_owned(),
             spinner: state.spinner(),
+            progress_text: format!("{}/{}", state.completed_steps(), state.total_steps()),
+            progress_fraction: state.progress_fraction(),
         }
     }
 }

@@ -23,12 +23,28 @@ pub struct MenuStrings {
     pub multi_player: String,
     pub settings: String,
     pub quit: String,
-    pub loading: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LoadingStrings {
+    pub title: String,
+    pub generate_world: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SettingsStrings {
+    pub title: String,
+    pub language: String,
+    pub english: String,
+    pub japanese: String,
+    pub back: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Strings {
     pub menu: MenuStrings,
+    pub loading: LoadingStrings,
+    pub settings: SettingsStrings,
 }
 
 #[derive(Debug, Clone)]

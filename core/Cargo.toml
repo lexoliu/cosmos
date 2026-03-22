@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 thiserror.workspace = true
+bitcode.workspace = true
 serde.workspace = true
 toml.workspace = true
 glam.workspace = true

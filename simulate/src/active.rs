@@ -69,6 +69,11 @@ impl ActiveChunks {
         self.set(kind).iter().copied()
     }
 
+    #[must_use]
+    pub fn len(&self, kind: SimKind) -> usize {
+        self.set(kind).len()
+    }
+
     fn set(&self, kind: SimKind) -> &FxHashSet<ChunkCoord> {
         match kind {
             SimKind::Thermal => &self.thermal,

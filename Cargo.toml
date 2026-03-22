@@ -73,6 +73,7 @@ proptest = "1"
 [dependencies]
 cosmos-core = { path = "core" }
 cosmos-voxel = { path = "voxel" }
+cosmos-simulate = { path = "simulate" }
 cosmos-render = { path = "render" }
 cosmos-audio = { path = "audio" }
 cosmos-net = { path = "net" }

@@ -6,5 +6,5 @@ pub mod granular;
 pub mod thermal;
 pub mod weather;
 
-pub use active::ActiveChunks;
+pub use active::{ActiveChunks, SimKind};
 pub use weather::WeatherState;

@@ -1,12 +1,14 @@
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::voxel::Voxel;
 use cosmos_planet::{generate_chunk, generate_chunks, PlanetDef, PlanetRegistry};
+use cosmos_simulate::{ActiveChunks, SimKind};
 use cosmos_voxel::{ChunkData, VoxelWorld};
 
 #[derive(Debug)]
 pub struct GameWorld {
     voxels: VoxelWorld,
     planets: PlanetRegistry,
+    active: ActiveChunks,
 }
 
 impl GameWorld {
@@ -15,6 +17,7 @@ impl GameWorld {
         Self {
             voxels: VoxelWorld::new(),
             planets,
+            active: ActiveChunks::new(),
         }
     }
 
@@ -28,6 +31,11 @@ impl GameWorld {
         &self.voxels
     }
 
+    #[must_use]
+    pub fn active_chunks(&self) -> &ActiveChunks {
+        &self.active
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn active_planet_for_chunk(&self, coord: ChunkCoord) -> Option<&PlanetDef> {
@@ -38,6 +46,7 @@ impl GameWorld {
         if self.voxels.get_chunk(coord).is_none() {
             if let Some(planet) = self.covering_planet(coord) {
                 let chunk = generate_chunk(planet, coord);
+                self.register_generated_chunk(&chunk);
                 self.voxels.insert_chunk(chunk);
             }
         }
@@ -68,7 +77,18 @@ impl GameWorld {
         }
 
         for chunk in generate_chunks(planet, coords) {
+            self.register_generated_chunk(&chunk);
             self.voxels.insert_chunk(chunk);
+        }
+    }
+
+    fn register_generated_chunk(&mut self, chunk: &ChunkData) {
+        let coord = chunk.coord();
+        if !chunk.is_uniform() {
+            self.active.activate(SimKind::Thermal, coord);
+            self.active.activate(SimKind::Fluid, coord);
+            self.active.activate(SimKind::Granular, coord);
+            self.active.activate(SimKind::Burning, coord);
         }
     }
 

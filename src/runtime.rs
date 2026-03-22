@@ -115,7 +115,12 @@ impl ApplicationHandler for ClientRuntime {
                         let _ = menu.selected();
                     }
                     AppScreen::InGame { world, active_planet } => {
-                        let _ = (world.len(), active_planet.radius, self.camera.map(|c| c.position));
+                        let _ = (
+                            world.len(),
+                            world.active_chunks().len(cosmos_simulate::SimKind::Thermal),
+                            active_planet.radius,
+                            self.camera.map(|c| c.position),
+                        );
                     }
                     AppScreen::Settings | AppScreen::Exiting => {}
                 }

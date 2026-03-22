@@ -18,12 +18,26 @@ impl BodyRegistry {
     }
 
     #[must_use]
+    pub fn contains(&self, id: u64) -> bool {
+        self.bodies.contains_key(&id)
+    }
+
+    #[must_use]
     pub fn get(&self, id: u64) -> Option<&VoxelBody> {
         self.bodies.get(&id)
     }
 
     pub fn get_mut(&mut self, id: u64) -> Option<&mut VoxelBody> {
         self.bodies.get_mut(&id)
+    }
+
+    pub fn remove(&mut self, id: u64) -> Option<VoxelBody> {
+        self.bodies.remove(&id)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bodies.len()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&u64, &VoxelBody)> {
@@ -40,7 +54,11 @@ mod tests {
     fn insert_and_get_body() {
         let mut registry = BodyRegistry::new();
         registry.insert(VoxelBody::new(7));
+        assert!(registry.contains(7));
         assert!(registry.get(7).is_some());
+        assert_eq!(registry.len(), 1);
         assert_eq!(registry.iter().count(), 1);
+        assert!(registry.remove(7).is_some());
+        assert!(!registry.contains(7));
     }
 }

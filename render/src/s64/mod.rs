@@ -1,4 +1,4 @@
-use cosmos_core::coord::{CHUNK_VOLUME, LocalPos};
+use cosmos_core::coord::{LocalPos, CHUNK_VOLUME};
 use cosmos_core::voxel::MaterialId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

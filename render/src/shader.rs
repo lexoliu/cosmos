@@ -4,88 +4,139 @@ pub mod sources {
     pub mod common {
         #[must_use]
         pub fn types_wgsl() -> &'static str {
-            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/common/types.wgsl"))
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/shaders/common/types.wgsl"
+            ))
         }
 
         #[must_use]
         pub fn math_wgsl() -> &'static str {
-            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/common/math.wgsl"))
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/shaders/common/math.wgsl"
+            ))
         }
 
         #[must_use]
         pub fn color_wgsl() -> &'static str {
-            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/common/color.wgsl"))
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/shaders/common/color.wgsl"
+            ))
         }
 
         #[must_use]
         pub fn dda_wgsl() -> &'static str {
-            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/common/dda.wgsl"))
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/shaders/common/dda.wgsl"
+            ))
         }
 
         #[must_use]
         pub fn noise_wgsl() -> &'static str {
-            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/common/noise.wgsl"))
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/shaders/common/noise.wgsl"
+            ))
         }
     }
 
     #[must_use]
     pub fn raymarch_wgsl() -> &'static str {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/raymarch.wgsl"))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/raymarch.wgsl"
+        ))
     }
 
     #[must_use]
     pub fn shade_wgsl() -> &'static str {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/shade.wgsl"))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/shade.wgsl"
+        ))
     }
 
     #[must_use]
     pub fn shadow_wgsl() -> &'static str {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/shadow.wgsl"))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/shadow.wgsl"
+        ))
     }
 
     #[must_use]
     pub fn gi_wgsl() -> &'static str {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/gi.wgsl"))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/gi.wgsl"
+        ))
     }
 
     #[must_use]
     pub fn denoise_wgsl() -> &'static str {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/denoise.wgsl"))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/denoise.wgsl"
+        ))
     }
 
     #[must_use]
     pub fn reflect_wgsl() -> &'static str {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/reflect.wgsl"))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/reflect.wgsl"
+        ))
     }
 
     #[must_use]
     pub fn atmosphere_wgsl() -> &'static str {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/atmosphere.wgsl"))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/atmosphere.wgsl"
+        ))
     }
 
     #[must_use]
     pub fn water_wgsl() -> &'static str {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/water.wgsl"))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/water.wgsl"
+        ))
     }
 
     #[must_use]
     pub fn procedural_tex_wgsl() -> &'static str {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/procedural_tex.wgsl"))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/procedural_tex.wgsl"
+        ))
     }
 
     #[must_use]
     pub fn volumetric_wgsl() -> &'static str {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/volumetric.wgsl"))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/volumetric.wgsl"
+        ))
     }
 
     #[must_use]
     pub fn upscale_wgsl() -> &'static str {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/upscale.wgsl"))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/upscale.wgsl"
+        ))
     }
 
     #[must_use]
     pub fn composite_wgsl() -> &'static str {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/composite.wgsl"))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/composite.wgsl"
+        ))
     }
 }
 

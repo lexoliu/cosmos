@@ -1,0 +1,38 @@
+[[achievement]]
+id = "lumberjack"
+name = "Lumberjack"
+description = "Obtain the first wood block."
+hidden = false
+criteria = { event = "gather_wood", target = 1 }
+
+[[achievement]]
+id = "home_sweet_home"
+name = "Home Sweet Home"
+description = "Build the first enclosed shelter."
+parent = "lumberjack"
+hidden = false
+criteria = { event = "build_shelter", target = 1 }
+
+[[achievement]]
+id = "alchemist"
+name = "Alchemist"
+description = "Smelt the first metal ingot."
+parent = "home_sweet_home"
+hidden = false
+criteria = { event = "smelt_ingot", target = 1 }
+
+[[achievement]]
+id = "automation_pioneer"
+name = "Automation Pioneer"
+description = "Complete the first automated production line."
+parent = "alchemist"
+hidden = false
+criteria = { event = "automation_line", target = 1 }
+
+[[achievement]]
+id = "interstellar_traveler"
+name = "Interstellar Traveler"
+description = "Visit five different planets."
+parent = "automation_pioneer"
+hidden = false
+criteria = { event = "visit_planet", target = 5 }

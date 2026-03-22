@@ -87,6 +87,7 @@ tracing-subscriber.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 tokio.workspace = true
+gltf.workspace = true
 
 [dev-dependencies]
 cosmos-test-harness = { path = "test-harness" }

@@ -1,0 +1,17 @@
+[[recipe]]
+name = "iron_ingot"
+machine_material = 3
+inputs = [{ material = 2, count = 1 }]
+outputs = [{ material = 3, count = 1 }]
+duration_ticks = 200
+energy_per_tick = 0.0
+min_temperature = 1000
+
+[[recipe]]
+name = "steam_water"
+machine_material = 4
+inputs = [{ material = 4, count = 1 }]
+outputs = [{ material = 4, count = 1 }]
+duration_ticks = 60
+energy_per_tick = 5.0
+min_temperature = 373

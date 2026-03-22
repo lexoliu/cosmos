@@ -3,9 +3,9 @@ use cosmos_core::crop::{CropDef, CropRegistry, CropStageDef};
 use cosmos_core::recipe::{RecipeDef, RecipeRegistry, RecipeSlot};
 use cosmos_core::signal::{ActuatorKind, GateKind, SignalBehavior};
 use cosmos_industry::{
-    ChunkAgriData, CropState, ItemStack, LogisticsKind, LogisticsState, MachineState,
-    MachineStatus, MechanicalKind, MechanicalState, PowerNetwork, SignalNetworkState,
-    SignalVoxelState, SoilState,
+    ChunkAgriData, CropState, ItemStack, LogisticsKind, LogisticsState, MachineRegistry,
+    MachineState, MachineStatus, MechanicalKind, MechanicalState, PowerNetwork,
+    SignalNetworkState, SignalVoxelState, SoilState,
 };
 use smallvec::smallvec;
 
@@ -86,6 +86,13 @@ fn core_registries_and_signal_types_exist() {
         min_temperature: Some(1000),
     }]);
     assert_eq!(recipes.get(0).expect("recipe").name, "iron");
+
+    let machines = MachineRegistry::from_toml_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/assets/machines.toml"
+    )))
+    .expect("parse machines.toml");
+    assert_eq!(machines.get(0).expect("machine").name, "furnace");
 
     assert_eq!(
         SignalBehavior::Gate(GateKind::And),

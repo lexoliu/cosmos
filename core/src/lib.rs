@@ -1,3 +1,4 @@
+pub mod achievement;
 pub mod coord;
 pub mod crop;
 pub mod direction;

@@ -30,3 +30,17 @@ impl BodyRegistry {
         self.bodies.iter()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::BodyRegistry;
+    use crate::VoxelBody;
+
+    #[test]
+    fn insert_and_get_body() {
+        let mut registry = BodyRegistry::new();
+        registry.insert(VoxelBody::new(7));
+        assert!(registry.get(7).is_some());
+        assert_eq!(registry.iter().count(), 1);
+    }
+}

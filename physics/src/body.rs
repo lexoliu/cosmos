@@ -67,3 +67,25 @@ impl VoxelBody {
         self.chunks.insert(coord, chunk)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use cosmos_core::coord::ChunkCoord;
+    use cosmos_core::material::MaterialRegistry;
+    use cosmos_voxel::ChunkData;
+
+    use super::VoxelBody;
+
+    #[test]
+    fn recompute_mass_properties_updates_cached_mass() {
+        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/materials.toml")))
+            .expect("parse materials");
+        let mut body = VoxelBody::new(1);
+        let mut chunk = ChunkData::new(ChunkCoord { x: 0, y: 0, z: 0 });
+        chunk.material[0] = 1;
+        body.insert_chunk(ChunkCoord { x: 0, y: 0, z: 0 }, chunk);
+        let props = body.recompute_mass_properties(&materials);
+        assert!(props.mass > 0.0);
+        assert!(body.mass > 0.0);
+    }
+}

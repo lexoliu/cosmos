@@ -100,3 +100,31 @@ impl ActiveChunks {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use cosmos_core::coord::ChunkCoord;
+
+    use super::{ActiveChunks, SimKind};
+
+    #[test]
+    fn activate_and_deactivate_chunks() {
+        let mut active = ActiveChunks::new();
+        let coord = ChunkCoord { x: 1, y: 2, z: 3 };
+        active.activate(SimKind::Thermal, coord);
+        assert!(active.is_active(SimKind::Thermal, coord));
+        assert_eq!(active.len(SimKind::Thermal), 1);
+        active.deactivate(SimKind::Thermal, coord);
+        assert!(!active.is_active(SimKind::Thermal, coord));
+    }
+
+    #[test]
+    fn neighbor_activation_marks_six_faces() {
+        let mut active = ActiveChunks::new();
+        let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+        active.activate_neighbors_6(SimKind::Fluid, coord);
+        assert_eq!(active.len(SimKind::Fluid), 6);
+        assert!(active.is_active(SimKind::Fluid, ChunkCoord { x: 1, y: 0, z: 0 }));
+        assert!(active.is_active(SimKind::Fluid, ChunkCoord { x: -1, y: 0, z: 0 }));
+    }
+}

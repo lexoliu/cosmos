@@ -47,3 +47,15 @@ impl ClientEndpoint {
         route
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{StreamChannel, StreamRoute};
+
+    #[test]
+    fn route_passthrough_is_stable() {
+        let route = StreamRoute::for_channel(StreamChannel::ChunkData);
+        assert_eq!(route.stream_index, 1);
+        assert_eq!(route.channel, StreamChannel::ChunkData);
+    }
+}

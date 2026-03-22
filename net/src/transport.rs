@@ -51,3 +51,22 @@ impl StreamRoute {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{StreamChannel, StreamClass, StreamRoute};
+
+    #[test]
+    fn stream_classes_match_expected_channels() {
+        assert_eq!(StreamChannel::Chat.class(), StreamClass::ReliableOrdered);
+        assert_eq!(StreamChannel::ChunkData.class(), StreamClass::ReliableUnordered);
+        assert_eq!(StreamChannel::Voice.class(), StreamClass::Unreliable);
+    }
+
+    #[test]
+    fn route_uses_channel_stream_index() {
+        let route = StreamRoute::for_channel(StreamChannel::Scripts);
+        assert_eq!(route.stream_index, 0);
+        assert_eq!(route.channel, StreamChannel::Scripts);
+    }
+}

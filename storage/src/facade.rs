@@ -53,6 +53,7 @@ mod tests {
 
     use crate::facade::{StorageCommand, StorageFacade};
     use crate::record::{ChatRecord, ChunkRecord, ScriptRecord};
+    use crate::worker::{StorageBatchPolicy, StorageWorker};
 
     #[tokio::test]
     async fn enqueue_commands_reach_channel() {
@@ -107,5 +108,18 @@ mod tests {
             StorageCommand::AppendChat(record) => assert_eq!(record, chat),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn worker_exposes_policy_and_receives_commands() {
+        let (tx, rx) = mpsc::channel(1);
+        let policy = StorageBatchPolicy::default();
+        let mut worker = StorageWorker::new(rx, policy);
+        assert_eq!(worker.policy(), policy);
+
+        tx.send(StorageCommand::WriteEvent(vec![7]))
+            .await
+            .expect("send command");
+        assert_eq!(worker.recv().await, Some(StorageCommand::WriteEvent(vec![7])));
     }
 }

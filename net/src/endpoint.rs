@@ -1,0 +1,49 @@
+use std::net::SocketAddr;
+
+use anyhow::Context;
+use rcgen::generate_simple_self_signed;
+
+use crate::transport::StreamRoute;
+
+#[derive(Debug)]
+pub struct ServerEndpoint {
+    pub bind_addr: SocketAddr,
+    pub endpoint: quinn::Endpoint,
+}
+
+#[derive(Debug)]
+pub struct ClientEndpoint {
+    pub local_addr: SocketAddr,
+    pub endpoint: quinn::Endpoint,
+}
+
+impl ServerEndpoint {
+    pub fn bind(bind_addr: SocketAddr) -> anyhow::Result<Self> {
+        let certified = generate_simple_self_signed(vec!["localhost".to_owned()])
+            .context("generate self-signed cert")?;
+        let server_config = quinn::ServerConfig::with_single_cert(
+            vec![certified.cert.der().clone()],
+            certified.signing_key.into(),
+        )
+        .context("build quinn server config")?;
+        let endpoint = quinn::Endpoint::server(server_config, bind_addr)?;
+        Ok(Self { bind_addr, endpoint })
+    }
+
+    #[must_use]
+    pub fn route_for(&self, route: StreamRoute) -> StreamRoute {
+        route
+    }
+}
+
+impl ClientEndpoint {
+    pub fn bind(local_addr: SocketAddr) -> anyhow::Result<Self> {
+        let endpoint = quinn::Endpoint::client(local_addr)?;
+        Ok(Self { local_addr, endpoint })
+    }
+
+    #[must_use]
+    pub fn route_for(&self, route: StreamRoute) -> StreamRoute {
+        route
+    }
+}

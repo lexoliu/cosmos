@@ -890,10 +890,12 @@ dependencies = [
 name = "cosmos-storage"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bitcode",
  "cosmos-core",
  "cosmos-voxel",
  "redb",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "zstd",

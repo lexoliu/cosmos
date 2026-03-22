@@ -1,6 +1,27 @@
 use bitcode::{Decode, Encode};
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 
+pub const CHUNK_KEY_LEN: usize = 12;
+
+#[must_use]
+pub fn chunk_coord_key(coord: ChunkCoord) -> [u8; CHUNK_KEY_LEN] {
+    let mut key = [0u8; CHUNK_KEY_LEN];
+    key[0..4].copy_from_slice(&coord.x.to_be_bytes());
+    key[4..8].copy_from_slice(&coord.y.to_be_bytes());
+    key[8..12].copy_from_slice(&coord.z.to_be_bytes());
+    key
+}
+
+#[must_use]
+pub fn world_pos_key(pos: WorldPos) -> [u8; CHUNK_KEY_LEN] {
+    let (chunk, local) = pos.to_chunk_and_local();
+    let mut key = chunk_coord_key(chunk);
+    key[9] = local.x;
+    key[10] = local.y;
+    key[11] = local.z;
+    key
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ChunkRecord {
     pub coord: ChunkCoord,
@@ -27,9 +48,9 @@ pub struct ScriptKey {
 
 #[cfg(test)]
 mod tests {
-    use cosmos_core::coord::ChunkCoord;
+    use cosmos_core::coord::{ChunkCoord, WorldPos};
 
-    use super::{ChatRecord, ChunkRecord, ScriptKey, ScriptRecord};
+    use super::{chunk_coord_key, world_pos_key, ChatRecord, ChunkRecord, ScriptKey, ScriptRecord, CHUNK_KEY_LEN};
 
     #[test]
     fn records_round_trip_with_bitcode() {
@@ -47,7 +68,7 @@ mod tests {
             content: "hello".to_owned(),
         };
         let key = ScriptKey {
-            pos: cosmos_core::coord::WorldPos { x: 4, y: 5, z: 6 },
+            pos: WorldPos { x: 4, y: 5, z: 6 },
         };
 
         let chunk_bytes = bitcode::encode(&chunk);
@@ -59,5 +80,11 @@ mod tests {
         assert_eq!(bitcode::decode::<ScriptRecord>(&script_bytes).expect("decode script"), script);
         assert_eq!(bitcode::decode::<ChatRecord>(&chat_bytes).expect("decode chat"), chat);
         assert_eq!(bitcode::decode::<ScriptKey>(&key_bytes).expect("decode key"), key);
+    }
+
+    #[test]
+    fn coordinate_keys_have_stable_width() {
+        assert_eq!(chunk_coord_key(ChunkCoord { x: 1, y: 2, z: 3 }).len(), CHUNK_KEY_LEN);
+        assert_eq!(world_pos_key(WorldPos { x: 4, y: 5, z: 6 }).len(), CHUNK_KEY_LEN);
     }
 }

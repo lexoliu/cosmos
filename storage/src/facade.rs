@@ -49,11 +49,12 @@ impl StorageFacade {
 
 #[cfg(test)]
 mod tests {
+    use tempfile::tempdir;
     use tokio::sync::mpsc;
 
     use crate::facade::{StorageCommand, StorageFacade};
     use crate::record::{ChatRecord, ChunkRecord, ScriptRecord};
-    use crate::worker::{StorageBatchPolicy, StorageWorker};
+    use crate::worker::{StorageBatchPolicy, StorageDatabase, StorageWorker};
 
     #[tokio::test]
     async fn enqueue_commands_reach_channel() {
@@ -114,7 +115,9 @@ mod tests {
     async fn worker_exposes_policy_and_receives_commands() {
         let (tx, rx) = mpsc::channel(1);
         let policy = StorageBatchPolicy::default();
-        let mut worker = StorageWorker::new(rx, policy);
+        let dir = tempdir().expect("tempdir");
+        let db = StorageDatabase::open(dir.path().join("storage.redb")).expect("open db");
+        let mut worker = StorageWorker::new(rx, policy, db);
         assert_eq!(worker.policy(), policy);
 
         tx.send(StorageCommand::WriteEvent(vec![7]))

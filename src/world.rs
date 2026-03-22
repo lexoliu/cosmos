@@ -77,3 +77,41 @@ impl GameWorld {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use cosmos_planet::PlanetRegistry;
+
+    use super::GameWorld;
+
+    #[test]
+    fn prewarm_populates_spawn_region() {
+        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/planets.toml")))
+            .expect("parse planets");
+        let planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = GameWorld::new(registry);
+        world.prewarm_spawn_area(&planet, 1);
+        assert_eq!(world.len(), 27);
+    }
+
+    #[test]
+    fn lazy_voxel_query_is_stable_across_bootstraps() {
+        let registry_a = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/planets.toml")))
+            .expect("parse planets");
+        let registry_b = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/planets.toml")))
+            .expect("parse planets");
+        let planet_a = registry_a.get_by_name("start").expect("start planet").clone();
+        let planet_b = registry_b.get_by_name("start").expect("start planet").clone();
+        let spawn_a = planet_a.spawn_point.expect("spawn");
+        let spawn_b = planet_b.spawn_point.expect("spawn");
+
+        let mut world_a = GameWorld::new(registry_a);
+        let mut world_b = GameWorld::new(registry_b);
+        world_a.prewarm_spawn_area(&planet_a, 1);
+        world_b.prewarm_spawn_area(&planet_b, 1);
+
+        let voxel_a = world_a.get_voxel_lazy(spawn_a);
+        let voxel_b = world_b.get_voxel_lazy(spawn_b);
+        assert_eq!(voxel_a, voxel_b);
+    }
+}

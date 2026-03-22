@@ -12,11 +12,18 @@ impl ScriptValidator {
     pub fn new() -> anyhow::Result<Self> {
         let mut config = wasmtime::Config::new();
         config.consume_fuel(true);
+        config.epoch_interruption(true);
         let engine = wasmtime::Engine::new(&config).map_err(|error| anyhow!("create wasmtime engine: {error}"))?;
         Ok(Self { engine })
     }
 
     pub fn validate_module(&self, module: &ScriptModule, quota: ScriptQuota) -> anyhow::Result<wasmtime::Module> {
+        if quota.fuel_per_tick == 0 {
+            bail!("script quota must provide positive fuel_per_tick");
+        }
+        if quota.max_table_elements == 0 {
+            bail!("script quota must provide positive table capacity");
+        }
         if module.wasm_bytes.len() > quota.max_memory_bytes {
             bail!("wasm module exceeds max configured size");
         }

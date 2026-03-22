@@ -47,6 +47,25 @@ pub enum ClientPacket {
     },
 }
 
+impl ClientPacket {
+    #[must_use]
+    pub const fn hello(session: SessionId, protocol: u32) -> Self {
+        Self::Hello { session, protocol }
+    }
+
+    #[must_use]
+    pub const fn ping(at: Tick) -> Self {
+        Self::Ping { at }
+    }
+
+    #[must_use]
+    pub fn chat(content: impl Into<String>) -> Self {
+        Self::ChatSend {
+            content: content.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerPacket {
     Welcome {
@@ -100,4 +119,44 @@ pub enum ServerPacket {
     Error {
         message: String,
     },
+}
+
+impl ServerPacket {
+    #[must_use]
+    pub const fn welcome(protocol: u32) -> Self {
+        Self::Welcome { protocol }
+    }
+
+    #[must_use]
+    pub const fn pong(at: Tick) -> Self {
+        Self::Pong { at }
+    }
+
+    #[must_use]
+    pub fn chat_broadcast(sender_name: impl Into<String>, content: impl Into<String>) -> Self {
+        Self::ChatBroadcast {
+            sender_name: sender_name.into(),
+            content: content.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn error(message: impl Into<String>) -> Self {
+        Self::Error {
+            message: message.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{ClientPacket, ServerPacket, SessionId, Tick};
+
+    #[test]
+    fn packet_constructors_build_expected_variants() {
+        assert!(matches!(ClientPacket::hello(SessionId(1), 2), ClientPacket::Hello { .. }));
+        assert!(matches!(ClientPacket::ping(Tick(5)), ClientPacket::Ping { .. }));
+        assert!(matches!(ServerPacket::welcome(7), ServerPacket::Welcome { .. }));
+        assert!(matches!(ServerPacket::pong(Tick(8)), ServerPacket::Pong { .. }));
+    }
 }

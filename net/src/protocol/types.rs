@@ -33,10 +33,31 @@ pub struct Vec3Wire {
     pub z: f32,
 }
 
+impl Vec3Wire {
+    #[must_use]
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkDataPacket {
     pub coord: ChunkCoord,
     pub compressed_bytes: Vec<u8>,
+}
+
+impl ChunkDataPacket {
+    #[must_use]
+    pub fn from_uncompressed(coord: ChunkCoord, bytes: &[u8]) -> Self {
+        Self {
+            coord,
+            compressed_bytes: lz4_flex::compress_prepend_size(bytes),
+        }
+    }
+
+    pub fn decompress(&self) -> Result<Vec<u8>, lz4_flex::block::DecompressError> {
+        lz4_flex::decompress_size_prepended(&self.compressed_bytes)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

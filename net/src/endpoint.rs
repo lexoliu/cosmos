@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use anyhow::Context;
 use rcgen::generate_simple_self_signed;
 
-use crate::transport::StreamRoute;
+use crate::transport::{StreamChannel, StreamRoute};
 
 #[derive(Debug)]
 pub struct ServerEndpoint {
@@ -34,6 +34,11 @@ impl ServerEndpoint {
     pub fn route_for(&self, route: StreamRoute) -> StreamRoute {
         route
     }
+
+    #[must_use]
+    pub fn route_for_channel(&self, channel: StreamChannel) -> StreamRoute {
+        StreamRoute::for_channel(channel)
+    }
 }
 
 impl ClientEndpoint {
@@ -46,6 +51,11 @@ impl ClientEndpoint {
     pub fn route_for(&self, route: StreamRoute) -> StreamRoute {
         route
     }
+
+    #[must_use]
+    pub fn route_for_channel(&self, channel: StreamChannel) -> StreamRoute {
+        StreamRoute::for_channel(channel)
+    }
 }
 
 #[cfg(test)]
@@ -57,5 +67,12 @@ mod tests {
         let route = StreamRoute::for_channel(StreamChannel::ChunkData);
         assert_eq!(route.stream_index, 1);
         assert_eq!(route.channel, StreamChannel::ChunkData);
+    }
+
+    #[test]
+    fn route_helper_matches_channel_mapping() {
+        let route = StreamRoute::for_channel(StreamChannel::Voice);
+        assert_eq!(route.stream_index, 2);
+        assert_eq!(route.channel, StreamChannel::Voice);
     }
 }

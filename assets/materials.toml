@@ -1,0 +1,22 @@
+[materials.stone]
+density = 2.5
+phase_at_293k = "Solid"
+melting_point = 1500.0
+boiling_point = 3000.0
+ignition_point = 0.0
+thermal_conductivity = 1.0
+specific_heat = 1.0
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0
+hardness = 1.0
+tensile_strength = 1.0
+compressive_strength = 1.0
+slide_angle = 45.0
+sound_absorption = [0.1, 0.1, 0.1]
+sound_speed = 3000.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.5, 0.5, 0.5], roughness = 1.0, metallic = 0.0, emission = 0.0, ior = 1.0, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }

@@ -5,7 +5,7 @@ pub mod protocol;
 pub mod scheduler;
 pub mod transport;
 
-pub use actor::{ChunkActor, ChunkMailbox, ChunkMessage, SimKind};
+pub use actor::{ChunkActor, ChunkMailbox, ChunkMessage, MailboxDrain, SimKind};
 pub use endpoint::{ClientEndpoint, EndpointError, ServerEndpoint};
 pub use prediction::{PredictedInput, PredictedState, PredictionHistory};
 pub use protocol::{
@@ -13,5 +13,7 @@ pub use protocol::{
     RoutedPacket, ScriptData, ScriptId, ServerPacket, SessionId, SubscribeRegion, Tick,
     Vec3Wire, VoxelChange,
 };
-pub use scheduler::{LocalScheduler, SchedulerConfig};
+pub use scheduler::{
+    ActorTask, CheckerboardBatch, ChunkColor, LocalScheduler, SchedulerConfig, TickReport,
+};
 pub use transport::{StreamChannel, StreamClass, StreamRoute};

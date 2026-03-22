@@ -1,41 +1,81 @@
+use flume::{Receiver, Sender};
 use smallvec::SmallVec;
 use tokio::sync::oneshot;
 
-use cosmos_core::coord::ChunkCoord;
+use cosmos_core::coord::{ChunkCoord, LocalPos};
+use cosmos_core::voxel::MaterialId;
+pub use cosmos_simulate::SimKind;
 use cosmos_voxel::ChunkData;
 
 use crate::Tick;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SimKind {
-    Thermal,
-    Fluid,
-    Granular,
-    Burning,
-    Weather,
-}
 
 #[derive(Debug)]
 pub enum ChunkMessage {
     FluidFlow,
     HeatTransfer,
     QueryVoxel {
-        respond_to: oneshot::Sender<Option<u16>>,
+        local_pos: LocalPos,
+        respond_to: oneshot::Sender<MaterialId>,
     },
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MailboxDrain {
+    pub drained_messages: usize,
+    pub activated_systems: usize,
+    pub fulfilled_queries: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct ChunkMailbox {
-    pub queued_messages: Vec<ChunkMessage>,
+    sender: Sender<ChunkMessage>,
+    receiver: Receiver<ChunkMessage>,
+}
+
+impl Default for ChunkMailbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChunkMailbox {
+    #[must_use]
+    pub fn new() -> Self {
+        let (sender, receiver) = flume::unbounded();
+        Self { sender, receiver }
+    }
+
+    #[must_use]
+    pub fn sender(&self) -> Sender<ChunkMessage> {
+        self.sender.clone()
+    }
+
+    pub fn push(&self, message: ChunkMessage) -> Result<(), flume::SendError<ChunkMessage>> {
+        self.sender.send(message)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.receiver.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.receiver.is_empty()
+    }
+
+    fn drain(&self) -> SmallVec<[ChunkMessage; 4]> {
+        self.receiver.try_iter().collect()
+    }
 }
 
 #[derive(Debug)]
 pub struct ChunkActor {
-    pub coord: ChunkCoord,
-    pub data: ChunkData,
-    pub active_systems: SmallVec<[SimKind; 4]>,
-    pub mailbox: ChunkMailbox,
-    pub last_tick: Option<Tick>,
+    coord: ChunkCoord,
+    data: ChunkData,
+    active_systems: SmallVec<[SimKind; 4]>,
+    mailbox: ChunkMailbox,
+    last_tick: Option<Tick>,
 }
 
 impl ChunkActor {
@@ -48,5 +88,162 @@ impl ChunkActor {
             mailbox: ChunkMailbox::default(),
             last_tick: None,
         }
+    }
+
+    #[must_use]
+    pub fn coord(&self) -> ChunkCoord {
+        self.coord
+    }
+
+    #[must_use]
+    pub fn data(&self) -> &ChunkData {
+        &self.data
+    }
+
+    #[must_use]
+    pub fn data_mut(&mut self) -> &mut ChunkData {
+        &mut self.data
+    }
+
+    #[must_use]
+    pub fn active_systems(&self) -> &[SimKind] {
+        &self.active_systems
+    }
+
+    #[must_use]
+    pub fn has_pending_messages(&self) -> bool {
+        !self.mailbox.is_empty()
+    }
+
+    #[must_use]
+    pub fn mailbox_len(&self) -> usize {
+        self.mailbox.len()
+    }
+
+    #[must_use]
+    pub fn workload_units(&self) -> usize {
+        self.active_systems.len().max(1) + self.mailbox.len()
+    }
+
+    pub fn activate_system(&mut self, kind: SimKind) {
+        if !self.active_systems.contains(&kind) {
+            self.active_systems.push(kind);
+        }
+    }
+
+    pub fn deactivate_system(&mut self, kind: SimKind) {
+        if let Some(index) = self.active_systems.iter().position(|active| *active == kind) {
+            self.active_systems.swap_remove(index);
+        }
+    }
+
+    #[must_use]
+    pub fn mailbox(&self) -> &ChunkMailbox {
+        &self.mailbox
+    }
+
+    pub fn queue_message(&self, message: ChunkMessage) -> Result<(), flume::SendError<ChunkMessage>> {
+        self.mailbox.push(message)
+    }
+
+    pub fn drain_mailbox(&mut self) -> MailboxDrain {
+        let mut drain = MailboxDrain::default();
+        for message in self.mailbox.drain() {
+            drain.drained_messages += 1;
+            match message {
+                ChunkMessage::FluidFlow => {
+                    let before = self.active_systems.len();
+                    self.activate_system(SimKind::Fluid);
+                    if self.active_systems.len() != before {
+                        drain.activated_systems += 1;
+                    }
+                }
+                ChunkMessage::HeatTransfer => {
+                    let before = self.active_systems.len();
+                    self.activate_system(SimKind::Thermal);
+                    if self.active_systems.len() != before {
+                        drain.activated_systems += 1;
+                    }
+                }
+                ChunkMessage::QueryVoxel {
+                    local_pos,
+                    respond_to,
+                } => {
+                    let _ = respond_to.send(self.data.get(local_pos).material);
+                    drain.fulfilled_queries += 1;
+                }
+            }
+        }
+        drain
+    }
+
+    #[must_use]
+    pub fn last_tick(&self) -> Option<Tick> {
+        self.last_tick
+    }
+
+    pub fn mark_tick(&mut self, tick: Tick) {
+        self.last_tick = Some(tick);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cosmos_core::coord::{ChunkCoord, LocalPos};
+    use cosmos_core::voxel::Voxel;
+    use cosmos_voxel::ChunkData;
+
+    use super::{ChunkActor, ChunkMailbox, ChunkMessage};
+    use crate::Tick;
+
+    #[test]
+    fn mailbox_uses_flume_queue() {
+        let mailbox = ChunkMailbox::new();
+        mailbox.push(ChunkMessage::FluidFlow).expect("queue fluid flow");
+        mailbox
+            .push(ChunkMessage::HeatTransfer)
+            .expect("queue heat transfer");
+        assert_eq!(mailbox.len(), 2);
+        assert!(!mailbox.is_empty());
+    }
+
+    #[test]
+    fn actor_mailbox_activates_systems_and_answers_queries() {
+        let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+        let mut chunk = ChunkData::new(coord);
+        let local = LocalPos::new(1, 2, 3);
+        let _ = chunk.set(
+            local,
+            Voxel {
+                material: 9,
+                ..Voxel::VACUUM
+            },
+        );
+        let mut actor = ChunkActor::new(coord, chunk);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        actor
+            .queue_message(ChunkMessage::HeatTransfer)
+            .expect("queue heat transfer");
+        actor
+            .queue_message(ChunkMessage::QueryVoxel {
+                local_pos: local,
+                respond_to: tx,
+            })
+            .expect("queue voxel query");
+
+        let drain = actor.drain_mailbox();
+        assert_eq!(drain.drained_messages, 2);
+        assert_eq!(drain.activated_systems, 1);
+        assert_eq!(drain.fulfilled_queries, 1);
+        assert!(actor.active_systems().contains(&cosmos_simulate::SimKind::Thermal));
+        assert_eq!(rx.try_recv().expect("query response available"), 9);
+    }
+
+    #[test]
+    fn actor_marks_last_tick() {
+        let coord = ChunkCoord { x: 1, y: 0, z: 0 };
+        let mut actor = ChunkActor::new(coord, ChunkData::new(coord));
+        actor.mark_tick(Tick(9));
+        assert_eq!(actor.last_tick(), Some(Tick(9)));
     }
 }

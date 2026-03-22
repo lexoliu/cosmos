@@ -2,6 +2,7 @@ use wgpu::{Backends, DeviceDescriptor, InstanceDescriptor, Limits, PowerPreferen
 
 use crate::context::{RenderContext, SurfaceConfig};
 use crate::error::RenderError;
+use crate::platform::PlatformCapabilities;
 use crate::present::ComputePresenter;
 
 #[derive(Debug)]
@@ -13,6 +14,7 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
     pub surface_config: wgpu::SurfaceConfiguration,
     pub render_ctx: RenderContext,
+    pub capabilities: PlatformCapabilities,
     pub presenter: ComputePresenter,
 }
 
@@ -43,11 +45,12 @@ impl GpuContext {
         let capabilities = surface.get_capabilities(&adapter);
         let size = window.inner_size();
         let render_ctx = RenderContext::from_capabilities(size.width.max(1), size.height.max(1), &capabilities)?;
+        let requested_features = wgpu::Features::empty();
 
         let (device, queue) = adapter
             .request_device(&DeviceDescriptor {
                 label: Some("cosmos device"),
-                required_features: wgpu::Features::empty(),
+                required_features: requested_features,
                 required_limits: Limits::default(),
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::Performance,
@@ -55,6 +58,8 @@ impl GpuContext {
             })
             .await
             .expect("request_device failed");
+
+        let detected_capabilities = PlatformCapabilities::detect(&adapter, device.features());
 
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -83,6 +88,7 @@ impl GpuContext {
             queue,
             surface_config,
             render_ctx,
+            capabilities: detected_capabilities,
             presenter,
         };
 

@@ -6,6 +6,7 @@ pub mod error;
 pub mod frame;
 pub mod gpu;
 pub mod pipeline;
+pub mod platform;
 pub mod present;
 pub mod quality;
 pub mod s64;
@@ -18,6 +19,10 @@ pub use gpu::GpuContext;
 pub use pipeline::{
     ALL_COMPUTE_PIPELINES, ComputePassScale, ComputePipelineDesc, ComputeShaderKind,
     PHASE_FIVE_PIPELINES, PHASE_ONE_PIPELINES,
+};
+pub use platform::{
+    BufferUploadPath, DenoiserBackend, FrameInterpolationBackend, InferenceBackend,
+    PlatformCapabilities, RayTracingBackend, UpscalerBackend,
 };
 pub use present::ComputePresenter;
 pub use quality::{DynamicResolutionController, QualityPreset, RenderScale};

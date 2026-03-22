@@ -10,8 +10,8 @@ pub use endpoint::{ClientEndpoint, EndpointError, ServerEndpoint};
 pub use prediction::{PredictedInput, PredictedState, PredictionHistory};
 pub use protocol::{
     ChunkDataPacket, ChunkSnapshotField, ClientPacket, PacketKind, PlayerId, ProtocolError,
-    RoutedPacket, ScriptData, ScriptId, ServerPacket, SessionId, SubscribeRegion, Tick,
-    Vec3Wire, VoxelChange,
+    RoutedPacket, ScriptData, ScriptId, ServerPacket, SessionId, SubscribeRegion, Tick, Vec3Wire,
+    VoxelChange,
 };
 pub use scheduler::{
     ActorTask, CheckerboardBatch, ChunkColor, LocalScheduler, SchedulerConfig, TickReport,

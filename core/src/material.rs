@@ -28,7 +28,6 @@ pub struct OpticalProps {
     pub _padding: f32,
 }
 
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaterialDef {
     pub density: f32,
@@ -78,10 +77,7 @@ impl MaterialRegistry {
         let mut ordered = parsed.materials.into_iter().collect::<Vec<_>>();
         ordered.sort_by(|a, b| a.1.id.cmp(&b.1.id));
 
-        let max_id = ordered
-            .last()
-            .map(|(_, entry)| entry.id)
-            .unwrap_or(0);
+        let max_id = ordered.last().map(|(_, entry)| entry.id).unwrap_or(0);
         let expected_count = usize::from(max_id);
         assert_eq!(
             ordered.len(),
@@ -109,7 +105,9 @@ impl MaterialRegistry {
         let materials = materials
             .into_iter()
             .enumerate()
-            .map(|(id, def)| def.unwrap_or_else(|| panic!("missing material definition for id {id}")))
+            .map(|(id, def)| {
+                def.unwrap_or_else(|| panic!("missing material definition for id {id}"))
+            })
             .collect();
 
         Ok(Self { materials, by_name })

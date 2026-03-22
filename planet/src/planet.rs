@@ -65,7 +65,9 @@ impl PlanetRegistry {
 
     #[must_use]
     pub fn get_by_name(&self, name: &str) -> Option<&PlanetDef> {
-        self.by_name.get(name).and_then(|&index| self.planets.get(index))
+        self.by_name
+            .get(name)
+            .and_then(|&index| self.planets.get(index))
     }
 
     #[must_use]
@@ -80,8 +82,11 @@ mod tests {
 
     #[test]
     fn loads_start_planet_from_assets() {
-        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/planets.toml")))
-            .expect("parse planets.toml");
+        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/planets.toml"
+        )))
+        .expect("parse planets.toml");
         let start = registry.get_by_name("start").expect("start planet");
         assert_eq!(start.radius, 256);
         assert!(start.has_atmosphere);

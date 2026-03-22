@@ -82,7 +82,11 @@ pub fn point_mass_inertia(mass: f64, offset: DVec3) -> DMat3 {
 fn voxel_center(chunk: &ChunkData, index: usize) -> DVec3 {
     let local = LocalPos::from_index(index);
     let world = chunk.coord().to_world_pos(local);
-    DVec3::new(world.x as f64 + 0.5, world.y as f64 + 0.5, world.z as f64 + 0.5)
+    DVec3::new(
+        world.x as f64 + 0.5,
+        world.y as f64 + 0.5,
+        world.z as f64 + 0.5,
+    )
 }
 
 #[cfg(test)]
@@ -95,8 +99,11 @@ mod tests {
 
     #[test]
     fn vacuum_chunk_has_zero_mass() {
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/materials.toml")))
-            .expect("parse materials");
+        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/materials.toml"
+        )))
+        .expect("parse materials");
         let chunk = ChunkData::new(ChunkCoord { x: 0, y: 0, z: 0 });
         let props = accumulate_chunk_mass(&chunk, &materials);
         assert_eq!(props.mass, 0.0);
@@ -104,8 +111,11 @@ mod tests {
 
     #[test]
     fn occupied_chunk_has_symmetric_inertia_tensor() {
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/materials.toml")))
-            .expect("parse materials");
+        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/materials.toml"
+        )))
+        .expect("parse materials");
         let mut chunk = ChunkData::new(ChunkCoord { x: 0, y: 0, z: 0 });
         chunk.material[0] = 1;
         chunk.material[1] = 1;

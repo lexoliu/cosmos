@@ -104,7 +104,10 @@ mod tests {
 
     #[test]
     fn capability_enums_are_comparable() {
-        assert_eq!(BufferUploadPath::StagingWriteBuffer, BufferUploadPath::StagingWriteBuffer);
+        assert_eq!(
+            BufferUploadPath::StagingWriteBuffer,
+            BufferUploadPath::StagingWriteBuffer
+        );
         assert_eq!(RayTracingBackend::S64Compute, RayTracingBackend::S64Compute);
     }
 

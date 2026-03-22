@@ -6,7 +6,7 @@ use cosmos_core::coord::{ChunkCoord, LocalPos};
 use cosmos_core::material::MaterialRegistry;
 use cosmos_voxel::ChunkData;
 
-use crate::mass::{accumulate_chunk_mass, MassProperties};
+use crate::mass::{MassProperties, accumulate_chunk_mass};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PhysicsStep {
@@ -175,14 +175,18 @@ impl VoxelBody {
     fn occupied_voxel_positions(&self) -> impl Iterator<Item = DVec3> + '_ {
         let body_position = self.position;
         self.chunks.iter().flat_map(move |(coord, chunk)| {
-            chunk.material.iter().enumerate().filter_map(move |(index, material)| {
-                if *material == 0 {
-                    return None;
-                }
-                let local = LocalPos::from_index(index);
-                let world = coord.to_world_pos(local);
-                Some(body_position + DVec3::new(world.x as f64, world.y as f64, world.z as f64))
-            })
+            chunk
+                .material
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, material)| {
+                    if *material == 0 {
+                        return None;
+                    }
+                    let local = LocalPos::from_index(index);
+                    let world = coord.to_world_pos(local);
+                    Some(body_position + DVec3::new(world.x as f64, world.y as f64, world.z as f64))
+                })
         })
     }
 }
@@ -196,11 +200,44 @@ fn aabb_overlap(a: BodyAabb, b: BodyAabb) -> Option<(DVec3, f64)> {
     }
 
     let (axis, depth) = if overlap_x <= overlap_y && overlap_x <= overlap_z {
-        (DVec3::new(if a.center().x <= b.center().x { -1.0 } else { 1.0 }, 0.0, 0.0), overlap_x)
+        (
+            DVec3::new(
+                if a.center().x <= b.center().x {
+                    -1.0
+                } else {
+                    1.0
+                },
+                0.0,
+                0.0,
+            ),
+            overlap_x,
+        )
     } else if overlap_y <= overlap_z {
-        (DVec3::new(0.0, if a.center().y <= b.center().y { -1.0 } else { 1.0 }, 0.0), overlap_y)
+        (
+            DVec3::new(
+                0.0,
+                if a.center().y <= b.center().y {
+                    -1.0
+                } else {
+                    1.0
+                },
+                0.0,
+            ),
+            overlap_y,
+        )
     } else {
-        (DVec3::new(0.0, 0.0, if a.center().z <= b.center().z { -1.0 } else { 1.0 }), overlap_z)
+        (
+            DVec3::new(
+                0.0,
+                0.0,
+                if a.center().z <= b.center().z {
+                    -1.0
+                } else {
+                    1.0
+                },
+            ),
+            overlap_z,
+        )
     };
     Some((axis, depth))
 }
@@ -213,12 +250,36 @@ impl BodyAabb {
 
 fn neighbors_6(coord: ChunkCoord) -> [ChunkCoord; 6] {
     [
-        ChunkCoord { x: coord.x + 1, y: coord.y, z: coord.z },
-        ChunkCoord { x: coord.x - 1, y: coord.y, z: coord.z },
-        ChunkCoord { x: coord.x, y: coord.y + 1, z: coord.z },
-        ChunkCoord { x: coord.x, y: coord.y - 1, z: coord.z },
-        ChunkCoord { x: coord.x, y: coord.y, z: coord.z + 1 },
-        ChunkCoord { x: coord.x, y: coord.y, z: coord.z - 1 },
+        ChunkCoord {
+            x: coord.x + 1,
+            y: coord.y,
+            z: coord.z,
+        },
+        ChunkCoord {
+            x: coord.x - 1,
+            y: coord.y,
+            z: coord.z,
+        },
+        ChunkCoord {
+            x: coord.x,
+            y: coord.y + 1,
+            z: coord.z,
+        },
+        ChunkCoord {
+            x: coord.x,
+            y: coord.y - 1,
+            z: coord.z,
+        },
+        ChunkCoord {
+            x: coord.x,
+            y: coord.y,
+            z: coord.z + 1,
+        },
+        ChunkCoord {
+            x: coord.x,
+            y: coord.y,
+            z: coord.z - 1,
+        },
     ]
 }
 
@@ -234,8 +295,11 @@ mod tests {
 
     #[test]
     fn recompute_mass_properties_updates_cached_mass() {
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/materials.toml")))
-            .expect("parse materials");
+        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/materials.toml"
+        )))
+        .expect("parse materials");
         let mut body = VoxelBody::new(1);
         let mut chunk = ChunkData::new(ChunkCoord { x: 0, y: 0, z: 0 });
         chunk.material[0] = 1;
@@ -259,8 +323,14 @@ mod tests {
     #[test]
     fn fracture_components_split_disconnected_chunks() {
         let mut body = VoxelBody::new(1);
-        body.insert_chunk(ChunkCoord { x: 0, y: 0, z: 0 }, ChunkData::new(ChunkCoord { x: 0, y: 0, z: 0 }));
-        body.insert_chunk(ChunkCoord { x: 2, y: 0, z: 0 }, ChunkData::new(ChunkCoord { x: 2, y: 0, z: 0 }));
+        body.insert_chunk(
+            ChunkCoord { x: 0, y: 0, z: 0 },
+            ChunkData::new(ChunkCoord { x: 0, y: 0, z: 0 }),
+        );
+        body.insert_chunk(
+            ChunkCoord { x: 2, y: 0, z: 0 },
+            ChunkData::new(ChunkCoord { x: 2, y: 0, z: 0 }),
+        );
         let groups = body.fracture_components();
         assert_eq!(groups.len(), 2);
     }

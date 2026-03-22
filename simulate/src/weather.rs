@@ -1,7 +1,7 @@
 use cosmos_core::coord::ChunkCoord;
+use cosmos_voxel::VoxelWorld;
 use glam::Vec3;
 use rustc_hash::FxHashMap;
-use cosmos_voxel::VoxelWorld;
 
 #[derive(Debug, Default, Clone)]
 pub struct WeatherState {
@@ -41,12 +41,51 @@ pub fn step_weather(
 ) {
     for &coord in active {
         let center_temp = average_chunk_temperature(world, coord);
-        let grad_x = average_chunk_temperature(world, ChunkCoord { x: coord.x + 1, y: coord.y, z: coord.z })
-            - average_chunk_temperature(world, ChunkCoord { x: coord.x - 1, y: coord.y, z: coord.z });
-        let grad_y = average_chunk_temperature(world, ChunkCoord { x: coord.x, y: coord.y + 1, z: coord.z })
-            - average_chunk_temperature(world, ChunkCoord { x: coord.x, y: coord.y - 1, z: coord.z });
-        let grad_z = average_chunk_temperature(world, ChunkCoord { x: coord.x, y: coord.y, z: coord.z + 1 })
-            - average_chunk_temperature(world, ChunkCoord { x: coord.x, y: coord.y, z: coord.z - 1 });
+        let grad_x = average_chunk_temperature(
+            world,
+            ChunkCoord {
+                x: coord.x + 1,
+                y: coord.y,
+                z: coord.z,
+            },
+        ) - average_chunk_temperature(
+            world,
+            ChunkCoord {
+                x: coord.x - 1,
+                y: coord.y,
+                z: coord.z,
+            },
+        );
+        let grad_y = average_chunk_temperature(
+            world,
+            ChunkCoord {
+                x: coord.x,
+                y: coord.y + 1,
+                z: coord.z,
+            },
+        ) - average_chunk_temperature(
+            world,
+            ChunkCoord {
+                x: coord.x,
+                y: coord.y - 1,
+                z: coord.z,
+            },
+        );
+        let grad_z = average_chunk_temperature(
+            world,
+            ChunkCoord {
+                x: coord.x,
+                y: coord.y,
+                z: coord.z + 1,
+            },
+        ) - average_chunk_temperature(
+            world,
+            ChunkCoord {
+                x: coord.x,
+                y: coord.y,
+                z: coord.z - 1,
+            },
+        );
         let thermal_bias = (center_temp - 293.0) * 0.001;
         let wind = Vec3::new(-grad_x, thermal_bias - grad_y, -grad_z) * config.convection_constant;
         state.wind.insert(coord, wind);
@@ -71,7 +110,7 @@ mod tests {
     use cosmos_core::voxel::Voxel;
     use cosmos_voxel::VoxelWorld;
 
-    use super::{step_weather, WeatherState, WeatherStepConfig};
+    use super::{WeatherState, WeatherStepConfig, step_weather};
 
     #[test]
     fn weather_points_away_from_hotter_neighbor() {
@@ -95,7 +134,12 @@ mod tests {
             },
         );
         let mut state = WeatherState::new();
-        step_weather(&world, &[center, east], &mut state, WeatherStepConfig::default());
+        step_weather(
+            &world,
+            &[center, east],
+            &mut state,
+            WeatherStepConfig::default(),
+        );
         assert!(state.wind_at(center).x < 0.0);
     }
 }

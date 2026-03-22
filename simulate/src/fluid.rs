@@ -39,19 +39,21 @@ pub fn step_fluid(
     let downward_moves = moves.len();
     apply_transfers(world, &moves);
 
-    let lateral = collect_lateral_equalizations(world, &active_coords, materials, config.dt_seconds);
+    let lateral =
+        collect_lateral_equalizations(world, &active_coords, materials, config.dt_seconds);
     let lateral_equalizations = lateral.len();
     apply_transfers(world, &lateral);
     moves.extend(lateral);
 
-    let pressure_equalizations = if tick.is_multiple_of(u64::from(config.equalize_every_n_ticks.max(1))) {
-        let pressure = collect_pressure_equalizations(world, &active_coords);
-        let count = pressure.len();
-        apply_level_sets(world, &pressure);
-        count
-    } else {
-        0
-    };
+    let pressure_equalizations =
+        if tick.is_multiple_of(u64::from(config.equalize_every_n_ticks.max(1))) {
+            let pressure = collect_pressure_equalizations(world, &active_coords);
+            let count = pressure.len();
+            apply_level_sets(world, &pressure);
+            count
+        } else {
+            0
+        };
 
     FluidStepStats {
         downward_moves,
@@ -145,7 +147,8 @@ fn collect_lateral_equalizations(
                     continue;
                 }
                 let props = &materials[voxel.material];
-                let transfer_scale = ((1.0 / props.viscosity.max(1.0)) * dt_seconds * 20.0).clamp(0.1, 1.0);
+                let transfer_scale =
+                    ((1.0 / props.viscosity.max(1.0)) * dt_seconds * 20.0).clamp(0.1, 1.0);
                 for (dx, dz) in horizontal_offsets {
                     let neighbor_pos = WorldPos {
                         x: pos.x + i64::from(dx),
@@ -324,7 +327,7 @@ mod tests {
     use cosmos_core::voxel::Voxel;
     use cosmos_voxel::VoxelWorld;
 
-    use super::{step_fluid, FluidStepConfig};
+    use super::{FluidStepConfig, step_fluid};
 
     #[test]
     fn fluid_flows_downward_first() {
@@ -347,7 +350,13 @@ mod tests {
             },
         );
 
-        let stats = step_fluid(&mut world, &[coord], &materials, FluidStepConfig::default(), 1);
+        let stats = step_fluid(
+            &mut world,
+            &[coord],
+            &materials,
+            FluidStepConfig::default(),
+            1,
+        );
         assert!(stats.downward_moves >= 1);
         assert!(world.get_voxel(below).fluid_level > 0);
         assert!(world.get_voxel(source).fluid_level < 200);
@@ -395,7 +404,13 @@ mod tests {
             },
         );
 
-        let stats = step_fluid(&mut world, &[coord], &materials, FluidStepConfig::default(), 4);
+        let stats = step_fluid(
+            &mut world,
+            &[coord],
+            &materials,
+            FluidStepConfig::default(),
+            4,
+        );
         assert!(stats.pressure_equalizations >= 1);
         let a = world.get_voxel(WorldPos { x: 0, y: 0, z: 0 }).fluid_level;
         let b = world.get_voxel(WorldPos { x: 1, y: 0, z: 0 }).fluid_level;

@@ -3,7 +3,9 @@ use rustc_hash::FxHashMap;
 use anyhow::Context;
 use cosmos_core::coord::WorldPos;
 
-use crate::quota::{allocate_budget, ComputeChip, GlobalScriptBudget, ScriptQuota, ScriptRuntimeBudget};
+use crate::quota::{
+    ComputeChip, GlobalScriptBudget, ScriptQuota, ScriptRuntimeBudget, allocate_budget,
+};
 use crate::script::{ScriptModule, ScriptSource};
 use crate::validate::ScriptValidator;
 
@@ -22,7 +24,13 @@ pub struct ProcessorInstance {
 
 impl ProcessorInstance {
     #[must_use]
-    pub fn new(id: ProcessorId, pos: WorldPos, chip: ComputeChip, source: ScriptSource, module: ScriptModule) -> Self {
+    pub fn new(
+        id: ProcessorId,
+        pos: WorldPos,
+        chip: ComputeChip,
+        source: ScriptSource,
+        module: ScriptModule,
+    ) -> Self {
         Self {
             id,
             pos,
@@ -67,9 +75,15 @@ impl ScriptRuntime {
     }
 
     #[must_use]
-    pub fn allocated_budgets(&self, global: GlobalScriptBudget) -> FxHashMap<ProcessorId, ScriptRuntimeBudget> {
+    pub fn allocated_budgets(
+        &self,
+        global: GlobalScriptBudget,
+    ) -> FxHashMap<ProcessorId, ScriptRuntimeBudget> {
         let ids = self.processors.keys().copied().collect::<Vec<_>>();
-        let budgets = allocate_budget(self.processors.values().map(|instance| instance.quota), global);
+        let budgets = allocate_budget(
+            self.processors.values().map(|instance| instance.quota),
+            global,
+        );
         ids.into_iter().zip(budgets).collect()
     }
 
@@ -88,8 +102,8 @@ mod tests {
     use cosmos_core::coord::WorldPos;
 
     use crate::quota::{ComputeChip, GlobalScriptBudget};
-    use crate::script::{ScriptModule, ScriptSource};
     use crate::runtime::{ProcessorId, ProcessorInstance, ScriptRuntime};
+    use crate::script::{ScriptModule, ScriptSource};
 
     fn empty_module(pos: WorldPos) -> ScriptModule {
         ScriptModule {
@@ -122,7 +136,11 @@ mod tests {
     fn runtime_allocates_global_budget_across_processors() {
         let mut runtime = ScriptRuntime::new();
         for id in 0..2 {
-            let pos = WorldPos { x: i64::from(id), y: 0, z: 0 };
+            let pos = WorldPos {
+                x: i64::from(id),
+                y: 0,
+                z: 0,
+            };
             runtime.upsert(ProcessorInstance::new(
                 ProcessorId(id as u64),
                 pos,
@@ -136,7 +154,17 @@ mod tests {
             fuel_ceiling_per_tick: 20_000,
         });
         assert_eq!(budgets.len(), 2);
-        assert!(budgets.values().all(|budget| budget.granted_fuel_per_tick <= 20_000));
-        assert_eq!(budgets.values().map(|budget| budget.granted_fuel_per_tick).sum::<u64>(), 20_000);
+        assert!(
+            budgets
+                .values()
+                .all(|budget| budget.granted_fuel_per_tick <= 20_000)
+        );
+        assert_eq!(
+            budgets
+                .values()
+                .map(|budget| budget.granted_fuel_per_tick)
+                .sum::<u64>(),
+            20_000
+        );
     }
 }

@@ -26,11 +26,19 @@ impl StorageFacade {
         Self { tx }
     }
 
-    pub async fn enqueue_dirty_chunk(&self, record: ChunkRecord) -> Result<(), mpsc::error::SendError<StorageCommand>> {
-        self.tx.send(StorageCommand::WriteChunk(DirtyChunk { record })).await
+    pub async fn enqueue_dirty_chunk(
+        &self,
+        record: ChunkRecord,
+    ) -> Result<(), mpsc::error::SendError<StorageCommand>> {
+        self.tx
+            .send(StorageCommand::WriteChunk(DirtyChunk { record }))
+            .await
     }
 
-    pub async fn enqueue_event(&self, event: Vec<u8>) -> Result<(), mpsc::error::SendError<StorageCommand>> {
+    pub async fn enqueue_event(
+        &self,
+        event: Vec<u8>,
+    ) -> Result<(), mpsc::error::SendError<StorageCommand>> {
         self.tx.send(StorageCommand::WriteEvent(event)).await
     }
 
@@ -39,10 +47,15 @@ impl StorageFacade {
         key: [u8; 12],
         record: ScriptRecord,
     ) -> Result<(), mpsc::error::SendError<StorageCommand>> {
-        self.tx.send(StorageCommand::WriteScript { key, record }).await
+        self.tx
+            .send(StorageCommand::WriteScript { key, record })
+            .await
     }
 
-    pub async fn append_chat(&self, record: ChatRecord) -> Result<(), mpsc::error::SendError<StorageCommand>> {
+    pub async fn append_chat(
+        &self,
+        record: ChatRecord,
+    ) -> Result<(), mpsc::error::SendError<StorageCommand>> {
         self.tx.send(StorageCommand::AppendChat(record)).await
     }
 }
@@ -123,6 +136,9 @@ mod tests {
         tx.send(StorageCommand::WriteEvent(vec![7]))
             .await
             .expect("send command");
-        assert_eq!(worker.recv().await, Some(StorageCommand::WriteEvent(vec![7])));
+        assert_eq!(
+            worker.recv().await,
+            Some(StorageCommand::WriteEvent(vec![7]))
+        );
     }
 }

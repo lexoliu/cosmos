@@ -132,7 +132,11 @@ impl ChunkActor {
     }
 
     pub fn deactivate_system(&mut self, kind: SimKind) {
-        if let Some(index) = self.active_systems.iter().position(|active| *active == kind) {
+        if let Some(index) = self
+            .active_systems
+            .iter()
+            .position(|active| *active == kind)
+        {
             self.active_systems.swap_remove(index);
         }
     }
@@ -142,7 +146,10 @@ impl ChunkActor {
         &self.mailbox
     }
 
-    pub fn queue_message(&self, message: ChunkMessage) -> Result<(), flume::SendError<ChunkMessage>> {
+    pub fn queue_message(
+        &self,
+        message: ChunkMessage,
+    ) -> Result<(), flume::SendError<ChunkMessage>> {
         self.mailbox.push(message)
     }
 
@@ -199,7 +206,9 @@ mod tests {
     #[test]
     fn mailbox_uses_flume_queue() {
         let mailbox = ChunkMailbox::new();
-        mailbox.push(ChunkMessage::FluidFlow).expect("queue fluid flow");
+        mailbox
+            .push(ChunkMessage::FluidFlow)
+            .expect("queue fluid flow");
         mailbox
             .push(ChunkMessage::HeatTransfer)
             .expect("queue heat transfer");
@@ -235,7 +244,11 @@ mod tests {
         assert_eq!(drain.drained_messages, 2);
         assert_eq!(drain.activated_systems, 1);
         assert_eq!(drain.fulfilled_queries, 1);
-        assert!(actor.active_systems().contains(&cosmos_simulate::SimKind::Thermal));
+        assert!(
+            actor
+                .active_systems()
+                .contains(&cosmos_simulate::SimKind::Thermal)
+        );
         assert_eq!(rx.try_recv().expect("query response available"), 9);
     }
 

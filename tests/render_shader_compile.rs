@@ -1,4 +1,4 @@
-use cosmos_render::{shader, ALL_COMPUTE_PIPELINES};
+use cosmos_render::{ALL_COMPUTE_PIPELINES, shader};
 
 #[test]
 fn all_registered_compute_shaders_compile() {

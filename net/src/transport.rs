@@ -22,7 +22,9 @@ impl StreamChannel {
     #[must_use]
     pub const fn class(self) -> StreamClass {
         match self {
-            Self::Chat | Self::VoxelOps | Self::Scripts | Self::Achievements => StreamClass::ReliableOrdered,
+            Self::Chat | Self::VoxelOps | Self::Scripts | Self::Achievements => {
+                StreamClass::ReliableOrdered
+            }
             Self::ChunkData => StreamClass::ReliableUnordered,
             Self::EntityState | Self::Voice => StreamClass::Unreliable,
         }
@@ -61,7 +63,10 @@ mod tests {
     #[test]
     fn stream_classes_match_expected_channels() {
         assert_eq!(StreamChannel::Chat.class(), StreamClass::ReliableOrdered);
-        assert_eq!(StreamChannel::ChunkData.class(), StreamClass::ReliableUnordered);
+        assert_eq!(
+            StreamChannel::ChunkData.class(),
+            StreamClass::ReliableUnordered
+        );
         assert_eq!(StreamChannel::Voice.class(), StreamClass::Unreliable);
     }
 

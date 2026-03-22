@@ -87,10 +87,16 @@ struct Server {
 impl Server {
     fn new(storage_path: impl Into<PathBuf>) -> Self {
         let storage_path = storage_path.into();
-        let planets = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/planets.toml")))
-            .expect("failed to parse assets/planets.toml");
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/materials.toml")))
-            .expect("failed to parse assets/materials.toml");
+        let planets = PlanetRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/planets.toml"
+        )))
+        .expect("failed to parse assets/planets.toml");
+        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/materials.toml"
+        )))
+        .expect("failed to parse assets/materials.toml");
         let active_planet = planets
             .get_by_name("start")
             .expect("missing start planet definition")
@@ -118,16 +124,26 @@ impl Server {
     fn with_config(storage_path: impl Into<PathBuf>, config: ServerConfig) -> Self {
         let mut server = Self::new(storage_path);
         server.config = config;
-        server.world = GameWorld::new(PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/planets.toml")))
-            .expect("failed to parse assets/planets.toml"));
-        server.world.prewarm_spawn_area(&server.active_planet, config.prewarm_radius);
+        server.world = GameWorld::new(
+            PlanetRegistry::from_toml_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/planets.toml"
+            )))
+            .expect("failed to parse assets/planets.toml"),
+        );
+        server
+            .world
+            .prewarm_spawn_area(&server.active_planet, config.prewarm_radius);
         server
     }
 
     fn connect(&mut self, session: SessionId, protocol: u32) -> Vec<RoutedPacket<ServerPacket>> {
         let player = PlayerId(self.next_player_id);
         self.next_player_id += 1;
-        let spawn = self.active_planet.spawn_point.expect("start planet spawn point missing");
+        let spawn = self
+            .active_planet
+            .spawn_point
+            .expect("start planet spawn point missing");
         self.clients.push(ConnectedClient {
             player,
             session,
@@ -141,11 +157,13 @@ impl Server {
         });
         let mut outgoing = vec![ServerPacket::welcome(self.config.protocol).into_routed()];
         if protocol != self.config.protocol {
-            outgoing.push(ServerPacket::error(format!(
-                "client protocol {} does not match server protocol {}",
-                protocol, self.config.protocol
-            ))
-            .into_routed());
+            outgoing.push(
+                ServerPacket::error(format!(
+                    "client protocol {} does not match server protocol {}",
+                    protocol, self.config.protocol
+                ))
+                .into_routed(),
+            );
         }
         outgoing.push(ServerPacket::PlayerJoined { player }.into_routed());
         outgoing.push(
@@ -159,7 +177,11 @@ impl Server {
     }
 
     fn disconnect(&mut self, session: SessionId) -> Vec<RoutedPacket<ServerPacket>> {
-        let Some(index) = self.clients.iter().position(|client| client.session == session) else {
+        let Some(index) = self
+            .clients
+            .iter()
+            .position(|client| client.session == session)
+        else {
             return Vec::new();
         };
         let player = self.clients.remove(index).player;
@@ -168,26 +190,37 @@ impl Server {
         vec![ServerPacket::PlayerLeft { player }.into_routed()]
     }
 
-    fn handle_client_packet(&mut self, session: SessionId, packet: ClientPacket) -> Vec<RoutedPacket<ServerPacket>> {
+    fn handle_client_packet(
+        &mut self,
+        session: SessionId,
+        packet: ClientPacket,
+    ) -> Vec<RoutedPacket<ServerPacket>> {
         match packet {
             ClientPacket::Hello { session, protocol } => self.connect(session, protocol),
             ClientPacket::Ping { at } => vec![ServerPacket::pong(at).into_routed()],
             ClientPacket::Subscribe { region } => self.handle_subscribe(session, region),
             ClientPacket::Input { tick } => self.handle_input(session, tick),
-            ClientPacket::PlaceVoxel { pos, material } => self.handle_place_voxel(session, pos, material),
+            ClientPacket::PlaceVoxel { pos, material } => {
+                self.handle_place_voxel(session, pos, material)
+            }
             ClientPacket::RemoveVoxel { pos } => self.handle_remove_voxel(session, pos),
-            ClientPacket::ChatSend { content } => vec![ServerPacket::chat_broadcast(player_name(session), content).into_routed()],
+            ClientPacket::ChatSend { content } => {
+                vec![ServerPacket::chat_broadcast(player_name(session), content).into_routed()]
+            }
             ClientPacket::ScriptSave {
                 id,
                 pos,
                 source_code,
                 wasm_bytes,
-            } => self.handle_script_save(session, ScriptSaveRequest {
-                id,
-                pos,
-                source_code,
-                wasm_bytes,
-            }),
+            } => self.handle_script_save(
+                session,
+                ScriptSaveRequest {
+                    id,
+                    pos,
+                    source_code,
+                    wasm_bytes,
+                },
+            ),
             ClientPacket::ScriptRun { pos } => vec![
                 ServerPacket::ScriptOutput {
                     pos,
@@ -222,7 +255,11 @@ impl Server {
         session: SessionId,
         region: cosmos_net::SubscribeRegion,
     ) -> Vec<RoutedPacket<ServerPacket>> {
-        let Some(client) = self.clients.iter_mut().find(|client| client.session == session) else {
+        let Some(client) = self
+            .clients
+            .iter_mut()
+            .find(|client| client.session == session)
+        else {
             return vec![ServerPacket::error("unknown session").into_routed()];
         };
         client.subscribed_region = Some(region.clone());
@@ -254,7 +291,12 @@ impl Server {
         ]
     }
 
-    fn handle_place_voxel(&mut self, session: SessionId, pos: WorldPos, material: u16) -> Vec<RoutedPacket<ServerPacket>> {
+    fn handle_place_voxel(
+        &mut self,
+        session: SessionId,
+        pos: WorldPos,
+        material: u16,
+    ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = self.player_for_session(session).player;
         let _ = self.world.set_voxel_lazy(
             pos,
@@ -274,7 +316,11 @@ impl Server {
         ]
     }
 
-    fn handle_remove_voxel(&mut self, session: SessionId, pos: WorldPos) -> Vec<RoutedPacket<ServerPacket>> {
+    fn handle_remove_voxel(
+        &mut self,
+        session: SessionId,
+        pos: WorldPos,
+    ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = self.player_for_session(session).player;
         let _ = self.world.set_voxel_lazy(pos, Voxel::VACUUM);
         vec![
@@ -287,7 +333,11 @@ impl Server {
         ]
     }
 
-    fn handle_script_save(&mut self, session: SessionId, request: ScriptSaveRequest) -> Vec<RoutedPacket<ServerPacket>> {
+    fn handle_script_save(
+        &mut self,
+        session: SessionId,
+        request: ScriptSaveRequest,
+    ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = self.player_for_session(session).player;
         let processor = ProcessorInstance::new(
             ProcessorId(request.id.0),
@@ -302,7 +352,10 @@ impl Server {
                 wasm_bytes: request.wasm_bytes.clone(),
             },
         );
-        match self.script_runtime.validate_and_upsert(&self.script_validator, processor) {
+        match self
+            .script_runtime
+            .validate_and_upsert(&self.script_validator, processor)
+        {
             Ok(()) => vec![
                 ServerPacket::ScriptSaved {
                     id: request.id,
@@ -405,11 +458,16 @@ impl Server {
             .into_iter()
             .map(|record| cosmos_storage::DirtyChunk { record })
             .collect::<Vec<_>>();
-        self.storage.write_chunk_batch(&batch).expect("persist dirty chunks");
+        self.storage
+            .write_chunk_batch(&batch)
+            .expect("persist dirty chunks");
         self.world.voxels_mut().clear_dirty();
     }
 
-    fn chunk_packets_for_region(&mut self, region: &cosmos_net::SubscribeRegion) -> Vec<ChunkDataPacket> {
+    fn chunk_packets_for_region(
+        &mut self,
+        region: &cosmos_net::SubscribeRegion,
+    ) -> Vec<ChunkDataPacket> {
         let mut packets = Vec::new();
         for coord in chunk_coords_in_radius(region.center, region.radius) {
             let chunk = self
@@ -482,7 +540,11 @@ fn main() {
     tracing_subscriber::fmt::init();
     let args = ServerArgs::parse();
     let mut server = Server::with_config(args.storage, ServerConfig::new(args.prewarm_radius));
-    info!(tick = server.tick.0, chunks = server.world.len(), "server bootstrap complete");
+    info!(
+        tick = server.tick.0,
+        chunks = server.world.len(),
+        "server bootstrap complete"
+    );
     server.tick_n(1);
 }
 
@@ -516,7 +578,11 @@ mod tests {
             },
         );
         assert_eq!(packets.len(), 27);
-        assert!(packets.iter().all(|packet| packet.route.channel == StreamChannel::ChunkData));
+        assert!(
+            packets
+                .iter()
+                .all(|packet| packet.route.channel == StreamChannel::ChunkData)
+        );
         let distances = packets
             .iter()
             .map(|packet| match &packet.packet {
@@ -535,7 +601,12 @@ mod tests {
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
         let _ = server.handle_client_packet(SessionId(1), ClientPacket::hello(SessionId(1), 1));
 
-        let input = server.handle_client_packet(SessionId(1), ClientPacket::Input { tick: cosmos_net::Tick(3) });
+        let input = server.handle_client_packet(
+            SessionId(1),
+            ClientPacket::Input {
+                tick: cosmos_net::Tick(3),
+            },
+        );
         assert!(matches!(input[0].packet, ServerPacket::Ack { .. }));
         assert!(matches!(input[1].packet, ServerPacket::EntityUpdate { .. }));
 
@@ -548,7 +619,13 @@ mod tests {
         );
         assert!(matches!(voxel[0].packet, ServerPacket::VoxelChange(_)));
         assert_eq!(voxel[0].route.channel, StreamChannel::VoxelOps);
-        assert_eq!(server.world.get_voxel_lazy(WorldPos { x: 0, y: 0, z: 0 }).material, 4);
+        assert_eq!(
+            server
+                .world
+                .get_voxel_lazy(WorldPos { x: 0, y: 0, z: 0 })
+                .material,
+            4
+        );
     }
 
     #[test]
@@ -566,10 +643,13 @@ mod tests {
                 wasm_bytes: vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
             },
         );
-        assert!(matches!(packets[0].packet, ServerPacket::ScriptSaved { .. }));
+        assert!(matches!(
+            packets[0].packet,
+            ServerPacket::ScriptSaved { .. }
+        ));
         assert!(matches!(packets[1].packet, ServerPacket::ScriptData { .. }));
-        assert_eq!(packets[0].route.channel, StreamChannel::Chat);
-        assert_eq!(packets[1].route.channel, StreamChannel::Chat);
+        assert_eq!(packets[0].route.channel, StreamChannel::Scripts);
+        assert_eq!(packets[1].route.channel, StreamChannel::Scripts);
     }
 
     #[test]
@@ -605,7 +685,13 @@ mod tests {
     #[test]
     fn protocol_error_helpers_are_typed() {
         let error = ProtocolError::packet_decode(PacketKind::Server, "bad packet");
-        assert!(matches!(error, ProtocolError::PacketDecode { kind: PacketKind::Server, .. }));
+        assert!(matches!(
+            error,
+            ProtocolError::PacketDecode {
+                kind: PacketKind::Server,
+                ..
+            }
+        ));
         let mismatch = ProtocolError::chunk_snapshot_len(ChunkSnapshotField::Pressure, 32, 1);
         assert!(matches!(
             mismatch,
@@ -622,7 +708,10 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
         let _ = server.handle_client_packet(SessionId(3), ClientPacket::hello(SessionId(3), 1));
-        assert_eq!(server.player_position(0), server.active_planet.spawn_point.expect("spawn point"));
+        assert_eq!(
+            server.player_position(0),
+            server.active_planet.spawn_point.expect("spawn point")
+        );
 
         let packets = server.disconnect(SessionId(3));
         assert!(matches!(packets[0].packet, ServerPacket::PlayerLeft { .. }));

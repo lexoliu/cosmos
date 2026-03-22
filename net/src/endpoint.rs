@@ -34,7 +34,10 @@ impl ServerEndpoint {
         let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
         let server_config = quinn::ServerConfig::with_single_cert(cert_chain, key.into())?;
         let endpoint = quinn::Endpoint::server(server_config, bind_addr)?;
-        Ok(Self { bind_addr, endpoint })
+        Ok(Self {
+            bind_addr,
+            endpoint,
+        })
     }
 
     #[must_use]
@@ -51,7 +54,10 @@ impl ServerEndpoint {
 impl ClientEndpoint {
     pub fn bind(local_addr: SocketAddr) -> Result<Self, EndpointError> {
         let endpoint = quinn::Endpoint::client(local_addr)?;
-        Ok(Self { local_addr, endpoint })
+        Ok(Self {
+            local_addr,
+            endpoint,
+        })
     }
 
     #[must_use]

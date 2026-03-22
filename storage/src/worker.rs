@@ -6,7 +6,7 @@ use redb::{Database, ReadableDatabase, TableDefinition};
 use tokio::sync::mpsc;
 
 use crate::facade::{DirtyChunk, StorageCommand};
-use crate::record::{ChatRecord, ScriptRecord, CHUNK_KEY_LEN};
+use crate::record::{CHUNK_KEY_LEN, ChatRecord, ScriptRecord};
 
 const CHUNK_TABLE: TableDefinition<[u8; CHUNK_KEY_LEN], &[u8]> = TableDefinition::new("chunk");
 const SCRIPT_TABLE: TableDefinition<[u8; CHUNK_KEY_LEN], &[u8]> = TableDefinition::new("script");
@@ -45,11 +45,14 @@ pub struct StorageDatabase {
 impl StorageDatabase {
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let db = Database::create(&path).with_context(|| format!("open redb database at {}", path.display()))?;
+        let db = Database::create(&path)
+            .with_context(|| format!("open redb database at {}", path.display()))?;
         let write = db.begin_write().context("begin redb write")?;
         {
             let _ = write.open_table(CHUNK_TABLE).context("open chunk table")?;
-            let _ = write.open_table(SCRIPT_TABLE).context("open script table")?;
+            let _ = write
+                .open_table(SCRIPT_TABLE)
+                .context("open script table")?;
             let _ = write.open_table(CHAT_TABLE).context("open chat table")?;
             let _ = write.open_table(EVENT_TABLE).context("open event table")?;
         }
@@ -68,7 +71,9 @@ impl StorageDatabase {
         }
         let write = self.db.begin_write().context("begin chunk write")?;
         {
-            let mut table = write.open_table(CHUNK_TABLE).context("open chunk table for write")?;
+            let mut table = write
+                .open_table(CHUNK_TABLE)
+                .context("open chunk table for write")?;
             for chunk in chunks {
                 let key = crate::record::chunk_coord_key(chunk.record.coord);
                 table
@@ -80,11 +85,19 @@ impl StorageDatabase {
         Ok(())
     }
 
-    pub fn write_script(&self, key: [u8; CHUNK_KEY_LEN], record: &ScriptRecord) -> anyhow::Result<()> {
+    pub fn write_script(
+        &self,
+        key: [u8; CHUNK_KEY_LEN],
+        record: &ScriptRecord,
+    ) -> anyhow::Result<()> {
         let write = self.db.begin_write().context("begin script write")?;
         {
-            let mut table = write.open_table(SCRIPT_TABLE).context("open script table for write")?;
-            table.insert(key, bitcode::encode(record).as_slice()).context("insert script record")?;
+            let mut table = write
+                .open_table(SCRIPT_TABLE)
+                .context("open script table for write")?;
+            table
+                .insert(key, bitcode::encode(record).as_slice())
+                .context("insert script record")?;
         }
         write.commit().context("commit script write")?;
         Ok(())
@@ -93,7 +106,9 @@ impl StorageDatabase {
     pub fn append_chat(&self, timestamp_millis: u64, record: &ChatRecord) -> anyhow::Result<()> {
         let write = self.db.begin_write().context("begin chat write")?;
         {
-            let mut table = write.open_table(CHAT_TABLE).context("open chat table for write")?;
+            let mut table = write
+                .open_table(CHAT_TABLE)
+                .context("open chat table for write")?;
             table
                 .insert(timestamp_millis, bitcode::encode(record).as_slice())
                 .context("insert chat record")?;
@@ -105,26 +120,39 @@ impl StorageDatabase {
     pub fn append_event(&self, event_id: u64, bytes: &[u8]) -> anyhow::Result<()> {
         let write = self.db.begin_write().context("begin event write")?;
         {
-            let mut table = write.open_table(EVENT_TABLE).context("open event table for write")?;
+            let mut table = write
+                .open_table(EVENT_TABLE)
+                .context("open event table for write")?;
             table.insert(event_id, bytes).context("insert event")?;
         }
         write.commit().context("commit event write")?;
         Ok(())
     }
 
-    pub fn load_chunk(&self, key: [u8; CHUNK_KEY_LEN]) -> anyhow::Result<Option<crate::record::ChunkRecord>> {
+    pub fn load_chunk(
+        &self,
+        key: [u8; CHUNK_KEY_LEN],
+    ) -> anyhow::Result<Option<crate::record::ChunkRecord>> {
         let read = self.db.begin_read().context("begin chunk read")?;
-        let table = read.open_table(CHUNK_TABLE).context("open chunk table for read")?;
+        let table = read
+            .open_table(CHUNK_TABLE)
+            .context("open chunk table for read")?;
         let Some(value) = table.get(key).context("read chunk value")? else {
             return Ok(None);
         };
         let bytes = value.value();
-        Ok(Some(bitcode::decode::<crate::record::ChunkRecord>(bytes).context("decode chunk record")?))
+        Ok(Some(
+            bitcode::decode::<crate::record::ChunkRecord>(bytes).context("decode chunk record")?,
+        ))
     }
 }
 
 impl StorageWorker {
-    pub fn new(rx: mpsc::Receiver<StorageCommand>, policy: StorageBatchPolicy, db: StorageDatabase) -> Self {
+    pub fn new(
+        rx: mpsc::Receiver<StorageCommand>,
+        policy: StorageBatchPolicy,
+        db: StorageDatabase,
+    ) -> Self {
         Self {
             rx,
             policy,
@@ -198,7 +226,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use crate::facade::StorageCommand;
-    use crate::record::{chunk_coord_key, ChatRecord, ChunkRecord, ScriptRecord};
+    use crate::record::{ChatRecord, ChunkRecord, ScriptRecord, chunk_coord_key};
     use crate::worker::{StorageBatchPolicy, StorageDatabase, StorageWorker};
 
     #[tokio::test]
@@ -212,9 +240,11 @@ mod tests {
             coord: cosmos_core::coord::ChunkCoord { x: 0, y: 0, z: 0 },
             compressed_chunk: vec![1, 2, 3],
         };
-        tx.send(StorageCommand::WriteChunk(crate::facade::DirtyChunk { record: chunk.clone() }))
-            .await
-            .expect("send chunk");
+        tx.send(StorageCommand::WriteChunk(crate::facade::DirtyChunk {
+            record: chunk.clone(),
+        }))
+        .await
+        .expect("send chunk");
         tx.send(StorageCommand::WriteScript {
             key: [0; crate::record::CHUNK_KEY_LEN],
             record: ScriptRecord {
@@ -250,6 +280,9 @@ mod tests {
         }))
         .await
         .expect("send command");
-        assert!(matches!(worker.recv().await, Some(StorageCommand::AppendChat(_))));
+        assert!(matches!(
+            worker.recv().await,
+            Some(StorageCommand::AppendChat(_))
+        ));
     }
 }

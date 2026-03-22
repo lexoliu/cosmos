@@ -26,7 +26,9 @@ pub fn step_chemistry(
     for (a_pos, b_pos, reaction) in updates {
         let mut a = world.get_voxel(a_pos);
         let mut b = world.get_voxel(b_pos);
-        if reactions.find(a.material, b.material, a.temperature.min(b.temperature)) != Some(&reaction) {
+        if reactions.find(a.material, b.material, a.temperature.min(b.temperature))
+            != Some(&reaction)
+        {
             continue;
         }
         a.material = reaction.product_a;
@@ -80,7 +82,9 @@ fn collect_reactions(
             if b.material == 0 {
                 continue;
             }
-            if let Some(reaction) = reactions.find(a.material, b.material, a.temperature.min(b.temperature)) {
+            if let Some(reaction) =
+                reactions.find(a.material, b.material, a.temperature.min(b.temperature))
+            {
                 matches.push((a_pos, b_pos, reaction.clone()));
             }
         }

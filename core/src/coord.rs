@@ -73,7 +73,9 @@ impl LocalPos {
 
     #[must_use]
     pub fn to_index(self) -> usize {
-        usize::from(self.x) + usize::from(self.y) * CHUNK_SIZE + usize::from(self.z) * CHUNK_SIZE * CHUNK_SIZE
+        usize::from(self.x)
+            + usize::from(self.y) * CHUNK_SIZE
+            + usize::from(self.z) * CHUNK_SIZE * CHUNK_SIZE
     }
 
     #[must_use]

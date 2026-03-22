@@ -71,7 +71,9 @@ mod tests {
         .expect("parse reactions");
 
         let a = reactions.find(1, 4, 1200).expect("stone-water reaction");
-        let b = reactions.find(4, 1, 1200).expect("stone-water reaction reversed");
+        let b = reactions
+            .find(4, 1, 1200)
+            .expect("stone-water reaction reversed");
         assert_eq!(a, b);
     }
 }

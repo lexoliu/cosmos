@@ -90,27 +90,34 @@ impl ComputePipelineDesc {
 }
 
 pub const PHASE_ONE_PIPELINES: &[ComputePipelineDesc] = &[
-    ComputePipelineDesc::new(ComputeShaderKind::Raymarch, ComputePassScale::Full).with_non_hdr_output(),
+    ComputePipelineDesc::new(ComputeShaderKind::Raymarch, ComputePassScale::Full)
+        .with_non_hdr_output(),
     ComputePipelineDesc::new(ComputeShaderKind::Shade, ComputePassScale::Full),
 ];
 
 pub const PHASE_FIVE_PIPELINES: &[ComputePipelineDesc] = &[
-    ComputePipelineDesc::new(ComputeShaderKind::Shadow, ComputePassScale::Full).with_non_hdr_output(),
+    ComputePipelineDesc::new(ComputeShaderKind::Shadow, ComputePassScale::Full)
+        .with_non_hdr_output(),
     ComputePipelineDesc::new(ComputeShaderKind::Gi, ComputePassScale::Half).with_history(),
     ComputePipelineDesc::new(ComputeShaderKind::Denoise, ComputePassScale::Half).with_history(),
     ComputePipelineDesc::new(ComputeShaderKind::Reflect, ComputePassScale::Half).with_history(),
-    ComputePipelineDesc::new(ComputeShaderKind::AtmosphereLut, ComputePassScale::Quarter).with_non_hdr_output(),
+    ComputePipelineDesc::new(ComputeShaderKind::AtmosphereLut, ComputePassScale::Quarter)
+        .with_non_hdr_output(),
     ComputePipelineDesc::new(ComputeShaderKind::Atmosphere, ComputePassScale::Full),
-    ComputePipelineDesc::new(ComputeShaderKind::AerialPerspective, ComputePassScale::Half).with_history(),
+    ComputePipelineDesc::new(ComputeShaderKind::AerialPerspective, ComputePassScale::Half)
+        .with_history(),
     ComputePipelineDesc::new(ComputeShaderKind::Water, ComputePassScale::Full),
-    ComputePipelineDesc::new(ComputeShaderKind::ProceduralTex, ComputePassScale::Full).with_non_hdr_output(),
+    ComputePipelineDesc::new(ComputeShaderKind::ProceduralTex, ComputePassScale::Full)
+        .with_non_hdr_output(),
     ComputePipelineDesc::new(ComputeShaderKind::Volumetric, ComputePassScale::Half).with_history(),
     ComputePipelineDesc::new(ComputeShaderKind::Clouds, ComputePassScale::Half).with_history(),
     ComputePipelineDesc::new(ComputeShaderKind::Upscale, ComputePassScale::Full).with_history(),
     ComputePipelineDesc::new(ComputeShaderKind::Bloom, ComputePassScale::Half),
-    ComputePipelineDesc::new(ComputeShaderKind::Exposure, ComputePassScale::Quarter).with_non_hdr_output(),
+    ComputePipelineDesc::new(ComputeShaderKind::Exposure, ComputePassScale::Quarter)
+        .with_non_hdr_output(),
     ComputePipelineDesc::new(ComputeShaderKind::Sss, ComputePassScale::Half),
-    ComputePipelineDesc::new(ComputeShaderKind::Composite, ComputePassScale::Full).with_non_hdr_output(),
+    ComputePipelineDesc::new(ComputeShaderKind::Composite, ComputePassScale::Full)
+        .with_non_hdr_output(),
 ];
 
 pub const ALL_COMPUTE_PIPELINES: &[ComputePipelineDesc] = &[

@@ -49,8 +49,16 @@ impl ChunkData {
     }
 
     #[must_use]
-    pub fn from_parts(coord: ChunkCoord, material: Box<[MaterialId; CHUNK_VOLUME]>, ext: Option<Box<ChunkExtData>>) -> Self {
-        Self { coord, material, ext }
+    pub fn from_parts(
+        coord: ChunkCoord,
+        material: Box<[MaterialId; CHUNK_VOLUME]>,
+        ext: Option<Box<ChunkExtData>>,
+    ) -> Self {
+        Self {
+            coord,
+            material,
+            ext,
+        }
     }
 
     #[must_use]
@@ -94,7 +102,9 @@ impl ChunkData {
             || voxel.pressure != 0;
 
         if needs_ext {
-            let ext = self.ext.get_or_insert_with(|| Box::new(ChunkExtData::new_default()));
+            let ext = self
+                .ext
+                .get_or_insert_with(|| Box::new(ChunkExtData::new_default()));
             ext.fluid_type[index] = voxel.fluid_type;
             ext.fluid_level[index] = voxel.fluid_level;
             ext.temperature[index] = voxel.temperature;

@@ -66,7 +66,12 @@ impl ClientRuntime {
             AppScreen::StartMenu(menu) => {
                 let strings = &self.app.localizer.strings().menu;
                 let language_label = self.current_language_label();
-                format!("{} — {} — {}", strings.title, menu.selected().label(strings), language_label)
+                format!(
+                    "{} — {} — {}",
+                    strings.title,
+                    menu.selected().label(strings),
+                    language_label
+                )
             }
             AppScreen::Loading(session) => {
                 let strings = &self.app.localizer.strings().loading;
@@ -80,7 +85,11 @@ impl ClientRuntime {
                 )
             }
             AppScreen::InGame { active_planet, .. } => {
-                format!("{} — {}", self.app.localizer.strings().menu.title, active_planet.name)
+                format!(
+                    "{} — {}",
+                    self.app.localizer.strings().menu.title,
+                    active_planet.name
+                )
             }
             AppScreen::Settings => {
                 let strings = &self.app.localizer.strings().settings;
@@ -115,7 +124,11 @@ impl ClientRuntime {
         if self.scene_uploaded {
             return;
         }
-        if let AppScreen::InGame { world, active_planet } = &self.app.screen {
+        if let AppScreen::InGame {
+            world,
+            active_planet,
+        } = &self.app.screen
+        {
             self.render_bridge.sync_world(world.voxels());
             self.camera = Some(CameraState::from_spawn(
                 active_planet
@@ -149,7 +162,9 @@ impl ClientRuntime {
                     InputAction::SetLanguage(Language::Japanese)
                 }
                 Key::Named(NamedKey::Tab) => InputAction::CycleLanguage,
-                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape) => InputAction::ReturnToMenu,
+                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape) => {
+                    InputAction::ReturnToMenu
+                }
                 _ => InputAction::None,
             },
             AppScreen::Exiting => InputAction::Exit,
@@ -220,7 +235,11 @@ impl ClientRuntime {
             AppScreen::StartMenu(_) => 3,
             AppScreen::Loading(_) => 4,
             AppScreen::InGame { .. }
-                if self.render_bridge.uploaded_chunk_count() > 0 && self.render_bridge.uploaded_word_count() > 0 => 1,
+                if self.render_bridge.uploaded_chunk_count() > 0
+                    && self.render_bridge.uploaded_word_count() > 0 =>
+            {
+                1
+            }
             AppScreen::InGame { .. } => 0,
             AppScreen::Settings => 5,
             AppScreen::Exiting => {
@@ -237,7 +256,8 @@ impl ClientRuntime {
         };
 
         if let Some(gpu) = &mut self.gpu {
-            gpu.presenter.set_overlay_state(self.frame_index, value, value_max);
+            gpu.presenter
+                .set_overlay_state(self.frame_index, value, value_max);
             gpu.presenter
                 .upload_scene_words(&gpu.device, &gpu.queue, scene_words);
             gpu.present_compute(preset);
@@ -253,7 +273,8 @@ impl ApplicationHandler for ClientRuntime {
 
         self.app.set_language(Language::English);
 
-        let attrs = WindowAttributes::default().with_title(self.app.localizer.strings().menu.title.clone());
+        let attrs =
+            WindowAttributes::default().with_title(self.app.localizer.strings().menu.title.clone());
         let window = event_loop
             .create_window(attrs)
             .expect("failed to create window");

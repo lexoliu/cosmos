@@ -29,7 +29,9 @@ impl GpuContext {
 
         let mut encoder = self
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("clear") });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("clear"),
+            });
 
         {
             let _rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

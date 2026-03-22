@@ -3,7 +3,7 @@ use cosmos_core::voxel::Voxel;
 use cosmos_simulate::{ActiveChunks, SimKind};
 use cosmos_voxel::{ChunkData, VoxelWorld};
 
-use crate::{generate_chunk, generate_chunks, PlanetDef, PlanetRegistry};
+use crate::{PlanetDef, PlanetRegistry, generate_chunk, generate_chunks};
 
 #[derive(Debug)]
 pub struct GameWorld {
@@ -24,7 +24,9 @@ impl GameWorld {
 
     #[must_use]
     pub fn spawn_area_chunk_coords(planet: &PlanetDef, radius_chunks: i32) -> Vec<ChunkCoord> {
-        let spawn = planet.spawn_point.expect("planet spawn point required for prewarm");
+        let spawn = planet
+            .spawn_point
+            .expect("planet spawn point required for prewarm");
         let (spawn_chunk, _) = spawn.to_chunk_and_local();
 
         let mut coords = Vec::new();
@@ -132,8 +134,11 @@ mod tests {
 
     #[test]
     fn prewarm_populates_spawn_region() {
-        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/planets.toml")))
-            .expect("parse planets");
+        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/planets.toml"
+        )))
+        .expect("parse planets");
         let planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = GameWorld::new(registry);
         world.prewarm_spawn_area(&planet, 1);
@@ -142,24 +147,41 @@ mod tests {
 
     #[test]
     fn active_planet_lookup_matches_spawn_chunk() {
-        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/planets.toml")))
-            .expect("parse planets");
+        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/planets.toml"
+        )))
+        .expect("parse planets");
         let planet = registry.get_by_name("start").expect("start planet").clone();
         let spawn = planet.spawn_point.expect("spawn");
         let (coord, _) = spawn.to_chunk_and_local();
         let world = GameWorld::new(registry);
-        let active = world.active_planet_for_chunk(coord).expect("covering planet");
+        let active = world
+            .active_planet_for_chunk(coord)
+            .expect("covering planet");
         assert_eq!(active.name, "start");
     }
 
     #[test]
     fn lazy_voxel_query_is_stable_across_bootstraps() {
-        let registry_a = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/planets.toml")))
-            .expect("parse planets");
-        let registry_b = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/planets.toml")))
-            .expect("parse planets");
-        let planet_a = registry_a.get_by_name("start").expect("start planet").clone();
-        let planet_b = registry_b.get_by_name("start").expect("start planet").clone();
+        let registry_a = PlanetRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/planets.toml"
+        )))
+        .expect("parse planets");
+        let registry_b = PlanetRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/planets.toml"
+        )))
+        .expect("parse planets");
+        let planet_a = registry_a
+            .get_by_name("start")
+            .expect("start planet")
+            .clone();
+        let planet_b = registry_b
+            .get_by_name("start")
+            .expect("start planet")
+            .clone();
         let spawn_a = planet_a.spawn_point.expect("spawn");
         let spawn_b = planet_b.spawn_point.expect("spawn");
 

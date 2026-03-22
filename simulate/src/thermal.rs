@@ -55,10 +55,15 @@ pub fn step_thermal(
                 for neighbor_pos in neighbors_6(world_pos) {
                     let neighbor = world.get_voxel(neighbor_pos);
                     let neighbor_props = &materials[neighbor.material];
-                    let k_eff = (props.thermal_conductivity + neighbor_props.thermal_conductivity) * 0.5;
+                    let k_eff =
+                        (props.thermal_conductivity + neighbor_props.thermal_conductivity) * 0.5;
                     let neighbor_temp = f32::from(neighbor.temperature);
-                    delta += k_eff * (neighbor_temp - current_temp) * config.dt_seconds / thermal_capacity * 0.05;
-                    if neighbor.material == 0 || (neighbor.material != 0 && neighbor_props.phase_at_293k == Phase::Gas) {
+                    delta += k_eff * (neighbor_temp - current_temp) * config.dt_seconds
+                        / thermal_capacity
+                        * 0.05;
+                    if neighbor.material == 0
+                        || (neighbor.material != 0 && neighbor_props.phase_at_293k == Phase::Gas)
+                    {
                         radiating_faces += 1;
                     }
                 }
@@ -94,7 +99,8 @@ pub fn step_thermal(
         updated_voxels += 1;
     }
 
-    let convection_swaps = collect_convection_swaps(world, active, materials, config.convection_threshold_kelvin);
+    let convection_swaps =
+        collect_convection_swaps(world, active, materials, config.convection_threshold_kelvin);
     for (lower_pos, upper_pos) in &convection_swaps {
         let mut lower = world.get_voxel(*lower_pos);
         let mut upper = world.get_voxel(*upper_pos);
@@ -147,7 +153,10 @@ fn collect_convection_swaps(
 
 fn supports_convection(voxel: cosmos_core::voxel::Voxel, materials: &MaterialRegistry) -> bool {
     voxel.material != 0
-        && matches!(materials[voxel.material].phase_at_293k, Phase::Liquid | Phase::Gas)
+        && matches!(
+            materials[voxel.material].phase_at_293k,
+            Phase::Liquid | Phase::Gas
+        )
 }
 
 fn neighbors_6(world_pos: WorldPos) -> [WorldPos; 6] {
@@ -191,7 +200,7 @@ mod tests {
     use cosmos_core::voxel::Voxel;
     use cosmos_voxel::VoxelWorld;
 
-    use super::{step_thermal, ThermalStepConfig};
+    use super::{ThermalStepConfig, step_thermal};
     use cosmos_core::material::MaterialRegistry;
 
     #[test]
@@ -220,7 +229,12 @@ mod tests {
             },
         );
 
-        let stats = step_thermal(&mut world, &[coord], &materials, ThermalStepConfig::default());
+        let stats = step_thermal(
+            &mut world,
+            &[coord],
+            &materials,
+            ThermalStepConfig::default(),
+        );
         assert!(stats.updated_voxels >= 2);
         assert!(world.get_voxel(WorldPos { x: 0, y: 0, z: 0 }).temperature < 900);
         assert!(world.get_voxel(WorldPos { x: 1, y: 0, z: 0 }).temperature > 300);
@@ -256,7 +270,12 @@ mod tests {
             },
         );
 
-        let stats = step_thermal(&mut world, &[coord], &materials, ThermalStepConfig::default());
+        let stats = step_thermal(
+            &mut world,
+            &[coord],
+            &materials,
+            ThermalStepConfig::default(),
+        );
         assert!(stats.convective_exchanges >= 1);
         assert!(world.get_voxel(WorldPos { x: 0, y: 1, z: 0 }).temperature >= 420);
     }

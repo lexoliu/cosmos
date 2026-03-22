@@ -12,11 +12,8 @@ fn first_voxel_matches_golden() {
     ))
     .expect("render jpeg");
 
-    let stats = cosmos_test_harness::diff::compare_jpeg_paths(
-        "tests/golden/first_voxel.jpg",
-        &out,
-    )
-    .expect("compare jpeg");
+    let stats = cosmos_test_harness::diff::compare_jpeg_paths("tests/golden/first_voxel.jpg", &out)
+        .expect("compare jpeg");
 
     cosmos_test_harness::diff::assert_diff_within(stats, 0.0, 0)
         .expect("first voxel golden mismatch");
@@ -34,11 +31,8 @@ fn large_voxel_matches_golden() {
     ))
     .expect("render jpeg");
 
-    let stats = cosmos_test_harness::diff::compare_jpeg_paths(
-        "tests/golden/large_voxel.jpg",
-        &out,
-    )
-    .expect("compare jpeg");
+    let stats = cosmos_test_harness::diff::compare_jpeg_paths("tests/golden/large_voxel.jpg", &out)
+        .expect("compare jpeg");
 
     cosmos_test_harness::diff::assert_diff_within(stats, 0.0, 0)
         .expect("large voxel golden mismatch");

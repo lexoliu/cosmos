@@ -6,8 +6,8 @@ use rustc_hash::FxHashMap;
 
 use cosmos_core::coord::ChunkCoord;
 
-use crate::actor::ChunkActor;
 use crate::Tick;
+use crate::actor::ChunkActor;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SchedulerConfig {
@@ -89,7 +89,8 @@ impl LocalScheduler {
         let index = self.actors.len();
         self.actors.push(actor);
         self.actor_index.insert(coord, index);
-        self.actors.sort_by_key(|actor| hilbert_like_key(actor.coord()));
+        self.actors
+            .sort_by_key(|actor| hilbert_like_key(actor.coord()));
         self.reindex();
     }
 
@@ -105,7 +106,9 @@ impl LocalScheduler {
 
     #[must_use]
     pub fn actor(&self, coord: ChunkCoord) -> Option<&ChunkActor> {
-        self.actor_index.get(&coord).map(|&index| &self.actors[index])
+        self.actor_index
+            .get(&coord)
+            .map(|&index| &self.actors[index])
     }
 
     pub fn actor_mut(&mut self, coord: ChunkCoord) -> Option<&mut ChunkActor> {
@@ -186,7 +189,10 @@ impl LocalScheduler {
         }
         match actor.last_tick() {
             None => false,
-            Some(last_tick) => tick.0.saturating_sub(last_tick.0) < u64::from(self.config.low_activity_divisor.max(1)),
+            Some(last_tick) => {
+                tick.0.saturating_sub(last_tick.0)
+                    < u64::from(self.config.low_activity_divisor.max(1))
+            }
         }
     }
 
@@ -204,7 +210,13 @@ impl LocalScheduler {
 }
 
 fn sort_tasks(tasks: &mut [ActorTask]) {
-    tasks.sort_by_key(|task| (task.low_priority, Reverse(task.workload_units), hilbert_like_key(task.coord)));
+    tasks.sort_by_key(|task| {
+        (
+            task.low_priority,
+            Reverse(task.workload_units),
+            hilbert_like_key(task.coord),
+        )
+    });
 }
 
 fn hilbert_like_key(coord: ChunkCoord) -> u64 {
@@ -244,7 +256,10 @@ mod tests {
             low_activity_divisor: 3,
         };
         let mut scheduler = LocalScheduler::new(config);
-        scheduler.insert(actor_with_system(ChunkCoord { x: 0, y: 0, z: 0 }, crate::SimKind::Thermal));
+        scheduler.insert(actor_with_system(
+            ChunkCoord { x: 0, y: 0, z: 0 },
+            crate::SimKind::Thermal,
+        ));
         assert_eq!(scheduler.config(), config);
         assert_eq!(scheduler.actor_count(), 1);
     }
@@ -252,8 +267,14 @@ mod tests {
     #[test]
     fn checkerboard_batches_group_non_adjacent_colors() {
         let mut scheduler = LocalScheduler::new(SchedulerConfig::default());
-        scheduler.insert(actor_with_system(ChunkCoord { x: 0, y: 0, z: 0 }, crate::SimKind::Thermal));
-        scheduler.insert(actor_with_system(ChunkCoord { x: 1, y: 0, z: 0 }, crate::SimKind::Fluid));
+        scheduler.insert(actor_with_system(
+            ChunkCoord { x: 0, y: 0, z: 0 },
+            crate::SimKind::Thermal,
+        ));
+        scheduler.insert(actor_with_system(
+            ChunkCoord { x: 1, y: 0, z: 0 },
+            crate::SimKind::Fluid,
+        ));
         let batches = scheduler.plan_tick(Tick(1));
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].color, ChunkColor::Even);
@@ -265,7 +286,10 @@ mod tests {
         let coord = ChunkCoord { x: 2, y: 0, z: 0 };
         let mut scheduler = LocalScheduler::new(SchedulerConfig::default());
         let actor = ChunkActor::new(coord, ChunkData::new(coord));
-        actor.mailbox().push(ChunkMessage::FluidFlow).expect("queue message");
+        actor
+            .mailbox()
+            .push(ChunkMessage::FluidFlow)
+            .expect("queue message");
         scheduler.insert(actor);
 
         let report = scheduler.begin_tick(Tick(9));
@@ -291,7 +315,13 @@ mod tests {
         let report = scheduler.begin_tick(Tick(10));
         assert_eq!(report.executed_tasks, 1);
         assert_eq!(report.deferred_tasks, 1);
-        assert_eq!(scheduler.actor(ChunkCoord { x: 2, y: 0, z: 0 }).expect("cold actor").last_tick(), Some(Tick(9)));
+        assert_eq!(
+            scheduler
+                .actor(ChunkCoord { x: 2, y: 0, z: 0 })
+                .expect("cold actor")
+                .last_tick(),
+            Some(Tick(9))
+        );
     }
 
     #[test]
@@ -299,10 +329,13 @@ mod tests {
         let coord = ChunkCoord { x: 4, y: 0, z: 0 };
         let mut actor = ChunkActor::new(coord, ChunkData::new(coord));
         let local = LocalPos::new(0, 0, 0);
-        let _ = actor.data_mut().set(local, cosmos_core::voxel::Voxel {
-            material: 12,
-            ..cosmos_core::voxel::Voxel::VACUUM
-        });
+        let _ = actor.data_mut().set(
+            local,
+            cosmos_core::voxel::Voxel {
+                material: 12,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         actor
             .queue_message(ChunkMessage::QueryVoxel {

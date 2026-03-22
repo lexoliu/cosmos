@@ -53,7 +53,9 @@ pub fn step_burning(
         let _ = world.set_voxel(*oxygen_pos, oxygen);
 
         let mut target = world.get_voxel(*ignite_pos);
-        target.temperature = target.temperature.saturating_add(config.heat_gain_kelvin / 2);
+        target.temperature = target
+            .temperature
+            .saturating_add(config.heat_gain_kelvin / 2);
         let ignition_point = materials[target.material].ignition_point.unwrap_or(0.0);
         if ignition_point > 0.0 && f32::from(target.temperature) >= ignition_point {
             target.material = 0;

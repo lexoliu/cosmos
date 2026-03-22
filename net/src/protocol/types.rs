@@ -8,7 +8,9 @@ use crate::protocol::{ChunkSnapshotField, ProtocolError};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
 pub struct SessionId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Encode, Decode)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Encode, Decode,
+)]
 pub struct Tick(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
@@ -72,7 +74,10 @@ impl ChunkDataPacket {
             temperature: ext.map_or_else(Vec::new, |ext| ext.temperature.to_vec()),
             pressure: ext.map_or_else(Vec::new, |ext| ext.pressure.to_vec()),
         };
-        Ok(Self::from_uncompressed(chunk.coord(), &bitcode::encode(&record)))
+        Ok(Self::from_uncompressed(
+            chunk.coord(),
+            &bitcode::encode(&record),
+        ))
     }
 
     pub fn decode_chunk(&self) -> Result<ChunkData, ProtocolError> {
@@ -100,10 +105,14 @@ struct ChunkSnapshot {
 
 impl ChunkSnapshot {
     fn into_chunk(self, coord: ChunkCoord) -> Result<ChunkData, ProtocolError> {
-        let material: Box<[u16; CHUNK_VOLUME]> = self
-            .material
-            .try_into()
-            .map_err(|values: Vec<u16>| ProtocolError::chunk_snapshot_len(ChunkSnapshotField::Material, CHUNK_VOLUME, values.len()))?;
+        let material: Box<[u16; CHUNK_VOLUME]> =
+            self.material.try_into().map_err(|values: Vec<u16>| {
+                ProtocolError::chunk_snapshot_len(
+                    ChunkSnapshotField::Material,
+                    CHUNK_VOLUME,
+                    values.len(),
+                )
+            })?;
         let ext = if self.fluid_type.is_empty()
             && self.fluid_level.is_empty()
             && self.temperature.is_empty()
@@ -113,16 +122,32 @@ impl ChunkSnapshot {
         } else {
             Some(Box::new(ChunkExtData {
                 fluid_type: self.fluid_type.try_into().map_err(|values: Vec<u8>| {
-                    ProtocolError::chunk_snapshot_len(ChunkSnapshotField::FluidType, CHUNK_VOLUME, values.len())
+                    ProtocolError::chunk_snapshot_len(
+                        ChunkSnapshotField::FluidType,
+                        CHUNK_VOLUME,
+                        values.len(),
+                    )
                 })?,
                 fluid_level: self.fluid_level.try_into().map_err(|values: Vec<u8>| {
-                    ProtocolError::chunk_snapshot_len(ChunkSnapshotField::FluidLevel, CHUNK_VOLUME, values.len())
+                    ProtocolError::chunk_snapshot_len(
+                        ChunkSnapshotField::FluidLevel,
+                        CHUNK_VOLUME,
+                        values.len(),
+                    )
                 })?,
                 temperature: self.temperature.try_into().map_err(|values: Vec<u16>| {
-                    ProtocolError::chunk_snapshot_len(ChunkSnapshotField::Temperature, CHUNK_VOLUME, values.len())
+                    ProtocolError::chunk_snapshot_len(
+                        ChunkSnapshotField::Temperature,
+                        CHUNK_VOLUME,
+                        values.len(),
+                    )
                 })?,
                 pressure: self.pressure.try_into().map_err(|values: Vec<u16>| {
-                    ProtocolError::chunk_snapshot_len(ChunkSnapshotField::Pressure, CHUNK_VOLUME, values.len())
+                    ProtocolError::chunk_snapshot_len(
+                        ChunkSnapshotField::Pressure,
+                        CHUNK_VOLUME,
+                        values.len(),
+                    )
                 })?,
             }))
         };

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use bytemuck::{cast_slice, Pod, Zeroable};
+use bytemuck::{Pod, Zeroable, cast_slice};
 
 use crate::GpuContext;
 
@@ -72,17 +72,28 @@ fn align_to(value: u32, alignment: u32) -> u32 {
 }
 
 impl ComputePresenter {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, height: u32) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Self {
         let format_kind = FormatKind::from_surface_format(format);
 
         let (shader_label, shader_src) = match format_kind {
             FormatKind::Bgra8Srgb => (
                 "present_bgra8.wgsl",
-                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/present_bgra8.wgsl")),
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../assets/shaders/present_bgra8.wgsl"
+                )),
             ),
             FormatKind::Rgba16Float => (
                 "present_rgba16f.wgsl",
-                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/present_rgba16f.wgsl")),
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../assets/shaders/present_rgba16f.wgsl"
+                )),
             ),
         };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -141,7 +152,10 @@ impl ComputePresenter {
             cache: None,
         });
 
-        let bytes_per_row = align_to(width * format_kind.bytes_per_pixel(), wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let bytes_per_row = align_to(
+            width * format_kind.bytes_per_pixel(),
+            wgpu::COPY_BYTES_PER_ROW_ALIGNMENT,
+        );
         let out_size = u64::from(bytes_per_row) * u64::from(height);
 
         let out = device.create_buffer(&wgpu::BufferDescriptor {
@@ -204,7 +218,10 @@ impl ComputePresenter {
     pub fn resize(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) {
         self.width = width;
         self.height = height;
-        self.bytes_per_row = align_to(width * self.format_kind.bytes_per_pixel(), wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        self.bytes_per_row = align_to(
+            width * self.format_kind.bytes_per_pixel(),
+            wgpu::COPY_BYTES_PER_ROW_ALIGNMENT,
+        );
 
         let out_size = u64::from(self.bytes_per_row) * u64::from(height);
         self.out = device.create_buffer(&wgpu::BufferDescriptor {
@@ -219,13 +236,21 @@ impl ComputePresenter {
 
     pub fn set_overlay_state(&mut self, frame_index: u32, overlay_value: u32, overlay_max: u32) {
         assert!(overlay_max > 0, "overlay_max must be greater than zero");
-        assert!(overlay_value <= overlay_max, "overlay_value exceeded overlay_max");
+        assert!(
+            overlay_value <= overlay_max,
+            "overlay_value exceeded overlay_max"
+        );
         self.frame_index = frame_index;
         self.overlay_value = overlay_value;
         self.overlay_max = overlay_max;
     }
 
-    pub fn upload_scene_words(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene_words: &[u64]) {
+    pub fn upload_scene_words(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene_words: &[u64],
+    ) {
         let size = std::cmp::max(scene_words.len(), 1) * std::mem::size_of::<u64>();
         if self.scene_words.size() != size as u64 {
             self.scene_words = device.create_buffer(&wgpu::BufferDescriptor {
@@ -235,7 +260,11 @@ impl ComputePresenter {
                 mapped_at_creation: false,
             });
         }
-        let data: &[u64] = if scene_words.is_empty() { &[0] } else { scene_words };
+        let data: &[u64] = if scene_words.is_empty() {
+            &[0]
+        } else {
+            scene_words
+        };
         queue.write_buffer(&self.scene_words, 0, cast_slice(data));
     }
 

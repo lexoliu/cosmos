@@ -22,7 +22,11 @@ struct Params {
 
 fn align_to(value: u32, alignment: u32) -> u32 {
     let rem = value % alignment;
-    if rem == 0 { value } else { value + (alignment - rem) }
+    if rem == 0 {
+        value
+    } else {
+        value + (alignment - rem)
+    }
 }
 
 pub async fn render_present_shader_to_jpeg(
@@ -68,87 +72,115 @@ pub async fn render_present_shader_to_jpeg(
         _padding1: 0,
         _padding2: 0,
     };
-    gpu.queue.write_buffer(&params_buf, 0, bytemuck::bytes_of(&params));
+    gpu.queue
+        .write_buffer(&params_buf, 0, bytemuck::bytes_of(&params));
 
-    let shader_src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/present_bgra8.wgsl"));
-    let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("present_bgra8.wgsl"),
-        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader_src)),
-    });
+    let shader_src = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/shaders/present_bgra8.wgsl"
+    ));
+    let shader = gpu
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("present_bgra8.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader_src)),
+        });
 
-    let bgl = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("present bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+    let bgl = gpu
+        .device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("present bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            },
-        ],
-    });
+            ],
+        });
 
-    let layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("present pl"),
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
+    let layout = gpu
+        .device
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("present pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
 
-    let pipeline = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("present pipeline"),
-        layout: Some(&layout),
-        module: &shader,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
+    let pipeline = gpu
+        .device
+        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("present pipeline"),
+            layout: Some(&layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
 
-    let scene_words: [u64; 1] = if matches!(preset, ScenePreset::Clear) { [0] } else { [1] };
+    let scene_words: [u64; 1] = if matches!(preset, ScenePreset::Clear) {
+        [0]
+    } else {
+        [1]
+    };
     let scene_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("present scene words"),
         size: std::mem::size_of_val(&scene_words) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    gpu.queue.write_buffer(&scene_buf, 0, bytemuck::cast_slice(&scene_words));
+    gpu.queue
+        .write_buffer(&scene_buf, 0, bytemuck::cast_slice(&scene_words));
 
     let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("present bg"),
         layout: &bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: out.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: params_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: scene_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: out.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: params_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: scene_buf.as_entire_binding(),
+            },
         ],
     });
 
-    let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("present encoder"),
-    });
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("present encoder"),
+        });
 
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -170,7 +202,10 @@ pub async fn render_present_shader_to_jpeg(
     });
 
     // Drive the map callback.
-    gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None })?;
+    gpu.device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    })?;
     rx.await.context("map_async dropped")??;
 
     let data = slice.get_mapped_range();

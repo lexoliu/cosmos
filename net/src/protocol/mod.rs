@@ -42,7 +42,11 @@ impl ProtocolError {
     }
 
     #[must_use]
-    pub const fn chunk_snapshot_len(field: ChunkSnapshotField, expected: usize, actual: usize) -> Self {
+    pub const fn chunk_snapshot_len(
+        field: ChunkSnapshotField,
+        expected: usize,
+        actual: usize,
+    ) -> Self {
         Self::ChunkSnapshotLenMismatch {
             field,
             expected,

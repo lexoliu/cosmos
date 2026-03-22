@@ -34,11 +34,12 @@ impl KeplerOrbit {
         let apoapsis = self.semi_major_axis * (1.0 + self.eccentricity);
         let periapsis = self.semi_major_axis * (1.0 - self.eccentricity);
         let a = self.semi_major_axis;
-        let current_velocity = if (current_radius - apoapsis).abs() < (current_radius - periapsis).abs() {
-            (mu * (2.0 / current_radius - 1.0 / a)).sqrt()
-        } else {
-            (mu * (2.0 / current_radius - 1.0 / a)).sqrt()
-        };
+        let current_velocity =
+            if (current_radius - apoapsis).abs() < (current_radius - periapsis).abs() {
+                (mu * (2.0 / current_radius - 1.0 / a)).sqrt()
+            } else {
+                (mu * (2.0 / current_radius - 1.0 / a)).sqrt()
+            };
         (circular_velocity - current_velocity).abs()
     }
 

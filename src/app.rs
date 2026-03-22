@@ -1,5 +1,5 @@
 use cosmos_core::coord::WorldPos;
-use cosmos_planet::{GameWorld, generate_chunk, PlanetDef, PlanetRegistry};
+use cosmos_planet::{GameWorld, PlanetDef, PlanetRegistry, generate_chunk};
 
 use crate::i18n::{Language, Localizer};
 use crate::loading::{LoadingPhase, LoadingState};
@@ -9,7 +9,10 @@ use crate::menu::{StartMenuAction, StartMenuState};
 pub enum AppScreen {
     StartMenu(StartMenuState),
     Loading(LoadingSession),
-    InGame { world: GameWorld, active_planet: PlanetDef },
+    InGame {
+        world: GameWorld,
+        active_planet: PlanetDef,
+    },
     Settings,
     Exiting,
 }
@@ -49,7 +52,8 @@ impl LoadingSession {
             let chunk = generate_chunk(&self.active_planet, coord);
             self.world.insert_generated_chunk(chunk);
         }
-        self.state.set_completed_steps(total - self.remaining_chunks.len());
+        self.state
+            .set_completed_steps(total - self.remaining_chunks.len());
     }
 
     #[must_use]
@@ -64,7 +68,10 @@ impl LoadingSession {
 
     #[must_use]
     pub fn into_game(self) -> (GameWorld, PlanetDef) {
-        assert!(self.is_complete(), "cannot enter game before loading completes");
+        assert!(
+            self.is_complete(),
+            "cannot enter game before loading completes"
+        );
         (self.world, self.active_planet)
     }
 }
@@ -79,8 +86,11 @@ pub struct CosmosApp {
 impl CosmosApp {
     #[must_use]
     pub fn bootstrap() -> Self {
-        let planets = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/planets.toml")))
-            .expect("failed to parse assets/planets.toml");
+        let planets = PlanetRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/planets.toml"
+        )))
+        .expect("failed to parse assets/planets.toml");
         Self {
             screen: AppScreen::StartMenu(StartMenuState::default()),
             planets,
@@ -92,7 +102,10 @@ impl CosmosApp {
     pub fn spawn_point(&self) -> Option<WorldPos> {
         match &self.screen {
             AppScreen::InGame { active_planet, .. } => active_planet.spawn_point,
-            AppScreen::StartMenu(_) | AppScreen::Loading(_) | AppScreen::Settings | AppScreen::Exiting => None,
+            AppScreen::StartMenu(_)
+            | AppScreen::Loading(_)
+            | AppScreen::Settings
+            | AppScreen::Exiting => None,
         }
     }
 
@@ -103,11 +116,15 @@ impl CosmosApp {
             AppScreen::Loading(session) => {
                 session.advance(1);
                 if session.is_complete() {
-                    let (world, active_planet) = match std::mem::replace(&mut self.screen, AppScreen::Exiting) {
-                        AppScreen::Loading(session) => session.into_game(),
-                        _ => unreachable!("loading screen swapped during loading completion"),
+                    let (world, active_planet) =
+                        match std::mem::replace(&mut self.screen, AppScreen::Exiting) {
+                            AppScreen::Loading(session) => session.into_game(),
+                            _ => unreachable!("loading screen swapped during loading completion"),
+                        };
+                    self.screen = AppScreen::InGame {
+                        world,
+                        active_planet,
                     };
-                    self.screen = AppScreen::InGame { world, active_planet };
                 }
                 0
             }
@@ -122,7 +139,10 @@ impl CosmosApp {
     pub fn activate_menu_selection(&mut self) {
         let selected = match &self.screen {
             AppScreen::StartMenu(menu) => menu.selected(),
-            AppScreen::Loading(_) | AppScreen::InGame { .. } | AppScreen::Settings | AppScreen::Exiting => return,
+            AppScreen::Loading(_)
+            | AppScreen::InGame { .. }
+            | AppScreen::Settings
+            | AppScreen::Exiting => return,
         };
 
         self.screen = match selected {

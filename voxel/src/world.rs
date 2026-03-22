@@ -39,7 +39,9 @@ impl VoxelWorld {
 
     pub fn get_or_create_chunk(&mut self, coord: ChunkCoord) -> &mut ChunkData {
         self.dirty.insert(coord);
-        self.chunks.entry(coord).or_insert_with(|| ChunkData::new(coord))
+        self.chunks
+            .entry(coord)
+            .or_insert_with(|| ChunkData::new(coord))
     }
 
     pub fn insert_chunk(&mut self, chunk: ChunkData) -> Option<ChunkData> {

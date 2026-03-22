@@ -1,4 +1,6 @@
-use wgpu::{Backends, DeviceDescriptor, InstanceDescriptor, Limits, PowerPreference, RequestAdapterOptions};
+use wgpu::{
+    Backends, DeviceDescriptor, InstanceDescriptor, Limits, PowerPreference, RequestAdapterOptions,
+};
 
 use crate::context::{RenderContext, SurfaceConfig};
 use crate::error::RenderError;
@@ -19,7 +21,9 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
-    pub async fn new(window: winit::window::Window) -> Result<(Self, winit::window::Window), RenderError> {
+    pub async fn new(
+        window: winit::window::Window,
+    ) -> Result<(Self, winit::window::Window), RenderError> {
         let instance = wgpu::Instance::new(InstanceDescriptor {
             backends: Backends::all(),
             flags: wgpu::InstanceFlags::default(),
@@ -44,7 +48,8 @@ impl GpuContext {
 
         let capabilities = surface.get_capabilities(&adapter);
         let size = window.inner_size();
-        let render_ctx = RenderContext::from_capabilities(size.width.max(1), size.height.max(1), &capabilities)?;
+        let render_ctx =
+            RenderContext::from_capabilities(size.width.max(1), size.height.max(1), &capabilities)?;
         let requested_features = wgpu::Features::empty();
 
         let (device, queue) = adapter
@@ -102,7 +107,8 @@ impl GpuContext {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface.configure(&self.device, &self.surface_config);
-        self.presenter.resize(&self.device, &self.queue, width, height);
+        self.presenter
+            .resize(&self.device, &self.queue, width, height);
         self.render_ctx = RenderContext {
             surface: SurfaceConfig {
                 width,

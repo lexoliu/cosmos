@@ -7,12 +7,12 @@ pub mod thermal;
 pub mod weather;
 
 pub use active::{ActiveChunks, SimKind};
-pub use burning::{step_burning, BurningStepConfig, BurningStepStats};
-pub use chemistry::{step_chemistry, ChemistryStepStats};
-pub use fluid::{step_fluid, FluidStepConfig, FluidStepStats};
-pub use granular::{step_granular, GranularStepStats};
-pub use thermal::{step_thermal, ThermalStepConfig, ThermalStepStats};
-pub use weather::{step_weather, WeatherState, WeatherStepConfig};
+pub use burning::{BurningStepConfig, BurningStepStats, step_burning};
+pub use chemistry::{ChemistryStepStats, step_chemistry};
+pub use fluid::{FluidStepConfig, FluidStepStats, step_fluid};
+pub use granular::{GranularStepStats, step_granular};
+pub use thermal::{ThermalStepConfig, ThermalStepStats, step_thermal};
+pub use weather::{WeatherState, WeatherStepConfig, step_weather};
 
 use cosmos_core::coord::{ChunkCoord, LocalPos};
 use cosmos_core::material::{MaterialRegistry, Phase};

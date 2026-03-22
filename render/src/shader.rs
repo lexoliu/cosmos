@@ -2,7 +2,11 @@ use crate::pipeline::ComputeShaderKind;
 
 macro_rules! shader_source {
     ($relative:literal) => {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders/", $relative))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/shaders/",
+            $relative
+        ))
     };
 }
 

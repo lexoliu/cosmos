@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{bail, Context};
+use anyhow::{Context, bail};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImageDiffStats {

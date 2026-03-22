@@ -18,8 +18,9 @@ pub fn generate_chunk(planet: &PlanetDef, coord: ChunkCoord) -> ChunkData {
         let dist2 = dx * dx + dy * dy + dz * dz;
         let dist = (dist2 as f64).sqrt();
         let radius = planet.radius as f64;
-        let height_offset = f64::from(noise.get_noise_3d(world.x as f32, world.y as f32, world.z as f32))
-            * f64::from(planet.noise_params.amplitude);
+        let height_offset =
+            f64::from(noise.get_noise_3d(world.x as f32, world.y as f32, world.z as f32))
+                * f64::from(planet.noise_params.amplitude);
         let surface_radius = radius + height_offset;
         let subsurface_radius = (surface_radius - 5.0).max(0.0);
         let core_radius = radius * 0.3;
@@ -65,19 +66,24 @@ pub fn generate_chunks<'a>(
     planet: &'a PlanetDef,
     coords: impl IntoIterator<Item = ChunkCoord> + 'a,
 ) -> impl Iterator<Item = ChunkData> + 'a {
-    coords.into_iter().map(move |coord| generate_chunk(planet, coord))
+    coords
+        .into_iter()
+        .map(move |coord| generate_chunk(planet, coord))
 }
 
 #[cfg(test)]
 mod tests {
     use cosmos_core::coord::ChunkCoord;
 
-    use crate::{generate_chunk, generate_chunks, PlanetRegistry};
+    use crate::{PlanetRegistry, generate_chunk, generate_chunks};
 
     #[test]
     fn generation_is_deterministic_for_same_chunk() {
-        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/planets.toml")))
-            .expect("parse planets.toml");
+        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/planets.toml"
+        )))
+        .expect("parse planets.toml");
         let planet = registry.get_by_name("start").expect("start planet");
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let a = generate_chunk(planet, coord);
@@ -87,8 +93,11 @@ mod tests {
 
     #[test]
     fn batch_generation_count_matches_input() {
-        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/planets.toml")))
-            .expect("parse planets.toml");
+        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/planets.toml"
+        )))
+        .expect("parse planets.toml");
         let planet = registry.get_by_name("start").expect("start planet");
         let coords = vec![
             ChunkCoord { x: 0, y: 0, z: 0 },
@@ -101,8 +110,11 @@ mod tests {
 
     #[test]
     fn neighboring_chunks_are_not_identical_after_noise() {
-        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/planets.toml")))
-            .expect("parse planets.toml");
+        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/planets.toml"
+        )))
+        .expect("parse planets.toml");
         let planet = registry.get_by_name("start").expect("start planet");
         let a = generate_chunk(planet, ChunkCoord { x: 0, y: 7, z: 0 });
         let b = generate_chunk(planet, ChunkCoord { x: 1, y: 7, z: 0 });

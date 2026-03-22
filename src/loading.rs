@@ -19,7 +19,10 @@ impl LoadingState {
 
     #[must_use]
     pub fn with_total(phase: LoadingPhase, total_steps: usize) -> Self {
-        assert!(total_steps > 0, "loading total_steps must be greater than zero");
+        assert!(
+            total_steps > 0,
+            "loading total_steps must be greater than zero"
+        );
         Self {
             phase,
             frame: 0,

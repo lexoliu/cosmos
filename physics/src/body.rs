@@ -62,4 +62,8 @@ impl VoxelBody {
             inertia_tensor: self.inertia_tensor,
         }
     }
+
+    pub fn insert_chunk(&mut self, coord: ChunkCoord, chunk: ChunkData) -> Option<ChunkData> {
+        self.chunks.insert(coord, chunk)
+    }
 }

@@ -1,0 +1,32 @@
+use rustc_hash::FxHashMap;
+
+use crate::VoxelBody;
+
+#[derive(Debug, Default)]
+pub struct BodyRegistry {
+    bodies: FxHashMap<u64, VoxelBody>,
+}
+
+impl BodyRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, body: VoxelBody) -> Option<VoxelBody> {
+        self.bodies.insert(body.id, body)
+    }
+
+    #[must_use]
+    pub fn get(&self, id: u64) -> Option<&VoxelBody> {
+        self.bodies.get(&id)
+    }
+
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut VoxelBody> {
+        self.bodies.get_mut(&id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&u64, &VoxelBody)> {
+        self.bodies.iter()
+    }
+}

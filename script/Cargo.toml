@@ -13,5 +13,6 @@ wasmtime.workspace = true
 wasmtime-wasi.workspace = true
 wit-bindgen.workspace = true
 rayon.workspace = true
+rustc-hash.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }

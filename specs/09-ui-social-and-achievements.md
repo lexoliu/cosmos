@@ -52,37 +52,142 @@ Minimum functionality:
 
 ## Localization (i18n)
 
-The `Localizer` (`src/i18n.rs`) provides:
+The `Localizer` (`src/i18n.rs`) provides runtime string lookup by key, with language-specific string tables loaded from locale files.
 
-- Runtime language switching
-- Coverage across start menu, loading, settings, and in-game UI
-- Window title localization
-- All user-facing strings go through the localizer — no hardcoded display text
+### Architecture
+
+```
+Localizer {
+    current_locale: String,             // e.g. "en", "zh-CN", "ja"
+    strings: FxHashMap<String, String>, // key → localized string
+}
+```
+
+Locale files stored in `assets/locales/`:
+
+```
+assets/locales/
+├── en.toml                            // English (default / fallback)
+├── zh-CN.toml                         // Simplified Chinese
+├── ja.toml                            // Japanese
+├── ko.toml                            // Korean
+└── ...
+```
+
+Each locale file maps string keys to localized text:
+
+```toml
+# en.toml
+[ui]
+start_menu.new_game = "New Game"
+start_menu.continue = "Continue"
+loading.generating = "Generating world..."
+hud.health = "Health"
+hud.hunger = "Hunger"
+
+[items]
+item.stone_pickaxe = "Stone Pickaxe"
+item.iron_ingot = "Iron Ingot"
+
+[materials]
+material.stone = "Stone"
+material.iron_ore = "Iron Ore"
+
+[creatures]
+creature.wolf = "Wolf"
+creature.cave_worm = "Cave Worm"
+
+[achievements]
+achievement.lumberjack = "Lumberjack"
+achievement.lumberjack.desc = "Obtain your first wood block"
+
+[hints]
+hint.find_trees = "Find trees to gather wood"
+hint.build_shelter = "Build a shelter before nightfall"
+```
+
+### TOML data file integration
+
+Content-defining TOML files (`materials.toml`, `items.toml`, `creatures.toml`, `achievements.toml`, etc.) use i18n keys instead of hardcoded display names:
+
+```toml
+# materials.toml
+[[material]]
+id = "stone"
+name = "material.stone"               # i18n key, resolved at display time
+density = 2700.0
+# ...
+```
+
+The `name` field in all registry definitions is an i18n key. Display code calls `localizer.get(def.name)` to obtain the localized string. This means adding a new language requires only a new locale TOML file — no changes to material/item/creature definitions.
+
+### Runtime switching
+
+- Language can be changed at any time via settings menu
+- Changing language reloads the locale file and updates all displayed strings immediately
+- Window title updates via `winit::Window::set_title`
+- No application restart required
+
+### Fallback
+
+Missing keys fall back to the English locale file. If the English key is also missing, the raw key string is displayed (e.g., "material.stone") — this makes missing translations immediately visible during development.
 
 ## In-game HUD
 
-The planned HUD layers (egui-based):
+### Layout
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ [Compass/Direction]              [Achievement toast area]    │
+│                                  [System messages]           │
+│                                                              │
+│                                                              │
+│                         [+]  ← crosshair                     │
+│                      [interaction prompt]                     │
+│                                                              │
+│                                                              │
+│ [Body part       ]                                           │
+│ [silhouette      ]   [Chat messages]                         │
+│ [HP ████████░░  ]                                            │
+│ [HU ██████░░░░  ]   [1][2][3][4][5][6][7][8][9] ← hotbar   │
+│ [O₂ ██████████  ]   [ selected item name ]                   │
+│ [°C ████████░░  ]                                            │
+│ [☢  ░░░░░░░░░░  ]   [Equipment durability icons]            │
+└──────────────────────────────────────────────────────────────┘
+```
 
 ### Survival indicators
 
-- Health, hunger, oxygen, body temperature, radiation — displayed as bars or icons
-- Warning states (low oxygen, extreme temperature) trigger visual alerts
+- **Left side, bottom**: five vertical bars for HP, hunger, oxygen, body temperature, radiation
+- Bars change color at thresholds: green → yellow (50%) → red (25%)
+- **Body part silhouette**: small humanoid outline showing per-part health via color coding (green → yellow → red → dark/destroyed). Damaged parts pulse. Located above stat bars.
+- **Equipment durability**: small icons next to each equipped slot showing remaining durability as a fill bar
+- **Warning overlay**: screen edge vignette effects for critical states (red pulse = low HP, blue tint = freezing, orange = overheating, green haze = radiation, darkening = low O₂)
 
 ### Hotbar
 
-- Material/item quick-select (number keys 1-9)
-- Currently selected material indicator
+- Bottom center: 9 slots showing item/material icons
+- Number keys 1-9 for quick-select, scroll wheel to cycle
+- Selected slot highlighted with border
+- Item name and count displayed below hotbar
+- Durability bar on tool slots
 
 ### Crosshair and interaction
 
 - Center crosshair for voxel targeting
-- Hit position + face normal from ray march readback
-- Context-sensitive interaction prompts (place, break, open, harvest)
+- Hit position + face normal from ray march GPU readback (one pixel read-back per frame)
+- Context-sensitive prompt below crosshair: "Break" / "Place" / "Open" / "Harvest" / "Enter" / "Trade"
+- Target block outline rendered as wireframe overlay (compute pass)
 
-### Minimap / compass
+### Compass
 
-- Directional indicator
-- Starter area map marker (unlocked via achievement)
+- Top center: cardinal direction indicator (N/S/E/W) with degree heading
+- Waypoint markers for: spawn point, bed, death location (temporary), custom markers
+- Planet name when looking at a planet in space
+
+### Coordinates
+
+- Debug overlay (toggle with F3): world position (WorldPos), chunk coordinate, biome, light level, temperature, FPS, entity count
 
 ## Chat system
 
@@ -175,6 +280,196 @@ The client startup shell already demonstrates the design preference for:
 - Stateful loading rather than instant transitions
 
 This philosophy carries into all future UI work: construction progress, automation status, exploration discovery, and progression surfaces should all communicate real state to the player.
+
+## Tutorial and guidance
+
+No forced tutorial — guidance is emergent through lightweight hints and the achievement system:
+
+### Task hints
+
+- Small text prompt at top of screen, triggered by context: "Find trees to gather wood" (on first spawn), "Build a shelter before nightfall" (as sun sets), "Place ore in the furnace" (when near furnace with ore in hand)
+- Hints are suppressed once the corresponding achievement is unlocked
+- Hints can be globally disabled in settings
+- All hint text goes through the Localizer
+
+### Achievement-driven guidance
+
+The achievement tree (spec 02) doubles as a progression guide. Locked achievements display "???" descriptions until their parent is unlocked, revealing the next objective. The achievement menu serves as an implicit quest log.
+
+### No tutorial popups, no cutscenes, no forced sequences
+
+The design philosophy is Minecraft-style discovery: the world teaches through consequence. Fire burns you, vacuum suffocates you, cold freezes you. Hints point the player toward survival actions, but never lock controls or force interaction sequences.
+
+## Save management
+
+### Singleplayer saves
+
+```
+SaveMeta {
+    name: String,                       // player-chosen save name
+    created: u64,                       // Unix timestamp
+    last_played: u64,
+    play_time_seconds: u64,
+    world_seed: u64,
+    game_mode: GameMode,
+    thumbnail: Option<Vec<u8>>,         // screenshot at last save (JPEG, 320×180)
+}
+```
+
+Save data is stored in `dirs::data_dir()/cosmos/saves/<save_name>/`:
+- `world.redb` — the redb database (chunks, scripts, players, events)
+- `meta.toml` — save metadata
+- `thumbnail.jpg` — last screenshot
+
+### Save list UI
+
+Start menu "Continue" → list of saves sorted by `last_played`:
+- Each entry shows: name, game mode, play time, last played date, thumbnail
+- Actions: Load / Rename / Delete / Export (zip) / Import (zip)
+- "New Game" creates a new save directory with generated world seed
+
+### Multiplayer server saves
+
+Dedicated servers store world data in a configured directory. Server config controls:
+- Auto-save interval (default: 5 minutes)
+- Backup rotation (keep last N saves, default: 5)
+- Manual backup via admin command `/backup`
+
+## Settings menu
+
+### Categories
+
+| Category | Settings |
+|----------|----------|
+| Graphics | Quality tier (Standard/High), render scale override, VSync, FPS cap, HDR toggle |
+| Audio | Master / Music / Effects / Voice / Ambient volume sliders |
+| Controls | Key bindings (fully rebindable), mouse sensitivity, invert Y, gamepad bindings |
+| Language | Language selection (runtime switch, immediate effect) |
+| Gameplay | FOV slider (60-120°), crosshair style, hint toggle, coordinate display toggle |
+| Accessibility | Colorblind mode (future), subtitle size, UI scale |
+
+Settings persist to `dirs::config_dir()/cosmos/settings.toml`.
+
+## Server administration
+
+### Admin commands
+
+Chat commands prefixed with `/`, available only to players whose public key is in `ServerConfig.admins`:
+
+| Command | Effect |
+|---------|--------|
+| `/kick <player>` | Disconnect player |
+| `/ban <player>` | Add to ban list + disconnect |
+| `/unban <player>` | Remove from ban list |
+| `/tp <player> <x> <y> <z>` | Teleport player |
+| `/give <player> <item> <count>` | Spawn items in player inventory |
+| `/gamemode <player> <mode>` | Change game mode |
+| `/time <ticks>` | Set world time |
+| `/weather <type>` | Force weather |
+| `/backup` | Trigger immediate world backup |
+| `/whitelist add/remove <key>` | Manage whitelist |
+| `/invite <player>` | Generate invitation code (see identity system) |
+
+### Server configuration
+
+`server.toml`:
+
+```toml
+[server]
+name = "My Cosmos Server"
+max_players = 32
+tick_rate = 20
+view_distance = 8
+pvp = true
+game_mode = "survival"
+
+[access]
+whitelist_enabled = false             # open server by default
+invite_only = false                   # optional invitation system, default off
+admins = ["COSMOS-A3F7-BK9X"]        # admin public key short codes
+banned = []
+
+[world]
+seed = 42
+auto_save_interval_seconds = 300
+backup_count = 5
+
+[performance]
+max_creatures = 500
+creature_view_distance = 64
+pathfinding_budget = 50000
+```
+
+## Player identity and authentication
+
+### Asymmetric key identity
+
+Player identity is based on a local ed25519 key pair. No central authentication server, no account registration, no email, no password.
+
+```
+PlayerIdentity {
+    public_key: ed25519::PublicKey,      // permanent identity
+    display_name: String,
+    signature: ed25519::Signature,      // signature over display_name
+}
+```
+
+On first launch, the client generates an ed25519 key pair:
+- Private key stored at `dirs::data_dir()/cosmos/identity.key`
+- Public key derived from private key
+- The public key **is** the player identity — globally unique, unforgeable
+
+### Short codes
+
+Public keys are represented as human-readable short codes for friend sharing and server administration:
+
+```
+COSMOS-<first 8 bytes of public key, base32 encoded>
+Example: COSMOS-A3F7-BK9X
+```
+
+Short codes can also be shared as QR codes for in-person exchange.
+
+### Connection handshake
+
+After QUIC TLS 1.3 handshake (Quinn already provides encrypted transport):
+
+1. Server sends a random challenge nonce
+2. Client signs `(challenge_nonce, timestamp)` with private key → sends `AuthRequest { identity, timestamp, challenge_signature }`
+3. Server verifies signature against public key → confirms client holds the private key
+4. Server checks: not banned, whitelist pass (if enabled), invitation valid (if invite-only), player count below max
+5. Accept or reject with reason
+
+### Invitation system
+
+When `invite_only = true` in server config:
+
+- Only players with a valid invitation can join
+- Admins generate invitation codes via `/invite` command → produces a signed token containing the server's public key + expiry
+- Invitation codes are short strings (e.g., `INV-7K3M-P2NX-YYYY`) shareable out-of-band (chat, email)
+- First connection with a valid invitation code registers the player's public key on the server's allowed list
+- Subsequent connections from the same public key no longer need the invitation code
+- Invitations can have expiry times and usage limits (single-use or multi-use)
+
+### Friend system
+
+Entirely client-side, no server involvement:
+
+- Player A shares their short code (or QR code) with Player B
+- Player B adds the short code to their local friend list
+- When connecting to a server, the client checks if any friends' public keys appear in the player list → shows friend indicators in the player list / chat
+- Friend list stored at `dirs::data_dir()/cosmos/friends.toml`
+
+### Why not centralized accounts
+
+- No single point of failure — server operation does not depend on any external service
+- Offline-capable — LAN games work without internet
+- Data sovereignty — the player owns their identity, not a platform
+- Ban evasion cost — regenerating a key pair loses all saved data, achievements, reputation, and friend connections associated with the old identity
+
+### Dependency
+
+`ed25519-dalek` crate: pure Rust, no unsafe, ~200 KB. Signature verification: microseconds.
 
 ## Gamepad support
 

@@ -66,6 +66,9 @@ Note: `ScriptSave` carries both source code (for editing/auditing) and compiled 
 ServerPacket {
     ChunkData(lz4-compressed),
     EntityUpdate,
+    CreatureSpawn { def_id: u16, creature_id: u64, pos: WorldPos, variation: BodyVariation },
+    CreatureDeath { creature_id: u64, drops: Vec<DropEntry> },
+    CreatureUpdate { creature_id: u64, pos: WorldPos, rotation: Quat, part_health: Vec<f32> },
     VoxelChange,
     PlayerJoined / PlayerLeft,
     ChatBroadcast { sender_name: String, content: String },
@@ -153,6 +156,7 @@ The storage crate (`cosmos-storage`) provides a redb-backed persistence layer.
 | `CHUNK_TABLE` | `[u8; 12]` (ChunkCoord) | `Vec<u8>` (zstd-compressed ChunkData) | World voxel persistence |
 | `SCRIPT_TABLE` | `[u8; 12]` (WorldPos) | `Vec<u8>` (bitcode ScriptRecord) | Script source + compiled wasm |
 | `CHAT_TABLE` | `u64` (timestamp) | `Vec<u8>` (bitcode ChatRecord) | Chat history |
+| `CREATURE_TABLE` | `u64` (creature id) | `Vec<u8>` (bitcode CreatureState) | Creature position, health, needs, behavior state |
 | `EVENT_TABLE` | — | — | World event log |
 | `PLAYER_TABLE` | — | — | Player position, inventory, stats, blueprints, tech progress, achievements |
 

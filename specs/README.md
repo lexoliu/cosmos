@@ -15,6 +15,7 @@ They intentionally do **not** split content into "implemented" versus "planned" 
 - [02-gameplay-and-progression.md](./02-gameplay-and-progression.md) — modes, survival, tech ladder, planets, early-game loop, achievements
 - [03-world-voxel-and-planet-model.md](./03-world-voxel-and-planet-model.md) — coordinates, voxel payload, materials, reactions, chunks, planets, generation
 - [04-simulation-physics-and-actors.md](./04-simulation-physics-and-actors.md) — thermal, fluid, granular, combustion, weather, rigid body, orbit, actor model
+- [04b-vegetation-fauna-and-player-body.md](./04b-vegetation-fauna-and-player-body.md) — player body, vegetation (L-system trees, biomes), fauna (behavior trees, voxel creatures, pathfinding)
 - [05-rendering-platforms-and-performance.md](./05-rendering-platforms-and-performance.md) — S64, full compute pipeline, ReSTIR GI, atmosphere, quality, DRS, LOD, platform backends
 - [06-audio-and-voice.md](./06-audio-and-voice.md) — acoustic ray tracing, reverb, medium effects, spatial voice communication
 - [07-networking-storage-and-runtime.md](./07-networking-storage-and-runtime.md) — QUIC transport, persistence, server game loop, runtime decomposition, parallelism

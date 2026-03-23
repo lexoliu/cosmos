@@ -106,16 +106,16 @@ The `server/` crate exists for **headless dedicated server** deployment — 24/7
 
 | Crate | Purpose |
 |-------|---------|
-| `cosmos-core` | Coordinates, materials, voxel types, reactions, crops, recipes, signals, directions, constants. Depended on by every other crate. |
+| `cosmos-core` | Coordinates, materials, voxel types, reactions, crops, recipes, signals, directions, constants, creature/vegetation definitions, behavior tree types. Depended on by every other crate. |
 | `cosmos-voxel` | ChunkData, ChunkExtData, VoxelWorld, S64 builder, dirty tracking |
-| `cosmos-simulate` | Thermal, fluid, granular, burning, chemistry, weather, active chunk tracking |
+| `cosmos-simulate` | Thermal, fluid, granular, burning, chemistry, weather, active chunk tracking, vegetation growth, creature AI/spawning/needs |
 | `cosmos-physics` | VoxelBody, mass properties, rigid body integration, collision, fracture (UnionFind), orbit |
 | `cosmos-render` | wgpu context, compute pipeline, S64 GPU upload, ray march, shading, all post-processing, camera, input, quality, platform capabilities, DRS |
 | `cosmos-audio` | kira integration, acoustic ray tracing, dynamic reverb, medium effects, voice capture/codec pipeline |
 | `cosmos-net` | QUIC transport (quinn), protocol types, packet enums, prediction history, interest management |
 | `cosmos-script` | Wasmtime runtime, WIT bindings, script validator, compute chip/quota management, processor instance map |
 | `cosmos-storage` | redb persistence facade, chunk/script/chat/event tables, storage worker, batch write orchestration |
-| `cosmos-planet` | PlanetDef, PlanetRegistry, deterministic chunk generation (fastnoise-lite), biome parameters |
+| `cosmos-planet` | PlanetDef, PlanetRegistry, deterministic chunk generation (fastnoise-lite), biome parameters, VegetationRegistry, L-system evaluator, vegetation placement |
 | `cosmos-industry` | Agriculture overlays, signal network, logistics, machines, mechanical components, power networks |
 | `cosmos-test-harness` | Headless GPU setup, snapshot comparison, deterministic replay framework, world builder DSL |
 
@@ -160,7 +160,15 @@ Game content is primarily defined through TOML data files rather than code:
 | `assets/crops.toml` | ~15 crop definitions with growth stages, requirements, yields | `CropRegistry` in `cosmos-core` |
 | `assets/machines.toml` | Machine block definitions | Machine system in `cosmos-industry` |
 | `assets/recipes.toml` | Crafting recipes: inputs + outputs + duration + energy + temperature requirements | `RecipeRegistry` in `cosmos-core` |
+| `assets/vegetation.toml` | Tree species (L-system rules, canopy parameters, biome mappings, growth stages) | `VegetationRegistry` in `cosmos-planet` |
+| `assets/creatures.toml` | Creature definitions (body plan, locomotion, senses, behavior template, stats, spawn, drops) | `CreatureRegistry` in `cosmos-core` |
+| `assets/behavior_trees.toml` | Named behavior tree templates (reusable across creature species) | `BehaviorTreeRegistry` in `cosmos-core` |
+| `assets/creatures/*.vox` | Voxel body templates for each creature species | `BodyPlan` loader in `cosmos-core` |
+| `assets/items.toml` | Item definitions (tools, equipment, consumables, components, fuel) | `ItemRegistry` in `cosmos-core` |
+| `assets/biomes.toml` | Biome definitions (surface material, vegetation, creatures, ores, climate) | `BiomeRegistry` in `cosmos-planet` |
 | `assets/achievements.toml` | Achievement tree: id, name, description, parent, criteria | `AchievementRegistry` |
+| `assets/locales/*.toml` | Localized string tables per language (en.toml, zh-CN.toml, etc.) | `Localizer` in client |
+| `assets/audio/**/*.ogg` | Sound effects and music tracks (Ogg Vorbis) | `cosmos-audio` |
 
 Adding a new material, recipe, crop, or achievement is a data change — modify the TOML file and the registries load it automatically. No code changes needed for content additions.
 
@@ -224,6 +232,7 @@ Adding a new material, recipe, crop, or achievement is a data change — modify 
 |-------|---------|---------|
 | `quinn` | 0.11 | QUIC protocol. Client ↔ authoritative server transport |
 | `rcgen` | 0.14 | Runtime self-signed TLS certificate generation |
+| `ed25519-dalek` | 2 | Player identity key pair generation, signing, and verification |
 | `tokio` | 1 (LTS) | Async runtime: network IO, disk IO, background tasks, server game loop |
 
 ### Storage

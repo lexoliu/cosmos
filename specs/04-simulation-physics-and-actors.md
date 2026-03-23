@@ -16,6 +16,8 @@ ActiveChunks {
     burning: FxHashSet<ChunkCoord>,
     signal: FxHashSet<ChunkCoord>,
     agriculture: FxHashSet<ChunkCoord>,
+    vegetation: FxHashSet<ChunkCoord>,  // tree growth ticks (spec 04b)
+    fauna: FxHashSet<ChunkCoord>,       // creature AI ticks (spec 04b)
     logistics: FxHashSet<ChunkCoord>,
     weather: FxHashSet<ChunkCoord>,
 }

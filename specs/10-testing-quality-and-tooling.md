@@ -322,6 +322,8 @@ CI saves criterion output as artifacts → trend tracking → regression >10% fl
 | 10 | Brush / blueprint / symmetry | Blueprint serialization round-trip, brush coverage correctness |
 | 11 | Actor DAG parallel + no collision clipping | Scheduling determinism, load balancing metric assertions |
 | 12 | glTF import and walkthrough | Voxelization parity correctness, known model voxel count assertions |
+| 12b | Creature spawns, perceives, pathfinds, attacks | Behavior tree evaluation correctness, S64 sight ray cast consistency, pathfinding connectivity, body part damage degradation, spawn condition filtering |
+| 12c | Tree generated via L-system, grows through stages | L-system determinism proptest, vegetation placement Poisson disk spacing, growth stage transitions, fire spread through canopy |
 | 13 | Plant → grow → harvest full cycle | Crop growth deterministic replay, soil moisture conservation, irrigation fluid coupling correctness, greenhouse condition satisfaction |
 | 14 | Signal → gate → machine → conveyor → output | Signal BFS proptest, recipe round-trip, power network Union-Find consistency, logistics item conservation |
 

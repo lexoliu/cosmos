@@ -265,18 +265,120 @@ Shader sampling: `fract(stbn[pixel % 128][frame % 64] + golden_ratio * frame)` �
 
 All random sampling in the pipeline (GI, AO, shadow softness, reflection blur) is STBN-driven. Converges 2-4× faster than white noise at the same sample count.
 
+### Point lights — `shade.wgsl`
+
+The shading pass handles both the sun (directional light) and in-world point light sources:
+
+**Light sources**: any voxel with `OpticalProps.emission > 0` is a potential point light. Torches, campfires, furnaces, lava, bioluminescent fungi, glowing creature parts, thruster flames, and powered lamp blocks all produce light through the same mechanism.
+
+**Light collection**: each frame, the CPU scans active chunks near the camera for emissive voxels and uploads the brightest N (default: 64) as a structured buffer of point lights:
+
+```
+PointLight {
+    position: vec3f,                    // camera-relative
+    color: vec3f,                       // emission color (from OpticalProps.albedo * emission)
+    intensity: f32,                     // emission strength
+    radius: f32,                        // attenuation radius (based on intensity)
+}
+```
+
+**Shading integration**: the shade pass iterates over the point light buffer for each pixel. Attenuation: `1.0 / (1.0 + dist² / radius²)`. The same Cook-Torrance BRDF is used for point lights as for sunlight. Shadow rays for point lights are optional and budget-limited (top 4 brightest lights cast shadows via S64 ray march).
+
+**Emissive voxel glow**: emissive voxels write their emission color directly to the HDR buffer in the shade pass, independent of external lighting. Bloom then naturally produces the glow halo. Combined with GI (ReSTIR), emissive voxels bounce colored light onto surrounding surfaces — a torch illuminates a cave with warm orange indirect light.
+
+### Particle system — `particle.wgsl`
+
+A GPU-driven particle system implemented entirely in compute shaders:
+
+**Particle buffer**: a fixed-size structured buffer (default: 100,000 particles) managed as a free-list on the GPU.
+
+```
+Particle {
+    position: vec3f,
+    velocity: vec3f,
+    color: vec4f,                       // RGBA, alpha for opacity fade
+    size: f32,
+    life: f32,                          // remaining lifetime (seconds)
+    max_life: f32,
+    emitter_type: u32,                  // determines behavior in update shader
+}
+```
+
+**Three compute passes per frame**:
+
+1. **Emit** (`particle_emit.wgsl`): CPU uploads emitter commands (position, type, count) via a small command buffer. Compute shader allocates particles from the free-list and initializes them.
+
+2. **Update** (`particle_update.wgsl`): each particle advances by `dt`. Gravity, wind (from weather system), drag, and type-specific forces applied. Life decremented. Dead particles return to free-list. S64 collision: particles that enter solid voxels are killed (or bounce, depending on type).
+
+3. **Render** (`particle_render.wgsl`): particles are rendered as small quads (billboard-facing camera) into the HDR buffer. Depth-tested against the G-buffer depth. Additive blending for fire/sparks, alpha blending for smoke/dust.
+
+**Particle emitter types**:
+
+| Type | Visual | Trigger |
+|------|--------|---------|
+| Mining debris | Small stone/dirt fragments, ballistic arc, short life | Block broken |
+| Block place | Dust puff, fade out | Block placed |
+| Fire | Orange-yellow flickering points, upward drift, fade | Burning voxels |
+| Smoke | Gray-dark billowing, upward drift, slow fade | Fire, furnace, exhaust |
+| Sparks | Bright points, ballistic + bounce | Welding, metal impact |
+| Rain | Vertical streaks, wind-drifted | Weather system precipitation |
+| Snow | Slow-falling white flakes, wind-drifted | Weather system, frozen biome |
+| Thruster exhaust | Bright cone, high velocity | Ship thruster active |
+| Explosion | Radial burst + debris + smoke | TNT, projectile impact |
+| Water splash | Upward spray, short life | Entity enters water |
+| Leaf rustle | Green specks drifting downward | Wind through tree canopy |
+| Lava bubble | Orange-red, upward pop, short life | Lava surface |
+
+**Performance**: particle update and render are compute dispatches — no CPU per-particle work after emission. The fixed buffer size caps GPU cost. DRS reduces particle render resolution along with the main pipeline.
+
+### Celestial rendering — `sky.wgsl`
+
+The sky beyond the atmosphere contains stars, distant planets, and the sun disk:
+
+**Star field**: a precomputed cubemap (1024×1024 per face, `r11g11b10float`) generated at startup from a deterministic star catalog (seed-based):
+
+- ~5000 visible stars with varying brightness and color temperature (blue-white to orange-red)
+- Milky Way band: high-density star region along a great circle (Perlin noise density modulation)
+- Stars twinkle via per-star phase offset + atmospheric scintillation model (amplitude decreases with altitude)
+
+The star cubemap is sampled for rays that miss all geometry and atmosphere. Stars are visible through the atmosphere with atmospheric extinction applied (dimming near horizon).
+
+**Sun**: the sun is a directional light source. Its position is determined by world time:
+
+```
+Day/night cycle:
+- One full cycle = 24,000 ticks (20 minutes real time at 20 Hz)
+- Sun angle = 2π * (world_tick % 24000) / 24000
+- Sun direction = (cos(angle), sin(angle), 0) rotated by planet axial tilt
+```
+
+The sun disk is rendered in the atmosphere shader with limb darkening and transmittance-based reddening at sunset. Bloom produces the sun's visible corona.
+
+**Planets in sky**: other planets visible from a planet's surface or from space are rendered as spheres with:
+
+- Albedo based on planet surface material (blue-green for temperate, red for volcanic, white for frozen)
+- Atmospheric rim glow (reusing atmosphere LUT with the target planet's parameters)
+- Phase illumination (crescent/gibbous based on sun-planet-viewer angle)
+- Angular size computed from actual distance and radius
+
+**Moon/satellite rendering**: planets can define satellites in `planets.toml`. Satellites orbit their parent and are rendered as smaller planetary spheres with the same pipeline.
+
+**Space background**: in deep space (no nearby planet), the full star cubemap is visible in all directions. The atmospheric layer only applies when within a planet's `atmosphere_height`.
+
 ### Final composite — HDR pipeline
 
 Composition order:
 
 ```
-shade (direct light, BRDF) → HDR buffer
+shade (direct light + point lights, BRDF) → HDR buffer
 + GI (indirect light) → additive
 + reflections → additive
 + SSS → additive
++ particles → blend/additive
 + atmosphere / aerial perspective → blend
 + clouds → composite
 + volumetric light shafts → additive
++ celestial (stars, planets) → background
 → bloom pass
 → eye adaptation
 → tone mapping (AgX) → sRGB → surface

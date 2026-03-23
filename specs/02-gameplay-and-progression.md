@@ -71,7 +71,7 @@ Players spawn near `PlanetDef.spawn_point`, which guarantees: trees, stone, shal
 
 ### 0-10 minutes: survive
 
-- Goal: find trees → make crude tools → mine stone → start a fire
+- Goal: find trees (L-system generated, biome-specific species — see spec 04b) → make crude tools → mine stone → start a fire
 - Positive feedback: unlock achievements (Lumberjack / Stonemason / Fire Starter)
 - Risk: night approaches, temperature drops (body temperature system is perceptible), campfire becomes an obvious goal
 
@@ -139,7 +139,7 @@ Ship construction is a core gameplay pillar (comparable to Space Engineers + Sta
 ## Hostile threats
 
 - **Environmental**: extreme temperatures, vacuum, radiation, meteor impacts, volcanic eruptions
-- **Biological**: procedurally generated hostile creatures (based on planet type), active at night and underground
+- **Biological**: voxel-bodied creatures with behavior tree AI, needs-driven decision making, and voxel-native pathfinding (see spec 04b). Planet-specific fauna: wolves and boars on temperate worlds, sand worms in deserts, ice bears on frozen planets, fire salamanders on volcanic worlds. Nocturnal creatures are photophobic (flee light sources). Underground creatures detect players via hearing and vibration. Creatures drop species-specific materials (meat, hide, chitin, bone) used in crafting
 - **PvP** (optional): piracy, territory disputes
 - **Physics challenges**: orbital mechanics (correct Hohmann transfer required), landing (controlled deceleration thrust)
 
@@ -233,6 +233,272 @@ Start Game
 - `PlayerAchievements` tracks unlocked achievements + progress counters, persisted in `PLAYER_TABLE`
 - Trigger detection is embedded in subsystems: placing voxels → check build achievements, script execution → check programming achievements
 - UI: top-right toast notification on unlock (egui), achievement menu displays tree-structured progress
+
+## Items and inventory
+
+### Item model
+
+Items are not separate entities floating in the world. An item is a compact reference to a material or crafted object carried in the player's inventory:
+
+```
+ItemId = u16
+
+ItemDef {
+    name: String,                       // i18n key
+    kind: ItemKind,
+    max_stack: u16,                     // max per inventory slot (1 for tools, 64 for materials)
+    material: Option<MaterialId>,       // source material (if block-derived)
+}
+
+ItemKind {
+    Block { material: MaterialId },     // placeable voxel material
+    Tool { tool_type: ToolType, tier: u8, durability: u32, efficiency: f32 },
+    Equipment { slot: EquipSlot, stats: EquipStats },
+    Consumable { effect: ConsumableEffect },
+    Component,                          // crafting intermediate (circuit board, motor part, lens)
+    Fuel { energy_per_unit: f32 },
+}
+
+ToolType { Pickaxe, Axe, Shovel, Sword, Hammer, Wrench }
+```
+
+All definitions loaded from `assets/items.toml`.
+
+### Inventory
+
+```
+Inventory {
+    slots: Vec<ItemSlot>,              // fixed capacity (default 36 slots, expandable by backpack)
+    hotbar: [usize; 9],               // indices into slots for quick-select
+    cursor: Option<ItemStack>,         // item held by cursor during UI interaction
+}
+
+ItemSlot {
+    stack: Option<ItemStack>,
+}
+
+ItemStack {
+    item: ItemId,
+    count: u16,
+    durability: Option<u32>,           // remaining uses (tools/equipment only)
+}
+```
+
+Inventory capacity starts at 27 slots. Backpack equipment adds 9-18 additional slots depending on backpack tier.
+
+### Tool mechanics
+
+Tool efficiency determines mining speed:
+
+```
+mine_time = base_hardness / (tool_efficiency * tier_multiplier)
+tier_multiplier: stone=1.0, copper=1.5, iron=2.0, steel=3.0, advanced=5.0
+```
+
+A tool without sufficient tier cannot mine materials above its hardness class. Each swing consumes 1 durability. Durability 0 → tool breaks (removed from inventory). Tools are crafted at the casting table / assembler (no menu — world interaction per crafting philosophy).
+
+### Item-world interaction
+
+The "no crafting menu" philosophy means items enter machines through direct world interaction:
+
+- **Place into machine**: player targets a machine block (furnace, crusher, assembler) and right-clicks with an item in hand → item transfers from inventory to machine's input buffer
+- **Extract from machine**: player right-clicks machine with empty hand → extracts from output buffer to inventory
+- **Drop into world**: player drops an item → small voxel entity placed on the ground (single-voxel, decays after 5 minutes if not picked up)
+- **Conveyor integration**: hoppers and conveyors adjacent to machines auto-extract outputs, eliminating manual transfer in automated setups
+- **Fuel insertion**: right-click furnace/generator with fuel item → placed in fuel slot
+
+Machine UI (egui popup on right-click) shows input/output buffer contents and progress, but all item movement is through the above interactions — never drag-and-drop in a crafting grid.
+
+## Player stats and combat
+
+### Survival formulas
+
+```
+PlayerStats {
+    health: f32,                        // 0-100, death at 0
+    hunger: f32,                        // 0-100, starvation at 0
+    oxygen: f32,                        // 0-100, suffocation at 0
+    body_temperature: f32,              // Kelvin, comfortable range 290-310K
+    radiation: f32,                     // 0-100, radiation sickness at 50+, death at 100
+}
+```
+
+**Hunger**: decreases at 0.5/minute base rate. Sprinting doubles rate. At hunger=0, health drains at 1 HP/second. Eating food restores hunger (amount per food type defined in `items.toml`). Health regeneration requires hunger > 50: regen rate = 0.5 HP/second.
+
+**Oxygen**: in atmosphere with sufficient pressure, oxygen stays at 100 (passive refill). In vacuum, underwater, or thin atmosphere, oxygen decreases at 2.0/second base rate. Helmet with oxygen tank reduces rate by tank capacity factor. At oxygen=0, health drains at 5 HP/second (rapid).
+
+**Body temperature**: converges toward environment temperature at rate `0.1 * (T_env - T_body) * dt`, modified by equipment insulation factor. Comfort range 290-310K. Outside comfort range, health drain = `0.2 * |T_body - T_comfort_edge|` HP/second. Suit insulation widens comfort range.
+
+**Radiation**: increases at `radiation_flux * (1.0 - shielding_factor) * dt` in radiation zones. Decreases at 0.1/second outside radiation zones. At radiation > 50, periodic damage ticks. At radiation = 100, rapid death. Radiation suit provides shielding_factor 0.8-0.95 depending on tier.
+
+### Damage and armor
+
+```
+effective_damage = raw_damage * (1.0 - armor_reduction)
+armor_reduction = min(total_armor / (total_armor + 100.0), 0.9)  // diminishing returns, 90% cap
+```
+
+Damage is applied to body parts (spec 04b) — directional hit detection determines which part receives damage. Armor value comes from equipment on the relevant body part (helmet protects head, suit protects torso, etc.).
+
+### Combat
+
+**Melee**: left-click with tool/sword → ray cast forward (2.5 voxel range) → hit entity or creature → apply damage. Attack speed depends on tool type and arm health. Knockback impulse applied to target VoxelBody.
+
+**Ranged**: crafted projectile weapons (bow, rail gun) fire a physics projectile — a small VoxelBody with velocity. Projectile follows ballistic arc (affected by gravity). On collision with entity or terrain: damage + voxel destruction at impact point. Projectile crafting requires components from the industrial chain.
+
+**Explosive**: TNT and grenades are placed/thrown items that detonate after a fuse timer. Explosion destroys voxels in a sphere radius, applies damage and impulse to nearby entities. Destruction radius and damage defined per explosive type in `items.toml`.
+
+### Equipment system
+
+```
+EquipSlot { Helmet, Suit, Backpack, Boots }
+
+EquipStats {
+    armor: f32,                         // damage reduction contribution
+    insulation: f32,                    // temperature comfort range widening (Kelvin)
+    radiation_shielding: f32,           // 0.0-1.0 shielding factor
+    oxygen_capacity: f32,               // seconds of oxygen supply
+    inventory_bonus: u8,                // additional inventory slots (backpack)
+    speed_modifier: f32,                // movement speed multiplier (heavy armor slows)
+    jetpack_fuel: f32,                  // zero-g EVA fuel capacity (backpack)
+}
+```
+
+Equipment tiers follow the technology ladder:
+
+| Tier | Material | Armor | Insulation | Radiation | Notes |
+|------|----------|-------|------------|-----------|-------|
+| Cloth | Fiber + hide | 5 | 5K | 0.0 | Early game |
+| Leather | Treated hide | 10 | 10K | 0.0 | Stone age |
+| Iron | Iron ingots | 25 | 15K | 0.1 | Metallurgy age |
+| Steel | Steel alloy | 40 | 20K | 0.2 | Steam age |
+| Composite | Carbon fiber + ceramic | 60 | 40K | 0.5 | Electrical age |
+| Spacesuit | Advanced composites | 50 | 80K | 0.8 | Space age, includes O2 system |
+| Radiation suit | Lead-lined composite | 35 | 30K | 0.95 | Radiation planet |
+
+**Spacesuit**: provides pressurization (prevents vacuum damage), oxygen supply (capacity depends on backpack tank), thermal insulation for space. Required for EVA. Has durability — micrometeorite hits and combat degrade it.
+
+All equipment has durability. Durability decreases on damage received (armor) or over time (suit in hostile environment). Repair at a workbench using the same base materials.
+
+### Death and respawn
+
+- On death: all inventory items drop as a lootable container VoxelBody at the death location
+- Equipment drops with the inventory (not kept on respawn)
+- Respawn location priority: bed/sleeping bag → planet spawn point → world spawn
+- Dropped items persist for 10 minutes (configurable), then despawn
+- In multiplayer: other players can loot the dropped container
+- Death counter tracked in player stats (for achievements and leaderboard)
+
+## Vehicle controls
+
+### Entering a vehicle
+
+The player right-clicks a **control seat** block placed on a VoxelBody → player "enters" the vehicle:
+
+- Player body is attached to the seat position (fixed relative to VoxelBody)
+- Camera remains first-person, now moves with the vehicle
+- Input mode switches from player movement to vehicle control
+- HUD switches to pilot overlay
+
+### Control scheme
+
+**Atmospheric flight** (within planet atmosphere):
+
+| Input | Action |
+|-------|--------|
+| W / S | Pitch down / up |
+| A / D | Yaw left / right |
+| Q / E | Roll left / right |
+| Shift | Throttle up |
+| Ctrl | Throttle down |
+| Space | Toggle hover mode (if VTOL thrusters present) |
+
+Aerodynamic model: lift proportional to speed² and wing surface area (counted from wing-material voxels). Drag proportional to cross-sectional area. Stall below minimum speed.
+
+**Space flight** (outside atmosphere, no aerodynamics):
+
+| Input | Action |
+|-------|--------|
+| W / S | Thrust forward / backward (main engines) |
+| A / D | Strafe left / right (RCS thrusters) |
+| Q / E | Roll |
+| Mouse X / Y | Pitch / Yaw (rotation via RCS) |
+| Shift | Boost (high throttle) |
+| Z | Kill rotation (stability assist) |
+| X | Kill relative velocity (match target / brake) |
+
+Newtonian physics: no speed limit in space, no friction. Thrust depends on thruster blocks (count × individual thrust). RCS placement determines rotational authority — badly placed RCS causes unwanted torque.
+
+**Transition**: atmospheric ↔ space is seamless. As atmosphere density approaches zero, aerodynamic forces fade and control switches from flight-model to Newtonian automatically.
+
+### Pilot HUD
+
+Overlay displayed when seated in a control seat:
+
+```
+┌─────────────────────────────────────────────────────┐
+│  Speed: 142 m/s    Alt: 3,200 m    Fuel: 78%       │
+│                                                     │
+│              ┌──────────────┐                       │
+│              │  Attitude    │  Orbital info          │
+│              │  indicator   │  (space only):         │
+│              │  (artificial │  Ap: 12,400 m          │
+│              │   horizon)   │  Pe: 3,100 m           │
+│              └──────────────┘  Incl: 12.3°           │
+│                                                     │
+│  Throttle: ████████░░ 80%   Thrust: 24,000 N       │
+│  [SAS: ON]  [RCS: ON]  [Gear: UP]                  │
+└─────────────────────────────────────────────────────┘
+```
+
+- **Speed**: magnitude of velocity relative to nearest planet surface (or relative to orbital reference body in space)
+- **Altitude**: distance above terrain (planetary) or above sea level
+- **Fuel**: percentage of total fuel remaining across all fuel tanks
+- **Attitude indicator**: artificial horizon showing pitch/roll relative to planet surface normal
+- **Orbital info** (space only): apoapsis, periapsis, inclination, time to next maneuver node
+- **Throttle**: bar + percentage
+- **Thrust**: total thrust in Newtons from all active thrusters
+- **Status toggles**: SAS (stability assist), RCS (rotation control), landing gear
+
+### Autopilot (scripted)
+
+Autopilot is not a built-in feature — it is implemented via the scripting system (spec 08). A processing block on the ship with a compute chip can run Python scripts that read sensor data and control thrusters:
+
+```python
+while True:
+    alt = sensor.gps()[1]                    # altitude
+    vel = sensor.velocity()                  # velocity vector
+    if alt < target_altitude:
+        thruster.set_power(1.0)              # full thrust
+    else:
+        orbit_info = orbit.current()
+        if orbit_info.periapsis < target_altitude:
+            thruster.set_power(0.3)          # circularization burn
+        else:
+            thruster.set_power(0.0)
+    system.yield_tick()
+```
+
+This aligns with the "automation is progression" design — basic ships require manual piloting, advanced ships with compute chips enable autopilot.
+
+## Trade system
+
+### Face-to-face trade
+
+Two players within interaction range (3 voxels) can initiate a trade:
+
+- Player A right-clicks Player B → trade request notification
+- Player B accepts → trade window opens for both
+- Each side places items in their offer slots (egui panel showing both sides)
+- Both sides must click "Confirm" → items swap atomically
+- Either side can cancel at any time before both confirm
+- Server validates: both players still in range, items still in inventory, no duplication
+
+### Anti-fraud
+
+- Items cannot be modified after both players have confirmed
+- Server performs atomic swap (both transfers succeed or neither does)
+- Trade log persisted in `EVENT_TABLE` for dispute resolution
 
 ## Multiplayer interactions
 

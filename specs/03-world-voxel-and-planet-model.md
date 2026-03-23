@@ -258,17 +258,119 @@ When a player moves to a new area, all missing chunks within view distance are c
 
 Async bridge: `tokio::task::spawn_blocking(|| rayon_batch_generate(...))` bridges to the IO thread pool, with results returned via oneshot channel to the game thread.
 
-### Planet diversity and biomes
+### Biome system
 
-The plan extends generation toward:
+Each planet has a biome map generated from layered noise. Biome type determines surface material, vegetation species, creature roster, ore distribution, and weather parameters.
 
-- richer biome systems within each planet
-- weather coupling (wind, precipitation)
-- atmospheric composition variation
-- POI placement (caves, ruins, resource clusters)
-- exploration reward distribution
+```
+BiomeDef {
+    name: String,
+    surface_material: MaterialId,       // top layer (grass, sand, snow, etc.)
+    subsurface_material: MaterialId,    // below surface (dirt, sandstone, permafrost)
+    vegetation_density: f32,            // 0.0-1.0
+    tree_species: Vec<String>,          // references to VegetationRegistry
+    creature_species: Vec<String>,      // references to CreatureRegistry
+    ore_weights: Vec<(MaterialId, f32)>, // ore type → relative probability
+    base_temperature: f32,              // surface temperature modifier (Kelvin)
+    precipitation: f32,                 // 0.0 (arid) to 1.0 (rain forest)
+}
+```
 
-These are future extensions of the same deterministic generation pipeline.
+**Biome noise**: two independent 2D noise layers evaluated at the surface position:
+
+1. **Temperature noise**: `fastnoise_lite::Simplex`, large scale (period ~500 voxels), combined with latitude gradient (poles are colder)
+2. **Moisture noise**: `fastnoise_lite::Simplex`, medium scale (period ~300 voxels), combined with distance-to-ocean
+
+The (temperature, moisture) pair maps to a biome via a Whittaker-style classification grid:
+
+| | Dry | Moderate | Wet |
+|---|---|---|---|
+| **Hot** | Desert | Savanna | Tropical forest |
+| **Temperate** | Grassland | Temperate forest | Swamp |
+| **Cold** | Tundra | Boreal forest | Snow forest |
+| **Frozen** | Ice desert | Taiga | Glacier |
+
+Each planet type overrides the biome table. A frozen planet has only cold/frozen rows. A desert planet has only hot/dry cells. The starter planet uses the full grid.
+
+`assets/biomes.toml` defines all biome types. `PlanetDef` gains a `biome_table: Vec<BiomeDef>` field.
+
+### Cave generation
+
+Underground cave systems are generated using 3D worm noise:
+
+**Algorithm**: `fastnoise_lite::Cellular` (Worley noise) in 3D with domain warping. Voxels where the noise value exceeds a threshold are carved to air, producing interconnected tunnel networks.
+
+**Parameters per planet**:
+
+```
+CaveParams {
+    frequency: f32,                     // noise frequency (0.02 = sparse, 0.05 = dense)
+    threshold: f32,                     // carve threshold (higher = fewer caves)
+    warp_amplitude: f32,                // domain warp for organic shapes
+    min_depth: i64,                     // minimum depth below surface (no caves near surface)
+    max_depth: i64,                     // maximum depth
+    lake_chance: f32,                   // probability of underground water pool per cave chamber
+    crystal_chance: f32,                // probability of crystal/ore cluster per cave wall
+    mushroom_chance: f32,               // probability of bioluminescent fungi per floor
+}
+```
+
+**Cave features** (post-carve decoration pass):
+
+- **Underground lakes**: detect cave floor regions below a local minimum → fill with water fluid
+- **Ore clusters**: cave wall voxels adjacent to air → probabilistic replacement with ore material (biome-weighted)
+- **Stalactites/stalagmites**: detect ceiling/floor positions → generate tapered columns of stone (small L-system, downward/upward)
+- **Bioluminescent fungi**: floor voxels in caves → probabilistic placement of mushroom material (emission > 0)
+
+### Points of Interest (POI) generation
+
+POIs are generated during chunk generation as deterministic structures placed at seed-determined locations.
+
+**POI placement**: a separate coarse-grained noise layer (period ~2000 voxels) identifies POI candidate positions. Each candidate is assigned a POI type based on altitude, biome, and planet type.
+
+```
+PoiDef {
+    name: String,
+    structure: PoiStructure,
+    loot_table: Vec<(ItemId, u8, f32)>, // (item, max_count, probability)
+    creature_spawns: Vec<(String, u8)>, // (creature species, count) — guardian creatures
+    min_spacing: u32,                   // minimum distance between POIs of this type
+}
+
+PoiStructure {
+    Ruin { footprint: (u8, u8), height: u8, material: MaterialId, decay: f32 },
+    Cave { room_count: u8, corridor_width: u8 },
+    Wreck { template: String },         // ship wreck voxel template
+    Anomaly { effect: AnomalyEffect },
+}
+
+AnomalyEffect {
+    AntiGravity { radius: u8 },
+    Radiation { intensity: f32 },
+    TemperatureExtreme { temperature: f32 },
+}
+```
+
+**Surface ruins**: procedurally generated building footprints using BSP (binary space partition) room subdivision. Walls are stone/metal material with random decay (voxels probabilistically removed based on `decay` factor). Interiors contain loot containers (block entities) and guardian creatures.
+
+**Space debris**: abandoned ship wrecks in planetary orbits (generated as VoxelBody instances at orbit-height positions). Players can EVA into them, explore corridors, and salvage components.
+
+**Anomaly zones**: special regions with modified physics parameters (anti-gravity: gravity = 0, radiation: high radiation_flux, temperature: extreme values). Contain rare minerals only found under these conditions.
+
+All POI generation is deterministic: `generate_poi(planet: &PlanetDef, region_coord: (i32, i32), seed: u64) -> Option<PoiInstance>`. Same seed + same coordinate = same POI every time.
+
+### Vegetation generation
+
+After terrain layer fill, the chunk generator places vegetation as voxel structures:
+
+1. Identify surface voxels (solid below, air above)
+2. Biome noise layer selects biome type per surface position
+3. Vegetation density noise determines tree/bush/grass probability
+4. Tree positions via Poisson disk sampling (enforces minimum spacing, seeded by chunk coordinate)
+5. For each tree position: select species from biome table → evaluate L-system grammar → voxelize → stamp into chunk
+6. Grass/flowers: probabilistic single-voxel placement on soil-type surface voxels
+
+This is part of the pure deterministic `generate_chunk` function. Full vegetation system design is in spec 04b.
 
 ## Camera-relative rendering
 

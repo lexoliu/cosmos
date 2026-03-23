@@ -1,4 +1,4 @@
-use egui::{Align2, Color32, RichText};
+use egui::{Align2, Color32, FontData, FontDefinitions, FontFamily, RichText};
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
 use winit::application::ApplicationHandler;
@@ -8,13 +8,15 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::app::{AppScreen, CosmosApp};
-use crate::camera::CameraState;
+use crate::camera::{CameraMove, CameraState};
+use crate::game_mode::GameMode;
 use crate::i18n::Language;
 use crate::interaction::{
     AchievementMenuViewModel, AchievementToastViewModel, ChatMessageKind, SurvivalHudViewModel,
 };
-use crate::menu_view::{LoadingViewModel, StartMenuViewModel};
+use crate::menu_view::{LoadingViewModel, StartMenuItemViewModel, StartMenuViewModel};
 use crate::render_bridge::RenderBridge;
+use cosmos_core::coord::WorldPos;
 use cosmos_render::GpuContext;
 
 struct ActiveToast {
@@ -32,7 +34,7 @@ struct EguiRuntime {
 pub struct ClientRuntime {
     app: CosmosApp,
     runtime: tokio::runtime::Runtime,
-    window: Option<Window>,
+    window: Option<std::sync::Arc<Window>>,
     window_id: Option<WindowId>,
     gpu: Option<GpuContext>,
     egui: Option<EguiRuntime>,
@@ -47,8 +49,11 @@ enum InputAction {
     None,
     MenuNext,
     MenuPrev,
+    MenuModeNext,
+    MenuModePrev,
     Activate,
     OpenChat,
+    Move(CameraMove),
     SelectQuickbar(usize),
     ReturnToMenu,
     Exit,
@@ -88,9 +93,11 @@ impl ClientRuntime {
                 let strings = &self.app.localizer.strings().menu;
                 let language_label = self.current_language_label();
                 format!(
-                    "{} — {} — {}",
+                    "{} — {} — {} — {}",
                     strings.title,
                     menu.selected().label(strings),
+                    menu.selected_mode()
+                        .label(&self.app.localizer.strings().game_mode),
                     language_label
                 )
             }
@@ -107,9 +114,12 @@ impl ClientRuntime {
             }
             AppScreen::InGame(session) => {
                 format!(
-                    "{} — {}",
+                    "{} — {} — {}",
                     self.app.localizer.strings().menu.title,
-                    session.active_planet().name
+                    session.active_planet().name,
+                    session
+                        .game_mode()
+                        .label(&self.app.localizer.strings().game_mode),
                 )
             }
             AppScreen::Settings => {
@@ -170,12 +180,15 @@ impl ClientRuntime {
         }
         if let AppScreen::InGame(session) = &self.app.screen {
             self.render_bridge.sync_world(session.world().voxels());
-            self.camera = Some(CameraState::from_spawn(
-                session
-                    .active_planet()
-                    .spawn_point
-                    .expect("active planet must have spawn point once in game"),
-            ));
+            let spawn = session
+                .active_planet()
+                .spawn_point
+                .expect("active planet must have spawn point once in game");
+            self.camera = Some(CameraState::from_spawn(WorldPos {
+                x: spawn.x,
+                y: spawn.y - 24,
+                z: spawn.z,
+            }));
             self.scene_uploaded = true;
         }
     }
@@ -185,6 +198,8 @@ impl ClientRuntime {
             AppScreen::StartMenu(_) => match key {
                 Key::Named(NamedKey::ArrowDown) => InputAction::MenuNext,
                 Key::Named(NamedKey::ArrowUp) => InputAction::MenuPrev,
+                Key::Named(NamedKey::ArrowRight) => InputAction::MenuModeNext,
+                Key::Named(NamedKey::ArrowLeft) => InputAction::MenuModePrev,
                 Key::Named(NamedKey::Enter) => InputAction::Activate,
                 Key::Named(NamedKey::Escape) => InputAction::Exit,
                 _ => InputAction::None,
@@ -193,8 +208,30 @@ impl ClientRuntime {
             AppScreen::InGame(session) => match key {
                 Key::Named(NamedKey::Escape) if session.chat().is_open() => InputAction::Activate,
                 Key::Named(NamedKey::Escape) => InputAction::ReturnToMenu,
-                Key::Character(text) if (text == "t" || text == "T") && !session.chat().is_open() => {
+                Key::Character(text)
+                    if (text == "t" || text == "T") && !session.chat().is_open() =>
+                {
                     InputAction::OpenChat
+                }
+                Key::Character(text)
+                    if !session.chat().is_open() && (text == "w" || text == "W") =>
+                {
+                    InputAction::Move(CameraMove::Forward)
+                }
+                Key::Character(text)
+                    if !session.chat().is_open() && (text == "s" || text == "S") =>
+                {
+                    InputAction::Move(CameraMove::Backward)
+                }
+                Key::Character(text)
+                    if !session.chat().is_open() && (text == "a" || text == "A") =>
+                {
+                    InputAction::Move(CameraMove::Left)
+                }
+                Key::Character(text)
+                    if !session.chat().is_open() && (text == "d" || text == "D") =>
+                {
+                    InputAction::Move(CameraMove::Right)
                 }
                 Key::Character(text) if !session.chat().is_open() && text == "1" => {
                     InputAction::SelectQuickbar(0)
@@ -246,6 +283,16 @@ impl ClientRuntime {
                     menu.move_prev();
                 }
             }
+            InputAction::MenuModeNext => {
+                if let AppScreen::StartMenu(menu) = &mut self.app.screen {
+                    menu.cycle_mode_next();
+                }
+            }
+            InputAction::MenuModePrev => {
+                if let AppScreen::StartMenu(menu) = &mut self.app.screen {
+                    menu.cycle_mode_prev();
+                }
+            }
             InputAction::Activate => {
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     session.close_chat();
@@ -257,6 +304,11 @@ impl ClientRuntime {
             InputAction::OpenChat => {
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     session.open_chat();
+                }
+            }
+            InputAction::Move(movement) => {
+                if let Some(camera) = &mut self.camera {
+                    camera.step(movement);
                 }
             }
             InputAction::SelectQuickbar(slot) => {
@@ -332,6 +384,13 @@ impl ClientRuntime {
         };
         gpu.presenter
             .set_overlay_state(self.frame_index, value, value_max);
+        if let Some(camera) = self.camera {
+            gpu.presenter.set_camera_origin(
+                i32::try_from(camera.position.x).expect("camera x overflowed i32"),
+                i32::try_from(camera.position.y).expect("camera y overflowed i32"),
+                i32::try_from(camera.position.z).expect("camera z overflowed i32"),
+            );
+        }
         gpu.presenter
             .upload_scene_words(&gpu.device, &gpu.queue, &scene_words);
 
@@ -341,6 +400,7 @@ impl ClientRuntime {
         let probe = gpu.render_compute_to_surface(&frame, preset);
         if let AppScreen::InGame(session) = &mut self.app.screen {
             session.apply_probe(self.render_bridge.decode_probe(probe));
+            session.tick_machines();
         }
 
         if let (Some(window), Some(egui_runtime)) = (&self.window, &mut self.egui) {
@@ -402,9 +462,11 @@ impl ClientRuntime {
                         timestamp_writes: None,
                     })
                     .forget_lifetime();
-                egui_runtime
-                    .renderer
-                    .render(&mut render_pass, &clipped_primitives, &screen_descriptor);
+                egui_runtime.renderer.render(
+                    &mut render_pass,
+                    &clipped_primitives,
+                    &screen_descriptor,
+                );
             }
             gpu.queue.submit(extra);
             gpu.queue.submit(Some(encoder.finish()));
@@ -419,6 +481,18 @@ impl ClientRuntime {
         frame.present();
         self.update_window_title();
     }
+}
+
+fn load_japanese_font() -> Option<Vec<u8>> {
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    let face_id = db.query(&fontdb::Query {
+        families: &[fontdb::Family::Name("Hiragino Sans GB")],
+        weight: fontdb::Weight::NORMAL,
+        stretch: fontdb::Stretch::Normal,
+        style: fontdb::Style::Normal,
+    })?;
+    db.with_face_data(face_id, |data: &[u8], _| data.to_vec())
 }
 
 fn chat_color(kind: &ChatMessageKind) -> Color32 {
@@ -443,21 +517,53 @@ fn draw_screen_ui(
         AppScreen::StartMenu(menu) => {
             let model = StartMenuViewModel::from_state(menu, &localizer);
             let mut activate = None;
+            let mut selected_mode = model.selected_mode;
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(80.0);
                     ui.heading(&model.title);
                     ui.add_space(16.0);
-                    for (action, label) in &model.items {
-                        if ui
-                            .selectable_label(*action == model.selected, label)
-                            .clicked()
-                        {
+                    ui.label(format!(
+                        "{}: {}",
+                        model.game_mode_label, model.selected_mode_label
+                    ));
+                    ui.horizontal(|ui| {
+                        for mode in GameMode::ALL {
+                            if ui
+                                .radio_value(
+                                    &mut selected_mode,
+                                    mode,
+                                    mode.label(&localizer.strings().game_mode),
+                                )
+                                .clicked()
+                            {
+                                menu.select_mode(mode);
+                            }
+                        }
+                    });
+                    if let Some(continue_hint) = &model.continue_hint {
+                        ui.small(continue_hint);
+                    }
+                    ui.add_space(12.0);
+                    for StartMenuItemViewModel {
+                        action,
+                        label,
+                        enabled,
+                    } in &model.items
+                    {
+                        let response = ui.add_enabled(
+                            *enabled,
+                            egui::Button::new(label).selected(*action == model.selected),
+                        );
+                        if response.clicked() {
                             activate = Some(*action);
                         }
                     }
                 });
             });
+            if selected_mode != model.selected_mode {
+                menu.select_mode(selected_mode);
+            }
             if let Some(action) = activate {
                 menu.select(action);
                 app.activate_menu_selection();
@@ -490,8 +596,16 @@ fn draw_screen_ui(
                     ui.add_space(12.0);
                     ui.label(&settings.language);
                     ui.horizontal(|ui| {
-                        ui.radio_value(&mut selected_language, Language::English, &settings.english);
-                        ui.radio_value(&mut selected_language, Language::Japanese, &settings.japanese);
+                        ui.radio_value(
+                            &mut selected_language,
+                            Language::English,
+                            &settings.english,
+                        );
+                        ui.radio_value(
+                            &mut selected_language,
+                            Language::Japanese,
+                            &settings.japanese,
+                        );
                     });
                     ui.add_space(12.0);
                     if ui.button(&settings.back).clicked() {
@@ -507,15 +621,10 @@ fn draw_screen_ui(
             }
         }
         AppScreen::InGame(session) => {
-            let hud = SurvivalHudViewModel::from_session(
-                session,
-                visible_toasts.to_vec(),
-                &localizer,
-            );
-            let achievements = AchievementMenuViewModel::from_progress(
-                session.achievements(),
-                session.progress(),
-            );
+            let hud =
+                SurvivalHudViewModel::from_session(session, visible_toasts.to_vec(), &localizer);
+            let achievements =
+                AchievementMenuViewModel::from_progress(session.achievements(), session.progress());
 
             egui::Area::new("crosshair".into())
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -523,36 +632,61 @@ fn draw_screen_ui(
                     ui.label(RichText::new("+").size(24.0).strong());
                 });
 
-            egui::TopBottomPanel::top("hud_top").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(format!("{}: {}", hud.health_label, hud.health_value));
-                    ui.separator();
-                    ui.label(format!("{}: {}", hud.hunger_label, hud.hunger_value));
-                    ui.separator();
-                    ui.label(format!("{}: {}", hud.oxygen_label, hud.oxygen_value));
-                });
-                ui.label(format!("{}: {}", hud.target.title, hud.target.description));
-            });
-
-            egui::TopBottomPanel::bottom("hud_bottom").show(ctx, |ui| {
-                ui.label(&hud.chat_hint);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(&hud.quickbar_label);
-                    for slot in &hud.quickbar {
-                        let label = format!("{}:{} x{}", slot.index + 1, slot.material, slot.count);
-                        if ui.selectable_label(slot.selected, label).clicked() {
-                            session.select_slot(slot.index);
-                        }
+            egui::TopBottomPanel::top("hud_top")
+                .exact_height(64.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{} {}", hud.health_label, hud.health_value));
+                        ui.separator();
+                        ui.label(format!("{} {}", hud.hunger_label, hud.hunger_value));
+                        ui.separator();
+                        ui.label(format!("{} {}", hud.oxygen_label, hud.oxygen_value));
+                        ui.separator();
+                        ui.label(format!(
+                            "{} {}",
+                            hud.body_temperature_label, hud.body_temperature_value
+                        ));
+                        ui.separator();
+                        ui.label(format!("{} {}", hud.radiation_label, hud.radiation_value));
+                    });
+                    ui.small(format!("{}: {}", hud.target.title, hud.target.description));
+                    if let Some(next_hint) = &hud.next_hint {
+                        ui.small(format!("{}: {}", hud.next_hint_label, next_hint));
                     }
                 });
-            });
+
+            egui::TopBottomPanel::bottom("hud_bottom")
+                .exact_height(if session.chat().is_open() {
+                    180.0
+                } else {
+                    92.0
+                })
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(&hud.quickbar_label);
+                        for slot in &hud.quickbar {
+                            let label =
+                                format!("{}:{} x{}", slot.index + 1, slot.label, slot.count);
+                            if ui.selectable_label(slot.selected, label).clicked() {
+                                session.select_slot(slot.index);
+                            }
+                        }
+                    });
+                    ui.small(format!("{}: {}", hud.selected_label, hud.selected_item_name));
+                    ui.small(&hud.chat_hint);
+                });
 
             egui::Area::new("chat_area".into())
-                .anchor(Align2::LEFT_BOTTOM, [16.0, -16.0])
+                .anchor(Align2::LEFT_BOTTOM, [16.0, -100.0])
                 .show(ctx, |ui| {
                     egui::Frame::window(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(360.0);
                         let history = session.chat().history();
-                        let start = history.len().saturating_sub(if session.chat().is_open() { 12 } else { 6 });
+                        let start = history.len().saturating_sub(if session.chat().is_open() {
+                            10
+                        } else {
+                            4
+                        });
                         for entry in &history[start..] {
                             ui.colored_label(
                                 chat_color(&entry.kind),
@@ -563,10 +697,13 @@ fn draw_screen_ui(
                             ui.separator();
                             let response = ui.add(
                                 egui::TextEdit::singleline(session.chat_mut().draft_mut())
+                                    .hint_text("")
                                     .desired_width(320.0),
                             );
                             response.request_focus();
-                            if response.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if response.lost_focus()
+                                && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
                                 let _ = session.submit_chat("player-local");
                             }
                         }
@@ -574,21 +711,34 @@ fn draw_screen_ui(
                 });
 
             egui::SidePanel::right("achievement_panel")
-                .default_width(220.0)
+                .exact_width(180.0)
                 .show(ctx, |ui| {
                     ui.heading(&hud.achievement_title);
-                    for entry in achievements.entries.iter().take(8) {
-                        ui.label(format!("{} {}/{}", entry.name, entry.progress, entry.target));
-                    }
+                    ui.separator();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for entry in &achievements.entries {
+                            let indent = "  ".repeat(entry.depth);
+                            let prefix = if entry.unlocked { "[x]" } else { "[ ]" };
+                            ui.small(format!(
+                                "{}{} {} {}/{}",
+                                indent, prefix, entry.name, entry.progress, entry.target
+                            ));
+                            if entry.revealed {
+                                ui.small(format!("{}{}", indent, entry.description));
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
                 });
 
             egui::Area::new("toast_area".into())
-                .anchor(Align2::RIGHT_TOP, [-16.0, 16.0])
+                .anchor(Align2::RIGHT_TOP, [-196.0, 16.0])
                 .show(ctx, |ui| {
                     for toast in visible_toasts {
                         egui::Frame::window(ui.style()).show(ui, |ui| {
+                            ui.set_min_width(220.0);
                             ui.label(RichText::new(&toast.title).strong());
-                            ui.label(&toast.description);
+                            ui.small(&toast.description);
                         });
                         ui.add_space(8.0);
                     }
@@ -617,18 +767,36 @@ impl ApplicationHandler for ClientRuntime {
             .expect("failed to create window");
         let window_id = window.id();
 
-        let (gpu, window) = self
+        let gpu = self
             .runtime
             .block_on(GpuContext::new(window))
             .expect("failed to initialize gpu context");
 
         let egui_ctx = egui::Context::default();
+        if let Some(japanese_font) = load_japanese_font() {
+            let mut fonts = FontDefinitions::default();
+            fonts.font_data.insert(
+                "japanese-ui".into(),
+                std::sync::Arc::new(FontData::from_owned(japanese_font)),
+            );
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "japanese-ui".into());
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .insert(0, "japanese-ui".into());
+            egui_ctx.set_fonts(fonts);
+        }
         let egui_state = EguiState::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
-            &window,
-            Some(window.scale_factor() as f32),
-            window.theme(),
+            gpu.surface_window.as_ref(),
+            Some(gpu.surface_window.scale_factor() as f32),
+            gpu.surface_window.theme(),
             None,
         );
         let egui_renderer = Renderer::new(
@@ -637,6 +805,7 @@ impl ApplicationHandler for ClientRuntime {
             RendererOptions::default(),
         );
 
+        let window = gpu.surface_window.clone();
         self.window_id = Some(window_id);
         self.gpu = Some(gpu);
         self.egui = Some(EguiRuntime {
@@ -662,15 +831,16 @@ impl ApplicationHandler for ClientRuntime {
             return;
         }
 
-        let egui_response = if let (Some(window), Some(egui_runtime)) = (&self.window, &mut self.egui) {
-            let response = egui_runtime.state.on_window_event(window, &event);
-            if response.repaint {
-                window.request_redraw();
-            }
-            response.consumed
-        } else {
-            false
-        };
+        let egui_response =
+            if let (Some(window), Some(egui_runtime)) = (&self.window, &mut self.egui) {
+                let response = egui_runtime.state.on_window_event(window, &event);
+                if response.repaint {
+                    window.request_redraw();
+                }
+                response.consumed
+            } else {
+                false
+            };
 
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
@@ -716,7 +886,7 @@ impl ApplicationHandler for ClientRuntime {
                             self.render_bridge.sync_world(session.world().voxels());
                         }
                         MouseButton::Right => {
-                            let _ = session.place_selected();
+                            let _ = session.interact_target();
                             self.render_bridge.sync_world(session.world().voxels());
                         }
                         _ => {}

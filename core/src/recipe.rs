@@ -30,10 +30,7 @@ impl RecipeRegistry {
     #[must_use]
     pub fn new(recipes: Vec<RecipeDef>) -> Self {
         for recipe in &recipes {
-            assert!(
-                !recipe.name.is_empty(),
-                "recipe names must not be empty"
-            );
+            assert!(!recipe.name.is_empty(), "recipe names must not be empty");
             assert!(
                 recipe.duration_ticks > 0,
                 "recipe {} must have positive duration",
@@ -66,6 +63,14 @@ impl RecipeRegistry {
     #[must_use]
     pub fn len(&self) -> usize {
         self.recipes.len()
+    }
+
+    #[must_use]
+    pub fn first_for_machine_material(&self, machine_material: MaterialId) -> Option<RecipeId> {
+        self.recipes
+            .iter()
+            .position(|recipe| recipe.machine_material == machine_material)
+            .and_then(|index| u16::try_from(index).ok())
     }
 
     #[must_use]

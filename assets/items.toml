@@ -1,0 +1,82 @@
+[[item]]
+name = "stone_block"
+kind = { Block = { material = 1 } }
+max_stack = 64
+material = 1
+
+[[item]]
+name = "dirt_block"
+kind = { Block = { material = 2 } }
+max_stack = 64
+material = 2
+
+[[item]]
+name = "iron_block"
+kind = { Block = { material = 3 } }
+max_stack = 64
+material = 3
+
+[[item]]
+name = "water_block"
+kind = { Block = { material = 4 } }
+max_stack = 16
+material = 4
+
+[[item]]
+name = "wood_block"
+kind = { Block = { material = 5 } }
+max_stack = 64
+material = 5
+
+[[item]]
+name = "furnace_block"
+kind = { Block = { material = 6 } }
+max_stack = 16
+material = 6
+
+[[item]]
+name = "pump_block"
+kind = { Block = { material = 7 } }
+max_stack = 16
+material = 7
+
+[[item]]
+name = "iron_ore_block"
+kind = { Block = { material = 8 } }
+max_stack = 64
+material = 8
+
+[[item]]
+name = "stone_pickaxe"
+kind = { Tool = { tool_type = "Pickaxe", tier = 1, durability = 96, efficiency = 1.0 } }
+max_stack = 1
+
+[[item]]
+name = "iron_pickaxe"
+kind = { Tool = { tool_type = "Pickaxe", tier = 2, durability = 192, efficiency = 2.0 } }
+max_stack = 1
+
+[[item]]
+name = "backpack_mk1"
+kind = { Equipment = { slot = "Backpack", stats = { armor = 0.0, radiation_resistance = 0.0, oxygen_bonus = 0, inventory_bonus_slots = 9 } } }
+max_stack = 1
+
+[[item]]
+name = "berry_ration"
+kind = { Consumable = { effect = { RestoreHunger = 20 } } }
+max_stack = 16
+
+[[item]]
+name = "coal_chunk"
+kind = { Fuel = { energy_per_unit = 720.0 } }
+max_stack = 32
+
+[[item]]
+name = "furnace_core"
+kind = "Component"
+max_stack = 16
+
+[[item]]
+name = "steam_engine_parts"
+kind = "Component"
+max_stack = 16

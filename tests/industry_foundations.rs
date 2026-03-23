@@ -4,8 +4,8 @@ use cosmos_core::recipe::{RecipeDef, RecipeRegistry, RecipeSlot};
 use cosmos_core::signal::{ActuatorKind, GateKind, SignalBehavior};
 use cosmos_industry::{
     ChunkAgriData, CropState, ItemStack, LogisticsKind, LogisticsState, MachineRegistry,
-    MachineState, MachineStatus, MechanicalKind, MechanicalState, PowerNetwork,
-    SignalNetworkState, SignalVoxelState, SoilState,
+    MachineState, MachineStatus, MechanicalKind, MechanicalState, PowerNetwork, SignalNetworkState,
+    SignalVoxelState, SoilState,
 };
 use smallvec::smallvec;
 
@@ -15,8 +15,9 @@ fn machine_status_tracks_power_and_buffers() {
         recipe: Some(1),
         progress: 10,
         input_buffer: smallvec![ItemStack {
-            material: 1,
-            count: 1
+            item: 1,
+            count: 1,
+            durability: None,
         }],
         output_buffer: smallvec![],
         powered: true,
@@ -109,8 +110,9 @@ fn industry_state_types_construct_cleanly() {
     let logistics = LogisticsState {
         kind: LogisticsKind::Container { capacity: 64 },
         items: smallvec![ItemStack {
-            material: 1,
-            count: 8
+            item: 1,
+            count: 8,
+            durability: None,
         }],
         powered: true,
     };

@@ -1,5 +1,6 @@
 use smallvec::SmallVec;
 
+use cosmos_core::item::ItemRegistry;
 use cosmos_core::recipe::{RecipeDef, RecipeId, RecipeRegistry};
 
 use cosmos_core::item::ItemStack;
@@ -67,7 +68,7 @@ impl MachineState {
     }
 
     #[must_use]
-    pub fn tick(&mut self, recipes: &RecipeRegistry) -> MachineTickResult {
+    pub fn tick(&mut self, recipes: &RecipeRegistry, items: &ItemRegistry) -> MachineTickResult {
         let Some(recipe_id) = self.recipe else {
             return MachineTickResult::default();
         };
@@ -88,7 +89,7 @@ impl MachineState {
                 return MachineTickResult::default();
             }
         }
-        if !self.has_inputs(recipe) {
+        if !self.has_inputs(recipe, items) {
             self.progress = 0;
             return MachineTickResult::default();
         }
@@ -97,11 +98,15 @@ impl MachineState {
             return MachineTickResult::default();
         }
         self.progress = 0;
-        self.consume_inputs(recipe);
+        self.consume_inputs(recipe, items);
         for output in &recipe.outputs {
+            let item = items
+                .item_for_material(output.material)
+                .unwrap_or_else(|| panic!("missing item for material {}", output.material));
             self.push_output(ItemStack {
-                material: output.material,
+                item,
                 count: output.count,
+                durability: items[item].default_durability(),
             });
         }
         MachineTickResult {
@@ -111,22 +116,22 @@ impl MachineState {
         }
     }
 
-    fn has_inputs(&self, recipe: &RecipeDef) -> bool {
+    fn has_inputs(&self, recipe: &RecipeDef, items: &ItemRegistry) -> bool {
         recipe.inputs.iter().all(|slot| {
             self.input_buffer
                 .iter()
-                .find(|stack| stack.material == slot.material)
+                .find(|stack| items.material_of(stack.item) == Some(slot.material))
                 .map(|stack| stack.count >= slot.count)
                 .unwrap_or(false)
         })
     }
 
-    fn consume_inputs(&mut self, recipe: &RecipeDef) {
+    fn consume_inputs(&mut self, recipe: &RecipeDef, items: &ItemRegistry) {
         for slot in &recipe.inputs {
             let index = self
                 .input_buffer
                 .iter()
-                .position(|stack| stack.material == slot.material)
+                .position(|stack| items.material_of(stack.item) == Some(slot.material))
                 .expect("recipe input must exist before consumption");
             let stack = &mut self.input_buffer[index];
             stack.count -= slot.count;
@@ -140,7 +145,7 @@ impl MachineState {
         if let Some(stack) = self
             .output_buffer
             .iter_mut()
-            .find(|stack| stack.material == output.material)
+            .find(|stack| stack.item == output.item && stack.durability == output.durability)
         {
             stack.count = stack.count.saturating_add(output.count);
             return;
@@ -153,6 +158,7 @@ impl MachineState {
 mod tests {
     use smallvec::smallvec;
 
+    use cosmos_core::item::ItemRegistry;
     use cosmos_core::recipe::{RecipeDef, RecipeRegistry, RecipeSlot};
 
     use super::{ItemStack, MachineState, MachineStatus};
@@ -175,47 +181,75 @@ mod tests {
         }])
     }
 
+    fn items() -> ItemRegistry {
+        ItemRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/items.toml"
+        )))
+        .expect("parse items.toml")
+    }
+
     #[test]
     fn machine_ticks_recipe_to_completion() {
         let recipes = recipes();
+        let items = items();
         let mut machine = MachineState {
             recipe: Some(0),
             progress: 1,
             input_buffer: smallvec![ItemStack {
-                material: 2,
+                item: items.item_for_material(2).expect("dirt item"),
                 count: 1,
+                durability: None,
             }],
             output_buffer: smallvec![],
             powered: true,
             temperature: 700,
         };
-        let result = machine.tick(&recipes);
+        let result = machine.tick(&recipes, &items);
         assert!(result.consumed_inputs);
         assert!(result.produced_outputs);
-        assert_eq!(machine.output_buffer[0].material, 3);
+        assert_eq!(items.material_of(machine.output_buffer[0].item), Some(3));
         assert_eq!(machine.status(), MachineStatus::Working);
     }
 
     #[test]
     fn machine_blocks_when_output_capacity_is_full() {
         let recipes = recipes();
+        let items = items();
         let mut machine = MachineState {
             recipe: Some(0),
             progress: 1,
             input_buffer: smallvec![ItemStack {
-                material: 2,
+                item: items.item_for_material(2).expect("dirt item"),
                 count: 1,
+                durability: None,
             }],
             output_buffer: smallvec![
-                ItemStack { material: 10, count: 1 },
-                ItemStack { material: 11, count: 1 },
-                ItemStack { material: 12, count: 1 },
-                ItemStack { material: 13, count: 1 },
+                ItemStack {
+                    item: 8,
+                    count: 1,
+                    durability: None,
+                },
+                ItemStack {
+                    item: 9,
+                    count: 1,
+                    durability: None,
+                },
+                ItemStack {
+                    item: 10,
+                    count: 1,
+                    durability: None,
+                },
+                ItemStack {
+                    item: 11,
+                    count: 1,
+                    durability: None,
+                },
             ],
             powered: true,
             temperature: 700,
         };
-        let result = machine.tick(&recipes);
+        let result = machine.tick(&recipes, &items);
         assert!(result.blocked);
         assert_eq!(machine.progress, 1);
     }

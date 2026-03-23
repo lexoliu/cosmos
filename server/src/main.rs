@@ -4,7 +4,7 @@ use clap::Parser;
 use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
 use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::{ChunkCoord, WorldPos};
-use cosmos_core::item::ItemStack;
+use cosmos_core::item::{Inventory, ItemRegistry, ItemStack};
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::poi::PoiRegistry;
 use cosmos_core::voxel::Voxel;
@@ -65,7 +65,7 @@ struct PlayerState {
     session: SessionId,
     position: WorldPos,
     connected: bool,
-    inventory: Vec<ItemStack>,
+    inventory: Inventory,
     achievements: PlayerAchievements,
 }
 
@@ -83,6 +83,7 @@ struct Server {
     tick: Tick,
     world: GameWorld,
     active_planet: PlanetDef,
+    items: ItemRegistry,
     materials: MaterialRegistry,
     achievements: AchievementRegistry,
     clients: Vec<ConnectedClient>,
@@ -107,6 +108,11 @@ impl Server {
             "/../assets/materials.toml"
         )))
         .expect("failed to parse assets/materials.toml");
+        let items = ItemRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/items.toml"
+        )))
+        .expect("failed to parse assets/items.toml");
         let biomes = BiomeRegistry::from_toml_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../assets/biomes.toml"
@@ -140,6 +146,7 @@ impl Server {
             tick: Tick(0),
             world,
             active_planet,
+            items,
             materials,
             achievements,
             clients: Vec::new(),
@@ -200,7 +207,7 @@ impl Server {
             session,
             position: spawn,
             connected: true,
-            inventory: starter_inventory(&self.materials, &self.active_planet),
+            inventory: starter_inventory(&self.items, &self.materials, &self.active_planet),
             achievements: PlayerAchievements::new(),
         });
         let mut outgoing = vec![ServerPacket::welcome(self.config.protocol).into_routed()];
@@ -388,11 +395,22 @@ impl Server {
         let mut outgoing = vec![
             ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material: 0 }).into_routed(),
         ];
+        let item = self
+            .items
+            .item_for_material(material)
+            .unwrap_or_else(|| panic!("missing item for material {material}"));
+        let durability = self.items[item].default_durability();
+        let items = self.items.clone();
         {
             let player_state = self.player_mut(player);
             insert_stack(
                 &mut player_state.inventory,
-                ItemStack { material, count: 1 },
+                &items,
+                ItemStack {
+                    item,
+                    count: 1,
+                    durability,
+                },
             );
         }
         if let Some(event) = gather_event_for_material(&self.materials, material) {

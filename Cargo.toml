@@ -66,6 +66,7 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
+fontdb = "0.23"
 puffin = "0.20"
 criterion = "0.8"
 proptest = "1"
@@ -89,8 +90,11 @@ winit.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
 egui-winit.workspace = true
+fontdb.workspace = true
 tokio.workspace = true
 gltf.workspace = true
+smallvec.workspace = true
+rustc-hash.workspace = true
 
 [dev-dependencies]
 cosmos-test-harness = { path = "test-harness" }

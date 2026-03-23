@@ -1,13 +1,13 @@
 [[machine]]
 name = "furnace"
-material = 3
+material = 6
 max_input_slots = 4
 max_output_slots = 4
 base_power_watts = 0.0
 
 [[machine]]
 name = "pump"
-material = 4
+material = 7
 max_input_slots = 1
 max_output_slots = 1
 base_power_watts = 12.0

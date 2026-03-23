@@ -56,6 +56,11 @@ impl MachineRegistry {
     }
 
     #[must_use]
+    pub fn get_by_material(&self, material: MaterialId) -> Option<&MachineDef> {
+        self.machines.iter().find(|machine| machine.material == material)
+    }
+
+    #[must_use]
     pub fn iter(&self) -> impl Iterator<Item = &MachineDef> {
         self.machines.iter()
     }

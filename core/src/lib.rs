@@ -1,4 +1,5 @@
 pub mod achievement;
+pub mod actor;
 pub mod behavior;
 pub mod biome;
 pub mod coord;

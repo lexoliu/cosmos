@@ -117,3 +117,75 @@ signal = "None"
 is_soil = false
 is_farmland = false
 optical = { albedo = [0.42, 0.27, 0.14], roughness = 0.92, metallic = 0.0, emission = 0.0, ior = 1.45, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.02, subsurface_color = [0.18, 0.12, 0.05], _padding = 0.0 }
+
+[materials.furnace]
+id = 6
+density = 3.0
+phase_at_293k = "Solid"
+melting_point = 1800.0
+boiling_point = 3200.0
+ignition_point = 0.0
+thermal_conductivity = 2.2
+specific_heat = 0.9
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0
+hardness = 1.8
+tensile_strength = 1.4
+compressive_strength = 3.2
+slide_angle = 90.0
+sound_absorption = [0.16, 0.14, 0.12]
+sound_speed = 2600.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.36, 0.32, 0.28], roughness = 0.88, metallic = 0.0, emission = 0.0, ior = 1.35, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.pump]
+id = 7
+density = 6.2
+phase_at_293k = "Solid"
+melting_point = 1700.0
+boiling_point = 3000.0
+ignition_point = 0.0
+thermal_conductivity = 32.0
+specific_heat = 0.7
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0
+hardness = 2.6
+tensile_strength = 2.0
+compressive_strength = 4.5
+slide_angle = 90.0
+sound_absorption = [0.05, 0.05, 0.04]
+sound_speed = 4200.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.42, 0.43, 0.46], roughness = 0.45, metallic = 0.8, emission = 0.0, ior = 2.0, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.iron_ore]
+id = 8
+density = 4.1
+phase_at_293k = "Solid"
+melting_point = 1600.0
+boiling_point = 3100.0
+ignition_point = 0.0
+thermal_conductivity = 1.6
+specific_heat = 0.8
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0
+hardness = 1.5
+tensile_strength = 1.2
+compressive_strength = 2.5
+slide_angle = 48.0
+sound_absorption = [0.18, 0.16, 0.14]
+sound_speed = 2200.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.44, 0.27, 0.18], roughness = 0.9, metallic = 0.1, emission = 0.0, ior = 1.4, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }

@@ -1,7 +1,7 @@
 use smallvec::SmallVec;
 
 use cosmos_core::direction::Direction;
-use cosmos_core::item::ItemStack;
+use cosmos_core::item::{ItemId, ItemStack};
 use cosmos_core::voxel::MaterialId;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,11 +52,19 @@ impl LogisticsState {
         let LogisticsKind::Container { capacity } = self.kind else {
             panic!("container_insert called on non-container logistics state");
         };
-        let current = self.items.iter().map(|item| u32::from(item.count)).sum::<u32>();
+        let current = self
+            .items
+            .iter()
+            .map(|item| u32::from(item.count))
+            .sum::<u32>();
         if current + u32::from(stack.count) > u32::from(capacity) {
             return false;
         }
-        if let Some(existing) = self.items.iter_mut().find(|item| item.material == stack.material) {
+        if let Some(existing) = self
+            .items
+            .iter_mut()
+            .find(|item| item.item == stack.item && item.durability == stack.durability)
+        {
             existing.count = existing.count.saturating_add(stack.count);
             return true;
         }
@@ -64,11 +72,11 @@ impl LogisticsState {
         true
     }
 
-    pub fn container_extract(&mut self, material: MaterialId, count: u16) -> u16 {
+    pub fn container_extract(&mut self, item: ItemId, count: u16) -> u16 {
         let LogisticsKind::Container { .. } = self.kind else {
             panic!("container_extract called on non-container logistics state");
         };
-        let Some(index) = self.items.iter().position(|item| item.material == material) else {
+        let Some(index) = self.items.iter().position(|entry| entry.item == item) else {
             return 0;
         };
         let stack = &mut self.items[index];
@@ -110,8 +118,9 @@ mod tests {
             powered: true,
         };
         assert!(state.container_insert(ItemStack {
-            material: 7,
+            item: 7,
             count: 4,
+            durability: None,
         }));
         assert_eq!(state.container_extract(7, 3), 3);
         assert_eq!(state.container_items().expect("container")[0].count, 1);
@@ -125,6 +134,9 @@ mod tests {
             powered: true,
         };
         state.set_sorter_filter(Some(9));
-        assert!(matches!(state.kind, LogisticsKind::Sorter { filter: Some(9) }));
+        assert!(matches!(
+            state.kind,
+            LogisticsKind::Sorter { filter: Some(9) }
+        ));
     }
 }

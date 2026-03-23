@@ -4,14 +4,13 @@ use rustc_hash::FxHashSet;
 
 use cosmos_core::coord::WorldPos;
 use cosmos_core::direction::Direction;
-use cosmos_core::item::ItemStack;
+use cosmos_core::item::{HOTBAR_SIZE, Inventory, ItemRegistry, ItemStack};
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::voxel::{MaterialId, Voxel};
 use cosmos_voxel::VoxelWorld;
 
 use crate::{GameWorld, PlanetDef};
 
-pub const PLAYER_QUICKBAR_SIZE: usize = 9;
 pub const MIN_SHELTER_VOLUME: usize = 27;
 pub const DEFAULT_SHELTER_RADIUS: i64 = 4;
 pub const DEFAULT_STARTER_STACK: u16 = 16;
@@ -82,54 +81,60 @@ pub fn placement_creates_shelter(
 }
 
 #[must_use]
-pub fn starter_quickbar(
-    materials: &MaterialRegistry,
-    active_planet: &PlanetDef,
-) -> [MaterialId; PLAYER_QUICKBAR_SIZE] {
-    let mut quickbar = [0; PLAYER_QUICKBAR_SIZE];
-    quickbar[0] = active_planet.surface_material;
-    quickbar[1] = active_planet.subsurface_material;
-    quickbar[2] = active_planet.core_material;
-    quickbar[3] = materials.id_of("water").unwrap_or(0);
-    quickbar[4] = active_planet.sea_material;
-    quickbar
+pub fn starter_quickbar() -> [usize; HOTBAR_SIZE] {
+    std::array::from_fn(|index| index)
 }
 
 #[must_use]
-pub fn starter_inventory(materials: &MaterialRegistry, active_planet: &PlanetDef) -> Vec<ItemStack> {
-    starter_quickbar(materials, active_planet)
-        .into_iter()
-        .filter(|&material| material != 0)
-        .map(|material| ItemStack {
-            material,
-            count: if Some(material) == materials.id_of("wood") {
-                SHELTER_STARTER_STACK
-            } else {
-                DEFAULT_STARTER_STACK
+pub fn starter_inventory(
+    items: &ItemRegistry,
+    materials: &MaterialRegistry,
+    active_planet: &PlanetDef,
+) -> Inventory {
+    let mut inventory = Inventory::default_player();
+    let wood_material = materials.id_of("wood");
+    for material in [
+        active_planet.surface_material,
+        active_planet.subsurface_material,
+        active_planet.core_material,
+        materials.id_of("water").unwrap_or(0),
+        active_planet.sea_material,
+    ] {
+        if material == 0 {
+            continue;
+        }
+        let item = items
+            .item_for_material(material)
+            .unwrap_or_else(|| panic!("missing item for material {material}"));
+        let leftover = inventory.insert_stack(
+            items,
+            ItemStack {
+                item,
+                count: if Some(material) == wood_material {
+                    SHELTER_STARTER_STACK
+                } else {
+                    DEFAULT_STARTER_STACK
+                },
+                durability: items[item].default_durability(),
             },
-        })
-        .collect()
+        );
+        assert!(leftover.is_none(), "starter inventory overflowed");
+    }
+    inventory
 }
 
-pub fn insert_stack(inventory: &mut Vec<ItemStack>, stack: ItemStack) {
-    if let Some(existing) = inventory.iter_mut().find(|entry| entry.material == stack.material) {
-        existing.count = existing.count.saturating_add(stack.count);
-        return;
-    }
-    inventory.push(stack);
+pub fn insert_stack(inventory: &mut Inventory, items: &ItemRegistry, stack: ItemStack) {
+    let leftover = inventory.insert_stack(items, stack);
+    assert!(leftover.is_none(), "inventory overflowed while inserting stack");
 }
 
-pub fn extract_stack(inventory: &mut Vec<ItemStack>, material: MaterialId, count: u16) -> u16 {
-    let Some(index) = inventory.iter().position(|entry| entry.material == material) else {
-        return 0;
-    };
-    let stack = &mut inventory[index];
-    let extracted = stack.count.min(count);
-    stack.count -= extracted;
-    if stack.count == 0 {
-        inventory.remove(index);
-    }
-    extracted
+pub fn extract_stack(
+    inventory: &mut Inventory,
+    items: &ItemRegistry,
+    material: MaterialId,
+    count: u16,
+) -> u16 {
+    inventory.extract_material(items, material, count)
 }
 
 #[must_use]
@@ -168,7 +173,12 @@ pub fn place_voxel_for_player(
             ..Voxel::VACUUM
         },
     );
-    placement_creates_shelter(world.voxels(), pos, MIN_SHELTER_VOLUME, DEFAULT_SHELTER_RADIUS)
+    placement_creates_shelter(
+        world.voxels(),
+        pos,
+        MIN_SHELTER_VOLUME,
+        DEFAULT_SHELTER_RADIUS,
+    )
 }
 
 #[cfg(test)]
@@ -178,7 +188,8 @@ mod tests {
     use cosmos_voxel::VoxelWorld;
 
     use super::{
-        DEFAULT_SHELTER_RADIUS, MIN_SHELTER_VOLUME, is_enclosed_air_volume, placement_creates_shelter,
+        DEFAULT_SHELTER_RADIUS, MIN_SHELTER_VOLUME, is_enclosed_air_volume,
+        placement_creates_shelter,
     };
 
     fn solid_voxel(material: u16) -> Voxel {

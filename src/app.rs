@@ -1,8 +1,11 @@
 use cosmos_core::achievement::AchievementRegistry;
 use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::WorldPos;
+use cosmos_core::item::ItemRegistry;
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::poi::PoiRegistry;
+use cosmos_core::recipe::RecipeRegistry;
+use cosmos_industry::MachineRegistry;
 use cosmos_planet::{GameWorld, PlanetDef, PlanetRegistry, VegetationRegistry, generate_chunk};
 
 use crate::game_mode::GameMode;
@@ -107,7 +110,10 @@ pub struct CosmosApp {
     pub biomes: BiomeRegistry,
     pub vegetation: VegetationRegistry,
     pub pois: PoiRegistry,
+    pub items: ItemRegistry,
     pub materials: MaterialRegistry,
+    pub machines: MachineRegistry,
+    pub recipes: RecipeRegistry,
     pub achievements: AchievementRegistry,
     pub localizer: Localizer,
 }
@@ -135,11 +141,26 @@ impl CosmosApp {
             "/assets/pois.toml"
         )))
         .expect("failed to parse assets/pois.toml");
+        let items = ItemRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/items.toml"
+        )))
+        .expect("failed to parse assets/items.toml");
         let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/assets/materials.toml"
         )))
         .expect("failed to parse assets/materials.toml");
+        let machines = MachineRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/machines.toml"
+        )))
+        .expect("failed to parse assets/machines.toml");
+        let recipes = RecipeRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/recipes.toml"
+        )))
+        .expect("failed to parse assets/recipes.toml");
         let achievements = AchievementRegistry::from_toml_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/assets/achievements.toml"
@@ -151,7 +172,10 @@ impl CosmosApp {
             biomes,
             vegetation,
             pois,
+            items,
             materials,
+            machines,
+            recipes,
             achievements,
             localizer: Localizer::load(Language::English),
         }
@@ -184,7 +208,10 @@ impl CosmosApp {
                         world,
                         active_planet,
                         game_mode,
+                        self.items.clone(),
                         self.materials.clone(),
+                        self.machines.clone(),
+                        self.recipes.clone(),
                         self.achievements.clone(),
                     ));
                 }

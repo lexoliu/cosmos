@@ -1,4 +1,6 @@
-use cosmos_core::achievement::{AchievementDef, AchievementId, AchievementRegistry, PlayerAchievements};
+use cosmos_core::achievement::{
+    AchievementDef, AchievementId, AchievementRegistry, PlayerAchievements,
+};
 use cosmos_core::coord::{LocalPos, WorldPos};
 use cosmos_core::direction::Direction;
 use cosmos_core::voxel::MaterialId;
@@ -197,7 +199,10 @@ pub struct Blueprint {
 impl Blueprint {
     #[must_use]
     pub fn new(size: [u8; 3], voxels: Vec<BlueprintVoxel>) -> Self {
-        assert!(size.into_iter().all(|extent| extent > 0), "blueprint extents must be positive");
+        assert!(
+            size.into_iter().all(|extent| extent > 0),
+            "blueprint extents must be positive"
+        );
         Self { size, voxels }
     }
 }
@@ -294,7 +299,10 @@ impl ChatState {
         if trimmed.is_empty() {
             return None;
         }
-        if let Some(rest) = trimmed.strip_prefix("/w ").or_else(|| trimmed.strip_prefix("/whisper ")) {
+        if let Some(rest) = trimmed
+            .strip_prefix("/w ")
+            .or_else(|| trimmed.strip_prefix("/whisper "))
+        {
             let mut parts = rest.splitn(2, ' ');
             let player = parts.next()?.trim();
             let content = parts.next()?.trim();
@@ -321,7 +329,7 @@ pub struct AchievementToastViewModel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuickbarSlotViewModel {
     pub index: usize,
-    pub material: MaterialId,
+    pub label: String,
     pub count: u16,
     pub selected: bool,
 }
@@ -340,9 +348,17 @@ pub struct SurvivalHudViewModel {
     pub hunger_value: u16,
     pub oxygen_label: String,
     pub oxygen_value: u16,
+    pub body_temperature_label: String,
+    pub body_temperature_value: u16,
+    pub radiation_label: String,
+    pub radiation_value: u16,
     pub quickbar_label: String,
+    pub selected_label: String,
+    pub selected_item_name: String,
     pub quickbar: Vec<QuickbarSlotViewModel>,
     pub target: TargetViewModel,
+    pub next_hint_label: String,
+    pub next_hint: Option<String>,
     pub chat_hint: String,
     pub achievement_title: String,
     pub toasts: Vec<AchievementToastViewModel>,
@@ -360,7 +376,11 @@ impl AchievementToastViewModel {
 
 impl TargetViewModel {
     #[must_use]
-    pub fn from_target(target: Option<InteractionTarget>, session: &InGameSession, strings: &HudStrings) -> Self {
+    pub fn from_target(
+        target: Option<InteractionTarget>,
+        session: &InGameSession,
+        strings: &HudStrings,
+    ) -> Self {
         let Some(target) = target else {
             return Self {
                 title: strings.target.clone(),
@@ -393,28 +413,49 @@ impl SurvivalHudViewModel {
             health,
             hunger,
             oxygen,
+            body_temperature,
+            radiation,
         } = session.stats();
         let quickbar = session
             .quickbar()
             .iter()
             .enumerate()
-            .map(|(index, &material)| QuickbarSlotViewModel {
+            .map(|(index, &slot_index)| {
+                let stack = session
+                    .inventory()
+                    .slots()
+                    .get(slot_index)
+                    .and_then(|slot| slot.stack);
+                let label = stack
+                    .and_then(|stack| session.items().name_of(stack.item))
+                    .unwrap_or("empty")
+                    .to_owned();
+                QuickbarSlotViewModel {
                 index,
-                material,
-                count: session.available_count(material),
+                label,
+                count: stack.map(|stack| stack.count).unwrap_or(0),
                 selected: index == session.selected_slot(),
-            })
+            }})
             .collect();
+        let selected_item_name = session.selected_item_name().to_owned();
         Self {
             health_label: hud.health.clone(),
-            health_value: health,
+            health_value: health.value(),
             hunger_label: hud.hunger.clone(),
-            hunger_value: hunger,
+            hunger_value: hunger.value(),
             oxygen_label: hud.oxygen.clone(),
-            oxygen_value: oxygen,
+            oxygen_value: oxygen.value(),
+            body_temperature_label: hud.body_temperature.clone(),
+            body_temperature_value: body_temperature.value(),
+            radiation_label: hud.radiation.clone(),
+            radiation_value: radiation.value(),
             quickbar_label: hud.quickbar.clone(),
+            selected_label: hud.selected.clone(),
+            selected_item_name,
             quickbar,
             target: TargetViewModel::from_target(session.target(), session, hud),
+            next_hint_label: hud.next_hint.clone(),
+            next_hint: next_hint_for_session(session, localizer),
             chat_hint: hud.chat_hint.clone(),
             achievement_title: hud.achievements.clone(),
             toasts,
@@ -422,11 +463,26 @@ impl SurvivalHudViewModel {
     }
 }
 
+fn next_hint_for_session(session: &InGameSession, localizer: &Localizer) -> Option<String> {
+    let hints = &localizer.strings().hints;
+    match session.next_hint()?.as_str() {
+        "lumberjack" => Some(hints.find_trees.clone()),
+        "home_sweet_home" => Some(hints.build_shelter.clone()),
+        "alchemist" => Some(hints.smelt_ingot.clone()),
+        "automation_pioneer" => Some(hints.automate_line.clone()),
+        "liftoff" => Some(hints.launch_ship.clone()),
+        unexpected => panic!("missing hint mapping for achievement {unexpected}"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AchievementTreeEntryViewModel {
     pub id: AchievementId,
     pub name: String,
+    pub description: String,
+    pub depth: usize,
     pub hidden: bool,
+    pub revealed: bool,
     pub unlocked: bool,
     pub progress: u64,
     pub target: u64,
@@ -439,16 +495,16 @@ pub struct AchievementMenuViewModel {
 
 impl AchievementMenuViewModel {
     #[must_use]
-    pub fn from_progress(
-        registry: &AchievementRegistry,
-        progress: &PlayerAchievements,
-    ) -> Self {
+    pub fn from_progress(registry: &AchievementRegistry, progress: &PlayerAchievements) -> Self {
         let entries = registry
             .iter()
             .map(|achievement| AchievementTreeEntryViewModel {
                 id: achievement.id.clone(),
-                name: achievement.name.clone(),
-                hidden: achievement.hidden,
+                name: achievement_label(achievement, progress).to_owned(),
+                description: achievement_description(achievement, progress).to_owned(),
+                depth: achievement_depth(achievement, registry),
+                hidden: achievement.hidden && !achievement_revealed(achievement, progress),
+                revealed: achievement_revealed(achievement, progress),
                 unlocked: progress.is_unlocked(&achievement.id),
                 progress: progress.progress_of(&achievement.id, registry),
                 target: achievement.criteria.target,
@@ -458,10 +514,55 @@ impl AchievementMenuViewModel {
     }
 }
 
+fn achievement_depth(achievement: &AchievementDef, registry: &AchievementRegistry) -> usize {
+    let mut depth = 0;
+    let mut current = achievement.parent.as_ref();
+    while let Some(parent) = current {
+        let parent_def = registry
+            .get(parent)
+            .expect("achievement parent missing from registry");
+        depth += 1;
+        current = parent_def.parent.as_ref();
+    }
+    depth
+}
+
+fn achievement_revealed(achievement: &AchievementDef, progress: &PlayerAchievements) -> bool {
+    if !achievement.hidden || progress.is_unlocked(&achievement.id) {
+        return true;
+    }
+    match &achievement.parent {
+        Some(parent) => progress.is_unlocked(parent),
+        None => true,
+    }
+}
+
+fn achievement_label<'a>(
+    achievement: &'a AchievementDef,
+    progress: &PlayerAchievements,
+) -> &'a str {
+    if achievement_revealed(achievement, progress) {
+        &achievement.name
+    } else {
+        "???"
+    }
+}
+
+fn achievement_description<'a>(
+    achievement: &'a AchievementDef,
+    progress: &PlayerAchievements,
+) -> &'a str {
+    if achievement_revealed(achievement, progress) {
+        &achievement.description
+    } else {
+        "???"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        AchievementMenuViewModel, Blueprint, BlueprintVoxel, BuildBrush, BrushShape, ChatCommand,
+        AchievementMenuViewModel, Blueprint, BlueprintVoxel, BrushShape, BuildBrush, ChatCommand,
         ChatEntry, ChatMessageKind, ChatState, MirrorPlane,
     };
     use cosmos_core::achievement::{AchievementId, AchievementRegistry, PlayerAchievements};
@@ -470,8 +571,8 @@ mod tests {
 
     #[test]
     fn line_brush_follows_facing_direction() {
-        let positions = BuildBrush::line(3)
-            .affected_positions(WorldPos { x: 1, y: 2, z: 3 }, Direction::PosX);
+        let positions =
+            BuildBrush::line(3).affected_positions(WorldPos { x: 1, y: 2, z: 3 }, Direction::PosX);
         assert_eq!(positions.len(), 3);
         assert_eq!(positions[2], WorldPos { x: 3, y: 2, z: 3 });
     }
@@ -568,6 +669,12 @@ mod tests {
         let menu = AchievementMenuViewModel::from_progress(&registry, &progress);
         assert!(menu.entries.iter().any(|entry| entry.unlocked));
         assert!(menu.entries.iter().any(|entry| entry.progress == 2));
+        assert!(menu.entries.iter().any(|entry| {
+            entry.id == AchievementId::new("home_sweet_home") && entry.revealed && entry.depth == 1
+        }));
+        assert!(menu.entries.iter().any(|entry| {
+            entry.id == AchievementId::new("iron_age") && !entry.revealed && entry.name == "???"
+        }));
     }
 
     #[test]

@@ -12,5 +12,7 @@ pub mod poi;
 pub mod reaction;
 pub mod recipe;
 pub mod signal;
+pub mod static_data;
+pub mod text;
 pub mod vegetation;
 pub mod voxel;

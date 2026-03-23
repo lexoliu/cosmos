@@ -57,6 +57,6 @@ impl ProtocolError {
 
 pub use packet::{ClientPacket, RoutedPacket, ServerPacket};
 pub use types::{
-    ChunkDataPacket, PlayerId, ScriptData, ScriptId, SessionId, SubscribeRegion, Tick, Vec3Wire,
-    VoxelChange,
+    ChunkDataPacket, CreatureDeath, CreatureSpawn, CreatureUpdate, PlayerId, ScriptData, ScriptId,
+    SessionId, SubscribeRegion, Tick, Vec3Wire, VoxelChange,
 };

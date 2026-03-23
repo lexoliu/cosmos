@@ -41,6 +41,22 @@ pub struct AchievementDef {
     pub criteria: AchievementCriteria,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticAchievementCriteria {
+    pub event: &'static str,
+    pub target: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticAchievementDef {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub parent: Option<&'static str>,
+    pub hidden: bool,
+    pub criteria: StaticAchievementCriteria,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct AchievementRegistry {
     achievements: Vec<AchievementDef>,
@@ -48,6 +64,26 @@ pub struct AchievementRegistry {
 }
 
 impl AchievementRegistry {
+    #[must_use]
+    pub fn from_static_achievements(achievements: &'static [StaticAchievementDef]) -> Self {
+        Self::new(
+            achievements
+                .iter()
+                .map(|achievement| AchievementDef {
+                    id: AchievementId::new(achievement.id),
+                    name: achievement.name.to_owned(),
+                    description: achievement.description.to_owned(),
+                    parent: achievement.parent.map(AchievementId::new),
+                    hidden: achievement.hidden,
+                    criteria: AchievementCriteria {
+                        event: achievement.criteria.event.to_owned(),
+                        target: achievement.criteria.target,
+                    },
+                })
+                .collect(),
+        )
+    }
+
     #[must_use]
     pub fn new(achievements: Vec<AchievementDef>) -> Self {
         let mut by_id = FxHashMap::default();
@@ -73,7 +109,11 @@ impl AchievementRegistry {
                 achievement.id
             );
             let previous = by_id.insert(achievement.id.clone(), index);
-            assert!(previous.is_none(), "duplicate achievement id: {}", achievement.id);
+            assert!(
+                previous.is_none(),
+                "duplicate achievement id: {}",
+                achievement.id
+            );
         }
         for achievement in &achievements {
             if let Some(parent) = &achievement.parent {
@@ -179,7 +219,9 @@ impl PlayerAchievements {
             if self.is_unlocked(&achievement.id) {
                 continue;
             }
-            let next = self.progress_of(&achievement.id, registry).saturating_add(amount);
+            let next = self
+                .progress_of(&achievement.id, registry)
+                .saturating_add(amount);
             let clamped = next.min(achievement.criteria.target);
             self.progress.insert(achievement.id.clone(), clamped);
             if clamped >= achievement.criteria.target {
@@ -202,7 +244,7 @@ mod tests {
             "/../assets/achievements.toml"
         )))
         .expect("parse achievements.toml");
-        assert_eq!(registry.len(), 5);
+        assert_eq!(registry.len(), 30);
         assert_eq!(
             registry
                 .get(&AchievementId::new("lumberjack"))
@@ -228,6 +270,10 @@ mod tests {
             progress.progress_of(&AchievementId::new("build_shelter"), &registry),
             0
         );
+        assert_eq!(
+            progress.progress_of(&AchievementId::new("interstellar_traveler"), &registry),
+            0
+        );
     }
 
     #[test]
@@ -238,7 +284,11 @@ mod tests {
         )))
         .expect("parse achievements.toml");
         let mut progress = PlayerAchievements::new();
-        assert!(progress.apply_event("visit_planet", 3, &registry).is_empty());
+        assert!(
+            progress
+                .apply_event("visit_planet", 3, &registry)
+                .is_empty()
+        );
         let unlocked = progress.apply_event("visit_planet", 2, &registry);
         assert_eq!(unlocked, vec![AchievementId::new("interstellar_traveler")]);
         assert_eq!(

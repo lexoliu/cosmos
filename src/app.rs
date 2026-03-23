@@ -1,6 +1,9 @@
+use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::achievement::AchievementRegistry;
+use cosmos_core::behavior::BehaviorTreeRegistry;
 use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::WorldPos;
+use cosmos_core::creature::CreatureRegistry;
 use cosmos_core::item::ItemRegistry;
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::poi::PoiRegistry;
@@ -39,6 +42,8 @@ impl LoadingSession {
         biomes: &BiomeRegistry,
         vegetation: &VegetationRegistry,
         pois: &PoiRegistry,
+        creatures: &CreatureRegistry,
+        behaviors: &BehaviorTreeRegistry,
         active_planet: PlanetDef,
         game_mode: GameMode,
         radius_chunks: i32,
@@ -53,6 +58,8 @@ impl LoadingSession {
                 biomes.clone(),
                 vegetation.clone(),
                 pois.clone(),
+                creatures.clone(),
+                behaviors.clone(),
             ),
             active_planet,
             game_mode,
@@ -115,57 +122,25 @@ pub struct CosmosApp {
     pub machines: MachineRegistry,
     pub recipes: RecipeRegistry,
     pub achievements: AchievementRegistry,
+    pub creatures: CreatureRegistry,
+    pub behaviors: BehaviorTreeRegistry,
     pub localizer: Localizer,
 }
 
 impl CosmosApp {
     #[must_use]
     pub fn bootstrap() -> Self {
-        let planets = PlanetRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/planets.toml"
-        )))
-        .expect("failed to parse assets/planets.toml");
-        let biomes = BiomeRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/biomes.toml"
-        )))
-        .expect("failed to parse assets/biomes.toml");
-        let vegetation = VegetationRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/vegetation.toml"
-        )))
-        .expect("failed to parse assets/vegetation.toml");
-        let pois = PoiRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/pois.toml"
-        )))
-        .expect("failed to parse assets/pois.toml");
-        let items = ItemRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/items.toml"
-        )))
-        .expect("failed to parse assets/items.toml");
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/materials.toml"
-        )))
-        .expect("failed to parse assets/materials.toml");
-        let machines = MachineRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/machines.toml"
-        )))
-        .expect("failed to parse assets/machines.toml");
-        let recipes = RecipeRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/recipes.toml"
-        )))
-        .expect("failed to parse assets/recipes.toml");
-        let achievements = AchievementRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/achievements.toml"
-        )))
-        .expect("failed to parse assets/achievements.toml");
+        let planets = compiled_assets::planets();
+        let biomes = compiled_assets::biomes();
+        let vegetation = compiled_assets::vegetation();
+        let pois = compiled_assets::pois();
+        let items = compiled_assets::items();
+        let materials = compiled_assets::materials();
+        let machines = compiled_assets::machines();
+        let recipes = compiled_assets::recipes();
+        let achievements = compiled_assets::achievements();
+        let creatures = compiled_assets::creatures();
+        let behaviors = compiled_assets::behaviors();
         Self {
             screen: AppScreen::StartMenu(StartMenuState::default()),
             planets,
@@ -177,6 +152,8 @@ impl CosmosApp {
             machines,
             recipes,
             achievements,
+            creatures,
+            behaviors,
             localizer: Localizer::load(Language::English),
         }
     }
@@ -256,6 +233,8 @@ impl CosmosApp {
                     &self.biomes,
                     &self.vegetation,
                     &self.pois,
+                    &self.creatures,
+                    &self.behaviors,
                     active_planet,
                     selected_mode,
                     1,

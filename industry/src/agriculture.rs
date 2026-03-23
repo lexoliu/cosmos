@@ -214,8 +214,11 @@ mod tests {
     use super::{AgricultureConfig, ChunkAgriData, CropState, SoilState, step_agriculture};
 
     fn wheat_registry() -> CropRegistry {
-        CropRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/crops.toml")))
-            .expect("parse crops.toml")
+        CropRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/crops.toml"
+        )))
+        .expect("parse crops.toml")
     }
 
     fn materials() -> MaterialRegistry {

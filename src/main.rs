@@ -1,12 +1,14 @@
+mod actors;
 mod app;
 mod camera;
+mod game_mode;
 mod i18n;
 mod import;
 mod ingame;
+mod interaction;
 mod loading;
 mod menu;
 mod menu_view;
-mod interaction;
 mod render_bridge;
 mod runtime;
 

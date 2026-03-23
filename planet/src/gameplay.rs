@@ -125,7 +125,10 @@ pub fn starter_inventory(
 
 pub fn insert_stack(inventory: &mut Inventory, items: &ItemRegistry, stack: ItemStack) {
     let leftover = inventory.insert_stack(items, stack);
-    assert!(leftover.is_none(), "inventory overflowed while inserting stack");
+    assert!(
+        leftover.is_none(),
+        "inventory overflowed while inserting stack"
+    );
 }
 
 pub fn extract_stack(

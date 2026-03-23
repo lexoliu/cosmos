@@ -7,6 +7,8 @@ publish = false
 [workspace]
 members = [
     "core",
+    "asset-macros",
+    "compiled-assets",
     "voxel",
     "simulate",
     "physics",
@@ -38,6 +40,8 @@ fastnoise-lite = "1.1"
 hecs = "0.11"
 smallvec = "1.13"
 rustc-hash = "2"
+quote = "1"
+proc-macro2 = "1"
 petgraph = "0.8"
 bumpalo = "3"
 rayon = "1.11"
@@ -80,6 +84,8 @@ cosmos-audio = { path = "audio" }
 cosmos-net = { path = "net" }
 cosmos-planet = { path = "planet" }
 cosmos-industry = { path = "industry" }
+cosmos-asset-macros = { path = "asset-macros" }
+cosmos-compiled-assets = { path = "compiled-assets" }
 anyhow.workspace = true
 serde.workspace = true
 toml.workspace = true

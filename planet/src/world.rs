@@ -1,5 +1,8 @@
+use cosmos_core::actor::VoxelView;
+use cosmos_core::behavior::BehaviorTreeRegistry;
 use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_core::creature::CreatureRegistry;
 use cosmos_core::poi::PoiRegistry;
 use cosmos_core::voxel::Voxel;
 use cosmos_simulate::{ActiveChunks, SimKind};
@@ -14,6 +17,8 @@ pub struct GameWorld {
     biomes: BiomeRegistry,
     vegetation: VegetationRegistry,
     pois: PoiRegistry,
+    creatures: CreatureRegistry,
+    behaviors: BehaviorTreeRegistry,
     active: ActiveChunks,
 }
 
@@ -24,13 +29,18 @@ impl GameWorld {
         biomes: BiomeRegistry,
         vegetation: VegetationRegistry,
         pois: PoiRegistry,
+        creatures: CreatureRegistry,
+        behaviors: BehaviorTreeRegistry,
     ) -> Self {
+        validate_fauna_registries(&biomes, &pois, &creatures, &behaviors);
         Self {
             voxels: VoxelWorld::new(),
             planets,
             biomes,
             vegetation,
             pois,
+            creatures,
+            behaviors,
             active: ActiveChunks::new(),
         }
     }
@@ -91,6 +101,16 @@ impl GameWorld {
     #[must_use]
     pub fn pois(&self) -> &PoiRegistry {
         &self.pois
+    }
+
+    #[must_use]
+    pub fn creatures(&self) -> &CreatureRegistry {
+        &self.creatures
+    }
+
+    #[must_use]
+    pub fn behaviors(&self) -> &BehaviorTreeRegistry {
+        &self.behaviors
     }
 
     #[cfg(test)]
@@ -164,9 +184,53 @@ impl GameWorld {
     }
 }
 
+impl VoxelView for GameWorld {
+    fn voxel_at(&self, pos: WorldPos) -> Voxel {
+        self.voxels.get_voxel(pos)
+    }
+}
+
+fn validate_fauna_registries(
+    biomes: &BiomeRegistry,
+    pois: &PoiRegistry,
+    creatures: &CreatureRegistry,
+    behaviors: &BehaviorTreeRegistry,
+) {
+    for creature in creatures.iter() {
+        assert!(
+            behaviors.get(&creature.behavior).is_some(),
+            "creature {} references missing behavior tree {}",
+            creature.name,
+            creature.behavior
+        );
+    }
+    for (_, biome) in biomes.iter() {
+        for species in &biome.creature_species {
+            assert!(
+                creatures.get_by_name(species).is_some(),
+                "biome {} references missing creature species {}",
+                biome.name,
+                species
+            );
+        }
+    }
+    for poi in pois.iter() {
+        for spawn in &poi.creature_spawns {
+            assert!(
+                creatures.get_by_name(&spawn.species).is_some(),
+                "poi {} references missing creature species {}",
+                poi.name,
+                spawn.species
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use cosmos_core::behavior::BehaviorTreeRegistry;
     use cosmos_core::biome::BiomeRegistry;
+    use cosmos_core::creature::CreatureRegistry;
     use cosmos_core::poi::PoiRegistry;
 
     use super::GameWorld;
@@ -196,6 +260,22 @@ mod tests {
         .expect("parse pois")
     }
 
+    fn creatures() -> CreatureRegistry {
+        CreatureRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/creatures.toml"
+        )))
+        .expect("parse creatures")
+    }
+
+    fn behaviors() -> BehaviorTreeRegistry {
+        BehaviorTreeRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/behavior_trees.toml"
+        )))
+        .expect("parse behavior trees")
+    }
+
     #[test]
     fn prewarm_populates_spawn_region() {
         let registry = PlanetRegistry::from_toml_str(include_str!(concat!(
@@ -204,7 +284,14 @@ mod tests {
         )))
         .expect("parse planets");
         let planet = registry.get_by_name("start").expect("start planet").clone();
-        let mut world = GameWorld::new(registry, biomes(), vegetation(), pois());
+        let mut world = GameWorld::new(
+            registry,
+            biomes(),
+            vegetation(),
+            pois(),
+            creatures(),
+            behaviors(),
+        );
         world.prewarm_spawn_area(&planet, 1);
         assert_eq!(world.len(), 27);
     }
@@ -219,7 +306,14 @@ mod tests {
         let planet = registry.get_by_name("start").expect("start planet").clone();
         let spawn = planet.spawn_point.expect("spawn");
         let (coord, _) = spawn.to_chunk_and_local();
-        let world = GameWorld::new(registry, biomes(), vegetation(), pois());
+        let world = GameWorld::new(
+            registry,
+            biomes(),
+            vegetation(),
+            pois(),
+            creatures(),
+            behaviors(),
+        );
         let active = world
             .active_planet_for_chunk(coord)
             .expect("covering planet");
@@ -249,13 +343,46 @@ mod tests {
         let spawn_a = planet_a.spawn_point.expect("spawn");
         let spawn_b = planet_b.spawn_point.expect("spawn");
 
-        let mut world_a = GameWorld::new(registry_a, biomes(), vegetation(), pois());
-        let mut world_b = GameWorld::new(registry_b, biomes(), vegetation(), pois());
+        let mut world_a = GameWorld::new(
+            registry_a,
+            biomes(),
+            vegetation(),
+            pois(),
+            creatures(),
+            behaviors(),
+        );
+        let mut world_b = GameWorld::new(
+            registry_b,
+            biomes(),
+            vegetation(),
+            pois(),
+            creatures(),
+            behaviors(),
+        );
         world_a.prewarm_spawn_area(&planet_a, 1);
         world_b.prewarm_spawn_area(&planet_b, 1);
 
         let voxel_a = world_a.get_voxel_lazy(spawn_a);
         let voxel_b = world_b.get_voxel_lazy(spawn_b);
         assert_eq!(voxel_a, voxel_b);
+    }
+
+    #[test]
+    fn fauna_registries_are_exposed() {
+        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/planets.toml"
+        )))
+        .expect("parse planets");
+        let world = GameWorld::new(
+            registry,
+            biomes(),
+            vegetation(),
+            pois(),
+            creatures(),
+            behaviors(),
+        );
+        assert!(world.creatures().get_by_name("wolf").is_some());
+        assert!(world.behaviors().get("territorial_guardian").is_some());
     }
 }

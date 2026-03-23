@@ -7,8 +7,10 @@ fn english_and_japanese_bundles_load() {
 
     assert_eq!(en.strings().menu.title, "Cosmos");
     assert_eq!(ja.strings().menu.title, "Cosmos");
-    assert_eq!(en.strings().menu.single_player, "Single Player");
-    assert_eq!(ja.strings().menu.single_player, "シングルプレイ");
+    assert_eq!(en.strings().menu.new_game, "New Game");
+    assert_eq!(ja.strings().menu.new_game, "新しいゲーム");
+    assert_eq!(en.strings().game_mode.survival, "Survival");
+    assert_eq!(ja.strings().hud.body_temperature, "体温");
     assert_eq!(en.strings().loading.title, "Launching Cosmos");
     assert_eq!(ja.strings().loading.generate_world, "ワールドを生成中");
     assert_eq!(en.strings().settings.language, "Language");

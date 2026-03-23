@@ -14,10 +14,12 @@ cosmos-script = { path = "../script" }
 cosmos-storage = { path = "../storage" }
 cosmos-planet = { path = "../planet" }
 cosmos-industry = { path = "../industry" }
+cosmos-compiled-assets = { path = "../compiled-assets" }
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 clap.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

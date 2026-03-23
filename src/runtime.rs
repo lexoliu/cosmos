@@ -2,7 +2,7 @@ use egui::{Align2, Color32, FontData, FontDefinitions, FontFamily, RichText};
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
@@ -16,7 +16,6 @@ use crate::interaction::{
 };
 use crate::menu_view::{LoadingViewModel, StartMenuItemViewModel, StartMenuViewModel};
 use crate::render_bridge::RenderBridge;
-use cosmos_core::coord::WorldPos;
 use cosmos_render::GpuContext;
 
 struct ActiveToast {
@@ -180,15 +179,7 @@ impl ClientRuntime {
         }
         if let AppScreen::InGame(session) = &self.app.screen {
             self.render_bridge.sync_world(session.world().voxels());
-            let spawn = session
-                .active_planet()
-                .spawn_point
-                .expect("active planet must have spawn point once in game");
-            self.camera = Some(CameraState::from_spawn(WorldPos {
-                x: spawn.x,
-                y: spawn.y - 24,
-                z: spawn.z,
-            }));
+            self.camera = Some(CameraState::from_spawn(session.player_position()));
             self.scene_uploaded = true;
         }
     }
@@ -307,8 +298,20 @@ impl ClientRuntime {
                 }
             }
             InputAction::Move(movement) => {
-                if let Some(camera) = &mut self.camera {
-                    camera.step(movement);
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    let direction = self
+                        .camera
+                        .map(|camera| camera.direction(movement))
+                        .unwrap_or_else(|| {
+                            CameraState::from_spawn(session.player_position()).direction(movement)
+                        });
+                    let _ = session.move_player(direction);
+                    self.render_bridge.sync_world(session.world().voxels());
+                }
+                if let (Some(camera), AppScreen::InGame(session)) =
+                    (&mut self.camera, &self.app.screen)
+                {
+                    camera.set_position(session.player_position());
                 }
             }
             InputAction::SelectQuickbar(slot) => {
@@ -384,12 +387,17 @@ impl ClientRuntime {
         };
         gpu.presenter
             .set_overlay_state(self.frame_index, value, value_max);
+        if let (Some(camera), AppScreen::InGame(session)) = (&mut self.camera, &self.app.screen) {
+            camera.set_position(session.player_position());
+        }
         if let Some(camera) = self.camera {
             gpu.presenter.set_camera_origin(
                 i32::try_from(camera.position.x).expect("camera x overflowed i32"),
                 i32::try_from(camera.position.y).expect("camera y overflowed i32"),
                 i32::try_from(camera.position.z).expect("camera z overflowed i32"),
             );
+            gpu.presenter
+                .set_camera_angles(camera.yaw_radians, camera.pitch_radians);
         }
         gpu.presenter
             .upload_scene_words(&gpu.device, &gpu.queue, &scene_words);
@@ -400,7 +408,9 @@ impl ClientRuntime {
         let probe = gpu.render_compute_to_surface(&frame, preset);
         if let AppScreen::InGame(session) = &mut self.app.screen {
             session.apply_probe(self.render_bridge.decode_probe(probe));
-            session.tick_machines();
+            if session.tick_world() {
+                self.render_bridge.sync_world(session.world().voxels());
+            }
         }
 
         if let (Some(window), Some(egui_runtime)) = (&self.window, &mut self.egui) {
@@ -672,7 +682,10 @@ fn draw_screen_ui(
                             }
                         }
                     });
-                    ui.small(format!("{}: {}", hud.selected_label, hud.selected_item_name));
+                    ui.small(format!(
+                        "{}: {}",
+                        hud.selected_label, hud.selected_item_name
+                    ));
                     ui.small(&hud.chat_hint);
                 });
 
@@ -753,6 +766,25 @@ fn draw_screen_ui(
 }
 
 impl ApplicationHandler for ClientRuntime {
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: DeviceEvent,
+    ) {
+        let DeviceEvent::MouseMotion { delta } = event else {
+            return;
+        };
+        let (Some(camera), AppScreen::InGame(session)) = (&mut self.camera, &mut self.app.screen)
+        else {
+            return;
+        };
+        if session.chat().is_open() {
+            return;
+        }
+        camera.turn(delta.0, delta.1);
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;

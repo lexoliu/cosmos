@@ -1,9 +1,17 @@
 [menu]
 title = "Cosmos"
-single_player = "シングルプレイ"
-multi_player = "マルチプレイ"
+new_game = "新しいゲーム"
+continue_game = "続きから"
+continue_unavailable = "シングルプレイのセーブが作成されると続きから遊べます。"
+game_mode = "ゲームモード"
 settings = "設定"
-quit = "終了"
+exit = "終了"
+
+[game_mode]
+survival = "サバイバル"
+creative = "クリエイティブ"
+educational = "教育"
+adventure = "アドベンチャー"
 
 [loading]
 title = "Cosmos を起動中"
@@ -20,8 +28,19 @@ back = "戻る"
 health = "体力"
 hunger = "空腹"
 oxygen = "酸素"
+body_temperature = "体温"
+radiation = "放射線"
 quickbar = "クイックバー"
+selected = "選択中"
 target = "対象"
 no_target = "対象なし"
+next_hint = "ヒント"
 chat_hint = "Tキーでチャット"
 achievements = "実績"
+
+[hints]
+find_trees = "木を探して木材を集めましょう。"
+build_shelter = "夜になる前にシェルターを作りましょう。"
+smelt_ingot = "炉で鉱石を精錬して最初のインゴットを作りましょう。"
+automate_line = "小さな自動生産ラインを組みましょう。"
+launch_ship = "大気圏を離れられる船を作りましょう。"

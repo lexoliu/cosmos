@@ -59,7 +59,10 @@ impl ImportedScene {
 
     #[must_use]
     pub fn voxel_bounds(&self) -> Option<[[f32; 3]; 2]> {
-        let mut iter = self.triangles.iter().flat_map(|triangle| triangle.positions);
+        let mut iter = self
+            .triangles
+            .iter()
+            .flat_map(|triangle| triangle.positions);
         let first = iter.next()?;
         let mut min = first;
         let mut max = first;
@@ -132,7 +135,10 @@ mod tests {
             .expect("import triangle gltf");
         assert_eq!(scene.triangles.len(), 1);
         assert_eq!(scene.triangles[0].material, 4);
-        assert_eq!(scene.voxel_bounds(), Some([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]]));
+        assert_eq!(
+            scene.voxel_bounds(),
+            Some([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]])
+        );
         assert!(scene.voxelization_workgroup_count(VoxelizationConfig::default()) > 0);
     }
 }

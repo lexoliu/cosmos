@@ -15,6 +15,12 @@ struct Params {
     frame_index: u32,
     overlay_value: u32,
     overlay_max: u32,
+    camera_x: i32,
+    camera_y: i32,
+    camera_z: i32,
+    camera_yaw: f32,
+    camera_pitch: f32,
+    _padding: [u32; 2],
 }
 
 #[repr(C)]
@@ -69,7 +75,7 @@ pub struct ComputePresenter {
     scene_words: wgpu::Buffer,
     probe: wgpu::Buffer,
     probe_readback: wgpu::Buffer,
-    out: wgpu::Buffer,
+    pub out: wgpu::Buffer,
     bytes_per_row: u32,
     width: u32,
     height: u32,
@@ -77,6 +83,8 @@ pub struct ComputePresenter {
     frame_index: u32,
     overlay_value: u32,
     overlay_max: u32,
+    camera_origin: [i32; 3],
+    camera_angles: [f32; 2],
 }
 
 fn align_to(value: u32, alignment: u32) -> u32 {
@@ -210,7 +218,9 @@ impl ComputePresenter {
         let probe = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("present interaction probe"),
             size: probe_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let probe_readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -236,6 +246,8 @@ impl ComputePresenter {
             frame_index: 0,
             overlay_value: 0,
             overlay_max: 1,
+            camera_origin: [0, 0, 0],
+            camera_angles: [0.0, 0.0],
         };
 
         presenter.write_params(None);
@@ -252,6 +264,12 @@ impl ComputePresenter {
             frame_index: self.frame_index,
             overlay_value: self.overlay_value,
             overlay_max: self.overlay_max,
+            camera_x: self.camera_origin[0],
+            camera_y: self.camera_origin[1],
+            camera_z: self.camera_origin[2],
+            camera_yaw: self.camera_angles[0],
+            camera_pitch: self.camera_angles[1],
+            _padding: [0, 0],
         };
         if let Some(queue) = queue {
             queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
@@ -288,6 +306,14 @@ impl ComputePresenter {
         self.overlay_max = overlay_max;
     }
 
+    pub fn set_camera_origin(&mut self, x: i32, y: i32, z: i32) {
+        self.camera_origin = [x, y, z];
+    }
+
+    pub fn set_camera_angles(&mut self, yaw_radians: f32, pitch_radians: f32) {
+        self.camera_angles = [yaw_radians, pitch_radians];
+    }
+
     pub fn upload_scene_words(
         &mut self,
         device: &wgpu::Device,
@@ -311,11 +337,11 @@ impl ComputePresenter {
         queue.write_buffer(&self.scene_words, 0, cast_slice(data));
     }
 
-    pub fn encode_and_present(
+    pub fn encode_compute_only(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        frame: &wgpu::SurfaceTexture,
+        encoder: &mut wgpu::CommandEncoder,
         preset: u32,
     ) {
         self.preset = preset;
@@ -343,10 +369,6 @@ impl ComputePresenter {
             ],
         });
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("present encoder"),
-        });
-
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("present compute"),
@@ -358,7 +380,19 @@ impl ComputePresenter {
             let gy = self.height.div_ceil(8);
             cpass.dispatch_workgroups(gx, gy, 1);
         }
+    }
 
+    pub fn encode_and_present(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &wgpu::SurfaceTexture,
+        preset: u32,
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("present encoder"),
+        });
+        self.encode_compute_only(device, queue, &mut encoder, preset);
         encoder.copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo {
                 buffer: &self.out,
@@ -398,7 +432,9 @@ impl ComputePresenter {
         let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
         let mapped_clone = mapped.clone();
         slice.map_async(wgpu::MapMode::Read, move |result| {
-            *mapped_clone.lock().expect("interaction probe callback lock poisoned") = Some(result);
+            *mapped_clone
+                .lock()
+                .expect("interaction probe callback lock poisoned") = Some(result);
         });
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let result = mapped

@@ -99,8 +99,11 @@ mod tests {
 
     #[test]
     fn loads_crop_registry_from_assets() {
-        let crops = CropRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/crops.toml")))
-            .expect("parse crops.toml");
+        let crops = CropRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/crops.toml"
+        )))
+        .expect("parse crops.toml");
         assert_eq!(crops.len(), 1);
         assert_eq!(crops.get(0).expect("first crop").name, "wheat");
     }

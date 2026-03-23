@@ -1,8 +1,8 @@
 use crate::protocol::{
     PacketKind, ProtocolError,
     types::{
-        ChunkDataPacket, PlayerId, ScriptData, ScriptId, SessionId, SubscribeRegion, Tick,
-        Vec3Wire, VoxelChange,
+        ChunkDataPacket, CreatureDeath, CreatureSpawn, CreatureUpdate, PlayerId, ScriptData,
+        ScriptId, SessionId, SubscribeRegion, Tick, Vec3Wire, VoxelChange,
     },
 };
 use crate::transport::{StreamChannel, StreamRoute};
@@ -87,6 +87,9 @@ pub enum ServerPacket {
         player: PlayerId,
         position: Vec3Wire,
     },
+    CreatureSpawn(CreatureSpawn),
+    CreatureUpdate(CreatureUpdate),
+    CreatureDeath(CreatureDeath),
     VoxelChange(VoxelChange),
     PlayerJoined {
         player: PlayerId,
@@ -210,11 +213,12 @@ impl ServerPacket {
             | Self::ScriptOutput { .. }
             | Self::ScriptError { .. }
             | Self::ScriptData { .. } => StreamRoute::for_channel(StreamChannel::Scripts),
-            Self::AchievementUnlock { .. } => {
-                StreamRoute::for_channel(StreamChannel::Achievements)
-            }
+            Self::AchievementUnlock { .. } => StreamRoute::for_channel(StreamChannel::Achievements),
             Self::ChunkData(_) => StreamRoute::for_channel(StreamChannel::ChunkData),
-            Self::EntityUpdate { .. } => StreamRoute::for_channel(StreamChannel::EntityState),
+            Self::EntityUpdate { .. }
+            | Self::CreatureSpawn(_)
+            | Self::CreatureUpdate(_)
+            | Self::CreatureDeath(_) => StreamRoute::for_channel(StreamChannel::EntityState),
             Self::VoxelChange(_) => StreamRoute::for_channel(StreamChannel::VoxelOps),
             Self::VoiceFrame { .. } => StreamRoute::for_channel(StreamChannel::Voice),
         }

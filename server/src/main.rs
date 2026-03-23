@@ -1,27 +1,39 @@
 use std::path::PathBuf;
 
 use clap::Parser;
+use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
-use cosmos_core::biome::BiomeRegistry;
+use cosmos_core::actor::{
+    ActorPose, ActorProfile, MoveOutcome, MovementProfile, SensorProfile, WorldActor,
+    try_move_actor,
+};
 use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_core::creature::{
+    BodyVariation, CreatureDef, creature_display_material_runtime, spawn_allows_planet_type_runtime,
+};
+use cosmos_core::direction::Direction;
 use cosmos_core::item::{Inventory, ItemRegistry, ItemStack};
 use cosmos_core::material::MaterialRegistry;
-use cosmos_core::poi::PoiRegistry;
-use cosmos_core::voxel::Voxel;
+use cosmos_core::voxel::{MaterialId, Voxel};
 use cosmos_net::{
     ChunkDataPacket, ClientPacket, PlayerId, PredictedInput, PredictedState, PredictionHistory,
     RoutedPacket, ScriptId, ServerPacket, SessionId, Tick,
 };
 use cosmos_planet::{
-    GameWorld, PlanetDef, PlanetRegistry, VegetationRegistry, gather_event_for_material,
-    insert_stack, place_voxel_for_player, remove_voxel_for_player, starter_inventory,
+    GameWorld, PlanetDef, gather_event_for_material, insert_stack, place_voxel_for_player,
+    remove_voxel_for_player, starter_inventory,
 };
 use cosmos_script::{
     ComputeChip, GlobalScriptBudget, ProcessorId, ProcessorInstance, ScriptModule, ScriptRuntime,
     ScriptSource, ScriptValidator,
 };
-use cosmos_storage::{ChunkRecord, StorageDatabase, chunk_coord_key};
+use cosmos_storage::{ChunkRecord, CreatureRecord, StorageDatabase, chunk_coord_key};
+use tokio::time::{Duration, MissedTickBehavior};
 use tracing::info;
+
+const SERVER_TICK_MILLIS: u64 = 50;
+const CREATURE_RESPAWN_INTERVAL_TICKS: u64 = 180;
+const DIRTY_FLUSH_INTERVAL_TICKS: u64 = 100;
 
 #[derive(Debug, Parser)]
 struct ServerArgs {
@@ -29,6 +41,8 @@ struct ServerArgs {
     storage: PathBuf,
     #[arg(long, default_value_t = 1)]
     prewarm_radius: i32,
+    #[arg(long)]
+    max_ticks: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +91,32 @@ struct ScriptSaveRequest {
     wasm_bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct ServerCreatureState {
+    id: u64,
+    species_name: String,
+    pose: ActorPose,
+    profile: ActorProfile,
+    material: MaterialId,
+    home: WorldPos,
+    health: f32,
+    variation: BodyVariation,
+}
+
+impl WorldActor for ServerCreatureState {
+    fn pose(&self) -> ActorPose {
+        self.pose
+    }
+
+    fn set_pose(&mut self, pose: ActorPose) {
+        self.pose = pose;
+    }
+
+    fn profile(&self) -> ActorProfile {
+        self.profile
+    }
+}
+
 #[derive(Debug)]
 struct Server {
     config: ServerConfig,
@@ -93,55 +133,31 @@ struct Server {
     script_validator: ScriptValidator,
     storage: StorageDatabase,
     next_player_id: u64,
+    creatures: Vec<ServerCreatureState>,
+    next_creature_id: u64,
 }
 
 impl Server {
     fn new(storage_path: impl Into<PathBuf>) -> Self {
         let storage_path = storage_path.into();
-        let planets = PlanetRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/planets.toml"
-        )))
-        .expect("failed to parse assets/planets.toml");
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/materials.toml"
-        )))
-        .expect("failed to parse assets/materials.toml");
-        let items = ItemRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/items.toml"
-        )))
-        .expect("failed to parse assets/items.toml");
-        let biomes = BiomeRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/biomes.toml"
-        )))
-        .expect("failed to parse assets/biomes.toml");
-        let vegetation = VegetationRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/vegetation.toml"
-        )))
-        .expect("failed to parse assets/vegetation.toml");
-        let achievements = AchievementRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/achievements.toml"
-        )))
-        .expect("failed to parse assets/achievements.toml");
-        let pois = PoiRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/pois.toml"
-        )))
-        .expect("failed to parse assets/pois.toml");
+        let planets = compiled_assets::planets();
+        let materials = compiled_assets::materials();
+        let items = compiled_assets::items();
+        let biomes = compiled_assets::biomes();
+        let vegetation = compiled_assets::vegetation();
+        let achievements = compiled_assets::achievements();
+        let pois = compiled_assets::pois();
+        let creatures = compiled_assets::creatures();
+        let behaviors = compiled_assets::behaviors();
         let active_planet = planets
             .get_by_name("start")
             .expect("missing start planet definition")
             .clone();
-        let mut world = GameWorld::new(planets, biomes, vegetation, pois);
+        let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
         world.prewarm_spawn_area(&active_planet, 1);
         let script_validator = ScriptValidator::new().expect("create script validator");
         let storage = StorageDatabase::open(storage_path).expect("open server storage");
-        Self {
+        let mut server = Self {
             config: ServerConfig::new(1),
             tick: Tick(0),
             world,
@@ -156,37 +172,34 @@ impl Server {
             script_validator,
             storage,
             next_player_id: 1,
+            creatures: Vec::new(),
+            next_creature_id: 1,
+        };
+        if !server.restore_creatures() {
+            server.bootstrap_creatures();
         }
+        server
     }
 
     fn with_config(storage_path: impl Into<PathBuf>, config: ServerConfig) -> Self {
         let mut server = Self::new(storage_path);
         server.config = config;
         server.world = GameWorld::new(
-            PlanetRegistry::from_toml_str(include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/planets.toml"
-            )))
-            .expect("failed to parse assets/planets.toml"),
-            BiomeRegistry::from_toml_str(include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/biomes.toml"
-            )))
-            .expect("failed to parse assets/biomes.toml"),
-            VegetationRegistry::from_toml_str(include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/vegetation.toml"
-            )))
-            .expect("failed to parse assets/vegetation.toml"),
-            PoiRegistry::from_toml_str(include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/pois.toml"
-            )))
-            .expect("failed to parse assets/pois.toml"),
+            compiled_assets::planets(),
+            compiled_assets::biomes(),
+            compiled_assets::vegetation(),
+            compiled_assets::pois(),
+            compiled_assets::creatures(),
+            compiled_assets::behaviors(),
         );
         server
             .world
             .prewarm_spawn_area(&server.active_planet, config.prewarm_radius);
+        server.creatures.clear();
+        server.next_creature_id = 1;
+        if !server.restore_creatures() {
+            server.bootstrap_creatures();
+        }
         server
     }
 
@@ -228,6 +241,9 @@ impl Server {
             }
             .into_routed(),
         );
+        outgoing.extend(self.creatures.iter().map(|creature| {
+            ServerPacket::CreatureSpawn(self.creature_spawn_packet(creature)).into_routed()
+        }));
         outgoing
     }
 
@@ -492,10 +508,12 @@ impl Server {
         }
     }
 
-    fn tick_n(&mut self, ticks: u64) {
+    fn tick_n(&mut self, ticks: u64) -> Vec<RoutedPacket<ServerPacket>> {
+        let mut outgoing = Vec::new();
         for _ in 0..ticks {
-            self.tick = Tick(self.tick.0 + 1);
+            outgoing.extend(self.tick_once());
         }
+        outgoing
     }
 
     fn player_position(&self, player_index: usize) -> WorldPos {
@@ -570,6 +588,66 @@ impl Server {
         self.world.voxels_mut().clear_dirty();
     }
 
+    fn persist_creatures(&self) {
+        let creatures = self
+            .creatures
+            .iter()
+            .map(|creature| CreatureRecord {
+                id: creature.id,
+                species_name: creature.species_name.clone(),
+                pose: creature.pose,
+                profile: creature.profile,
+                material: creature.material,
+                home: creature.home,
+                health: creature.health,
+                variation: creature.variation,
+            })
+            .collect::<Vec<_>>();
+        self.storage
+            .replace_creatures(&creatures)
+            .expect("persist creature snapshot");
+    }
+
+    fn restore_creatures(&mut self) -> bool {
+        let records = self
+            .storage
+            .load_creatures()
+            .expect("load creature snapshot");
+        if records.is_empty() {
+            return false;
+        }
+        self.creatures.clear();
+        self.next_creature_id = 1;
+        for record in records {
+            let replaced = self.world.set_voxel_lazy(
+                record.pose.position,
+                Voxel {
+                    material: record.material,
+                    temperature: 293,
+                    ..Voxel::VACUUM
+                },
+            );
+            assert!(
+                replaced.material == 0,
+                "restoring creature at {:?} replaced non-empty voxel {}",
+                record.pose.position,
+                replaced.material
+            );
+            self.next_creature_id = self.next_creature_id.max(record.id + 1);
+            self.creatures.push(ServerCreatureState {
+                id: record.id,
+                species_name: record.species_name,
+                pose: record.pose,
+                profile: record.profile,
+                material: record.material,
+                home: record.home,
+                health: record.health,
+                variation: record.variation,
+            });
+        }
+        true
+    }
+
     fn chunk_packets_for_region(
         &mut self,
         region: &cosmos_net::SubscribeRegion,
@@ -605,12 +683,355 @@ impl Server {
             .find(|state| state.player == player)
             .expect("player state missing")
     }
+
+    fn bootstrap_creatures(&mut self) {
+        let anchor = self
+            .active_planet
+            .spawn_point
+            .expect("active planet spawn point missing");
+        let mut species = Vec::new();
+        for biome_name in &self.active_planet.biome_table {
+            let biome = self
+                .world
+                .biomes()
+                .get_by_name(biome_name)
+                .unwrap_or_else(|| panic!("active planet references missing biome {biome_name}"));
+            for creature in &biome.creature_species {
+                if !species.contains(creature) {
+                    species.push(creature.clone());
+                }
+            }
+        }
+        for species_name in species {
+            let def = self.creature_def(&species_name);
+            if !spawn_allows_planet_type_runtime(
+                &def.spawn_conditions,
+                self.active_planet.planet_kind.tag(),
+            ) {
+                continue;
+            }
+            if let Some(pos) = self.find_spawn_position(&def, anchor) {
+                let _ = self.spawn_creature(&def, pos);
+            }
+        }
+    }
+
+    fn creature_def(&self, species_name: &str) -> CreatureDef {
+        self.world
+            .creatures()
+            .get_by_name(species_name)
+            .unwrap_or_else(|| panic!("missing creature species {species_name}"))
+            .clone()
+    }
+
+    fn find_spawn_position(&mut self, def: &CreatureDef, anchor: WorldPos) -> Option<WorldPos> {
+        for radius in 2_i64..=8 {
+            for dz in -radius..=radius {
+                for dx in -radius..=radius {
+                    for dy in -1_i64..=2 {
+                        let pos = WorldPos {
+                            x: anchor.x + dx,
+                            y: anchor.y + dy,
+                            z: anchor.z + dz,
+                        };
+                        let voxel = self.world.get_voxel_lazy(pos);
+                        let below = self.world.get_voxel_lazy(WorldPos {
+                            x: pos.x,
+                            y: pos.y - 1,
+                            z: pos.z,
+                        });
+                        let head = self.world.get_voxel_lazy(WorldPos {
+                            x: pos.x,
+                            y: pos.y + 1,
+                            z: pos.z,
+                        });
+                        let fits = match def.locomotion {
+                            cosmos_core::creature::LocomotionType::Walking { .. }
+                            | cosmos_core::creature::LocomotionType::Climbing { .. } => {
+                                voxel.material == 0 && head.material == 0 && below.material != 0
+                            }
+                            cosmos_core::creature::LocomotionType::Flying { .. } => {
+                                voxel.material == 0 && below.material == 0
+                            }
+                            cosmos_core::creature::LocomotionType::Burrowing { .. } => {
+                                voxel.material != 0
+                            }
+                            cosmos_core::creature::LocomotionType::Aquatic { .. } => {
+                                voxel.material == self.active_planet.sea_material
+                            }
+                        };
+                        if fits {
+                            return Some(pos);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn spawn_creature(&mut self, def: &CreatureDef, pos: WorldPos) -> ServerCreatureState {
+        let material = creature_display_material_runtime(def, self.active_planet.surface_material);
+        let replaced = self.world.set_voxel_lazy(
+            pos,
+            Voxel {
+                material,
+                temperature: 293,
+                ..Voxel::VACUUM
+            },
+        );
+        assert!(
+            replaced.material == 0,
+            "server creature spawn at {pos:?} replaced non-empty voxel {}",
+            replaced.material
+        );
+        let creature = ServerCreatureState {
+            id: self.next_creature_id,
+            species_name: def.name.clone(),
+            pose: ActorPose {
+                position: pos,
+                facing: Direction::PosZ,
+                eye_height: 1.0,
+            },
+            profile: ActorProfile {
+                movement: MovementProfile {
+                    speed: def.stats.speed,
+                    can_translate: true,
+                    can_step_over_solids: true,
+                },
+                sensors: SensorProfile {
+                    sight_range: def.senses.sight_range,
+                    interaction_range: 2.5,
+                },
+            },
+            material,
+            home: pos,
+            health: def.stats.max_health,
+            variation: def.body_plan.variation,
+        };
+        self.creatures.push(creature.clone());
+        self.next_creature_id += 1;
+        creature
+    }
+
+    fn creature_spawn_packet(&self, creature: &ServerCreatureState) -> cosmos_net::CreatureSpawn {
+        cosmos_net::CreatureSpawn {
+            creature_id: creature.id,
+            species_name: creature.species_name.clone(),
+            pose: creature.pose,
+            material: creature.material,
+            variation: creature.variation,
+            health: creature.health,
+        }
+    }
+
+    fn creature_update_packet(&self, creature: &ServerCreatureState) -> cosmos_net::CreatureUpdate {
+        let home_distance = (creature.pose.position.x - creature.home.x).abs()
+            + (creature.pose.position.y - creature.home.y).abs()
+            + (creature.pose.position.z - creature.home.z).abs();
+        cosmos_net::CreatureUpdate {
+            creature_id: creature.id,
+            pose: creature.pose,
+            health: creature.health,
+            hunger: (home_distance as f32 / 16.0).clamp(0.0, 1.0),
+            fear: 0.0,
+            fatigue: 0.0,
+        }
+    }
+
+    fn tick_once(&mut self) -> Vec<RoutedPacket<ServerPacket>> {
+        self.tick = Tick(self.tick.0 + 1);
+        let mut outgoing = self.maintain_creature_population();
+        outgoing.extend(self.tick_creatures());
+        if self.tick.0 % DIRTY_FLUSH_INTERVAL_TICKS == 0 {
+            self.persist_dirty_chunks();
+            self.persist_creatures();
+        }
+        outgoing
+    }
+
+    fn maintain_creature_population(&mut self) -> Vec<RoutedPacket<ServerPacket>> {
+        if self.tick.0 % CREATURE_RESPAWN_INTERVAL_TICKS != 0 {
+            return Vec::new();
+        }
+        let anchor = self
+            .players
+            .iter()
+            .find(|player| player.connected)
+            .map(|player| player.position)
+            .unwrap_or_else(|| {
+                self.active_planet
+                    .spawn_point
+                    .expect("active planet spawn point missing")
+            });
+        let mut species = Vec::new();
+        for biome_name in &self.active_planet.biome_table {
+            let biome = self
+                .world
+                .biomes()
+                .get_by_name(biome_name)
+                .unwrap_or_else(|| panic!("active planet references missing biome {biome_name}"));
+            for creature in &biome.creature_species {
+                if !species.contains(creature) {
+                    species.push(creature.clone());
+                }
+            }
+        }
+        let mut outgoing = Vec::new();
+        for species_name in species {
+            if self
+                .creatures
+                .iter()
+                .any(|creature| creature.species_name == species_name)
+            {
+                continue;
+            }
+            let def = self.creature_def(&species_name);
+            if !spawn_allows_planet_type_runtime(
+                &def.spawn_conditions,
+                self.active_planet.planet_kind.tag(),
+            ) {
+                continue;
+            }
+            if let Some(pos) = self.find_spawn_position(&def, anchor) {
+                let creature = self.spawn_creature(&def, pos);
+                outgoing.push(
+                    ServerPacket::CreatureSpawn(self.creature_spawn_packet(&creature))
+                        .into_routed(),
+                );
+                outgoing.push(
+                    ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                        pos,
+                        material: creature.material,
+                    })
+                    .into_routed(),
+                );
+            }
+        }
+        outgoing
+    }
+
+    fn tick_creatures(&mut self) -> Vec<RoutedPacket<ServerPacket>> {
+        let mut outgoing = Vec::new();
+        for index in 0..self.creatures.len() {
+            let mut creature = self.creatures[index].clone();
+            let origin = creature.pose.position;
+            let target = self
+                .players
+                .iter()
+                .filter(|player| player.connected)
+                .min_by_key(|player| {
+                    (player.position.x - origin.x).abs()
+                        + (player.position.y - origin.y).abs()
+                        + (player.position.z - origin.z).abs()
+                })
+                .map(|player| player.position)
+                .unwrap_or(creature.home);
+            let mut moved = None;
+            for direction in candidate_directions(origin, target) {
+                match try_move_actor(&mut creature, &self.world, direction) {
+                    MoveOutcome::Moved(next) => {
+                        moved = Some(next);
+                        break;
+                    }
+                    MoveOutcome::Blocked(_) => continue,
+                    MoveOutcome::Immobile => break,
+                }
+            }
+            let Some(next) = moved else {
+                continue;
+            };
+            let _ = self.world.set_voxel_lazy(origin, Voxel::VACUUM);
+            let _ = self.world.set_voxel_lazy(
+                next,
+                Voxel {
+                    material: creature.material,
+                    temperature: 293,
+                    ..Voxel::VACUUM
+                },
+            );
+            self.creatures[index] = creature.clone();
+            outgoing.push(
+                ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                    pos: origin,
+                    material: 0,
+                })
+                .into_routed(),
+            );
+            outgoing.push(
+                ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                    pos: next,
+                    material: creature.material,
+                })
+                .into_routed(),
+            );
+            outgoing.push(
+                ServerPacket::CreatureUpdate(self.creature_update_packet(&creature)).into_routed(),
+            );
+        }
+        outgoing
+    }
+
+    async fn run(&mut self, max_ticks: Option<u64>) {
+        let mut interval = tokio::time::interval(Duration::from_millis(SERVER_TICK_MILLIS));
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let packets = self.tick_once();
+            if !packets.is_empty() {
+                info!(
+                    tick = self.tick.0,
+                    routed_packets = packets.len(),
+                    "authoritative server tick produced updates"
+                );
+            }
+            if max_ticks.is_some_and(|limit| self.tick.0 >= limit) {
+                break;
+            }
+        }
+    }
 }
 
 fn coord_hash(coord: ChunkCoord) -> u64 {
     (coord.x as u64).wrapping_mul(0x9E37_79B1)
         ^ (coord.y as u64).wrapping_mul(0x85EB_CA77)
         ^ (coord.z as u64).wrapping_mul(0xC2B2_AE3D)
+}
+
+fn candidate_directions(origin: WorldPos, target: WorldPos) -> Vec<Direction> {
+    let dx = target.x - origin.x;
+    let dy = target.y - origin.y;
+    let dz = target.z - origin.z;
+    let mut directions = vec![
+        if dx >= 0 {
+            Direction::PosX
+        } else {
+            Direction::NegX
+        },
+        if dy >= 0 {
+            Direction::PosY
+        } else {
+            Direction::NegY
+        },
+        if dz >= 0 {
+            Direction::PosZ
+        } else {
+            Direction::NegZ
+        },
+    ];
+    directions.sort_by_key(|direction| {
+        let (step_x, step_y, step_z) = direction.offset();
+        let candidate = WorldPos {
+            x: origin.x + i64::from(step_x),
+            y: origin.y + i64::from(step_y),
+            z: origin.z + i64::from(step_z),
+        };
+        (target.x - candidate.x).abs()
+            + (target.y - candidate.y).abs()
+            + (target.z - candidate.z).abs()
+    });
+    directions.dedup();
+    directions
 }
 
 fn player_name(session: SessionId) -> String {
@@ -642,7 +1063,8 @@ fn chunk_coords_in_radius(center: ChunkCoord, radius: u32) -> Vec<ChunkCoord> {
     coords
 }
 
-fn main() {
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
     tracing_subscriber::fmt::init();
     let args = ServerArgs::parse();
     let mut server = Server::with_config(args.storage, ServerConfig::new(args.prewarm_radius));
@@ -651,15 +1073,16 @@ fn main() {
         chunks = server.world.len(),
         "server bootstrap complete"
     );
-    server.tick_n(1);
+    server.run(args.max_ticks).await;
 }
 
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
 
-    use super::{Server, ServerConfig};
+    use super::{CREATURE_RESPAWN_INTERVAL_TICKS, Server, ServerConfig};
     use cosmos_core::coord::{ChunkCoord, WorldPos};
+    use cosmos_core::voxel::Voxel;
     use cosmos_net::{
         ChunkDataPacket, ChunkSnapshotField, ClientPacket, PacketKind, ProtocolError, ScriptId,
         ServerPacket, SessionId, StreamChannel,
@@ -673,6 +1096,11 @@ mod tests {
         let hello = server.handle_client_packet(SessionId(7), ClientPacket::hello(SessionId(7), 1));
         assert!(matches!(hello[0].packet, ServerPacket::Welcome { .. }));
         assert_eq!(hello[0].route.channel, StreamChannel::Chat);
+        assert!(
+            hello
+                .iter()
+                .any(|packet| matches!(packet.packet, ServerPacket::CreatureSpawn(_)))
+        );
 
         let packets = server.handle_client_packet(
             SessionId(7),
@@ -715,6 +1143,18 @@ mod tests {
         );
         assert!(matches!(input[0].packet, ServerPacket::Ack { .. }));
         assert!(matches!(input[1].packet, ServerPacket::EntityUpdate { .. }));
+        assert!(
+            !input
+                .iter()
+                .any(|packet| matches!(packet.packet, ServerPacket::CreatureUpdate(_)))
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(
+            tick_packets
+                .iter()
+                .any(|packet| matches!(packet.packet, ServerPacket::CreatureUpdate(_)))
+        );
 
         let voxel = server.handle_client_packet(
             SessionId(1),
@@ -786,6 +1226,93 @@ mod tests {
         server2.reload_chunk(coord);
         let recovered_hash = server2.world_hash();
         assert_eq!(snapshot_hash, recovered_hash);
+    }
+
+    #[test]
+    fn creature_state_persists_across_restart() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("server.redb");
+        let mut server = Server::with_config(&path, ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(13), ClientPacket::hello(SessionId(13), 1));
+        let _ = server.tick_n(8);
+        let before = server
+            .creatures
+            .iter()
+            .map(|creature| {
+                (
+                    creature.id,
+                    creature.pose.position,
+                    creature.species_name.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        server.persist_creatures();
+        drop(server);
+
+        let server2 = Server::with_config(&path, ServerConfig::new(1));
+        let after = server2
+            .creatures
+            .iter()
+            .map(|creature| {
+                (
+                    creature.id,
+                    creature.pose.position,
+                    creature.species_name.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn autonomous_ticks_advance_creatures_without_player_input() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(11), ClientPacket::hello(SessionId(11), 1));
+        let before = server
+            .creatures
+            .iter()
+            .map(|creature| (creature.id, creature.pose.position))
+            .collect::<std::collections::BTreeMap<_, _>>();
+
+        let packets = server.tick_n(8);
+
+        assert!(
+            packets
+                .iter()
+                .any(|packet| matches!(packet.packet, ServerPacket::CreatureUpdate(_)))
+        );
+        assert!(server.creatures.iter().any(|creature| {
+            before
+                .get(&creature.id)
+                .is_some_and(|position| *position != creature.pose.position)
+        }));
+    }
+
+    #[test]
+    fn maintenance_ticks_respawn_missing_species() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(12), ClientPacket::hello(SessionId(12), 1));
+        let removed = server.creatures.pop().expect("bootstrapped creature");
+        let _ = server
+            .world
+            .set_voxel_lazy(removed.pose.position, Voxel::VACUUM);
+
+        let packets = server.tick_n(CREATURE_RESPAWN_INTERVAL_TICKS);
+
+        assert!(
+            packets
+                .iter()
+                .any(|packet| matches!(packet.packet, ServerPacket::CreatureSpawn(_)))
+        );
+        assert!(
+            server
+                .creatures
+                .iter()
+                .any(|creature| creature.species_name == removed.species_name)
+        );
     }
 
     #[test]

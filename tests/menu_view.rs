@@ -9,7 +9,9 @@ fn start_menu_view_model_uses_localized_labels() {
     let localizer = Localizer::load(Language::Japanese);
     let vm = StartMenuViewModel::from_state(&state, &localizer);
     assert_eq!(vm.title, "Cosmos");
-    assert_eq!(vm.items[0].1, "シングルプレイ");
+    assert_eq!(vm.items[0].label, "新しいゲーム");
+    assert_eq!(vm.selected_mode_label, "サバイバル");
+    assert!(vm.continue_hint.is_some());
 }
 
 #[test]

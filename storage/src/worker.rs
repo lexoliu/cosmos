@@ -2,15 +2,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use tokio::sync::mpsc;
 
 use crate::facade::{DirtyChunk, StorageCommand};
-use crate::record::{CHUNK_KEY_LEN, ChatRecord, ScriptRecord};
+use crate::record::{CHUNK_KEY_LEN, ChatRecord, CreatureRecord, ScriptRecord};
 
 const CHUNK_TABLE: TableDefinition<[u8; CHUNK_KEY_LEN], &[u8]> = TableDefinition::new("chunk");
 const SCRIPT_TABLE: TableDefinition<[u8; CHUNK_KEY_LEN], &[u8]> = TableDefinition::new("script");
 const CHAT_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("chat");
+const CREATURE_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("creature");
 const EVENT_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("event");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +55,9 @@ impl StorageDatabase {
                 .open_table(SCRIPT_TABLE)
                 .context("open script table")?;
             let _ = write.open_table(CHAT_TABLE).context("open chat table")?;
+            let _ = write
+                .open_table(CREATURE_TABLE)
+                .context("open creature table")?;
             let _ = write.open_table(EVENT_TABLE).context("open event table")?;
         }
         write.commit().context("commit redb schema init")?;
@@ -129,6 +133,33 @@ impl StorageDatabase {
         Ok(())
     }
 
+    pub fn replace_creatures(&self, creatures: &[CreatureRecord]) -> anyhow::Result<()> {
+        let write = self.db.begin_write().context("begin creature write")?;
+        {
+            let mut table = write
+                .open_table(CREATURE_TABLE)
+                .context("open creature table for write")?;
+            let mut existing = Vec::new();
+            for entry in table.iter().context("iterate creature table")? {
+                let (key, _) = entry.context("read creature entry")?;
+                existing.push(key.value());
+            }
+            for id in existing {
+                if creatures.iter().any(|creature| creature.id == id) {
+                    continue;
+                }
+                table.remove(id).context("remove stale creature record")?;
+            }
+            for creature in creatures {
+                table
+                    .insert(creature.id, bitcode::encode(creature).as_slice())
+                    .context("insert creature record")?;
+            }
+        }
+        write.commit().context("commit creature batch")?;
+        Ok(())
+    }
+
     pub fn load_chunk(
         &self,
         key: [u8; CHUNK_KEY_LEN],
@@ -144,6 +175,22 @@ impl StorageDatabase {
         Ok(Some(
             bitcode::decode::<crate::record::ChunkRecord>(bytes).context("decode chunk record")?,
         ))
+    }
+
+    pub fn load_creatures(&self) -> anyhow::Result<Vec<CreatureRecord>> {
+        let read = self.db.begin_read().context("begin creature read")?;
+        let table = read
+            .open_table(CREATURE_TABLE)
+            .context("open creature table for read")?;
+        let mut creatures = Vec::new();
+        for entry in table.iter().context("iterate creature table")? {
+            let (_, value) = entry.context("read creature entry")?;
+            creatures.push(
+                bitcode::decode::<CreatureRecord>(value.value())
+                    .context("decode creature record")?,
+            );
+        }
+        Ok(creatures)
     }
 }
 
@@ -226,7 +273,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use crate::facade::StorageCommand;
-    use crate::record::{ChatRecord, ChunkRecord, ScriptRecord, chunk_coord_key};
+    use crate::record::{ChatRecord, ChunkRecord, CreatureRecord, ScriptRecord, chunk_coord_key};
     use crate::worker::{StorageBatchPolicy, StorageDatabase, StorageWorker};
 
     #[tokio::test]
@@ -284,5 +331,43 @@ mod tests {
             worker.recv().await,
             Some(StorageCommand::AppendChat(_))
         ));
+    }
+
+    #[test]
+    fn database_round_trips_creature_snapshots() {
+        let dir = tempdir().expect("tempdir");
+        let db = StorageDatabase::open(dir.path().join("storage.redb")).expect("open db");
+        let creatures = vec![CreatureRecord {
+            id: 5,
+            species_name: "wolf".into(),
+            pose: cosmos_core::actor::ActorPose {
+                position: cosmos_core::coord::WorldPos { x: 1, y: 2, z: 3 },
+                facing: cosmos_core::direction::Direction::PosX,
+                eye_height: 1.0,
+            },
+            profile: cosmos_core::actor::ActorProfile {
+                movement: cosmos_core::actor::MovementProfile {
+                    speed: 4.0,
+                    can_translate: true,
+                    can_step_over_solids: true,
+                },
+                sensors: cosmos_core::actor::SensorProfile {
+                    sight_range: 16.0,
+                    interaction_range: 2.0,
+                },
+            },
+            material: 7,
+            home: cosmos_core::coord::WorldPos { x: 1, y: 2, z: 3 },
+            health: 18.0,
+            variation: cosmos_core::creature::BodyVariation {
+                color_jitter: 0.2,
+                size_scale: [0.9, 1.1],
+            },
+        }];
+
+        db.replace_creatures(&creatures).expect("write creatures");
+        let loaded = db.load_creatures().expect("load creatures");
+
+        assert_eq!(loaded, creatures);
     }
 }

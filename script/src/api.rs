@@ -31,12 +31,16 @@ pub struct AgricultureSensorRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 pub enum AgricultureActuator {
-    Harvest { offset: CellOffset },
+    Harvest {
+        offset: CellOffset,
+    },
     Plant {
         offset: CellOffset,
         seed_material: MaterialId,
     },
-    Fertilize { offset: CellOffset },
+    Fertilize {
+        offset: CellOffset,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
@@ -54,7 +58,9 @@ pub enum SignalIoRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 pub enum ContainerRequest {
-    List { offset: CellOffset },
+    List {
+        offset: CellOffset,
+    },
     Insert {
         offset: CellOffset,
         material: MaterialId,
@@ -122,7 +128,11 @@ mod tests {
             sensor,
             ScriptApiRequest::AgricultureSensor(AgricultureSensorRequest {
                 kind: AgricultureSensorKind::CropHarvestable,
-                offset: CellOffset { dx: 1, dy: 0, dz: -1 },
+                offset: CellOffset {
+                    dx: 1,
+                    dy: 0,
+                    dz: -1
+                },
             })
         ));
 

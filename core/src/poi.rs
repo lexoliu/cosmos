@@ -3,27 +3,33 @@ use serde::{Deserialize, Serialize};
 use crate::item::ItemId;
 use crate::voxel::MaterialId;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PoiLootEntry {
     pub item: ItemId,
     pub max_count: u8,
     pub probability: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoiCreatureSpawn {
     pub species: String,
     pub count: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticPoiCreatureSpawn {
+    pub species: &'static str,
+    pub count: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum AnomalyEffect {
     AntiGravity { radius: u8 },
     Radiation { intensity: f32 },
     TemperatureExtreme { temperature: f32 },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum PoiStructure {
     Ruin {
         footprint: [u8; 2],
@@ -55,12 +61,43 @@ pub struct PoiDef {
     pub min_spacing: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaticPoiDef {
+    pub name: &'static str,
+    pub structure: PoiStructure,
+    pub loot_table: &'static [PoiLootEntry],
+    pub creature_spawns: &'static [StaticPoiCreatureSpawn],
+    pub min_spacing: u32,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PoiRegistry {
     pois: Vec<PoiDef>,
 }
 
 impl PoiRegistry {
+    #[must_use]
+    pub fn from_static_pois(pois: &'static [StaticPoiDef]) -> Self {
+        Self::new(
+            pois.iter()
+                .map(|poi| PoiDef {
+                    name: poi.name.to_owned(),
+                    structure: poi.structure,
+                    loot_table: poi.loot_table.to_vec(),
+                    creature_spawns: poi
+                        .creature_spawns
+                        .iter()
+                        .map(|spawn| PoiCreatureSpawn {
+                            species: spawn.species.to_owned(),
+                            count: spawn.count,
+                        })
+                        .collect(),
+                    min_spacing: poi.min_spacing,
+                })
+                .collect(),
+        )
+    }
+
     #[must_use]
     pub fn new(pois: Vec<PoiDef>) -> Self {
         for poi in &pois {

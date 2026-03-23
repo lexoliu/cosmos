@@ -1,5 +1,8 @@
 use bitcode::{Decode, Encode};
+use cosmos_core::actor::ActorPose;
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, WorldPos};
+use cosmos_core::creature::{BodyVariation, DropEntry};
+use cosmos_core::voxel::MaterialId;
 use cosmos_voxel::{ChunkData, ChunkExtData};
 use serde::{Deserialize, Serialize};
 
@@ -92,6 +95,33 @@ impl ChunkDataPacket {
 pub struct VoxelChange {
     pub pos: WorldPos,
     pub material: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
+pub struct CreatureSpawn {
+    pub creature_id: u64,
+    pub species_name: String,
+    pub pose: ActorPose,
+    pub material: MaterialId,
+    pub variation: BodyVariation,
+    pub health: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
+pub struct CreatureUpdate {
+    pub creature_id: u64,
+    pub pose: ActorPose,
+    pub health: f32,
+    pub hunger: f32,
+    pub fear: f32,
+    pub fatigue: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
+pub struct CreatureDeath {
+    pub creature_id: u64,
+    pub pose: ActorPose,
+    pub drops: Vec<DropEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]

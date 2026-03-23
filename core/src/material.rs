@@ -4,6 +4,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::signal::SignalBehavior;
+use crate::text::GameStr;
 use crate::voxel::MaterialId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,11 +57,72 @@ pub struct MaterialDef {
 #[derive(Debug, Default, Clone)]
 pub struct MaterialRegistry {
     materials: Vec<MaterialDef>,
-    names: Vec<String>,
+    names: Vec<GameStr>,
     by_name: FxHashMap<String, MaterialId>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticMaterialEntry {
+    pub name: &'static str,
+    pub id: MaterialId,
+    pub def: MaterialDef,
+}
+
 impl MaterialRegistry {
+    #[must_use]
+    pub fn from_static_entries(entries: &'static [StaticMaterialEntry]) -> Self {
+        let mut ordered = entries.to_vec();
+        ordered.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let max_id = ordered.last().map(|entry| entry.id).unwrap_or(0);
+        let expected_count = usize::from(max_id);
+        assert_eq!(
+            ordered.len(),
+            expected_count,
+            "material ids must be contiguous from 1..={max_id}"
+        );
+
+        let mut materials: Vec<Option<MaterialDef>> = vec![None; expected_count + 1];
+        let mut names: Vec<Option<GameStr>> = vec![None; expected_count + 1];
+        let mut by_name = FxHashMap::default();
+
+        materials[0] = Some(MaterialDef::vacuum());
+        names[0] = Some(GameStr::Borrowed("vacuum"));
+        by_name.insert("vacuum".to_owned(), 0);
+
+        for entry in ordered {
+            assert!(entry.id != 0, "material id 0 is reserved for vacuum");
+            let index = usize::from(entry.id);
+            let slot = materials
+                .get_mut(index)
+                .unwrap_or_else(|| panic!("material id out of bounds: {}", entry.id));
+            assert!(slot.is_none(), "duplicate material id: {}", entry.id);
+            names[index] = Some(GameStr::Borrowed(entry.name));
+            by_name.insert(entry.name.to_owned(), entry.id);
+            *slot = Some(entry.def);
+        }
+
+        let materials = materials
+            .into_iter()
+            .enumerate()
+            .map(|(id, def)| {
+                def.unwrap_or_else(|| panic!("missing material definition for id {id}"))
+            })
+            .collect();
+
+        let names = names
+            .into_iter()
+            .enumerate()
+            .map(|(id, name)| name.unwrap_or_else(|| panic!("missing material name for id {id}")))
+            .collect();
+
+        Self {
+            materials,
+            names,
+            by_name,
+        }
+    }
+
     pub fn from_toml_str(input: &str) -> Result<Self, toml::de::Error> {
         #[derive(Deserialize)]
         struct MaterialTable {
@@ -87,11 +149,11 @@ impl MaterialRegistry {
         );
 
         let mut materials: Vec<Option<MaterialDef>> = vec![None; expected_count + 1];
-        let mut names: Vec<Option<String>> = vec![None; expected_count + 1];
+        let mut names: Vec<Option<GameStr>> = vec![None; expected_count + 1];
         let mut by_name = FxHashMap::default();
 
         materials[0] = Some(MaterialDef::vacuum());
-        names[0] = Some("vacuum".to_owned());
+        names[0] = Some(GameStr::Borrowed("vacuum"));
         by_name.insert("vacuum".to_owned(), 0);
 
         for (name, entry) in ordered {
@@ -101,7 +163,7 @@ impl MaterialRegistry {
                 .get_mut(index)
                 .unwrap_or_else(|| panic!("material id out of bounds: {}", entry.id));
             assert!(slot.is_none(), "duplicate material id: {}", entry.id);
-            names[index] = Some(name.clone());
+            names[index] = Some(GameStr::Owned(name.clone()));
             by_name.insert(name, entry.id);
             *slot = Some(entry.def);
         }
@@ -139,7 +201,7 @@ impl MaterialRegistry {
 
     #[must_use]
     pub fn name_of(&self, id: MaterialId) -> Option<&str> {
-        self.names.get(usize::from(id)).map(String::as_str)
+        self.names.get(usize::from(id)).map(GameStr::as_ref)
     }
 }
 

@@ -11,6 +11,7 @@ use crate::present::ComputePresenter;
 pub struct GpuContext {
     pub instance: wgpu::Instance,
     pub surface: wgpu::Surface<'static>,
+    pub surface_window: std::sync::Arc<winit::window::Window>,
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -21,9 +22,7 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
-    pub async fn new(
-        window: winit::window::Window,
-    ) -> Result<(Self, winit::window::Window), RenderError> {
+    pub async fn new(window: winit::window::Window) -> Result<Self, RenderError> {
         let instance = wgpu::Instance::new(&InstanceDescriptor {
             backends: Backends::all(),
             flags: wgpu::InstanceFlags::default(),
@@ -66,7 +65,7 @@ impl GpuContext {
         let detected_capabilities = PlatformCapabilities::detect(&adapter, device.features());
 
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
             format: render_ctx.surface.format,
             width: render_ctx.surface.width,
             height: render_ctx.surface.height,
@@ -84,9 +83,10 @@ impl GpuContext {
             surface_config.height,
         );
 
-        let ctx = Self {
+        Ok(Self {
             instance,
             surface,
+            surface_window: window,
             adapter,
             device,
             queue,
@@ -94,10 +94,7 @@ impl GpuContext {
             render_ctx,
             capabilities: detected_capabilities,
             presenter,
-        };
-
-        let window = std::sync::Arc::try_unwrap(window).expect("window Arc still has references");
-        Ok((ctx, window))
+        })
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {

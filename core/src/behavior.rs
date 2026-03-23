@@ -1,3 +1,4 @@
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::coord::WorldPos;
@@ -36,10 +37,48 @@ pub enum BehaviorNode {
     Inverter(Box<BehaviorNode>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StaticBehaviorNode {
+    CanSeeTarget,
+    CanHearTarget,
+    CanSmellTrail,
+    HealthBelow(f32),
+    HungerAbove(f32),
+    IsNighttime,
+    LightLevelBelow(f32),
+    TemperatureInRange,
+    NearNest,
+    AlliesNearby(u8),
+    Wander { radius: f32 },
+    Patrol { waypoints: &'static [WorldPos] },
+    ChaseTarget,
+    FleeFromTarget,
+    AttackMelee { damage: f32, range: f32 },
+    AttackRanged { projectile: MaterialId, range: f32 },
+    ReturnToNest { pos: WorldPos },
+    Eat { target_material: MaterialId },
+    Drink,
+    Dig { direction: Direction },
+    Sleep,
+    CallAllies { radius: f32 },
+    Hide,
+    Sequence(&'static [StaticBehaviorNode]),
+    Selector(&'static [StaticBehaviorNode]),
+    Parallel(&'static [StaticBehaviorNode]),
+    RepeatUntilFail(&'static StaticBehaviorNode),
+    Inverter(&'static StaticBehaviorNode),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BehaviorTreeDef {
     pub name: String,
     pub root: BehaviorNode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaticBehaviorTreeDef {
+    pub name: &'static str,
+    pub root: StaticBehaviorNode,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -49,11 +88,30 @@ pub struct BehaviorTreeRegistry {
 
 impl BehaviorTreeRegistry {
     #[must_use]
+    pub fn from_static_trees(trees: &'static [StaticBehaviorTreeDef]) -> Self {
+        Self::new(
+            trees
+                .iter()
+                .map(|tree| BehaviorTreeDef {
+                    name: tree.name.to_owned(),
+                    root: BehaviorNode::from_static(&tree.root),
+                })
+                .collect(),
+        )
+    }
+
+    #[must_use]
     pub fn new(trees: Vec<BehaviorTreeDef>) -> Self {
+        let mut names = FxHashSet::default();
         for tree in &trees {
             assert!(
                 !tree.name.is_empty(),
                 "behavior tree name must not be empty"
+            );
+            assert!(
+                names.insert(tree.name.clone()),
+                "duplicate behavior tree name {}",
+                tree.name
             );
         }
         Self { trees }
@@ -85,6 +143,64 @@ impl BehaviorTreeRegistry {
     }
 }
 
+impl BehaviorNode {
+    #[must_use]
+    pub fn from_static(node: &StaticBehaviorNode) -> Self {
+        match node {
+            StaticBehaviorNode::CanSeeTarget => Self::CanSeeTarget,
+            StaticBehaviorNode::CanHearTarget => Self::CanHearTarget,
+            StaticBehaviorNode::CanSmellTrail => Self::CanSmellTrail,
+            StaticBehaviorNode::HealthBelow(value) => Self::HealthBelow(*value),
+            StaticBehaviorNode::HungerAbove(value) => Self::HungerAbove(*value),
+            StaticBehaviorNode::IsNighttime => Self::IsNighttime,
+            StaticBehaviorNode::LightLevelBelow(value) => Self::LightLevelBelow(*value),
+            StaticBehaviorNode::TemperatureInRange => Self::TemperatureInRange,
+            StaticBehaviorNode::NearNest => Self::NearNest,
+            StaticBehaviorNode::AlliesNearby(value) => Self::AlliesNearby(*value),
+            StaticBehaviorNode::Wander { radius } => Self::Wander { radius: *radius },
+            StaticBehaviorNode::Patrol { waypoints } => Self::Patrol {
+                waypoints: waypoints.to_vec(),
+            },
+            StaticBehaviorNode::ChaseTarget => Self::ChaseTarget,
+            StaticBehaviorNode::FleeFromTarget => Self::FleeFromTarget,
+            StaticBehaviorNode::AttackMelee { damage, range } => Self::AttackMelee {
+                damage: *damage,
+                range: *range,
+            },
+            StaticBehaviorNode::AttackRanged { projectile, range } => Self::AttackRanged {
+                projectile: *projectile,
+                range: *range,
+            },
+            StaticBehaviorNode::ReturnToNest { pos } => Self::ReturnToNest { pos: *pos },
+            StaticBehaviorNode::Eat { target_material } => Self::Eat {
+                target_material: *target_material,
+            },
+            StaticBehaviorNode::Drink => Self::Drink,
+            StaticBehaviorNode::Dig { direction } => Self::Dig {
+                direction: *direction,
+            },
+            StaticBehaviorNode::Sleep => Self::Sleep,
+            StaticBehaviorNode::CallAllies { radius } => Self::CallAllies { radius: *radius },
+            StaticBehaviorNode::Hide => Self::Hide,
+            StaticBehaviorNode::Sequence(children) => {
+                Self::Sequence(children.iter().map(Self::from_static).collect())
+            }
+            StaticBehaviorNode::Selector(children) => {
+                Self::Selector(children.iter().map(Self::from_static).collect())
+            }
+            StaticBehaviorNode::Parallel(children) => {
+                Self::Parallel(children.iter().map(Self::from_static).collect())
+            }
+            StaticBehaviorNode::RepeatUntilFail(child) => {
+                Self::RepeatUntilFail(Box::new(Self::from_static(child)))
+            }
+            StaticBehaviorNode::Inverter(child) => {
+                Self::Inverter(Box::new(Self::from_static(child)))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::BehaviorTreeRegistry;
@@ -96,7 +212,8 @@ mod tests {
             "/../assets/behavior_trees.toml"
         )))
         .expect("parse behavior_trees.toml");
-        assert!(registry.len() >= 4);
+        assert!(registry.len() >= 6);
         assert!(registry.get("pack_hunter").is_some());
+        assert!(registry.get("territorial_guardian").is_some());
     }
 }

@@ -1,6 +1,9 @@
 use bitcode::{Decode, Encode};
 use cosmos_core::achievement::AchievementId;
+use cosmos_core::actor::{ActorPose, ActorProfile};
 use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_core::creature::BodyVariation;
+use cosmos_core::voxel::MaterialId;
 
 pub const CHUNK_KEY_LEN: usize = 12;
 
@@ -48,6 +51,18 @@ pub struct PlayerAchievementRecord {
     pub progress: Vec<(AchievementId, u64)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Encode, Decode)]
+pub struct CreatureRecord {
+    pub id: u64,
+    pub species_name: String,
+    pub pose: ActorPose,
+    pub profile: ActorProfile,
+    pub material: MaterialId,
+    pub home: WorldPos,
+    pub health: f32,
+    pub variation: BodyVariation,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ScriptKey {
     pub pos: WorldPos,
@@ -56,10 +71,11 @@ pub struct ScriptKey {
 #[cfg(test)]
 mod tests {
     use cosmos_core::coord::{ChunkCoord, WorldPos};
+    use cosmos_core::direction::Direction;
 
     use super::{
-        CHUNK_KEY_LEN, ChatRecord, ChunkRecord, ScriptKey, ScriptRecord, chunk_coord_key,
-        world_pos_key,
+        CHUNK_KEY_LEN, ChatRecord, ChunkRecord, CreatureRecord, ScriptKey, ScriptRecord,
+        chunk_coord_key, world_pos_key,
     };
 
     #[test]
@@ -77,6 +93,33 @@ mod tests {
             sender: "lexoliu".to_owned(),
             content: "hello".to_owned(),
         };
+        let creature = CreatureRecord {
+            id: 9,
+            species_name: "wolf".into(),
+            pose: cosmos_core::actor::ActorPose {
+                position: WorldPos { x: 7, y: 8, z: 9 },
+                facing: Direction::PosZ,
+                eye_height: 1.0,
+            },
+            profile: cosmos_core::actor::ActorProfile {
+                movement: cosmos_core::actor::MovementProfile {
+                    speed: 4.0,
+                    can_translate: true,
+                    can_step_over_solids: true,
+                },
+                sensors: cosmos_core::actor::SensorProfile {
+                    sight_range: 32.0,
+                    interaction_range: 2.5,
+                },
+            },
+            material: 5,
+            home: WorldPos { x: 7, y: 8, z: 9 },
+            health: 12.0,
+            variation: cosmos_core::creature::BodyVariation {
+                color_jitter: 0.2,
+                size_scale: [0.9, 1.1],
+            },
+        };
         let key = ScriptKey {
             pos: WorldPos { x: 4, y: 5, z: 6 },
         };
@@ -84,6 +127,7 @@ mod tests {
         let chunk_bytes = bitcode::encode(&chunk);
         let script_bytes = bitcode::encode(&script);
         let chat_bytes = bitcode::encode(&chat);
+        let creature_bytes = bitcode::encode(&creature);
         let key_bytes = bitcode::encode(&key);
 
         assert_eq!(
@@ -97,6 +141,10 @@ mod tests {
         assert_eq!(
             bitcode::decode::<ChatRecord>(&chat_bytes).expect("decode chat"),
             chat
+        );
+        assert_eq!(
+            bitcode::decode::<CreatureRecord>(&creature_bytes).expect("decode creature"),
+            creature
         );
         assert_eq!(
             bitcode::decode::<ScriptKey>(&key_bytes).expect("decode key"),

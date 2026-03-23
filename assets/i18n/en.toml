@@ -1,9 +1,17 @@
 [menu]
 title = "Cosmos"
-single_player = "Single Player"
-multi_player = "Multi Player"
+new_game = "New Game"
+continue_game = "Continue"
+continue_unavailable = "Continue unlocks once single-player saves exist."
+game_mode = "Game Mode"
 settings = "Settings"
-quit = "Quit"
+exit = "Exit"
+
+[game_mode]
+survival = "Survival"
+creative = "Creative"
+educational = "Educational"
+adventure = "Adventure"
 
 [loading]
 title = "Launching Cosmos"
@@ -20,8 +28,19 @@ back = "Back"
 health = "Health"
 hunger = "Hunger"
 oxygen = "Oxygen"
+body_temperature = "Body Temp"
+radiation = "Radiation"
 quickbar = "Quickbar"
+selected = "Selected"
 target = "Target"
 no_target = "No target"
+next_hint = "Hint"
 chat_hint = "Press T to chat"
 achievements = "Achievements"
+
+[hints]
+find_trees = "Find trees to gather wood."
+build_shelter = "Build a shelter before nightfall."
+smelt_ingot = "Place ore in a furnace and smelt your first ingot."
+automate_line = "Build a small automated production line."
+launch_ship = "Build a ship capable of leaving the atmosphere."

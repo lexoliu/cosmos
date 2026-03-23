@@ -4,7 +4,9 @@ use anyhow::Context;
 
 use crate::headless_gpu::HeadlessGpu;
 use crate::preset::ScenePreset;
+use cosmos_core::behavior::BehaviorTreeRegistry;
 use cosmos_core::biome::BiomeRegistry;
+use cosmos_core::creature::CreatureRegistry;
 use cosmos_core::poi::PoiRegistry;
 use cosmos_planet::VegetationRegistry;
 use cosmos_planet::{GameWorld, PlanetRegistry};
@@ -56,9 +58,20 @@ pub async fn render_present_shader_to_jpeg(
         "/../assets/pois.toml"
     )))
     .expect("parse pois.toml");
+    let creatures = CreatureRegistry::from_toml_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/creatures.toml"
+    )))
+    .expect("parse creatures.toml");
+    let behaviors = BehaviorTreeRegistry::from_toml_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/behavior_trees.toml"
+    )))
+    .expect("parse behavior_trees.toml");
     let active_planet = planets.get_by_name("start").expect("start planet").clone();
-    let mut world = GameWorld::new(planets, biomes, vegetation, pois);
+    let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
     world.prewarm_spawn_area(&active_planet, 1);
+    let camera_origin = active_planet.spawn_point.expect("start planet spawn point");
 
     let mut builder = S64Builder::new();
     let mut payload = Vec::new();
@@ -86,7 +99,12 @@ pub async fn render_present_shader_to_jpeg(
         height,
     );
     presenter.set_overlay_state(0, 0, 1);
-    presenter.set_camera_origin(0, 236, 0);
+    presenter.set_camera_origin(
+        i32::try_from(camera_origin.x).expect("camera x overflowed i32"),
+        i32::try_from(camera_origin.y).expect("camera y overflowed i32"),
+        i32::try_from(camera_origin.z).expect("camera z overflowed i32"),
+    );
+    presenter.set_camera_angles(0.35, -0.18);
     presenter.upload_scene_words(&gpu.device, &gpu.queue, &scene_words);
 
     let mut encoder = gpu

@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+use cosmos_core::text::GameStr;
 use cosmos_core::voxel::MaterialId;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MachineDef {
-    pub name: String,
+    pub name: GameStr,
     pub material: MaterialId,
     pub max_input_slots: u8,
     pub max_output_slots: u8,
@@ -16,7 +17,32 @@ pub struct MachineRegistry {
     machines: Vec<MachineDef>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticMachineDef {
+    pub name: &'static str,
+    pub material: MaterialId,
+    pub max_input_slots: u8,
+    pub max_output_slots: u8,
+    pub base_power_watts: f32,
+}
+
 impl MachineRegistry {
+    #[must_use]
+    pub fn from_static_machines(machines: &'static [StaticMachineDef]) -> Self {
+        Self::new(
+            machines
+                .iter()
+                .map(|machine| MachineDef {
+                    name: GameStr::Borrowed(machine.name),
+                    material: machine.material,
+                    max_input_slots: machine.max_input_slots,
+                    max_output_slots: machine.max_output_slots,
+                    base_power_watts: machine.base_power_watts,
+                })
+                .collect(),
+        )
+    }
+
     #[must_use]
     pub fn new(machines: Vec<MachineDef>) -> Self {
         for machine in &machines {
@@ -57,7 +83,9 @@ impl MachineRegistry {
 
     #[must_use]
     pub fn get_by_material(&self, material: MaterialId) -> Option<&MachineDef> {
-        self.machines.iter().find(|machine| machine.material == material)
+        self.machines
+            .iter()
+            .find(|machine| machine.material == material)
     }
 
     #[must_use]
@@ -78,6 +106,9 @@ mod tests {
         )))
         .expect("parse machines.toml");
         assert_eq!(machines.len(), 2);
-        assert_eq!(machines.get(0).expect("first machine").name, "furnace");
+        assert_eq!(
+            machines.get(0).expect("first machine").name.as_ref(),
+            "furnace"
+        );
     }
 }

@@ -431,11 +431,12 @@ impl SurvivalHudViewModel {
                     .unwrap_or("empty")
                     .to_owned();
                 QuickbarSlotViewModel {
-                index,
-                label,
-                count: stack.map(|stack| stack.count).unwrap_or(0),
-                selected: index == session.selected_slot(),
-            }})
+                    index,
+                    label,
+                    count: stack.map(|stack| stack.count).unwrap_or(0),
+                    selected: index == session.selected_slot(),
+                }
+            })
             .collect();
         let selected_item_name = session.selected_item_name().to_owned();
         Self {

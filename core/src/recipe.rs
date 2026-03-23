@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::text::GameStr;
 use crate::voxel::MaterialId;
 
 pub type RecipeId = u16;
@@ -12,7 +13,7 @@ pub struct RecipeSlot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecipeDef {
-    pub name: String,
+    pub name: GameStr,
     pub machine_material: MaterialId,
     pub inputs: Vec<RecipeSlot>,
     pub outputs: Vec<RecipeSlot>,
@@ -26,7 +27,36 @@ pub struct RecipeRegistry {
     recipes: Vec<RecipeDef>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticRecipeDef {
+    pub name: &'static str,
+    pub machine_material: MaterialId,
+    pub inputs: &'static [RecipeSlot],
+    pub outputs: &'static [RecipeSlot],
+    pub duration_ticks: u32,
+    pub energy_per_tick: f32,
+    pub min_temperature: Option<u16>,
+}
+
 impl RecipeRegistry {
+    #[must_use]
+    pub fn from_static_recipes(recipes: &'static [StaticRecipeDef]) -> Self {
+        Self::new(
+            recipes
+                .iter()
+                .map(|recipe| RecipeDef {
+                    name: GameStr::Borrowed(recipe.name),
+                    machine_material: recipe.machine_material,
+                    inputs: recipe.inputs.to_vec(),
+                    outputs: recipe.outputs.to_vec(),
+                    duration_ticks: recipe.duration_ticks,
+                    energy_per_tick: recipe.energy_per_tick,
+                    min_temperature: recipe.min_temperature,
+                })
+                .collect(),
+        )
+    }
+
     #[must_use]
     pub fn new(recipes: Vec<RecipeDef>) -> Self {
         for recipe in &recipes {
@@ -91,6 +121,9 @@ mod tests {
         )))
         .expect("parse recipes.toml");
         assert_eq!(recipes.len(), 2);
-        assert_eq!(recipes.get(0).expect("first recipe").name, "iron_ingot");
+        assert_eq!(
+            recipes.get(0).expect("first recipe").name.as_ref(),
+            "iron_ingot"
+        );
     }
 }

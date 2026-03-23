@@ -1,7 +1,10 @@
-use cosmos_core::coord::ChunkCoord;
+use cosmos_core::actor::ActorPose;
+use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_core::creature::{BodyVariation, DropEntry};
+use cosmos_core::direction::Direction;
 use cosmos_net::{
-    ChunkDataPacket, ClientPacket, ScriptData, ServerPacket, SessionId, StreamChannel,
-    StreamRoute, Tick,
+    ChunkDataPacket, ClientPacket, CreatureDeath, CreatureSpawn, CreatureUpdate, ScriptData,
+    ServerPacket, SessionId, StreamChannel, StreamRoute, Tick,
 };
 
 #[test]
@@ -49,9 +52,68 @@ fn stream_routes_stay_consistent_with_channel_classes() {
     .into_routed();
     let unordered = StreamRoute::for_channel(StreamChannel::ChunkData);
     let unreliable = StreamRoute::for_channel(StreamChannel::Voice);
+    let creature_update = ServerPacket::CreatureUpdate(CreatureUpdate {
+        creature_id: 9,
+        pose: ActorPose {
+            position: WorldPos { x: 1, y: 2, z: 3 },
+            facing: Direction::PosX,
+            eye_height: 1.0,
+        },
+        health: 12.0,
+        hunger: 0.5,
+        fear: 0.2,
+        fatigue: 0.1,
+    })
+    .into_routed();
     assert_eq!(reliable.stream_index, 0);
     assert_eq!(achievements.route.channel, StreamChannel::Achievements);
     assert_eq!(script_data.route.channel, StreamChannel::Scripts);
+    assert_eq!(creature_update.route.channel, StreamChannel::EntityState);
     assert_eq!(unordered.stream_index, 1);
     assert_eq!(unreliable.stream_index, 2);
+}
+
+#[test]
+fn creature_packets_round_trip_through_bitcode() {
+    let spawn = ServerPacket::CreatureSpawn(CreatureSpawn {
+        creature_id: 7,
+        species_name: "wolf".into(),
+        pose: ActorPose {
+            position: WorldPos { x: 4, y: 5, z: 6 },
+            facing: Direction::NegZ,
+            eye_height: 1.2,
+        },
+        material: 11,
+        variation: BodyVariation {
+            color_jitter: 0.15,
+            size_scale: [0.9, 1.1],
+        },
+        health: 24.0,
+    });
+    let death = ServerPacket::CreatureDeath(CreatureDeath {
+        creature_id: 7,
+        pose: ActorPose {
+            position: WorldPos { x: 4, y: 5, z: 6 },
+            facing: Direction::NegZ,
+            eye_height: 1.2,
+        },
+        drops: vec![DropEntry {
+            material: 3,
+            count: 2,
+            chance: 1.0,
+        }],
+    });
+
+    let spawn_round_trip = ServerPacket::decode(&spawn.encode()).expect("decode creature spawn");
+    let death_round_trip = ServerPacket::decode(&death.encode()).expect("decode creature death");
+    assert!(matches!(
+        spawn_round_trip,
+        ServerPacket::CreatureSpawn(packet)
+            if packet.creature_id == 7 && packet.species_name == "wolf"
+    ));
+    assert!(matches!(
+        death_round_trip,
+        ServerPacket::CreatureDeath(packet)
+            if packet.creature_id == 7 && packet.drops.len() == 1
+    ));
 }

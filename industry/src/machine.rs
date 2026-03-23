@@ -49,7 +49,7 @@ impl MachineState {
     pub fn recipe_name<'a>(&self, recipes: &'a RecipeRegistry) -> Option<&'a str> {
         self.recipe
             .and_then(|recipe_id| recipes.get(recipe_id))
-            .map(|recipe| recipe.name.as_str())
+            .map(|recipe| recipe.name.as_ref())
     }
 
     #[must_use]

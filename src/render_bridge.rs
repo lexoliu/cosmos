@@ -32,18 +32,28 @@ fn pack_scene_words(chunk_gpu: &ChunkGpuManager) -> Vec<u32> {
         .collect::<Vec<_>>();
     chunks.sort_by_key(|chunk| chunk.s64_offset_bytes);
 
-    let mut words = Vec::with_capacity(1 + chunks.len() * 5 + chunk_gpu.payload_words().len());
-    words.push(u32::try_from(chunks.len()).expect("chunk count overflowed u32"));
+    let mut payload = Vec::with_capacity(chunk_gpu.payload_words().len() * 2);
+    let mut entries = Vec::with_capacity(chunks.len() * 5);
     for chunk in chunks {
-        words.push(chunk.coord.x as u32);
-        words.push(chunk.coord.y as u32);
-        words.push(chunk.coord.z as u32);
-        words.push(u32::try_from(chunk.s64_offset_bytes / 8).expect("chunk offset overflowed u32"));
-        words.push(chunk.s64_words);
+        entries.push(chunk.coord.x as u32);
+        entries.push(chunk.coord.y as u32);
+        entries.push(chunk.coord.z as u32);
+        entries.push(u32::try_from(payload.len()).expect("chunk payload offset overflowed u32"));
+        entries.push(chunk.s64_words.saturating_mul(2));
+        let start =
+            usize::try_from(chunk.s64_offset_bytes / 8).expect("chunk start overflowed usize");
+        let end =
+            start + usize::try_from(chunk.s64_words).expect("chunk word count overflowed usize");
+        for word in &chunk_gpu.payload_words()[start..end] {
+            payload.push(*word as u32);
+            payload.push((word >> 32) as u32);
+        }
     }
-    for word in chunk_gpu.payload_words() {
-        words.push(*word as u32);
-    }
+
+    let mut words = Vec::with_capacity(1 + entries.len() + payload.len());
+    words.push(u32::try_from(entries.len() / 5).expect("chunk count overflowed u32"));
+    words.extend(entries);
+    words.extend(payload);
     words
 }
 
@@ -89,7 +99,8 @@ impl RenderBridge {
         if probe.has_hit == 0 {
             return InteractionProbeResult { hit: None };
         }
-        let material = MaterialId::try_from(probe.material).expect("interaction material overflowed u16");
+        let material =
+            MaterialId::try_from(probe.material).expect("interaction material overflowed u16");
         InteractionProbeResult {
             hit: Some(InteractionTarget {
                 hit: WorldPos {

@@ -8,8 +8,8 @@ use cosmos_core::direction::Direction;
 
 #[test]
 fn interaction_brush_and_symmetry_work() {
-    let positions = BuildBrush::line(4)
-        .affected_positions(WorldPos { x: 0, y: 0, z: 0 }, Direction::PosZ);
+    let positions =
+        BuildBrush::line(4).affected_positions(WorldPos { x: 0, y: 0, z: 0 }, Direction::PosZ);
     assert_eq!(positions.last(), Some(&WorldPos { x: 0, y: 0, z: 3 }));
     assert_eq!(
         MirrorPlane::Z(5).mirror(WorldPos { x: 1, y: 2, z: 7 }),
@@ -49,6 +49,19 @@ fn achievement_menu_view_reports_progress() {
     progress.unlock(AchievementId::new("lumberjack"));
     let _ = progress.apply_event("visit_planet", 4, &registry);
     let model = AchievementMenuViewModel::from_progress(&registry, &progress);
-    assert!(model.entries.iter().any(|entry| entry.id == AchievementId::new("lumberjack") && entry.unlocked));
-    assert!(model.entries.iter().any(|entry| entry.id == AchievementId::new("interstellar_traveler") && entry.progress == 4));
+    assert!(
+        model
+            .entries
+            .iter()
+            .any(|entry| entry.id == AchievementId::new("lumberjack") && entry.unlocked)
+    );
+    assert!(model.entries.iter().any(|entry| entry.id
+        == AchievementId::new("interstellar_traveler")
+        && entry.progress == 4));
+    assert!(
+        model
+            .entries
+            .iter()
+            .any(|entry| entry.id == AchievementId::new("home_sweet_home") && entry.revealed)
+    );
 }

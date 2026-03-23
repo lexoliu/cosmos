@@ -13,7 +13,7 @@ sea_level = 248
 sea_material = 4
 spawn_point = { x = 0, y = 260, z = 0 }
 noise_params = { frequency = 0.01, amplitude = 24.0, octaves = 4, lacunarity = 2.0, gain = 0.5 }
-biome_table = ["temperate_forest", "swamp"]
+biome_table = ["desert", "savanna", "tropical_forest", "grassland", "temperate_forest", "swamp", "tundra", "boreal_forest", "snow_forest", "ice_desert", "taiga", "glacier"]
 cave_params = { frequency = 0.035, threshold = -0.08, warp_amplitude = 0.8, min_depth = 12, max_depth = 140, lake_chance = 0.12, crystal_chance = 0.08, mushroom_chance = 0.1 }
 
 [planets.desert]
@@ -31,7 +31,7 @@ sea_level = 0
 sea_material = 0
 spawn_point = { x = 5000, y = 230, z = 0 }
 noise_params = { frequency = 0.014, amplitude = 18.0, octaves = 3, lacunarity = 2.1, gain = 0.48 }
-biome_table = ["desert"]
+biome_table = ["desert", "savanna"]
 cave_params = { frequency = 0.03, threshold = -0.02, warp_amplitude = 1.2, min_depth = 18, max_depth = 120, lake_chance = 0.02, crystal_chance = 0.06, mushroom_chance = 0.0 }
 
 [planets.frozen]
@@ -49,7 +49,7 @@ sea_level = 236
 sea_material = 4
 spawn_point = { x = -5200, y = 248, z = 0 }
 noise_params = { frequency = 0.012, amplitude = 20.0, octaves = 4, lacunarity = 2.0, gain = 0.5 }
-biome_table = ["frozen_forest"]
+biome_table = ["tundra", "boreal_forest", "snow_forest", "ice_desert", "taiga", "glacier"]
 cave_params = { frequency = 0.028, threshold = -0.04, warp_amplitude = 0.6, min_depth = 10, max_depth = 150, lake_chance = 0.18, crystal_chance = 0.12, mushroom_chance = 0.04 }
 
 [planets.volcanic]
@@ -67,7 +67,7 @@ sea_level = 0
 sea_material = 0
 spawn_point = { x = 0, y = 242, z = 5400 }
 noise_params = { frequency = 0.02, amplitude = 30.0, octaves = 5, lacunarity = 2.2, gain = 0.55 }
-biome_table = ["desert"]
+biome_table = ["desert", "savanna", "ice_desert"]
 cave_params = { frequency = 0.04, threshold = -0.03, warp_amplitude = 1.1, min_depth = 8, max_depth = 160, lake_chance = 0.0, crystal_chance = 0.15, mushroom_chance = 0.0 }
 
 [planets.radiation]
@@ -85,5 +85,5 @@ sea_level = 0
 sea_material = 0
 spawn_point = { x = 0, y = 220, z = -5600 }
 noise_params = { frequency = 0.016, amplitude = 22.0, octaves = 4, lacunarity = 2.15, gain = 0.5 }
-biome_table = ["desert"]
+biome_table = ["desert", "ice_desert", "glacier"]
 cave_params = { frequency = 0.032, threshold = -0.03, warp_amplitude = 0.9, min_depth = 14, max_depth = 132, lake_chance = 0.01, crystal_chance = 0.18, mushroom_chance = 0.02 }

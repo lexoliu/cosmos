@@ -7,6 +7,7 @@ pub mod crop;
 pub mod direction;
 pub mod item;
 pub mod material;
+pub mod poi;
 pub mod reaction;
 pub mod recipe;
 pub mod signal;

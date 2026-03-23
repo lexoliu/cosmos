@@ -85,6 +85,11 @@ impl BiomeRegistry {
     }
 
     #[must_use]
+    pub fn get_by_name(&self, name: &str) -> Option<&BiomeDef> {
+        self.biomes.iter().find(|biome| biome.name == name)
+    }
+
+    #[must_use]
     pub fn len(&self) -> usize {
         self.biomes.len()
     }

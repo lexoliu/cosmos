@@ -1,23 +1,36 @@
+use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_core::poi::PoiRegistry;
 use cosmos_core::voxel::Voxel;
 use cosmos_simulate::{ActiveChunks, SimKind};
 use cosmos_voxel::{ChunkData, VoxelWorld};
 
-use crate::{PlanetDef, PlanetRegistry, generate_chunk, generate_chunks};
+use crate::{PlanetDef, PlanetRegistry, VegetationRegistry, generate_chunk, generate_chunks};
 
 #[derive(Debug)]
 pub struct GameWorld {
     voxels: VoxelWorld,
     planets: PlanetRegistry,
+    biomes: BiomeRegistry,
+    vegetation: VegetationRegistry,
+    pois: PoiRegistry,
     active: ActiveChunks,
 }
 
 impl GameWorld {
     #[must_use]
-    pub fn new(planets: PlanetRegistry) -> Self {
+    pub fn new(
+        planets: PlanetRegistry,
+        biomes: BiomeRegistry,
+        vegetation: VegetationRegistry,
+        pois: PoiRegistry,
+    ) -> Self {
         Self {
             voxels: VoxelWorld::new(),
             planets,
+            biomes,
+            vegetation,
+            pois,
             active: ActiveChunks::new(),
         }
     }
@@ -65,6 +78,21 @@ impl GameWorld {
         &self.active
     }
 
+    #[must_use]
+    pub fn biomes(&self) -> &BiomeRegistry {
+        &self.biomes
+    }
+
+    #[must_use]
+    pub fn vegetation(&self) -> &VegetationRegistry {
+        &self.vegetation
+    }
+
+    #[must_use]
+    pub fn pois(&self) -> &PoiRegistry {
+        &self.pois
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn active_planet_for_chunk(&self, coord: ChunkCoord) -> Option<&PlanetDef> {
@@ -74,7 +102,8 @@ impl GameWorld {
     pub fn ensure_chunk(&mut self, coord: ChunkCoord) -> Option<&ChunkData> {
         if self.voxels.get_chunk(coord).is_none() {
             if let Some(planet) = self.covering_planet(coord) {
-                let chunk = generate_chunk(planet, coord);
+                let chunk =
+                    generate_chunk(planet, &self.biomes, &self.vegetation, &self.pois, coord);
                 self.register_generated_chunk(&chunk);
                 self.voxels.insert_chunk(chunk);
             }
@@ -95,7 +124,15 @@ impl GameWorld {
     }
 
     pub fn prewarm_spawn_area(&mut self, planet: &PlanetDef, radius_chunks: i32) {
-        for chunk in generate_chunks(planet, Self::spawn_area_chunk_coords(planet, radius_chunks)) {
+        let generated = generate_chunks(
+            planet,
+            &self.biomes,
+            &self.vegetation,
+            &self.pois,
+            Self::spawn_area_chunk_coords(planet, radius_chunks),
+        )
+        .collect::<Vec<_>>();
+        for chunk in generated {
             self.insert_generated_chunk(chunk);
         }
     }
@@ -129,8 +166,35 @@ impl GameWorld {
 
 #[cfg(test)]
 mod tests {
+    use cosmos_core::biome::BiomeRegistry;
+    use cosmos_core::poi::PoiRegistry;
+
     use super::GameWorld;
-    use crate::PlanetRegistry;
+    use crate::{PlanetRegistry, VegetationRegistry};
+
+    fn biomes() -> BiomeRegistry {
+        BiomeRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/biomes.toml"
+        )))
+        .expect("parse biomes")
+    }
+
+    fn vegetation() -> VegetationRegistry {
+        VegetationRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/vegetation.toml"
+        )))
+        .expect("parse vegetation")
+    }
+
+    fn pois() -> PoiRegistry {
+        PoiRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/pois.toml"
+        )))
+        .expect("parse pois")
+    }
 
     #[test]
     fn prewarm_populates_spawn_region() {
@@ -140,7 +204,7 @@ mod tests {
         )))
         .expect("parse planets");
         let planet = registry.get_by_name("start").expect("start planet").clone();
-        let mut world = GameWorld::new(registry);
+        let mut world = GameWorld::new(registry, biomes(), vegetation(), pois());
         world.prewarm_spawn_area(&planet, 1);
         assert_eq!(world.len(), 27);
     }
@@ -155,7 +219,7 @@ mod tests {
         let planet = registry.get_by_name("start").expect("start planet").clone();
         let spawn = planet.spawn_point.expect("spawn");
         let (coord, _) = spawn.to_chunk_and_local();
-        let world = GameWorld::new(registry);
+        let world = GameWorld::new(registry, biomes(), vegetation(), pois());
         let active = world
             .active_planet_for_chunk(coord)
             .expect("covering planet");
@@ -185,8 +249,8 @@ mod tests {
         let spawn_a = planet_a.spawn_point.expect("spawn");
         let spawn_b = planet_b.spawn_point.expect("spawn");
 
-        let mut world_a = GameWorld::new(registry_a);
-        let mut world_b = GameWorld::new(registry_b);
+        let mut world_a = GameWorld::new(registry_a, biomes(), vegetation(), pois());
+        let mut world_b = GameWorld::new(registry_b, biomes(), vegetation(), pois());
         world_a.prewarm_spawn_area(&planet_a, 1);
         world_b.prewarm_spawn_area(&planet_b, 1);
 

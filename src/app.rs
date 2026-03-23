@@ -1,8 +1,11 @@
 use cosmos_core::achievement::AchievementRegistry;
+use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::WorldPos;
 use cosmos_core::material::MaterialRegistry;
-use cosmos_planet::{GameWorld, PlanetDef, PlanetRegistry, generate_chunk};
+use cosmos_core::poi::PoiRegistry;
+use cosmos_planet::{GameWorld, PlanetDef, PlanetRegistry, VegetationRegistry, generate_chunk};
 
+use crate::game_mode::GameMode;
 use crate::i18n::{Language, Localizer};
 use crate::ingame::InGameSession;
 use crate::loading::{LoadingPhase, LoadingState};
@@ -22,19 +25,34 @@ pub struct LoadingSession {
     state: LoadingState,
     world: GameWorld,
     active_planet: PlanetDef,
+    game_mode: GameMode,
     remaining_chunks: Vec<cosmos_core::coord::ChunkCoord>,
 }
 
 impl LoadingSession {
     #[must_use]
-    pub fn new(planets: &PlanetRegistry, active_planet: PlanetDef, radius_chunks: i32) -> Self {
+    pub fn new(
+        planets: &PlanetRegistry,
+        biomes: &BiomeRegistry,
+        vegetation: &VegetationRegistry,
+        pois: &PoiRegistry,
+        active_planet: PlanetDef,
+        game_mode: GameMode,
+        radius_chunks: i32,
+    ) -> Self {
         let remaining_chunks = GameWorld::spawn_area_chunk_coords(&active_planet, radius_chunks);
         let total_steps = remaining_chunks.len();
         assert!(total_steps > 0, "spawn area chunk list must not be empty");
         Self {
             state: LoadingState::with_total(LoadingPhase::GenerateWorld, total_steps),
-            world: GameWorld::new(planets.clone()),
+            world: GameWorld::new(
+                planets.clone(),
+                biomes.clone(),
+                vegetation.clone(),
+                pois.clone(),
+            ),
             active_planet,
+            game_mode,
             remaining_chunks,
         }
     }
@@ -49,7 +67,13 @@ impl LoadingSession {
                 .remaining_chunks
                 .pop()
                 .expect("loading progress exceeded queued chunks");
-            let chunk = generate_chunk(&self.active_planet, coord);
+            let chunk = generate_chunk(
+                &self.active_planet,
+                self.world.biomes(),
+                self.world.vegetation(),
+                self.world.pois(),
+                coord,
+            );
             self.world.insert_generated_chunk(chunk);
         }
         self.state
@@ -67,12 +91,12 @@ impl LoadingSession {
     }
 
     #[must_use]
-    pub fn into_game(self) -> (GameWorld, PlanetDef) {
+    pub fn into_game(self) -> (GameWorld, PlanetDef, GameMode) {
         assert!(
             self.is_complete(),
             "cannot enter game before loading completes"
         );
-        (self.world, self.active_planet)
+        (self.world, self.active_planet, self.game_mode)
     }
 }
 
@@ -80,6 +104,9 @@ impl LoadingSession {
 pub struct CosmosApp {
     pub screen: AppScreen,
     pub planets: PlanetRegistry,
+    pub biomes: BiomeRegistry,
+    pub vegetation: VegetationRegistry,
+    pub pois: PoiRegistry,
     pub materials: MaterialRegistry,
     pub achievements: AchievementRegistry,
     pub localizer: Localizer,
@@ -93,6 +120,21 @@ impl CosmosApp {
             "/assets/planets.toml"
         )))
         .expect("failed to parse assets/planets.toml");
+        let biomes = BiomeRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/biomes.toml"
+        )))
+        .expect("failed to parse assets/biomes.toml");
+        let vegetation = VegetationRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/vegetation.toml"
+        )))
+        .expect("failed to parse assets/vegetation.toml");
+        let pois = PoiRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/pois.toml"
+        )))
+        .expect("failed to parse assets/pois.toml");
         let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/assets/materials.toml"
@@ -106,6 +148,9 @@ impl CosmosApp {
         Self {
             screen: AppScreen::StartMenu(StartMenuState::default()),
             planets,
+            biomes,
+            vegetation,
+            pois,
             materials,
             achievements,
             localizer: Localizer::load(Language::English),
@@ -130,7 +175,7 @@ impl CosmosApp {
             AppScreen::Loading(session) => {
                 session.advance(1);
                 if session.is_complete() {
-                    let (world, active_planet) =
+                    let (world, active_planet, game_mode) =
                         match std::mem::replace(&mut self.screen, AppScreen::Exiting) {
                             AppScreen::Loading(session) => session.into_game(),
                             _ => unreachable!("loading screen swapped during loading completion"),
@@ -138,6 +183,7 @@ impl CosmosApp {
                     self.screen = AppScreen::InGame(InGameSession::new(
                         world,
                         active_planet,
+                        game_mode,
                         self.materials.clone(),
                         self.achievements.clone(),
                     ));
@@ -145,7 +191,9 @@ impl CosmosApp {
                 0
             }
             AppScreen::InGame(session) => {
-                let voxel = session.world_mut().get_voxel_lazy(WorldPos { x: 0, y: 0, z: 0 });
+                let voxel = session
+                    .world_mut()
+                    .get_voxel_lazy(WorldPos { x: 0, y: 0, z: 0 });
                 if voxel.material != 0 { 1 } else { 0 }
             }
             AppScreen::Settings | AppScreen::Exiting => 0,
@@ -153,26 +201,42 @@ impl CosmosApp {
     }
 
     pub fn activate_menu_selection(&mut self) {
-        let selected = match &self.screen {
-            AppScreen::StartMenu(menu) => menu.selected(),
+        let (selected, continue_available, selected_mode) = match &self.screen {
+            AppScreen::StartMenu(menu) => (
+                menu.selected(),
+                menu.continue_available(),
+                menu.selected_mode(),
+            ),
             AppScreen::Loading(_)
             | AppScreen::InGame(_)
             | AppScreen::Settings
             | AppScreen::Exiting => return,
         };
 
+        if selected == StartMenuAction::Continue && !continue_available {
+            return;
+        }
+
         self.screen = match selected {
-            StartMenuAction::SinglePlayer => {
+            StartMenuAction::NewGame => {
                 let active_planet = self
                     .planets
                     .get_by_name("start")
                     .expect("missing start planet definition")
                     .clone();
-                AppScreen::Loading(LoadingSession::new(&self.planets, active_planet, 1))
+                AppScreen::Loading(LoadingSession::new(
+                    &self.planets,
+                    &self.biomes,
+                    &self.vegetation,
+                    &self.pois,
+                    active_planet,
+                    selected_mode,
+                    1,
+                ))
             }
-            StartMenuAction::MultiPlayer => AppScreen::StartMenu(StartMenuState::default()),
+            StartMenuAction::Continue => AppScreen::StartMenu(StartMenuState::default()),
             StartMenuAction::Settings => AppScreen::Settings,
-            StartMenuAction::Quit => AppScreen::Exiting,
+            StartMenuAction::Exit => AppScreen::Exiting,
         };
     }
 

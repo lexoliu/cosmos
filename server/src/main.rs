@@ -2,17 +2,19 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
+use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::item::ItemStack;
 use cosmos_core::material::MaterialRegistry;
-use cosmos_planet::{
-    GameWorld, PlanetDef, PlanetRegistry, gather_event_for_material, insert_stack,
-    place_voxel_for_player, remove_voxel_for_player, starter_inventory,
-};
+use cosmos_core::poi::PoiRegistry;
 use cosmos_core::voxel::Voxel;
 use cosmos_net::{
     ChunkDataPacket, ClientPacket, PlayerId, PredictedInput, PredictedState, PredictionHistory,
     RoutedPacket, ScriptId, ServerPacket, SessionId, Tick,
+};
+use cosmos_planet::{
+    GameWorld, PlanetDef, PlanetRegistry, VegetationRegistry, gather_event_for_material,
+    insert_stack, place_voxel_for_player, remove_voxel_for_player, starter_inventory,
 };
 use cosmos_script::{
     ComputeChip, GlobalScriptBudget, ProcessorId, ProcessorInstance, ScriptModule, ScriptRuntime,
@@ -105,16 +107,31 @@ impl Server {
             "/../assets/materials.toml"
         )))
         .expect("failed to parse assets/materials.toml");
+        let biomes = BiomeRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/biomes.toml"
+        )))
+        .expect("failed to parse assets/biomes.toml");
+        let vegetation = VegetationRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/vegetation.toml"
+        )))
+        .expect("failed to parse assets/vegetation.toml");
         let achievements = AchievementRegistry::from_toml_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../assets/achievements.toml"
         )))
         .expect("failed to parse assets/achievements.toml");
+        let pois = PoiRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/pois.toml"
+        )))
+        .expect("failed to parse assets/pois.toml");
         let active_planet = planets
             .get_by_name("start")
             .expect("missing start planet definition")
             .clone();
-        let mut world = GameWorld::new(planets);
+        let mut world = GameWorld::new(planets, biomes, vegetation, pois);
         world.prewarm_spawn_area(&active_planet, 1);
         let script_validator = ScriptValidator::new().expect("create script validator");
         let storage = StorageDatabase::open(storage_path).expect("open server storage");
@@ -144,6 +161,21 @@ impl Server {
                 "/../assets/planets.toml"
             )))
             .expect("failed to parse assets/planets.toml"),
+            BiomeRegistry::from_toml_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/biomes.toml"
+            )))
+            .expect("failed to parse assets/biomes.toml"),
+            VegetationRegistry::from_toml_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/vegetation.toml"
+            )))
+            .expect("failed to parse assets/vegetation.toml"),
+            PoiRegistry::from_toml_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/pois.toml"
+            )))
+            .expect("failed to parse assets/pois.toml"),
         );
         server
             .world
@@ -315,7 +347,9 @@ impl Server {
     ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = self.player_for_session(session).player;
         let placed = place_voxel_for_player(&mut self.world, &self.materials, pos, material);
-        let mut outgoing = vec![ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material }).into_routed()];
+        let mut outgoing = vec![
+            ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material }).into_routed(),
+        ];
         if placed {
             let unlocked = {
                 let registry = self.achievements.clone();
@@ -324,10 +358,12 @@ impl Server {
                     .apply_event("build_shelter", 1, &registry)
             };
             for achievement in unlocked {
-                outgoing.push(ServerPacket::AchievementUnlock {
-                    achievement_id: achievement.as_str().to_owned(),
-                }
-                .into_routed());
+                outgoing.push(
+                    ServerPacket::AchievementUnlock {
+                        achievement_id: achievement.as_str().to_owned(),
+                    }
+                    .into_routed(),
+                );
             }
         }
         outgoing.push(
@@ -354,7 +390,10 @@ impl Server {
         ];
         {
             let player_state = self.player_mut(player);
-            insert_stack(&mut player_state.inventory, ItemStack { material, count: 1 });
+            insert_stack(
+                &mut player_state.inventory,
+                ItemStack { material, count: 1 },
+            );
         }
         if let Some(event) = gather_event_for_material(&self.materials, material) {
             let unlocked = {
@@ -364,10 +403,12 @@ impl Server {
                     .apply_event(event, 1, &registry)
             };
             for achievement in unlocked {
-                outgoing.push(ServerPacket::AchievementUnlock {
-                    achievement_id: achievement.as_str().to_owned(),
-                }
-                .into_routed());
+                outgoing.push(
+                    ServerPacket::AchievementUnlock {
+                        achievement_id: achievement.as_str().to_owned(),
+                    }
+                    .into_routed(),
+                );
             }
         }
         outgoing.push(

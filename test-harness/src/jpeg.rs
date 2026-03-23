@@ -1,24 +1,14 @@
-use std::borrow::Cow;
 use std::path::Path;
 
 use anyhow::Context;
-use bytemuck::{Pod, Zeroable};
 
 use crate::headless_gpu::HeadlessGpu;
 use crate::preset::ScenePreset;
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct Params {
-    width: u32,
-    height: u32,
-    bytes_per_row: u32,
-    format_kind: u32,
-    preset: u32,
-    _padding0: u32,
-    _padding1: u32,
-    _padding2: u32,
-}
+use cosmos_core::biome::BiomeRegistry;
+use cosmos_core::poi::PoiRegistry;
+use cosmos_planet::VegetationRegistry;
+use cosmos_planet::{GameWorld, PlanetRegistry};
+use cosmos_render::{ComputePresenter, S64Builder};
 
 fn align_to(value: u32, alignment: u32) -> u32 {
     let rem = value % alignment;
@@ -36,17 +26,8 @@ pub async fn render_present_shader_to_jpeg(
     preset: ScenePreset,
 ) -> anyhow::Result<()> {
     let gpu = HeadlessGpu::new().await?;
-
-    // We force BGRA8 output for JPEG.
     let bytes_per_row = align_to(width * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let out_size = u64::from(bytes_per_row) * u64::from(height);
-
-    let out = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("present out"),
-        size: out_size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
 
     let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("present readback"),
@@ -55,165 +36,66 @@ pub async fn render_present_shader_to_jpeg(
         mapped_at_creation: false,
     });
 
-    let params_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("present params"),
-        size: std::mem::size_of::<Params>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let planets = PlanetRegistry::from_toml_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/planets.toml"
+    )))
+    .expect("parse planets.toml");
+    let biomes = BiomeRegistry::from_toml_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/biomes.toml"
+    )))
+    .expect("parse biomes.toml");
+    let vegetation = VegetationRegistry::from_toml_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/vegetation.toml"
+    )))
+    .expect("parse vegetation.toml");
+    let pois = PoiRegistry::from_toml_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/pois.toml"
+    )))
+    .expect("parse pois.toml");
+    let active_planet = planets.get_by_name("start").expect("start planet").clone();
+    let mut world = GameWorld::new(planets, biomes, vegetation, pois);
+    world.prewarm_spawn_area(&active_planet, 1);
 
-    let params = Params {
+    let mut builder = S64Builder::new();
+    let mut payload = Vec::new();
+    let chunks = world.voxels().iter_chunks().collect::<Vec<_>>();
+    let mut scene_words = Vec::with_capacity(1 + chunks.len() * 5 + chunks.len() * 1024);
+    scene_words.push(u32::try_from(chunks.len()).expect("chunk count overflowed u32"));
+    for (coord, chunk) in chunks {
+        let s64 = builder.build_for_chunk_material(&chunk.material);
+        scene_words.push(coord.x as u32);
+        scene_words.push(coord.y as u32);
+        scene_words.push(coord.z as u32);
+        scene_words.push(u32::try_from(payload.len()).expect("payload offset overflowed u32"));
+        scene_words.push(u32::try_from(s64.data.len() * 2).expect("payload length overflowed u32"));
+        for word in s64.data.iter() {
+            payload.push(*word as u32);
+            payload.push((word >> 32) as u32);
+        }
+    }
+    scene_words.extend(payload);
+
+    let mut presenter = ComputePresenter::new(
+        &gpu.device,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
         width,
         height,
-        bytes_per_row,
-        format_kind: 0,
-        preset: preset.as_u32(),
-        _padding0: 0,
-        _padding1: 0,
-        _padding2: 0,
-    };
-    gpu.queue
-        .write_buffer(&params_buf, 0, bytemuck::bytes_of(&params));
-
-    let shader_src = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../assets/shaders/present_bgra8.wgsl"
-    ));
-    let shader = gpu
-        .device
-        .create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("present_bgra8.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader_src)),
-        });
-
-    let bgl = gpu
-        .device
-        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("present bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-    let layout = gpu
-        .device
-        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("present pl"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
-        });
-
-    let pipeline = gpu
-        .device
-        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("present pipeline"),
-            layout: Some(&layout),
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-    let scene_words: [u32; 7] = if matches!(preset, ScenePreset::Clear) {
-        [0, 0, 0, 0, 0, 0, 0]
-    } else {
-        [1, 0, 0, 0, 0, 1, 0]
-    };
-    let scene_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("present scene words"),
-        size: std::mem::size_of_val(&scene_words) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    gpu.queue
-        .write_buffer(&scene_buf, 0, bytemuck::cast_slice(&scene_words));
-
-    let interaction_probe = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("present interaction probe"),
-        size: 48,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("present bg"),
-        layout: &bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: out.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: params_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: scene_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: interaction_probe.as_entire_binding(),
-            },
-        ],
-    });
+    );
+    presenter.set_overlay_state(0, 0, 1);
+    presenter.set_camera_origin(0, 236, 0);
+    presenter.upload_scene_words(&gpu.device, &gpu.queue, &scene_words);
 
     let mut encoder = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("present encoder"),
+            label: Some("present test encoder"),
         });
-
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("present compute"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups((width + 7) / 8, (height + 7) / 8, 1);
-    }
-
-    encoder.copy_buffer_to_buffer(&out, 0, &readback, 0, out_size);
+    presenter.encode_compute_only(&gpu.device, &gpu.queue, &mut encoder, preset.as_u32());
+    encoder.copy_buffer_to_buffer(&presenter.out, 0, &readback, 0, out_size);
     gpu.queue.submit(Some(encoder.finish()));
 
     let slice = readback.slice(..);
@@ -221,8 +103,6 @@ pub async fn render_present_shader_to_jpeg(
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-
-    // Drive the map callback.
     gpu.device.poll(wgpu::PollType::Wait {
         submission_index: None,
         timeout: None,
@@ -230,8 +110,6 @@ pub async fn render_present_shader_to_jpeg(
     rx.await.context("map_async dropped")??;
 
     let data = slice.get_mapped_range();
-
-    // Convert BGRA8 -> RGB
     let mut rgb = Vec::with_capacity((width * height * 3) as usize);
     for y in 0..height {
         let row_start = (y * bytes_per_row) as usize;
@@ -252,6 +130,5 @@ pub async fn render_present_shader_to_jpeg(
     encoder
         .encode(&rgb, width, height, image::ColorType::Rgb8.into())
         .context("encode jpeg")?;
-
     Ok(())
 }

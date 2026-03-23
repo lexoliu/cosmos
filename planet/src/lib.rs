@@ -1,6 +1,7 @@
 pub mod gameplay;
 pub mod generator;
 pub mod planet;
+pub mod poi;
 pub mod vegetation;
 pub mod world;
 
@@ -12,5 +13,8 @@ pub use gameplay::{
 };
 pub use generator::{generate_chunk, generate_chunks};
 pub use planet::{CaveParams, NoiseParams, PlanetDef, PlanetKind, PlanetRegistry};
+pub use poi::{
+    POI_REGION_SIZE, PoiInstance, PoiRegionCoord, generate_poi, poi_instances_for_chunk,
+};
 pub use vegetation::VegetationRegistry;
 pub use world::GameWorld;

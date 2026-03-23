@@ -1,0 +1,73 @@
+[[creature]]
+name = "wolf"
+behavior = "pack_hunter"
+locomotion = { Walking = { jump_height = 2, can_swim = true } }
+senses = { sight_range = 36.0, sight_fov = 110.0, hearing_range = 28.0, smell_range = 20.0, light_sensitivity = 0.2, temperature_preference = [270.0, 305.0] }
+stats = { max_health = 80.0, damage = 10.0, speed = 6.5, armor = 0.1 }
+spawn_conditions = { planet_types = ["starter"], light_range = [0.0, 1.0], altitude_range = [-24, 64], temperature_range = [260.0, 305.0], max_per_chunk = 4, group_size = [2, 5], spawn_interval_ticks = 600 }
+sounds = { sound_idle = "wolf_howl", sound_alert = "wolf_growl", sound_attack = "wolf_bark", sound_hurt = "wolf_whimper", sound_death = "wolf_death", sound_footstep = "animal_run" }
+drops = [
+  { material = 5, count = 1, chance = 0.75 },
+  { material = 2, count = 1, chance = 0.4 },
+]
+body_plan = { size = [10, 8, 18], template = "assets/creatures/wolf.vox", variation = { color_jitter = 0.08, size_scale = [0.9, 1.1] }, parts = [
+  { name = "head", region = { min = [6, 4, 12], max = [9, 7, 17] }, function = { Perception = { range_factor = 1.0 } } },
+  { name = "torso", region = { min = [2, 2, 4], max = [8, 6, 13] }, function = "Core" },
+  { name = "front_legs", region = { min = [1, 0, 9], max = [4, 3, 12] }, function = { Locomotion = { speed_factor = 0.5 } } },
+  { name = "jaws", region = { min = [7, 3, 14], max = [9, 5, 17] }, function = { Attack = { damage_factor = 0.5 } } },
+] }
+
+[[creature]]
+name = "boar"
+behavior = "aggressive_herbivore"
+locomotion = { Walking = { jump_height = 1, can_swim = false } }
+senses = { sight_range = 24.0, sight_fov = 100.0, hearing_range = 20.0, smell_range = 16.0, light_sensitivity = 0.1, temperature_preference = [268.0, 308.0] }
+stats = { max_health = 110.0, damage = 14.0, speed = 5.0, armor = 0.2 }
+spawn_conditions = { planet_types = ["starter"], light_range = [0.0, 1.0], altitude_range = [-16, 48], temperature_range = [265.0, 310.0], max_per_chunk = 3, group_size = [1, 3], spawn_interval_ticks = 700 }
+sounds = { sound_idle = "boar_snort", sound_alert = "boar_snarl", sound_attack = "boar_charge", sound_hurt = "boar_hurt", sound_death = "boar_death", sound_footstep = "animal_run" }
+drops = [
+  { material = 2, count = 2, chance = 0.8 },
+  { material = 5, count = 1, chance = 0.35 },
+]
+body_plan = { size = [14, 8, 20], template = "assets/creatures/boar.vox", variation = { color_jitter = 0.05, size_scale = [0.95, 1.15] }, parts = [
+  { name = "head", region = { min = [8, 3, 13], max = [12, 7, 19] }, function = { Perception = { range_factor = 1.0 } } },
+  { name = "torso", region = { min = [3, 2, 5], max = [11, 6, 15] }, function = "Core" },
+  { name = "legs", region = { min = [2, 0, 5], max = [12, 3, 14] }, function = { Locomotion = { speed_factor = 0.7 } } },
+  { name = "tusks", region = { min = [10, 2, 16], max = [13, 5, 19] }, function = { Attack = { damage_factor = 0.6 } } },
+] }
+
+[[creature]]
+name = "sand_worm"
+behavior = "ambush_burrower"
+locomotion = { Burrowing = { max_hardness = 0.6 } }
+senses = { sight_range = 8.0, sight_fov = 80.0, hearing_range = 34.0, smell_range = 8.0, light_sensitivity = 0.9, temperature_preference = [300.0, 340.0] }
+stats = { max_health = 160.0, damage = 22.0, speed = 4.5, armor = 0.35 }
+spawn_conditions = { planet_types = ["desert"], light_range = [0.0, 0.4], altitude_range = [-80, 8], temperature_range = [295.0, 345.0], max_per_chunk = 2, group_size = [1, 2], spawn_interval_ticks = 1200 }
+sounds = { sound_idle = "worm_rumble", sound_alert = "worm_alert", sound_attack = "worm_bite", sound_hurt = "worm_hurt", sound_death = "worm_death", sound_footstep = "worm_burrow" }
+drops = [
+  { material = 1, count = 2, chance = 0.7 },
+]
+body_plan = { size = [12, 12, 24], template = "assets/creatures/sand_worm.vox", variation = { color_jitter = 0.03, size_scale = [0.9, 1.2] }, parts = [
+  { name = "head", region = { min = [3, 3, 16], max = [8, 8, 23] }, function = { Perception = { range_factor = 1.0 } } },
+  { name = "body", region = { min = [2, 2, 2], max = [9, 9, 18] }, function = "Core" },
+  { name = "maw", region = { min = [4, 2, 18], max = [8, 7, 23] }, function = { Attack = { damage_factor = 0.7 } } },
+] }
+
+[[creature]]
+name = "ice_bear"
+behavior = "territorial_guardian"
+locomotion = { Walking = { jump_height = 1, can_swim = true } }
+senses = { sight_range = 30.0, sight_fov = 120.0, hearing_range = 24.0, smell_range = 18.0, light_sensitivity = 0.05, temperature_preference = [235.0, 280.0] }
+stats = { max_health = 180.0, damage = 24.0, speed = 4.2, armor = 0.3 }
+spawn_conditions = { planet_types = ["frozen"], light_range = [0.0, 1.0], altitude_range = [-12, 40], temperature_range = [220.0, 280.0], max_per_chunk = 1, group_size = [1, 1], spawn_interval_ticks = 1400 }
+sounds = { sound_idle = "bear_idle", sound_alert = "bear_alert", sound_attack = "bear_roar", sound_hurt = "bear_hurt", sound_death = "bear_death", sound_footstep = "animal_run" }
+drops = [
+  { material = 4, count = 1, chance = 0.85 },
+  { material = 5, count = 1, chance = 0.45 },
+]
+body_plan = { size = [16, 14, 22], template = "assets/creatures/ice_bear.vox", variation = { color_jitter = 0.04, size_scale = [0.95, 1.1] }, parts = [
+  { name = "head", region = { min = [8, 7, 14], max = [13, 12, 21] }, function = { Perception = { range_factor = 1.0 } } },
+  { name = "torso", region = { min = [4, 4, 5], max = [12, 11, 16] }, function = "Core" },
+  { name = "legs", region = { min = [3, 0, 5], max = [13, 5, 16] }, function = { Locomotion = { speed_factor = 0.7 } } },
+  { name = "claws", region = { min = [10, 1, 15], max = [14, 5, 20] }, function = { Attack = { damage_factor = 0.6 } } },
+] }

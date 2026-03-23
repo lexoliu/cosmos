@@ -1,6 +1,7 @@
 pub mod gameplay;
 pub mod generator;
 pub mod planet;
+pub mod vegetation;
 pub mod world;
 
 pub use gameplay::{
@@ -11,4 +12,5 @@ pub use gameplay::{
 };
 pub use generator::{generate_chunk, generate_chunks};
 pub use planet::{NoiseParams, PlanetDef, PlanetRegistry};
+pub use vegetation::VegetationRegistry;
 pub use world::GameWorld;

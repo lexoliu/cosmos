@@ -1,5 +1,8 @@
 pub mod achievement;
+pub mod behavior;
+pub mod biome;
 pub mod coord;
+pub mod creature;
 pub mod crop;
 pub mod direction;
 pub mod item;
@@ -7,4 +10,5 @@ pub mod material;
 pub mod reaction;
 pub mod recipe;
 pub mod signal;
+pub mod vegetation;
 pub mod voxel;

@@ -1,0 +1,55 @@
+[[biome]]
+name = "temperate_forest"
+surface_material = 5
+subsurface_material = 2
+vegetation_density = 0.85
+tree_species = ["oak", "birch"]
+creature_species = ["wolf", "boar", "deer"]
+ore_weights = [
+  { material = 3, weight = 1.0 },
+  { material = 1, weight = 0.5 },
+]
+base_temperature = 293.0
+precipitation = 0.6
+
+[[biome]]
+name = "desert"
+surface_material = 1
+subsurface_material = 2
+vegetation_density = 0.1
+tree_species = ["cactus"]
+creature_species = ["sand_worm", "scorpion"]
+ore_weights = [
+  { material = 3, weight = 1.4 },
+  { material = 1, weight = 0.7 },
+]
+base_temperature = 315.0
+precipitation = 0.05
+
+[[biome]]
+name = "frozen_forest"
+surface_material = 4
+subsurface_material = 1
+vegetation_density = 0.5
+tree_species = ["frost_pine"]
+creature_species = ["ice_bear", "penguin"]
+ore_weights = [
+  { material = 3, weight = 0.8 },
+  { material = 1, weight = 0.9 },
+]
+base_temperature = 255.0
+precipitation = 0.4
+
+[[biome]]
+name = "swamp"
+surface_material = 2
+subsurface_material = 2
+vegetation_density = 0.75
+tree_species = ["mangrove"]
+creature_species = ["boar", "fish"]
+ore_weights = [
+  { material = 3, weight = 0.7 },
+  { material = 1, weight = 0.4 },
+]
+base_temperature = 299.0
+precipitation = 0.9

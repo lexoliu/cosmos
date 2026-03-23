@@ -1,0 +1,39 @@
+[[behavior_tree]]
+name = "passive_herbivore"
+root = { Selector = [
+  { Sequence = [ { HealthBelow = 0.3 }, "FleeFromTarget" ] },
+  { Sequence = [ { HungerAbove = 0.7 }, { Eat = { target_material = 5 } } ] },
+  { Wander = { radius = 24.0 } },
+] }
+
+[[behavior_tree]]
+name = "aggressive_herbivore"
+root = { Selector = [
+  { Sequence = [ { HealthBelow = 0.3 }, { AttackMelee = { damage = 8.0, range = 2.0 } } ] },
+  "FleeFromTarget",
+  { Wander = { radius = 20.0 } },
+] }
+
+[[behavior_tree]]
+name = "pack_hunter"
+root = { Selector = [
+  { Sequence = [ "CanSeeTarget", { CallAllies = { radius = 18.0 } }, "ChaseTarget", { AttackMelee = { damage = 10.0, range = 2.5 } } ] },
+  { Wander = { radius = 28.0 } },
+] }
+
+[[behavior_tree]]
+name = "ambush_burrower"
+root = { Selector = [
+  { Sequence = [ "CanHearTarget", { Dig = { direction = "PosY" } }, { AttackMelee = { damage = 14.0, range = 3.0 } } ] },
+  "Hide",
+] }
+
+[[behavior_tree]]
+name = "flying_scout"
+root = { Selector = [
+  { Sequence = [ "CanSeeTarget", "ChaseTarget", { AttackRanged = { projectile = 3, range = 18.0 } } ] },
+  { Patrol = { waypoints = [
+    { x = 0, y = 80, z = 0 },
+    { x = 32, y = 96, z = 32 },
+  ] } },
+] }

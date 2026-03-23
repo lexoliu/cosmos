@@ -1,0 +1,79 @@
+[[species]]
+name = "oak"
+trunk_material = 5
+leaf_material = 2
+min_spacing = 6
+biomes = ["temperate_forest", "swamp"]
+lsystem = { axiom = "FA", iterations = 3, segment_length = 2, branch_angle = 24.0, trunk_radius = 2, randomness = 0.12, rules = [
+  { symbol = "A", expansion = "F[+FA][-FA]FA" },
+  { symbol = "F", expansion = "FF" },
+] }
+canopy_algorithm = { attraction_points = 96, influence_radius = 6.0, kill_distance = 1.4, leaf_radius = 3 }
+growth_stages = [
+  { duration_ticks = 240, trunk_height = 2, canopy_radius = 1, lsystem_iterations = 1, min_light = 0.45, min_temperature = 280, water_per_tick = 0.04 },
+  { duration_ticks = 480, trunk_height = 5, canopy_radius = 2, lsystem_iterations = 2, min_light = 0.45, min_temperature = 280, water_per_tick = 0.05 },
+  { duration_ticks = 960, trunk_height = 9, canopy_radius = 4, lsystem_iterations = 3, min_light = 0.45, min_temperature = 280, water_per_tick = 0.06 },
+]
+
+[[species]]
+name = "birch"
+trunk_material = 5
+leaf_material = 2
+min_spacing = 4
+biomes = ["temperate_forest"]
+lsystem = { axiom = "FA", iterations = 3, segment_length = 2, branch_angle = 18.0, trunk_radius = 1, randomness = 0.08, rules = [
+  { symbol = "A", expansion = "F[+F][-F]FA" },
+] }
+canopy_algorithm = { attraction_points = 72, influence_radius = 5.0, kill_distance = 1.2, leaf_radius = 2 }
+growth_stages = [
+  { duration_ticks = 220, trunk_height = 3, canopy_radius = 1, lsystem_iterations = 1, min_light = 0.5, min_temperature = 278, water_per_tick = 0.03 },
+  { duration_ticks = 520, trunk_height = 7, canopy_radius = 2, lsystem_iterations = 2, min_light = 0.5, min_temperature = 278, water_per_tick = 0.04 },
+  { duration_ticks = 880, trunk_height = 12, canopy_radius = 3, lsystem_iterations = 3, min_light = 0.5, min_temperature = 278, water_per_tick = 0.05 },
+]
+
+[[species]]
+name = "cactus"
+trunk_material = 5
+leaf_material = 5
+min_spacing = 8
+biomes = ["desert"]
+lsystem = { axiom = "F", iterations = 2, segment_length = 2, branch_angle = 32.0, trunk_radius = 1, randomness = 0.05, rules = [
+  { symbol = "F", expansion = "FF[+F][-F]" },
+] }
+canopy_algorithm = { attraction_points = 8, influence_radius = 2.0, kill_distance = 1.0, leaf_radius = 0 }
+growth_stages = [
+  { duration_ticks = 300, trunk_height = 2, canopy_radius = 0, lsystem_iterations = 1, min_light = 0.8, min_temperature = 300, water_per_tick = 0.01 },
+  { duration_ticks = 700, trunk_height = 5, canopy_radius = 0, lsystem_iterations = 2, min_light = 0.8, min_temperature = 300, water_per_tick = 0.02 },
+]
+
+[[species]]
+name = "frost_pine"
+trunk_material = 5
+leaf_material = 4
+min_spacing = 7
+biomes = ["frozen_forest"]
+lsystem = { axiom = "FA", iterations = 4, segment_length = 2, branch_angle = 14.0, trunk_radius = 2, randomness = 0.07, rules = [
+  { symbol = "A", expansion = "F[+A][-A]FA" },
+] }
+canopy_algorithm = { attraction_points = 64, influence_radius = 4.0, kill_distance = 1.0, leaf_radius = 2 }
+growth_stages = [
+  { duration_ticks = 320, trunk_height = 3, canopy_radius = 1, lsystem_iterations = 1, min_light = 0.35, min_temperature = 240, water_per_tick = 0.03 },
+  { duration_ticks = 680, trunk_height = 7, canopy_radius = 2, lsystem_iterations = 2, min_light = 0.35, min_temperature = 240, water_per_tick = 0.04 },
+  { duration_ticks = 1200, trunk_height = 13, canopy_radius = 4, lsystem_iterations = 4, min_light = 0.35, min_temperature = 240, water_per_tick = 0.05 },
+]
+
+[[species]]
+name = "mangrove"
+trunk_material = 5
+leaf_material = 2
+min_spacing = 6
+biomes = ["swamp"]
+lsystem = { axiom = "FA", iterations = 3, segment_length = 2, branch_angle = 20.0, trunk_radius = 2, randomness = 0.1, rules = [
+  { symbol = "A", expansion = "F[+FA][-FA]F" },
+] }
+canopy_algorithm = { attraction_points = 80, influence_radius = 5.5, kill_distance = 1.2, leaf_radius = 3 }
+growth_stages = [
+  { duration_ticks = 260, trunk_height = 2, canopy_radius = 1, lsystem_iterations = 1, min_light = 0.4, min_temperature = 286, water_per_tick = 0.05 },
+  { duration_ticks = 540, trunk_height = 5, canopy_radius = 2, lsystem_iterations = 2, min_light = 0.4, min_temperature = 286, water_per_tick = 0.06 },
+  { duration_ticks = 980, trunk_height = 9, canopy_radius = 4, lsystem_iterations = 3, min_light = 0.4, min_temperature = 286, water_per_tick = 0.07 },
+]

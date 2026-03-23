@@ -23,7 +23,7 @@ members = [
 resolver = "3"
 
 [workspace.dependencies]
-wgpu = "29"
+wgpu = "27"
 winit = "0.30"
 naga_oil = "0.21"
 wgsl_bindgen = "0.21"

@@ -109,6 +109,11 @@ impl InGameSession {
     }
 
     #[must_use]
+    pub fn materials(&self) -> &MaterialRegistry {
+        &self.materials
+    }
+
+    #[must_use]
     pub fn quickbar(&self) -> &[MaterialId; QUICKBAR_SIZE] {
         &self.quickbar
     }
@@ -176,6 +181,7 @@ impl InGameSession {
                 });
             }
         }
+        self.close_chat();
         true
     }
 
@@ -227,7 +233,6 @@ impl InGameSession {
             material: 0,
         }));
         self.apply_material_event(material, 1);
-        self.retarget_from_world();
         true
     }
 
@@ -247,7 +252,6 @@ impl InGameSession {
         if built_shelter {
             self.apply_event("build_shelter", 1);
         }
-        self.retarget_from_world();
         true
     }
 
@@ -279,6 +283,11 @@ impl InGameSession {
                 .expect("unlocked achievement missing definition");
             self.toasts
                 .push_back(AchievementToastViewModel::from_definition(def));
+            self.chat.push(ChatEntry {
+                sender: "system".into(),
+                content: format!("{} — {}", def.name, def.description),
+                kind: ChatMessageKind::AchievementUnlock,
+            });
             self.pending_packets.push(ServerPacket::AchievementUnlock {
                 achievement_id: achievement.as_str().to_owned(),
             });

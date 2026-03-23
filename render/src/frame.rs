@@ -4,17 +4,16 @@ impl GpuContext {
     #[must_use]
     pub fn acquire_surface_frame(&mut self) -> Option<wgpu::SurfaceTexture> {
         match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
-            wgpu::CurrentSurfaceTexture::Timeout => None,
-            wgpu::CurrentSurfaceTexture::Occluded => None,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            Ok(frame) => Some(frame),
+            Err(wgpu::SurfaceError::Timeout) => None,
+            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
                 self.surface.configure(&self.device, &self.surface_config);
                 None
             }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                panic!("surface texture acquisition failed validation")
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                panic!("surface texture acquisition failed due to out-of-memory")
             }
+            Err(wgpu::SurfaceError::Other) => None,
         }
     }
 
@@ -48,7 +47,6 @@ impl GpuContext {
                 depth_stencil_attachment: None,
                 occlusion_query_set: None,
                 timestamp_writes: None,
-                multiview_mask: None,
             });
         }
 

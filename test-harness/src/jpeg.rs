@@ -138,8 +138,8 @@ pub async fn render_present_shader_to_jpeg(
         .device
         .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("present pl"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
         });
 
     let pipeline = gpu

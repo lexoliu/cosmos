@@ -56,6 +56,7 @@ pub struct MaterialDef {
 #[derive(Debug, Default, Clone)]
 pub struct MaterialRegistry {
     materials: Vec<MaterialDef>,
+    names: Vec<String>,
     by_name: FxHashMap<String, MaterialId>,
 }
 
@@ -86,9 +87,11 @@ impl MaterialRegistry {
         );
 
         let mut materials: Vec<Option<MaterialDef>> = vec![None; expected_count + 1];
+        let mut names: Vec<Option<String>> = vec![None; expected_count + 1];
         let mut by_name = FxHashMap::default();
 
         materials[0] = Some(MaterialDef::vacuum());
+        names[0] = Some("vacuum".to_owned());
         by_name.insert("vacuum".to_owned(), 0);
 
         for (name, entry) in ordered {
@@ -98,6 +101,7 @@ impl MaterialRegistry {
                 .get_mut(index)
                 .unwrap_or_else(|| panic!("material id out of bounds: {}", entry.id));
             assert!(slot.is_none(), "duplicate material id: {}", entry.id);
+            names[index] = Some(name.clone());
             by_name.insert(name, entry.id);
             *slot = Some(entry.def);
         }
@@ -110,7 +114,17 @@ impl MaterialRegistry {
             })
             .collect();
 
-        Ok(Self { materials, by_name })
+        let names = names
+            .into_iter()
+            .enumerate()
+            .map(|(id, name)| name.unwrap_or_else(|| panic!("missing material name for id {id}")))
+            .collect();
+
+        Ok(Self {
+            materials,
+            names,
+            by_name,
+        })
     }
 
     #[must_use]
@@ -121,6 +135,11 @@ impl MaterialRegistry {
     #[must_use]
     pub fn id_of(&self, name: &str) -> Option<MaterialId> {
         self.by_name.get(name).copied()
+    }
+
+    #[must_use]
+    pub fn name_of(&self, id: MaterialId) -> Option<&str> {
+        self.names.get(usize::from(id)).map(String::as_str)
     }
 }
 
@@ -190,6 +209,7 @@ mod tests {
         assert_eq!(materials.id_of("iron"), Some(3));
         assert_eq!(materials.id_of("water"), Some(4));
         assert_eq!(materials.id_of("wood"), Some(5));
+        assert_eq!(materials.name_of(5), Some("wood"));
         assert!(materials[1].density > 0.0);
         assert!(materials[4].density > 0.0);
         assert!(materials[5].density > 0.0);

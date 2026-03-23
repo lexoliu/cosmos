@@ -360,18 +360,22 @@ impl AchievementToastViewModel {
 
 impl TargetViewModel {
     #[must_use]
-    pub fn from_target(target: Option<InteractionTarget>, strings: &HudStrings) -> Self {
+    pub fn from_target(target: Option<InteractionTarget>, session: &InGameSession, strings: &HudStrings) -> Self {
         let Some(target) = target else {
             return Self {
                 title: strings.target.clone(),
                 description: strings.no_target.clone(),
             };
         };
+        let material_name = session
+            .materials()
+            .name_of(target.material)
+            .unwrap_or("unknown");
         Self {
             title: strings.target.clone(),
             description: format!(
                 "{} ({}, {}, {})",
-                target.material, target.hit.x, target.hit.y, target.hit.z
+                material_name, target.hit.x, target.hit.y, target.hit.z
             ),
         }
     }
@@ -410,7 +414,7 @@ impl SurvivalHudViewModel {
             oxygen_value: oxygen,
             quickbar_label: hud.quickbar.clone(),
             quickbar,
-            target: TargetViewModel::from_target(session.target(), hud),
+            target: TargetViewModel::from_target(session.target(), session, hud),
             chat_hint: hud.chat_hint.clone(),
             achievement_title: hud.achievements.clone(),
             toasts,

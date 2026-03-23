@@ -24,12 +24,11 @@ impl GpuContext {
     pub async fn new(
         window: winit::window::Window,
     ) -> Result<(Self, winit::window::Window), RenderError> {
-        let instance = wgpu::Instance::new(InstanceDescriptor {
+        let instance = wgpu::Instance::new(&InstanceDescriptor {
             backends: Backends::all(),
             flags: wgpu::InstanceFlags::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             backend_options: wgpu::BackendOptions::default(),
-            display: None,
         });
 
         let window = std::sync::Arc::new(window);

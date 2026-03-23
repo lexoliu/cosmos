@@ -1,5 +1,5 @@
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
@@ -30,6 +30,8 @@ enum InputAction {
     Activate,
     CycleLanguage,
     SetLanguage(Language),
+    OpenChat,
+    SelectQuickbar(usize),
     ReturnToMenu,
     Exit,
 }
@@ -84,11 +86,11 @@ impl ClientRuntime {
                     state.total_steps()
                 )
             }
-            AppScreen::InGame { active_planet, .. } => {
+            AppScreen::InGame(session) => {
                 format!(
                     "{} — {}",
                     self.app.localizer.strings().menu.title,
-                    active_planet.name
+                    session.active_planet().name
                 )
             }
             AppScreen::Settings => {
@@ -115,7 +117,7 @@ impl ClientRuntime {
     }
 
     fn sync_ingame_state(&mut self) {
-        if !matches!(self.app.screen, AppScreen::InGame { .. }) {
+        if !matches!(self.app.screen, AppScreen::InGame(_)) {
             if self.scene_uploaded {
                 self.reset_scene_upload();
             }
@@ -124,14 +126,11 @@ impl ClientRuntime {
         if self.scene_uploaded {
             return;
         }
-        if let AppScreen::InGame {
-            world,
-            active_planet,
-        } = &self.app.screen
-        {
-            self.render_bridge.sync_world(world.voxels());
+        if let AppScreen::InGame(session) = &self.app.screen {
+            self.render_bridge.sync_world(session.world().voxels());
             self.camera = Some(CameraState::from_spawn(
-                active_planet
+                session
+                    .active_planet()
                     .spawn_point
                     .expect("active planet must have spawn point once in game"),
             ));
@@ -150,8 +149,39 @@ impl ClientRuntime {
                 _ => InputAction::None,
             },
             AppScreen::Loading(_) => InputAction::None,
-            AppScreen::InGame { .. } => match key {
+            AppScreen::InGame(session) => match key {
+                Key::Named(NamedKey::Escape) if session.chat().is_open() => InputAction::Activate,
                 Key::Named(NamedKey::Escape) => InputAction::ReturnToMenu,
+                Key::Character(text) if (text == "t" || text == "T") && !session.chat().is_open() => {
+                    InputAction::OpenChat
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "1" => {
+                    InputAction::SelectQuickbar(0)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "2" => {
+                    InputAction::SelectQuickbar(1)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "3" => {
+                    InputAction::SelectQuickbar(2)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "4" => {
+                    InputAction::SelectQuickbar(3)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "5" => {
+                    InputAction::SelectQuickbar(4)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "6" => {
+                    InputAction::SelectQuickbar(5)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "7" => {
+                    InputAction::SelectQuickbar(6)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "8" => {
+                    InputAction::SelectQuickbar(7)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "9" => {
+                    InputAction::SelectQuickbar(8)
+                }
                 _ => InputAction::None,
             },
             AppScreen::Settings => match key {
@@ -183,14 +213,28 @@ impl ClientRuntime {
                 }
             }
             InputAction::Activate => {
-                self.app.activate_menu_selection();
-                self.reset_scene_upload();
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    session.close_chat();
+                } else {
+                    self.app.activate_menu_selection();
+                    self.reset_scene_upload();
+                }
             }
             InputAction::CycleLanguage => {
                 self.app.cycle_language();
             }
             InputAction::SetLanguage(language) => {
                 self.app.set_language(language);
+            }
+            InputAction::OpenChat => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    session.open_chat();
+                }
+            }
+            InputAction::SelectQuickbar(slot) => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    session.select_slot(slot);
+                }
             }
             InputAction::ReturnToMenu => {
                 self.app.return_to_start_menu();
@@ -218,7 +262,7 @@ impl ClientRuntime {
                 };
                 (selected, 2)
             }
-            AppScreen::InGame { .. } | AppScreen::Exiting => (0, 1),
+            AppScreen::InGame(_) | AppScreen::Exiting => (0, 1),
         }
     }
 
@@ -234,13 +278,13 @@ impl ClientRuntime {
         let preset = match &mut self.app.screen {
             AppScreen::StartMenu(_) => 3,
             AppScreen::Loading(_) => 4,
-            AppScreen::InGame { .. }
+            AppScreen::InGame(_)
                 if self.render_bridge.uploaded_chunk_count() > 0
                     && self.render_bridge.uploaded_word_count() > 0 =>
             {
                 1
             }
-            AppScreen::InGame { .. } => 0,
+            AppScreen::InGame(_) => 0,
             AppScreen::Settings => 5,
             AppScreen::Exiting => {
                 event_loop.exit();
@@ -249,7 +293,7 @@ impl ClientRuntime {
         };
 
         let (value, value_max) = self.shell_metrics();
-        let scene_words = if matches!(self.app.screen, AppScreen::InGame { .. }) {
+        let scene_words = if matches!(self.app.screen, AppScreen::InGame(_)) {
             self.render_bridge.payload_words()
         } else {
             &[]
@@ -260,7 +304,10 @@ impl ClientRuntime {
                 .set_overlay_state(self.frame_index, value, value_max);
             gpu.presenter
                 .upload_scene_words(&gpu.device, &gpu.queue, scene_words);
-            gpu.present_compute(preset);
+            let probe = gpu.present_compute(preset);
+            if let AppScreen::InGame(session) = &mut self.app.screen {
+                session.apply_probe(self.render_bridge.decode_probe(probe));
+            }
         }
     }
 }
@@ -312,8 +359,49 @@ impl ApplicationHandler for ClientRuntime {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    if session.chat().is_open() {
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Backspace) if event.state == ElementState::Pressed => {
+                                session.chat_mut().backspace();
+                                return;
+                            }
+                            Key::Named(NamedKey::Enter) if event.state == ElementState::Pressed => {
+                                let _ = session.submit_chat("player-local");
+                                return;
+                            }
+                            Key::Character(text) if event.state == ElementState::Pressed => {
+                                session.chat_mut().push_text(text);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if event.state == ElementState::Pressed {
                     self.handle_pressed_key(event_loop, &event.logical_key);
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button,
+                ..
+            } => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    if session.chat().is_open() {
+                        return;
+                    }
+                    match button {
+                        MouseButton::Left => {
+                            let _ = session.break_target();
+                            self.render_bridge.sync_world(session.world().voxels());
+                        }
+                        MouseButton::Right => {
+                            let _ = session.place_selected();
+                            self.render_bridge.sync_world(session.world().voxels());
+                        }
+                        _ => {}
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {

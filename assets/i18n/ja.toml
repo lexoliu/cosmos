@@ -15,3 +15,13 @@ language = "言語"
 english = "英語"
 japanese = "日本語"
 back = "戻る"
+
+[hud]
+health = "体力"
+hunger = "空腹"
+oxygen = "酸素"
+quickbar = "クイックバー"
+target = "対象"
+no_target = "対象なし"
+chat_hint = "Tキーでチャット"
+achievements = "実績"

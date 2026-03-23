@@ -189,7 +189,9 @@ mod tests {
         assert_eq!(materials.id_of("dirt"), Some(2));
         assert_eq!(materials.id_of("iron"), Some(3));
         assert_eq!(materials.id_of("water"), Some(4));
+        assert_eq!(materials.id_of("wood"), Some(5));
         assert!(materials[1].density > 0.0);
         assert!(materials[4].density > 0.0);
+        assert!(materials[5].density > 0.0);
     }
 }

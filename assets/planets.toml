@@ -3,9 +3,9 @@ name = "start"
 center = { x = 0, y = 0, z = 0 }
 radius = 256
 seed = 1
-surface_material = 1
+surface_material = 5
 subsurface_material = 2
-core_material = 3
+core_material = 1
 has_atmosphere = true
 atmosphere_height = 96
 sea_level = 248

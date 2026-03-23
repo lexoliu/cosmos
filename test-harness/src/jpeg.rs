@@ -121,6 +121,16 @@ pub async fn render_present_shader_to_jpeg(
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -143,10 +153,10 @@ pub async fn render_present_shader_to_jpeg(
             cache: None,
         });
 
-    let scene_words: [u64; 1] = if matches!(preset, ScenePreset::Clear) {
-        [0]
+    let scene_words: [u32; 7] = if matches!(preset, ScenePreset::Clear) {
+        [0, 0, 0, 0, 0, 0, 0]
     } else {
-        [1]
+        [1, 0, 0, 0, 0, 1, 0]
     };
     let scene_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("present scene words"),
@@ -156,6 +166,13 @@ pub async fn render_present_shader_to_jpeg(
     });
     gpu.queue
         .write_buffer(&scene_buf, 0, bytemuck::cast_slice(&scene_words));
+
+    let interaction_probe = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("present interaction probe"),
+        size: 48,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
 
     let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("present bg"),
@@ -172,6 +189,10 @@ pub async fn render_present_shader_to_jpeg(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: scene_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: interaction_probe.as_entire_binding(),
             },
         ],
     });

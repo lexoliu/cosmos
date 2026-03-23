@@ -1,7 +1,10 @@
+use cosmos_core::achievement::AchievementRegistry;
 use cosmos_core::coord::WorldPos;
+use cosmos_core::material::MaterialRegistry;
 use cosmos_planet::{GameWorld, PlanetDef, PlanetRegistry, generate_chunk};
 
 use crate::i18n::{Language, Localizer};
+use crate::ingame::InGameSession;
 use crate::loading::{LoadingPhase, LoadingState};
 use crate::menu::{StartMenuAction, StartMenuState};
 
@@ -9,10 +12,7 @@ use crate::menu::{StartMenuAction, StartMenuState};
 pub enum AppScreen {
     StartMenu(StartMenuState),
     Loading(LoadingSession),
-    InGame {
-        world: GameWorld,
-        active_planet: PlanetDef,
-    },
+    InGame(InGameSession),
     Settings,
     Exiting,
 }
@@ -80,6 +80,8 @@ impl LoadingSession {
 pub struct CosmosApp {
     pub screen: AppScreen,
     pub planets: PlanetRegistry,
+    pub materials: MaterialRegistry,
+    pub achievements: AchievementRegistry,
     pub localizer: Localizer,
 }
 
@@ -91,9 +93,21 @@ impl CosmosApp {
             "/assets/planets.toml"
         )))
         .expect("failed to parse assets/planets.toml");
+        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/materials.toml"
+        )))
+        .expect("failed to parse assets/materials.toml");
+        let achievements = AchievementRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/achievements.toml"
+        )))
+        .expect("failed to parse assets/achievements.toml");
         Self {
             screen: AppScreen::StartMenu(StartMenuState::default()),
             planets,
+            materials,
+            achievements,
             localizer: Localizer::load(Language::English),
         }
     }
@@ -101,7 +115,7 @@ impl CosmosApp {
     #[must_use]
     pub fn spawn_point(&self) -> Option<WorldPos> {
         match &self.screen {
-            AppScreen::InGame { active_planet, .. } => active_planet.spawn_point,
+            AppScreen::InGame(session) => session.active_planet().spawn_point,
             AppScreen::StartMenu(_)
             | AppScreen::Loading(_)
             | AppScreen::Settings
@@ -121,15 +135,17 @@ impl CosmosApp {
                             AppScreen::Loading(session) => session.into_game(),
                             _ => unreachable!("loading screen swapped during loading completion"),
                         };
-                    self.screen = AppScreen::InGame {
+                    self.screen = AppScreen::InGame(InGameSession::new(
                         world,
                         active_planet,
-                    };
+                        self.materials.clone(),
+                        self.achievements.clone(),
+                    ));
                 }
                 0
             }
-            AppScreen::InGame { world, .. } => {
-                let voxel = world.get_voxel_lazy(WorldPos { x: 0, y: 0, z: 0 });
+            AppScreen::InGame(session) => {
+                let voxel = session.world_mut().get_voxel_lazy(WorldPos { x: 0, y: 0, z: 0 });
                 if voxel.material != 0 { 1 } else { 0 }
             }
             AppScreen::Settings | AppScreen::Exiting => 0,
@@ -140,7 +156,7 @@ impl CosmosApp {
         let selected = match &self.screen {
             AppScreen::StartMenu(menu) => menu.selected(),
             AppScreen::Loading(_)
-            | AppScreen::InGame { .. }
+            | AppScreen::InGame(_)
             | AppScreen::Settings
             | AppScreen::Exiting => return,
         };

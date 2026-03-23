@@ -41,10 +41,23 @@ pub struct SettingsStrings {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct HudStrings {
+    pub health: String,
+    pub hunger: String,
+    pub oxygen: String,
+    pub quickbar: String,
+    pub target: String,
+    pub no_target: String,
+    pub chat_hint: String,
+    pub achievements: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct Strings {
     pub menu: MenuStrings,
     pub loading: LoadingStrings,
     pub settings: SettingsStrings,
+    pub hud: HudStrings,
 }
 
 #[derive(Debug, Clone)]

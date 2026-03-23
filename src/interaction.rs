@@ -3,6 +3,9 @@ use cosmos_core::coord::{LocalPos, WorldPos};
 use cosmos_core::direction::Direction;
 use cosmos_core::voxel::MaterialId;
 
+use crate::i18n::{HudStrings, Localizer};
+use crate::ingame::{InGameSession, InteractionTarget, SurvivalStats};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrushShape {
     Point,
@@ -225,6 +228,7 @@ pub enum ChatCommand {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ChatState {
     open: bool,
+    draft: String,
     history: Vec<ChatEntry>,
 }
 
@@ -247,6 +251,27 @@ impl ChatState {
         self.open
     }
 
+    #[must_use]
+    pub fn draft(&self) -> &str {
+        &self.draft
+    }
+
+    pub fn draft_mut(&mut self) -> &mut String {
+        &mut self.draft
+    }
+
+    pub fn push_text(&mut self, text: &str) {
+        self.draft.push_str(text);
+    }
+
+    pub fn backspace(&mut self) {
+        let _ = self.draft.pop();
+    }
+
+    pub fn clear_draft(&mut self) {
+        self.draft.clear();
+    }
+
     pub fn push(&mut self, entry: ChatEntry) {
         self.history.push(entry);
     }
@@ -254,6 +279,14 @@ impl ChatState {
     #[must_use]
     pub fn history(&self) -> &[ChatEntry] {
         &self.history
+    }
+
+    pub fn take_submission(&mut self) -> Option<ChatCommand> {
+        let command = self.parse_input(&self.draft);
+        if command.is_some() {
+            self.clear_draft();
+        }
+        command
     }
 
     pub fn parse_input(&self, input: &str) -> Option<ChatCommand> {
@@ -285,12 +318,102 @@ pub struct AchievementToastViewModel {
     pub description: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickbarSlotViewModel {
+    pub index: usize,
+    pub material: MaterialId,
+    pub count: u16,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetViewModel {
+    pub title: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurvivalHudViewModel {
+    pub health_label: String,
+    pub health_value: u16,
+    pub hunger_label: String,
+    pub hunger_value: u16,
+    pub oxygen_label: String,
+    pub oxygen_value: u16,
+    pub quickbar_label: String,
+    pub quickbar: Vec<QuickbarSlotViewModel>,
+    pub target: TargetViewModel,
+    pub chat_hint: String,
+    pub achievement_title: String,
+    pub toasts: Vec<AchievementToastViewModel>,
+}
+
 impl AchievementToastViewModel {
     #[must_use]
     pub fn from_definition(def: &AchievementDef) -> Self {
         Self {
             title: def.name.clone(),
             description: def.description.clone(),
+        }
+    }
+}
+
+impl TargetViewModel {
+    #[must_use]
+    pub fn from_target(target: Option<InteractionTarget>, strings: &HudStrings) -> Self {
+        let Some(target) = target else {
+            return Self {
+                title: strings.target.clone(),
+                description: strings.no_target.clone(),
+            };
+        };
+        Self {
+            title: strings.target.clone(),
+            description: format!(
+                "{} ({}, {}, {})",
+                target.material, target.hit.x, target.hit.y, target.hit.z
+            ),
+        }
+    }
+}
+
+impl SurvivalHudViewModel {
+    #[must_use]
+    pub fn from_session(
+        session: &InGameSession,
+        toasts: Vec<AchievementToastViewModel>,
+        localizer: &Localizer,
+    ) -> Self {
+        let hud = &localizer.strings().hud;
+        let SurvivalStats {
+            health,
+            hunger,
+            oxygen,
+        } = session.stats();
+        let quickbar = session
+            .quickbar()
+            .iter()
+            .enumerate()
+            .map(|(index, &material)| QuickbarSlotViewModel {
+                index,
+                material,
+                count: session.available_count(material),
+                selected: index == session.selected_slot(),
+            })
+            .collect();
+        Self {
+            health_label: hud.health.clone(),
+            health_value: health,
+            hunger_label: hud.hunger.clone(),
+            hunger_value: hunger,
+            oxygen_label: hud.oxygen.clone(),
+            oxygen_value: oxygen,
+            quickbar_label: hud.quickbar.clone(),
+            quickbar,
+            target: TargetViewModel::from_target(session.target(), hud),
+            chat_hint: hud.chat_hint.clone(),
+            achievement_title: hud.achievements.clone(),
+            toasts,
         }
     }
 }
@@ -409,6 +532,23 @@ mod tests {
         });
         assert!(state.is_open());
         assert_eq!(state.history().len(), 1);
+    }
+
+    #[test]
+    fn chat_draft_supports_edit_and_submit() {
+        let mut state = ChatState::new();
+        state.open();
+        state.push_text("hello");
+        state.backspace();
+        state.push_text("o");
+        assert_eq!(state.draft(), "hello");
+        assert_eq!(
+            state.take_submission(),
+            Some(ChatCommand::Say {
+                content: "hello".into(),
+            })
+        );
+        assert!(state.draft().is_empty());
     }
 
     #[test]

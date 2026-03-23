@@ -17,6 +17,21 @@ struct Params {
     overlay_max: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct InteractionProbe {
+    pub hit_x: i32,
+    pub hit_y: i32,
+    pub hit_z: i32,
+    pub place_x: i32,
+    pub place_y: i32,
+    pub place_z: i32,
+    pub face: u32,
+    pub material: u32,
+    pub has_hit: u32,
+    pub _padding: [u32; 3],
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FormatKind {
     Bgra8Srgb = 0,
@@ -52,6 +67,8 @@ pub struct ComputePresenter {
     bind_group_layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
     scene_words: wgpu::Buffer,
+    probe: wgpu::Buffer,
+    probe_readback: wgpu::Buffer,
     out: wgpu::Buffer,
     bytes_per_row: u32,
     width: u32,
@@ -134,6 +151,16 @@ impl ComputePresenter {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -179,12 +206,28 @@ impl ComputePresenter {
             mapped_at_creation: false,
         });
 
+        let probe_size = std::mem::size_of::<InteractionProbe>() as u64;
+        let probe = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("present interaction probe"),
+            size: probe_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let probe_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("present interaction probe readback"),
+            size: probe_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let mut presenter = Self {
             format_kind,
             pipeline,
             bind_group_layout,
             params,
             scene_words,
+            probe,
+            probe_readback,
             out,
             bytes_per_row,
             width,
@@ -249,9 +292,9 @@ impl ComputePresenter {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        scene_words: &[u64],
+        scene_words: &[u32],
     ) {
-        let size = std::cmp::max(scene_words.len(), 1) * std::mem::size_of::<u64>();
+        let size = std::cmp::max(scene_words.len(), 1) * std::mem::size_of::<u32>();
         if self.scene_words.size() != size as u64 {
             self.scene_words = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("present scene words"),
@@ -260,7 +303,7 @@ impl ComputePresenter {
                 mapped_at_creation: false,
             });
         }
-        let data: &[u64] = if scene_words.is_empty() {
+        let data: &[u32] = if scene_words.is_empty() {
             &[0]
         } else {
             scene_words
@@ -292,6 +335,10 @@ impl ComputePresenter {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: self.scene_words.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.probe.as_entire_binding(),
                 },
             ],
         });
@@ -333,19 +380,56 @@ impl ComputePresenter {
                 depth_or_array_layers: 1,
             },
         );
+        encoder.copy_buffer_to_buffer(
+            &self.probe,
+            0,
+            &self.probe_readback,
+            0,
+            std::mem::size_of::<InteractionProbe>() as u64,
+        );
 
         queue.submit(Some(encoder.finish()));
     }
 }
 
-impl GpuContext {
-    pub fn present_compute(&mut self, preset: u32) {
-        let Some(frame) = self.acquire_surface_frame() else {
-            return;
-        };
+impl ComputePresenter {
+    pub fn read_interaction_probe(&self, device: &wgpu::Device) -> Option<InteractionProbe> {
+        let slice = self.probe_readback.slice(..);
+        let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mapped_clone = mapped.clone();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            *mapped_clone.lock().expect("interaction probe callback lock poisoned") = Some(result);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let result = mapped
+            .lock()
+            .expect("interaction probe result lock poisoned")
+            .take()
+            .expect("interaction probe callback did not run");
+        result.expect("interaction probe readback failed");
+        let bytes = slice.get_mapped_range();
+        let probe = *bytemuck::from_bytes::<InteractionProbe>(&bytes);
+        drop(bytes);
+        self.probe_readback.unmap();
+        Some(probe)
+    }
+}
 
+impl GpuContext {
+    pub fn render_compute_to_surface(
+        &mut self,
+        frame: &wgpu::SurfaceTexture,
+        preset: u32,
+    ) -> Option<InteractionProbe> {
         self.presenter
-            .encode_and_present(&self.device, &self.queue, &frame, preset);
+            .encode_and_present(&self.device, &self.queue, frame, preset);
+        self.presenter.read_interaction_probe(&self.device)
+    }
+
+    pub fn present_compute(&mut self, preset: u32) -> Option<InteractionProbe> {
+        let frame = self.acquire_surface_frame()?;
+        let probe = self.render_compute_to_surface(&frame, preset);
         frame.present();
+        probe
     }
 }

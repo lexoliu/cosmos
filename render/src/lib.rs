@@ -24,6 +24,6 @@ pub use platform::{
     BufferUploadPath, DenoiserBackend, FrameInterpolationBackend, InferenceBackend,
     PlatformCapabilities, RayTracingBackend, UpscalerBackend,
 };
-pub use present::ComputePresenter;
+pub use present::{ComputePresenter, InteractionProbe};
 pub use quality::{DynamicResolutionController, QualityPreset, RenderScale};
 pub use s64::{S64, S64Builder};

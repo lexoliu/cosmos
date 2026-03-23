@@ -1,14 +1,19 @@
 use std::path::PathBuf;
 
 use clap::Parser;
+use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
 use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_core::item::ItemStack;
 use cosmos_core::material::MaterialRegistry;
+use cosmos_planet::{
+    GameWorld, PlanetDef, PlanetRegistry, gather_event_for_material, insert_stack,
+    place_voxel_for_player, remove_voxel_for_player, starter_inventory,
+};
 use cosmos_core::voxel::Voxel;
 use cosmos_net::{
     ChunkDataPacket, ClientPacket, PlayerId, PredictedInput, PredictedState, PredictionHistory,
     RoutedPacket, ScriptId, ServerPacket, SessionId, Tick,
 };
-use cosmos_planet::{GameWorld, PlanetDef, PlanetRegistry};
 use cosmos_script::{
     ComputeChip, GlobalScriptBudget, ProcessorId, ProcessorInstance, ScriptModule, ScriptRuntime,
     ScriptSource, ScriptValidator,
@@ -58,6 +63,8 @@ struct PlayerState {
     session: SessionId,
     position: WorldPos,
     connected: bool,
+    inventory: Vec<ItemStack>,
+    achievements: PlayerAchievements,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +82,7 @@ struct Server {
     world: GameWorld,
     active_planet: PlanetDef,
     materials: MaterialRegistry,
+    achievements: AchievementRegistry,
     clients: Vec<ConnectedClient>,
     players: Vec<PlayerState>,
     prediction: PredictionHistory,
@@ -97,6 +105,11 @@ impl Server {
             "/../assets/materials.toml"
         )))
         .expect("failed to parse assets/materials.toml");
+        let achievements = AchievementRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/achievements.toml"
+        )))
+        .expect("failed to parse assets/achievements.toml");
         let active_planet = planets
             .get_by_name("start")
             .expect("missing start planet definition")
@@ -111,6 +124,7 @@ impl Server {
             world,
             active_planet,
             materials,
+            achievements,
             clients: Vec::new(),
             players: Vec::new(),
             prediction: PredictionHistory::new(),
@@ -154,6 +168,8 @@ impl Server {
             session,
             position: spawn,
             connected: true,
+            inventory: starter_inventory(&self.materials, &self.active_planet),
+            achievements: PlayerAchievements::new(),
         });
         let mut outgoing = vec![ServerPacket::welcome(self.config.protocol).into_routed()];
         if protocol != self.config.protocol {
@@ -298,22 +314,30 @@ impl Server {
         material: u16,
     ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = self.player_for_session(session).player;
-        let _ = self.world.set_voxel_lazy(
-            pos,
-            Voxel {
-                material,
-                temperature: self.materials[material].melting_point.max(293.0) as u16,
-                ..Voxel::VACUUM
-            },
-        );
-        vec![
-            ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material }).into_routed(),
+        let placed = place_voxel_for_player(&mut self.world, &self.materials, pos, material);
+        let mut outgoing = vec![ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material }).into_routed()];
+        if placed {
+            let unlocked = {
+                let registry = self.achievements.clone();
+                self.player_mut(player)
+                    .achievements
+                    .apply_event("build_shelter", 1, &registry)
+            };
+            for achievement in unlocked {
+                outgoing.push(ServerPacket::AchievementUnlock {
+                    achievement_id: achievement.as_str().to_owned(),
+                }
+                .into_routed());
+            }
+        }
+        outgoing.push(
             ServerPacket::EntityUpdate {
                 player,
                 position: player_position_wire(self.player_for_session(session).position),
             }
             .into_routed(),
-        ]
+        );
+        outgoing
     }
 
     fn handle_remove_voxel(
@@ -322,15 +346,38 @@ impl Server {
         pos: WorldPos,
     ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = self.player_for_session(session).player;
-        let _ = self.world.set_voxel_lazy(pos, Voxel::VACUUM);
-        vec![
+        let Some(material) = remove_voxel_for_player(&mut self.world, pos) else {
+            return Vec::new();
+        };
+        let mut outgoing = vec![
             ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material: 0 }).into_routed(),
+        ];
+        {
+            let player_state = self.player_mut(player);
+            insert_stack(&mut player_state.inventory, ItemStack { material, count: 1 });
+        }
+        if let Some(event) = gather_event_for_material(&self.materials, material) {
+            let unlocked = {
+                let registry = self.achievements.clone();
+                self.player_mut(player)
+                    .achievements
+                    .apply_event(event, 1, &registry)
+            };
+            for achievement in unlocked {
+                outgoing.push(ServerPacket::AchievementUnlock {
+                    achievement_id: achievement.as_str().to_owned(),
+                }
+                .into_routed());
+            }
+        }
+        outgoing.push(
             ServerPacket::EntityUpdate {
                 player,
                 position: player_position_wire(self.player_for_session(session).position),
             }
             .into_routed(),
-        ]
+        );
+        outgoing
     }
 
     fn handle_script_save(

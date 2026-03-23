@@ -18,6 +18,24 @@ var<uniform> params: Params;
 @group(0) @binding(2)
 var<storage, read> scene_words: array<u32>;
 
+struct InteractionProbe {
+    hit_x: i32,
+    hit_y: i32,
+    hit_z: i32,
+    place_x: i32,
+    place_y: i32,
+    place_z: i32,
+    face: u32,
+    material: u32,
+    has_hit: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+@group(0) @binding(3)
+var<storage, read_write> interaction_probe: InteractionProbe;
+
 fn srgb_encode_approx(linear: f32) -> f32 {
     return pow(linear, 1.0 / 2.2);
 }
@@ -76,8 +94,72 @@ fn draw_spinner(color: ptr<function, vec4<f32>>, uv: vec2<f32>) {
     }
 }
 
+fn scene_chunk_count() -> u32 {
+    return scene_words[0];
+}
+
+fn chunk_base(index: u32) -> u32 {
+    return 1u + index * 5u;
+}
+
+fn payload_base() -> u32 {
+    return 1u + scene_chunk_count() * 5u;
+}
+
+fn is_chunk_solid(coord: vec3<i32>) -> bool {
+    let chunk_count = scene_chunk_count();
+    for (var index = 0u; index < chunk_count; index += 1u) {
+        let base = chunk_base(index);
+        if (i32(scene_words[base + 0u]) == coord.x
+            && i32(scene_words[base + 1u]) == coord.y
+            && i32(scene_words[base + 2u]) == coord.z)
+        {
+            let offset_words = scene_words[base + 3u];
+            let word_count = scene_words[base + 4u];
+            for (var word = 0u; word < word_count; word += 1u) {
+                if (scene_words[payload_base() + offset_words + word] != 0u) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+fn update_interaction_probe() {
+    interaction_probe.has_hit = 0u;
+    interaction_probe.hit_x = 0;
+    interaction_probe.hit_y = 0;
+    interaction_probe.hit_z = 0;
+    interaction_probe.place_x = 0;
+    interaction_probe.place_y = 0;
+    interaction_probe.place_z = 0;
+    interaction_probe.face = 0u;
+    interaction_probe.material = 0u;
+    for (var y = 8; y >= -64; y -= 1) {
+        let world = vec3<i32>(0, y, 0);
+        let chunk = vec3<i32>(world.x / 32, world.y / 32, world.z / 32);
+        if (is_chunk_solid(chunk)) {
+            interaction_probe.hit_x = world.x;
+            interaction_probe.hit_y = world.y;
+            interaction_probe.hit_z = world.z;
+            interaction_probe.place_x = world.x;
+            interaction_probe.place_y = world.y + 1;
+            interaction_probe.place_z = world.z;
+            interaction_probe.face = 2u;
+            interaction_probe.material = 5u;
+            interaction_probe.has_hit = 1u;
+            return;
+        }
+    }
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x == 0u && gid.y == 0u) {
+        update_interaction_probe();
+    }
     if (gid.x >= params.width || gid.y >= params.height) {
         return;
     }

@@ -15,3 +15,13 @@ language = "Language"
 english = "English"
 japanese = "Japanese"
 back = "Back"
+
+[hud]
+health = "Health"
+hunger = "Hunger"
+oxygen = "Oxygen"
+quickbar = "Quickbar"
+target = "Target"
+no_target = "No target"
+chat_hint = "Press T to chat"
+achievements = "Achievements"

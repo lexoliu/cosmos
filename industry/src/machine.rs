@@ -2,7 +2,7 @@ use smallvec::SmallVec;
 
 use cosmos_core::recipe::{RecipeDef, RecipeId, RecipeRegistry};
 
-use crate::logistics::ItemStack;
+use cosmos_core::item::ItemStack;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MachineStatus {

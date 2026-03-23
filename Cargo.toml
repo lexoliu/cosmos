@@ -99,3 +99,20 @@ rustc-hash.workspace = true
 [dev-dependencies]
 cosmos-test-harness = { path = "test-harness" }
 smallvec.workspace = true
+
+[workspace.lints]
+rust.missing_docs = "warn"
+rust.missing_debug_implementations = "warn"
+clippy.all = "warn"
+clippy.style = "warn"
+clippy.correctness = "warn"
+clippy.complexity = "warn"
+clippy.suspicious = "warn"
+clippy.perf = "warn"
+clippy.pedantic = "warn"
+clippy.nursery = "warn"
+clippy.cargo = "warn"
+clippy.multiple_crate_versions =  { level = "allow", priority = 1 }
+
+[lints]
+workspace = true

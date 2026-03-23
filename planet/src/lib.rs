@@ -11,6 +11,6 @@ pub use gameplay::{
     remove_voxel_for_player, starter_inventory, starter_quickbar,
 };
 pub use generator::{generate_chunk, generate_chunks};
-pub use planet::{NoiseParams, PlanetDef, PlanetRegistry};
+pub use planet::{CaveParams, NoiseParams, PlanetDef, PlanetKind, PlanetRegistry};
 pub use vegetation::VegetationRegistry;
 pub use world::GameWorld;

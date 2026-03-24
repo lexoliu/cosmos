@@ -1344,6 +1344,28 @@ mod tests {
         }
     }
 
+    fn assert_python_load_error(source: &str, expected_fragment: &str) {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 9, y: 0, z: 0 };
+        let error = runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(22),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(pos, ScriptLanguage::Python, source),
+                    script_module_python(pos),
+                ),
+            )
+            .expect_err("python source should be rejected during load");
+        assert!(
+            error.to_string().contains(expected_fragment),
+            "unexpected error: {error:?}"
+        );
+    }
+
     #[test]
     fn processor_instance_inherits_chip_quota() {
         let pos = WorldPos { x: 0, y: 0, z: 0 };
@@ -1601,5 +1623,62 @@ mod tests {
         );
         assert!(matches!(results[0], ScriptTickResult::Trap(_)));
         assert!(!runtime.is_running(ProcessorId(21)));
+    }
+
+    #[test]
+    fn python_import_os_is_rejected_during_load() {
+        assert_python_load_error(
+            "import os\n\ndef tick():\n    return 0\n",
+            "No module named 'os'",
+        );
+    }
+
+    #[test]
+    fn python_import_socket_is_rejected_during_load() {
+        assert_python_load_error(
+            "import socket\n\ndef tick():\n    return 0\n",
+            "No module named 'socket'",
+        );
+    }
+
+    #[test]
+    fn python_builder_range_violation_traps_and_stops_processor() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 10, y: 0, z: 0 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(23),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    builder.place(99, 0, 0, 1)\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(23)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(23),
+                ScriptTickContext {
+                    tick: 1,
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Trap(error) = &results[0] else {
+            panic!("python builder range violation should trap: {:?}", results[0]);
+        };
+        assert!(error.error.contains("builder.place offset 99 exceeds allowed range 8"));
+        assert!(!runtime.is_running(ProcessorId(23)));
     }
 }

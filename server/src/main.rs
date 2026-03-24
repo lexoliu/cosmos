@@ -2513,8 +2513,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn running_scripts_restore_as_active_after_restart() {
+    fn assert_running_script_restores_after_restart(
+        script_id: ScriptId,
+        editor_buffer: &str,
+        program: ScriptProgram,
+        expect_compiled_cache: bool,
+        expected_output: &str,
+        expected_material: u16,
+    ) {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("server.redb");
         let mut server = Server::with_config(&path, ServerConfig::new(1));
@@ -2530,24 +2536,13 @@ mod tests {
             y: processor_pos.y,
             z: processor_pos.z,
         };
-        let module_body = r#"
-            (import "cosmos:processor/builder" "place" (func $builder_place (param i32 i32 i32 i32)))
-            (func (export "cosmos:processor/guest#tick")
-                i32.const 1
-                i32.const 0
-                i32.const 0
-                i32.const 6
-                call $builder_place)
-        "#;
         let _ = server.handle_client_packet(
             SessionId(4),
             ClientPacket::ScriptSave {
-                id: ScriptId(77),
+                id: script_id,
                 pos: processor_pos,
-                editor_buffer: format!("(module {module_body})"),
-                program: ScriptProgram::Wasm(WasmComponent {
-                    component_bytes: tick_wasm(module_body),
-                }),
+                editor_buffer: editor_buffer.into(),
+                program,
             },
         );
         let _ = server
@@ -2556,7 +2551,10 @@ mod tests {
         let persisted_scripts = server.storage.load_scripts().expect("load persisted scripts");
         assert_eq!(persisted_scripts.len(), 1);
         assert_eq!(persisted_scripts[0].1.pos, processor_pos);
-        assert!(persisted_scripts[0].1.compiled_cache.is_some());
+        assert_eq!(
+            persisted_scripts[0].1.compiled_cache.is_some(),
+            expect_compiled_cache
+        );
         assert!(persisted_scripts[0].1.running);
         drop(server);
 
@@ -2565,17 +2563,68 @@ mod tests {
             .script_runtime
             .get_by_pos(processor_pos)
             .expect("restored processor");
-        assert_eq!(processor.id, ProcessorId(77));
+        assert_eq!(processor.id, ProcessorId(script_id.0));
         assert!(server.script_runtime.is_running(processor.id));
         let tick_packets = server.tick_n(1);
         assert!(tick_packets.iter().any(|packet| {
             matches!(
-                packet.packet,
-                ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material: 6 })
-                    if pos == target_pos
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == expected_output
             )
         }));
-        assert_eq!(server.world.get_voxel_lazy(target_pos).material, 6);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material })
+                    if *pos == target_pos && *material == expected_material
+            )
+        }));
+        assert_eq!(server.world.get_voxel_lazy(target_pos).material, expected_material);
+    }
+
+    #[test]
+    fn running_python_scripts_restore_as_active_after_restart() {
+        let source = "def tick():\n    builder.place(1, 0, 0, 4)\n    display.print('python-restart-ok')\n";
+        assert_running_script_restores_after_restart(
+            ScriptId(77),
+            source,
+            ScriptProgram::Python(PythonSource {
+                source_text: source.into(),
+            }),
+            false,
+            "python-restart-ok",
+            4,
+        );
+    }
+
+    #[test]
+    fn running_wasm_scripts_restore_as_active_after_restart() {
+        let module_body = concat!(
+            "(import \"cosmos:processor/builder\" \"place\" (func $builder_place (param i32 i32 i32 i32)))\n",
+            "(import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "(memory (export \"memory\") 1)\n",
+            "(data (i32.const 0) \"wasm-restart-ok\")\n",
+            "(func (export \"cosmos:processor/guest#tick\")\n",
+            "    i32.const 1\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    i32.const 6\n",
+            "    call $builder_place\n",
+            "    i32.const 0\n",
+            "    i32.const 15\n",
+            "    call $display_print)\n",
+        );
+        assert_running_script_restores_after_restart(
+            ScriptId(78),
+            &format!("(module {module_body})"),
+            ScriptProgram::Wasm(WasmComponent {
+                component_bytes: tick_wasm(module_body),
+            }),
+            true,
+            "wasm-restart-ok",
+            6,
+        );
     }
 
     #[test]

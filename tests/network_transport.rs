@@ -2,7 +2,7 @@ use cosmos_core::actor::ActorPose;
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::creature::{BodyVariation, DropEntry};
 use cosmos_core::direction::Direction;
-use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram};
+use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram, WasmComponent};
 use cosmos_net::{
     ChunkDataPacket, ClientPacket, CreatureDeath, CreatureSpawn, CreatureUpdate, ScriptData,
     ServerFrame, ServerPacket, SessionId, StreamChannel, StreamRoute, Tick,
@@ -164,4 +164,55 @@ fn server_frames_coalesce_packets_by_channel_and_round_trip() {
     assert_eq!(routed[0].route.channel, StreamChannel::Chat);
     assert_eq!(routed[1].route.channel, StreamChannel::VoxelOps);
     assert_eq!(routed[2].route.channel, StreamChannel::EntityState);
+}
+
+#[test]
+fn script_packets_round_trip_split_python_and_wasm_programs() {
+    let python_source = "def tick():\n    return 0\n";
+    let python_save = ClientPacket::ScriptSave {
+        id: cosmos_net::ScriptId(17),
+        pos: WorldPos { x: 3, y: 4, z: 5 },
+        editor_buffer: python_source.into(),
+        program: ScriptProgram::Python(PythonSource {
+            source_text: python_source.into(),
+        }),
+    };
+    assert_eq!(python_save.route().channel, StreamChannel::Scripts);
+    let python_round_trip =
+        ClientPacket::decode(&python_save.encode()).expect("decode python script save");
+    assert!(matches!(
+        python_round_trip,
+        ClientPacket::ScriptSave {
+            editor_buffer,
+            program: ScriptProgram::Python(PythonSource { source_text }),
+            ..
+        } if editor_buffer == python_source && source_text == python_source
+    ));
+
+    let wasm_editor = "(component)";
+    let wasm_component = vec![0x00, 0x61, 0x73, 0x6d, 0x01];
+    let wasm_data = ServerPacket::ScriptData {
+        script: ScriptData {
+            pos: WorldPos { x: 6, y: 7, z: 8 },
+            chip: ComputeChip::CryoCompute,
+            running: true,
+            editor_buffer: wasm_editor.into(),
+            program: ScriptProgram::Wasm(WasmComponent {
+                component_bytes: wasm_component.clone(),
+            }),
+        },
+    };
+    assert_eq!(wasm_data.route().channel, StreamChannel::Scripts);
+    let wasm_round_trip =
+        ServerPacket::decode(&wasm_data.encode()).expect("decode wasm script data");
+    assert!(matches!(
+        wasm_round_trip,
+        ServerPacket::ScriptData {
+            script: ScriptData {
+                editor_buffer,
+                program: ScriptProgram::Wasm(WasmComponent { component_bytes }),
+                ..
+            }
+        } if editor_buffer == wasm_editor && component_bytes == wasm_component
+    ));
 }

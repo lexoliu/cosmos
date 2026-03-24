@@ -2399,6 +2399,83 @@ mod tests {
     }
 
     #[test]
+    fn python_script_reads_processor_self_id_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(17), ClientPacket::hello(SessionId(17), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let source = "def tick():\n    display.print(str(system.self_id()))\n";
+        let _ = server.handle_client_packet(
+            SessionId(17),
+            ClientPacket::ScriptSave {
+                id: ScriptId(54),
+                pos: processor_pos,
+                editor_buffer: source.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source.into(),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(17),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "54"
+            )
+        }));
+    }
+
+    #[test]
+    fn python_script_reads_processor_gps_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(18), ClientPacket::hello(SessionId(18), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x + 2,
+            y: spawn.y - 1,
+            z: spawn.z + 3,
+        };
+        let source = "def tick():\n    x, y, z = sensor.gps()\n    display.print(f'{x},{y},{z}')\n";
+        let _ = server.handle_client_packet(
+            SessionId(18),
+            ClientPacket::ScriptSave {
+                id: ScriptId(55),
+                pos: processor_pos,
+                editor_buffer: source.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source.into(),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(18),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        let expected = format!("{},{},{}", processor_pos.x, processor_pos.y, processor_pos.z);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == &expected
+            )
+        }));
+    }
+
+    #[test]
     fn running_script_moves_robot_and_tracks_progress() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));

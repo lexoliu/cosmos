@@ -480,6 +480,42 @@ impl processor_component::cosmos::processor::system::Host for WasmStoreData {
 }
 
 impl processor_component::cosmos::processor::sensor::Host for WasmStoreData {
+    fn creatures(
+        &mut self,
+        range: i64,
+    ) -> wasmtime::Result<Vec<processor_component::cosmos::processor::sensor::CreatureSample>> {
+        self.host
+            .sensor_creatures(range)
+            .map(|samples| {
+                samples
+                    .into_iter()
+                    .map(|sample| processor_component::cosmos::processor::sensor::CreatureSample {
+                        id: sample.id,
+                        species_name: sample.species_name,
+                        pos: (sample.pos.x, sample.pos.y, sample.pos.z),
+                        health: sample.health_percent,
+                    })
+                    .collect()
+            })
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn creature_type(&mut self, id: u64) -> wasmtime::Result<String> {
+        let id = i64::try_from(id)
+            .map_err(|_| wasmtime::Error::msg("sensor.creature-type id overflowed i64"))?;
+        self.host
+            .sensor_creature_type(id)
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn creature_health(&mut self, id: u64) -> wasmtime::Result<i32> {
+        let id = i64::try_from(id)
+            .map_err(|_| wasmtime::Error::msg("sensor.creature-health id overflowed i64"))?;
+        self.host
+            .sensor_creature_health(id)
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
     fn gps(&mut self) -> wasmtime::Result<(i64, i64, i64)> {
         self.host
             .sensor_gps()
@@ -2780,6 +2816,69 @@ mod tests {
             output.effects,
             vec![ScriptEffect::TargetCreature { id: 5 }]
         );
+    }
+
+    #[test]
+    fn wasm_runtime_exposes_creature_health() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 22, y: 2, z: 1 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(53),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(pos, ScriptLanguage::Wasm, "sensor.creature_health"),
+                    script_module_wasm(
+                        pos,
+                        concat!(
+                            "(module\n",
+                            "  (import \"cosmos:processor/sensor\" \"creature-health\" (func $creature_health (param i64) (result i32)))\n",
+                            "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+                            "  (memory (export \"memory\") 1)\n",
+                            "  (data (i32.const 0) \"91\")\n",
+                            "  (func (export \"cosmos:processor/guest#tick\")\n",
+                            "    i64.const 7\n",
+                            "    call $creature_health\n",
+                            "    i32.const 91\n",
+                            "    i32.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    i32.const 0\n",
+                            "    i32.const 2\n",
+                            "    call $display_print)\n",
+                            ")",
+                        ),
+                    ),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(53)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(53),
+                ScriptTickContext {
+                    creature_samples: vec![CreatureSensorSample {
+                        id: 7,
+                        species_name: "wolf".to_owned(),
+                        pos: WorldPos { x: 23, y: 2, z: 1 },
+                        health_percent: 91,
+                        hostile: true,
+                    }],
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("wasm creature health should succeed: {:?}", results[0]);
+        };
+        assert_eq!(output.effects, vec![ScriptEffect::Print("91".to_owned())]);
     }
 
     #[test]

@@ -6,6 +6,16 @@ interface system {
 }
 
 interface sensor {
+    record creature-sample {
+        id: u64,
+        species-name: string,
+        pos: tuple<s64, s64, s64>,
+        health: s32,
+    }
+
+    creatures: func(range: s64) -> list<creature-sample>;
+    creature-type: func(id: u64) -> string;
+    creature-health: func(id: u64) -> s32;
     gps: func() -> tuple<s64, s64, s64>;
     temperature: func() -> s32;
     voxel: func(dx: s16, dy: s16, dz: s16) -> u16;

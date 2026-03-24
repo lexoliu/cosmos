@@ -2144,7 +2144,7 @@ mod tests {
         write_message_bytes,
     };
     use cosmos_core::coord::{ChunkCoord, WorldPos};
-    use cosmos_core::script::{ScriptProgram, WasmComponent};
+    use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
     use cosmos_core::voxel::Voxel;
     use cosmos_net::{
         ChunkDataPacket, ChunkSnapshotField, ClientEndpoint, ClientPacket, PacketKind,
@@ -2267,6 +2267,86 @@ mod tests {
         assert!(matches!(packets[1].packet, ServerPacket::ScriptData { .. }));
         assert_eq!(packets[0].route.channel, StreamChannel::Scripts);
         assert_eq!(packets[1].route.channel, StreamChannel::Scripts);
+    }
+
+    #[test]
+    fn python_script_runs_end_to_end_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(12), ClientPacket::hello(SessionId(12), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y + 2,
+            z: spawn.z,
+        };
+        let target = WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        assert_eq!(server.world.get_voxel_lazy(target).material, 0);
+
+        let source = "def tick():\n    builder.place(1, 0, 0, 4)\n    display.print('python-ok')\n";
+        let save_packets = server.handle_client_packet(
+            SessionId(12),
+            ClientPacket::ScriptSave {
+                id: ScriptId(52),
+                pos: processor_pos,
+                editor_buffer: source.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source.into(),
+                }),
+            },
+        );
+        assert!(matches!(
+            save_packets[0].packet,
+            ServerPacket::ScriptSaved { .. }
+        ));
+        let ServerPacket::ScriptData { script } = &save_packets[1].packet else {
+            panic!("expected script data packet: {:?}", save_packets[1].packet);
+        };
+        assert_eq!(script.pos, processor_pos);
+        assert_eq!(script.editor_buffer, source);
+        assert!(matches!(
+            &script.program,
+            ScriptProgram::Python(PythonSource { source_text }) if source_text == source
+        ));
+
+        let persisted_scripts = server.storage.load_scripts().expect("load persisted scripts");
+        assert_eq!(persisted_scripts.len(), 1);
+        assert_eq!(persisted_scripts[0].1.pos, processor_pos);
+        assert!(persisted_scripts[0].1.compiled_cache.is_none());
+        assert!(matches!(
+            &persisted_scripts[0].1.program,
+            ScriptProgram::Python(PythonSource { source_text }) if source_text == source
+        ));
+
+        let run_packets = server.handle_client_packet(
+            SessionId(12),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+        assert!(matches!(
+            run_packets[0].packet,
+            ServerPacket::ScriptOutput { .. }
+        ));
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "python-ok"
+            )
+        }));
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material })
+                    if *pos == target && *material == 4
+            )
+        }));
+        assert_eq!(server.world.get_voxel_lazy(target).material, 4);
     }
 
     #[test]

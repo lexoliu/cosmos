@@ -192,6 +192,24 @@ impl StorageDatabase {
         }
         Ok(creatures)
     }
+
+    pub fn load_chat_history(&self, limit: usize) -> anyhow::Result<Vec<ChatRecord>> {
+        let read = self.db.begin_read().context("begin chat read")?;
+        let table = read
+            .open_table(CHAT_TABLE)
+            .context("open chat table for read")?;
+        let mut history = Vec::new();
+        for entry in table.iter().context("iterate chat table")? {
+            let (_, value) = entry.context("read chat entry")?;
+            history
+                .push(bitcode::decode::<ChatRecord>(value.value()).context("decode chat record")?);
+        }
+        if history.len() > limit {
+            let drain = history.len() - limit;
+            history.drain(0..drain);
+        }
+        Ok(history)
+    }
 }
 
 impl StorageWorker {
@@ -369,5 +387,28 @@ mod tests {
         let loaded = db.load_creatures().expect("load creatures");
 
         assert_eq!(loaded, creatures);
+    }
+
+    #[test]
+    fn database_loads_recent_chat_history_in_order() {
+        let dir = tempdir().expect("tempdir");
+        let db = StorageDatabase::open(dir.path().join("storage.redb")).expect("open db");
+        for index in 0..3_u64 {
+            db.append_chat(
+                index,
+                &ChatRecord {
+                    timestamp_millis: index,
+                    sender: format!("player-{index}"),
+                    content: format!("message-{index}"),
+                },
+            )
+            .expect("append chat");
+        }
+
+        let history = db.load_chat_history(2).expect("load chat history");
+
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].content, "message-1");
+        assert_eq!(history[1].content, "message-2");
     }
 }

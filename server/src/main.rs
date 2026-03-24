@@ -233,6 +233,15 @@ impl Server {
                 .into_routed(),
             );
         }
+        outgoing.extend(
+            self.storage
+                .load_chat_history(32)
+                .expect("load persisted chat history")
+                .into_iter()
+                .map(|record| {
+                    ServerPacket::chat_broadcast(record.sender, record.content).into_routed()
+                }),
+        );
         outgoing.push(ServerPacket::PlayerJoined { player }.into_routed());
         outgoing.push(
             ServerPacket::EntityUpdate {
@@ -275,9 +284,7 @@ impl Server {
                 self.handle_place_voxel(session, pos, material)
             }
             ClientPacket::RemoveVoxel { pos } => self.handle_remove_voxel(session, pos),
-            ClientPacket::ChatSend { content } => {
-                vec![ServerPacket::chat_broadcast(player_name(session), content).into_routed()]
-            }
+            ClientPacket::ChatSend { content } => self.handle_chat_send(session, content),
             ClientPacket::ScriptSave {
                 id,
                 pos,
@@ -506,6 +513,25 @@ impl Server {
                 .into_routed(),
             ],
         }
+    }
+
+    fn handle_chat_send(
+        &mut self,
+        session: SessionId,
+        content: String,
+    ) -> Vec<RoutedPacket<ServerPacket>> {
+        let sender = player_name(session);
+        self.storage
+            .append_chat(
+                self.tick.0 * SERVER_TICK_MILLIS,
+                &cosmos_storage::ChatRecord {
+                    timestamp_millis: self.tick.0 * SERVER_TICK_MILLIS,
+                    sender: sender.clone(),
+                    content: content.clone(),
+                },
+            )
+            .expect("persist chat record");
+        vec![ServerPacket::chat_broadcast(sender, content).into_routed()]
     }
 
     fn tick_n(&mut self, ticks: u64) -> Vec<RoutedPacket<ServerPacket>> {
@@ -1353,5 +1379,31 @@ mod tests {
         let packets = server.disconnect(SessionId(3));
         assert!(matches!(packets[0].packet, ServerPacket::PlayerLeft { .. }));
         assert!(!server.players[0].connected);
+    }
+
+    #[test]
+    fn chat_messages_persist_and_replay_to_new_connections() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("server.redb");
+        let mut server = Server::with_config(&path, ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(21), ClientPacket::hello(SessionId(21), 1));
+        let sent = server.handle_client_packet(
+            SessionId(21),
+            ClientPacket::ChatSend {
+                content: "hello fauna".into(),
+            },
+        );
+        assert!(matches!(sent[0].packet, ServerPacket::ChatBroadcast { .. }));
+        drop(server);
+
+        let mut server2 = Server::with_config(&path, ServerConfig::new(1));
+        let hello =
+            server2.handle_client_packet(SessionId(22), ClientPacket::hello(SessionId(22), 1));
+
+        assert!(hello.iter().any(|packet| matches!(
+            &packet.packet,
+            ServerPacket::ChatBroadcast { sender_name, content }
+                if sender_name == "player-21" && content == "hello fauna"
+        )));
     }
 }

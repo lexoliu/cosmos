@@ -250,6 +250,11 @@ impl HostBridgeState {
             .ok_or_else(|| anyhow!("sensor.voxel missing sampled offset {offset:?}"))
     }
 
+    fn sensor_gps(&self) -> anyhow::Result<(i64, i64, i64)> {
+        let pos = self.processor_pos();
+        Ok((pos.x, pos.y, pos.z))
+    }
+
     fn builder_place(&mut self, dx: i32, dy: i32, dz: i32, material: i32) -> anyhow::Result<()> {
         let offset = validated_offset(dx, dy, dz, SCRIPT_ACTION_RANGE, "builder.place")?;
         let material = u16::try_from(material)
@@ -383,6 +388,12 @@ impl processor_component::cosmos::processor::system::Host for WasmStoreData {
 }
 
 impl processor_component::cosmos::processor::sensor::Host for WasmStoreData {
+    fn gps(&mut self) -> wasmtime::Result<(i64, i64, i64)> {
+        self.host
+            .sensor_gps()
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
     fn voxel(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<u16> {
         self.host
             .sensor_voxel(i32::from(dx), i32::from(dy), i32::from(dz))
@@ -1093,19 +1104,37 @@ fn install_python_host_api(
         vm,
         scope,
         "sensor",
-        [(
-            "voxel",
-            vm.new_function("voxel", {
-                let host = Rc::clone(&host);
-                move |dx: i32, dy: i32, dz: i32, vm: &PythonVm| -> rustpython_vm::PyResult<i32> {
-                    host.borrow()
-                        .sensor_voxel(dx, dy, dz)
-                        .map(i32::from)
-                        .map_err(|error| vm.new_runtime_error(error.to_string()))
-                }
-            })
-            .into(),
-        )],
+        [
+            (
+                "gps",
+                vm.new_function("gps", {
+                    let host = Rc::clone(&host);
+                    move |vm: &PythonVm| -> rustpython_vm::PyResult<(i64, i64, i64)> {
+                        host.borrow()
+                            .sensor_gps()
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "voxel",
+                vm.new_function("voxel", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<i32> {
+                        host.borrow()
+                            .sensor_voxel(dx, dy, dz)
+                            .map(i32::from)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+        ],
     )?;
     install_python_module(
         vm,
@@ -1930,6 +1959,125 @@ mod tests {
             panic!("wasm processor self_id should succeed: {:?}", results[0]);
         };
         assert_eq!(output.effects, vec![ScriptEffect::Print("42".to_owned())]);
+    }
+
+    #[test]
+    fn python_runtime_exposes_sensor_gps() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: -9, y: 3, z: 17 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(43),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    x, y, z = sensor.gps()\n    display.print(f'{x},{y},{z}')\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(43)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(43),
+                ScriptTickContext {
+                    tick: 12,
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("python processor gps should succeed: {:?}", results[0]);
+        };
+        assert_eq!(
+            output.effects,
+            vec![ScriptEffect::Print("-9,3,17".to_owned())]
+        );
+    }
+
+    #[test]
+    fn wasm_runtime_exposes_sensor_gps() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: -9, y: 3, z: 17 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(44),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(pos, ScriptLanguage::Wasm, "sensor.gps"),
+                    script_module_wasm(
+                        pos,
+                        concat!(
+                            "(module\n",
+                            "  (import \"cosmos:processor/sensor\" \"gps\" (func $gps (param i32)))\n",
+                            "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+                            "  (memory (export \"memory\") 1)\n",
+                            "  (data (i32.const 0) \"-9,3,17\")\n",
+                            "  (func (export \"cosmos:processor/guest#tick\")\n",
+                            "    i32.const 16\n",
+                            "    call $gps\n",
+                            "    i32.const 16\n",
+                            "    i64.load\n",
+                            "    i64.const -9\n",
+                            "    i64.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    i32.const 24\n",
+                            "    i64.load\n",
+                            "    i64.const 3\n",
+                            "    i64.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    i32.const 32\n",
+                            "    i64.load\n",
+                            "    i64.const 17\n",
+                            "    i64.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    i32.const 0\n",
+                            "    i32.const 7\n",
+                            "    call $display_print)\n",
+                            ")",
+                        ),
+                    ),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(44)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(44),
+                ScriptTickContext {
+                    tick: 12,
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("wasm processor gps should succeed: {:?}", results[0]);
+        };
+        assert_eq!(
+            output.effects,
+            vec![ScriptEffect::Print("-9,3,17".to_owned())]
+        );
     }
 
     #[test]

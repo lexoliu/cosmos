@@ -6,6 +6,7 @@ interface system {
 }
 
 interface sensor {
+    gps: func() -> tuple<s64, s64, s64>;
     voxel: func(dx: s16, dy: s16, dz: s16) -> u16;
 }
 

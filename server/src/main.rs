@@ -1381,6 +1381,7 @@ impl Server {
         }
         ScriptTickContext {
             tick: self.tick.0,
+            processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
             sensed_voxels,
             signal_values,
             ..ScriptTickContext::default()
@@ -2348,6 +2349,53 @@ mod tests {
             )
         }));
         assert_eq!(server.world.get_voxel_lazy(target).material, 4);
+    }
+
+    #[test]
+    fn python_script_reads_processor_temperature_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(16), ClientPacket::hello(SessionId(16), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let _ = server.world.set_voxel_lazy(
+            processor_pos,
+            Voxel {
+                material: 1,
+                temperature: 333,
+                ..Voxel::VACUUM
+            },
+        );
+
+        let source = "def tick():\n    display.print(str(sensor.temperature()))\n";
+        let _ = server.handle_client_packet(
+            SessionId(16),
+            ClientPacket::ScriptSave {
+                id: ScriptId(53),
+                pos: processor_pos,
+                editor_buffer: source.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source.into(),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(16),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "333"
+            )
+        }));
     }
 
     #[test]

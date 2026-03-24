@@ -135,6 +135,7 @@ pub struct SignalSampleKey {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScriptTickContext {
     pub tick: u64,
+    pub processor_temperature_kelvin: i32,
     pub sensed_voxels: FxHashMap<CellOffset, MaterialId>,
     pub signal_values: FxHashMap<SignalSampleKey, SignalStrength>,
     pub machine_status_codes: FxHashMap<CellOffset, i32>,
@@ -169,6 +170,7 @@ struct HostBridgeState {
     processor_id: Option<ProcessorId>,
     processor_pos: Option<WorldPos>,
     tick: u64,
+    processor_temperature_kelvin: i32,
     sensed_voxels: FxHashMap<CellOffset, MaterialId>,
     signal_values: FxHashMap<SignalSampleKey, SignalStrength>,
     machine_status_codes: FxHashMap<CellOffset, i32>,
@@ -186,6 +188,7 @@ impl HostBridgeState {
             processor_id: Some(instance.id),
             processor_pos: Some(instance.pos),
             tick: 0,
+            processor_temperature_kelvin: 293,
             sensed_voxels: FxHashMap::default(),
             signal_values: FxHashMap::default(),
             machine_status_codes: FxHashMap::default(),
@@ -199,6 +202,7 @@ impl HostBridgeState {
 
     fn prepare_tick(&mut self, context: &ScriptTickContext) {
         self.tick = context.tick;
+        self.processor_temperature_kelvin = context.processor_temperature_kelvin;
         self.sensed_voxels = context.sensed_voxels.clone();
         self.signal_values = context.signal_values.clone();
         self.machine_status_codes = context.machine_status_codes.clone();
@@ -253,6 +257,10 @@ impl HostBridgeState {
     fn sensor_gps(&self) -> anyhow::Result<(i64, i64, i64)> {
         let pos = self.processor_pos();
         Ok((pos.x, pos.y, pos.z))
+    }
+
+    fn sensor_temperature(&self) -> anyhow::Result<i32> {
+        Ok(self.processor_temperature_kelvin)
     }
 
     fn builder_place(&mut self, dx: i32, dy: i32, dz: i32, material: i32) -> anyhow::Result<()> {
@@ -391,6 +399,12 @@ impl processor_component::cosmos::processor::sensor::Host for WasmStoreData {
     fn gps(&mut self) -> wasmtime::Result<(i64, i64, i64)> {
         self.host
             .sensor_gps()
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn temperature(&mut self) -> wasmtime::Result<i32> {
+        self.host
+            .sensor_temperature()
             .map_err(|error| wasmtime::Error::msg(error.to_string()))
     }
 
@@ -1118,6 +1132,18 @@ fn install_python_host_api(
                 .into(),
             ),
             (
+                "temperature",
+                vm.new_function("temperature", {
+                    let host = Rc::clone(&host);
+                    move |vm: &PythonVm| -> rustpython_vm::PyResult<i32> {
+                        host.borrow()
+                            .sensor_temperature()
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
                 "voxel",
                 vm.new_function("voxel", {
                     let host = Rc::clone(&host);
@@ -1458,6 +1484,7 @@ mod tests {
     fn shared_capability_context() -> ScriptTickContext {
         ScriptTickContext {
             tick: 44,
+            processor_temperature_kelvin: 293,
             sensed_voxels: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), 7)]),
             signal_values: FxHashMap::from_iter([(
                 SignalSampleKey {
@@ -2078,6 +2105,107 @@ mod tests {
             output.effects,
             vec![ScriptEffect::Print("-9,3,17".to_owned())]
         );
+    }
+
+    #[test]
+    fn python_runtime_exposes_sensor_temperature() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 19, y: 3, z: 4 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(45),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    display.print(str(sensor.temperature()))\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(45)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(45),
+                ScriptTickContext {
+                    tick: 12,
+                    processor_temperature_kelvin: 333,
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "python processor temperature should succeed: {:?}",
+                results[0]
+            );
+        };
+        assert_eq!(output.effects, vec![ScriptEffect::Print("333".to_owned())]);
+    }
+
+    #[test]
+    fn wasm_runtime_exposes_sensor_temperature() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 20, y: 3, z: 4 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(46),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(pos, ScriptLanguage::Wasm, "sensor.temperature"),
+                    script_module_wasm(
+                        pos,
+                        concat!(
+                            "(module\n",
+                            "  (import \"cosmos:processor/sensor\" \"temperature\" (func $temperature (result i32)))\n",
+                            "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+                            "  (memory (export \"memory\") 1)\n",
+                            "  (data (i32.const 0) \"333\")\n",
+                            "  (func (export \"cosmos:processor/guest#tick\")\n",
+                            "    call $temperature\n",
+                            "    i32.const 333\n",
+                            "    i32.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    i32.const 0\n",
+                            "    i32.const 3\n",
+                            "    call $display_print)\n",
+                            ")",
+                        ),
+                    ),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(46)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(46),
+                ScriptTickContext {
+                    tick: 12,
+                    processor_temperature_kelvin: 333,
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("wasm processor temperature should succeed: {:?}", results[0]);
+        };
+        assert_eq!(output.effects, vec![ScriptEffect::Print("333".to_owned())]);
     }
 
     #[test]

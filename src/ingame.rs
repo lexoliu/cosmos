@@ -1432,6 +1432,7 @@ impl InGameSession {
         }
         ScriptTickContext {
             tick: self.world_tick,
+            processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
             sensed_voxels,
             signal_values,
             machine_status_codes,

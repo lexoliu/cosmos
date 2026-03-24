@@ -7,6 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
+use bitcode::{Decode, Encode};
 use rustc_hash::FxHashMap;
 use rustpython_vm::builtins::PyBaseExceptionRef;
 use rustpython_vm::scope::Scope as PythonScope;
@@ -39,6 +40,12 @@ mod processor_component {
 
 pub const SCRIPT_SENSOR_RANGE: i16 = 16;
 pub const SCRIPT_ACTION_RANGE: i16 = 8;
+
+#[derive(Debug, Encode, Decode)]
+struct WasmCompiledCacheRecord {
+    module_hash: [u8; 32],
+    serialized_component: Vec<u8>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProcessorId(pub u64);
@@ -531,11 +538,14 @@ impl RunningProcessor for WasmProcessorRuntime {
     }
 
     fn serialize_compiled_module(&self) -> anyhow::Result<Option<Vec<u8>>> {
-        let bytes = self
-            .component
-            .serialize()
-            .map_err(|error| anyhow!("serialize compiled wasm component: {error}"))?;
-        Ok(Some(bytes))
+        let module_bytes =
+            self.instance.module.wasm_bytes.as_deref().ok_or_else(|| {
+                anyhow!("wasm processor missing module bytes for cache serialize")
+            })?;
+        Ok(Some(serialize_wasm_compiled_cache(
+            &self.component,
+            module_bytes,
+        )?))
     }
 }
 
@@ -743,8 +753,18 @@ impl ScriptRuntime {
                 Ok(None)
             }
             ScriptLanguage::Wasm => {
+                let module_bytes = instance
+                    .module
+                    .wasm_bytes
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("wasm processor missing module bytes"))?;
                 let compiled = if let Some(cache) = compiled_cache {
-                    match validator.deserialize_cached_component(cache, instance.quota) {
+                    match deserialize_wasm_compiled_cache(
+                        validator,
+                        cache,
+                        module_bytes,
+                        instance.quota,
+                    ) {
                         Ok(component) => component,
                         Err(_) => validator
                             .validate_component(&instance.module, instance.quota)
@@ -755,9 +775,7 @@ impl ScriptRuntime {
                         .validate_component(&instance.module, instance.quota)
                         .context("script component validation failed")?
                 };
-                let serialized = compiled
-                    .serialize()
-                    .map_err(|error| anyhow!("serialize compiled wasm component: {error}"))?;
+                let serialized = serialize_wasm_compiled_cache(&compiled, module_bytes)?;
                 self.upsert_wasm_compiled(instance, compiled)?;
                 Ok(Some(serialized))
             }
@@ -989,6 +1007,37 @@ fn build_python_processor(instance: ProcessorInstance) -> anyhow::Result<PythonP
         watchdog: PythonWatchdog::new(signal_tx),
         active: false,
     })
+}
+
+fn wasm_component_hash(module_bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(module_bytes).as_bytes()
+}
+
+fn serialize_wasm_compiled_cache(
+    component: &Component,
+    module_bytes: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    let serialized_component = component
+        .serialize()
+        .map_err(|error| anyhow!("serialize compiled wasm component: {error}"))?;
+    Ok(bitcode::encode(&WasmCompiledCacheRecord {
+        module_hash: wasm_component_hash(module_bytes),
+        serialized_component,
+    }))
+}
+
+fn deserialize_wasm_compiled_cache(
+    validator: &ScriptValidator,
+    cache_bytes: &[u8],
+    module_bytes: &[u8],
+    quota: ScriptQuota,
+) -> anyhow::Result<Component> {
+    let cache = bitcode::decode::<WasmCompiledCacheRecord>(cache_bytes)
+        .map_err(|error| anyhow!("decode wasm compiled cache record: {error}"))?;
+    if cache.module_hash != wasm_component_hash(module_bytes) {
+        bail!("compiled cache module hash mismatch");
+    }
+    validator.deserialize_cached_component(&cache.serialized_component, quota)
 }
 
 fn install_python_host_api(
@@ -1610,13 +1659,103 @@ mod tests {
         );
 
         let ScriptTickResult::Output(output) = &results[0] else {
-            panic!("restored wasm processor should tick successfully: {:?}", results[0]);
+            panic!(
+                "restored wasm processor should tick successfully: {:?}",
+                results[0]
+            );
         };
         assert_eq!(
             output.effects,
             vec![ScriptEffect::PlaceVoxel {
                 offset: CellOffset::new(1, 0, 0),
                 material: 7,
+            }]
+        );
+    }
+
+    #[test]
+    fn runtime_rebuilds_wasm_cache_when_component_bytes_change() {
+        let validator = ScriptValidator::new().expect("validator");
+        let pos = WorldPos { x: 14, y: 0, z: 0 };
+        let initial_instance = ProcessorInstance::new(
+            ProcessorId(32),
+            pos,
+            ComputeChip::SiliconControl,
+            script_source(pos, ScriptLanguage::Wasm, "builder.place old"),
+            script_module_wasm(
+                pos,
+                concat!(
+                    "(module\n",
+                    "  (import \"cosmos:processor/builder\" \"place\" (func $builder_place (param i32 i32 i32 i32)))\n",
+                    "  (func (export \"cosmos:processor/guest#tick\")\n",
+                    "    i32.const 1\n",
+                    "    i32.const 0\n",
+                    "    i32.const 0\n",
+                    "    i32.const 7\n",
+                    "    call $builder_place)\n",
+                    ")",
+                ),
+            ),
+        );
+        let updated_instance = ProcessorInstance::new(
+            ProcessorId(32),
+            pos,
+            ComputeChip::SiliconControl,
+            script_source(pos, ScriptLanguage::Wasm, "builder.place new"),
+            script_module_wasm(
+                pos,
+                concat!(
+                    "(module\n",
+                    "  (import \"cosmos:processor/builder\" \"place\" (func $builder_place (param i32 i32 i32 i32)))\n",
+                    "  (func (export \"cosmos:processor/guest#tick\")\n",
+                    "    i32.const 1\n",
+                    "    i32.const 0\n",
+                    "    i32.const 0\n",
+                    "    i32.const 8\n",
+                    "    call $builder_place)\n",
+                    ")",
+                ),
+            ),
+        );
+
+        let mut initial_runtime = ScriptRuntime::new(validator.engine().clone());
+        let stale_cache = initial_runtime
+            .validate_and_upsert_with_cache(&validator, initial_instance, None)
+            .expect("upsert initial processor")
+            .expect("serialize initial cache");
+
+        let mut updated_runtime = ScriptRuntime::new(validator.engine().clone());
+        let rebuilt_cache = updated_runtime
+            .validate_and_upsert_with_cache(&validator, updated_instance, Some(&stale_cache))
+            .expect("upsert updated processor")
+            .expect("serialize rebuilt cache");
+        assert_ne!(rebuilt_cache, stale_cache);
+        updated_runtime
+            .start(ProcessorId(32))
+            .expect("start updated processor");
+        let budgets = updated_runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = updated_runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(32),
+                ScriptTickContext {
+                    tick: 8,
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "updated wasm processor should tick successfully: {:?}",
+                results[0]
+            );
+        };
+        assert_eq!(
+            output.effects,
+            vec![ScriptEffect::PlaceVoxel {
+                offset: CellOffset::new(1, 0, 0),
+                material: 8,
             }]
         );
     }

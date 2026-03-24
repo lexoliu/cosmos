@@ -52,10 +52,10 @@ ClientPacket {
     RemoveVoxel,
     ChatSend { content: String },
     ScriptSave {
+        id: ScriptId,
         pos: WorldPos,
-        language: ScriptLanguage,
-        source_code: Vec<u8>,
-        wasm_bytes: Option<Vec<u8>>,
+        editor_buffer: String,
+        program: ScriptProgram,
     },
     ScriptRun { pos: WorldPos },
     ScriptStop { pos: WorldPos },
@@ -63,7 +63,7 @@ ClientPacket {
 }
 ```
 
-Note: `ScriptSave` always carries source code for editing/auditing. Python programs are stored as source and executed through RustPython; advanced Wasm programs additionally carry `wasm_bytes` and execute through Wasmtime. Both runtimes share the same host capability model and chip-derived quota system.
+Note: `ScriptSave` always carries an `editor_buffer` for player-facing editing and auditability, but the executable payload is explicit in `program`. Python uses `ScriptProgram::Python { source_text }`. Wasm uses `ScriptProgram::Wasm { component_bytes }`. The server does not care which upstream language produced the Wasm component as long as it satisfies the processor WIT world.
 
 ### Server → Client
 
@@ -79,6 +79,13 @@ ServerPacket {
     ChatBroadcast { sender_name: String, content: String },
     ScriptOutput { pos: WorldPos, text: String },
     ScriptError { pos: WorldPos, error: String },
+    ScriptData {
+        pos: WorldPos,
+        chip: ComputeChip,
+        running: bool,
+        editor_buffer: String,
+        program: ScriptProgram,
+    },
     VoiceFrame { sender: PlayerId, opus_data: Vec<u8>, position: Vec3 },
     AchievementUnlock { achievement_id: String },
 }
@@ -159,7 +166,7 @@ The storage crate (`cosmos-storage`) provides a redb-backed persistence layer.
 | Table | Key | Value | Purpose |
 |-------|-----|-------|---------|
 | `CHUNK_TABLE` | `[u8; 12]` (ChunkCoord) | `Vec<u8>` (zstd-compressed ChunkData) | World voxel persistence |
-| `SCRIPT_TABLE` | `[u8; 12]` (WorldPos) | `Vec<u8>` (bitcode ScriptRecord) | Script language + source + optional compiled wasm/cache |
+| `SCRIPT_TABLE` | `[u8; 12]` (WorldPos) | `Vec<u8>` (bitcode ScriptRecord) | Script chip + editor buffer + executable program + optional compiled cache |
 | `CHAT_TABLE` | `u64` (timestamp) | `Vec<u8>` (bitcode ChatRecord) | Chat history |
 | `CREATURE_TABLE` | `u64` (creature id) | `Vec<u8>` (bitcode CreatureState) | Creature position, health, needs, behavior state |
 | `EVENT_TABLE` | — | — | World event log |
@@ -169,10 +176,11 @@ The storage crate (`cosmos-storage`) provides a redb-backed persistence layer.
 
 ```
 ScriptRecord {
-    language: ScriptLanguage,
-    source_code: Vec<u8>,         // UTF-8 script source, canonical editable form
-    wasm_bytes: Option<Vec<u8>>,  // present for Wasm programs, absent for pure Python programs
+    chip: ComputeChip,
+    editor_buffer: Vec<u8>,       // UTF-8 editable text shown in the in-game editor
+    program: ScriptProgram,       // Python source or Wasm component bytes
     compiled_cache: Option<Vec<u8>>,
+    running: bool,
 }
 ```
 
@@ -199,8 +207,8 @@ Ring buffer retention: keep most recent N messages (default 100,000). Oldest mes
 
 ### Script persistence
 
-- Written on player save together with `language`
-- Server restart: Python programs reload source into RustPython; Wasm programs reload `wasm_bytes` into Wasmtime, validate, and restore compiled cache when available
+- Written on player save together with the installed chip and editable buffer
+- Server restart: Python programs reload `ScriptProgram::Python` into RustPython; Wasm programs reload `ScriptProgram::Wasm` component bytes into Wasmtime, validate, and restore compiled cache when available
 - Script deletion (block destroyed) → remove from table
 
 ### Player data

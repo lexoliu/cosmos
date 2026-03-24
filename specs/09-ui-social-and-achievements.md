@@ -237,11 +237,11 @@ Minecraft-style quick chat for player communication:
 - Prominently displays: installed chip tier / fuel_per_tick / memory limit / power status
 - Local edit supports two runtime targets:
   - Python: immediate RustPython run for interactive feedback
-  - Wasm: WAT authoring mode that builds/validates a deployable artifact, then save sends source_code + language + optional wasm_bytes to server
+  - Wasm: authoring buffer + deployable component payload; save sends editor text separately from executable program bytes
 - Error messages in terminal panel, distinguishing:
   - Python parse/runtime errors
-  - Wasm WAT/build/validation errors
-  - Server validation errors (artifact format, size)
+  - Wasm component build/validation errors
+  - Server validation errors (artifact format, size, component compatibility)
   - Runtime traps (fuel exhaustion, memory limit, API errors)
 
 ## Building tools UI

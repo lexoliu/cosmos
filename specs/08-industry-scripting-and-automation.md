@@ -308,8 +308,8 @@ Leverages existing simulation systems:
 The scripting system is based on a **unified host capability model** with two execution runtimes:
 
 - **RustPython** for Python-first interactive scripting: immediate feedback, editable source-of-truth, in-game debugging
-- **Wasmtime** for advanced Wasm deployment: efficient long-running controllers, stronger runtime budgeting, native-code cache restore
-- **A shared host import ABI** for the Wasm-side runtime today: Wasmtime modules import the `cosmos` host surface directly. WIT/component-model bindings remain a future stabilization path once the capability surface settles.
+- **Wasmtime component execution** for advanced Wasm deployment: efficient long-running controllers, stronger runtime budgeting, native-code cache restore
+- **A shared gameplay capability surface** bound through WIT for the Wasm-side runtime and mirrored into RustPython objects/modules for Python
 
 Python is a first-class player-facing language. Wasm is an advanced deployment target for expert players and high-efficiency automation hubs.
 
@@ -323,16 +323,16 @@ This is a critical architectural decision:
 2. Player chooses a runtime target:
    - **Python / RustPython** for immediate interactive execution
    - **Wasm** for advanced deployment and lower runtime cost
-3. Client uploads canonical `source_code` plus runtime-specific artifacts:
-   - Python: source only
-   - Wasm: source + `wasm_bytes`
-4. **Server** validates the program according to `language`:
+3. Client uploads:
+   - `editor_buffer`: player-visible editable text
+   - `program`: the executable payload
+4. **Server** validates the program according to `program`:
    - Python: parse/compile to RustPython bytecode, enforce size/module restrictions
-   - Wasm: validate `wasm_bytes` via Wasmtime (format, version, size limits)
+   - Wasm: validate component bytes via Wasmtime (format, version, size limits, component-model compatibility)
 5. Server instantiates and runs the selected runtime through one shared host capability interface
-6. On server restart: reload Python programs from source or Wasm programs from `wasm_bytes` + compiled cache, then resume
+6. On server restart: reload Python programs from `ScriptProgram::Python` or Wasm programs from `ScriptProgram::Wasm` + compiled cache, then resume
 
-Size limits: 64 KB source code + 256 KB wasm (configurable, prevents abuse).
+Size limits remain runtime-specific and configurable; Python source and Wasm component payloads are budgeted independently.
 
 ### Compute chips and execution budgets
 
@@ -369,19 +369,20 @@ Chip tiers:
 - `ScriptHost` / shared capability surface used by both runtimes
 - `ScriptRuntime` managing `ProcessorInstance` map (WorldPos → running instance)
 - `ScriptLanguage` enum (`Python`, `Wasm`)
+- `ScriptProgram` enum (`Python`, `Wasm`) separating executable payload from editor text
 - `ComputeChip` enum with tier definitions
 - `ScriptQuota` with fuel, memory, and table limits per chip tier
 - `PythonRuntime` using RustPython for interactive execution and debugging
-- `WasmRuntime` using Wasmtime for validated Wasm execution
+- `WasmRuntime` using Wasmtime component execution with WIT bindings
 - `ScriptValidator` dispatching validation according to runtime target
 
 ### AOT compilation cache
 
-Wasmtime JIT compilation has non-trivial startup cost per module. To eliminate this on server restart for Wasm programs:
+Wasmtime compilation has non-trivial startup cost per component. To eliminate this on server restart for Wasm programs:
 
-- When a script is first validated, `wasmtime::Module::serialize()` produces a native-code blob cached in redb alongside the wasm bytes
+- When a script is first validated, the compiled component is serialized and cached in redb alongside the component bytes
 - `ScriptRecord` extends with `compiled_cache: Option<Vec<u8>>`
-- On server restart: `Module::deserialize()` restores the pre-compiled module in single-digit milliseconds (vs. hundreds of ms for JIT recompilation)
+- On server restart: the compiled component cache is deserialized and restored in single-digit milliseconds (vs. full recompilation)
 - Cache is invalidated when wasm bytes change (player re-uploads) or wasmtime version changes (compiler ABI mismatch)
 
 ### Execution scheduling
@@ -398,7 +399,7 @@ Wasmtime JIT compilation has non-trivial startup cost per module. To eliminate t
 
 ### Game API
 
-Exposed as one **shared host capability interface**. The Wasm runtime imports the `cosmos` host surface directly; the Python runtime exposes the same capabilities through RustPython modules/objects:
+Exposed as one **shared host capability interface**. The Wasm runtime imports the processor WIT world; the Python runtime exposes the same capabilities through RustPython modules/objects:
 
 ```python
 # Sensors
@@ -481,24 +482,24 @@ Use case examples: autonomous mining robots, navigation autopilot, defense turre
 - egui panel: code editing area (monospace font + syntax highlighting) + output terminal + run/stop/reset buttons + runtime target selector (`Python` / `Wasm`)
 - UI prominently displays: installed chip tier / fuel_per_tick / memory limit / power status
 - Local edit in Python mode runs immediately through RustPython for interactive feedback
-- Local edit in Wasm mode accepts WAT text, validates/builds the deployable Wasm artifact, then saves both source text and compiled bytes
-- Save sends `source_code + language + optional wasm_bytes` to server
+- Local edit in Wasm mode is an authoring buffer only; save stores the executable Wasm component separately from the text buffer
+- Save sends `editor_buffer + program` to server
 - Error messages display in terminal panel, distinguishing:
   - Python parse/runtime errors
-  - Wasm validation/build errors
+  - Wasm validation/component build errors
   - Server validation errors
   - Runtime traps / overbudget pauses / API errors
 
 ## Multi-language support
 
-While Python is the default player-facing language, the Wasm runtime accepts any language that compiles to the supported Wasm ABI:
+While Python is the default player-facing language, the Wasm runtime accepts any toolchain that emits a component satisfying the processor WIT world:
 
 - Rust (native wasm target)
 - TinyGo
 - AssemblyScript
 - Any future wasm-targeting language
 
-The scripting system is unified at the host-capability level, not at the execution engine level. RustPython and Wasmtime coexist under one quota and semantics model.
+The scripting system is unified at the host-capability level, not at the source-language level. RustPython and Wasmtime coexist under one quota and semantics model.
 
 ## Future: AI inference
 

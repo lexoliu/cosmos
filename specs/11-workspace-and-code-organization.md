@@ -113,7 +113,7 @@ The `server/` crate exists for **headless dedicated server** deployment — 24/7
 | `cosmos-render` | wgpu context, compute pipeline, S64 GPU upload, ray march, shading, all post-processing, camera, input, quality, platform capabilities, DRS |
 | `cosmos-audio` | kira integration, acoustic ray tracing, dynamic reverb, medium effects, voice capture/codec pipeline |
 | `cosmos-net` | QUIC transport (quinn), protocol types, packet enums, prediction history, interest management |
-| `cosmos-script` | Wasmtime runtime, WIT bindings, script validator, compute chip/quota management, processor instance map |
+| `cosmos-script` | Unified script host, RustPython runtime, Wasmtime runtime, shared host import ABI for Wasm, script validator, compute chip/quota management, processor instance map |
 | `cosmos-storage` | redb persistence facade, chunk/script/chat/event tables, storage worker, batch write orchestration |
 | `cosmos-planet` | PlanetDef, PlanetRegistry, deterministic chunk generation (fastnoise-lite), biome parameters, VegetationRegistry, L-system evaluator, vegetation placement |
 | `cosmos-industry` | Agriculture overlays, signal network, logistics, machines, mechanical components, power networks |
@@ -255,7 +255,7 @@ Adding a new material, recipe, crop, or achievement is a data change — modify 
 |-------|---------|---------|
 | `wasmtime` | 43 | WASM runtime (JIT/AOT), game script execution engine |
 | `wasmtime-wasi` | 43 | WASI capability interface (default disabled, minimal) |
-| `wit-bindgen` | 0.54 | WIT-defined script API, generates host bindings, stable ABI |
+| `wat` | 1 | In-game WAT authoring path for advanced Wasm scripts; builds textual Wasm into deployable binaries |
 
 ### 3D model import
 

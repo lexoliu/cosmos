@@ -235,10 +235,13 @@ Minecraft-style quick chat for player communication:
 
 - egui panel: code editing area (monospace font + syntax highlighting) + output terminal + run/stop/reset buttons
 - Prominently displays: installed chip tier / fuel_per_tick / memory limit / power status
-- Local edit → client Waspy compile → save sends source_code + wasm_bytes to server
+- Local edit supports two runtime targets:
+  - Python: immediate RustPython run for interactive feedback
+  - Wasm: WAT authoring mode that builds/validates a deployable artifact, then save sends source_code + language + optional wasm_bytes to server
 - Error messages in terminal panel, distinguishing:
-  - Waspy compile errors (syntax, type errors)
-  - Server validation errors (wasm format, size)
+  - Python parse/runtime errors
+  - Wasm WAT/build/validation errors
+  - Server validation errors (artifact format, size)
   - Runtime traps (fuel exhaustion, memory limit, API errors)
 
 ## Building tools UI

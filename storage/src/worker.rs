@@ -6,10 +6,13 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use tokio::sync::mpsc;
 
 use crate::facade::{DirtyChunk, StorageCommand};
-use crate::record::{CHUNK_KEY_LEN, ChatRecord, CreatureRecord, PlayerRecord, ScriptRecord};
+use crate::record::{
+    CHUNK_KEY_LEN, ChatRecord, CreatureRecord, PlayerRecord, ScriptRecord, WORLD_POS_KEY_LEN,
+};
 
 const CHUNK_TABLE: TableDefinition<[u8; CHUNK_KEY_LEN], &[u8]> = TableDefinition::new("chunk");
-const SCRIPT_TABLE: TableDefinition<[u8; CHUNK_KEY_LEN], &[u8]> = TableDefinition::new("script");
+const SCRIPT_TABLE: TableDefinition<[u8; WORLD_POS_KEY_LEN], &[u8]> =
+    TableDefinition::new("script");
 const CHAT_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("chat");
 const CREATURE_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("creature");
 const PLAYER_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("player");
@@ -95,7 +98,7 @@ impl StorageDatabase {
 
     pub fn write_script(
         &self,
-        key: [u8; CHUNK_KEY_LEN],
+        key: [u8; WORLD_POS_KEY_LEN],
         record: &ScriptRecord,
     ) -> anyhow::Result<()> {
         let write = self.db.begin_write().context("begin script write")?;
@@ -108,6 +111,39 @@ impl StorageDatabase {
                 .context("insert script record")?;
         }
         write.commit().context("commit script write")?;
+        Ok(())
+    }
+
+    pub fn replace_scripts(&self, scripts: &[ScriptRecord]) -> anyhow::Result<()> {
+        let write = self.db.begin_write().context("begin script batch write")?;
+        {
+            let mut table = write
+                .open_table(SCRIPT_TABLE)
+                .context("open script table for batch write")?;
+            let mut existing = Vec::new();
+            for entry in table.iter().context("iterate script table")? {
+                let (key, _) = entry.context("read script entry")?;
+                existing.push(key.value());
+            }
+            for key in existing {
+                if scripts
+                    .iter()
+                    .any(|record| crate::record::world_pos_key(record.pos) == key)
+                {
+                    continue;
+                }
+                table.remove(key).context("remove stale script record")?;
+            }
+            for record in scripts {
+                table
+                    .insert(
+                        crate::record::world_pos_key(record.pos),
+                        bitcode::encode(record).as_slice(),
+                    )
+                    .context("insert script record")?;
+            }
+        }
+        write.commit().context("commit script batch")?;
         Ok(())
     }
 
@@ -225,6 +261,25 @@ impl StorageDatabase {
             );
         }
         Ok(creatures)
+    }
+
+    pub fn load_scripts(
+        &self,
+    ) -> anyhow::Result<Vec<([u8; WORLD_POS_KEY_LEN], crate::record::ScriptRecord)>> {
+        let read = self.db.begin_read().context("begin script read")?;
+        let table = read
+            .open_table(SCRIPT_TABLE)
+            .context("open script table for read")?;
+        let mut scripts = Vec::new();
+        for entry in table.iter().context("iterate script table")? {
+            let (key, value) = entry.context("read script entry")?;
+            scripts.push((
+                key.value(),
+                bitcode::decode::<crate::record::ScriptRecord>(value.value())
+                    .context("decode script record")?,
+            ));
+        }
+        Ok(scripts)
     }
 
     pub fn load_chat_history(&self, limit: usize) -> anyhow::Result<Vec<ChatRecord>> {
@@ -385,10 +440,16 @@ mod tests {
         .await
         .expect("send chunk");
         tx.send(StorageCommand::WriteScript {
-            key: [0; crate::record::CHUNK_KEY_LEN],
+            key: [0; crate::record::WORLD_POS_KEY_LEN],
             record: ScriptRecord {
+                id: 7,
+                pos: cosmos_core::coord::WorldPos { x: 1, y: 2, z: 3 },
+                chip: cosmos_core::script::ComputeChip::StoneLogic,
+                language: cosmos_core::script::ScriptLanguage::Wasm,
                 source_code: b"src".to_vec(),
-                wasm_bytes: b"wasm".to_vec(),
+                wasm_bytes: Some(b"wasm".to_vec()),
+                compiled_cache: None,
+                running: false,
             },
         })
         .await
@@ -401,6 +462,9 @@ mod tests {
             .expect("load chunk")
             .expect("stored chunk");
         assert_eq!(stored, chunk);
+        let scripts = worker.database().load_scripts().expect("load scripts");
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0].1.wasm_bytes, Some(b"wasm".to_vec()));
     }
 
     #[tokio::test]

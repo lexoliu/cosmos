@@ -120,6 +120,20 @@ pub fn starter_inventory(
         );
         assert!(leftover.is_none(), "starter inventory overflowed");
     }
+    for item_name in ["processor_block", "silicon_control_chip"] {
+        let (item, def) = items
+            .get_by_name(item_name)
+            .unwrap_or_else(|| panic!("missing starter item {item_name}"));
+        let leftover = inventory.insert_stack(
+            items,
+            ItemStack {
+                item,
+                count: 1,
+                durability: def.default_durability(),
+            },
+        );
+        assert!(leftover.is_none(), "starter inventory overflowed");
+    }
     inventory
 }
 

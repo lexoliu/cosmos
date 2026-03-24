@@ -9,7 +9,7 @@ The design provides four layers of engineering capability, each strictly more po
 1. **Signal/logic layer** (redstone-like but stronger): wires, gates, sensors, actuators, timers
 2. **Mechanical layer** (Space Engineers style): motors, pistons, hinges, rotators
 3. **Logistics layer** (Factorio style): conveyors, sorters, containers, pipes, pumps, recipe machines
-4. **Computation layer** (beyond redstone): processing blocks + Python scripting, full programmatic control
+4. **Computation layer** (beyond redstone): processing blocks + Python scripting + advanced Wasm deployment, full programmatic control
 
 A single production line can smoothly evolve from manual → mechanical → electrical → scripted as the player progresses.
 
@@ -305,24 +305,32 @@ Leverages existing simulation systems:
 
 ### Execution engine
 
-The scripting system is based on:
+The scripting system is based on a **unified host capability model** with two execution runtimes:
 
-- **Wasmtime** for execution: each processing block gets its own wasm component/module instance (isolated store)
-- **WIT** (Wasm Interface Types) for API definition: `wit-bindgen` generates host bindings with a stable ABI
-- **Waspy** as the Python-facing compilation front-end: compiles Python source code to wasm
+- **RustPython** for Python-first interactive scripting: immediate feedback, editable source-of-truth, in-game debugging
+- **Wasmtime** for advanced Wasm deployment: efficient long-running controllers, stronger runtime budgeting, native-code cache restore
+- **A shared host import ABI** for the Wasm-side runtime today: Wasmtime modules import the `cosmos` host surface directly. WIT/component-model bindings remain a future stabilization path once the capability surface settles.
 
-**Capability-based sandbox**: no WASI permissions by default. No file access, no network access. Only the game API is exposed.
+Python is a first-class player-facing language. Wasm is an advanced deployment target for expert players and high-efficiency automation hubs.
+
+**Capability-based sandbox**: no WASI permissions by default. No file access, no network access. Only the game API is exposed, regardless of runtime.
 
 ### Compilation flow
 
 This is a critical architectural decision:
 
 1. Player writes script in the in-game editor (client-side)
-2. **Client** compiles Python → wasm using Waspy
-3. Client uploads both `source_code` (UTF-8, for editing/auditing) and `wasm_bytes` (compiled artifact) to server
-4. **Server** validates `wasm_bytes` via wasmtime (format, version, size limits)
-5. Server instantiates and runs the wasm — the server **never** runs Waspy and **never** interprets Python
-6. On server restart: load `wasm_bytes` from storage → validate → instantiate → resume
+2. Player chooses a runtime target:
+   - **Python / RustPython** for immediate interactive execution
+   - **Wasm** for advanced deployment and lower runtime cost
+3. Client uploads canonical `source_code` plus runtime-specific artifacts:
+   - Python: source only
+   - Wasm: source + `wasm_bytes`
+4. **Server** validates the program according to `language`:
+   - Python: parse/compile to RustPython bytecode, enforce size/module restrictions
+   - Wasm: validate `wasm_bytes` via Wasmtime (format, version, size limits)
+5. Server instantiates and runs the selected runtime through one shared host capability interface
+6. On server restart: reload Python programs from source or Wasm programs from `wasm_bytes` + compiled cache, then resume
 
 Size limits: 64 KB source code + 256 KB wasm (configurable, prevents abuse).
 
@@ -332,10 +340,16 @@ Scripts are not "free." A processing block must have a **compute chip** installe
 
 | Parameter | Controlled by chip tier |
 |-----------|------------------------|
-| Wasmtime fuel per tick | Higher tier = more fuel |
-| Maximum linear memory | Higher tier = larger memory |
+| Compute budget per tick | Higher tier = more budget |
+| Maximum runtime memory | Higher tier = larger memory |
 | Concurrency / execution slots | Higher tier = more parallel capacity |
 | Infrastructure cost | Higher tier = more power, cooling, physical space |
+
+Runtime mapping:
+
+- **Wasm** consumes budget through Wasmtime fuel/epoch interrupts
+- **Python** consumes budget through interpreter step counters, call quotas, and allocation limits
+- For the same chip tier, Wasm is intentionally more budget-efficient than Python, rewarding advanced deployment without hiding Python from beginners
 
 Chip tiers:
 
@@ -346,20 +360,24 @@ Chip tiers:
 | Cryo Compute Chip | Frozen planet exclusive | Higher fuel, lower energy draw |
 | Radiation-hardened AI Chip | Radiation planet exclusive | High-end scripting, robot control, scheduling hubs |
 
-**Server cost control**: total server wasmtime budget = sum of all installed chip budgets. In-world chip scarcity + power/cooling/space costs indirectly bound total server-side script CPU consumption.
+**Server cost control**: total server script budget = sum of all installed chip budgets. In-world chip scarcity + power/cooling/space costs indirectly bound total server-side script CPU consumption across both runtimes.
 
 ### Script runtime
 
 `cosmos-script` provides:
 
+- `ScriptHost` / shared capability surface used by both runtimes
 - `ScriptRuntime` managing `ProcessorInstance` map (WorldPos → running instance)
+- `ScriptLanguage` enum (`Python`, `Wasm`)
 - `ComputeChip` enum with tier definitions
 - `ScriptQuota` with fuel, memory, and table limits per chip tier
-- `ScriptValidator` using wasmtime for wasm validation
+- `PythonRuntime` using RustPython for interactive execution and debugging
+- `WasmRuntime` using Wasmtime for validated Wasm execution
+- `ScriptValidator` dispatching validation according to runtime target
 
 ### AOT compilation cache
 
-Wasmtime JIT compilation has non-trivial startup cost per module. To eliminate this on server restart:
+Wasmtime JIT compilation has non-trivial startup cost per module. To eliminate this on server restart for Wasm programs:
 
 - When a script is first validated, `wasmtime::Module::serialize()` produces a native-code blob cached in redb alongside the wasm bytes
 - `ScriptRecord` extends with `compiled_cache: Option<Vec<u8>>`
@@ -369,16 +387,18 @@ Wasmtime JIT compilation has non-trivial startup cost per module. To eliminate t
 ### Execution scheduling
 
 - Each physics tick: all active scripts execute in a **dedicated script thread pool** (not shared with simulation)
-- Per-execution budget via **wasmtime fuel/epoch interrupt** (not interpreter instruction counts)
-- Fuel sourced from chip tier: low-tier chips give minimal fuel, high-tier chips give more fuel + larger memory limit + higher concurrency
-- **Global budget control**: server sets a global fuel budget ceiling; if total installed-chip budget exceeds ceiling, dynamic trimming by priority/power-state/region-activity
+- Per-execution budget is runtime-specific but quota-derived:
+  - Wasm: Wasmtime fuel / epoch interrupt
+  - Python: interpreter step counts, host-call counts, allocation caps
+- Budget sourced from chip tier: low-tier chips give minimal budget, high-tier chips give more budget + larger memory limit + higher concurrency
+- **Global budget control**: server sets a global script budget ceiling; if total installed-chip budget exceeds ceiling, dynamic trimming by priority/power-state/region-activity
 - Overbudget → pause, resume at next tick from breakpoint
 
-**Async host calls**: blocking API calls (`radio.recv()`, `sensor.radar()`, `disk.read()`) do not block the wasm instance. The host function returns a **pending** status and suspends the wasm execution via `wasmtime::Caller` stack switching. The script thread pool resumes the instance on the next tick when the result is available (delivered via an internal completion queue). From the Python script's perspective, `data = radio.recv(ch)` appears synchronous; from the runtime's perspective, the wasm instance yields and is rescheduled, freeing the thread for other scripts.
+**Async host calls**: blocking API calls (`radio.recv()`, `sensor.radar()`, `disk.read()`) do not block the script pool. Both runtimes may yield on pending host operations and resume on a later tick. From the script's perspective, `data = radio.recv(ch)` appears synchronous; from the runtime's perspective, the program yields and is rescheduled, freeing the worker for other scripts.
 
 ### Game API
 
-Exposed as WASM host functions (WIT-defined, `wit-bindgen`-generated bindings):
+Exposed as one **shared host capability interface**. The Wasm runtime imports the `cosmos` host surface directly; the Python runtime exposes the same capabilities through RustPython modules/objects:
 
 ```python
 # Sensors
@@ -448,24 +468,38 @@ orbit.circularize()
 
 Use case examples: autonomous mining robots, navigation autopilot, defense turret AI, factory production line controllers, automated farms.
 
+### Dual-runtime design rules
+
+- There is exactly **one** gameplay semantics layer for scripting. Python and Wasm are two front-ends to the same host behavior.
+- A capability available in Python must have the same behavior in Wasm, and vice versa, unless explicitly marked experimental.
+- Python is optimized for iteration and readability.
+- Wasm is optimized for deployment efficiency, lower budget usage, and expert-authored controllers.
+- Players may prototype in Python and later migrate hot-path controllers to Wasm without changing game-side semantics.
+
 ### Script editor UI
 
-- egui panel: code editing area (monospace font + syntax highlighting) + output terminal + run/stop/reset buttons
+- egui panel: code editing area (monospace font + syntax highlighting) + output terminal + run/stop/reset buttons + runtime target selector (`Python` / `Wasm`)
 - UI prominently displays: installed chip tier / fuel_per_tick / memory limit / power status
-- Local edit → client calls Waspy to compile wasm → save sends `source_code + wasm_bytes` to server
-- Error messages display in terminal panel (distinguishing: Waspy compile errors / server validation errors / runtime traps)
+- Local edit in Python mode runs immediately through RustPython for interactive feedback
+- Local edit in Wasm mode accepts WAT text, validates/builds the deployable Wasm artifact, then saves both source text and compiled bytes
+- Save sends `source_code + language + optional wasm_bytes` to server
+- Error messages display in terminal panel, distinguishing:
+  - Python parse/runtime errors
+  - Wasm validation/build errors
+  - Server validation errors
+  - Runtime traps / overbudget pauses / API errors
 
 ## Multi-language support
 
-While Waspy provides the Python front-end, the Wasmtime runtime accepts any language that compiles to wasm:
+While Python is the default player-facing language, the Wasm runtime accepts any language that compiles to the supported Wasm ABI:
 
 - Rust (native wasm target)
 - TinyGo
 - AssemblyScript
 - Any future wasm-targeting language
 
-The scripting runtime is unified as Wasmtime — no interpreter (RustPython is not used).
+The scripting system is unified at the host-capability level, not at the execution engine level. RustPython and Wasmtime coexist under one quota and semantics model.
 
 ## Future: AI inference
 
-The long-term design leaves room for AI inference inside the scripting ecosystem. This is explicitly a far-future direction — the architecture is intended to leave space for inference backends without assuming the feature exists now. The `InferenceEngine` trait in the rendering/platform layer can serve double duty for in-game Python AI workloads.
+The long-term design leaves room for AI inference inside the scripting ecosystem. This is explicitly a far-future direction — the architecture is intended to leave space for inference backends without assuming the feature exists now. The `InferenceEngine` trait in the rendering/platform layer can serve double duty for in-game scripted AI workloads.

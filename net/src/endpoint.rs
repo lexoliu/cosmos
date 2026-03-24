@@ -2,9 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::rustls::pki_types::{
-    CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime,
-};
+use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rcgen::generate_simple_self_signed;
 
 use crate::transport::{StreamChannel, StreamRoute};

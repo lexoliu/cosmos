@@ -9,9 +9,13 @@ pub use api::{
     ContainerRequest, MachineRequest, PowerRequest, ScriptApiRequest, SignalIoRequest,
     SorterRequest,
 };
+pub use cosmos_core::script::ScriptLanguage;
 pub use quota::{
     ComputeChip, GlobalScriptBudget, ScriptQuota, ScriptRuntimeBudget, allocate_budget,
 };
-pub use runtime::{ProcessorId, ProcessorInstance, ScriptRuntime};
+pub use runtime::{
+    ProcessorId, ProcessorInstance, SCRIPT_ACTION_RANGE, SCRIPT_SENSOR_RANGE, ScriptEffect,
+    ScriptRuntime, ScriptTickContext, ScriptTickOutput, ScriptTickResult, ScriptTrap,
+};
 pub use script::{ScriptModule, ScriptSource};
 pub use validate::ScriptValidator;

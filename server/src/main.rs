@@ -25,12 +25,13 @@ use cosmos_planet::{
     remove_voxel_for_player, starter_inventory,
 };
 use cosmos_script::{
-    ComputeChip, GlobalScriptBudget, ProcessorId, ProcessorInstance, ScriptModule, ScriptRuntime,
-    ScriptSource, ScriptValidator,
+    CellOffset, ComputeChip, GlobalScriptBudget, ProcessorId, ProcessorInstance, ScriptEffect,
+    ScriptLanguage, ScriptModule, ScriptRuntime, ScriptSource, ScriptTickContext, ScriptTickResult,
+    ScriptValidator,
 };
 use cosmos_storage::{
     ChunkRecord, CreatureNeedsRecord, CreatureRecord, PlayerRecord, PlayerStatsRecord,
-    StorageDatabase, chunk_coord_key,
+    ScriptRecord, StorageDatabase, chunk_coord_key, world_pos_key,
 };
 use quinn::{RecvStream, SendStream};
 use rustc_hash::FxHashMap;
@@ -94,8 +95,9 @@ struct PlayerState {
 struct ScriptSaveRequest {
     id: ScriptId,
     pos: WorldPos,
+    language: ScriptLanguage,
     source_code: String,
-    wasm_bytes: Vec<u8>,
+    wasm_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,6 +110,16 @@ struct ServerCreatureState {
     home: WorldPos,
     health: f32,
     variation: BodyVariation,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ServerRobotState {
+    id: u64,
+    pose: ActorPose,
+    profile: ActorProfile,
+    material: MaterialId,
+    carried: Option<ItemStack>,
+    traveled_voxels: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -156,6 +168,20 @@ impl WorldActor for ServerCreatureState {
     }
 }
 
+impl WorldActor for ServerRobotState {
+    fn pose(&self) -> ActorPose {
+        self.pose
+    }
+
+    fn set_pose(&mut self, pose: ActorPose) {
+        self.pose = pose;
+    }
+
+    fn profile(&self) -> ActorProfile {
+        self.profile
+    }
+}
+
 #[derive(Debug)]
 pub struct Server {
     config: ServerConfig,
@@ -170,10 +196,13 @@ pub struct Server {
     prediction: PredictionHistory,
     script_runtime: ScriptRuntime,
     script_validator: ScriptValidator,
+    script_owners: FxHashMap<ProcessorId, PlayerId>,
     storage: StorageDatabase,
     next_player_id: u64,
     creatures: Vec<ServerCreatureState>,
     next_creature_id: u64,
+    robots: Vec<ServerRobotState>,
+    next_robot_id: u64,
 }
 
 impl Server {
@@ -195,6 +224,7 @@ impl Server {
         let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
         world.prewarm_spawn_area(&active_planet, 1);
         let script_validator = ScriptValidator::new().expect("create script validator");
+        let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
         let storage = StorageDatabase::open(storage_path).expect("open server storage");
         let mut server = Self {
             config: ServerConfig::new(1),
@@ -207,13 +237,19 @@ impl Server {
             clients: Vec::new(),
             players: Vec::new(),
             prediction: PredictionHistory::new(),
-            script_runtime: ScriptRuntime::new(),
+            script_runtime,
             script_validator,
+            script_owners: FxHashMap::default(),
             storage,
             next_player_id: 1,
             creatures: Vec::new(),
             next_creature_id: 1,
+            robots: Vec::new(),
+            next_robot_id: 1,
         };
+        server.restore_chunks();
+        server.restore_robots();
+        server.restore_scripts();
         if !server.restore_creatures() {
             server.bootstrap_creatures();
         }
@@ -234,6 +270,9 @@ impl Server {
         server
             .world
             .prewarm_spawn_area(&server.active_planet, config.prewarm_radius);
+        server.restore_chunks();
+        server.restore_robots();
+        server.restore_scripts();
         server.creatures.clear();
         server.next_creature_id = 1;
         if !server.restore_creatures() {
@@ -373,6 +412,7 @@ impl Server {
             ClientPacket::ScriptSave {
                 id,
                 pos,
+                language,
                 source_code,
                 wasm_bytes,
             } => self.handle_script_save(
@@ -380,24 +420,13 @@ impl Server {
                 ScriptSaveRequest {
                     id,
                     pos,
+                    language,
                     source_code,
                     wasm_bytes,
                 },
             ),
-            ClientPacket::ScriptRun { pos } => vec![
-                ServerPacket::ScriptOutput {
-                    pos,
-                    text: format!("processor at {:?} scheduled", pos),
-                }
-                .into_routed(),
-            ],
-            ClientPacket::ScriptStop { pos } => vec![
-                ServerPacket::ScriptOutput {
-                    pos,
-                    text: format!("processor at {:?} paused", pos),
-                }
-                .into_routed(),
-            ],
+            ClientPacket::ScriptRun { pos } => self.handle_script_run(session, pos),
+            ClientPacket::ScriptStop { pos } => self.handle_script_stop(session, pos),
             ClientPacket::VoiceFrame { opus_data } => {
                 let player = self.player_for_session(session).player;
                 let position = player_position_wire(self.player_for_session(session).position);
@@ -461,7 +490,12 @@ impl Server {
         material: u16,
     ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = self.player_for_session(session).player;
-        let placed = place_voxel_for_player(&mut self.world, &self.materials, pos, material);
+        let placed = if material == self.robot_material() {
+            self.spawn_robot(pos);
+            false
+        } else {
+            place_voxel_for_player(&mut self.world, &self.materials, pos, material)
+        };
         let mut outgoing = vec![
             ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material }).into_routed(),
         ];
@@ -497,7 +531,7 @@ impl Server {
         pos: WorldPos,
     ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = self.player_for_session(session).player;
-        let Some(material) = remove_voxel_for_player(&mut self.world, pos) else {
+        let Some(material) = self.remove_world_actor_or_voxel(pos) else {
             return Vec::new();
         };
         let mut outgoing = vec![
@@ -553,43 +587,75 @@ impl Server {
         request: ScriptSaveRequest,
     ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = self.player_for_session(session).player;
+        let script_id = ProcessorId(request.id.0);
+        let chip = ComputeChip::SiliconControl;
         let processor = ProcessorInstance::new(
-            ProcessorId(request.id.0),
+            script_id,
             request.pos,
-            ComputeChip::SiliconControl,
+            chip,
             ScriptSource {
                 processor_pos: request.pos,
+                language: request.language,
                 source_code: request.source_code.clone().into_bytes(),
             },
             ScriptModule {
                 processor_pos: request.pos,
+                language: request.language,
                 wasm_bytes: request.wasm_bytes.clone(),
             },
         );
-        match self
-            .script_runtime
-            .validate_and_upsert(&self.script_validator, processor)
-        {
-            Ok(()) => vec![
-                ServerPacket::ScriptSaved {
-                    id: request.id,
-                    tick: self.tick,
-                }
-                .into_routed(),
-                ServerPacket::ScriptData {
-                    script: cosmos_net::ScriptData {
-                        pos: request.pos,
-                        source_code: request.source_code,
-                        wasm_bytes: request.wasm_bytes,
-                    },
-                }
-                .into_routed(),
-                ServerPacket::EntityUpdate {
+        match self.script_runtime.validate_and_upsert_with_cache(
+            &self.script_validator,
+            processor,
+            None,
+        ) {
+            Ok(compiled_cache) => {
+                self.script_owners.insert(script_id, player);
+                self.storage
+                    .write_script(
+                        world_pos_key(request.pos),
+                        &ScriptRecord {
+                            id: script_id.0,
+                            pos: request.pos,
+                            chip,
+                            language: request.language,
+                            source_code: request.source_code.clone().into_bytes(),
+                            wasm_bytes: request.wasm_bytes.clone(),
+                            compiled_cache,
+                            running: false,
+                        },
+                    )
+                    .expect("persist script record");
+                let mut outgoing = vec![
+                    ServerPacket::ScriptSaved {
+                        id: request.id,
+                        tick: self.tick,
+                    }
+                    .into_routed(),
+                    ServerPacket::ScriptData {
+                        script: cosmos_net::ScriptData {
+                            pos: request.pos,
+                            chip,
+                            language: request.language,
+                            running: false,
+                            source_code: request.source_code.clone(),
+                            wasm_bytes: request.wasm_bytes.clone(),
+                        },
+                    }
+                    .into_routed(),
+                    ServerPacket::EntityUpdate {
+                        player,
+                        position: player_position_wire(self.player_for_session(session).position),
+                    }
+                    .into_routed(),
+                ];
+                outgoing.extend(self.apply_script_event(
                     player,
-                    position: player_position_wire(self.player_for_session(session).position),
-                }
-                .into_routed(),
-            ],
+                    "script_line_written",
+                    line_count(&request.source_code),
+                ));
+                outgoing
+            }
             Err(error) => vec![
                 ServerPacket::ScriptError {
                     pos: request.pos,
@@ -598,6 +664,71 @@ impl Server {
                 .into_routed(),
             ],
         }
+    }
+
+    fn handle_script_run(
+        &mut self,
+        session: SessionId,
+        pos: WorldPos,
+    ) -> Vec<RoutedPacket<ServerPacket>> {
+        let player = self.player_for_session(session).player;
+        let Some(processor_id) = self
+            .script_runtime
+            .get_by_pos(pos)
+            .map(|processor| processor.id)
+        else {
+            return vec![
+                ServerPacket::ScriptError {
+                    pos,
+                    error: format!("no saved processor script at {:?}", pos),
+                }
+                .into_routed(),
+            ];
+        };
+        self.script_runtime
+            .start(processor_id)
+            .expect("start saved processor");
+        self.persist_processor_state(processor_id, true);
+        let mut outgoing = vec![
+            ServerPacket::ScriptOutput {
+                pos,
+                text: format!("processor at {:?} running", pos),
+            }
+            .into_routed(),
+        ];
+        outgoing.extend(self.apply_script_event(player, "run_script", 1));
+        outgoing
+    }
+
+    fn handle_script_stop(
+        &mut self,
+        _session: SessionId,
+        pos: WorldPos,
+    ) -> Vec<RoutedPacket<ServerPacket>> {
+        let Some(processor_id) = self
+            .script_runtime
+            .get_by_pos(pos)
+            .map(|processor| processor.id)
+        else {
+            return vec![
+                ServerPacket::ScriptError {
+                    pos,
+                    error: format!("no saved processor script at {:?}", pos),
+                }
+                .into_routed(),
+            ];
+        };
+        self.script_runtime
+            .stop(processor_id)
+            .expect("stop saved processor");
+        self.persist_processor_state(processor_id, false);
+        vec![
+            ServerPacket::ScriptOutput {
+                pos,
+                text: format!("processor at {:?} paused", pos),
+            }
+            .into_routed(),
+        ]
     }
 
     fn handle_chat_send(
@@ -835,6 +966,218 @@ impl Server {
             .expect("player state missing")
     }
 
+    fn robot_material(&self) -> MaterialId {
+        self.materials
+            .id_of("service_robot")
+            .expect("materials.toml must define service_robot")
+    }
+
+    fn robot_at(&self, pos: WorldPos) -> Option<usize> {
+        self.robots
+            .iter()
+            .position(|robot| robot.pose.position == pos)
+    }
+
+    fn spawn_robot(&mut self, pos: WorldPos) {
+        let material = self.robot_material();
+        let replaced = self.world.set_voxel_lazy(
+            pos,
+            Voxel {
+                material,
+                temperature: 293,
+                ..Voxel::VACUUM
+            },
+        );
+        assert!(
+            replaced.material == 0,
+            "server robot spawn at {pos:?} replaced non-empty voxel {}",
+            replaced.material
+        );
+        self.robots.push(ServerRobotState {
+            id: self.next_robot_id,
+            pose: ActorPose {
+                position: pos,
+                facing: Direction::PosZ,
+                eye_height: 1.0,
+            },
+            profile: ActorProfile {
+                movement: MovementProfile {
+                    speed: 3.5,
+                    can_translate: true,
+                    can_step_over_solids: true,
+                },
+                sensors: SensorProfile {
+                    sight_range: 24.0,
+                    interaction_range: 2.5,
+                },
+            },
+            material,
+            carried: None,
+            traveled_voxels: 0,
+        });
+        self.next_robot_id += 1;
+    }
+
+    fn remove_world_actor_or_voxel(&mut self, pos: WorldPos) -> Option<MaterialId> {
+        if let Some(index) = self.robot_at(pos) {
+            let robot = self.robots.remove(index);
+            let _ = self
+                .world
+                .set_voxel_lazy(robot.pose.position, Voxel::VACUUM);
+            return Some(robot.material);
+        }
+        remove_voxel_for_player(&mut self.world, pos)
+    }
+
+    fn restore_chunks(&mut self) {
+        for record in self.storage.load_chunks().expect("load persisted chunks") {
+            let packet = ChunkDataPacket {
+                coord: record.coord,
+                compressed_bytes: record.compressed_chunk,
+            };
+            let chunk = packet.decode_chunk().unwrap_or_else(|error| {
+                panic!("decode persisted chunk {:?}: {error}", record.coord)
+            });
+            self.world.voxels_mut().insert_chunk(chunk);
+        }
+        self.world.voxels_mut().clear_dirty();
+    }
+
+    fn restore_robots(&mut self) {
+        self.robots.clear();
+        self.next_robot_id = 1;
+        let robot_material = self.robot_material();
+        let robot_positions =
+            self.world
+                .voxels()
+                .iter_chunks()
+                .flat_map(|(coord, chunk)| {
+                    chunk.material.iter().copied().enumerate().filter_map(
+                        move |(index, material)| {
+                            if material != robot_material {
+                                return None;
+                            }
+                            let local = cosmos_core::coord::LocalPos::from_index(index);
+                            Some(coord.to_world_pos(local))
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+        for pos in robot_positions {
+            self.robots.push(ServerRobotState {
+                id: self.next_robot_id,
+                pose: ActorPose {
+                    position: pos,
+                    facing: Direction::PosZ,
+                    eye_height: 1.0,
+                },
+                profile: ActorProfile {
+                    movement: MovementProfile {
+                        speed: 3.5,
+                        can_translate: true,
+                        can_step_over_solids: true,
+                    },
+                    sensors: SensorProfile {
+                        sight_range: 24.0,
+                        interaction_range: 2.5,
+                    },
+                },
+                material: robot_material,
+                carried: None,
+                traveled_voxels: 0,
+            });
+            self.next_robot_id += 1;
+        }
+    }
+
+    fn restore_scripts(&mut self) {
+        let records = self.storage.load_scripts().expect("load persisted scripts");
+        for (_, record) in records {
+            let processor = ProcessorInstance::new(
+                ProcessorId(record.id),
+                record.pos,
+                record.chip,
+                ScriptSource {
+                    processor_pos: record.pos,
+                    language: record.language,
+                    source_code: record.source_code.clone(),
+                },
+                ScriptModule {
+                    processor_pos: record.pos,
+                    language: record.language,
+                    wasm_bytes: record.wasm_bytes.clone(),
+                },
+            );
+            self.script_runtime
+                .validate_and_upsert_with_cache(
+                    &self.script_validator,
+                    processor,
+                    record.compiled_cache.as_deref(),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("restore persisted script at {:?}: {error}", record.pos)
+                });
+            if record.running {
+                let processor_id = self
+                    .script_runtime
+                    .get_by_pos(record.pos)
+                    .map(|processor| processor.id)
+                    .expect("restored processor must be indexed by position");
+                self.script_runtime
+                    .start(processor_id)
+                    .expect("start restored processor");
+            }
+        }
+    }
+
+    fn persist_processor_state(&self, id: ProcessorId, running: bool) {
+        let processor = self
+            .script_runtime
+            .get(id)
+            .unwrap_or_else(|| panic!("persisted processor state missing {id:?}"));
+        self.storage
+            .write_script(
+                world_pos_key(processor.pos),
+                &ScriptRecord {
+                    id: processor.id.0,
+                    pos: processor.pos,
+                    chip: processor.chip,
+                    language: processor.source.language,
+                    source_code: processor.source.source_code.clone(),
+                    wasm_bytes: processor.module.wasm_bytes.clone(),
+                    compiled_cache: self
+                        .script_runtime
+                        .serialize_compiled_module(id)
+                        .expect("serialize processor compiled cache"),
+                    running,
+                },
+            )
+            .expect("persist processor script state");
+    }
+
+    fn apply_script_event(
+        &mut self,
+        player: PlayerId,
+        event: &str,
+        count: u64,
+    ) -> Vec<RoutedPacket<ServerPacket>> {
+        let unlocked = {
+            let registry = self.achievements.clone();
+            self.player_mut(player)
+                .achievements
+                .apply_event(event, count, &registry)
+        };
+        unlocked
+            .into_iter()
+            .map(|achievement| {
+                ServerPacket::AchievementUnlock {
+                    achievement_id: achievement.as_str().to_owned(),
+                }
+                .into_routed()
+            })
+            .collect()
+    }
+
     fn bootstrap_creatures(&mut self) {
         let anchor = self
             .active_planet
@@ -990,10 +1333,217 @@ impl Server {
         }
     }
 
+    fn sample_script_context(&mut self, pos: WorldPos) -> ScriptTickContext {
+        let mut sensed_voxels = FxHashMap::default();
+        for dz in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
+            for dy in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
+                for dx in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
+                    let offset = CellOffset::new(dx, dy, dz);
+                    let absolute = offset_world_pos(pos, offset);
+                    sensed_voxels.insert(offset, self.world.get_voxel_lazy(absolute).material);
+                }
+            }
+        }
+        ScriptTickContext {
+            tick: self.tick.0,
+            sensed_voxels,
+        }
+    }
+
+    fn tick_scripts(&mut self) -> Vec<RoutedPacket<ServerPacket>> {
+        let active = self
+            .script_runtime
+            .active_processors()
+            .map(|(id, processor)| (*id, processor.pos))
+            .collect::<Vec<_>>();
+        if active.is_empty() {
+            return Vec::new();
+        }
+        let budgets = self
+            .script_runtime
+            .allocated_budgets(self.config.script_budget);
+        let contexts = active
+            .iter()
+            .map(|(id, pos)| (*id, self.sample_script_context(*pos)))
+            .collect::<FxHashMap<_, _>>();
+        let mut outgoing = Vec::new();
+        for result in self.script_runtime.tick(&budgets, contexts) {
+            match result {
+                ScriptTickResult::Output(output) => {
+                    if let Err(error) = self.apply_script_output(&mut outgoing, output) {
+                        outgoing.push(
+                            ServerPacket::ScriptError {
+                                pos: error.0,
+                                error: error.1.clone(),
+                            }
+                            .into_routed(),
+                        );
+                        let processor_id = self
+                            .script_runtime
+                            .get_by_pos(error.0)
+                            .map(|processor| processor.id)
+                            .expect("script error position must resolve to processor");
+                        self.script_runtime
+                            .stop(processor_id)
+                            .expect("stop trapping processor");
+                        self.persist_processor_state(processor_id, false);
+                    }
+                }
+                ScriptTickResult::Trap(trap) => {
+                    self.persist_processor_state(trap.processor, false);
+                    outgoing.push(
+                        ServerPacket::ScriptError {
+                            pos: trap.pos,
+                            error: trap.error,
+                        }
+                        .into_routed(),
+                    );
+                }
+            }
+        }
+        outgoing
+    }
+
+    fn apply_script_output(
+        &mut self,
+        outgoing: &mut Vec<RoutedPacket<ServerPacket>>,
+        output: cosmos_script::ScriptTickOutput,
+    ) -> Result<(), (WorldPos, String)> {
+        for effect in output.effects {
+            match effect {
+                ScriptEffect::Print(text) => {
+                    outgoing.push(
+                        ServerPacket::ScriptOutput {
+                            pos: output.pos,
+                            text,
+                        }
+                        .into_routed(),
+                    );
+                }
+                ScriptEffect::PlaceVoxel { offset, material } => {
+                    if self.materials.get(material).is_none() {
+                        return Err((
+                            output.pos,
+                            format!("script placed unknown material {}", material),
+                        ));
+                    }
+                    let target = offset_world_pos(output.pos, offset);
+                    if self.world.get_voxel_lazy(target).material != 0 {
+                        return Err((
+                            output.pos,
+                            format!("script place target {:?} is occupied", target),
+                        ));
+                    }
+                    if material == self.robot_material() {
+                        self.spawn_robot(target);
+                    } else {
+                        let _ = place_voxel_for_player(
+                            &mut self.world,
+                            &self.materials,
+                            target,
+                            material,
+                        );
+                    }
+                    outgoing.push(
+                        ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                            pos: target,
+                            material,
+                        })
+                        .into_routed(),
+                    );
+                }
+                ScriptEffect::RemoveVoxel { offset } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    let Some(_) = self.remove_world_actor_or_voxel(target) else {
+                        return Err((
+                            output.pos,
+                            format!("script remove target {:?} is empty", target),
+                        ));
+                    };
+                    outgoing.push(
+                        ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                            pos: target,
+                            material: 0,
+                        })
+                        .into_routed(),
+                    );
+                }
+                ScriptEffect::MoveRobot { target } => {
+                    self.move_robot_for_script(output.processor, output.pos, target, outgoing)
+                        .map_err(|error| (output.pos, error))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn move_robot_for_script(
+        &mut self,
+        processor_id: ProcessorId,
+        processor_pos: WorldPos,
+        target: CellOffset,
+        outgoing: &mut Vec<RoutedPacket<ServerPacket>>,
+    ) -> Result<(), String> {
+        let Some((index, _)) = self.robots.iter().enumerate().min_by_key(|(_, robot)| {
+            (robot.pose.position.x - processor_pos.x).abs()
+                + (robot.pose.position.y - processor_pos.y).abs()
+                + (robot.pose.position.z - processor_pos.z).abs()
+        }) else {
+            return Err("processor has no robot to control".into());
+        };
+        let mut robot = self.robots[index].clone();
+        let origin = robot.pose.position;
+        let target_pos = offset_world_pos(processor_pos, target);
+        let Some(next) = candidate_directions(origin, target_pos)
+            .into_iter()
+            .find_map(
+                |direction| match try_move_actor(&mut robot, &self.world, direction) {
+                    MoveOutcome::Moved(next) => Some(next),
+                    MoveOutcome::Blocked(_) | MoveOutcome::Immobile => None,
+                },
+            )
+        else {
+            return Err(format!(
+                "robot at {:?} could not move toward {:?}",
+                origin, target_pos
+            ));
+        };
+        let _ = self.world.set_voxel_lazy(origin, Voxel::VACUUM);
+        let _ = self.world.set_voxel_lazy(
+            next,
+            Voxel {
+                material: robot.material,
+                temperature: 293,
+                ..Voxel::VACUUM
+            },
+        );
+        robot.traveled_voxels += 1;
+        self.robots[index] = robot.clone();
+        outgoing.push(
+            ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                pos: origin,
+                material: 0,
+            })
+            .into_routed(),
+        );
+        outgoing.push(
+            ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                pos: next,
+                material: robot.material,
+            })
+            .into_routed(),
+        );
+        if let Some(owner) = self.script_owners.get(&processor_id).copied() {
+            outgoing.extend(self.apply_script_event(owner, "robot_move_voxel", 1));
+        }
+        Ok(())
+    }
+
     fn tick_once(&mut self) -> Vec<RoutedPacket<ServerPacket>> {
         self.tick = Tick(self.tick.0 + 1);
         let mut outgoing = self.maintain_creature_population();
         outgoing.extend(self.tick_creatures());
+        outgoing.extend(self.tick_scripts());
         if self.tick.0 % DIRTY_FLUSH_INTERVAL_TICKS == 0 {
             self.persist_dirty_chunks();
             self.persist_creatures();
@@ -1231,6 +1781,18 @@ impl Server {
     }
 }
 
+fn offset_world_pos(origin: WorldPos, offset: CellOffset) -> WorldPos {
+    WorldPos {
+        x: origin.x + i64::from(offset.dx),
+        y: origin.y + i64::from(offset.dy),
+        z: origin.z + i64::from(offset.dz),
+    }
+}
+
+fn line_count(source: &str) -> u64 {
+    source.lines().count().max(1) as u64
+}
+
 fn coord_hash(coord: ChunkCoord) -> u64 {
     (coord.x as u64).wrapping_mul(0x9E37_79B1)
         ^ (coord.y as u64).wrapping_mul(0x85EB_CA77)
@@ -1357,7 +1919,8 @@ async fn handle_connection(
                     .map_err(|_| ServerRuntimeError::ChannelClosed)?;
             }
             packet => {
-                let session = active_session.expect("client must send hello before gameplay packets");
+                let session =
+                    active_session.expect("client must send hello before gameplay packets");
                 event_tx
                     .send(ServerEvent::Packet { session, packet })
                     .map_err(|_| ServerRuntimeError::ChannelClosed)?;
@@ -1523,6 +2086,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use tempfile::tempdir;
+    use wat::parse_str;
 
     use super::{
         CREATURE_RESPAWN_INTERVAL_TICKS, Server, ServerConfig, read_message_bytes,
@@ -1534,6 +2098,11 @@ mod tests {
         ChunkDataPacket, ChunkSnapshotField, ClientEndpoint, ClientPacket, PacketKind,
         ProtocolError, ScriptId, ServerFrame, ServerPacket, SessionId, StreamChannel,
     };
+    use cosmos_script::{ProcessorId, ScriptLanguage};
+
+    fn tick_wasm(body: &str) -> Vec<u8> {
+        parse_str(format!("(module {body})")).expect("compile test wat")
+    }
 
     #[test]
     fn hello_and_subscribe_stream_spawn_chunks_in_distance_order() {
@@ -1632,8 +2201,9 @@ mod tests {
             ClientPacket::ScriptSave {
                 id: ScriptId(9),
                 pos: WorldPos { x: 1, y: 2, z: 3 },
+                language: ScriptLanguage::Wasm,
                 source_code: "pass".into(),
-                wasm_bytes: vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+                wasm_bytes: Some(tick_wasm(r#"(func (export "tick"))"#)),
             },
         );
         assert!(matches!(
@@ -1643,6 +2213,117 @@ mod tests {
         assert!(matches!(packets[1].packet, ServerPacket::ScriptData { .. }));
         assert_eq!(packets[0].route.channel, StreamChannel::Scripts);
         assert_eq!(packets[1].route.channel, StreamChannel::Scripts);
+    }
+
+    #[test]
+    fn running_script_moves_robot_and_tracks_progress() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(3), ClientPacket::hello(SessionId(3), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let robot_pos = WorldPos {
+            x: spawn.x + 1,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let _ = server.handle_client_packet(
+            SessionId(3),
+            ClientPacket::PlaceVoxel {
+                pos: robot_pos,
+                material: server.robot_material(),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(3),
+            ClientPacket::ScriptSave {
+                id: ScriptId(41),
+                pos: processor_pos,
+                language: ScriptLanguage::Wasm,
+                source_code: "robot.move(2,0,0)".into(),
+                wasm_bytes: Some(tick_wasm(
+                    r#"
+                    (import "cosmos" "robot_move" (func $robot_move (param i32 i32 i32)))
+                    (func (export "tick")
+                        i32.const 2
+                        i32.const 0
+                        i32.const 0
+                        call $robot_move)
+                    "#,
+                )),
+            },
+        );
+        let run_packets = server
+            .handle_client_packet(SessionId(3), ClientPacket::ScriptRun { pos: processor_pos });
+        assert!(matches!(
+            run_packets[0].packet,
+            ServerPacket::ScriptOutput { .. }
+        ));
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| matches!(
+            packet.packet,
+            ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                pos,
+                material: 0,
+            }) if pos == robot_pos
+        )));
+        assert_eq!(
+            server
+                .world
+                .get_voxel_lazy(WorldPos {
+                    x: spawn.x + 2,
+                    y: spawn.y,
+                    z: spawn.z + 1,
+                })
+                .material,
+            server.robot_material()
+        );
+        let owner = server.player_for_session(SessionId(3)).player;
+        assert_eq!(
+            {
+                let registry = server.achievements.clone();
+                server.player_mut(owner).achievements.progress_of(
+                    &cosmos_core::achievement::AchievementId::new("robot_engineer"),
+                    &registry,
+                )
+            },
+            1
+        );
+    }
+
+    #[test]
+    fn running_scripts_restore_as_active_after_restart() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("server.redb");
+        let mut server = Server::with_config(&path, ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(4), ClientPacket::hello(SessionId(4), 1));
+        let processor_pos = WorldPos { x: 5, y: 0, z: 0 };
+        let _ = server.handle_client_packet(
+            SessionId(4),
+            ClientPacket::ScriptSave {
+                id: ScriptId(77),
+                pos: processor_pos,
+                language: ScriptLanguage::Wasm,
+                source_code: "pass".into(),
+                wasm_bytes: Some(tick_wasm(r#"(func (export "tick"))"#)),
+            },
+        );
+        let _ = server
+            .handle_client_packet(SessionId(4), ClientPacket::ScriptRun { pos: processor_pos });
+        drop(server);
+
+        let server = Server::with_config(&path, ServerConfig::new(1));
+        let processor = server
+            .script_runtime
+            .get_by_pos(processor_pos)
+            .expect("restored processor");
+        assert_eq!(processor.id, ProcessorId(77));
+        assert!(server.script_runtime.is_running(processor.id));
     }
 
     #[test]
@@ -1862,19 +2543,23 @@ mod tests {
         let endpoint = Server::bind_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .expect("bind server endpoint");
         let server_addr = endpoint.bind_addr;
-        let server_task = tokio::spawn(async move {
-            let mut server = Server::with_config(path, ServerConfig::new(1));
-            server
-                .run_with_endpoint(endpoint, Some(8))
-                .await
-                .expect("run networked server");
+        let server_thread = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build test runtime")
+                .block_on(async move {
+                    let mut server = Server::with_config(path, ServerConfig::new(1));
+                    server
+                        .run_with_endpoint(endpoint, Some(8))
+                        .await
+                        .expect("run networked server");
+                });
         });
 
-        let client = ClientEndpoint::bind_insecure(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            0,
-        ))
-        .expect("bind insecure client");
+        let client =
+            ClientEndpoint::bind_insecure(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .expect("bind insecure client");
         let connection = client
             .endpoint
             .connect(server_addr, "localhost")
@@ -1897,12 +2582,9 @@ mod tests {
         )));
         assert!(!hello.entity_state.is_empty());
 
-        write_message_bytes(
-            &mut send,
-            &ClientPacket::chat("network hello").encode(),
-        )
-        .await
-        .expect("write chat");
+        write_message_bytes(&mut send, &ClientPacket::chat("network hello").encode())
+            .await
+            .expect("write chat");
         let chat_bytes = read_message_bytes(&mut recv)
             .await
             .expect("read chat frame")
@@ -1916,6 +2598,6 @@ mod tests {
 
         connection.close(0u32.into(), b"done");
         client.endpoint.wait_idle().await;
-        server_task.await.expect("server task joined");
+        server_thread.join().expect("server thread joined");
     }
 }

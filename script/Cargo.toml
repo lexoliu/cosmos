@@ -10,9 +10,11 @@ anyhow.workspace = true
 serde.workspace = true
 bitcode.workspace = true
 wasmtime.workspace = true
-wasmtime-wasi.workspace = true
-wit-bindgen.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
+rustpython-vm.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
+
+[dev-dependencies]
+wat.workspace = true

@@ -13,16 +13,21 @@ use cosmos_core::direction::Direction;
 use cosmos_core::item::{HOTBAR_SIZE, Inventory, ItemRegistry, ItemStack};
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::recipe::RecipeRegistry;
+use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_core::voxel::MaterialId;
 use cosmos_industry::{MachineRegistry, MachineState};
-use cosmos_net::ServerPacket;
+use cosmos_net::{ScriptId, ServerPacket};
 use cosmos_planet::{
     GameWorld, PlanetDef, extract_stack, gather_event_for_material, insert_stack,
     place_voxel_for_player, remove_voxel_for_player, starter_inventory, starter_quickbar,
 };
+use cosmos_script::{
+    CellOffset, GlobalScriptBudget, SCRIPT_SENSOR_RANGE, ScriptEffect, ScriptRuntime,
+    ScriptTickContext, ScriptTickResult, ScriptValidator,
+};
 use cosmos_storage::{
     ChatRecord, CreatureNeedsRecord, CreatureRecord, PlayerAchievementRecord, PlayerRecord,
-    PlayerStatsRecord,
+    PlayerStatsRecord, ScriptRecord,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -34,6 +39,9 @@ use crate::actors::{
 use crate::game_mode::GameMode;
 use crate::interaction::{
     AchievementToastViewModel, ChatCommand, ChatEntry, ChatMessageKind, ChatState,
+};
+use crate::scripting::{
+    ScriptEditorState, ScriptMessageKind, ScriptProcessorState, compile_wasm_script,
 };
 
 pub const QUICKBAR_SIZE: usize = HOTBAR_SIZE;
@@ -100,6 +108,12 @@ impl Default for SurvivalStats {
 struct MachineBlockState {
     actor: MachineActorState,
     state: MachineState,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ProcessorBlockState {
+    machine: MachineBlockState,
+    processor: ScriptProcessorState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -183,8 +197,13 @@ pub struct InGameSession {
     player: PlayerActorState,
     next_actor_id: ActorId,
     machine_blocks: FxHashMap<WorldPos, MachineBlockState>,
+    processor_blocks: FxHashMap<WorldPos, ProcessorBlockState>,
     creatures: FxHashMap<ActorId, CreatureState>,
     robots: FxHashMap<ActorId, RobotActorState>,
+    script_runtime: ScriptRuntime,
+    script_validator: ScriptValidator,
+    script_editor: Option<ScriptEditorState>,
+    next_script_id: u64,
     achievements: AchievementRegistry,
     progress: PlayerAchievements,
     quickbar: [usize; QUICKBAR_SIZE],
@@ -232,6 +251,8 @@ impl InGameSession {
         let spawn = active_planet
             .spawn_point
             .expect("in-game sessions require a planet spawn point");
+        let script_validator = ScriptValidator::new().expect("create local script validator");
+        let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
         let mut session = Self {
             world,
             active_planet,
@@ -243,8 +264,13 @@ impl InGameSession {
             player: PlayerActorState::new(spawn),
             next_actor_id: 1,
             machine_blocks: FxHashMap::default(),
+            processor_blocks: FxHashMap::default(),
             creatures: FxHashMap::default(),
             robots: FxHashMap::default(),
+            script_runtime,
+            script_validator,
+            script_editor: None,
+            next_script_id: 1,
             achievements,
             progress: PlayerAchievements::new(),
             quickbar,
@@ -356,6 +382,16 @@ impl InGameSession {
     }
 
     #[must_use]
+    pub fn script_editor(&self) -> Option<&ScriptEditorState> {
+        self.script_editor.as_ref()
+    }
+
+    #[must_use]
+    pub fn script_editor_mut(&mut self) -> Option<&mut ScriptEditorState> {
+        self.script_editor.as_mut()
+    }
+
+    #[must_use]
     pub fn inventory(&self) -> &Inventory {
         &self.inventory
     }
@@ -404,8 +440,10 @@ impl InGameSession {
             body_temperature: SurvivalMeter::new(record.stats.body_temperature),
             radiation: SurvivalMeter::new(record.stats.radiation),
         };
-        self.progress =
-            PlayerAchievements::from_snapshot(record.achievements.unlocked, record.achievements.progress);
+        self.progress = PlayerAchievements::from_snapshot(
+            record.achievements.unlocked,
+            record.achievements.progress,
+        );
         self.record_player_scent(record.position);
     }
 
@@ -438,9 +476,10 @@ impl InGameSession {
 
     pub fn restore_creature_records(&mut self, creatures: &[CreatureRecord]) {
         for creature in self.creatures.values() {
-            let _ = self
-                .world
-                .set_voxel_lazy(creature.actor.pose().position, cosmos_core::voxel::Voxel::VACUUM);
+            let _ = self.world.set_voxel_lazy(
+                creature.actor.pose().position,
+                cosmos_core::voxel::Voxel::VACUUM,
+            );
         }
         self.creatures.clear();
         for record in creatures {
@@ -493,6 +532,74 @@ impl InGameSession {
                 content: record.content.clone(),
                 kind: ChatMessageKind::Player,
             });
+        }
+    }
+
+    #[must_use]
+    pub fn snapshot_script_records(&self) -> Vec<ScriptRecord> {
+        self.processor_blocks
+            .values()
+            .map(|processor| ScriptRecord {
+                id: processor.processor.id.0,
+                pos: processor.processor.pos,
+                chip: processor.processor.chip,
+                language: processor.processor.language,
+                source_code: processor.processor.source_code.clone().into_bytes(),
+                wasm_bytes: processor.processor.wasm_bytes.clone(),
+                compiled_cache: processor.processor.compiled_cache.clone(),
+                running: processor.processor.running,
+            })
+            .collect()
+    }
+
+    pub fn restore_script_records(&mut self, records: &[ScriptRecord]) {
+        self.processor_blocks.clear();
+        let processor_material = self.processor_material();
+        for record in records {
+            let replaced = self.world.set_voxel_lazy(
+                record.pos,
+                cosmos_core::voxel::Voxel {
+                    material: processor_material,
+                    temperature: 293,
+                    ..cosmos_core::voxel::Voxel::VACUUM
+                },
+            );
+            assert!(
+                replaced.material == 0 || replaced.material == processor_material,
+                "restored processor at {:?} replaced non-empty voxel {}",
+                record.pos,
+                replaced.material
+            );
+            let mut state = self.default_processor_state(record.pos, processor_material);
+            state.processor.id = ScriptId(record.id);
+            state.processor.chip = record.chip;
+            state.processor.language = record.language;
+            state.processor.source_code = String::from_utf8(record.source_code.clone())
+                .unwrap_or_else(|error| panic!("restored processor source must be utf8: {error}"));
+            state.processor.wasm_bytes = record.wasm_bytes.clone();
+            state.processor.compiled_cache = record.compiled_cache.clone();
+            state.processor.running = record.running;
+            self.next_script_id = self.next_script_id.max(record.id + 1);
+            self.machine_blocks
+                .insert(record.pos, state.machine.clone());
+            let cache = state.processor.compiled_cache.as_deref();
+            let compiled_cache = self
+                .script_runtime
+                .validate_and_upsert_with_cache(
+                    &self.script_validator,
+                    state.processor.as_instance(),
+                    cache,
+                )
+                .unwrap_or_else(|error| {
+                    panic!("restore processor runtime at {:?}: {error}", record.pos)
+                });
+            state.processor.compiled_cache = compiled_cache;
+            if state.processor.running {
+                self.script_runtime
+                    .start(state.processor.runtime_id())
+                    .expect("start restored processor runtime");
+            }
+            self.processor_blocks.insert(record.pos, state);
         }
     }
 
@@ -688,7 +795,12 @@ impl InGameSession {
         }
         let built_shelter =
             place_voxel_for_player(&mut self.world, &self.materials, target.place, material);
-        if self.machines.get_by_material(material).is_some() {
+        if material == self.processor_material() {
+            let state = self.default_processor_state(target.place, material);
+            self.machine_blocks
+                .insert(target.place, state.machine.clone());
+            self.processor_blocks.insert(target.place, state);
+        } else if self.machines.get_by_material(material).is_some() {
             let state = self.default_machine_state(target.place, material);
             self.machine_blocks.entry(target.place).or_insert(state);
         }
@@ -713,6 +825,12 @@ impl InGameSession {
         if self.robot_id_at(target.hit).is_some() {
             return self.toggle_robot_mode(target.hit);
         }
+        if target.material == self.processor_material() {
+            if self.selected_chip().is_some() {
+                return self.install_selected_chip(target.hit);
+            }
+            return self.open_processor_editor(target.hit);
+        }
         if self.machines.get_by_material(target.material).is_some() {
             if self.selected_item().is_some() {
                 return self.insert_selected_into_machine(target.hit);
@@ -727,6 +845,7 @@ impl InGameSession {
         self.maintain_creature_population();
         let creature_changed = self.tick_creatures();
         self.tick_robots();
+        self.tick_scripts();
         let positions = self.machine_blocks.keys().copied().collect::<Vec<_>>();
         let mut smelted_iron = 0u64;
         for pos in positions {
@@ -748,7 +867,7 @@ impl InGameSession {
         if smelted_iron > 0 {
             self.apply_event("smelt_ingot", smelted_iron);
         }
-        creature_changed
+        creature_changed || !self.pending_packets.is_empty()
     }
 
     #[must_use]
@@ -762,6 +881,163 @@ impl InGameSession {
 
     pub fn drain_packets(&mut self) -> Vec<ServerPacket> {
         self.pending_packets.drain(..).collect()
+    }
+
+    pub fn close_script_editor(&mut self) {
+        self.script_editor = None;
+    }
+
+    pub fn script_editor_append(&mut self, text: &str) {
+        let Some(editor) = &mut self.script_editor else {
+            return;
+        };
+        editor.source_code.push_str(text);
+    }
+
+    pub fn script_editor_backspace(&mut self) {
+        let Some(editor) = &mut self.script_editor else {
+            return;
+        };
+        let _ = editor.source_code.pop();
+    }
+
+    pub fn set_script_editor_language(&mut self, language: ScriptLanguage) {
+        let Some((pos, previous_language, previous_source)) = self
+            .script_editor
+            .as_ref()
+            .map(|editor| (editor.pos, editor.language, editor.source_code.clone()))
+        else {
+            return;
+        };
+        if previous_language == language {
+            return;
+        }
+        if let Some(processor) = self.processor_blocks.get_mut(&pos)
+            && processor.processor.running
+        {
+            self.script_runtime
+                .stop(processor.processor.runtime_id())
+                .expect("stop processor before changing editor language");
+            processor.processor.running = false;
+        }
+        let replace_with_default = previous_source.trim().is_empty()
+            || previous_source == Self::default_processor_source(previous_language);
+        let editor = self
+            .script_editor
+            .as_mut()
+            .expect("script editor should still be open");
+        editor.language = language;
+        editor.running = false;
+        if replace_with_default {
+            editor.source_code = Self::default_processor_source(language).to_owned();
+        }
+        editor.push_terminal(
+            ScriptMessageKind::Info,
+            format!("switched runtime target to {}", language.as_str()),
+        );
+    }
+
+    pub fn save_script_editor(&mut self) -> bool {
+        let Some(editor) = self.script_editor.clone() else {
+            return false;
+        };
+        let wasm = match editor.language {
+            ScriptLanguage::Python => None,
+            ScriptLanguage::Wasm => match compile_wasm_script(&editor.source_code) {
+                Ok(wasm) => Some(wasm),
+                Err(error) => {
+                    let message = anyhow::Error::to_string(&error);
+                    self.script_editor
+                        .as_mut()
+                        .expect("script editor should still be open")
+                        .push_terminal(ScriptMessageKind::CompileError, message);
+                    return false;
+                }
+            },
+        };
+        self.ensure_processor_block(editor.pos);
+        let processor = self
+            .processor_blocks
+            .get_mut(&editor.pos)
+            .unwrap_or_else(|| panic!("missing processor block state at {:?}", editor.pos));
+        processor.processor.language = editor.language;
+        processor.processor.source_code = editor.source_code.clone();
+        processor.processor.wasm_bytes = wasm;
+        processor.processor.compiled_cache = None;
+        processor.processor.running = false;
+        let compiled_cache = match self.script_runtime.validate_and_upsert_with_cache(
+            &self.script_validator,
+            processor.processor.as_instance(),
+            None,
+        ) {
+            Ok(compiled_cache) => compiled_cache,
+            Err(error) => {
+                self.script_editor
+                    .as_mut()
+                    .expect("script editor should still be open")
+                    .push_terminal(
+                        ScriptMessageKind::ValidationError,
+                        anyhow::Error::to_string(&error),
+                    );
+                return false;
+            }
+        };
+        processor.processor.compiled_cache = compiled_cache;
+        let editor_state = self
+            .script_editor
+            .as_mut()
+            .expect("script editor should still be open");
+        editor_state.running = false;
+        editor_state.push_terminal(ScriptMessageKind::Info, "saved processor script");
+        true
+    }
+
+    pub fn start_script_editor(&mut self) -> bool {
+        let Some(editor) = self.script_editor.clone() else {
+            return false;
+        };
+        if !self.save_script_editor() {
+            return false;
+        }
+        let processor = self
+            .processor_blocks
+            .get_mut(&editor.pos)
+            .unwrap_or_else(|| panic!("missing processor block state at {:?}", editor.pos));
+        self.script_runtime
+            .start(processor.processor.runtime_id())
+            .expect("start local processor runtime");
+        processor.processor.running = true;
+        self.script_editor
+            .as_mut()
+            .expect("script editor should still be open")
+            .running = true;
+        self.script_editor
+            .as_mut()
+            .expect("script editor should still be open")
+            .push_terminal(ScriptMessageKind::Info, "processor running");
+        true
+    }
+
+    pub fn stop_script_editor(&mut self) -> bool {
+        let Some(editor) = self.script_editor.clone() else {
+            return false;
+        };
+        let Some(processor) = self.processor_blocks.get_mut(&editor.pos) else {
+            return false;
+        };
+        self.script_runtime
+            .stop(processor.processor.runtime_id())
+            .expect("stop local processor runtime");
+        processor.processor.running = false;
+        self.script_editor
+            .as_mut()
+            .expect("script editor should still be open")
+            .running = false;
+        self.script_editor
+            .as_mut()
+            .expect("script editor should still be open")
+            .push_terminal(ScriptMessageKind::Info, "processor paused");
+        true
     }
 
     fn apply_material_event(&mut self, material: MaterialId, amount: u64) {
@@ -786,6 +1062,91 @@ impl InGameSession {
                 temperature: 293,
             },
         }
+    }
+
+    fn default_processor_state(
+        &mut self,
+        pos: WorldPos,
+        material: MaterialId,
+    ) -> ProcessorBlockState {
+        let id = ScriptId(self.next_script_id);
+        self.next_script_id += 1;
+        ProcessorBlockState {
+            machine: self.default_machine_state(pos, material),
+            processor: ScriptProcessorState {
+                id,
+                pos,
+                chip: ComputeChip::StoneLogic,
+                language: ScriptLanguage::Python,
+                source_code: Self::default_processor_source(ScriptLanguage::Python).to_owned(),
+                wasm_bytes: None,
+                compiled_cache: None,
+                running: false,
+            },
+        }
+    }
+
+    fn ensure_processor_block(&mut self, pos: WorldPos) {
+        if self.processor_blocks.contains_key(&pos) {
+            return;
+        }
+        let material = self.world.get_voxel_lazy(pos).material;
+        assert_eq!(
+            material,
+            self.processor_material(),
+            "processor state requested at non-processor voxel {pos:?}"
+        );
+        let state = self.default_processor_state(pos, material);
+        self.machine_blocks.insert(pos, state.machine.clone());
+        self.processor_blocks.insert(pos, state);
+    }
+
+    fn open_processor_editor(&mut self, pos: WorldPos) -> bool {
+        self.ensure_processor_block(pos);
+        let processor = self
+            .processor_blocks
+            .get(&pos)
+            .unwrap_or_else(|| panic!("missing processor block state at {pos:?}"));
+        self.script_editor = Some(ScriptEditorState::new(
+            pos,
+            processor.processor.language,
+            processor.processor.chip,
+            processor.processor.source_code.clone(),
+            processor.processor.running,
+        ));
+        true
+    }
+
+    fn install_selected_chip(&mut self, pos: WorldPos) -> bool {
+        let Some(chip) = self.selected_chip() else {
+            return false;
+        };
+        let Some(stack) = self.selected_item() else {
+            return false;
+        };
+        if self.inventory.extract_item(stack.item, 1) == 0 {
+            return false;
+        }
+        self.ensure_processor_block(pos);
+        let processor = self
+            .processor_blocks
+            .get_mut(&pos)
+            .unwrap_or_else(|| panic!("missing processor block state at {pos:?}"));
+        processor.processor.chip = chip;
+        processor.processor.compiled_cache = None;
+        processor.processor.running = false;
+        let _ = self.script_runtime.stop(processor.processor.runtime_id());
+        if let Some(editor) = &mut self.script_editor
+            && editor.pos == pos
+        {
+            editor.chip = chip;
+            editor.running = false;
+            editor.push_terminal(
+                ScriptMessageKind::Info,
+                format!("installed chip {}", chip.as_str()),
+            );
+        }
+        true
     }
 
     fn insert_selected_into_machine(&mut self, pos: WorldPos) -> bool {
@@ -853,6 +1214,38 @@ impl InGameSession {
         self.materials
             .id_of("service_robot")
             .expect("materials.toml must define service_robot")
+    }
+
+    fn processor_material(&self) -> MaterialId {
+        self.materials
+            .id_of("processor_block")
+            .expect("materials.toml must define processor_block")
+    }
+
+    fn default_processor_source(language: ScriptLanguage) -> &'static str {
+        match language {
+            ScriptLanguage::Python => include_str!("../assets/scripts/default_processor.py"),
+            ScriptLanguage::Wasm => include_str!("../assets/scripts/default_processor.wat"),
+        }
+    }
+
+    fn chip_for_item_name(name: &str) -> Option<ComputeChip> {
+        match name {
+            "stone_logic_chip" => Some(ComputeChip::StoneLogic),
+            "silicon_control_chip" => Some(ComputeChip::SiliconControl),
+            "cryo_compute_chip" => Some(ComputeChip::CryoCompute),
+            "radiation_hardened_ai_chip" => Some(ComputeChip::RadiationHardenedAi),
+            _ => None,
+        }
+    }
+
+    fn selected_chip(&self) -> Option<ComputeChip> {
+        let stack = self.selected_item()?;
+        let name = self
+            .items
+            .name_of(stack.item)
+            .unwrap_or_else(|| panic!("missing selected item name for {}", stack.item));
+        Self::chip_for_item_name(name)
     }
 
     fn iron_ore_material(&self) -> MaterialId {
@@ -955,6 +1348,176 @@ impl InGameSession {
                 (pos.x - origin.x).abs() + (pos.y - origin.y).abs() + (pos.z - origin.z).abs()
             })
             .copied()
+    }
+
+    fn offset_world_pos(origin: WorldPos, offset: CellOffset) -> WorldPos {
+        WorldPos {
+            x: origin.x + i64::from(offset.dx),
+            y: origin.y + i64::from(offset.dy),
+            z: origin.z + i64::from(offset.dz),
+        }
+    }
+
+    fn sample_script_context(&mut self, pos: WorldPos) -> ScriptTickContext {
+        let mut sensed_voxels = FxHashMap::default();
+        for dz in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
+            for dy in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
+                for dx in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
+                    let offset = CellOffset::new(dx, dy, dz);
+                    let target = Self::offset_world_pos(pos, offset);
+                    sensed_voxels.insert(offset, self.world.get_voxel_lazy(target).material);
+                }
+            }
+        }
+        ScriptTickContext {
+            tick: self.world_tick,
+            sensed_voxels,
+        }
+    }
+
+    fn apply_script_effect(
+        &mut self,
+        processor_pos: WorldPos,
+        effect: ScriptEffect,
+    ) -> Result<(), String> {
+        match effect {
+            ScriptEffect::Print(text) => {
+                if let Some(editor) = &mut self.script_editor
+                    && editor.pos == processor_pos
+                {
+                    editor.push_terminal(ScriptMessageKind::Info, text.clone());
+                }
+                self.pending_packets.push(ServerPacket::ScriptOutput {
+                    pos: processor_pos,
+                    text,
+                });
+                Ok(())
+            }
+            ScriptEffect::PlaceVoxel { offset, material } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                if self.world.get_voxel_lazy(target).material != 0 {
+                    return Err(format!("script place target {:?} is occupied", target));
+                }
+                let _ = self.world.set_voxel_lazy(
+                    target,
+                    cosmos_core::voxel::Voxel {
+                        material,
+                        temperature: 293,
+                        ..cosmos_core::voxel::Voxel::VACUUM
+                    },
+                );
+                self.pending_packets
+                    .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                        pos: target,
+                        material,
+                    }));
+                Ok(())
+            }
+            ScriptEffect::RemoveVoxel { offset } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                if self.world.get_voxel_lazy(target).material == 0 {
+                    return Err(format!("script remove target {:?} is empty", target));
+                }
+                let _ = self
+                    .world
+                    .set_voxel_lazy(target, cosmos_core::voxel::Voxel::VACUUM);
+                self.pending_packets
+                    .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                        pos: target,
+                        material: 0,
+                    }));
+                Ok(())
+            }
+            ScriptEffect::MoveRobot { target } => {
+                let world_target = Self::offset_world_pos(processor_pos, target);
+                let Some(robot_id) = self.robot_id_at(world_target).or_else(|| {
+                    self.robots
+                        .iter()
+                        .min_by_key(|(_, robot)| {
+                            let pos = robot.pose().position;
+                            (pos.x - processor_pos.x).abs()
+                                + (pos.y - processor_pos.y).abs()
+                                + (pos.z - processor_pos.z).abs()
+                        })
+                        .map(|(id, _)| *id)
+                }) else {
+                    return Err("processor has no robot to control".into());
+                };
+                if self.move_robot_actor(robot_id, world_target) {
+                    Ok(())
+                } else {
+                    Err(format!("robot could not move toward {:?}", world_target))
+                }
+            }
+        }
+    }
+
+    fn tick_scripts(&mut self) {
+        let active = self
+            .processor_blocks
+            .values()
+            .filter(|processor| processor.processor.running)
+            .map(|processor| (processor.processor.runtime_id(), processor.processor.pos))
+            .collect::<Vec<_>>();
+        if active.is_empty() {
+            return;
+        }
+        let budgets = self
+            .script_runtime
+            .allocated_budgets(GlobalScriptBudget::default());
+        let contexts = active
+            .iter()
+            .map(|(id, pos)| (*id, self.sample_script_context(*pos)))
+            .collect::<FxHashMap<_, _>>();
+        for result in self.script_runtime.tick(&budgets, contexts) {
+            match result {
+                ScriptTickResult::Output(output) => {
+                    for effect in output.effects {
+                        if let Err(error) = self.apply_script_effect(output.pos, effect) {
+                            if let Some(editor) = &mut self.script_editor
+                                && editor.pos == output.pos
+                            {
+                                editor
+                                    .push_terminal(ScriptMessageKind::RuntimeError, error.clone());
+                                editor.running = false;
+                            }
+                            self.pending_packets.push(ServerPacket::ScriptError {
+                                pos: output.pos,
+                                error,
+                            });
+                            let Some(processor) = self.processor_blocks.get_mut(&output.pos) else {
+                                panic!("script output missing processor block at {:?}", output.pos);
+                            };
+                            self.script_runtime
+                                .stop(processor.processor.runtime_id())
+                                .expect("stop processor after local script error");
+                            processor.processor.running = false;
+                            break;
+                        }
+                    }
+                }
+                ScriptTickResult::Trap(trap) => {
+                    let Some(processor) = self.processor_blocks.get_mut(&trap.pos) else {
+                        panic!("script trap missing processor block at {:?}", trap.pos);
+                    };
+                    processor.processor.running = false;
+                    processor.processor.compiled_cache = self
+                        .script_runtime
+                        .serialize_compiled_module(trap.processor)
+                        .expect("serialize trapped processor module");
+                    if let Some(editor) = &mut self.script_editor
+                        && editor.pos == trap.pos
+                    {
+                        editor.running = false;
+                        editor.push_terminal(ScriptMessageKind::RuntimeError, trap.error.clone());
+                    }
+                    self.pending_packets.push(ServerPacket::ScriptError {
+                        pos: trap.pos,
+                        error: trap.error,
+                    });
+                }
+            }
+        }
     }
 
     fn record_player_scent(&mut self, pos: WorldPos) {
@@ -1204,7 +1767,8 @@ impl InGameSession {
         for y in (bottom..=top).rev() {
             let air = WorldPos { x, y, z };
             let ground = WorldPos { x, y: y - 1, z };
-            if self.world.get_voxel_lazy(air).material == 0 && self.world.get_voxel_lazy(ground).material != 0
+            if self.world.get_voxel_lazy(air).material == 0
+                && self.world.get_voxel_lazy(ground).material != 0
             {
                 return Some(air);
             }
@@ -2136,6 +2700,7 @@ mod tests {
     use cosmos_core::material::MaterialRegistry;
     use cosmos_core::poi::PoiRegistry;
     use cosmos_core::recipe::RecipeRegistry;
+    use cosmos_core::script::{ComputeChip, ScriptLanguage};
     use cosmos_industry::MachineRegistry;
     use cosmos_net::ServerPacket;
     use cosmos_planet::{GameWorld, PlanetRegistry, VegetationRegistry};
@@ -2199,6 +2764,20 @@ mod tests {
             y: origin.y + dy,
             z: origin.z + dz,
         }
+    }
+
+    fn wasm_terminal_script() -> &'static str {
+        concat!(
+            "(module\n",
+            "  (import \"cosmos\" \"display_print\" (func $display_print (param i32 i32)))\n",
+            "  (memory (export \"memory\") 1)\n",
+            "  (data (i32.const 0) \"wasm ok\")\n",
+            "  (func (export \"tick\")\n",
+            "    i32.const 0\n",
+            "    i32.const 7\n",
+            "    call $display_print)\n",
+            ")\n",
+        )
     }
 
     fn spawn_test_creature(session: &mut InGameSession) -> (ActorId, WorldPos) {
@@ -2756,6 +3335,132 @@ mod tests {
             session
                 .progress()
                 .is_unlocked(&cosmos_core::achievement::AchievementId::new("alchemist"))
+        );
+    }
+
+    #[test]
+    fn processor_block_installs_chip_and_opens_editor() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let item_registry = items();
+        let processor_item = item_id(&item_registry, "processor_block");
+        let chip_item = item_id(&item_registry, "silicon_control_chip");
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            item_registry.clone(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_slot = session
+            .inventory
+            .slots()
+            .iter()
+            .position(|slot| slot.stack.map(|stack| stack.item) == Some(processor_item))
+            .expect("processor slot");
+        let chip_slot = session
+            .inventory
+            .slots()
+            .iter()
+            .position(|slot| slot.stack.map(|stack| stack.item) == Some(chip_item))
+            .expect("chip slot");
+        session.quickbar[5] = processor_slot;
+        session.quickbar[6] = chip_slot;
+        let origin = session.player_position();
+        let processor_pos = offset(origin, 0, 2, 0);
+        let support_pos = offset(origin, 0, 1, 0);
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(processor_pos, cosmos_core::voxel::Voxel::VACUUM);
+
+        session.select_slot(5);
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: support_pos,
+                place: processor_pos,
+                face: Direction::PosY,
+                material: active_planet.surface_material,
+            }),
+        });
+        assert!(session.place_selected());
+
+        session.select_slot(6);
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: processor_pos,
+                place: offset(origin, 0, 3, 0),
+                face: Direction::PosY,
+                material: session.processor_material(),
+            }),
+        });
+        assert!(session.interact_target());
+
+        session.select_slot(0);
+        assert!(session.interact_target());
+        let editor = session
+            .script_editor()
+            .expect("processor editor should open");
+        assert_eq!(editor.pos, processor_pos);
+        assert_eq!(editor.chip, ComputeChip::SiliconControl);
+    }
+
+    #[test]
+    fn wasm_script_editor_compiles_and_runs_wat_source() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        assert!(session.open_processor_editor(processor_pos));
+        session.set_script_editor_language(ScriptLanguage::Wasm);
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.source_code = wasm_terminal_script().to_owned();
+
+        assert!(session.save_script_editor());
+        assert!(session.start_script_editor());
+        let _ = session.tick_world();
+
+        let processor = session
+            .processor_blocks
+            .get(&processor_pos)
+            .expect("processor block state");
+        assert_eq!(processor.processor.language, ScriptLanguage::Wasm);
+        assert!(processor.processor.wasm_bytes.is_some());
+        let editor = session
+            .script_editor()
+            .expect("processor editor should remain open");
+        assert!(editor.running);
+        assert!(
+            editor
+                .terminal
+                .iter()
+                .any(|entry| entry.text.contains("wasm ok"))
         );
     }
 

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use cosmos_net::ChunkDataPacket;
 use cosmos_storage::{
-    ChatRecord, ChunkRecord, CreatureRecord, DirtyChunk, StorageDatabase,
+    ChatRecord, ChunkRecord, CreatureRecord, DirtyChunk, ScriptRecord, StorageDatabase,
 };
 
 use crate::ingame::InGameSession;
@@ -15,6 +15,7 @@ pub struct ResumeSnapshot {
     pub player: cosmos_storage::PlayerRecord,
     pub chunks: Vec<ChunkRecord>,
     pub creatures: Vec<CreatureRecord>,
+    pub scripts: Vec<ScriptRecord>,
     pub chat: Vec<ChatRecord>,
 }
 
@@ -56,6 +57,7 @@ pub fn save_singleplayer_session(path: &Path, session: &InGameSession) -> anyhow
     storage.write_chunk_batch(&chunks)?;
     storage.write_player(LOCAL_PLAYER_ID, &session.snapshot_player_record())?;
     storage.replace_creatures(&session.snapshot_creature_records())?;
+    storage.replace_scripts(&session.snapshot_script_records())?;
     storage.replace_chat_history(&snapshot_chat_records(session))?;
     Ok(())
 }
@@ -73,6 +75,11 @@ pub fn load_singleplayer_snapshot(path: &Path) -> anyhow::Result<Option<ResumeSn
         player,
         chunks: storage.load_chunks()?,
         creatures: storage.load_creatures()?,
+        scripts: storage
+            .load_scripts()?
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect(),
         chat: storage.load_chat_history(CHAT_HISTORY_LIMIT)?,
     }))
 }
@@ -95,6 +102,7 @@ impl ResumeSnapshot {
         session.restore_player_record(self.player.clone());
         session.restore_chat_records(&self.chat);
         session.restore_creature_records(&self.creatures);
+        session.restore_script_records(&self.scripts);
     }
 }
 
@@ -181,14 +189,8 @@ mod tests {
         assert_eq!(snapshot.chat.len(), 1);
         assert_eq!(snapshot.creatures.len(), session.creature_count());
 
-        let mut restored_world = GameWorld::new(
-            planets,
-            biomes,
-            vegetation,
-            pois,
-            creatures,
-            behaviors,
-        );
+        let mut restored_world =
+            GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
         restored_world.prewarm_spawn_area(&active_planet, 1);
         snapshot
             .restore_world(&mut restored_world)
@@ -210,5 +212,78 @@ mod tests {
         assert_eq!(restored.progress(), session.progress());
         assert_eq!(restored.chat().history(), session.chat().history());
         assert_eq!(restored.creature_count(), session.creature_count());
+    }
+
+    #[test]
+    fn singleplayer_save_round_trips_scripts() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("singleplayer.redb");
+        let planets = compiled_assets::planets();
+        let biomes = compiled_assets::biomes();
+        let vegetation = compiled_assets::vegetation();
+        let pois = compiled_assets::pois();
+        let items = compiled_assets::items();
+        let materials = compiled_assets::materials();
+        let machines = compiled_assets::machines();
+        let recipes = compiled_assets::recipes();
+        let achievements = compiled_assets::achievements();
+        let creatures = compiled_assets::creatures();
+        let behaviors = compiled_assets::behaviors();
+        let active_planet = planets
+            .get_by_name("start")
+            .expect("missing start planet")
+            .clone();
+        let mut world = GameWorld::new(
+            planets.clone(),
+            biomes.clone(),
+            vegetation.clone(),
+            pois.clone(),
+            creatures.clone(),
+            behaviors.clone(),
+        );
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            items.clone(),
+            materials.clone(),
+            machines.clone(),
+            recipes.clone(),
+            achievements.clone(),
+        );
+        let processor_material = materials
+            .id_of("processor_block")
+            .expect("processor material");
+        let processor_pos = cosmos_core::coord::WorldPos {
+            x: session.player_position().x,
+            y: session.player_position().y + 2,
+            z: session.player_position().z,
+        };
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        session.restore_script_records(&[cosmos_storage::ScriptRecord {
+            id: 1,
+            pos: processor_pos,
+            chip: cosmos_core::script::ComputeChip::SiliconControl,
+            language: cosmos_core::script::ScriptLanguage::Python,
+            source_code: b"def tick() -> int:\n    return 0\n".to_vec(),
+            wasm_bytes: None,
+            compiled_cache: None,
+            running: false,
+        }]);
+
+        save_singleplayer_session(&path, &session).expect("save session");
+        let snapshot = load_singleplayer_snapshot(&path)
+            .expect("load snapshot")
+            .expect("saved snapshot");
+        assert_eq!(snapshot.scripts.len(), 1);
+        assert_eq!(snapshot.scripts[0].pos, processor_pos);
     }
 }

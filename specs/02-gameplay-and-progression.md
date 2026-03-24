@@ -150,7 +150,7 @@ Automation unfolds in four layers:
 1. **Manual play**: hand-mining, hand-crafting, manual placement
 2. **Simple mechanics**: conveyors, pipes, hoppers — physical transport
 3. **Electrical networks and sensors**: signal wires, logic gates, timers, sensors, actuators
-4. **Processing blocks and scripts**: Python-facing scripting via Wasmtime, full programmatic control
+4. **Processing blocks and scripts**: Python-first scripting with a unified host API, plus advanced Wasm deployment for full programmatic control
 
 This ladder is central to the game's identity. Each layer provides a genuine capability increase, not just a convenience shortcut.
 
@@ -158,7 +158,7 @@ This ladder is central to the game's identity. Each layer provides a genuine cap
 
 A processing block must have a compute chip installed before it can run scripted logic. Chip quality affects:
 
-- Wasmtime fuel per tick
+- compute budget per tick (implemented as Wasmtime fuel for Wasm and interpreter budgets for Python)
 - memory limit
 - concurrency / execution capacity
 - infrastructure pressure: power consumption, cooling requirement, physical space
@@ -179,7 +179,7 @@ This achieves two goals simultaneously:
 
 ## Long-term AI inference
 
-The design reserves a far-future path for AI inference inside the game's Python-facing environment. That is not a current implementation goal, but the architecture is intended to leave space for inference backends rather than assuming the feature exists now.
+The design reserves a far-future path for AI inference inside the game's scripting environment. That is not a current implementation goal, but the architecture is intended to leave space for inference backends rather than assuming the feature exists now.
 
 ## Achievement system
 

@@ -19,7 +19,7 @@ They intentionally do **not** split content into "implemented" versus "planned" 
 - [05-rendering-platforms-and-performance.md](./05-rendering-platforms-and-performance.md) — S64, full compute pipeline, ReSTIR GI, atmosphere, quality, DRS, LOD, platform backends
 - [06-audio-and-voice.md](./06-audio-and-voice.md) — acoustic ray tracing, reverb, medium effects, spatial voice communication
 - [07-networking-storage-and-runtime.md](./07-networking-storage-and-runtime.md) — QUIC transport, persistence, server game loop, runtime decomposition, parallelism
-- [08-industry-scripting-and-automation.md](./08-industry-scripting-and-automation.md) — signals, machines, logistics, power, agriculture, Wasmtime scripting, compute chips
+- [08-industry-scripting-and-automation.md](./08-industry-scripting-and-automation.md) — signals, machines, logistics, power, agriculture, dual-runtime scripting (RustPython + Wasm), compute chips
 - [09-ui-social-and-achievements.md](./09-ui-social-and-achievements.md) — egui UI, chat, building tools, script editor, achievement UI
 - [10-testing-quality-and-tooling.md](./10-testing-quality-and-tooling.md) — unit tests, proptest, golden images, deterministic replay, CI pipeline
 - [11-workspace-and-code-organization.md](./11-workspace-and-code-organization.md) — crate structure, dependency DAG, ServerMode, data-driven config, tech stack

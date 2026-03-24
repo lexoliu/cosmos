@@ -11,7 +11,7 @@ The project vision is for players to:
 - industrialize and automate production
 - build ships and leave the atmosphere
 - explore new planets for new materials and capabilities
-- script machines and robots using Python-facing tooling backed by Wasmtime
+- script machines and robots using Python-first tooling backed by a unified scripting host with RustPython and Wasmtime/Wasm runtimes
 - eventually play cooperatively or competitively in multiplayer
 
 ## Core design principles

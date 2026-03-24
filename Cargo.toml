@@ -60,8 +60,8 @@ kira = "0.12"
 cpal = "0.17"
 opus = "0.3"
 wasmtime = "*"
-wasmtime-wasi = "*"
-wit-bindgen = "*"
+rustpython-vm = "0.4.0"
+wat = "1"
 gltf = "1"
 gilrs = "0.11"
 thiserror = "2"
@@ -74,7 +74,6 @@ fontdb = "0.23"
 puffin = "0.20"
 criterion = "0.8"
 proptest = "1"
-
 [dependencies]
 cosmos-core = { path = "core" }
 cosmos-voxel = { path = "voxel" }
@@ -82,6 +81,7 @@ cosmos-simulate = { path = "simulate" }
 cosmos-render = { path = "render" }
 cosmos-audio = { path = "audio" }
 cosmos-net = { path = "net" }
+cosmos-script = { path = "script" }
 cosmos-planet = { path = "planet" }
 cosmos-industry = { path = "industry" }
 cosmos-storage = { path = "storage" }
@@ -104,6 +104,7 @@ gltf.workspace = true
 smallvec.workspace = true
 rustc-hash.workspace = true
 dirs.workspace = true
+wat.workspace = true
 
 [dev-dependencies]
 cosmos-test-harness = { path = "test-harness" }

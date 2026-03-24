@@ -1,6 +1,6 @@
 use tokio::sync::mpsc;
 
-use crate::record::{ChatRecord, ChunkRecord, ScriptRecord};
+use crate::record::{ChatRecord, ChunkRecord, ScriptRecord, WORLD_POS_KEY_LEN};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirtyChunk {
@@ -11,7 +11,10 @@ pub struct DirtyChunk {
 pub enum StorageCommand {
     WriteChunk(DirtyChunk),
     WriteEvent(Vec<u8>),
-    WriteScript { key: [u8; 12], record: ScriptRecord },
+    WriteScript {
+        key: [u8; WORLD_POS_KEY_LEN],
+        record: ScriptRecord,
+    },
     AppendChat(ChatRecord),
 }
 
@@ -44,7 +47,7 @@ impl StorageFacade {
 
     pub async fn enqueue_script(
         &self,
-        key: [u8; 12],
+        key: [u8; WORLD_POS_KEY_LEN],
         record: ScriptRecord,
     ) -> Result<(), mpsc::error::SendError<StorageCommand>> {
         self.tx
@@ -65,8 +68,10 @@ mod tests {
     use tempfile::tempdir;
     use tokio::sync::mpsc;
 
+    use cosmos_core::script::ScriptLanguage;
+
     use crate::facade::{StorageCommand, StorageFacade};
-    use crate::record::{ChatRecord, ChunkRecord, ScriptRecord};
+    use crate::record::{ChatRecord, ChunkRecord, ScriptRecord, WORLD_POS_KEY_LEN};
     use crate::worker::{StorageBatchPolicy, StorageDatabase, StorageWorker};
 
     #[tokio::test]
@@ -97,16 +102,22 @@ mod tests {
         }
 
         let script = ScriptRecord {
+            id: 9,
+            pos: cosmos_core::coord::WorldPos { x: 1, y: 2, z: 3 },
+            chip: cosmos_core::script::ComputeChip::SiliconControl,
+            language: ScriptLanguage::Wasm,
             source_code: b"src".to_vec(),
-            wasm_bytes: b"wasm".to_vec(),
+            wasm_bytes: Some(b"wasm".to_vec()),
+            compiled_cache: Some(b"cache".to_vec()),
+            running: false,
         };
         facade
-            .enqueue_script([0; 12], script.clone())
+            .enqueue_script([0; WORLD_POS_KEY_LEN], script.clone())
             .await
             .expect("enqueue script");
         match rx.recv().await.expect("receive script") {
             StorageCommand::WriteScript { key, record } => {
-                assert_eq!(key, [0; 12]);
+                assert_eq!(key, [0; WORLD_POS_KEY_LEN]);
                 assert_eq!(record, script);
             }
             other => panic!("unexpected command: {other:?}"),

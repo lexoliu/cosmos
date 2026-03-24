@@ -53,6 +53,32 @@ max_stack = 8
 material = 9
 
 [[item]]
+name = "processor_block"
+kind = { Block = { material = 10 } }
+max_stack = 8
+material = 10
+
+[[item]]
+name = "stone_logic_chip"
+kind = "Component"
+max_stack = 16
+
+[[item]]
+name = "silicon_control_chip"
+kind = "Component"
+max_stack = 16
+
+[[item]]
+name = "cryo_compute_chip"
+kind = "Component"
+max_stack = 16
+
+[[item]]
+name = "radiation_hardened_ai_chip"
+kind = "Component"
+max_stack = 16
+
+[[item]]
 name = "stone_pickaxe"
 kind = { Tool = { tool_type = "Pickaxe", tier = 1, durability = 96, efficiency = 1.0 } }
 max_stack = 1

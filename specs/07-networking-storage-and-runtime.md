@@ -51,14 +51,19 @@ ClientPacket {
     PlaceVoxel,
     RemoveVoxel,
     ChatSend { content: String },
-    ScriptSave { pos: WorldPos, source_code: Vec<u8>, wasm_bytes: Vec<u8> },
+    ScriptSave {
+        pos: WorldPos,
+        language: ScriptLanguage,
+        source_code: Vec<u8>,
+        wasm_bytes: Option<Vec<u8>>,
+    },
     ScriptRun { pos: WorldPos },
     ScriptStop { pos: WorldPos },
     VoiceFrame { opus_data: Vec<u8> },
 }
 ```
 
-Note: `ScriptSave` carries both source code (for editing/auditing) and compiled wasm bytes (the client compiles via Waspy). The server runs the wasm but never interprets the source.
+Note: `ScriptSave` always carries source code for editing/auditing. Python programs are stored as source and executed through RustPython; advanced Wasm programs additionally carry `wasm_bytes` and execute through Wasmtime. Both runtimes share the same host capability model and chip-derived quota system.
 
 ### Server → Client
 
@@ -154,7 +159,7 @@ The storage crate (`cosmos-storage`) provides a redb-backed persistence layer.
 | Table | Key | Value | Purpose |
 |-------|-----|-------|---------|
 | `CHUNK_TABLE` | `[u8; 12]` (ChunkCoord) | `Vec<u8>` (zstd-compressed ChunkData) | World voxel persistence |
-| `SCRIPT_TABLE` | `[u8; 12]` (WorldPos) | `Vec<u8>` (bitcode ScriptRecord) | Script source + compiled wasm |
+| `SCRIPT_TABLE` | `[u8; 12]` (WorldPos) | `Vec<u8>` (bitcode ScriptRecord) | Script language + source + optional compiled wasm/cache |
 | `CHAT_TABLE` | `u64` (timestamp) | `Vec<u8>` (bitcode ChatRecord) | Chat history |
 | `CREATURE_TABLE` | `u64` (creature id) | `Vec<u8>` (bitcode CreatureState) | Creature position, health, needs, behavior state |
 | `EVENT_TABLE` | — | — | World event log |
@@ -164,8 +169,10 @@ The storage crate (`cosmos-storage`) provides a redb-backed persistence layer.
 
 ```
 ScriptRecord {
-    source_code: Vec<u8>,    // UTF-8 (Python/Waspy), for editing and auditing only
-    wasm_bytes: Vec<u8>,     // client-compiled artifact, server executes this
+    language: ScriptLanguage,
+    source_code: Vec<u8>,         // UTF-8 script source, canonical editable form
+    wasm_bytes: Option<Vec<u8>>,  // present for Wasm programs, absent for pure Python programs
+    compiled_cache: Option<Vec<u8>>,
 }
 ```
 
@@ -192,8 +199,8 @@ Ring buffer retention: keep most recent N messages (default 100,000). Oldest mes
 
 ### Script persistence
 
-- Written on player save (source + wasm simultaneously)
-- Server restart: load `wasm_bytes` from table → wasmtime validate → instantiate → resume execution
+- Written on player save together with `language`
+- Server restart: Python programs reload source into RustPython; Wasm programs reload `wasm_bytes` into Wasmtime, validate, and restore compiled cache when available
 - Script deletion (block destroyed) → remove from table
 
 ### Player data
@@ -240,7 +247,7 @@ The active plan decomposes runtime execution into six execution resources:
 - Network I/O (client↔server QUIC)
 - Disk I/O (redb via `spawn_blocking`)
 - Chunk generation (rayon via `spawn_blocking` + oneshot bridge)
-- Script compilation (`spawn_blocking`)
+- Optional Wasm compilation / validation (`spawn_blocking`)
 - Blueprint save/load (`tokio::fs`)
 
 ### Audio thread (kira internal)
@@ -264,7 +271,7 @@ The active plan decomposes runtime execution into six execution resources:
 | Client network receive | `quinn::RecvStream` (natively async) | IO pool |
 | World event persistence | game thread → channel → IO task batch write | IO pool |
 | Blueprint save/load | `tokio::fs` or `spawn_blocking` | IO pool |
-| Script compilation | `spawn_blocking` (WASM validation/compilation may be slow) | IO pool |
+| Script compilation / validation | `spawn_blocking` (Wasm build/validation may be slow) | IO pool |
 | Chunk GPU upload | `queue.write_buffer` synchronous call (actually non-blocking) | Render thread |
 
 ## GPU async compute
@@ -288,7 +295,7 @@ The architecture is prepared for future wgpu multi-queue support.
 | S64 tree rebuild | `rayon::par_iter` over dirty chunks |
 | Mass property computation | `rayon::par_iter` over VoxelBody chunks |
 | Multi-VoxelBody integration | `rayon::par_iter` over all bodies (mechanically independent) |
-| Script execution | Dedicated script thread pool, not shared with simulation workers |
+| Script execution | Dedicated script thread pool, not shared with simulation workers; hosts both RustPython and Wasmtime workloads |
 | Signal BFS propagation | `rayon::par_iter` over disconnected signal subgraphs |
 | Server tick pipeline | Tick N simulation overlaps with tick N-1 serialization/transmission |
 | NUMA / memory locality | Contiguous chunk memory pools (Vec/slab + index table), spatially sorted, reducing cross-NUMA access on 96-192 core machines |

@@ -11,6 +11,7 @@ pub mod material;
 pub mod poi;
 pub mod reaction;
 pub mod recipe;
+pub mod script;
 pub mod signal;
 pub mod static_data;
 pub mod text;

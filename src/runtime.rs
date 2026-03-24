@@ -16,6 +16,8 @@ use crate::interaction::{
 };
 use crate::menu_view::{LoadingViewModel, StartMenuItemViewModel, StartMenuViewModel};
 use crate::render_bridge::RenderBridge;
+use crate::scripting::ScriptMessageKind;
+use cosmos_core::script::ScriptLanguage;
 use cosmos_render::GpuContext;
 
 struct ActiveToast {
@@ -52,6 +54,7 @@ enum InputAction {
     MenuModePrev,
     Activate,
     OpenChat,
+    ToggleScriptEditor,
     Move(CameraMove),
     SelectQuickbar(usize),
     ReturnToMenu,
@@ -205,6 +208,11 @@ impl ClientRuntime {
                     InputAction::OpenChat
                 }
                 Key::Character(text)
+                    if !session.chat().is_open() && (text == "p" || text == "P") =>
+                {
+                    InputAction::ToggleScriptEditor
+                }
+                Key::Character(text)
                     if !session.chat().is_open() && (text == "w" || text == "W") =>
                 {
                     InputAction::Move(CameraMove::Forward)
@@ -295,6 +303,20 @@ impl ClientRuntime {
             InputAction::OpenChat => {
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     session.open_chat();
+                }
+            }
+            InputAction::ToggleScriptEditor => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    if session.script_editor().is_some() {
+                        session.close_script_editor();
+                    } else if let Some(target) = session.target() {
+                        let _ = session.interact_target();
+                        if session.target() != Some(target) && session.script_editor().is_none() {
+                            session.apply_probe(crate::ingame::InteractionProbeResult {
+                                hit: Some(target),
+                            });
+                        }
+                    }
                 }
             }
             InputAction::Move(movement) => {
@@ -756,6 +778,77 @@ fn draw_screen_ui(
                         ui.add_space(8.0);
                     }
                 });
+
+            if let Some(editor) = session.script_editor().cloned() {
+                let mut selected_language = editor.language;
+                egui::Window::new(format!("Processor {:?}", editor.pos))
+                    .default_width(520.0)
+                    .default_height(420.0)
+                    .show(ctx, |ui| {
+                        ui.label(format!(
+                            "runtime: {} | chip: {} | running: {} | fuel/tick: {} | memory: {} KB",
+                            editor.language.as_str(),
+                            editor.chip.as_str(),
+                            editor.running,
+                            editor.chip.quota().fuel_per_tick,
+                            editor.chip.quota().max_memory_bytes / 1024,
+                        ));
+                        ui.horizontal(|ui| {
+                            ui.label("Target");
+                            ui.radio_value(&mut selected_language, ScriptLanguage::Python, "Python");
+                            ui.radio_value(&mut selected_language, ScriptLanguage::Wasm, "Wasm");
+                        });
+                        match selected_language {
+                            ScriptLanguage::Python => {
+                                ui.small("RustPython runs the source directly for interactive iteration.");
+                            }
+                            ScriptLanguage::Wasm => {
+                                ui.small("Wasm mode expects WAT source and saves compiled wasm bytes.");
+                            }
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Save").clicked() {
+                                let _ = session.save_script_editor();
+                            }
+                            if ui.button("Run").clicked() {
+                                let _ = session.start_script_editor();
+                            }
+                            if ui.button("Stop").clicked() {
+                                let _ = session.stop_script_editor();
+                            }
+                            if ui.button("Close").clicked() {
+                                session.close_script_editor();
+                            }
+                        });
+                        ui.separator();
+                        if let Some(active) = session.script_editor_mut() {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut active.source_code)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_rows(14)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.separator();
+                            ui.label("Terminal");
+                            egui::ScrollArea::vertical()
+                                .max_height(160.0)
+                                .show(ui, |ui| {
+                                    for entry in &active.terminal {
+                                        let color = match entry.kind {
+                                            ScriptMessageKind::Info => Color32::LIGHT_GREEN,
+                                            ScriptMessageKind::CompileError => Color32::LIGHT_RED,
+                                            ScriptMessageKind::ValidationError => Color32::YELLOW,
+                                            ScriptMessageKind::RuntimeError => Color32::RED,
+                                        };
+                                        ui.colored_label(color, &entry.text);
+                                    }
+                                });
+                        }
+                    });
+                if selected_language != editor.language {
+                    session.set_script_editor_language(selected_language);
+                }
+            }
 
             if frame_index % 600 == 0 {
                 ctx.request_repaint();

@@ -4,9 +4,11 @@ use cosmos_core::actor::{ActorPose, ActorProfile};
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::creature::BodyVariation;
 use cosmos_core::item::Inventory;
+use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_core::voxel::MaterialId;
 
 pub const CHUNK_KEY_LEN: usize = 12;
+pub const WORLD_POS_KEY_LEN: usize = 15;
 
 #[must_use]
 pub fn chunk_coord_key(coord: ChunkCoord) -> [u8; CHUNK_KEY_LEN] {
@@ -18,13 +20,25 @@ pub fn chunk_coord_key(coord: ChunkCoord) -> [u8; CHUNK_KEY_LEN] {
 }
 
 #[must_use]
-pub fn world_pos_key(pos: WorldPos) -> [u8; CHUNK_KEY_LEN] {
+pub fn world_pos_key(pos: WorldPos) -> [u8; WORLD_POS_KEY_LEN] {
     let (chunk, local) = pos.to_chunk_and_local();
-    let mut key = chunk_coord_key(chunk);
-    key[9] = local.x;
-    key[10] = local.y;
-    key[11] = local.z;
+    let mut key = [0u8; WORLD_POS_KEY_LEN];
+    key[0..CHUNK_KEY_LEN].copy_from_slice(&chunk_coord_key(chunk));
+    key[12] = local.x;
+    key[13] = local.y;
+    key[14] = local.z;
     key
+}
+
+#[must_use]
+pub fn world_pos_from_key(key: [u8; WORLD_POS_KEY_LEN]) -> WorldPos {
+    let chunk = ChunkCoord {
+        x: i32::from_be_bytes([key[0], key[1], key[2], key[3]]),
+        y: i32::from_be_bytes([key[4], key[5], key[6], key[7]]),
+        z: i32::from_be_bytes([key[8], key[9], key[10], key[11]]),
+    };
+    let local = cosmos_core::coord::LocalPos::new(key[12], key[13], key[14]);
+    chunk.to_world_pos(local)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -35,8 +49,14 @@ pub struct ChunkRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ScriptRecord {
+    pub id: u64,
+    pub pos: WorldPos,
+    pub chip: ComputeChip,
+    pub language: ScriptLanguage,
     pub source_code: Vec<u8>,
-    pub wasm_bytes: Vec<u8>,
+    pub wasm_bytes: Option<Vec<u8>>,
+    pub compiled_cache: Option<Vec<u8>>,
+    pub running: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -102,11 +122,12 @@ mod tests {
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::direction::Direction;
     use cosmos_core::item::Inventory;
+    use cosmos_core::script::{ComputeChip, ScriptLanguage};
 
     use super::{
         CHUNK_KEY_LEN, ChatRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord,
         PlayerAchievementRecord, PlayerRecord, PlayerStatsRecord, ScriptKey, ScriptRecord,
-        chunk_coord_key, world_pos_key,
+        WORLD_POS_KEY_LEN, chunk_coord_key, world_pos_from_key, world_pos_key,
     };
 
     #[test]
@@ -116,8 +137,14 @@ mod tests {
             compressed_chunk: vec![1, 2, 3],
         };
         let script = ScriptRecord {
+            id: 17,
+            pos: WorldPos { x: 4, y: 5, z: 6 },
+            chip: ComputeChip::CryoCompute,
+            language: ScriptLanguage::Wasm,
             source_code: b"print('hi')".to_vec(),
-            wasm_bytes: vec![0, 97, 115, 109],
+            wasm_bytes: Some(vec![0, 97, 115, 109]),
+            compiled_cache: Some(vec![1, 2, 3]),
+            running: true,
         };
         let chat = ChatRecord {
             timestamp_millis: 42,
@@ -226,7 +253,9 @@ mod tests {
         );
         assert_eq!(
             world_pos_key(WorldPos { x: 4, y: 5, z: 6 }).len(),
-            CHUNK_KEY_LEN
+            WORLD_POS_KEY_LEN
         );
+        let pos = WorldPos { x: 4, y: 5, z: 6 };
+        assert_eq!(world_pos_from_key(world_pos_key(pos)), pos);
     }
 }

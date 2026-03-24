@@ -1,7 +1,7 @@
 use bitcode::{Decode, Encode};
 use cosmos_core::voxel::MaterialId;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode)]
 pub struct CellOffset {
     pub dx: i16,
     pub dy: i16,

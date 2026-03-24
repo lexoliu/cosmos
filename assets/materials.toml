@@ -213,3 +213,27 @@ signal = "None"
 is_soil = false
 is_farmland = false
 optical = { albedo = [0.78, 0.79, 0.82], roughness = 0.28, metallic = 0.92, emission = 0.05, ior = 2.1, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.processor_block]
+id = 10
+density = 4.6
+phase_at_293k = "Solid"
+melting_point = 1700.0
+boiling_point = 3000.0
+ignition_point = 0.0
+thermal_conductivity = 18.0
+specific_heat = 0.7
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0
+hardness = 2.2
+tensile_strength = 2.1
+compressive_strength = 4.4
+slide_angle = 90.0
+sound_absorption = [0.06, 0.05, 0.05]
+sound_speed = 3600.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.18, 0.22, 0.26], roughness = 0.42, metallic = 0.88, emission = 0.08, ior = 1.9, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }

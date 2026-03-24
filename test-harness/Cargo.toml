@@ -16,3 +16,4 @@ cosmos-voxel = { path = "../voxel" }
 cosmos-planet = { path = "../planet" }
 cosmos-render = { path = "../render" }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+tempfile = "3"

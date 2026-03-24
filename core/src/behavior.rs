@@ -201,9 +201,48 @@ impl BehaviorNode {
     }
 }
 
+#[must_use]
+pub fn behavior_tree_can_attack(tree: &BehaviorTreeDef) -> bool {
+    behavior_node_can_attack(&tree.root)
+}
+
+#[must_use]
+pub fn behavior_node_can_attack(node: &BehaviorNode) -> bool {
+    match node {
+        BehaviorNode::AttackMelee { .. } | BehaviorNode::AttackRanged { .. } => true,
+        BehaviorNode::Sequence(children)
+        | BehaviorNode::Selector(children)
+        | BehaviorNode::Parallel(children) => children.iter().any(behavior_node_can_attack),
+        BehaviorNode::RepeatUntilFail(child) | BehaviorNode::Inverter(child) => {
+            behavior_node_can_attack(child)
+        }
+        BehaviorNode::CanSeeTarget
+        | BehaviorNode::CanHearTarget
+        | BehaviorNode::CanSmellTrail
+        | BehaviorNode::HealthBelow(_)
+        | BehaviorNode::HungerAbove(_)
+        | BehaviorNode::IsNighttime
+        | BehaviorNode::LightLevelBelow(_)
+        | BehaviorNode::TemperatureInRange
+        | BehaviorNode::NearNest
+        | BehaviorNode::AlliesNearby(_)
+        | BehaviorNode::Wander { .. }
+        | BehaviorNode::Patrol { .. }
+        | BehaviorNode::ChaseTarget
+        | BehaviorNode::FleeFromTarget
+        | BehaviorNode::ReturnToNest { .. }
+        | BehaviorNode::Eat { .. }
+        | BehaviorNode::Drink
+        | BehaviorNode::Dig { .. }
+        | BehaviorNode::Sleep
+        | BehaviorNode::CallAllies { .. }
+        | BehaviorNode::Hide => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::BehaviorTreeRegistry;
+    use super::{BehaviorTreeRegistry, behavior_tree_can_attack};
 
     #[test]
     fn behavior_tree_asset_loads() {
@@ -215,5 +254,8 @@ mod tests {
         assert!(registry.len() >= 6);
         assert!(registry.get("pack_hunter").is_some());
         assert!(registry.get("territorial_guardian").is_some());
+        assert!(behavior_tree_can_attack(
+            registry.get("pack_hunter").expect("pack_hunter behavior")
+        ));
     }
 }

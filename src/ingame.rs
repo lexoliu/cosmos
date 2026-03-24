@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use cosmos_core::achievement::AchievementId;
 use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
 use cosmos_core::actor::{ActorPose, MoveOutcome, WorldActor, can_interact_with, can_see_target};
+use cosmos_core::behavior::behavior_tree_can_attack;
 use cosmos_core::behavior::BehaviorNode;
 use cosmos_core::coord::WorldPos;
 use cosmos_core::creature::{
@@ -117,6 +118,7 @@ struct MachineBlockState {
 struct ProcessorBlockState {
     machine: MachineBlockState,
     processor: ScriptProcessorState,
+    target_creature: Option<ActorId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1112,6 +1114,7 @@ impl InGameSession {
                 compiled_cache: None,
                 running: false,
             },
+            target_creature: None,
         }
     }
 
@@ -1392,12 +1395,20 @@ impl InGameSession {
             .creatures
             .iter()
             .map(|(id, creature)| {
-                let max_health = self.find_creature_def(&creature.species_name).stats.max_health;
+                let def = self.find_creature_def(&creature.species_name);
+                let max_health = def.stats.max_health;
+                let hostile = behavior_tree_can_attack(
+                    self.world
+                        .behaviors()
+                        .get(&def.behavior)
+                        .unwrap_or_else(|| panic!("missing behavior tree {}", def.behavior)),
+                );
                 CreatureSensorSample {
                     id: *id,
                     species_name: creature.species_name.clone(),
                     pos: creature.actor.pose().position,
                     health_percent: ((creature.health / max_health) * 100.0).round() as i32,
+                    hostile,
                 }
             })
             .collect();
@@ -1530,6 +1541,16 @@ impl InGameSession {
                 } else {
                     Err(format!("robot could not move toward {:?}", world_target))
                 }
+            }
+            ScriptEffect::TargetCreature { id } => {
+                if !self.creatures.contains_key(&id) {
+                    return Err(format!("script target creature {id} is missing"));
+                }
+                let Some(processor) = self.processor_blocks.get_mut(&processor_pos) else {
+                    panic!("missing processor block state at {:?}", processor_pos);
+                };
+                processor.target_creature = Some(id);
+                Ok(())
             }
             ScriptEffect::SignalWrite {
                 offset,
@@ -3624,6 +3645,74 @@ mod tests {
             .terminal;
         assert!(terminal.iter().any(|entry| entry.text == expected_count));
         assert!(terminal.iter().any(|entry| entry.text == expected_first));
+    }
+
+    #[test]
+    fn python_script_targets_nearest_creature_through_singleplayer_tick() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let sensor_range = session
+            .creatures
+            .values()
+            .map(|creature| {
+                let pos = creature.actor.pose.position;
+                (pos.x - processor_pos.x).abs()
+                    + (pos.y - processor_pos.y).abs()
+                    + (pos.z - processor_pos.z).abs()
+            })
+            .max()
+            .expect("bootstrapped creature distance");
+        let expected_target = session
+            .creatures
+            .iter()
+            .min_by_key(|(_, creature)| {
+                let pos = creature.actor.pose.position;
+                let dx = pos.x - processor_pos.x;
+                let dy = pos.y - processor_pos.y;
+                let dz = pos.z - processor_pos.z;
+                dx * dx + dy * dy + dz * dz
+            })
+            .map(|(id, _)| *id)
+            .expect("bootstrapped creature");
+
+        assert!(session.open_processor_editor(processor_pos));
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.editor_buffer =
+            format!("def tick():\n    weapon.target_nearest_creature({sensor_range})\n");
+
+        assert!(session.save_script_editor());
+        assert!(session.start_script_editor());
+        let _ = session.tick_world();
+
+        let processor = session
+            .processor_blocks
+            .get(&processor_pos)
+            .expect("processor block state");
+        assert_eq!(processor.target_creature, Some(expected_target));
     }
 
     #[test]

@@ -8,6 +8,7 @@ use cosmos_core::actor::{
     ActorPose, ActorProfile, MoveOutcome, MovementProfile, SensorProfile, WorldActor,
     try_move_actor,
 };
+use cosmos_core::behavior::behavior_tree_can_attack;
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::creature::{
     BodyVariation, CreatureDef, creature_display_material_runtime, spawn_allows_planet_type_runtime,
@@ -198,6 +199,7 @@ pub struct Server {
     script_runtime: ScriptRuntime,
     script_validator: ScriptValidator,
     script_owners: FxHashMap<ProcessorId, PlayerId>,
+    processor_targets: FxHashMap<ProcessorId, u64>,
     signal_state: SignalNetworkState,
     storage: StorageDatabase,
     next_player_id: u64,
@@ -242,6 +244,7 @@ impl Server {
             script_runtime,
             script_validator,
             script_owners: FxHashMap::default(),
+            processor_targets: FxHashMap::default(),
             signal_state: SignalNetworkState::default(),
             storage,
             next_player_id: 1,
@@ -1363,12 +1366,20 @@ impl Server {
             .creatures
             .iter()
             .map(|creature| {
-                let max_health = self.creature_def(&creature.species_name).stats.max_health;
+                let def = self.creature_def(&creature.species_name);
+                let max_health = def.stats.max_health;
+                let hostile = behavior_tree_can_attack(
+                    self.world
+                        .behaviors()
+                        .get(&def.behavior)
+                        .unwrap_or_else(|| panic!("missing behavior tree {}", def.behavior)),
+                );
                 CreatureSensorSample {
                     id: creature.id,
                     species_name: creature.species_name.clone(),
                     pos: creature.pose.position,
                     health_percent: ((creature.health / max_health) * 100.0).round() as i32,
+                    hostile,
                 }
             })
             .collect();
@@ -1523,6 +1534,12 @@ impl Server {
                 ScriptEffect::MoveRobot { target } => {
                     self.move_robot_for_script(output.processor, output.pos, target, outgoing)
                         .map_err(|error| (output.pos, error))?;
+                }
+                ScriptEffect::TargetCreature { id } => {
+                    if self.creatures.iter().all(|creature| creature.id != id) {
+                        return Err((output.pos, format!("script target creature {id} is missing")));
+                    }
+                    self.processor_targets.insert(output.processor, id);
                 }
                 ScriptEffect::SignalWrite {
                     offset,
@@ -2604,6 +2621,105 @@ mod tests {
                     if *pos == processor_pos && text == &expected_first
             )
         }));
+    }
+
+    #[test]
+    fn python_script_targets_specific_creature_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(21), ClientPacket::hello(SessionId(21), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let target_id = server
+            .creatures
+            .iter()
+            .min_by_key(|creature| creature.id)
+            .expect("bootstrapped creature")
+            .id;
+        let source = format!("def tick():\n    weapon.target_creature({target_id})\n");
+        let _ = server.handle_client_packet(
+            SessionId(21),
+            ClientPacket::ScriptSave {
+                id: ScriptId(58),
+                pos: processor_pos,
+                editor_buffer: source.clone(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source,
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(21),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let _ = server.tick_n(1);
+        assert_eq!(
+            server.processor_targets.get(&ProcessorId(58)),
+            Some(&target_id)
+        );
+    }
+
+    #[test]
+    fn python_script_targets_nearest_hostile_creature_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(22), ClientPacket::hello(SessionId(22), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let target_id = server
+            .creatures
+            .iter()
+            .min_by_key(|creature| {
+                let dx = creature.pose.position.x - processor_pos.x;
+                let dy = creature.pose.position.y - processor_pos.y;
+                let dz = creature.pose.position.z - processor_pos.z;
+                (dx * dx + dy * dy + dz * dz, creature.id)
+            })
+            .expect("bootstrapped creature")
+            .id;
+        let range = server
+            .creatures
+            .iter()
+            .map(|creature| {
+                let dx = creature.pose.position.x - processor_pos.x;
+                let dy = creature.pose.position.y - processor_pos.y;
+                let dz = creature.pose.position.z - processor_pos.z;
+                dx.abs() + dy.abs() + dz.abs()
+            })
+            .max()
+            .expect("bootstrapped creature distance");
+        let source =
+            format!("def tick():\n    weapon.target_nearest_creature({range})\n");
+        let _ = server.handle_client_packet(
+            SessionId(22),
+            ClientPacket::ScriptSave {
+                id: ScriptId(59),
+                pos: processor_pos,
+                editor_buffer: source.clone(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source,
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(22),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let _ = server.tick_n(1);
+        assert_eq!(
+            server.processor_targets.get(&ProcessorId(59)),
+            Some(&target_id)
+        );
     }
 
     #[test]

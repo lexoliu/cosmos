@@ -119,6 +119,9 @@ pub enum ScriptEffect {
     MoveRobot {
         target: CellOffset,
     },
+    TargetCreature {
+        id: u64,
+    },
     SignalWrite {
         offset: CellOffset,
         value: SignalStrength,
@@ -138,6 +141,7 @@ pub struct CreatureSensorSample {
     pub species_name: String,
     pub pos: WorldPos,
     pub health_percent: i32,
+    pub hostile: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -309,6 +313,38 @@ impl HostBridgeState {
             .collect::<Vec<_>>();
         samples.sort_by_key(|sample| sample.id);
         Ok(samples)
+    }
+
+    fn weapon_target_creature(&mut self, id: i64) -> anyhow::Result<()> {
+        let id = u64::try_from(id).map_err(|_| anyhow!("weapon.target_creature id must fit u64"))?;
+        if self.creature_samples.iter().all(|sample| sample.id != id) {
+            bail!("weapon.target_creature missing creature id {id}");
+        }
+        self.effects.push(ScriptEffect::TargetCreature { id });
+        Ok(())
+    }
+
+    fn weapon_target_nearest_creature(&mut self, range: i64) -> anyhow::Result<()> {
+        if range < 0 {
+            bail!("weapon.target_nearest_creature range must be non-negative");
+        }
+        let origin = self.processor_pos();
+        let range = i128::from(range);
+        let max_distance_sq = range * range;
+        let selected = self
+            .creature_samples
+            .iter()
+            .filter(|sample| sample.hostile)
+            .filter_map(|sample| {
+                let distance_sq = squared_distance(origin, sample.pos);
+                (distance_sq <= max_distance_sq).then_some((distance_sq, sample.id))
+            })
+            .min_by_key(|(distance_sq, id)| (*distance_sq, *id))
+            .map(|(_, id)| id);
+        if let Some(id) = selected {
+            self.effects.push(ScriptEffect::TargetCreature { id });
+        }
+        Ok(())
     }
 
     fn builder_place(&mut self, dx: i32, dy: i32, dz: i32, material: i32) -> anyhow::Result<()> {
@@ -1307,6 +1343,37 @@ fn install_python_host_api(
     install_python_module(
         vm,
         scope,
+        "weapon",
+        [
+            (
+                "target_creature",
+                vm.new_function("target_creature", {
+                    let host = Rc::clone(&host);
+                    move |id: i64, vm: &PythonVm| -> rustpython_vm::PyResult<()> {
+                        host.borrow_mut()
+                            .weapon_target_creature(id)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "target_nearest_creature",
+                vm.new_function("target_nearest_creature", {
+                    let host = Rc::clone(&host);
+                    move |range: i64, vm: &PythonVm| -> rustpython_vm::PyResult<()> {
+                        host.borrow_mut()
+                            .weapon_target_nearest_creature(range)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+        ],
+    )?;
+    install_python_module(
+        vm,
+        scope,
         "signal",
         [
             (
@@ -1602,6 +1669,7 @@ mod tests {
                 species_name: "moss_hopper".to_owned(),
                 pos: WorldPos { x: 2, y: 0, z: 0 },
                 health_percent: 84,
+                hostile: false,
             }],
             sensed_voxels: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), 7)]),
             signal_values: FxHashMap::from_iter([(
@@ -2360,6 +2428,7 @@ mod tests {
                         species_name: "sunscale".to_owned(),
                         pos: WorldPos { x: 20, y: 3, z: 4 },
                         health_percent: 91,
+                        hostile: true,
                     }],
                     ..ScriptTickContext::default()
                 },
@@ -2416,18 +2485,21 @@ mod tests {
                             species_name: "sunscale".to_owned(),
                             pos: WorldPos { x: 14, y: 20, z: 30 },
                             health_percent: 91,
+                            hostile: true,
                         },
                         CreatureSensorSample {
                             id: 4,
                             species_name: "void_elk".to_owned(),
                             pos: WorldPos { x: 10, y: 20, z: 33 },
                             health_percent: 76,
+                            hostile: false,
                         },
                         CreatureSensorSample {
                             id: 12,
                             species_name: "storm_mite".to_owned(),
                             pos: WorldPos { x: 20, y: 20, z: 30 },
                             health_percent: 65,
+                            hostile: true,
                         },
                     ],
                     ..ScriptTickContext::default()
@@ -2446,6 +2518,123 @@ mod tests {
                 ScriptEffect::Print("10,20,33".to_owned()),
                 ScriptEffect::Print("76".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn python_runtime_targets_specific_creature() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 8, y: 1, z: 2 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(49),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    weapon.target_creature(7)\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(49)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(49),
+                ScriptTickContext {
+                    creature_samples: vec![CreatureSensorSample {
+                        id: 7,
+                        species_name: "sunscale".to_owned(),
+                        pos: WorldPos { x: 9, y: 1, z: 2 },
+                        health_percent: 88,
+                        hostile: true,
+                    }],
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("python creature targeting should succeed: {:?}", results[0]);
+        };
+        assert_eq!(
+            output.effects,
+            vec![ScriptEffect::TargetCreature { id: 7 }]
+        );
+    }
+
+    #[test]
+    fn python_runtime_targets_nearest_hostile_creature() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 30, y: 5, z: 1 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(50),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    weapon.target_nearest_creature(8)\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(50)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(50),
+                ScriptTickContext {
+                    creature_samples: vec![
+                        CreatureSensorSample {
+                            id: 4,
+                            species_name: "grazer".to_owned(),
+                            pos: WorldPos { x: 31, y: 5, z: 1 },
+                            health_percent: 100,
+                            hostile: false,
+                        },
+                        CreatureSensorSample {
+                            id: 9,
+                            species_name: "wolf".to_owned(),
+                            pos: WorldPos { x: 34, y: 5, z: 1 },
+                            health_percent: 100,
+                            hostile: true,
+                        },
+                        CreatureSensorSample {
+                            id: 5,
+                            species_name: "boar".to_owned(),
+                            pos: WorldPos { x: 32, y: 5, z: 1 },
+                            health_percent: 100,
+                            hostile: true,
+                        },
+                    ],
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "python nearest hostile creature targeting should succeed: {:?}",
+                results[0]
+            );
+        };
+        assert_eq!(
+            output.effects,
+            vec![ScriptEffect::TargetCreature { id: 5 }]
         );
     }
 

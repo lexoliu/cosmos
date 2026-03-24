@@ -215,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn singleplayer_save_round_trips_scripts() {
+    fn singleplayer_save_round_trips_running_python_script_state() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("singleplayer.redb");
         let planets = compiled_assets::planets();
@@ -260,6 +260,11 @@ mod tests {
             y: session.player_position().y + 2,
             z: session.player_position().z,
         };
+        let target_pos = cosmos_core::coord::WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
             cosmos_core::voxel::Voxel {
@@ -268,23 +273,79 @@ mod tests {
                 ..cosmos_core::voxel::Voxel::VACUUM
             },
         );
+        let source = "def tick():\n    builder.place(1, 0, 0, 4)\n    display.print('save-restore-ok')\n";
         session.restore_script_records(&[cosmos_storage::ScriptRecord {
             id: 1,
             pos: processor_pos,
             chip: cosmos_core::script::ComputeChip::SiliconControl,
-            editor_buffer: b"def tick() -> int:\n    return 0\n".to_vec(),
-            program: cosmos_core::script::ScriptProgram::Python(cosmos_core::script::PythonSource {
-                source_text: "def tick() -> int:\n    return 0\n".into(),
-            }),
+            editor_buffer: source.as_bytes().to_vec(),
+            program: cosmos_core::script::ScriptProgram::Python(
+                cosmos_core::script::PythonSource {
+                    source_text: source.into(),
+                },
+            ),
             compiled_cache: None,
-            running: false,
+            running: true,
         }]);
+        assert_eq!(session.world().voxels().get_voxel(target_pos).material, 0);
 
         save_singleplayer_session(&path, &session).expect("save session");
         let snapshot = load_singleplayer_snapshot(&path)
             .expect("load snapshot")
             .expect("saved snapshot");
         assert_eq!(snapshot.scripts.len(), 1);
-        assert_eq!(snapshot.scripts[0].pos, processor_pos);
+        assert_eq!(
+            snapshot.scripts[0],
+            cosmos_storage::ScriptRecord {
+                id: 1,
+                pos: processor_pos,
+                chip: cosmos_core::script::ComputeChip::SiliconControl,
+                editor_buffer: source.as_bytes().to_vec(),
+                program: cosmos_core::script::ScriptProgram::Python(
+                    cosmos_core::script::PythonSource {
+                        source_text: source.into(),
+                    },
+                ),
+                compiled_cache: None,
+                running: true,
+            }
+        );
+
+        let mut restored_world =
+            GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
+        restored_world.prewarm_spawn_area(&active_planet, 1);
+        snapshot
+            .restore_world(&mut restored_world)
+            .expect("restore world");
+        let mut restored = InGameSession::new(
+            restored_world,
+            active_planet,
+            GameMode::Survival,
+            items,
+            materials,
+            machines,
+            recipes,
+            achievements,
+        );
+        restored.restore_script_records(&snapshot.scripts);
+
+        assert_eq!(restored.snapshot_script_records(), snapshot.scripts);
+        assert!(restored.tick_world());
+        let packets = restored.drain_packets();
+        assert!(packets.iter().any(|packet| {
+            matches!(
+                packet,
+                cosmos_net::ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "save-restore-ok"
+            )
+        }));
+        assert!(packets.iter().any(|packet| {
+            matches!(
+                packet,
+                cosmos_net::ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material })
+                    if *pos == target_pos && *material == 4
+            )
+        }));
+        assert_eq!(restored.world().voxels().get_voxel(target_pos).material, 4);
     }
 }

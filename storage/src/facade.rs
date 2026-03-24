@@ -65,6 +65,8 @@ impl StorageFacade {
 
 #[cfg(test)]
 mod tests {
+    use cosmos_core::coord::WorldPos;
+    use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram, WasmComponent};
     use tempfile::tempdir;
     use tokio::sync::mpsc;
 
@@ -72,9 +74,38 @@ mod tests {
     use crate::record::{ChatRecord, ChunkRecord, ScriptRecord, WORLD_POS_KEY_LEN};
     use crate::worker::{StorageBatchPolicy, StorageDatabase, StorageWorker};
 
+    fn make_wasm_script_record() -> ScriptRecord {
+        ScriptRecord {
+            id: 9,
+            pos: WorldPos { x: 1, y: 2, z: 3 },
+            chip: ComputeChip::SiliconControl,
+            editor_buffer: b"(module)".to_vec(),
+            program: ScriptProgram::Wasm(WasmComponent {
+                component_bytes: b"wasm".to_vec(),
+            }),
+            compiled_cache: Some(b"cache".to_vec()),
+            running: false,
+        }
+    }
+
+    fn make_python_script_record() -> ScriptRecord {
+        let source = "def tick():\n    return 0\n";
+        ScriptRecord {
+            id: 11,
+            pos: WorldPos { x: -5, y: 4, z: 19 },
+            chip: ComputeChip::SiliconControl,
+            editor_buffer: source.as_bytes().to_vec(),
+            program: ScriptProgram::Python(PythonSource {
+                source_text: source.into(),
+            }),
+            compiled_cache: None,
+            running: true,
+        }
+    }
+
     #[tokio::test]
     async fn enqueue_commands_reach_channel() {
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, mut rx) = mpsc::channel(5);
         let facade = StorageFacade::new(tx);
 
         facade
@@ -99,17 +130,7 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let script = ScriptRecord {
-            id: 9,
-            pos: cosmos_core::coord::WorldPos { x: 1, y: 2, z: 3 },
-            chip: cosmos_core::script::ComputeChip::SiliconControl,
-            editor_buffer: b"(module)".to_vec(),
-            program: cosmos_core::script::ScriptProgram::Wasm(cosmos_core::script::WasmComponent {
-                component_bytes: b"wasm".to_vec(),
-            }),
-            compiled_cache: Some(b"cache".to_vec()),
-            running: false,
-        };
+        let script = make_wasm_script_record();
         facade
             .enqueue_script([0; WORLD_POS_KEY_LEN], script.clone())
             .await
@@ -118,6 +139,24 @@ mod tests {
             StorageCommand::WriteScript { key, record } => {
                 assert_eq!(key, [0; WORLD_POS_KEY_LEN]);
                 assert_eq!(record, script);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let python_script = make_python_script_record();
+        facade
+            .enqueue_script([1; WORLD_POS_KEY_LEN], python_script.clone())
+            .await
+            .expect("enqueue python script");
+        match rx.recv().await.expect("receive python script") {
+            StorageCommand::WriteScript { key, record } => {
+                assert_eq!(key, [1; WORLD_POS_KEY_LEN]);
+                assert_eq!(record, python_script);
+                assert!(matches!(
+                    record.program,
+                    ScriptProgram::Python(PythonSource { source_text })
+                    if source_text == "def tick():\n    return 0\n"
+                ));
             }
             other => panic!("unexpected command: {other:?}"),
         }

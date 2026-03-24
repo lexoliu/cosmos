@@ -121,13 +121,27 @@ mod tests {
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::direction::Direction;
     use cosmos_core::item::Inventory;
-    use cosmos_core::script::{ComputeChip, ScriptProgram, WasmComponent};
+    use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram, WasmComponent};
 
     use super::{
         CHUNK_KEY_LEN, ChatRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord,
         PlayerAchievementRecord, PlayerRecord, PlayerStatsRecord, ScriptKey, ScriptRecord,
         WORLD_POS_KEY_LEN, chunk_coord_key, world_pos_from_key, world_pos_key,
     };
+
+    fn make_python_script_record(source: &str) -> ScriptRecord {
+        ScriptRecord {
+            id: 23,
+            pos: WorldPos { x: -4, y: 12, z: 8 },
+            chip: ComputeChip::SiliconControl,
+            editor_buffer: source.as_bytes().to_vec(),
+            program: ScriptProgram::Python(PythonSource {
+                source_text: source.into(),
+            }),
+            compiled_cache: None,
+            running: false,
+        }
+    }
 
     #[test]
     fn records_round_trip_with_bitcode() {
@@ -257,5 +271,20 @@ mod tests {
         );
         let pos = WorldPos { x: 4, y: 5, z: 6 };
         assert_eq!(world_pos_from_key(world_pos_key(pos)), pos);
+    }
+
+    #[test]
+    fn python_script_records_round_trip_with_bitcode() {
+        let source = "def tick():\n    return 0\n";
+        let script = make_python_script_record(source);
+
+        let decoded = bitcode::decode::<ScriptRecord>(&bitcode::encode(&script))
+            .expect("decode python script");
+
+        assert_eq!(decoded, script);
+        assert!(matches!(
+            decoded.program,
+            ScriptProgram::Python(PythonSource { source_text }) if source_text == source
+        ));
     }
 }

@@ -413,6 +413,8 @@ impl StorageWorker {
 
 #[cfg(test)]
 mod tests {
+    use cosmos_core::coord::WorldPos;
+    use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram, WasmComponent};
     use tempfile::tempdir;
     use tokio::sync::mpsc;
 
@@ -423,12 +425,43 @@ mod tests {
     };
     use crate::worker::{StorageBatchPolicy, StorageDatabase, StorageWorker};
 
+    fn make_wasm_script_record() -> ScriptRecord {
+        ScriptRecord {
+            id: 7,
+            pos: WorldPos { x: 1, y: 2, z: 3 },
+            chip: ComputeChip::StoneLogic,
+            editor_buffer: b"(module)".to_vec(),
+            program: ScriptProgram::Wasm(WasmComponent {
+                component_bytes: b"wasm".to_vec(),
+            }),
+            compiled_cache: None,
+            running: false,
+        }
+    }
+
+    fn make_python_script_record() -> ScriptRecord {
+        let source = "def tick():\n    return 1\n";
+        ScriptRecord {
+            id: 8,
+            pos: WorldPos { x: -8, y: 6, z: 4 },
+            chip: ComputeChip::SiliconControl,
+            editor_buffer: source.as_bytes().to_vec(),
+            program: ScriptProgram::Python(PythonSource {
+                source_text: source.into(),
+            }),
+            compiled_cache: None,
+            running: true,
+        }
+    }
+
     #[tokio::test]
     async fn worker_persists_chunk_and_script_records() {
         let dir = tempdir().expect("tempdir");
         let db = StorageDatabase::open(dir.path().join("storage.redb")).expect("open db");
         let (tx, rx) = mpsc::channel(8);
         let mut worker = StorageWorker::new(rx, StorageBatchPolicy::default(), db);
+        let wasm_script = make_wasm_script_record();
+        let python_script = make_python_script_record();
 
         let chunk = ChunkRecord {
             coord: cosmos_core::coord::ChunkCoord { x: 0, y: 0, z: 0 },
@@ -441,22 +474,16 @@ mod tests {
         .expect("send chunk");
         tx.send(StorageCommand::WriteScript {
             key: [0; crate::record::WORLD_POS_KEY_LEN],
-            record: ScriptRecord {
-                id: 7,
-                pos: cosmos_core::coord::WorldPos { x: 1, y: 2, z: 3 },
-                chip: cosmos_core::script::ComputeChip::StoneLogic,
-                editor_buffer: b"(module)".to_vec(),
-                program: cosmos_core::script::ScriptProgram::Wasm(
-                    cosmos_core::script::WasmComponent {
-                        component_bytes: b"wasm".to_vec(),
-                    },
-                ),
-                compiled_cache: None,
-                running: false,
-            },
+            record: wasm_script.clone(),
         })
         .await
-        .expect("send script");
+        .expect("send wasm script");
+        tx.send(StorageCommand::WriteScript {
+            key: [1; crate::record::WORLD_POS_KEY_LEN],
+            record: python_script.clone(),
+        })
+        .await
+        .expect("send python script");
         worker.drain_once().await.expect("drain once");
 
         let stored = worker
@@ -466,12 +493,13 @@ mod tests {
             .expect("stored chunk");
         assert_eq!(stored, chunk);
         let scripts = worker.database().load_scripts().expect("load scripts");
-        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts.len(), 2);
         assert_eq!(
-            scripts[0].1.program,
-            cosmos_core::script::ScriptProgram::Wasm(cosmos_core::script::WasmComponent {
-                component_bytes: b"wasm".to_vec(),
-            })
+            scripts,
+            vec![
+                ([0; crate::record::WORLD_POS_KEY_LEN], wasm_script),
+                ([1; crate::record::WORLD_POS_KEY_LEN], python_script),
+            ]
         );
     }
 

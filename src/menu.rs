@@ -72,6 +72,10 @@ impl StartMenuState {
         self.selected_mode = mode;
     }
 
+    pub fn set_continue_available(&mut self, continue_available: bool) {
+        self.continue_available = continue_available;
+    }
+
     pub fn move_next(&mut self) {
         self.selected_action = (self.selected_action + 1) % Self::ITEMS.len();
     }

@@ -1,0 +1,214 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use cosmos_net::ChunkDataPacket;
+use cosmos_storage::{
+    ChatRecord, ChunkRecord, CreatureRecord, DirtyChunk, StorageDatabase,
+};
+
+use crate::ingame::InGameSession;
+pub const LOCAL_PLAYER_ID: u64 = 1;
+pub const CHAT_HISTORY_LIMIT: usize = 100_000;
+
+#[derive(Debug, Clone)]
+pub struct ResumeSnapshot {
+    pub player: cosmos_storage::PlayerRecord,
+    pub chunks: Vec<ChunkRecord>,
+    pub creatures: Vec<CreatureRecord>,
+    pub chat: Vec<ChatRecord>,
+}
+
+#[must_use]
+pub fn default_singleplayer_save_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| panic!("local data directory is unavailable"))
+        .join("cosmos")
+        .join("singleplayer.redb")
+}
+
+#[must_use]
+pub fn has_singleplayer_save(path: &Path) -> bool {
+    path.exists()
+}
+
+pub fn save_singleplayer_session(path: &Path, session: &InGameSession) -> anyhow::Result<()> {
+    let Some(parent) = path.parent() else {
+        panic!("save path {} has no parent directory", path.display());
+    };
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create save directory {}", parent.display()))?;
+    let storage = StorageDatabase::open(path)
+        .with_context(|| format!("open save database {}", path.display()))?;
+    let chunks = session
+        .world()
+        .voxels()
+        .iter_chunks()
+        .map(|(_, chunk)| {
+            let packet = ChunkDataPacket::encode_chunk(chunk).expect("encode loaded chunk");
+            DirtyChunk {
+                record: ChunkRecord {
+                    coord: packet.coord,
+                    compressed_chunk: packet.compressed_bytes,
+                },
+            }
+        })
+        .collect::<Vec<_>>();
+    storage.write_chunk_batch(&chunks)?;
+    storage.write_player(LOCAL_PLAYER_ID, &session.snapshot_player_record())?;
+    storage.replace_creatures(&session.snapshot_creature_records())?;
+    storage.replace_chat_history(&snapshot_chat_records(session))?;
+    Ok(())
+}
+
+pub fn load_singleplayer_snapshot(path: &Path) -> anyhow::Result<Option<ResumeSnapshot>> {
+    if !has_singleplayer_save(path) {
+        return Ok(None);
+    }
+    let storage = StorageDatabase::open(path)
+        .with_context(|| format!("open save database {}", path.display()))?;
+    let Some(player) = storage.load_player(LOCAL_PLAYER_ID)? else {
+        return Ok(None);
+    };
+    Ok(Some(ResumeSnapshot {
+        player,
+        chunks: storage.load_chunks()?,
+        creatures: storage.load_creatures()?,
+        chat: storage.load_chat_history(CHAT_HISTORY_LIMIT)?,
+    }))
+}
+
+impl ResumeSnapshot {
+    pub fn restore_world(&self, world: &mut cosmos_planet::GameWorld) -> anyhow::Result<()> {
+        for record in &self.chunks {
+            let chunk = ChunkDataPacket {
+                coord: record.coord,
+                compressed_bytes: record.compressed_chunk.clone(),
+            }
+            .decode_chunk()
+            .context("decode saved chunk")?;
+            world.insert_generated_chunk(chunk);
+        }
+        Ok(())
+    }
+
+    pub fn restore_session(&self, session: &mut InGameSession) {
+        session.restore_player_record(self.player.clone());
+        session.restore_chat_records(&self.chat);
+        session.restore_creature_records(&self.creatures);
+    }
+}
+
+fn snapshot_chat_records(session: &InGameSession) -> Vec<ChatRecord> {
+    session
+        .chat()
+        .history()
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| ChatRecord {
+            timestamp_millis: u64::try_from(index).expect("chat history length overflowed u64"),
+            sender: entry.sender.clone(),
+            content: entry.content.clone(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::{load_singleplayer_snapshot, save_singleplayer_session};
+    use crate::game_mode::GameMode;
+    use crate::ingame::InGameSession;
+    use cosmos_compiled_assets as compiled_assets;
+    use cosmos_core::direction::Direction;
+    use cosmos_planet::GameWorld;
+
+    #[test]
+    fn singleplayer_save_round_trips_world_player_chat_and_creatures() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("singleplayer.redb");
+        let planets = compiled_assets::planets();
+        let biomes = compiled_assets::biomes();
+        let vegetation = compiled_assets::vegetation();
+        let pois = compiled_assets::pois();
+        let items = compiled_assets::items();
+        let materials = compiled_assets::materials();
+        let machines = compiled_assets::machines();
+        let recipes = compiled_assets::recipes();
+        let achievements = compiled_assets::achievements();
+        let creatures = compiled_assets::creatures();
+        let behaviors = compiled_assets::behaviors();
+        let active_planet = planets
+            .get_by_name("start")
+            .expect("missing start planet")
+            .clone();
+        let mut world = GameWorld::new(
+            planets.clone(),
+            biomes.clone(),
+            vegetation.clone(),
+            pois.clone(),
+            creatures.clone(),
+            behaviors.clone(),
+        );
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            items.clone(),
+            materials.clone(),
+            machines.clone(),
+            recipes.clone(),
+            achievements.clone(),
+        );
+        let moved = session.move_player(Direction::PosX) || session.move_player(Direction::NegX);
+        assert!(moved, "player should be able to move before saving");
+        session.open_chat();
+        session.chat_mut().draft_mut().push_str("persistent hello");
+        assert!(session.submit_chat("player-local"));
+        let _ = session.tick_world();
+        assert!(session.creature_count() > 0);
+
+        save_singleplayer_session(&path, &session).expect("save session");
+        let snapshot = load_singleplayer_snapshot(&path)
+            .expect("load snapshot")
+            .expect("saved snapshot");
+
+        assert_eq!(snapshot.player.position, session.player_position());
+        assert_eq!(snapshot.player.inventory, *session.inventory());
+        assert_eq!(snapshot.player.achievements.unlocked.len(), 0);
+        assert!(!snapshot.chunks.is_empty());
+        assert_eq!(snapshot.chat.len(), 1);
+        assert_eq!(snapshot.creatures.len(), session.creature_count());
+
+        let mut restored_world = GameWorld::new(
+            planets,
+            biomes,
+            vegetation,
+            pois,
+            creatures,
+            behaviors,
+        );
+        restored_world.prewarm_spawn_area(&active_planet, 1);
+        snapshot
+            .restore_world(&mut restored_world)
+            .expect("restore world");
+        let mut restored = InGameSession::new(
+            restored_world,
+            active_planet,
+            GameMode::Survival,
+            items,
+            materials,
+            machines,
+            recipes,
+            achievements,
+        );
+        snapshot.restore_session(&mut restored);
+
+        assert_eq!(restored.player_position(), session.player_position());
+        assert_eq!(restored.inventory(), session.inventory());
+        assert_eq!(restored.progress(), session.progress());
+        assert_eq!(restored.chat().history(), session.chat().history());
+        assert_eq!(restored.creature_count(), session.creature_count());
+    }
+}

@@ -11,6 +11,7 @@ mod menu;
 mod menu_view;
 mod render_bridge;
 mod runtime;
+mod save;
 
 use app::CosmosApp;
 use runtime::ClientRuntime;

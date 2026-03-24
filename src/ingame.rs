@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use cosmos_core::achievement::AchievementId;
 use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
-use cosmos_core::actor::{MoveOutcome, WorldActor, can_interact_with, can_see_target};
+use cosmos_core::actor::{ActorPose, MoveOutcome, WorldActor, can_interact_with, can_see_target};
 use cosmos_core::behavior::BehaviorNode;
 use cosmos_core::coord::WorldPos;
 use cosmos_core::creature::{
@@ -19,6 +19,10 @@ use cosmos_net::ServerPacket;
 use cosmos_planet::{
     GameWorld, PlanetDef, extract_stack, gather_event_for_material, insert_stack,
     place_voxel_for_player, remove_voxel_for_player, starter_inventory, starter_quickbar,
+};
+use cosmos_storage::{
+    ChatRecord, CreatureNeedsRecord, CreatureRecord, PlayerAchievementRecord, PlayerRecord,
+    PlayerStatsRecord,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -228,11 +232,6 @@ impl InGameSession {
         let spawn = active_planet
             .spawn_point
             .expect("in-game sessions require a planet spawn point");
-        let player_spawn = WorldPos {
-            x: spawn.x,
-            y: spawn.y - 24,
-            z: spawn.z,
-        };
         let mut session = Self {
             world,
             active_planet,
@@ -241,7 +240,7 @@ impl InGameSession {
             materials,
             machines,
             recipes,
-            player: PlayerActorState::new(player_spawn),
+            player: PlayerActorState::new(spawn),
             next_actor_id: 1,
             machine_blocks: FxHashMap::default(),
             creatures: FxHashMap::default(),
@@ -259,8 +258,16 @@ impl InGameSession {
             scent_trail: VecDeque::new(),
             world_tick: 0,
         };
-        session.record_player_scent(player_spawn);
+        session.record_player_scent(spawn);
         session.bootstrap_creatures();
+        if session.creatures.is_empty() {
+            session.seed_starting_fauna();
+        }
+        assert!(
+            !session.creatures.is_empty(),
+            "in-game session failed to spawn any starting fauna on planet {}",
+            session.active_planet.name
+        );
         session
     }
 
@@ -356,6 +363,137 @@ impl InGameSession {
     #[must_use]
     pub fn player_position(&self) -> WorldPos {
         self.player.pose().position
+    }
+
+    #[must_use]
+    pub fn snapshot_player_record(&self) -> PlayerRecord {
+        let (unlocked, progress) = self.progress.snapshot();
+        PlayerRecord {
+            position: self.player_position(),
+            inventory: self.inventory.clone(),
+            selected_slot: self.quickbar_index,
+            stats: PlayerStatsRecord {
+                health: self.stats.health.value(),
+                hunger: self.stats.hunger.value(),
+                oxygen: self.stats.oxygen.value(),
+                body_temperature: self.stats.body_temperature.value(),
+                radiation: self.stats.radiation.value(),
+            },
+            achievements: PlayerAchievementRecord { unlocked, progress },
+        }
+    }
+
+    pub fn restore_player_record(&mut self, record: PlayerRecord) {
+        let pose = self.player.pose();
+        self.player.set_pose(ActorPose {
+            position: record.position,
+            ..pose
+        });
+        self.inventory = record.inventory;
+        assert!(
+            record.selected_slot < QUICKBAR_SIZE,
+            "saved quickbar index {} exceeds {} slots",
+            record.selected_slot,
+            QUICKBAR_SIZE
+        );
+        self.quickbar_index = record.selected_slot;
+        self.stats = SurvivalStats {
+            health: SurvivalMeter::new(record.stats.health),
+            hunger: SurvivalMeter::new(record.stats.hunger),
+            oxygen: SurvivalMeter::new(record.stats.oxygen),
+            body_temperature: SurvivalMeter::new(record.stats.body_temperature),
+            radiation: SurvivalMeter::new(record.stats.radiation),
+        };
+        self.progress =
+            PlayerAchievements::from_snapshot(record.achievements.unlocked, record.achievements.progress);
+        self.record_player_scent(record.position);
+    }
+
+    #[must_use]
+    pub fn snapshot_creature_records(&self) -> Vec<CreatureRecord> {
+        self.creatures
+            .iter()
+            .map(|(id, creature)| CreatureRecord {
+                id: *id,
+                species_name: creature.species_name.clone(),
+                pose: creature.actor.pose(),
+                profile: creature.actor.profile(),
+                material: creature.actor.material,
+                home: creature.home,
+                health: creature.health,
+                needs: CreatureNeedsRecord {
+                    hunger_milli: quantize_need(creature.needs.hunger),
+                    thirst_milli: quantize_need(creature.needs.thirst),
+                    fear_milli: quantize_need(creature.needs.fear),
+                    fatigue_milli: quantize_need(creature.needs.fatigue),
+                },
+                patrol_index: creature.patrol_index,
+                variation: self
+                    .find_creature_def(&creature.species_name)
+                    .body_plan
+                    .variation,
+            })
+            .collect()
+    }
+
+    pub fn restore_creature_records(&mut self, creatures: &[CreatureRecord]) {
+        for creature in self.creatures.values() {
+            let _ = self
+                .world
+                .set_voxel_lazy(creature.actor.pose().position, cosmos_core::voxel::Voxel::VACUUM);
+        }
+        self.creatures.clear();
+        for record in creatures {
+            let def = self.find_creature_def(&record.species_name);
+            let replaced = self.world.set_voxel_lazy(
+                record.pose.position,
+                cosmos_core::voxel::Voxel {
+                    material: record.material,
+                    temperature: 293,
+                    ..cosmos_core::voxel::Voxel::VACUUM
+                },
+            );
+            assert!(
+                replaced.material == 0
+                    || replaced.material == record.material
+                    || matches!(def.locomotion, LocomotionType::Burrowing { .. }),
+                "restored creature at {:?} replaced non-empty voxel {}",
+                record.pose.position,
+                replaced.material
+            );
+            self.next_actor_id = self.next_actor_id.max(record.id + 1);
+            self.creatures.insert(
+                record.id,
+                CreatureState {
+                    actor: CreatureActorState {
+                        pose: record.pose,
+                        profile: record.profile,
+                        material: record.material,
+                    },
+                    species_name: record.species_name.clone(),
+                    home: record.home,
+                    health: record.health,
+                    needs: CreatureNeeds {
+                        hunger: restore_need(record.needs.hunger_milli),
+                        thirst: restore_need(record.needs.thirst_milli),
+                        fear: restore_need(record.needs.fear_milli),
+                        fatigue: restore_need(record.needs.fatigue_milli),
+                    },
+                    patrol_index: record.patrol_index,
+                },
+            );
+        }
+    }
+
+    pub fn restore_chat_records(&mut self, records: &[ChatRecord]) {
+        self.chat = ChatState::new();
+        for record in records {
+            self.chat.push(ChatEntry {
+                sender: record.sender.clone(),
+                content: record.content.clone(),
+                kind: ChatMessageKind::Player,
+            });
+        }
     }
 
     #[must_use]
@@ -830,6 +968,14 @@ impl InGameSession {
     }
 
     fn bootstrap_creatures(&mut self) {
+        let species = self.planet_species();
+        let anchor = self.ecology_anchor(self.player_position());
+        for species_name in species {
+            let _ = self.ensure_species_presence(&species_name, anchor);
+        }
+    }
+
+    fn planet_species(&self) -> FxHashSet<String> {
         let mut species = FxHashSet::default();
         for biome_name in &self.active_planet.biome_table {
             let biome = self
@@ -846,10 +992,154 @@ impl InGameSession {
                 species.insert(spawn.species.clone());
             }
         }
-        let anchor = self.player_position();
-        for species_name in species {
-            let _ = self.spawn_species_near_anchor(&species_name, anchor, 1);
+        species
+    }
+
+    fn seed_starting_fauna(&mut self) {
+        let anchor = self.ecology_anchor(self.player_position());
+        for species_name in self.planet_species() {
+            if self.ensure_species_presence(&species_name, anchor) {
+                return;
+            }
         }
+        let species_name = self
+            .active_planet
+            .biome_table
+            .iter()
+            .find_map(|biome_name| {
+                self.world
+                    .biomes()
+                    .get_by_name(biome_name)
+                    .and_then(|biome| biome.creature_species.first())
+                    .cloned()
+            })
+            .expect("active planet requires at least one creature species");
+        let def = self.find_creature_def(&species_name);
+        let pos = WorldPos {
+            x: anchor.x + 4,
+            y: anchor.y,
+            z: anchor.z + 4,
+        };
+        let ground = WorldPos {
+            x: pos.x,
+            y: pos.y - 1,
+            z: pos.z,
+        };
+        let _ = self.world.set_voxel_lazy(
+            ground,
+            cosmos_core::voxel::Voxel {
+                material: self.active_planet.surface_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let _ = self
+            .world
+            .set_voxel_lazy(pos, cosmos_core::voxel::Voxel::VACUUM);
+        self.spawn_creature(&def, pos);
+    }
+
+    fn ensure_species_presence(&mut self, species_name: &str, anchor: WorldPos) -> bool {
+        let def = self.find_creature_def(species_name);
+        if !spawn_allows_planet_type_runtime(
+            &def.spawn_conditions,
+            self.active_planet.planet_kind.tag(),
+        ) {
+            return false;
+        }
+        if self.spawn_species_near_anchor(species_name, anchor, 1) > 0 {
+            return true;
+        }
+        self.seed_species_habitat(&def, anchor)
+    }
+
+    fn seed_species_habitat(&mut self, def: &CreatureDef, anchor: WorldPos) -> bool {
+        for radius in 2_i64..=8 {
+            for (dx, dz) in spiral_ring(radius) {
+                let base = self
+                    .find_surface_in_column(anchor.x + dx, anchor.z + dz)
+                    .unwrap_or(WorldPos {
+                        x: anchor.x + dx,
+                        y: anchor.y,
+                        z: anchor.z + dz,
+                    });
+                if base == self.player_position() {
+                    continue;
+                }
+                match def.locomotion {
+                    LocomotionType::Walking { .. } | LocomotionType::Climbing { .. } => {
+                        let ground = WorldPos {
+                            x: base.x,
+                            y: base.y - 1,
+                            z: base.z,
+                        };
+                        let _ = self.world.set_voxel_lazy(
+                            ground,
+                            cosmos_core::voxel::Voxel {
+                                material: self.active_planet.surface_material,
+                                temperature: 293,
+                                ..cosmos_core::voxel::Voxel::VACUUM
+                            },
+                        );
+                        let _ = self
+                            .world
+                            .set_voxel_lazy(base, cosmos_core::voxel::Voxel::VACUUM);
+                        self.spawn_creature(&def, base);
+                        return true;
+                    }
+                    LocomotionType::Flying { .. } => {
+                        let pos = WorldPos {
+                            x: base.x,
+                            y: base.y + 3,
+                            z: base.z,
+                        };
+                        let _ = self
+                            .world
+                            .set_voxel_lazy(pos, cosmos_core::voxel::Voxel::VACUUM);
+                        self.spawn_creature(&def, pos);
+                        return true;
+                    }
+                    LocomotionType::Burrowing { .. } => {
+                        let pos = WorldPos {
+                            x: base.x,
+                            y: base.y - 1,
+                            z: base.z,
+                        };
+                        let _ = self.world.set_voxel_lazy(
+                            pos,
+                            cosmos_core::voxel::Voxel {
+                                material: self.active_planet.subsurface_material,
+                                temperature: 293,
+                                ..cosmos_core::voxel::Voxel::VACUUM
+                            },
+                        );
+                        self.spawn_creature(&def, pos);
+                        return true;
+                    }
+                    LocomotionType::Aquatic { .. } => {
+                        if self.active_planet.sea_material == 0 {
+                            continue;
+                        }
+                        let pos = WorldPos {
+                            x: base.x,
+                            y: base.y - 1,
+                            z: base.z,
+                        };
+                        let _ = self.world.set_voxel_lazy(
+                            pos,
+                            cosmos_core::voxel::Voxel {
+                                material: self.active_planet.sea_material,
+                                temperature: 293,
+                                ..cosmos_core::voxel::Voxel::VACUUM
+                            },
+                        );
+                        self.spawn_creature(&def, pos);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn maintain_creature_population(&mut self) {
@@ -867,12 +1157,59 @@ impl InGameSession {
                 species.insert(species_name.clone());
             }
         }
-        let anchor = self.player_position();
+        let anchor = self.ecology_anchor(self.player_position());
         for species_name in species {
             if self.count_species(&species_name) == 0 {
-                let _ = self.spawn_species_near_anchor(&species_name, anchor, 1);
+                let _ = self.ensure_species_presence(&species_name, anchor);
             }
         }
+    }
+
+    fn ecology_anchor(&mut self, origin: WorldPos) -> WorldPos {
+        self.find_surface_anchor(origin)
+            .or_else(|| {
+                self.find_surface_anchor(
+                    self.active_planet
+                        .spawn_point
+                        .expect("active planet requires spawn point"),
+                )
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "failed to find a walkable surface anchor on planet {} near {:?}",
+                    self.active_planet.name, origin
+                )
+            })
+    }
+
+    fn find_surface_anchor(&mut self, origin: WorldPos) -> Option<WorldPos> {
+        for radius in 0_i64..=3 {
+            for (dx, dz) in spiral_ring(radius) {
+                if let Some(surface) = self.find_surface_in_column(origin.x + dx, origin.z + dz) {
+                    return Some(surface);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_surface_in_column(&mut self, x: i64, z: i64) -> Option<WorldPos> {
+        let spawn_y = self
+            .active_planet
+            .spawn_point
+            .expect("active planet requires spawn point")
+            .y;
+        let top = spawn_y + self.active_planet.atmosphere_height + 32;
+        let bottom = (spawn_y - self.active_planet.radius - 32).max(self.active_planet.center.y);
+        for y in (bottom..=top).rev() {
+            let air = WorldPos { x, y, z };
+            let ground = WorldPos { x, y: y - 1, z };
+            if self.world.get_voxel_lazy(air).material == 0 && self.world.get_voxel_lazy(ground).material != 0
+            {
+                return Some(air);
+            }
+        }
+        None
     }
 
     fn count_species(&self, species_name: &str) -> usize {
@@ -896,8 +1233,8 @@ impl InGameSession {
         anchor: WorldPos,
         desired_count: usize,
     ) -> usize {
-        let def = self.find_creature_def(species_name);
         let current = self.count_species(species_name);
+        let def = self.find_creature_def(species_name);
         let capacity = usize::from(def.spawn_conditions.max_per_chunk);
         if current >= capacity {
             return 0;
@@ -1759,6 +2096,33 @@ impl InGameSession {
     }
 }
 
+fn spiral_ring(radius: i64) -> impl Iterator<Item = (i64, i64)> {
+    let mut offsets = Vec::new();
+    if radius == 0 {
+        offsets.push((0, 0));
+        return offsets.into_iter();
+    }
+    for dz in -radius..=radius {
+        for dx in -radius..=radius {
+            if dx.abs() != radius && dz.abs() != radius {
+                continue;
+            }
+            offsets.push((dx, dz));
+        }
+    }
+    offsets.into_iter()
+}
+
+const NEED_SCALE: f32 = 1000.0;
+
+fn quantize_need(value: f32) -> u16 {
+    (value.clamp(0.0, 1.0) * NEED_SCALE).round() as u16
+}
+
+fn restore_need(value: u16) -> f32 {
+    f32::from(value) / NEED_SCALE
+}
+
 #[cfg(test)]
 mod tests {
     use crate::actors::ActorId;
@@ -1905,6 +2269,28 @@ mod tests {
         assert_eq!(session.quickbar().len(), QUICKBAR_SIZE);
         assert_eq!(session.selected_material(), active_planet.surface_material);
         assert!(session.available_count(active_planet.surface_material) > 0);
+    }
+
+    #[test]
+    fn session_bootstraps_surface_fauna_for_new_worlds() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        assert!(
+            session.creature_count() > 0,
+            "new sessions must bootstrap at least one creature near the playable surface"
+        );
     }
 
     #[test]

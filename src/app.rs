@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::achievement::AchievementRegistry;
 use cosmos_core::behavior::BehaviorTreeRegistry;
@@ -16,6 +18,7 @@ use crate::i18n::{Language, Localizer};
 use crate::ingame::InGameSession;
 use crate::loading::{LoadingPhase, LoadingState};
 use crate::menu::{StartMenuAction, StartMenuState};
+use crate::save::{self, ResumeSnapshot};
 
 #[derive(Debug)]
 pub enum AppScreen {
@@ -33,6 +36,7 @@ pub struct LoadingSession {
     active_planet: PlanetDef,
     game_mode: GameMode,
     remaining_chunks: Vec<cosmos_core::coord::ChunkCoord>,
+    resume: Option<ResumeSnapshot>,
 }
 
 impl LoadingSession {
@@ -47,6 +51,7 @@ impl LoadingSession {
         active_planet: PlanetDef,
         game_mode: GameMode,
         radius_chunks: i32,
+        resume: Option<ResumeSnapshot>,
     ) -> Self {
         let remaining_chunks = GameWorld::spawn_area_chunk_coords(&active_planet, radius_chunks);
         let total_steps = remaining_chunks.len();
@@ -64,6 +69,7 @@ impl LoadingSession {
             active_planet,
             game_mode,
             remaining_chunks,
+            resume,
         }
     }
 
@@ -101,12 +107,12 @@ impl LoadingSession {
     }
 
     #[must_use]
-    pub fn into_game(self) -> (GameWorld, PlanetDef, GameMode) {
+    pub fn into_game(self) -> (GameWorld, PlanetDef, GameMode, Option<ResumeSnapshot>) {
         assert!(
             self.is_complete(),
             "cannot enter game before loading completes"
         );
-        (self.world, self.active_planet, self.game_mode)
+        (self.world, self.active_planet, self.game_mode, self.resume)
     }
 }
 
@@ -125,6 +131,7 @@ pub struct CosmosApp {
     pub creatures: CreatureRegistry,
     pub behaviors: BehaviorTreeRegistry,
     pub localizer: Localizer,
+    pub save_path: PathBuf,
 }
 
 impl CosmosApp {
@@ -141,8 +148,11 @@ impl CosmosApp {
         let achievements = compiled_assets::achievements();
         let creatures = compiled_assets::creatures();
         let behaviors = compiled_assets::behaviors();
+        let save_path = save::default_singleplayer_save_path();
+        let mut menu = StartMenuState::default();
+        menu.set_continue_available(save::has_singleplayer_save(&save_path));
         Self {
-            screen: AppScreen::StartMenu(StartMenuState::default()),
+            screen: AppScreen::StartMenu(menu),
             planets,
             biomes,
             vegetation,
@@ -155,6 +165,7 @@ impl CosmosApp {
             creatures,
             behaviors,
             localizer: Localizer::load(Language::English),
+            save_path,
         }
     }
 
@@ -176,12 +187,17 @@ impl CosmosApp {
             AppScreen::Loading(session) => {
                 session.advance(1);
                 if session.is_complete() {
-                    let (world, active_planet, game_mode) =
+                    let (mut world, active_planet, game_mode, resume) =
                         match std::mem::replace(&mut self.screen, AppScreen::Exiting) {
                             AppScreen::Loading(session) => session.into_game(),
                             _ => unreachable!("loading screen swapped during loading completion"),
                         };
-                    self.screen = AppScreen::InGame(InGameSession::new(
+                    if let Some(snapshot) = &resume {
+                        snapshot
+                            .restore_world(&mut world)
+                            .expect("restore saved world state");
+                    }
+                    let mut session = InGameSession::new(
                         world,
                         active_planet,
                         game_mode,
@@ -190,7 +206,11 @@ impl CosmosApp {
                         self.machines.clone(),
                         self.recipes.clone(),
                         self.achievements.clone(),
-                    ));
+                    );
+                    if let Some(snapshot) = resume {
+                        snapshot.restore_session(&mut session);
+                    }
+                    self.screen = AppScreen::InGame(session);
                 }
                 0
             }
@@ -238,16 +258,53 @@ impl CosmosApp {
                     active_planet,
                     selected_mode,
                     1,
+                    None,
                 ))
             }
-            StartMenuAction::Continue => AppScreen::StartMenu(StartMenuState::default()),
+            StartMenuAction::Continue => {
+                let snapshot = save::load_singleplayer_snapshot(&self.save_path)
+                    .expect("load singleplayer save snapshot")
+                    .expect("continue selected without save data");
+                let active_planet = self
+                    .planets
+                    .get_by_name("start")
+                    .expect("missing start planet definition")
+                    .clone();
+                AppScreen::Loading(LoadingSession::new(
+                    &self.planets,
+                    &self.biomes,
+                    &self.vegetation,
+                    &self.pois,
+                    &self.creatures,
+                    &self.behaviors,
+                    active_planet,
+                    selected_mode,
+                    1,
+                    Some(snapshot),
+                ))
+            }
             StartMenuAction::Settings => AppScreen::Settings,
             StartMenuAction::Exit => AppScreen::Exiting,
         };
     }
 
     pub fn return_to_start_menu(&mut self) {
-        self.screen = AppScreen::StartMenu(StartMenuState::default());
+        let mut menu = StartMenuState::default();
+        menu.set_continue_available(save::has_singleplayer_save(&self.save_path));
+        if let AppScreen::InGame(session) = &self.screen {
+            save::save_singleplayer_session(&self.save_path, session)
+                .expect("save singleplayer session");
+            menu.set_continue_available(true);
+        }
+        self.screen = AppScreen::StartMenu(menu);
+    }
+
+    pub fn prepare_exit(&mut self) {
+        if let AppScreen::InGame(session) = &self.screen {
+            save::save_singleplayer_session(&self.save_path, session)
+                .expect("save singleplayer session");
+        }
+        self.screen = AppScreen::Exiting;
     }
 
     pub fn set_language(&mut self, language: Language) {

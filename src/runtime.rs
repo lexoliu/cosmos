@@ -324,7 +324,7 @@ impl ClientRuntime {
                 self.reset_scene_upload();
             }
             InputAction::Exit => {
-                self.app.screen = AppScreen::Exiting;
+                self.app.prepare_exit();
                 event_loop.exit();
             }
         }
@@ -875,7 +875,10 @@ impl ApplicationHandler for ClientRuntime {
             };
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.app.prepare_exit();
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);

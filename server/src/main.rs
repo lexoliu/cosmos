@@ -28,7 +28,10 @@ use cosmos_script::{
     ComputeChip, GlobalScriptBudget, ProcessorId, ProcessorInstance, ScriptModule, ScriptRuntime,
     ScriptSource, ScriptValidator,
 };
-use cosmos_storage::{ChunkRecord, CreatureRecord, PlayerRecord, StorageDatabase, chunk_coord_key};
+use cosmos_storage::{
+    ChunkRecord, CreatureNeedsRecord, CreatureRecord, PlayerRecord, PlayerStatsRecord,
+    StorageDatabase, chunk_coord_key,
+};
 use quinn::{RecvStream, SendStream};
 use rustc_hash::FxHashMap;
 use tokio::sync::mpsc;
@@ -708,6 +711,13 @@ impl Server {
                 material: creature.material,
                 home: creature.home,
                 health: creature.health,
+                needs: CreatureNeedsRecord {
+                    hunger_milli: 0,
+                    thirst_milli: 0,
+                    fear_milli: 0,
+                    fatigue_milli: 0,
+                },
+                patrol_index: 0,
                 variation: creature.variation,
             })
             .collect::<Vec<_>>();
@@ -729,6 +739,14 @@ impl Server {
                 &PlayerRecord {
                     position: state.position,
                     inventory: state.inventory.clone(),
+                    selected_slot: 0,
+                    stats: PlayerStatsRecord {
+                        health: 100,
+                        hunger: 100,
+                        oxygen: 100,
+                        body_temperature: 100,
+                        radiation: 0,
+                    },
                     achievements: cosmos_storage::PlayerAchievementRecord { unlocked, progress },
                 },
             )

@@ -195,6 +195,22 @@ impl StorageDatabase {
         ))
     }
 
+    pub fn load_chunks(&self) -> anyhow::Result<Vec<crate::record::ChunkRecord>> {
+        let read = self.db.begin_read().context("begin chunk scan")?;
+        let table = read
+            .open_table(CHUNK_TABLE)
+            .context("open chunk table for scan")?;
+        let mut records = Vec::new();
+        for entry in table.iter().context("iterate chunk table")? {
+            let (_, value) = entry.context("read chunk entry")?;
+            records.push(
+                bitcode::decode::<crate::record::ChunkRecord>(value.value())
+                    .context("decode chunk record")?,
+            );
+        }
+        Ok(records)
+    }
+
     pub fn load_creatures(&self) -> anyhow::Result<Vec<CreatureRecord>> {
         let read = self.db.begin_read().context("begin creature read")?;
         let table = read
@@ -227,6 +243,30 @@ impl StorageDatabase {
             history.drain(0..drain);
         }
         Ok(history)
+    }
+
+    pub fn replace_chat_history(&self, history: &[ChatRecord]) -> anyhow::Result<()> {
+        let write = self.db.begin_write().context("begin chat rewrite")?;
+        {
+            let mut table = write
+                .open_table(CHAT_TABLE)
+                .context("open chat table for rewrite")?;
+            let mut existing = Vec::new();
+            for entry in table.iter().context("iterate chat table for rewrite")? {
+                let (key, _) = entry.context("read chat entry for rewrite")?;
+                existing.push(key.value());
+            }
+            for key in existing {
+                table.remove(key).context("remove stale chat record")?;
+            }
+            for record in history {
+                table
+                    .insert(record.timestamp_millis, bitcode::encode(record).as_slice())
+                    .context("insert rewritten chat record")?;
+            }
+        }
+        write.commit().context("commit chat rewrite")?;
+        Ok(())
     }
 
     pub fn load_player(&self, player_id: u64) -> anyhow::Result<Option<PlayerRecord>> {
@@ -323,8 +363,8 @@ mod tests {
 
     use crate::facade::StorageCommand;
     use crate::record::{
-        ChatRecord, ChunkRecord, CreatureRecord, PlayerAchievementRecord, PlayerRecord,
-        ScriptRecord, chunk_coord_key,
+        ChatRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord, PlayerAchievementRecord,
+        PlayerRecord, PlayerStatsRecord, ScriptRecord, chunk_coord_key,
     };
     use crate::worker::{StorageBatchPolicy, StorageDatabase, StorageWorker};
 
@@ -411,6 +451,13 @@ mod tests {
             material: 7,
             home: cosmos_core::coord::WorldPos { x: 1, y: 2, z: 3 },
             health: 18.0,
+            needs: CreatureNeedsRecord {
+                hunger_milli: 250,
+                thirst_milli: 125,
+                fear_milli: 50,
+                fatigue_milli: 375,
+            },
+            patrol_index: 4,
             variation: cosmos_core::creature::BodyVariation {
                 color_jitter: 0.2,
                 size_scale: [0.9, 1.1],
@@ -453,6 +500,14 @@ mod tests {
         let record = PlayerRecord {
             position: cosmos_core::coord::WorldPos { x: 4, y: 5, z: 6 },
             inventory: cosmos_core::item::Inventory::new(27),
+            selected_slot: 2,
+            stats: PlayerStatsRecord {
+                health: 95,
+                hunger: 70,
+                oxygen: 88,
+                body_temperature: 63,
+                radiation: 9,
+            },
             achievements: PlayerAchievementRecord {
                 unlocked: vec![cosmos_core::achievement::AchievementId::new("lumberjack")],
                 progress: vec![(

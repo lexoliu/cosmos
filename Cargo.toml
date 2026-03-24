@@ -84,6 +84,8 @@ cosmos-audio = { path = "audio" }
 cosmos-net = { path = "net" }
 cosmos-planet = { path = "planet" }
 cosmos-industry = { path = "industry" }
+cosmos-storage = { path = "storage" }
+cosmos-server = { path = "server" }
 cosmos-asset-macros = { path = "asset-macros" }
 cosmos-compiled-assets = { path = "compiled-assets" }
 anyhow.workspace = true
@@ -101,10 +103,12 @@ tokio.workspace = true
 gltf.workspace = true
 smallvec.workspace = true
 rustc-hash.workspace = true
+dirs.workspace = true
 
 [dev-dependencies]
 cosmos-test-harness = { path = "test-harness" }
 smallvec.workspace = true
+tempfile = "3"
 
 [workspace.lints]
 rust.missing_docs = "warn"

@@ -52,6 +52,14 @@ pub struct PlayerAchievementRecord {
     pub progress: Vec<(AchievementId, u64)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+pub struct CreatureNeedsRecord {
+    pub hunger_milli: u16,
+    pub thirst_milli: u16,
+    pub fear_milli: u16,
+    pub fatigue_milli: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 pub struct CreatureRecord {
     pub id: u64,
@@ -61,13 +69,26 @@ pub struct CreatureRecord {
     pub material: MaterialId,
     pub home: WorldPos,
     pub health: f32,
+    pub needs: CreatureNeedsRecord,
+    pub patrol_index: usize,
     pub variation: BodyVariation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+pub struct PlayerStatsRecord {
+    pub health: u16,
+    pub hunger: u16,
+    pub oxygen: u16,
+    pub body_temperature: u16,
+    pub radiation: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct PlayerRecord {
     pub position: WorldPos,
     pub inventory: Inventory,
+    pub selected_slot: usize,
+    pub stats: PlayerStatsRecord,
     pub achievements: PlayerAchievementRecord,
 }
 
@@ -83,8 +104,9 @@ mod tests {
     use cosmos_core::item::Inventory;
 
     use super::{
-        CHUNK_KEY_LEN, ChatRecord, ChunkRecord, CreatureRecord, PlayerAchievementRecord,
-        PlayerRecord, ScriptKey, ScriptRecord, chunk_coord_key, world_pos_key,
+        CHUNK_KEY_LEN, ChatRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord,
+        PlayerAchievementRecord, PlayerRecord, PlayerStatsRecord, ScriptKey, ScriptRecord,
+        chunk_coord_key, world_pos_key,
     };
 
     #[test]
@@ -124,6 +146,13 @@ mod tests {
             material: 5,
             home: WorldPos { x: 7, y: 8, z: 9 },
             health: 12.0,
+            needs: CreatureNeedsRecord {
+                hunger_milli: 200,
+                thirst_milli: 300,
+                fear_milli: 100,
+                fatigue_milli: 150,
+            },
+            patrol_index: 2,
             variation: cosmos_core::creature::BodyVariation {
                 color_jitter: 0.2,
                 size_scale: [0.9, 1.1],
@@ -136,6 +165,14 @@ mod tests {
                 z: 12,
             },
             inventory: Inventory::new(27),
+            selected_slot: 3,
+            stats: PlayerStatsRecord {
+                health: 100,
+                hunger: 80,
+                oxygen: 90,
+                body_temperature: 76,
+                radiation: 4,
+            },
             achievements: PlayerAchievementRecord {
                 unlocked: vec![cosmos_core::achievement::AchievementId::new("lumberjack")],
                 progress: vec![(

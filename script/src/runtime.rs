@@ -260,13 +260,7 @@ impl HostBridgeState {
         Ok(())
     }
 
-    fn signal_read(
-        &self,
-        dx: i32,
-        dy: i32,
-        dz: i32,
-        channel: i32,
-    ) -> anyhow::Result<i32> {
+    fn signal_read(&self, dx: i32, dy: i32, dz: i32, channel: i32) -> anyhow::Result<i32> {
         let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "signal.read")?;
         let channel = validated_signal_channel(channel, "signal.read")?;
         Ok(i32::from(
@@ -418,14 +412,7 @@ impl processor_component::cosmos::processor::signal::Host for WasmStoreData {
         .map_err(|_| wasmtime::Error::msg("signal.read returned value outside u8 range"))
     }
 
-    fn write(
-        &mut self,
-        dx: i16,
-        dy: i16,
-        dz: i16,
-        value: u8,
-        channel: u8,
-    ) -> wasmtime::Result<()> {
+    fn write(&mut self, dx: i16, dy: i16, dz: i16, value: u8, channel: u8) -> wasmtime::Result<()> {
         self.host
             .signal_write(
                 i32::from(dx),
@@ -790,9 +777,8 @@ impl ScriptRuntime {
                     .unwrap_or_else(|| panic!("wasm processor missing module bytes"));
                 let component = Component::from_binary(&self.engine, wasm_bytes)
                     .unwrap_or_else(|error| panic!("compile script component for upsert: {error}"));
-                self.upsert_wasm_compiled(instance, component).unwrap_or_else(|error| {
-                    panic!("instantiate wasm processor runtime: {error}")
-                });
+                self.upsert_wasm_compiled(instance, component)
+                    .unwrap_or_else(|error| panic!("instantiate wasm processor runtime: {error}"));
             }
         }
     }
@@ -1149,7 +1135,11 @@ fn install_python_host_api(
                 "status",
                 vm.new_function("status", {
                     let host = Rc::clone(&host);
-                    move |dx: i32, dy: i32, dz: i32, vm: &PythonVm| -> rustpython_vm::PyResult<i32> {
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<i32> {
                         host.borrow()
                             .machine_status(dx, dy, dz)
                             .map_err(|error| vm.new_runtime_error(error.to_string()))
@@ -1161,7 +1151,11 @@ fn install_python_host_api(
                 "progress",
                 vm.new_function("progress", {
                     let host = Rc::clone(&host);
-                    move |dx: i32, dy: i32, dz: i32, vm: &PythonVm| -> rustpython_vm::PyResult<i32> {
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<i32> {
                         host.borrow()
                             .machine_progress(dx, dy, dz)
                             .map_err(|error| vm.new_runtime_error(error.to_string()))
@@ -1180,7 +1174,11 @@ fn install_python_host_api(
                 "supply",
                 vm.new_function("supply", {
                     let host = Rc::clone(&host);
-                    move |dx: i32, dy: i32, dz: i32, vm: &PythonVm| -> rustpython_vm::PyResult<i32> {
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<i32> {
                         host.borrow()
                             .power_supply(dx, dy, dz)
                             .map_err(|error| vm.new_runtime_error(error.to_string()))
@@ -1192,7 +1190,11 @@ fn install_python_host_api(
                 "demand",
                 vm.new_function("demand", {
                     let host = Rc::clone(&host);
-                    move |dx: i32, dy: i32, dz: i32, vm: &PythonVm| -> rustpython_vm::PyResult<i32> {
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<i32> {
                         host.borrow()
                             .power_demand(dx, dy, dz)
                             .map_err(|error| vm.new_runtime_error(error.to_string()))
@@ -1204,7 +1206,11 @@ fn install_python_host_api(
                 "satisfaction",
                 vm.new_function("satisfaction", {
                     let host = Rc::clone(&host);
-                    move |dx: i32, dy: i32, dz: i32, vm: &PythonVm| -> rustpython_vm::PyResult<i32> {
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<i32> {
                         host.borrow()
                             .power_satisfaction(dx, dy, dz)
                             .map_err(|error| vm.new_runtime_error(error.to_string()))
@@ -1284,8 +1290,8 @@ fn validated_offset(
 }
 
 fn validated_signal_channel(channel: i32, api_name: &str) -> anyhow::Result<SignalChannel> {
-    let channel = u8::try_from(channel)
-        .with_context(|| format!("{api_name} channel must fit within u8"))?;
+    let channel =
+        u8::try_from(channel).with_context(|| format!("{api_name} channel must fit within u8"))?;
     if channel > 15 {
         bail!("{api_name} channel {channel} exceeds supported range 0..=15");
     }
@@ -1293,8 +1299,8 @@ fn validated_signal_channel(channel: i32, api_name: &str) -> anyhow::Result<Sign
 }
 
 fn validated_signal_strength(value: i32, api_name: &str) -> anyhow::Result<SignalStrength> {
-    let value = u8::try_from(value)
-        .with_context(|| format!("{api_name} value must fit within u8"))?;
+    let value =
+        u8::try_from(value).with_context(|| format!("{api_name} value must fit within u8"))?;
     if value > 15 {
         bail!("{api_name} value {value} exceeds supported range 0..=15");
     }
@@ -1331,7 +1337,7 @@ mod tests {
             processor_pos: pos,
             language: ScriptLanguage::Wasm,
             wasm_bytes: Some(
-                compile_wasm_component(module_text).expect("compile wasm text to component")
+                compile_wasm_component(module_text).expect("compile wasm text to component"),
             ),
         }
     }
@@ -1483,6 +1489,75 @@ mod tests {
             vec![ScriptEffect::PlaceVoxel {
                 offset: CellOffset::new(1, 0, 0),
                 material: 9,
+            }]
+        );
+    }
+
+    #[test]
+    fn runtime_serializes_and_reloads_wasm_compiled_cache() {
+        let validator = ScriptValidator::new().expect("validator");
+        let pos = WorldPos { x: 12, y: 0, z: 0 };
+        let instance = ProcessorInstance::new(
+            ProcessorId(31),
+            pos,
+            ComputeChip::SiliconControl,
+            script_source(pos, ScriptLanguage::Wasm, "builder.place"),
+            script_module_wasm(
+                pos,
+                r#"(module
+                    (import "cosmos:processor/builder" "place" (func $builder_place (param i32 i32 i32 i32)))
+                    (func (export "cosmos:processor/guest#tick")
+                        i32.const 1
+                        i32.const 0
+                        i32.const 0
+                        i32.const 7
+                        call $builder_place)
+                )"#,
+            ),
+        );
+
+        let mut first_runtime = ScriptRuntime::new(validator.engine().clone());
+        let serialized = first_runtime
+            .validate_and_upsert_with_cache(&validator, instance.clone(), None)
+            .expect("upsert processor")
+            .expect("wasm cache bytes");
+        assert!(!serialized.is_empty());
+        assert_eq!(
+            first_runtime
+                .serialize_compiled_module(ProcessorId(31))
+                .expect("serialize compiled module"),
+            Some(serialized.clone())
+        );
+
+        let mut restored_runtime = ScriptRuntime::new(validator.engine().clone());
+        let reserialized = restored_runtime
+            .validate_and_upsert_with_cache(&validator, instance, Some(&serialized))
+            .expect("upsert processor from cache")
+            .expect("re-serialized wasm cache");
+        assert!(!reserialized.is_empty());
+        restored_runtime
+            .start(ProcessorId(31))
+            .expect("start restored processor");
+        let budgets = restored_runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = restored_runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(31),
+                ScriptTickContext {
+                    tick: 7,
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("restored wasm processor should tick successfully: {:?}", results[0]);
+        };
+        assert_eq!(
+            output.effects,
+            vec![ScriptEffect::PlaceVoxel {
+                offset: CellOffset::new(1, 0, 0),
+                material: 7,
             }]
         );
     }
@@ -1676,9 +1751,16 @@ mod tests {
         );
 
         let ScriptTickResult::Trap(error) = &results[0] else {
-            panic!("python builder range violation should trap: {:?}", results[0]);
+            panic!(
+                "python builder range violation should trap: {:?}",
+                results[0]
+            );
         };
-        assert!(error.error.contains("builder.place offset 99 exceeds allowed range 8"));
+        assert!(
+            error
+                .error
+                .contains("builder.place offset 99 exceeds allowed range 8")
+        );
         assert!(!runtime.is_running(ProcessorId(23)));
     }
 }

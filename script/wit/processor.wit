@@ -2,6 +2,7 @@ package cosmos:processor;
 
 interface system {
     tick: func() -> u64;
+    self-id: func() -> u64;
 }
 
 interface sensor {

@@ -238,6 +238,10 @@ impl HostBridgeState {
         i64::try_from(self.tick).map_err(|_| anyhow!("system.tick overflowed i64"))
     }
 
+    fn system_self_id(&self) -> anyhow::Result<i64> {
+        i64::try_from(self.processor_id().0).map_err(|_| anyhow!("system.self_id overflowed i64"))
+    }
+
     fn sensor_voxel(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<MaterialId> {
         let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "sensor.voxel")?;
         self.sensed_voxels
@@ -366,6 +370,15 @@ impl processor_component::cosmos::processor::system::Host for WasmStoreData {
                 .map_err(|error| wasmtime::Error::msg(error.to_string()))?,
         )
         .map_err(|_| wasmtime::Error::msg("system.tick overflowed u64"))
+    }
+
+    fn self_id(&mut self) -> wasmtime::Result<u64> {
+        u64::try_from(
+            self.host
+                .system_self_id()
+                .map_err(|error| wasmtime::Error::msg(error.to_string()))?,
+        )
+        .map_err(|_| wasmtime::Error::msg("system.self-id overflowed u64"))
     }
 }
 
@@ -1049,18 +1062,32 @@ fn install_python_host_api(
         vm,
         scope,
         "system",
-        [(
-            "tick",
-            vm.new_function("tick", {
-                let host = Rc::clone(&host);
-                move |vm: &PythonVm| -> rustpython_vm::PyResult<i64> {
-                    host.borrow()
-                        .system_tick()
-                        .map_err(|error| vm.new_runtime_error(error.to_string()))
-                }
-            })
-            .into(),
-        )],
+        [
+            (
+                "tick",
+                vm.new_function("tick", {
+                    let host = Rc::clone(&host);
+                    move |vm: &PythonVm| -> rustpython_vm::PyResult<i64> {
+                        host.borrow()
+                            .system_tick()
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "self_id",
+                vm.new_function("self_id", {
+                    let host = Rc::clone(&host);
+                    move |vm: &PythonVm| -> rustpython_vm::PyResult<i64> {
+                        host.borrow()
+                            .system_self_id()
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+        ],
     )?;
     install_python_module(
         vm,
@@ -1807,6 +1834,102 @@ mod tests {
                 ScriptEffect::Print("ok".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn python_runtime_exposes_processor_self_id() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 13, y: 3, z: 4 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(41),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    display.print(str(system.self_id()))\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(41)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(41),
+                ScriptTickContext {
+                    tick: 12,
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("python processor self_id should succeed: {:?}", results[0]);
+        };
+        assert_eq!(output.effects, vec![ScriptEffect::Print("41".to_owned())]);
+    }
+
+    #[test]
+    fn wasm_runtime_exposes_processor_self_id() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 15, y: 3, z: 4 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(42),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(pos, ScriptLanguage::Wasm, "system.self_id"),
+                    script_module_wasm(
+                        pos,
+                        concat!(
+                            "(module\n",
+                            "  (import \"cosmos:processor/system\" \"self-id\" (func $self_id (result i64)))\n",
+                            "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+                            "  (memory (export \"memory\") 1)\n",
+                            "  (data (i32.const 0) \"42\")\n",
+                            "  (func (export \"cosmos:processor/guest#tick\")\n",
+                            "    call $self_id\n",
+                            "    i64.const 42\n",
+                            "    i64.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    i32.const 0\n",
+                            "    i32.const 2\n",
+                            "    call $display_print)\n",
+                            ")",
+                        ),
+                    ),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(42)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(42),
+                ScriptTickContext {
+                    tick: 12,
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("wasm processor self_id should succeed: {:?}", results[0]);
+        };
+        assert_eq!(output.effects, vec![ScriptEffect::Print("42".to_owned())]);
     }
 
     #[test]

@@ -1319,7 +1319,7 @@ mod tests {
     use crate::quota::{ComputeChip, GlobalScriptBudget, ScriptRuntimeBudget};
     use crate::runtime::{
         ProcessorId, ProcessorInstance, SCRIPT_SENSOR_RANGE, ScriptEffect, ScriptRuntime,
-        ScriptTickContext, ScriptTickResult,
+        ScriptTickContext, ScriptTickResult, SignalSampleKey,
     };
     use crate::script::{ScriptModule, ScriptSource};
     use crate::validate::ScriptValidator;
@@ -1348,6 +1348,65 @@ mod tests {
             language: ScriptLanguage::Python,
             wasm_bytes: None,
         }
+    }
+
+    fn shared_capability_context() -> ScriptTickContext {
+        ScriptTickContext {
+            tick: 44,
+            sensed_voxels: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), 7)]),
+            signal_values: FxHashMap::from_iter([(
+                SignalSampleKey {
+                    offset: CellOffset::new(2, 0, 0),
+                    channel: 3,
+                },
+                9,
+            )]),
+            machine_status_codes: FxHashMap::from_iter([(CellOffset::new(3, 0, 0), -2)]),
+            machine_progress_milli: FxHashMap::from_iter([(CellOffset::new(3, 0, 0), 123)]),
+            power_supply_milliwatts: FxHashMap::from_iter([(CellOffset::new(4, 0, 0), 500)]),
+            power_demand_milliwatts: FxHashMap::from_iter([(CellOffset::new(4, 0, 0), 750)]),
+            power_satisfaction_milli: FxHashMap::from_iter([(CellOffset::new(4, 0, 0), 666)]),
+        }
+    }
+
+    fn shared_capability_effects() -> Vec<ScriptEffect> {
+        vec![
+            ScriptEffect::RemoveVoxel {
+                offset: CellOffset::new(1, 0, 0),
+            },
+            ScriptEffect::SignalWrite {
+                offset: CellOffset::new(0, 0, 1),
+                value: 4,
+                channel: 3,
+            },
+            ScriptEffect::MoveRobot {
+                target: CellOffset::new(0, 0, 1),
+            },
+            ScriptEffect::Print("shared-ok".to_owned()),
+        ]
+    }
+
+    fn assert_shared_capability_semantics(instance: ProcessorInstance) {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let id = instance.id;
+        runtime
+            .validate_and_upsert(&validator, instance)
+            .expect("upsert processor");
+        runtime.start(id).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(id, shared_capability_context())]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "shared capability processor should succeed: {:?}",
+                results[0]
+            );
+        };
+        assert_eq!(output.effects, shared_capability_effects());
     }
 
     fn assert_python_load_error(source: &str, expected_fragment: &str) {
@@ -1609,6 +1668,125 @@ mod tests {
                 ScriptEffect::Print("ok".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn python_runtime_matches_wasm_shared_capability_semantics() {
+        let pos = WorldPos { x: 6, y: 7, z: 8 };
+        assert_shared_capability_semantics(ProcessorInstance::new(
+            ProcessorId(25),
+            pos,
+            ComputeChip::SiliconControl,
+            script_source(
+                pos,
+                ScriptLanguage::Python,
+                "def tick():\n    if sensor.voxel(1, 0, 0) == 7:\n        builder.remove(1, 0, 0)\n    if signal.read(2, 0, 0, 3) == 9:\n        signal.write(0, 0, 1, 4, 3)\n    if machine.status(3, 0, 0) == -2 and machine.progress(3, 0, 0) == 123:\n        robot.move(0, 0, 1)\n    if power.supply(4, 0, 0) == 500 and power.demand(4, 0, 0) == 750 and power.satisfaction(4, 0, 0) == 666:\n        display.print('shared-ok')\n",
+            ),
+            script_module_python(pos),
+        ));
+    }
+
+    #[test]
+    fn wasm_runtime_matches_python_shared_capability_semantics() {
+        let pos = WorldPos { x: 16, y: 7, z: 8 };
+        assert_shared_capability_semantics(ProcessorInstance::new(
+            ProcessorId(26),
+            pos,
+            ComputeChip::SiliconControl,
+            script_source(pos, ScriptLanguage::Wasm, "shared capability parity"),
+            script_module_wasm(
+                pos,
+                concat!(
+                    "(module\n",
+                    "  (import \"cosmos:processor/sensor\" \"voxel\" (func $sensor_voxel (param i32 i32 i32) (result i32)))\n",
+                    "  (import \"cosmos:processor/builder\" \"remove\" (func $builder_remove (param i32 i32 i32)))\n",
+                    "  (import \"cosmos:processor/signal\" \"read\" (func $signal_read (param i32 i32 i32 i32) (result i32)))\n",
+                    "  (import \"cosmos:processor/signal\" \"write\" (func $signal_write (param i32 i32 i32 i32 i32)))\n",
+                    "  (import \"cosmos:processor/machine\" \"status\" (func $machine_status (param i32 i32 i32) (result i32)))\n",
+                    "  (import \"cosmos:processor/machine\" \"progress\" (func $machine_progress (param i32 i32 i32) (result i32)))\n",
+                    "  (import \"cosmos:processor/robot\" \"move-by\" (func $robot_move (param i32 i32 i32)))\n",
+                    "  (import \"cosmos:processor/power\" \"supply\" (func $power_supply (param i32 i32 i32) (result i32)))\n",
+                    "  (import \"cosmos:processor/power\" \"demand\" (func $power_demand (param i32 i32 i32) (result i32)))\n",
+                    "  (import \"cosmos:processor/power\" \"satisfaction\" (func $power_satisfaction (param i32 i32 i32) (result i32)))\n",
+                    "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+                    "  (memory (export \"memory\") 1)\n",
+                    "  (data (i32.const 0) \"shared-ok\")\n",
+                    "  (func (export \"cosmos:processor/guest#tick\")\n",
+                    "    i32.const 1\n",
+                    "    i32.const 0\n",
+                    "    i32.const 0\n",
+                    "    call $sensor_voxel\n",
+                    "    i32.const 7\n",
+                    "    i32.eq\n",
+                    "    if\n",
+                    "      i32.const 1\n",
+                    "      i32.const 0\n",
+                    "      i32.const 0\n",
+                    "      call $builder_remove\n",
+                    "    end\n",
+                    "    i32.const 2\n",
+                    "    i32.const 0\n",
+                    "    i32.const 0\n",
+                    "    i32.const 3\n",
+                    "    call $signal_read\n",
+                    "    i32.const 9\n",
+                    "    i32.eq\n",
+                    "    if\n",
+                    "      i32.const 0\n",
+                    "      i32.const 0\n",
+                    "      i32.const 1\n",
+                    "      i32.const 4\n",
+                    "      i32.const 3\n",
+                    "      call $signal_write\n",
+                    "    end\n",
+                    "    i32.const 3\n",
+                    "    i32.const 0\n",
+                    "    i32.const 0\n",
+                    "    call $machine_status\n",
+                    "    i32.const -2\n",
+                    "    i32.eq\n",
+                    "    i32.const 3\n",
+                    "    i32.const 0\n",
+                    "    i32.const 0\n",
+                    "    call $machine_progress\n",
+                    "    i32.const 123\n",
+                    "    i32.eq\n",
+                    "    i32.and\n",
+                    "    if\n",
+                    "      i32.const 0\n",
+                    "      i32.const 0\n",
+                    "      i32.const 1\n",
+                    "      call $robot_move\n",
+                    "    end\n",
+                    "    i32.const 4\n",
+                    "    i32.const 0\n",
+                    "    i32.const 0\n",
+                    "    call $power_supply\n",
+                    "    i32.const 500\n",
+                    "    i32.eq\n",
+                    "    i32.const 4\n",
+                    "    i32.const 0\n",
+                    "    i32.const 0\n",
+                    "    call $power_demand\n",
+                    "    i32.const 750\n",
+                    "    i32.eq\n",
+                    "    i32.and\n",
+                    "    i32.const 4\n",
+                    "    i32.const 0\n",
+                    "    i32.const 0\n",
+                    "    call $power_satisfaction\n",
+                    "    i32.const 666\n",
+                    "    i32.eq\n",
+                    "    i32.and\n",
+                    "    if\n",
+                    "      i32.const 0\n",
+                    "      i32.const 9\n",
+                    "      call $display_print\n",
+                    "    end)\n",
+                    ")",
+                ),
+            ),
+        ));
     }
 
     #[test]

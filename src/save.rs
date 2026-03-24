@@ -122,6 +122,7 @@ fn snapshot_chat_records(session: &InGameSession) -> Vec<ChatRecord> {
 
 #[cfg(test)]
 mod tests {
+    use cosmos_script::compile_wasm_component;
     use tempfile::tempdir;
 
     use super::{load_singleplayer_snapshot, save_singleplayer_session};
@@ -347,5 +348,152 @@ mod tests {
             )
         }));
         assert_eq!(restored.world().voxels().get_voxel(target_pos).material, 4);
+    }
+
+    #[test]
+    fn singleplayer_save_round_trips_running_wasm_script_state() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("singleplayer.redb");
+        let planets = compiled_assets::planets();
+        let biomes = compiled_assets::biomes();
+        let vegetation = compiled_assets::vegetation();
+        let pois = compiled_assets::pois();
+        let items = compiled_assets::items();
+        let materials = compiled_assets::materials();
+        let machines = compiled_assets::machines();
+        let recipes = compiled_assets::recipes();
+        let achievements = compiled_assets::achievements();
+        let creatures = compiled_assets::creatures();
+        let behaviors = compiled_assets::behaviors();
+        let active_planet = planets
+            .get_by_name("start")
+            .expect("missing start planet")
+            .clone();
+        let mut world = GameWorld::new(
+            planets.clone(),
+            biomes.clone(),
+            vegetation.clone(),
+            pois.clone(),
+            creatures.clone(),
+            behaviors.clone(),
+        );
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            items.clone(),
+            materials.clone(),
+            machines.clone(),
+            recipes.clone(),
+            achievements.clone(),
+        );
+        let processor_material = materials
+            .id_of("processor_block")
+            .expect("processor material");
+        let processor_pos = cosmos_core::coord::WorldPos {
+            x: session.player_position().x,
+            y: session.player_position().y + 2,
+            z: session.player_position().z,
+        };
+        let target_pos = cosmos_core::coord::WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let editor_buffer = r#"(module
+            (import "cosmos:processor/builder" "place" (func $builder_place (param i32 i32 i32 i32)))
+            (import "cosmos:processor/display" "print" (func $display_print (param i32 i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "wasm-save-restore-ok")
+            (func (export "cosmos:processor/guest#tick")
+                i32.const 1
+                i32.const 0
+                i32.const 0
+                i32.const 5
+                call $builder_place
+                i32.const 0
+                i32.const 20
+                call $display_print)
+        )"#;
+        let component_bytes =
+            compile_wasm_component(editor_buffer).expect("compile test wasm component");
+        session.restore_script_records(&[cosmos_storage::ScriptRecord {
+            id: 2,
+            pos: processor_pos,
+            chip: cosmos_core::script::ComputeChip::CryoCompute,
+            editor_buffer: editor_buffer.as_bytes().to_vec(),
+            program: cosmos_core::script::ScriptProgram::Wasm(
+                cosmos_core::script::WasmComponent {
+                    component_bytes: component_bytes.clone(),
+                },
+            ),
+            compiled_cache: None,
+            running: true,
+        }]);
+        assert_eq!(session.world().voxels().get_voxel(target_pos).material, 0);
+
+        save_singleplayer_session(&path, &session).expect("save session");
+        let snapshot = load_singleplayer_snapshot(&path)
+            .expect("load snapshot")
+            .expect("saved snapshot");
+        assert_eq!(snapshot.scripts.len(), 1);
+        assert_eq!(snapshot.scripts[0].id, 2);
+        assert_eq!(snapshot.scripts[0].pos, processor_pos);
+        assert_eq!(snapshot.scripts[0].chip, cosmos_core::script::ComputeChip::CryoCompute);
+        assert_eq!(snapshot.scripts[0].editor_buffer, editor_buffer.as_bytes().to_vec());
+        assert_eq!(
+            snapshot.scripts[0].program,
+            cosmos_core::script::ScriptProgram::Wasm(cosmos_core::script::WasmComponent {
+                component_bytes: component_bytes.clone(),
+            })
+        );
+        assert!(snapshot.scripts[0].compiled_cache.is_some());
+        assert!(snapshot.scripts[0].running);
+
+        let mut restored_world =
+            GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
+        restored_world.prewarm_spawn_area(&active_planet, 1);
+        snapshot
+            .restore_world(&mut restored_world)
+            .expect("restore world");
+        let mut restored = InGameSession::new(
+            restored_world,
+            active_planet,
+            GameMode::Survival,
+            items,
+            materials,
+            machines,
+            recipes,
+            achievements,
+        );
+        restored.restore_script_records(&snapshot.scripts);
+
+        assert_eq!(restored.snapshot_script_records(), snapshot.scripts);
+        assert!(restored.tick_world());
+        let packets = restored.drain_packets();
+        assert!(packets.iter().any(|packet| {
+            matches!(
+                packet,
+                cosmos_net::ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "wasm-save-restore-ok"
+            )
+        }));
+        assert!(packets.iter().any(|packet| {
+            matches!(
+                packet,
+                cosmos_net::ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material })
+                    if *pos == target_pos && *material == 5
+            )
+        }));
+        assert_eq!(restored.world().voxels().get_voxel(target_pos).material, 5);
     }
 }

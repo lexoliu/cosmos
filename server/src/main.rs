@@ -17,6 +17,7 @@ use cosmos_core::item::{Inventory, ItemRegistry, ItemStack};
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
 use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_industry::{SignalNetworkState, SignalVoxelState};
 use cosmos_net::{
     ChunkDataPacket, ClientPacket, PlayerId, PredictedInput, PredictedState, PredictionHistory,
     RoutedPacket, ScriptId, ServerFrame, ServerPacket, SessionId, Tick,
@@ -34,7 +35,6 @@ use cosmos_storage::{
     ChunkRecord, CreatureNeedsRecord, CreatureRecord, PlayerRecord, PlayerStatsRecord,
     ScriptRecord, StorageDatabase, chunk_coord_key, world_pos_key,
 };
-use cosmos_industry::{SignalNetworkState, SignalVoxelState};
 use quinn::{RecvStream, SendStream};
 use rustc_hash::FxHashMap;
 use tokio::sync::mpsc;
@@ -1152,23 +1152,22 @@ impl Server {
                     editor_buffer: processor.source.source_code.clone(),
                     program: match processor.source.language {
                         ScriptLanguage::Python => {
-                            let source_text = String::from_utf8(processor.source.source_code.clone())
-                                .unwrap_or_else(|error| {
-                                    panic!("persisted python source must be utf8: {error}")
-                                });
+                            let source_text =
+                                String::from_utf8(processor.source.source_code.clone())
+                                    .unwrap_or_else(|error| {
+                                        panic!("persisted python source must be utf8: {error}")
+                                    });
                             ScriptProgram::Python(PythonSource { source_text })
                         }
                         ScriptLanguage::Wasm => ScriptProgram::Wasm(WasmComponent {
-                            component_bytes: processor
-                                .module
-                                .wasm_bytes
-                                .clone()
-                                .unwrap_or_else(|| {
+                            component_bytes: processor.module.wasm_bytes.clone().unwrap_or_else(
+                                || {
                                     panic!(
                                         "persisted wasm processor missing component bytes {:?}",
                                         processor.id
                                     )
-                                }),
+                                },
+                            ),
                         }),
                     },
                     compiled_cache: self
@@ -2153,8 +2152,7 @@ mod tests {
     use cosmos_script::{ProcessorId, compile_wasm_component};
 
     fn tick_wasm(body: &str) -> Vec<u8> {
-        compile_wasm_component(&format!("(module {body})"))
-            .expect("compile test wasm component")
+        compile_wasm_component(&format!("(module {body})")).expect("compile test wasm component")
     }
 
     #[test]
@@ -2313,7 +2311,10 @@ mod tests {
             ScriptProgram::Python(PythonSource { source_text }) if source_text == source
         ));
 
-        let persisted_scripts = server.storage.load_scripts().expect("load persisted scripts");
+        let persisted_scripts = server
+            .storage
+            .load_scripts()
+            .expect("load persisted scripts");
         assert_eq!(persisted_scripts.len(), 1);
         assert_eq!(persisted_scripts[0].1.pos, processor_pos);
         assert!(persisted_scripts[0].1.compiled_cache.is_none());
@@ -2437,29 +2438,63 @@ mod tests {
         let path = dir.path().join("server.redb");
         let mut server = Server::with_config(&path, ServerConfig::new(1));
         let _ = server.handle_client_packet(SessionId(4), ClientPacket::hello(SessionId(4), 1));
-        let processor_pos = WorldPos { x: 5, y: 0, z: 0 };
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y + 2,
+            z: spawn.z,
+        };
+        let target_pos = WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let module_body = r#"
+            (import "cosmos:processor/builder" "place" (func $builder_place (param i32 i32 i32 i32)))
+            (func (export "cosmos:processor/guest#tick")
+                i32.const 1
+                i32.const 0
+                i32.const 0
+                i32.const 6
+                call $builder_place)
+        "#;
         let _ = server.handle_client_packet(
             SessionId(4),
             ClientPacket::ScriptSave {
                 id: ScriptId(77),
                 pos: processor_pos,
-                editor_buffer: "(module)".into(),
+                editor_buffer: format!("(module {module_body})"),
                 program: ScriptProgram::Wasm(WasmComponent {
-                    component_bytes: tick_wasm(r#"(func (export "cosmos:processor/guest#tick"))"#),
+                    component_bytes: tick_wasm(module_body),
                 }),
             },
         );
         let _ = server
             .handle_client_packet(SessionId(4), ClientPacket::ScriptRun { pos: processor_pos });
+
+        let persisted_scripts = server.storage.load_scripts().expect("load persisted scripts");
+        assert_eq!(persisted_scripts.len(), 1);
+        assert_eq!(persisted_scripts[0].1.pos, processor_pos);
+        assert!(persisted_scripts[0].1.compiled_cache.is_some());
+        assert!(persisted_scripts[0].1.running);
         drop(server);
 
-        let server = Server::with_config(&path, ServerConfig::new(1));
+        let mut server = Server::with_config(&path, ServerConfig::new(1));
         let processor = server
             .script_runtime
             .get_by_pos(processor_pos)
             .expect("restored processor");
         assert_eq!(processor.id, ProcessorId(77));
         assert!(server.script_runtime.is_running(processor.id));
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                packet.packet,
+                ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material: 6 })
+                    if pos == target_pos
+            )
+        }));
+        assert_eq!(server.world.get_voxel_lazy(target_pos).material, 6);
     }
 
     #[test]

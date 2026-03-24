@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 use cosmos_core::coord::WorldPos;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub enum ClientPacket {
     Hello {
         session: SessionId,
@@ -71,7 +71,7 @@ impl ClientPacket {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub enum ServerPacket {
     Welcome {
         protocol: u32,

@@ -17,7 +17,7 @@ use cosmos_core::material::MaterialRegistry;
 use cosmos_core::voxel::{MaterialId, Voxel};
 use cosmos_net::{
     ChunkDataPacket, ClientPacket, PlayerId, PredictedInput, PredictedState, PredictionHistory,
-    RoutedPacket, ScriptId, ServerPacket, SessionId, Tick,
+    RoutedPacket, ScriptId, ServerFrame, ServerPacket, SessionId, Tick,
 };
 use cosmos_planet::{
     GameWorld, PlanetDef, gather_event_for_material, insert_stack, place_voxel_for_player,
@@ -977,11 +977,15 @@ impl Server {
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            let packets = self.tick_once();
-            if !packets.is_empty() {
+            let frame = ServerFrame::from_routed_packets(self.tick, self.tick_once());
+            if !frame.is_empty() {
                 info!(
                     tick = self.tick.0,
-                    routed_packets = packets.len(),
+                    routed_packets = frame.packet_count(),
+                    chat_packets = frame.chat.len(),
+                    entity_packets = frame.entity_state.len(),
+                    chunk_packets = frame.chunk_data.len(),
+                    voxel_packets = frame.voxel_ops.len(),
                     "authoritative server tick produced updates"
                 );
             }

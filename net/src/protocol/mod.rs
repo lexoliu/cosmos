@@ -1,3 +1,4 @@
+pub mod frame;
 pub mod packet;
 pub mod types;
 
@@ -55,6 +56,7 @@ impl ProtocolError {
     }
 }
 
+pub use frame::ServerFrame;
 pub use packet::{ClientPacket, RoutedPacket, ServerPacket};
 pub use types::{
     ChunkDataPacket, CreatureDeath, CreatureSpawn, CreatureUpdate, PlayerId, ScriptData, ScriptId,

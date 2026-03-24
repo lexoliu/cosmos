@@ -4,7 +4,7 @@ use cosmos_core::creature::{BodyVariation, DropEntry};
 use cosmos_core::direction::Direction;
 use cosmos_net::{
     ChunkDataPacket, ClientPacket, CreatureDeath, CreatureSpawn, CreatureUpdate, ScriptData,
-    ServerPacket, SessionId, StreamChannel, StreamRoute, Tick,
+    ServerFrame, ServerPacket, SessionId, StreamChannel, StreamRoute, Tick,
 };
 
 #[test]
@@ -116,4 +116,47 @@ fn creature_packets_round_trip_through_bitcode() {
         ServerPacket::CreatureDeath(packet)
             if packet.creature_id == 7 && packet.drops.len() == 1
     ));
+}
+
+#[test]
+fn server_frames_coalesce_packets_by_channel_and_round_trip() {
+    let frame = ServerFrame::from_routed_packets(
+        Tick(9),
+        [
+            ServerPacket::welcome(1).into_routed(),
+            ServerPacket::CreatureSpawn(CreatureSpawn {
+                creature_id: 3,
+                species_name: "boar".into(),
+                pose: ActorPose {
+                    position: WorldPos { x: 8, y: 9, z: 10 },
+                    facing: Direction::PosZ,
+                    eye_height: 1.1,
+                },
+                material: 12,
+                variation: BodyVariation {
+                    color_jitter: 0.1,
+                    size_scale: [0.95, 1.05],
+                },
+                health: 18.0,
+            })
+            .into_routed(),
+            ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                pos: WorldPos { x: 8, y: 9, z: 10 },
+                material: 12,
+            })
+            .into_routed(),
+        ],
+    );
+
+    assert_eq!(frame.tick, Tick(9));
+    assert_eq!(frame.chat.len(), 1);
+    assert_eq!(frame.entity_state.len(), 1);
+    assert_eq!(frame.voxel_ops.len(), 1);
+
+    let decoded = ServerFrame::decode(&frame.encode()).expect("decode server frame");
+    let routed = decoded.into_routed_packets();
+    assert_eq!(routed.len(), 3);
+    assert_eq!(routed[0].route.channel, StreamChannel::Chat);
+    assert_eq!(routed[1].route.channel, StreamChannel::VoxelOps);
+    assert_eq!(routed[2].route.channel, StreamChannel::EntityState);
 }

@@ -25,8 +25,8 @@ use cosmos_planet::{
     place_voxel_for_player, remove_voxel_for_player, starter_inventory, starter_quickbar,
 };
 use cosmos_script::{
-    CellOffset, GlobalScriptBudget, SCRIPT_SENSOR_RANGE, ScriptEffect, ScriptRuntime,
-    ScriptTickContext, ScriptTickResult, ScriptValidator, SignalSampleKey,
+    CellOffset, CreatureSensorSample, GlobalScriptBudget, SCRIPT_SENSOR_RANGE, ScriptEffect,
+    ScriptRuntime, ScriptTickContext, ScriptTickResult, ScriptValidator, SignalSampleKey,
 };
 use cosmos_storage::{
     ChatRecord, CreatureNeedsRecord, CreatureRecord, PlayerAchievementRecord, PlayerRecord,
@@ -1388,6 +1388,18 @@ impl InGameSession {
     }
 
     fn sample_script_context(&mut self, pos: WorldPos) -> ScriptTickContext {
+        let creature_samples = self
+            .creatures
+            .iter()
+            .map(|(id, creature)| {
+                let max_health = self.find_creature_def(&creature.species_name).stats.max_health;
+                CreatureSensorSample {
+                    id: *id,
+                    species_name: creature.species_name.clone(),
+                    health_percent: ((creature.health / max_health) * 100.0).round() as i32,
+                }
+            })
+            .collect();
         let mut sensed_voxels = FxHashMap::default();
         let mut signal_values = FxHashMap::default();
         let mut machine_status_codes = FxHashMap::default();
@@ -1433,6 +1445,7 @@ impl InGameSession {
         ScriptTickContext {
             tick: self.world_tick,
             processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
+            creature_samples,
             sensed_voxels,
             signal_values,
             machine_status_codes,

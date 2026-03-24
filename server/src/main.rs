@@ -27,9 +27,9 @@ use cosmos_planet::{
     remove_voxel_for_player, starter_inventory,
 };
 use cosmos_script::{
-    CellOffset, ComputeChip, GlobalScriptBudget, ProcessorId, ProcessorInstance, ScriptEffect,
-    ScriptLanguage, ScriptModule, ScriptRuntime, ScriptSource, ScriptTickContext, ScriptTickResult,
-    ScriptValidator, SignalSampleKey,
+    CellOffset, ComputeChip, CreatureSensorSample, GlobalScriptBudget, ProcessorId,
+    ProcessorInstance, ScriptEffect, ScriptLanguage, ScriptModule, ScriptRuntime, ScriptSource,
+    ScriptTickContext, ScriptTickResult, ScriptValidator, SignalSampleKey,
 };
 use cosmos_storage::{
     ChunkRecord, CreatureNeedsRecord, CreatureRecord, PlayerRecord, PlayerStatsRecord,
@@ -1359,6 +1359,18 @@ impl Server {
     }
 
     fn sample_script_context(&mut self, pos: WorldPos) -> ScriptTickContext {
+        let creature_samples = self
+            .creatures
+            .iter()
+            .map(|creature| {
+                let max_health = self.creature_def(&creature.species_name).stats.max_health;
+                CreatureSensorSample {
+                    id: creature.id,
+                    species_name: creature.species_name.clone(),
+                    health_percent: ((creature.health / max_health) * 100.0).round() as i32,
+                }
+            })
+            .collect();
         let mut sensed_voxels = FxHashMap::default();
         let mut signal_values = FxHashMap::default();
         for dz in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
@@ -1382,6 +1394,7 @@ impl Server {
         ScriptTickContext {
             tick: self.tick.0,
             processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
+            creature_samples,
             sensed_voxels,
             signal_values,
             ..ScriptTickContext::default()
@@ -2471,6 +2484,57 @@ mod tests {
                 &packet.packet,
                 ServerPacket::ScriptOutput { pos, text }
                     if *pos == processor_pos && text == &expected
+            )
+        }));
+    }
+
+    #[test]
+    fn python_script_reads_creature_type_and_health_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(19), ClientPacket::hello(SessionId(19), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let creature = server.creatures.first().expect("bootstrapped creature");
+        let creature_id = creature.id;
+        let creature_species_name = creature.species_name.clone();
+        let source = format!(
+            "def tick():\n    display.print(sensor.creature_type({}))\n    display.print(str(sensor.creature_health({})))\n",
+            creature_id, creature_id
+        );
+        let _ = server.handle_client_packet(
+            SessionId(19),
+            ClientPacket::ScriptSave {
+                id: ScriptId(56),
+                pos: processor_pos,
+                editor_buffer: source.clone(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source,
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(19),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == &creature_species_name
+            )
+        }));
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "100"
             )
         }));
     }

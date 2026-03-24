@@ -15,9 +15,9 @@ pub use quota::{
     ComputeChip, GlobalScriptBudget, ScriptQuota, ScriptRuntimeBudget, allocate_budget,
 };
 pub use runtime::{
-    ProcessorId, ProcessorInstance, SCRIPT_ACTION_RANGE, SCRIPT_SENSOR_RANGE, ScriptEffect,
-    ScriptRuntime, ScriptTickContext, ScriptTickOutput, ScriptTickResult, ScriptTrap,
-    SignalSampleKey,
+    CreatureSensorSample, ProcessorId, ProcessorInstance, SCRIPT_ACTION_RANGE, SCRIPT_SENSOR_RANGE,
+    ScriptEffect, ScriptRuntime, ScriptTickContext, ScriptTickOutput, ScriptTickResult,
+    ScriptTrap, SignalSampleKey,
 };
 pub use component_api::{compile_wasm_component, processor_world};
 pub use script::{ScriptModule, ScriptSource};

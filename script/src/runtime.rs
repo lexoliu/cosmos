@@ -132,10 +132,18 @@ pub struct SignalSampleKey {
     pub channel: SignalChannel,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatureSensorSample {
+    pub id: u64,
+    pub species_name: String,
+    pub health_percent: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScriptTickContext {
     pub tick: u64,
     pub processor_temperature_kelvin: i32,
+    pub creature_samples: Vec<CreatureSensorSample>,
     pub sensed_voxels: FxHashMap<CellOffset, MaterialId>,
     pub signal_values: FxHashMap<SignalSampleKey, SignalStrength>,
     pub machine_status_codes: FxHashMap<CellOffset, i32>,
@@ -171,6 +179,7 @@ struct HostBridgeState {
     processor_pos: Option<WorldPos>,
     tick: u64,
     processor_temperature_kelvin: i32,
+    creature_samples: Vec<CreatureSensorSample>,
     sensed_voxels: FxHashMap<CellOffset, MaterialId>,
     signal_values: FxHashMap<SignalSampleKey, SignalStrength>,
     machine_status_codes: FxHashMap<CellOffset, i32>,
@@ -189,6 +198,7 @@ impl HostBridgeState {
             processor_pos: Some(instance.pos),
             tick: 0,
             processor_temperature_kelvin: 293,
+            creature_samples: Vec::new(),
             sensed_voxels: FxHashMap::default(),
             signal_values: FxHashMap::default(),
             machine_status_codes: FxHashMap::default(),
@@ -203,6 +213,7 @@ impl HostBridgeState {
     fn prepare_tick(&mut self, context: &ScriptTickContext) {
         self.tick = context.tick;
         self.processor_temperature_kelvin = context.processor_temperature_kelvin;
+        self.creature_samples = context.creature_samples.clone();
         self.sensed_voxels = context.sensed_voxels.clone();
         self.signal_values = context.signal_values.clone();
         self.machine_status_codes = context.machine_status_codes.clone();
@@ -261,6 +272,25 @@ impl HostBridgeState {
 
     fn sensor_temperature(&self) -> anyhow::Result<i32> {
         Ok(self.processor_temperature_kelvin)
+    }
+
+    fn sensor_creature_type(&self, id: i64) -> anyhow::Result<String> {
+        let id = u64::try_from(id).map_err(|_| anyhow!("sensor.creature_type id must fit u64"))?;
+        self.creature_samples
+            .iter()
+            .find(|sample| sample.id == id)
+            .map(|sample| sample.species_name.clone())
+            .ok_or_else(|| anyhow!("sensor.creature_type missing creature id {id}"))
+    }
+
+    fn sensor_creature_health(&self, id: i64) -> anyhow::Result<i32> {
+        let id =
+            u64::try_from(id).map_err(|_| anyhow!("sensor.creature_health id must fit u64"))?;
+        self.creature_samples
+            .iter()
+            .find(|sample| sample.id == id)
+            .map(|sample| sample.health_percent)
+            .ok_or_else(|| anyhow!("sensor.creature_health missing creature id {id}"))
     }
 
     fn builder_place(&mut self, dx: i32, dy: i32, dz: i32, material: i32) -> anyhow::Result<()> {
@@ -1120,6 +1150,30 @@ fn install_python_host_api(
         "sensor",
         [
             (
+                "creature_type",
+                vm.new_function("creature_type", {
+                    let host = Rc::clone(&host);
+                    move |id: i64, vm: &PythonVm| -> rustpython_vm::PyResult<String> {
+                        host.borrow()
+                            .sensor_creature_type(id)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "creature_health",
+                vm.new_function("creature_health", {
+                    let host = Rc::clone(&host);
+                    move |id: i64, vm: &PythonVm| -> rustpython_vm::PyResult<i32> {
+                        host.borrow()
+                            .sensor_creature_health(id)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
                 "gps",
                 vm.new_function("gps", {
                     let host = Rc::clone(&host);
@@ -1449,8 +1503,8 @@ mod tests {
     use crate::compile_wasm_component;
     use crate::quota::{ComputeChip, GlobalScriptBudget, ScriptRuntimeBudget};
     use crate::runtime::{
-        ProcessorId, ProcessorInstance, SCRIPT_SENSOR_RANGE, ScriptEffect, ScriptRuntime,
-        ScriptTickContext, ScriptTickResult, SignalSampleKey,
+        CreatureSensorSample, ProcessorId, ProcessorInstance, SCRIPT_SENSOR_RANGE, ScriptEffect,
+        ScriptRuntime, ScriptTickContext, ScriptTickResult, SignalSampleKey,
     };
     use crate::script::{ScriptModule, ScriptSource};
     use crate::validate::ScriptValidator;
@@ -1485,6 +1539,11 @@ mod tests {
         ScriptTickContext {
             tick: 44,
             processor_temperature_kelvin: 293,
+            creature_samples: vec![CreatureSensorSample {
+                id: 77,
+                species_name: "moss_hopper".to_owned(),
+                health_percent: 84,
+            }],
             sensed_voxels: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), 7)]),
             signal_values: FxHashMap::from_iter([(
                 SignalSampleKey {
@@ -2206,6 +2265,60 @@ mod tests {
             panic!("wasm processor temperature should succeed: {:?}", results[0]);
         };
         assert_eq!(output.effects, vec![ScriptEffect::Print("333".to_owned())]);
+    }
+
+    #[test]
+    fn python_runtime_exposes_creature_query_helpers() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 21, y: 3, z: 4 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(47),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    display.print(sensor.creature_type(7))\n    display.print(str(sensor.creature_health(7)))\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(47)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(47),
+                ScriptTickContext {
+                    tick: 12,
+                    creature_samples: vec![CreatureSensorSample {
+                        id: 7,
+                        species_name: "sunscale".to_owned(),
+                        health_percent: 91,
+                    }],
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "python creature query helpers should succeed: {:?}",
+                results[0]
+            );
+        };
+        assert_eq!(
+            output.effects,
+            vec![
+                ScriptEffect::Print("sunscale".to_owned()),
+                ScriptEffect::Print("91".to_owned()),
+            ]
+        );
     }
 
     #[test]

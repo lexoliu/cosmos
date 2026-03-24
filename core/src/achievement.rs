@@ -205,6 +205,28 @@ impl PlayerAchievements {
         self.progress.iter()
     }
 
+    #[must_use]
+    pub fn snapshot(&self) -> (Vec<AchievementId>, Vec<(AchievementId, u64)>) {
+        (
+            self.unlocked.iter().cloned().collect(),
+            self.progress
+                .iter()
+                .map(|(id, progress)| (id.clone(), *progress))
+                .collect(),
+        )
+    }
+
+    #[must_use]
+    pub fn from_snapshot(
+        unlocked: Vec<AchievementId>,
+        progress: Vec<(AchievementId, u64)>,
+    ) -> Self {
+        Self {
+            unlocked: unlocked.into_iter().collect(),
+            progress: progress.into_iter().collect(),
+        }
+    }
+
     pub fn apply_event(
         &mut self,
         event: &str,

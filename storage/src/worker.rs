@@ -6,12 +6,13 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use tokio::sync::mpsc;
 
 use crate::facade::{DirtyChunk, StorageCommand};
-use crate::record::{CHUNK_KEY_LEN, ChatRecord, CreatureRecord, ScriptRecord};
+use crate::record::{CHUNK_KEY_LEN, ChatRecord, CreatureRecord, PlayerRecord, ScriptRecord};
 
 const CHUNK_TABLE: TableDefinition<[u8; CHUNK_KEY_LEN], &[u8]> = TableDefinition::new("chunk");
 const SCRIPT_TABLE: TableDefinition<[u8; CHUNK_KEY_LEN], &[u8]> = TableDefinition::new("script");
 const CHAT_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("chat");
 const CREATURE_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("creature");
+const PLAYER_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("player");
 const EVENT_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("event");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +59,9 @@ impl StorageDatabase {
             let _ = write
                 .open_table(CREATURE_TABLE)
                 .context("open creature table")?;
+            let _ = write
+                .open_table(PLAYER_TABLE)
+                .context("open player table")?;
             let _ = write.open_table(EVENT_TABLE).context("open event table")?;
         }
         write.commit().context("commit redb schema init")?;
@@ -160,6 +164,20 @@ impl StorageDatabase {
         Ok(())
     }
 
+    pub fn write_player(&self, player_id: u64, record: &PlayerRecord) -> anyhow::Result<()> {
+        let write = self.db.begin_write().context("begin player write")?;
+        {
+            let mut table = write
+                .open_table(PLAYER_TABLE)
+                .context("open player table for write")?;
+            table
+                .insert(player_id, bitcode::encode(record).as_slice())
+                .context("insert player record")?;
+        }
+        write.commit().context("commit player write")?;
+        Ok(())
+    }
+
     pub fn load_chunk(
         &self,
         key: [u8; CHUNK_KEY_LEN],
@@ -209,6 +227,19 @@ impl StorageDatabase {
             history.drain(0..drain);
         }
         Ok(history)
+    }
+
+    pub fn load_player(&self, player_id: u64) -> anyhow::Result<Option<PlayerRecord>> {
+        let read = self.db.begin_read().context("begin player read")?;
+        let table = read
+            .open_table(PLAYER_TABLE)
+            .context("open player table for read")?;
+        let Some(value) = table.get(player_id).context("read player value")? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            bitcode::decode::<PlayerRecord>(value.value()).context("decode player record")?,
+        ))
     }
 }
 
@@ -291,7 +322,10 @@ mod tests {
     use tokio::sync::mpsc;
 
     use crate::facade::StorageCommand;
-    use crate::record::{ChatRecord, ChunkRecord, CreatureRecord, ScriptRecord, chunk_coord_key};
+    use crate::record::{
+        ChatRecord, ChunkRecord, CreatureRecord, PlayerAchievementRecord, PlayerRecord,
+        ScriptRecord, chunk_coord_key,
+    };
     use crate::worker::{StorageBatchPolicy, StorageDatabase, StorageWorker};
 
     #[tokio::test]
@@ -410,5 +444,30 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].content, "message-1");
         assert_eq!(history[1].content, "message-2");
+    }
+
+    #[test]
+    fn database_round_trips_player_records() {
+        let dir = tempdir().expect("tempdir");
+        let db = StorageDatabase::open(dir.path().join("storage.redb")).expect("open db");
+        let record = PlayerRecord {
+            position: cosmos_core::coord::WorldPos { x: 4, y: 5, z: 6 },
+            inventory: cosmos_core::item::Inventory::new(27),
+            achievements: PlayerAchievementRecord {
+                unlocked: vec![cosmos_core::achievement::AchievementId::new("lumberjack")],
+                progress: vec![(
+                    cosmos_core::achievement::AchievementId::new("lumberjack"),
+                    1,
+                )],
+            },
+        };
+
+        db.write_player(7, &record).expect("write player");
+        let loaded = db
+            .load_player(7)
+            .expect("load player")
+            .expect("stored player");
+
+        assert_eq!(loaded, record);
     }
 }

@@ -3,6 +3,7 @@ use cosmos_core::achievement::AchievementId;
 use cosmos_core::actor::{ActorPose, ActorProfile};
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::creature::BodyVariation;
+use cosmos_core::item::Inventory;
 use cosmos_core::voxel::MaterialId;
 
 pub const CHUNK_KEY_LEN: usize = 12;
@@ -64,6 +65,13 @@ pub struct CreatureRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub struct PlayerRecord {
+    pub position: WorldPos,
+    pub inventory: Inventory,
+    pub achievements: PlayerAchievementRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ScriptKey {
     pub pos: WorldPos,
 }
@@ -72,10 +80,11 @@ pub struct ScriptKey {
 mod tests {
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::direction::Direction;
+    use cosmos_core::item::Inventory;
 
     use super::{
-        CHUNK_KEY_LEN, ChatRecord, ChunkRecord, CreatureRecord, ScriptKey, ScriptRecord,
-        chunk_coord_key, world_pos_key,
+        CHUNK_KEY_LEN, ChatRecord, ChunkRecord, CreatureRecord, PlayerAchievementRecord,
+        PlayerRecord, ScriptKey, ScriptRecord, chunk_coord_key, world_pos_key,
     };
 
     #[test]
@@ -120,6 +129,21 @@ mod tests {
                 size_scale: [0.9, 1.1],
             },
         };
+        let player = PlayerRecord {
+            position: WorldPos {
+                x: 10,
+                y: 11,
+                z: 12,
+            },
+            inventory: Inventory::new(27),
+            achievements: PlayerAchievementRecord {
+                unlocked: vec![cosmos_core::achievement::AchievementId::new("lumberjack")],
+                progress: vec![(
+                    cosmos_core::achievement::AchievementId::new("lumberjack"),
+                    1,
+                )],
+            },
+        };
         let key = ScriptKey {
             pos: WorldPos { x: 4, y: 5, z: 6 },
         };
@@ -128,6 +152,7 @@ mod tests {
         let script_bytes = bitcode::encode(&script);
         let chat_bytes = bitcode::encode(&chat);
         let creature_bytes = bitcode::encode(&creature);
+        let player_bytes = bitcode::encode(&player);
         let key_bytes = bitcode::encode(&key);
 
         assert_eq!(
@@ -145,6 +170,10 @@ mod tests {
         assert_eq!(
             bitcode::decode::<CreatureRecord>(&creature_bytes).expect("decode creature"),
             creature
+        );
+        assert_eq!(
+            bitcode::decode::<PlayerRecord>(&player_bytes).expect("decode player"),
+            player
         );
         assert_eq!(
             bitcode::decode::<ScriptKey>(&key_bytes).expect("decode key"),

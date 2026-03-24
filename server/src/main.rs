@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -27,13 +28,16 @@ use cosmos_script::{
     ComputeChip, GlobalScriptBudget, ProcessorId, ProcessorInstance, ScriptModule, ScriptRuntime,
     ScriptSource, ScriptValidator,
 };
-use cosmos_storage::{ChunkRecord, CreatureRecord, StorageDatabase, chunk_coord_key};
+use cosmos_storage::{ChunkRecord, CreatureRecord, PlayerRecord, StorageDatabase, chunk_coord_key};
+use quinn::{RecvStream, SendStream};
+use rustc_hash::FxHashMap;
+use tokio::sync::mpsc;
 use tokio::time::{Duration, MissedTickBehavior};
-use tracing::info;
+use tracing::{info, warn};
 
-const SERVER_TICK_MILLIS: u64 = 50;
-const CREATURE_RESPAWN_INTERVAL_TICKS: u64 = 180;
-const DIRTY_FLUSH_INTERVAL_TICKS: u64 = 100;
+pub const SERVER_TICK_MILLIS: u64 = 50;
+pub const CREATURE_RESPAWN_INTERVAL_TICKS: u64 = 180;
+pub const DIRTY_FLUSH_INTERVAL_TICKS: u64 = 100;
 
 #[derive(Debug, Parser)]
 struct ServerArgs {
@@ -46,16 +50,16 @@ struct ServerArgs {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ServerConfig {
+pub struct ServerConfig {
     protocol: u32,
     prewarm_radius: i32,
     script_budget: GlobalScriptBudget,
 }
 
 impl ServerConfig {
-    const CURRENT_PROTOCOL: u32 = 1;
+    pub const CURRENT_PROTOCOL: u32 = 1;
 
-    const fn new(prewarm_radius: i32) -> Self {
+    pub const fn new(prewarm_radius: i32) -> Self {
         Self {
             protocol: Self::CURRENT_PROTOCOL,
             prewarm_radius,
@@ -103,6 +107,38 @@ struct ServerCreatureState {
     variation: BodyVariation,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ServerRuntimeError {
+    #[error("bind QUIC endpoint: {0}")]
+    Endpoint(#[from] cosmos_net::EndpointError),
+    #[error("network connection failed: {0}")]
+    Connection(#[from] quinn::ConnectionError),
+    #[error("network write failed: {0}")]
+    Write(#[from] quinn::WriteError),
+    #[error("network read failed: {0}")]
+    ReadExact(#[from] quinn::ReadExactError),
+    #[error("protocol decode failed: {0}")]
+    Protocol(#[from] cosmos_net::ProtocolError),
+    #[error("server event channel closed")]
+    ChannelClosed,
+}
+
+#[derive(Debug)]
+enum ServerEvent {
+    Connected {
+        session: SessionId,
+        protocol: u32,
+        outbound: mpsc::UnboundedSender<ServerFrame>,
+    },
+    Packet {
+        session: SessionId,
+        packet: ClientPacket,
+    },
+    Disconnected {
+        session: SessionId,
+    },
+}
+
 impl WorldActor for ServerCreatureState {
     fn pose(&self) -> ActorPose {
         self.pose
@@ -118,7 +154,7 @@ impl WorldActor for ServerCreatureState {
 }
 
 #[derive(Debug)]
-struct Server {
+pub struct Server {
     config: ServerConfig,
     tick: Tick,
     world: GameWorld,
@@ -138,7 +174,7 @@ struct Server {
 }
 
 impl Server {
-    fn new(storage_path: impl Into<PathBuf>) -> Self {
+    pub fn new(storage_path: impl Into<PathBuf>) -> Self {
         let storage_path = storage_path.into();
         let planets = compiled_assets::planets();
         let materials = compiled_assets::materials();
@@ -181,7 +217,7 @@ impl Server {
         server
     }
 
-    fn with_config(storage_path: impl Into<PathBuf>, config: ServerConfig) -> Self {
+    pub fn with_config(storage_path: impl Into<PathBuf>, config: ServerConfig) -> Self {
         let mut server = Self::new(storage_path);
         server.config = config;
         server.world = GameWorld::new(
@@ -203,6 +239,31 @@ impl Server {
         server
     }
 
+    #[must_use]
+    pub const fn protocol(&self) -> u32 {
+        self.config.protocol
+    }
+
+    #[must_use]
+    pub fn connect_local(&mut self, session: SessionId, protocol: u32) -> ServerFrame {
+        ServerFrame::from_routed_packets(self.tick, self.connect(session, protocol))
+    }
+
+    #[must_use]
+    pub fn handle_local_packet(&mut self, session: SessionId, packet: ClientPacket) -> ServerFrame {
+        ServerFrame::from_routed_packets(self.tick, self.handle_client_packet(session, packet))
+    }
+
+    #[must_use]
+    pub fn disconnect_local(&mut self, session: SessionId) -> ServerFrame {
+        ServerFrame::from_routed_packets(self.tick, self.disconnect(session))
+    }
+
+    #[must_use]
+    pub fn tick_frame(&mut self) -> ServerFrame {
+        ServerFrame::from_routed_packets(self.tick, self.tick_once())
+    }
+
     fn connect(&mut self, session: SessionId, protocol: u32) -> Vec<RoutedPacket<ServerPacket>> {
         let player = PlayerId(self.next_player_id);
         self.next_player_id += 1;
@@ -210,6 +271,26 @@ impl Server {
             .active_planet
             .spawn_point
             .expect("start planet spawn point missing");
+        let saved = self
+            .storage
+            .load_player(session.0)
+            .expect("load persisted player record");
+        let (position, inventory, achievements) = if let Some(record) = saved {
+            (
+                record.position,
+                record.inventory,
+                PlayerAchievements::from_snapshot(
+                    record.achievements.unlocked,
+                    record.achievements.progress,
+                ),
+            )
+        } else {
+            (
+                spawn,
+                starter_inventory(&self.items, &self.materials, &self.active_planet),
+                PlayerAchievements::new(),
+            )
+        };
         self.clients.push(ConnectedClient {
             player,
             session,
@@ -218,10 +299,10 @@ impl Server {
         self.players.push(PlayerState {
             player,
             session,
-            position: spawn,
+            position,
             connected: true,
-            inventory: starter_inventory(&self.items, &self.materials, &self.active_planet),
-            achievements: PlayerAchievements::new(),
+            inventory,
+            achievements,
         });
         let mut outgoing = vec![ServerPacket::welcome(self.config.protocol).into_routed()];
         if protocol != self.config.protocol {
@@ -246,7 +327,7 @@ impl Server {
         outgoing.push(
             ServerPacket::EntityUpdate {
                 player,
-                position: player_position_wire(spawn),
+                position: player_position_wire(position),
             }
             .into_routed(),
         );
@@ -267,6 +348,7 @@ impl Server {
         let player = self.clients.remove(index).player;
         let state = self.player_mut(player);
         state.connected = false;
+        self.persist_player(player);
         vec![ServerPacket::PlayerLeft { player }.into_routed()]
     }
 
@@ -634,6 +716,31 @@ impl Server {
             .expect("persist creature snapshot");
     }
 
+    fn persist_player(&self, player: PlayerId) {
+        let state = self
+            .players
+            .iter()
+            .find(|state| state.player == player)
+            .expect("persisted player state missing");
+        let (unlocked, progress) = state.achievements.snapshot();
+        self.storage
+            .write_player(
+                state.session.0,
+                &PlayerRecord {
+                    position: state.position,
+                    inventory: state.inventory.clone(),
+                    achievements: cosmos_storage::PlayerAchievementRecord { unlocked, progress },
+                },
+            )
+            .expect("persist player record");
+    }
+
+    fn persist_players(&self) {
+        for state in &self.players {
+            self.persist_player(state.player);
+        }
+    }
+
     fn restore_creatures(&mut self) -> bool {
         let records = self
             .storage
@@ -872,6 +979,7 @@ impl Server {
         if self.tick.0 % DIRTY_FLUSH_INTERVAL_TICKS == 0 {
             self.persist_dirty_chunks();
             self.persist_creatures();
+            self.persist_players();
         }
         outgoing
     }
@@ -998,7 +1106,90 @@ impl Server {
         outgoing
     }
 
-    async fn run(&mut self, max_ticks: Option<u64>) {
+    pub fn bind_endpoint(
+        bind_addr: SocketAddr,
+    ) -> Result<cosmos_net::ServerEndpoint, cosmos_net::EndpointError> {
+        cosmos_net::ServerEndpoint::bind(bind_addr)
+    }
+
+    pub async fn run_with_endpoint(
+        &mut self,
+        endpoint: cosmos_net::ServerEndpoint,
+        max_ticks: Option<u64>,
+    ) -> Result<(), ServerRuntimeError> {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let accept_endpoint = endpoint.endpoint.clone();
+        let accept_task = tokio::spawn(async move {
+            accept_connections(accept_endpoint, event_tx).await;
+        });
+        let mut connections = FxHashMap::default();
+        let mut interval = tokio::time::interval(Duration::from_millis(SERVER_TICK_MILLIS));
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    let frame = ServerFrame::from_routed_packets(self.tick, self.tick_once());
+                    if !frame.is_empty() {
+                        info!(
+                            tick = self.tick.0,
+                            routed_packets = frame.packet_count(),
+                            chat_packets = frame.chat.len(),
+                            entity_packets = frame.entity_state.len(),
+                            chunk_packets = frame.chunk_data.len(),
+                            voxel_packets = frame.voxel_ops.len(),
+                            "authoritative server tick produced updates"
+                        );
+                        broadcast_frame(&mut connections, frame);
+                    }
+                    if max_ticks.is_some_and(|limit| self.tick.0 >= limit) {
+                        break;
+                    }
+                }
+                maybe_event = event_rx.recv() => {
+                    let Some(event) = maybe_event else {
+                        break;
+                    };
+                    match event {
+                        ServerEvent::Connected {
+                            session,
+                            protocol,
+                            outbound,
+                        } => {
+                            assert!(
+                                connections.insert(session, outbound).is_none(),
+                                "duplicate active session {session:?}"
+                            );
+                            send_direct_packets(
+                                &mut connections,
+                                session,
+                                self.tick,
+                                self.connect(session, protocol),
+                            );
+                        }
+                        ServerEvent::Packet { session, packet } => {
+                            let responses = self.handle_client_packet(session, packet);
+                            dispatch_session_packets(
+                                &mut connections,
+                                session,
+                                self.tick,
+                                responses,
+                            );
+                        }
+                        ServerEvent::Disconnected { session } => {
+                            let responses = self.disconnect(session);
+                            dispatch_disconnect_packets(&mut connections, session, self.tick, responses);
+                        }
+                    }
+                }
+            }
+        }
+        endpoint.endpoint.close(0u32.into(), b"server shutdown");
+        accept_task.abort();
+        endpoint.endpoint.wait_idle().await;
+        Ok(())
+    }
+
+    pub async fn run(&mut self, max_ticks: Option<u64>) {
         let mut interval = tokio::time::interval(Duration::from_millis(SERVER_TICK_MILLIS));
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
@@ -1093,6 +1284,209 @@ fn chunk_coords_in_radius(center: ChunkCoord, radius: u32) -> Vec<ChunkCoord> {
     coords
 }
 
+async fn accept_connections(
+    endpoint: quinn::Endpoint,
+    event_tx: mpsc::UnboundedSender<ServerEvent>,
+) {
+    loop {
+        let Some(incoming) = endpoint.accept().await else {
+            break;
+        };
+        let event_tx = event_tx.clone();
+        tokio::spawn(async move {
+            match incoming.await {
+                Ok(connection) => {
+                    if let Err(error) = handle_connection(connection, event_tx).await {
+                        warn!(?error, "connection task exited with error");
+                    }
+                }
+                Err(error) => {
+                    warn!(?error, "failed to accept incoming QUIC connection");
+                }
+            }
+        });
+    }
+}
+
+async fn handle_connection(
+    connection: quinn::Connection,
+    event_tx: mpsc::UnboundedSender<ServerEvent>,
+) -> Result<(), ServerRuntimeError> {
+    let (mut send, mut recv) = connection.accept_bi().await?;
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
+    let writer = tokio::spawn(async move {
+        while let Some(frame) = outbound_rx.recv().await {
+            write_server_frame(&mut send, &frame).await?;
+        }
+        let _ = send.finish();
+        Ok::<(), ServerRuntimeError>(())
+    });
+    let mut active_session = None;
+    while let Some(packet) = read_client_packet(&mut recv).await? {
+        match packet {
+            ClientPacket::Hello { session, protocol } => {
+                assert!(
+                    active_session.is_none(),
+                    "client sent duplicate hello for {session:?}"
+                );
+                active_session = Some(session);
+                event_tx
+                    .send(ServerEvent::Connected {
+                        session,
+                        protocol,
+                        outbound: outbound_tx.clone(),
+                    })
+                    .map_err(|_| ServerRuntimeError::ChannelClosed)?;
+            }
+            packet => {
+                let session = active_session.expect("client must send hello before gameplay packets");
+                event_tx
+                    .send(ServerEvent::Packet { session, packet })
+                    .map_err(|_| ServerRuntimeError::ChannelClosed)?;
+            }
+        }
+    }
+    if let Some(session) = active_session {
+        event_tx
+            .send(ServerEvent::Disconnected { session })
+            .map_err(|_| ServerRuntimeError::ChannelClosed)?;
+    }
+    drop(outbound_tx);
+    writer.await.expect("frame writer task panicked")?;
+    Ok(())
+}
+
+async fn read_client_packet(
+    recv: &mut RecvStream,
+) -> Result<Option<ClientPacket>, ServerRuntimeError> {
+    let Some(bytes) = read_message_bytes(recv).await? else {
+        return Ok(None);
+    };
+    Ok(Some(ClientPacket::decode(&bytes)?))
+}
+
+async fn write_server_frame(
+    send: &mut SendStream,
+    frame: &ServerFrame,
+) -> Result<(), ServerRuntimeError> {
+    write_message_bytes(send, &frame.encode()).await
+}
+
+async fn read_message_bytes(recv: &mut RecvStream) -> Result<Option<Vec<u8>>, ServerRuntimeError> {
+    let mut header = [0_u8; 4];
+    match recv.read_exact(&mut header).await {
+        Ok(()) => {}
+        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(error) => return Err(ServerRuntimeError::ReadExact(error)),
+    }
+    let len = u32::from_le_bytes(header);
+    let len = usize::try_from(len).expect("frame length overflowed usize");
+    let mut bytes = vec![0_u8; len];
+    recv.read_exact(&mut bytes).await?;
+    Ok(Some(bytes))
+}
+
+async fn write_message_bytes(
+    send: &mut SendStream,
+    bytes: &[u8],
+) -> Result<(), ServerRuntimeError> {
+    let len = u32::try_from(bytes.len()).expect("network frame exceeded u32::MAX");
+    send.write_all(&len.to_le_bytes()).await?;
+    send.write_all(bytes).await?;
+    Ok(())
+}
+
+fn broadcast_frame(
+    connections: &mut FxHashMap<SessionId, mpsc::UnboundedSender<ServerFrame>>,
+    frame: ServerFrame,
+) {
+    connections.retain(|_, outbound| outbound.send(frame.clone()).is_ok());
+}
+
+fn send_direct_packets(
+    connections: &mut FxHashMap<SessionId, mpsc::UnboundedSender<ServerFrame>>,
+    session: SessionId,
+    tick: Tick,
+    packets: Vec<RoutedPacket<ServerPacket>>,
+) {
+    if packets.is_empty() {
+        return;
+    }
+    let Some(outbound) = connections.get(&session) else {
+        return;
+    };
+    let frame = ServerFrame::from_routed_packets(tick, packets);
+    if outbound.send(frame).is_err() {
+        let _ = connections.remove(&session);
+    }
+}
+
+fn dispatch_session_packets(
+    connections: &mut FxHashMap<SessionId, mpsc::UnboundedSender<ServerFrame>>,
+    session: SessionId,
+    tick: Tick,
+    packets: Vec<RoutedPacket<ServerPacket>>,
+) {
+    if packets.is_empty() {
+        return;
+    }
+    let broadcast = packets
+        .iter()
+        .filter(|packet| packet_is_broadcast(&packet.packet))
+        .cloned()
+        .collect::<Vec<_>>();
+    send_direct_packets(connections, session, tick, packets);
+    if broadcast.is_empty() {
+        return;
+    }
+    let frame = ServerFrame::from_routed_packets(tick, broadcast);
+    connections.retain(|candidate, outbound| {
+        if *candidate == session {
+            true
+        } else {
+            outbound.send(frame.clone()).is_ok()
+        }
+    });
+}
+
+fn dispatch_disconnect_packets(
+    connections: &mut FxHashMap<SessionId, mpsc::UnboundedSender<ServerFrame>>,
+    session: SessionId,
+    tick: Tick,
+    packets: Vec<RoutedPacket<ServerPacket>>,
+) {
+    let _ = connections.remove(&session);
+    if packets.is_empty() {
+        return;
+    }
+    let frame = ServerFrame::from_routed_packets(tick, packets);
+    broadcast_frame(connections, frame);
+}
+
+fn packet_is_broadcast(packet: &ServerPacket) -> bool {
+    match packet {
+        ServerPacket::Welcome { .. }
+        | ServerPacket::Pong { .. }
+        | ServerPacket::Ack { .. }
+        | ServerPacket::ChunkData(_)
+        | ServerPacket::ScriptSaved { .. }
+        | ServerPacket::ScriptOutput { .. }
+        | ServerPacket::ScriptError { .. }
+        | ServerPacket::AchievementUnlock { .. }
+        | ServerPacket::ScriptData { .. }
+        | ServerPacket::Error { .. } => false,
+        ServerPacket::EntityUpdate { .. }
+        | ServerPacket::CreatureSpawn(_)
+        | ServerPacket::CreatureUpdate(_)
+        | ServerPacket::CreatureDeath(_)
+        | ServerPacket::VoxelChange(_)
+        | ServerPacket::PlayerJoined { .. }
+        | ServerPacket::PlayerLeft { .. }
+        | ServerPacket::ChatBroadcast { .. }
+        | ServerPacket::VoiceFrame { .. } => true,
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     tracing_subscriber::fmt::init();
@@ -1108,14 +1502,19 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
     use tempfile::tempdir;
 
-    use super::{CREATURE_RESPAWN_INTERVAL_TICKS, Server, ServerConfig};
+    use super::{
+        CREATURE_RESPAWN_INTERVAL_TICKS, Server, ServerConfig, read_message_bytes,
+        write_message_bytes,
+    };
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::voxel::Voxel;
     use cosmos_net::{
-        ChunkDataPacket, ChunkSnapshotField, ClientPacket, PacketKind, ProtocolError, ScriptId,
-        ServerPacket, SessionId, StreamChannel,
+        ChunkDataPacket, ChunkSnapshotField, ClientEndpoint, ClientPacket, PacketKind,
+        ProtocolError, ScriptId, ServerFrame, ServerPacket, SessionId, StreamChannel,
     };
 
     #[test]
@@ -1405,5 +1804,100 @@ mod tests {
             ServerPacket::ChatBroadcast { sender_name, content }
                 if sender_name == "player-21" && content == "hello fauna"
         )));
+    }
+
+    #[test]
+    fn player_state_persists_for_reconnecting_session() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("server.redb");
+        let mut server = Server::with_config(&path, ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(31), ClientPacket::hello(SessionId(31), 1));
+        let _ = server.handle_client_packet(
+            SessionId(31),
+            ClientPacket::Input {
+                tick: cosmos_net::Tick(2),
+            },
+        );
+        let moved = server.player_for_session(SessionId(31)).position;
+        server.disconnect(SessionId(31));
+        drop(server);
+
+        let mut server2 = Server::with_config(&path, ServerConfig::new(1));
+        let hello =
+            server2.handle_client_packet(SessionId(31), ClientPacket::hello(SessionId(31), 1));
+        let restored = server2.player_for_session(SessionId(31)).position;
+
+        assert_eq!(restored, moved);
+        assert!(hello.iter().any(|packet| matches!(
+            &packet.packet,
+            ServerPacket::EntityUpdate { position, .. }
+                if position.x == moved.x as f32
+                    && position.y == moved.y as f32
+                    && position.z == moved.z as f32
+        )));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn quic_transport_round_trips_hello_and_chat() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("server.redb");
+        let endpoint = Server::bind_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .expect("bind server endpoint");
+        let server_addr = endpoint.bind_addr;
+        let server_task = tokio::spawn(async move {
+            let mut server = Server::with_config(path, ServerConfig::new(1));
+            server
+                .run_with_endpoint(endpoint, Some(8))
+                .await
+                .expect("run networked server");
+        });
+
+        let client = ClientEndpoint::bind_insecure(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+        ))
+        .expect("bind insecure client");
+        let connection = client
+            .endpoint
+            .connect(server_addr, "localhost")
+            .expect("start connect")
+            .await
+            .expect("connect");
+        let (mut send, mut recv) = connection.open_bi().await.expect("open bi stream");
+
+        write_message_bytes(&mut send, &ClientPacket::hello(SessionId(44), 1).encode())
+            .await
+            .expect("write hello");
+        let hello_bytes = read_message_bytes(&mut recv)
+            .await
+            .expect("read hello frame")
+            .expect("hello frame bytes");
+        let hello = ServerFrame::decode(&hello_bytes).expect("decode hello frame");
+        assert!(hello.chat.iter().any(|packet| matches!(
+            packet,
+            ServerPacket::Welcome { protocol } if *protocol == 1
+        )));
+        assert!(!hello.entity_state.is_empty());
+
+        write_message_bytes(
+            &mut send,
+            &ClientPacket::chat("network hello").encode(),
+        )
+        .await
+        .expect("write chat");
+        let chat_bytes = read_message_bytes(&mut recv)
+            .await
+            .expect("read chat frame")
+            .expect("chat frame bytes");
+        let chat = ServerFrame::decode(&chat_bytes).expect("decode chat frame");
+        assert!(chat.chat.iter().any(|packet| matches!(
+            packet,
+            ServerPacket::ChatBroadcast { sender_name, content }
+                if sender_name == "player-44" && content == "network hello"
+        )));
+
+        connection.close(0u32.into(), b"done");
+        client.endpoint.wait_idle().await;
+        server_task.await.expect("server task joined");
     }
 }

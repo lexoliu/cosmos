@@ -526,6 +526,21 @@ impl processor_component::cosmos::processor::robot::Host for WasmStoreData {
     }
 }
 
+impl processor_component::cosmos::processor::weapon::Host for WasmStoreData {
+    fn target_nearest_creature(&mut self, range: i64) -> wasmtime::Result<()> {
+        self.host
+            .weapon_target_nearest_creature(range)
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn target_creature(&mut self, id: u64) -> wasmtime::Result<()> {
+        let id = i64::try_from(id).map_err(|_| wasmtime::Error::msg("weapon.target-creature id overflowed i64"))?;
+        self.host
+            .weapon_target_creature(id)
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+}
+
 impl processor_component::cosmos::processor::signal::Host for WasmStoreData {
     fn read(&mut self, dx: i16, dy: i16, dz: i16, channel: u8) -> wasmtime::Result<u8> {
         u8::try_from(
@@ -2629,6 +2644,135 @@ mod tests {
         let ScriptTickResult::Output(output) = &results[0] else {
             panic!(
                 "python nearest hostile creature targeting should succeed: {:?}",
+                results[0]
+            );
+        };
+        assert_eq!(
+            output.effects,
+            vec![ScriptEffect::TargetCreature { id: 5 }]
+        );
+    }
+
+    #[test]
+    fn wasm_runtime_targets_specific_creature() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 9, y: 2, z: 3 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(51),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(pos, ScriptLanguage::Wasm, "weapon.target_creature"),
+                    script_module_wasm(
+                        pos,
+                        concat!(
+                            "(module\n",
+                            "  (import \"cosmos:processor/weapon\" \"target-creature\" (func $target_creature (param i64)))\n",
+                            "  (func (export \"cosmos:processor/guest#tick\")\n",
+                            "    i64.const 7\n",
+                            "    call $target_creature)\n",
+                            ")",
+                        ),
+                    ),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(51)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(51),
+                ScriptTickContext {
+                    creature_samples: vec![CreatureSensorSample {
+                        id: 7,
+                        species_name: "boar".to_owned(),
+                        pos: WorldPos { x: 10, y: 2, z: 3 },
+                        health_percent: 100,
+                        hostile: true,
+                    }],
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("wasm creature targeting should succeed: {:?}", results[0]);
+        };
+        assert_eq!(
+            output.effects,
+            vec![ScriptEffect::TargetCreature { id: 7 }]
+        );
+    }
+
+    #[test]
+    fn wasm_runtime_targets_nearest_hostile_creature() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 40, y: 2, z: 1 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(52),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(pos, ScriptLanguage::Wasm, "weapon.target_nearest_creature"),
+                    script_module_wasm(
+                        pos,
+                        concat!(
+                            "(module\n",
+                            "  (import \"cosmos:processor/weapon\" \"target-nearest-creature\" (func $target_nearest_creature (param i64)))\n",
+                            "  (func (export \"cosmos:processor/guest#tick\")\n",
+                            "    i64.const 8\n",
+                            "    call $target_nearest_creature)\n",
+                            ")",
+                        ),
+                    ),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(52)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(52),
+                ScriptTickContext {
+                    creature_samples: vec![
+                        CreatureSensorSample {
+                            id: 4,
+                            species_name: "grazer".to_owned(),
+                            pos: WorldPos { x: 41, y: 2, z: 1 },
+                            health_percent: 100,
+                            hostile: false,
+                        },
+                        CreatureSensorSample {
+                            id: 9,
+                            species_name: "wolf".to_owned(),
+                            pos: WorldPos { x: 44, y: 2, z: 1 },
+                            health_percent: 100,
+                            hostile: true,
+                        },
+                        CreatureSensorSample {
+                            id: 5,
+                            species_name: "boar".to_owned(),
+                            pos: WorldPos { x: 42, y: 2, z: 1 },
+                            health_percent: 100,
+                            hostile: true,
+                        },
+                    ],
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "wasm nearest hostile creature targeting should succeed: {:?}",
                 results[0]
             );
         };

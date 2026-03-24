@@ -1396,6 +1396,7 @@ impl InGameSession {
                 CreatureSensorSample {
                     id: *id,
                     species_name: creature.species_name.clone(),
+                    pos: creature.actor.pose().position,
                     health_percent: ((creature.health / max_health) * 100.0).round() as i32,
                 }
             })

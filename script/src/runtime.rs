@@ -136,6 +136,7 @@ pub struct SignalSampleKey {
 pub struct CreatureSensorSample {
     pub id: u64,
     pub species_name: String,
+    pub pos: WorldPos,
     pub health_percent: i32,
 }
 
@@ -291,6 +292,23 @@ impl HostBridgeState {
             .find(|sample| sample.id == id)
             .map(|sample| sample.health_percent)
             .ok_or_else(|| anyhow!("sensor.creature_health missing creature id {id}"))
+    }
+
+    fn sensor_creatures(&self, range: i64) -> anyhow::Result<Vec<CreatureSensorSample>> {
+        if range < 0 {
+            bail!("sensor.creatures range must be non-negative");
+        }
+        let origin = self.processor_pos();
+        let range = i128::from(range);
+        let max_distance_sq = range * range;
+        let mut samples = self
+            .creature_samples
+            .iter()
+            .filter(|sample| squared_distance(origin, sample.pos) <= max_distance_sq)
+            .cloned()
+            .collect::<Vec<_>>();
+        samples.sort_by_key(|sample| sample.id);
+        Ok(samples)
     }
 
     fn builder_place(&mut self, dx: i32, dy: i32, dz: i32, material: i32) -> anyhow::Result<()> {
@@ -1150,6 +1168,23 @@ fn install_python_host_api(
         "sensor",
         [
             (
+                "creatures",
+                vm.new_function("creatures", {
+                    let host = Rc::clone(&host);
+                    move |range: i64, vm: &PythonVm| -> rustpython_vm::PyResult<PyObjectRef> {
+                        let creature_objects = host
+                            .borrow()
+                            .sensor_creatures(range)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))?
+                            .into_iter()
+                            .map(|sample| python_creature_sample(vm, &sample))
+                            .collect::<rustpython_vm::PyResult<Vec<_>>>()?;
+                        Ok(vm.ctx.new_list(creature_objects).into())
+                    }
+                })
+                .into(),
+            ),
+            (
                 "creature_type",
                 vm.new_function("creature_type", {
                     let host = Rc::clone(&host);
@@ -1437,6 +1472,22 @@ fn install_python_module<const N: usize>(
     Ok(())
 }
 
+fn python_creature_sample(
+    vm: &PythonVm,
+    sample: &CreatureSensorSample,
+) -> rustpython_vm::PyResult<PyObjectRef> {
+    let dict = vm.ctx.new_dict();
+    dict.set_item("id", vm.ctx.new_int(sample.id).into(), vm)?;
+    dict.set_item("type", vm.ctx.new_str(sample.species_name.clone()).into(), vm)?;
+    dict.set_item(
+        "pos",
+        vm.new_tuple((sample.pos.x, sample.pos.y, sample.pos.z)).into(),
+        vm,
+    )?;
+    dict.set_item("health", vm.ctx.new_int(sample.health_percent).into(), vm)?;
+    Ok(dict.into())
+}
+
 fn format_python_exception(vm: &PythonVm, error: &PyBaseExceptionRef) -> String {
     let mut text = String::new();
     vm.write_exception(&mut text, error)
@@ -1492,6 +1543,13 @@ fn validated_signal_strength(value: i32, api_name: &str) -> anyhow::Result<Signa
     Ok(value)
 }
 
+fn squared_distance(a: WorldPos, b: WorldPos) -> i128 {
+    let dx = i128::from(a.x) - i128::from(b.x);
+    let dy = i128::from(a.y) - i128::from(b.y);
+    let dz = i128::from(a.z) - i128::from(b.z);
+    dx * dx + dy * dy + dz * dz
+}
+
 #[cfg(test)]
 mod tests {
     use rustc_hash::FxHashMap;
@@ -1542,6 +1600,7 @@ mod tests {
             creature_samples: vec![CreatureSensorSample {
                 id: 77,
                 species_name: "moss_hopper".to_owned(),
+                pos: WorldPos { x: 2, y: 0, z: 0 },
                 health_percent: 84,
             }],
             sensed_voxels: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), 7)]),
@@ -2299,6 +2358,7 @@ mod tests {
                     creature_samples: vec![CreatureSensorSample {
                         id: 7,
                         species_name: "sunscale".to_owned(),
+                        pos: WorldPos { x: 20, y: 3, z: 4 },
                         health_percent: 91,
                     }],
                     ..ScriptTickContext::default()
@@ -2317,6 +2377,74 @@ mod tests {
             vec![
                 ScriptEffect::Print("sunscale".to_owned()),
                 ScriptEffect::Print("91".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn python_runtime_filters_creatures_by_range() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 10, y: 20, z: 30 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(48),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    creatures = sensor.creatures(5)\n    display.print(str(len(creatures)))\n    first = creatures[0]\n    px, py, pz = first['pos']\n    display.print(first['type'])\n    display.print(f'{px},{py},{pz}')\n    display.print(str(first['health']))\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(48)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(48),
+                ScriptTickContext {
+                    tick: 12,
+                    creature_samples: vec![
+                        CreatureSensorSample {
+                            id: 9,
+                            species_name: "sunscale".to_owned(),
+                            pos: WorldPos { x: 14, y: 20, z: 30 },
+                            health_percent: 91,
+                        },
+                        CreatureSensorSample {
+                            id: 4,
+                            species_name: "void_elk".to_owned(),
+                            pos: WorldPos { x: 10, y: 20, z: 33 },
+                            health_percent: 76,
+                        },
+                        CreatureSensorSample {
+                            id: 12,
+                            species_name: "storm_mite".to_owned(),
+                            pos: WorldPos { x: 20, y: 20, z: 30 },
+                            health_percent: 65,
+                        },
+                    ],
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("python creature range query should succeed: {:?}", results[0]);
+        };
+        assert_eq!(
+            output.effects,
+            vec![
+                ScriptEffect::Print("2".to_owned()),
+                ScriptEffect::Print("void_elk".to_owned()),
+                ScriptEffect::Print("10,20,33".to_owned()),
+                ScriptEffect::Print("76".to_owned()),
             ]
         );
     }

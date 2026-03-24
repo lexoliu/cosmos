@@ -1367,6 +1367,7 @@ impl Server {
                 CreatureSensorSample {
                     id: creature.id,
                     species_name: creature.species_name.clone(),
+                    pos: creature.pose.position,
                     health_percent: ((creature.health / max_health) * 100.0).round() as i32,
                 }
             })
@@ -2535,6 +2536,72 @@ mod tests {
                 &packet.packet,
                 ServerPacket::ScriptOutput { pos, text }
                     if *pos == processor_pos && text == "100"
+            )
+        }));
+    }
+
+    #[test]
+    fn python_script_lists_creatures_in_sensor_range_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(20), ClientPacket::hello(SessionId(20), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let nearest_distance = server
+            .creatures
+            .iter()
+            .map(|creature| {
+                let dx = creature.pose.position.x - processor_pos.x;
+                let dy = creature.pose.position.y - processor_pos.y;
+                let dz = creature.pose.position.z - processor_pos.z;
+                dx.abs() + dy.abs() + dz.abs()
+            })
+            .max()
+            .expect("bootstrapped creature distance");
+        let expected_count = server.creatures.len();
+        let expected_first = server
+            .creatures
+            .iter()
+            .min_by_key(|creature| creature.id)
+            .expect("bootstrapped creature")
+            .species_name
+            .clone();
+        let source = format!(
+            "def tick():\n    creatures = sensor.creatures({nearest_distance})\n    display.print(str(len(creatures)))\n    display.print(creatures[0]['type'])\n",
+        );
+        let _ = server.handle_client_packet(
+            SessionId(20),
+            ClientPacket::ScriptSave {
+                id: ScriptId(57),
+                pos: processor_pos,
+                editor_buffer: source.clone(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source,
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(20),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == &expected_count.to_string()
+            )
+        }));
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == &expected_first
             )
         }));
     }

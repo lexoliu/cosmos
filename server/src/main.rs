@@ -2433,6 +2433,87 @@ mod tests {
     }
 
     #[test]
+    fn running_python_script_moves_robot_and_tracks_progress() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(14), ClientPacket::hello(SessionId(14), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let robot_pos = WorldPos {
+            x: spawn.x + 1,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let _ = server.handle_client_packet(
+            SessionId(14),
+            ClientPacket::PlaceVoxel {
+                pos: robot_pos,
+                material: server.robot_material(),
+            },
+        );
+        let source = "def tick():\n    robot.move(2, 0, 0)\n    display.print('python-robot-ok')\n";
+        let _ = server.handle_client_packet(
+            SessionId(14),
+            ClientPacket::ScriptSave {
+                id: ScriptId(78),
+                pos: processor_pos,
+                editor_buffer: source.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source.into(),
+                }),
+            },
+        );
+        let run_packets = server
+            .handle_client_packet(SessionId(14), ClientPacket::ScriptRun { pos: processor_pos });
+        assert!(matches!(
+            run_packets[0].packet,
+            ServerPacket::ScriptOutput { .. }
+        ));
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "python-robot-ok"
+            )
+        }));
+        assert!(tick_packets.iter().any(|packet| matches!(
+            packet.packet,
+            ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                pos,
+                material: 0,
+            }) if pos == robot_pos
+        )));
+        assert_eq!(
+            server
+                .world
+                .get_voxel_lazy(WorldPos {
+                    x: spawn.x + 2,
+                    y: spawn.y,
+                    z: spawn.z + 1,
+                })
+                .material,
+            server.robot_material()
+        );
+        let owner = server.player_for_session(SessionId(14)).player;
+        assert_eq!(
+            {
+                let registry = server.achievements.clone();
+                server.player_mut(owner).achievements.progress_of(
+                    &cosmos_core::achievement::AchievementId::new("robot_engineer"),
+                    &registry,
+                )
+            },
+            1
+        );
+    }
+
+    #[test]
     fn running_scripts_restore_as_active_after_restart() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("server.redb");

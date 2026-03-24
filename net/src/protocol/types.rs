@@ -2,7 +2,7 @@ use bitcode::{Decode, Encode};
 use cosmos_core::actor::ActorPose;
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, WorldPos};
 use cosmos_core::creature::{BodyVariation, DropEntry};
-use cosmos_core::script::{ComputeChip, ScriptLanguage};
+use cosmos_core::script::{ComputeChip, ScriptProgram};
 use cosmos_core::voxel::MaterialId;
 use cosmos_voxel::{ChunkData, ChunkExtData};
 use serde::{Deserialize, Serialize};
@@ -27,10 +27,9 @@ pub struct PlayerId(pub u64);
 pub struct ScriptData {
     pub pos: WorldPos,
     pub chip: ComputeChip,
-    pub language: ScriptLanguage,
     pub running: bool,
-    pub source_code: String,
-    pub wasm_bytes: Option<Vec<u8>>,
+    pub editor_buffer: String,
+    pub program: ScriptProgram,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]

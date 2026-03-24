@@ -30,6 +30,32 @@ impl ScriptLanguage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub struct PythonSource {
+    pub source_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub struct WasmComponent {
+    pub component_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub enum ScriptProgram {
+    Python(PythonSource),
+    Wasm(WasmComponent),
+}
+
+impl ScriptProgram {
+    #[must_use]
+    pub const fn language(&self) -> ScriptLanguage {
+        match self {
+            Self::Python(_) => ScriptLanguage::Python,
+            Self::Wasm(_) => ScriptLanguage::Wasm,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
 pub enum ComputeChip {
     StoneLogic,

@@ -15,6 +15,7 @@ use cosmos_core::creature::{
 use cosmos_core::direction::Direction;
 use cosmos_core::item::{Inventory, ItemRegistry, ItemStack};
 use cosmos_core::material::MaterialRegistry;
+use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
 use cosmos_core::voxel::{MaterialId, Voxel};
 use cosmos_net::{
     ChunkDataPacket, ClientPacket, PlayerId, PredictedInput, PredictedState, PredictionHistory,
@@ -27,12 +28,13 @@ use cosmos_planet::{
 use cosmos_script::{
     CellOffset, ComputeChip, GlobalScriptBudget, ProcessorId, ProcessorInstance, ScriptEffect,
     ScriptLanguage, ScriptModule, ScriptRuntime, ScriptSource, ScriptTickContext, ScriptTickResult,
-    ScriptValidator,
+    ScriptValidator, SignalSampleKey,
 };
 use cosmos_storage::{
     ChunkRecord, CreatureNeedsRecord, CreatureRecord, PlayerRecord, PlayerStatsRecord,
     ScriptRecord, StorageDatabase, chunk_coord_key, world_pos_key,
 };
+use cosmos_industry::{SignalNetworkState, SignalVoxelState};
 use quinn::{RecvStream, SendStream};
 use rustc_hash::FxHashMap;
 use tokio::sync::mpsc;
@@ -95,9 +97,8 @@ struct PlayerState {
 struct ScriptSaveRequest {
     id: ScriptId,
     pos: WorldPos,
-    language: ScriptLanguage,
-    source_code: String,
-    wasm_bytes: Option<Vec<u8>>,
+    editor_buffer: String,
+    program: ScriptProgram,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -197,6 +198,7 @@ pub struct Server {
     script_runtime: ScriptRuntime,
     script_validator: ScriptValidator,
     script_owners: FxHashMap<ProcessorId, PlayerId>,
+    signal_state: SignalNetworkState,
     storage: StorageDatabase,
     next_player_id: u64,
     creatures: Vec<ServerCreatureState>,
@@ -240,6 +242,7 @@ impl Server {
             script_runtime,
             script_validator,
             script_owners: FxHashMap::default(),
+            signal_state: SignalNetworkState::default(),
             storage,
             next_player_id: 1,
             creatures: Vec::new(),
@@ -412,17 +415,15 @@ impl Server {
             ClientPacket::ScriptSave {
                 id,
                 pos,
-                language,
-                source_code,
-                wasm_bytes,
+                editor_buffer,
+                program,
             } => self.handle_script_save(
                 session,
                 ScriptSaveRequest {
                     id,
                     pos,
-                    language,
-                    source_code,
-                    wasm_bytes,
+                    editor_buffer,
+                    program,
                 },
             ),
             ClientPacket::ScriptRun { pos } => self.handle_script_run(session, pos),
@@ -589,19 +590,24 @@ impl Server {
         let player = self.player_for_session(session).player;
         let script_id = ProcessorId(request.id.0);
         let chip = ComputeChip::SiliconControl;
+        let language = request.program.language();
+        let wasm_bytes = match &request.program {
+            ScriptProgram::Python(_) => None,
+            ScriptProgram::Wasm(component) => Some(component.component_bytes.clone()),
+        };
         let processor = ProcessorInstance::new(
             script_id,
             request.pos,
             chip,
             ScriptSource {
                 processor_pos: request.pos,
-                language: request.language,
-                source_code: request.source_code.clone().into_bytes(),
+                language,
+                source_code: request.editor_buffer.clone().into_bytes(),
             },
             ScriptModule {
                 processor_pos: request.pos,
-                language: request.language,
-                wasm_bytes: request.wasm_bytes.clone(),
+                language,
+                wasm_bytes: wasm_bytes.clone(),
             },
         );
         match self.script_runtime.validate_and_upsert_with_cache(
@@ -618,9 +624,8 @@ impl Server {
                             id: script_id.0,
                             pos: request.pos,
                             chip,
-                            language: request.language,
-                            source_code: request.source_code.clone().into_bytes(),
-                            wasm_bytes: request.wasm_bytes.clone(),
+                            editor_buffer: request.editor_buffer.clone().into_bytes(),
+                            program: request.program.clone(),
                             compiled_cache,
                             running: false,
                         },
@@ -636,10 +641,9 @@ impl Server {
                         script: cosmos_net::ScriptData {
                             pos: request.pos,
                             chip,
-                            language: request.language,
                             running: false,
-                            source_code: request.source_code.clone(),
-                            wasm_bytes: request.wasm_bytes.clone(),
+                            editor_buffer: request.editor_buffer.clone(),
+                            program: request.program.clone(),
                         },
                     }
                     .into_routed(),
@@ -652,7 +656,7 @@ impl Server {
                 outgoing.extend(self.apply_script_event(
                     player,
                     "script_line_written",
-                    line_count(&request.source_code),
+                    line_count(&request.editor_buffer),
                 ));
                 outgoing
             }
@@ -1099,13 +1103,16 @@ impl Server {
                 record.chip,
                 ScriptSource {
                     processor_pos: record.pos,
-                    language: record.language,
-                    source_code: record.source_code.clone(),
+                    language: record.program.language(),
+                    source_code: record.editor_buffer.clone(),
                 },
                 ScriptModule {
                     processor_pos: record.pos,
-                    language: record.language,
-                    wasm_bytes: record.wasm_bytes.clone(),
+                    language: record.program.language(),
+                    wasm_bytes: match &record.program {
+                        ScriptProgram::Python(_) => None,
+                        ScriptProgram::Wasm(component) => Some(component.component_bytes.clone()),
+                    },
                 },
             );
             self.script_runtime
@@ -1142,9 +1149,28 @@ impl Server {
                     id: processor.id.0,
                     pos: processor.pos,
                     chip: processor.chip,
-                    language: processor.source.language,
-                    source_code: processor.source.source_code.clone(),
-                    wasm_bytes: processor.module.wasm_bytes.clone(),
+                    editor_buffer: processor.source.source_code.clone(),
+                    program: match processor.source.language {
+                        ScriptLanguage::Python => {
+                            let source_text = String::from_utf8(processor.source.source_code.clone())
+                                .unwrap_or_else(|error| {
+                                    panic!("persisted python source must be utf8: {error}")
+                                });
+                            ScriptProgram::Python(PythonSource { source_text })
+                        }
+                        ScriptLanguage::Wasm => ScriptProgram::Wasm(WasmComponent {
+                            component_bytes: processor
+                                .module
+                                .wasm_bytes
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    panic!(
+                                        "persisted wasm processor missing component bytes {:?}",
+                                        processor.id
+                                    )
+                                }),
+                        }),
+                    },
                     compiled_cache: self
                         .script_runtime
                         .serialize_compiled_module(id)
@@ -1335,18 +1361,30 @@ impl Server {
 
     fn sample_script_context(&mut self, pos: WorldPos) -> ScriptTickContext {
         let mut sensed_voxels = FxHashMap::default();
+        let mut signal_values = FxHashMap::default();
         for dz in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
             for dy in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
                 for dx in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
                     let offset = CellOffset::new(dx, dy, dz);
                     let absolute = offset_world_pos(pos, offset);
                     sensed_voxels.insert(offset, self.world.get_voxel_lazy(absolute).material);
+                    if let Some(signal) = self.signal_state.voxels.get(&absolute) {
+                        signal_values.insert(
+                            SignalSampleKey {
+                                offset,
+                                channel: signal.channel,
+                            },
+                            signal.strength,
+                        );
+                    }
                 }
             }
         }
         ScriptTickContext {
             tick: self.tick.0,
             sensed_voxels,
+            signal_values,
+            ..ScriptTickContext::default()
         }
     }
 
@@ -1471,6 +1509,20 @@ impl Server {
                 ScriptEffect::MoveRobot { target } => {
                     self.move_robot_for_script(output.processor, output.pos, target, outgoing)
                         .map_err(|error| (output.pos, error))?;
+                }
+                ScriptEffect::SignalWrite {
+                    offset,
+                    value,
+                    channel,
+                } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    self.signal_state.voxels.insert(
+                        target,
+                        SignalVoxelState {
+                            channel,
+                            strength: value,
+                        },
+                    );
                 }
             }
         }
@@ -2086,22 +2138,23 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use tempfile::tempdir;
-    use wat::parse_str;
 
     use super::{
         CREATURE_RESPAWN_INTERVAL_TICKS, Server, ServerConfig, read_message_bytes,
         write_message_bytes,
     };
     use cosmos_core::coord::{ChunkCoord, WorldPos};
+    use cosmos_core::script::{ScriptProgram, WasmComponent};
     use cosmos_core::voxel::Voxel;
     use cosmos_net::{
         ChunkDataPacket, ChunkSnapshotField, ClientEndpoint, ClientPacket, PacketKind,
         ProtocolError, ScriptId, ServerFrame, ServerPacket, SessionId, StreamChannel,
     };
-    use cosmos_script::{ProcessorId, ScriptLanguage};
+    use cosmos_script::{ProcessorId, compile_wasm_component};
 
     fn tick_wasm(body: &str) -> Vec<u8> {
-        parse_str(format!("(module {body})")).expect("compile test wat")
+        compile_wasm_component(&format!("(module {body})"))
+            .expect("compile test wasm component")
     }
 
     #[test]
@@ -2201,9 +2254,10 @@ mod tests {
             ClientPacket::ScriptSave {
                 id: ScriptId(9),
                 pos: WorldPos { x: 1, y: 2, z: 3 },
-                language: ScriptLanguage::Wasm,
-                source_code: "pass".into(),
-                wasm_bytes: Some(tick_wasm(r#"(func (export "tick"))"#)),
+                editor_buffer: "(module)".into(),
+                program: ScriptProgram::Wasm(WasmComponent {
+                    component_bytes: tick_wasm(r#"(func (export "cosmos:processor/guest#tick"))"#),
+                }),
             },
         );
         assert!(matches!(
@@ -2243,18 +2297,19 @@ mod tests {
             ClientPacket::ScriptSave {
                 id: ScriptId(41),
                 pos: processor_pos,
-                language: ScriptLanguage::Wasm,
-                source_code: "robot.move(2,0,0)".into(),
-                wasm_bytes: Some(tick_wasm(
-                    r#"
-                    (import "cosmos" "robot_move" (func $robot_move (param i32 i32 i32)))
-                    (func (export "tick")
-                        i32.const 2
-                        i32.const 0
-                        i32.const 0
-                        call $robot_move)
-                    "#,
-                )),
+                editor_buffer: "robot.move_by(2,0,0)".into(),
+                program: ScriptProgram::Wasm(WasmComponent {
+                    component_bytes: tick_wasm(
+                        r#"
+                        (import "cosmos:processor/robot" "move-by" (func $robot_move (param i32 i32 i32)))
+                        (func (export "cosmos:processor/guest#tick")
+                            i32.const 2
+                            i32.const 0
+                            i32.const 0
+                            call $robot_move)
+                        "#,
+                    ),
+                }),
             },
         );
         let run_packets = server
@@ -2308,9 +2363,10 @@ mod tests {
             ClientPacket::ScriptSave {
                 id: ScriptId(77),
                 pos: processor_pos,
-                language: ScriptLanguage::Wasm,
-                source_code: "pass".into(),
-                wasm_bytes: Some(tick_wasm(r#"(func (export "tick"))"#)),
+                editor_buffer: "(module)".into(),
+                program: ScriptProgram::Wasm(WasmComponent {
+                    component_bytes: tick_wasm(r#"(func (export "cosmos:processor/guest#tick"))"#),
+                }),
             },
         );
         let _ = server

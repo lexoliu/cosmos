@@ -8,7 +8,7 @@ use crate::protocol::{
 use crate::transport::{StreamChannel, StreamRoute};
 use bitcode::{Decode, Encode};
 use cosmos_core::coord::WorldPos;
-use cosmos_core::script::ScriptLanguage;
+use cosmos_core::script::ScriptProgram;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
@@ -39,9 +39,8 @@ pub enum ClientPacket {
     ScriptSave {
         id: ScriptId,
         pos: WorldPos,
-        language: ScriptLanguage,
-        source_code: String,
-        wasm_bytes: Option<Vec<u8>>,
+        editor_buffer: String,
+        program: ScriptProgram,
     },
     ScriptRun {
         pos: WorldPos,

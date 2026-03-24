@@ -1,0 +1,54 @@
+package cosmos:processor;
+
+interface system {
+    tick: func() -> u64;
+}
+
+interface sensor {
+    voxel: func(dx: s16, dy: s16, dz: s16) -> u16;
+}
+
+interface builder {
+    place: func(dx: s16, dy: s16, dz: s16, material: u16);
+    remove: func(dx: s16, dy: s16, dz: s16);
+}
+
+interface robot {
+    move-by: func(dx: s16, dy: s16, dz: s16);
+}
+
+interface signal {
+    read: func(dx: s16, dy: s16, dz: s16, channel: u8) -> u8;
+    write: func(dx: s16, dy: s16, dz: s16, value: u8, channel: u8);
+}
+
+interface machine {
+    status: func(dx: s16, dy: s16, dz: s16) -> s32;
+    progress: func(dx: s16, dy: s16, dz: s16) -> u16;
+}
+
+interface power {
+    supply: func(dx: s16, dy: s16, dz: s16) -> s32;
+    demand: func(dx: s16, dy: s16, dz: s16) -> s32;
+    satisfaction: func(dx: s16, dy: s16, dz: s16) -> u16;
+}
+
+interface display {
+    print: func(text: string);
+}
+
+interface guest {
+    tick: func();
+}
+
+world processor {
+    import system;
+    import sensor;
+    import builder;
+    import robot;
+    import signal;
+    import machine;
+    import power;
+    import display;
+    export guest;
+}

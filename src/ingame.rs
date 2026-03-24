@@ -15,7 +15,10 @@ use cosmos_core::material::MaterialRegistry;
 use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_core::voxel::MaterialId;
-use cosmos_industry::{MachineRegistry, MachineState};
+use cosmos_industry::{
+    MachineRegistry, MachineState, SignalNetworkState, SignalVoxelState,
+    machine_power_demand_milliwatts, power_satisfaction_milli,
+};
 use cosmos_net::{ScriptId, ServerPacket};
 use cosmos_planet::{
     GameWorld, PlanetDef, extract_stack, gather_event_for_material, insert_stack,
@@ -23,7 +26,7 @@ use cosmos_planet::{
 };
 use cosmos_script::{
     CellOffset, GlobalScriptBudget, SCRIPT_SENSOR_RANGE, ScriptEffect, ScriptRuntime,
-    ScriptTickContext, ScriptTickResult, ScriptValidator,
+    ScriptTickContext, ScriptTickResult, ScriptValidator, SignalSampleKey,
 };
 use cosmos_storage::{
     ChatRecord, CreatureNeedsRecord, CreatureRecord, PlayerAchievementRecord, PlayerRecord,
@@ -41,7 +44,7 @@ use crate::interaction::{
     AchievementToastViewModel, ChatCommand, ChatEntry, ChatMessageKind, ChatState,
 };
 use crate::scripting::{
-    ScriptEditorState, ScriptMessageKind, ScriptProcessorState, compile_wasm_script,
+    ScriptEditorState, ScriptMessageKind, ScriptProcessorState, compile_wasm_program,
 };
 
 pub const QUICKBAR_SIZE: usize = HOTBAR_SIZE;
@@ -198,6 +201,7 @@ pub struct InGameSession {
     next_actor_id: ActorId,
     machine_blocks: FxHashMap<WorldPos, MachineBlockState>,
     processor_blocks: FxHashMap<WorldPos, ProcessorBlockState>,
+    signal_state: SignalNetworkState,
     creatures: FxHashMap<ActorId, CreatureState>,
     robots: FxHashMap<ActorId, RobotActorState>,
     script_runtime: ScriptRuntime,
@@ -265,6 +269,7 @@ impl InGameSession {
             next_actor_id: 1,
             machine_blocks: FxHashMap::default(),
             processor_blocks: FxHashMap::default(),
+            signal_state: SignalNetworkState::default(),
             creatures: FxHashMap::default(),
             robots: FxHashMap::default(),
             script_runtime,
@@ -543,9 +548,28 @@ impl InGameSession {
                 id: processor.processor.id.0,
                 pos: processor.processor.pos,
                 chip: processor.processor.chip,
-                language: processor.processor.language,
-                source_code: processor.processor.source_code.clone().into_bytes(),
-                wasm_bytes: processor.processor.wasm_bytes.clone(),
+                editor_buffer: processor.processor.editor_buffer.clone().into_bytes(),
+                program: match processor.processor.language {
+                    ScriptLanguage::Python => {
+                        cosmos_core::script::ScriptProgram::Python(cosmos_core::script::PythonSource {
+                            source_text: processor.processor.editor_buffer.clone(),
+                        })
+                    }
+                    ScriptLanguage::Wasm => {
+                        cosmos_core::script::ScriptProgram::Wasm(cosmos_core::script::WasmComponent {
+                            component_bytes: processor
+                                .processor
+                                .wasm_bytes
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    panic!(
+                                        "wasm processor missing component bytes at {:?}",
+                                        processor.processor.pos
+                                    )
+                                }),
+                        })
+                    }
+                },
                 compiled_cache: processor.processor.compiled_cache.clone(),
                 running: processor.processor.running,
             })
@@ -573,10 +597,15 @@ impl InGameSession {
             let mut state = self.default_processor_state(record.pos, processor_material);
             state.processor.id = ScriptId(record.id);
             state.processor.chip = record.chip;
-            state.processor.language = record.language;
-            state.processor.source_code = String::from_utf8(record.source_code.clone())
-                .unwrap_or_else(|error| panic!("restored processor source must be utf8: {error}"));
-            state.processor.wasm_bytes = record.wasm_bytes.clone();
+            state.processor.language = record.program.language();
+            state.processor.editor_buffer = String::from_utf8(record.editor_buffer.clone())
+                .unwrap_or_else(|error| panic!("restored editor buffer must be utf8: {error}"));
+            state.processor.wasm_bytes = match &record.program {
+                cosmos_core::script::ScriptProgram::Python(_) => None,
+                cosmos_core::script::ScriptProgram::Wasm(component) => {
+                    Some(component.component_bytes.clone())
+                }
+            };
             state.processor.compiled_cache = record.compiled_cache.clone();
             state.processor.running = record.running;
             self.next_script_id = self.next_script_id.max(record.id + 1);
@@ -891,21 +920,21 @@ impl InGameSession {
         let Some(editor) = &mut self.script_editor else {
             return;
         };
-        editor.source_code.push_str(text);
+        editor.editor_buffer.push_str(text);
     }
 
     pub fn script_editor_backspace(&mut self) {
         let Some(editor) = &mut self.script_editor else {
             return;
         };
-        let _ = editor.source_code.pop();
+        let _ = editor.editor_buffer.pop();
     }
 
     pub fn set_script_editor_language(&mut self, language: ScriptLanguage) {
         let Some((pos, previous_language, previous_source)) = self
             .script_editor
             .as_ref()
-            .map(|editor| (editor.pos, editor.language, editor.source_code.clone()))
+            .map(|editor| (editor.pos, editor.language, editor.editor_buffer.clone()))
         else {
             return;
         };
@@ -929,7 +958,7 @@ impl InGameSession {
         editor.language = language;
         editor.running = false;
         if replace_with_default {
-            editor.source_code = Self::default_processor_source(language).to_owned();
+            editor.editor_buffer = Self::default_processor_source(language).to_owned();
         }
         editor.push_terminal(
             ScriptMessageKind::Info,
@@ -943,7 +972,7 @@ impl InGameSession {
         };
         let wasm = match editor.language {
             ScriptLanguage::Python => None,
-            ScriptLanguage::Wasm => match compile_wasm_script(&editor.source_code) {
+            ScriptLanguage::Wasm => match compile_wasm_program(&editor.editor_buffer) {
                 Ok(wasm) => Some(wasm),
                 Err(error) => {
                     let message = anyhow::Error::to_string(&error);
@@ -961,7 +990,7 @@ impl InGameSession {
             .get_mut(&editor.pos)
             .unwrap_or_else(|| panic!("missing processor block state at {:?}", editor.pos));
         processor.processor.language = editor.language;
-        processor.processor.source_code = editor.source_code.clone();
+        processor.processor.editor_buffer = editor.editor_buffer.clone();
         processor.processor.wasm_bytes = wasm;
         processor.processor.compiled_cache = None;
         processor.processor.running = false;
@@ -1078,7 +1107,7 @@ impl InGameSession {
                 pos,
                 chip: ComputeChip::StoneLogic,
                 language: ScriptLanguage::Python,
-                source_code: Self::default_processor_source(ScriptLanguage::Python).to_owned(),
+                editor_buffer: Self::default_processor_source(ScriptLanguage::Python).to_owned(),
                 wasm_bytes: None,
                 compiled_cache: None,
                 running: false,
@@ -1111,7 +1140,7 @@ impl InGameSession {
             pos,
             processor.processor.language,
             processor.processor.chip,
-            processor.processor.source_code.clone(),
+            processor.processor.editor_buffer.clone(),
             processor.processor.running,
         ));
         true
@@ -1360,18 +1389,56 @@ impl InGameSession {
 
     fn sample_script_context(&mut self, pos: WorldPos) -> ScriptTickContext {
         let mut sensed_voxels = FxHashMap::default();
+        let mut signal_values = FxHashMap::default();
+        let mut machine_status_codes = FxHashMap::default();
+        let mut machine_progress_milli = FxHashMap::default();
+        let mut power_supply_milliwatts = FxHashMap::default();
+        let mut power_demand_milliwatts = FxHashMap::default();
+        let mut power_satisfaction_levels_milli = FxHashMap::default();
         for dz in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
             for dy in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
                 for dx in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
                     let offset = CellOffset::new(dx, dy, dz);
                     let target = Self::offset_world_pos(pos, offset);
                     sensed_voxels.insert(offset, self.world.get_voxel_lazy(target).material);
+                    if let Some(signal) = self.signal_state.voxels.get(&target) {
+                        signal_values.insert(
+                            SignalSampleKey {
+                                offset,
+                                channel: signal.channel,
+                            },
+                            signal.strength,
+                        );
+                    }
+                    if let Some(machine) = self.machine_blocks.get(&target) {
+                        machine_status_codes.insert(offset, machine.state.status().code());
+                        machine_progress_milli.insert(
+                            offset,
+                            (machine.state.progress_fraction(&self.recipes) * 1000.0)
+                                .round()
+                                .clamp(0.0, 1000.0) as u16,
+                        );
+                        let demand_milli = machine_power_demand_milliwatts(
+                            self.machines.get_by_material(machine.actor.material),
+                        );
+                        let satisfaction_milli = power_satisfaction_milli(machine.state.powered);
+                        power_supply_milliwatts
+                            .insert(offset, demand_milli * i32::from(satisfaction_milli) / 1000);
+                        power_demand_milliwatts.insert(offset, demand_milli);
+                        power_satisfaction_levels_milli.insert(offset, satisfaction_milli);
+                    }
                 }
             }
         }
         ScriptTickContext {
             tick: self.world_tick,
             sensed_voxels,
+            signal_values,
+            machine_status_codes,
+            machine_progress_milli,
+            power_supply_milliwatts,
+            power_demand_milliwatts,
+            power_satisfaction_milli: power_satisfaction_levels_milli,
         }
     }
 
@@ -1448,6 +1515,21 @@ impl InGameSession {
                 } else {
                     Err(format!("robot could not move toward {:?}", world_target))
                 }
+            }
+            ScriptEffect::SignalWrite {
+                offset,
+                value,
+                channel,
+            } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                self.signal_state.voxels.insert(
+                    target,
+                    SignalVoxelState {
+                        channel,
+                        strength: value,
+                    },
+                );
+                Ok(())
             }
         }
     }
@@ -2769,10 +2851,10 @@ mod tests {
     fn wasm_terminal_script() -> &'static str {
         concat!(
             "(module\n",
-            "  (import \"cosmos\" \"display_print\" (func $display_print (param i32 i32)))\n",
+            "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
             "  (memory (export \"memory\") 1)\n",
             "  (data (i32.const 0) \"wasm ok\")\n",
-            "  (func (export \"tick\")\n",
+            "  (func (export \"cosmos:processor/guest#tick\")\n",
             "    i32.const 0\n",
             "    i32.const 7\n",
             "    call $display_print)\n",
@@ -3410,7 +3492,7 @@ mod tests {
     }
 
     #[test]
-    fn wasm_script_editor_compiles_and_runs_wat_source() {
+    fn wasm_script_editor_compiles_and_runs_module_text() {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
@@ -3440,7 +3522,7 @@ mod tests {
         let editor = session
             .script_editor_mut()
             .expect("processor editor should remain open");
-        editor.source_code = wasm_terminal_script().to_owned();
+        editor.editor_buffer = wasm_terminal_script().to_owned();
 
         assert!(session.save_script_editor());
         assert!(session.start_script_editor());

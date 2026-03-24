@@ -154,6 +154,18 @@ impl MachineState {
     }
 }
 
+impl MachineStatus {
+    #[must_use]
+    pub const fn code(self) -> i32 {
+        match self {
+            Self::Idle => 0,
+            Self::Working => 1,
+            Self::Blocked => 2,
+            Self::Unpowered => 3,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use smallvec::smallvec;

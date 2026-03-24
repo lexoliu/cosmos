@@ -2,6 +2,7 @@ use cosmos_core::actor::ActorPose;
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::creature::{BodyVariation, DropEntry};
 use cosmos_core::direction::Direction;
+use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram};
 use cosmos_net::{
     ChunkDataPacket, ClientPacket, CreatureDeath, CreatureSpawn, CreatureUpdate, ScriptData,
     ServerFrame, ServerPacket, SessionId, StreamChannel, StreamRoute, Tick,
@@ -45,8 +46,12 @@ fn stream_routes_stay_consistent_with_channel_classes() {
     let script_data = ServerPacket::ScriptData {
         script: ScriptData {
             pos: cosmos_core::coord::WorldPos { x: 0, y: 0, z: 0 },
-            source_code: "pass".into(),
-            wasm_bytes: vec![0x00, 0x61, 0x73, 0x6d],
+            chip: ComputeChip::StoneLogic,
+            running: false,
+            editor_buffer: "pass".into(),
+            program: ScriptProgram::Python(PythonSource {
+                source_text: "pass".into(),
+            }),
         },
     }
     .into_routed();

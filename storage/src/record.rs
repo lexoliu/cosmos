@@ -4,7 +4,7 @@ use cosmos_core::actor::{ActorPose, ActorProfile};
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::creature::BodyVariation;
 use cosmos_core::item::Inventory;
-use cosmos_core::script::{ComputeChip, ScriptLanguage};
+use cosmos_core::script::{ComputeChip, ScriptProgram};
 use cosmos_core::voxel::MaterialId;
 
 pub const CHUNK_KEY_LEN: usize = 12;
@@ -52,9 +52,8 @@ pub struct ScriptRecord {
     pub id: u64,
     pub pos: WorldPos,
     pub chip: ComputeChip,
-    pub language: ScriptLanguage,
-    pub source_code: Vec<u8>,
-    pub wasm_bytes: Option<Vec<u8>>,
+    pub editor_buffer: Vec<u8>,
+    pub program: ScriptProgram,
     pub compiled_cache: Option<Vec<u8>>,
     pub running: bool,
 }
@@ -122,7 +121,7 @@ mod tests {
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::direction::Direction;
     use cosmos_core::item::Inventory;
-    use cosmos_core::script::{ComputeChip, ScriptLanguage};
+    use cosmos_core::script::{ComputeChip, ScriptProgram, WasmComponent};
 
     use super::{
         CHUNK_KEY_LEN, ChatRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord,
@@ -140,9 +139,10 @@ mod tests {
             id: 17,
             pos: WorldPos { x: 4, y: 5, z: 6 },
             chip: ComputeChip::CryoCompute,
-            language: ScriptLanguage::Wasm,
-            source_code: b"print('hi')".to_vec(),
-            wasm_bytes: Some(vec![0, 97, 115, 109]),
+            editor_buffer: b"(module)".to_vec(),
+            program: ScriptProgram::Wasm(WasmComponent {
+                component_bytes: vec![0, 97, 115, 109],
+            }),
             compiled_cache: Some(vec![1, 2, 3]),
             running: true,
         };

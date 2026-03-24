@@ -803,7 +803,9 @@ fn draw_screen_ui(
                                 ui.small("RustPython runs the source directly for interactive iteration.");
                             }
                             ScriptLanguage::Wasm => {
-                                ui.small("Wasm mode expects WAT source and saves compiled wasm bytes.");
+                                ui.small(
+                                    "Wasm mode saves compiled processor component bytes; the editor buffer is only an authoring input.",
+                                );
                             }
                         }
                         ui.horizontal(|ui| {
@@ -823,7 +825,7 @@ fn draw_screen_ui(
                         ui.separator();
                         if let Some(active) = session.script_editor_mut() {
                             ui.add(
-                                egui::TextEdit::multiline(&mut active.source_code)
+                                egui::TextEdit::multiline(&mut active.editor_buffer)
                                     .font(egui::TextStyle::Monospace)
                                     .desired_rows(14)
                                     .desired_width(f32::INFINITY),

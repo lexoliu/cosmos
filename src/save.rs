@@ -272,9 +272,10 @@ mod tests {
             id: 1,
             pos: processor_pos,
             chip: cosmos_core::script::ComputeChip::SiliconControl,
-            language: cosmos_core::script::ScriptLanguage::Python,
-            source_code: b"def tick() -> int:\n    return 0\n".to_vec(),
-            wasm_bytes: None,
+            editor_buffer: b"def tick() -> int:\n    return 0\n".to_vec(),
+            program: cosmos_core::script::ScriptProgram::Python(cosmos_core::script::PythonSource {
+                source_text: "def tick() -> int:\n    return 0\n".into(),
+            }),
             compiled_cache: None,
             running: false,
         }]);

@@ -1,10 +1,11 @@
 use std::collections::VecDeque;
 
-use anyhow::anyhow;
 use cosmos_core::coord::WorldPos;
 use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_net::ScriptId;
-use cosmos_script::{ProcessorId, ProcessorInstance, ScriptModule, ScriptSource};
+use cosmos_script::{
+    ProcessorId, ProcessorInstance, ScriptModule, ScriptSource, compile_wasm_component,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptMessageKind {
@@ -26,7 +27,7 @@ pub struct ScriptProcessorState {
     pub pos: WorldPos,
     pub chip: ComputeChip,
     pub language: ScriptLanguage,
-    pub source_code: String,
+    pub editor_buffer: String,
     pub wasm_bytes: Option<Vec<u8>>,
     pub compiled_cache: Option<Vec<u8>>,
     pub running: bool,
@@ -47,7 +48,7 @@ impl ScriptProcessorState {
             ScriptSource {
                 processor_pos: self.pos,
                 language: self.language,
-                source_code: self.source_code.clone().into_bytes(),
+                source_code: self.editor_buffer.clone().into_bytes(),
             },
             ScriptModule {
                 processor_pos: self.pos,
@@ -62,7 +63,7 @@ impl ScriptProcessorState {
 pub struct ScriptEditorState {
     pub pos: WorldPos,
     pub language: ScriptLanguage,
-    pub source_code: String,
+    pub editor_buffer: String,
     pub chip: ComputeChip,
     pub running: bool,
     pub terminal: VecDeque<ScriptTerminalEntry>,
@@ -74,13 +75,13 @@ impl ScriptEditorState {
         pos: WorldPos,
         language: ScriptLanguage,
         chip: ComputeChip,
-        source_code: String,
+        editor_buffer: String,
         running: bool,
     ) -> Self {
         Self {
             pos,
             language,
-            source_code,
+            editor_buffer,
             chip,
             running,
             terminal: VecDeque::new(),
@@ -98,6 +99,6 @@ impl ScriptEditorState {
     }
 }
 
-pub fn compile_wasm_script(source: &str) -> anyhow::Result<Vec<u8>> {
-    wat::parse_str(source).map_err(|error| anyhow!("compile WAT to wasm: {error}"))
+pub fn compile_wasm_program(editor_buffer: &str) -> anyhow::Result<Vec<u8>> {
+    compile_wasm_component(editor_buffer)
 }

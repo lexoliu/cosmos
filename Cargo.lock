@@ -965,6 +965,8 @@ dependencies = [
  "thiserror 2.0.18",
  "wasmtime",
  "wat",
+ "wit-component",
+ "wit-parser 0.244.0",
 ]
 
 [[package]]

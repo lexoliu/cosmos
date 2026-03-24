@@ -68,8 +68,6 @@ mod tests {
     use tempfile::tempdir;
     use tokio::sync::mpsc;
 
-    use cosmos_core::script::ScriptLanguage;
-
     use crate::facade::{StorageCommand, StorageFacade};
     use crate::record::{ChatRecord, ChunkRecord, ScriptRecord, WORLD_POS_KEY_LEN};
     use crate::worker::{StorageBatchPolicy, StorageDatabase, StorageWorker};
@@ -105,9 +103,10 @@ mod tests {
             id: 9,
             pos: cosmos_core::coord::WorldPos { x: 1, y: 2, z: 3 },
             chip: cosmos_core::script::ComputeChip::SiliconControl,
-            language: ScriptLanguage::Wasm,
-            source_code: b"src".to_vec(),
-            wasm_bytes: Some(b"wasm".to_vec()),
+            editor_buffer: b"(module)".to_vec(),
+            program: cosmos_core::script::ScriptProgram::Wasm(cosmos_core::script::WasmComponent {
+                component_bytes: b"wasm".to_vec(),
+            }),
             compiled_cache: Some(b"cache".to_vec()),
             running: false,
         };

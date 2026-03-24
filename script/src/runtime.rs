@@ -14,10 +14,12 @@ use rustpython_vm::{
     Interpreter as PythonInterpreter, PyObjectRef, VirtualMachine as PythonVm,
     compiler::Mode as PythonMode,
 };
-use wasmtime::{Caller, Engine, Linker, Memory, Module, Store, TypedFunc};
+use wasmtime::component::{Component, HasSelf, Linker};
+use wasmtime::{Engine, Store};
 
 use cosmos_core::coord::WorldPos;
 use cosmos_core::script::ScriptLanguage;
+use cosmos_core::signal::{SignalChannel, SignalStrength};
 use cosmos_core::voxel::MaterialId;
 
 use crate::api::CellOffset;
@@ -26,6 +28,14 @@ use crate::quota::{
 };
 use crate::script::{ScriptModule, ScriptSource};
 use crate::validate::ScriptValidator;
+
+mod processor_component {
+    wasmtime::component::bindgen!({
+        path: "wit",
+        world: "processor",
+        imports: { default: trappable },
+    });
+}
 
 pub const SCRIPT_SENSOR_RANGE: i16 = 16;
 pub const SCRIPT_ACTION_RANGE: i16 = 8;
@@ -102,12 +112,29 @@ pub enum ScriptEffect {
     MoveRobot {
         target: CellOffset,
     },
+    SignalWrite {
+        offset: CellOffset,
+        value: SignalStrength,
+        channel: SignalChannel,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SignalSampleKey {
+    pub offset: CellOffset,
+    pub channel: SignalChannel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScriptTickContext {
     pub tick: u64,
     pub sensed_voxels: FxHashMap<CellOffset, MaterialId>,
+    pub signal_values: FxHashMap<SignalSampleKey, SignalStrength>,
+    pub machine_status_codes: FxHashMap<CellOffset, i32>,
+    pub machine_progress_milli: FxHashMap<CellOffset, u16>,
+    pub power_supply_milliwatts: FxHashMap<CellOffset, i32>,
+    pub power_demand_milliwatts: FxHashMap<CellOffset, i32>,
+    pub power_satisfaction_milli: FxHashMap<CellOffset, u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +163,12 @@ struct HostBridgeState {
     processor_pos: Option<WorldPos>,
     tick: u64,
     sensed_voxels: FxHashMap<CellOffset, MaterialId>,
+    signal_values: FxHashMap<SignalSampleKey, SignalStrength>,
+    machine_status_codes: FxHashMap<CellOffset, i32>,
+    machine_progress_milli: FxHashMap<CellOffset, u16>,
+    power_supply_milliwatts: FxHashMap<CellOffset, i32>,
+    power_demand_milliwatts: FxHashMap<CellOffset, i32>,
+    power_satisfaction_milli: FxHashMap<CellOffset, u16>,
     effects: Vec<ScriptEffect>,
 }
 
@@ -147,6 +180,12 @@ impl HostBridgeState {
             processor_pos: Some(instance.pos),
             tick: 0,
             sensed_voxels: FxHashMap::default(),
+            signal_values: FxHashMap::default(),
+            machine_status_codes: FxHashMap::default(),
+            machine_progress_milli: FxHashMap::default(),
+            power_supply_milliwatts: FxHashMap::default(),
+            power_demand_milliwatts: FxHashMap::default(),
+            power_satisfaction_milli: FxHashMap::default(),
             effects: Vec::new(),
         }
     }
@@ -154,6 +193,12 @@ impl HostBridgeState {
     fn prepare_tick(&mut self, context: &ScriptTickContext) {
         self.tick = context.tick;
         self.sensed_voxels = context.sensed_voxels.clone();
+        self.signal_values = context.signal_values.clone();
+        self.machine_status_codes = context.machine_status_codes.clone();
+        self.machine_progress_milli = context.machine_progress_milli.clone();
+        self.power_supply_milliwatts = context.power_supply_milliwatts.clone();
+        self.power_demand_milliwatts = context.power_demand_milliwatts.clone();
+        self.power_satisfaction_milli = context.power_satisfaction_milli.clone();
         self.effects.clear();
     }
 
@@ -215,6 +260,84 @@ impl HostBridgeState {
         Ok(())
     }
 
+    fn signal_read(
+        &self,
+        dx: i32,
+        dy: i32,
+        dz: i32,
+        channel: i32,
+    ) -> anyhow::Result<i32> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "signal.read")?;
+        let channel = validated_signal_channel(channel, "signal.read")?;
+        Ok(i32::from(
+            self.signal_values
+                .get(&SignalSampleKey { offset, channel })
+                .copied()
+                .unwrap_or(0),
+        ))
+    }
+
+    fn signal_write(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        dz: i32,
+        value: i32,
+        channel: i32,
+    ) -> anyhow::Result<()> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_ACTION_RANGE, "signal.write")?;
+        let value = validated_signal_strength(value, "signal.write")?;
+        let channel = validated_signal_channel(channel, "signal.write")?;
+        self.effects.push(ScriptEffect::SignalWrite {
+            offset,
+            value,
+            channel,
+        });
+        Ok(())
+    }
+
+    fn machine_status(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<i32> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "machine.status")?;
+        self.machine_status_codes
+            .get(&offset)
+            .copied()
+            .ok_or_else(|| anyhow!("machine.status missing sampled offset {offset:?}"))
+    }
+
+    fn machine_progress(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<i32> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "machine.progress")?;
+        self.machine_progress_milli
+            .get(&offset)
+            .copied()
+            .map(i32::from)
+            .ok_or_else(|| anyhow!("machine.progress missing sampled offset {offset:?}"))
+    }
+
+    fn power_supply(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<i32> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "power.supply")?;
+        self.power_supply_milliwatts
+            .get(&offset)
+            .copied()
+            .ok_or_else(|| anyhow!("power.supply missing sampled offset {offset:?}"))
+    }
+
+    fn power_demand(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<i32> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "power.demand")?;
+        self.power_demand_milliwatts
+            .get(&offset)
+            .copied()
+            .ok_or_else(|| anyhow!("power.demand missing sampled offset {offset:?}"))
+    }
+
+    fn power_satisfaction(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<i32> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "power.satisfaction")?;
+        self.power_satisfaction_milli
+            .get(&offset)
+            .copied()
+            .map(i32::from)
+            .ok_or_else(|| anyhow!("power.satisfaction missing sampled offset {offset:?}"))
+    }
+
     fn display_print(&mut self, text: String) {
         self.effects.push(ScriptEffect::Print(text));
     }
@@ -223,7 +346,6 @@ impl HostBridgeState {
 #[derive(Debug, Default)]
 struct WasmStoreData {
     host: HostBridgeState,
-    memory: Option<Memory>,
 }
 
 impl WasmStoreData {
@@ -231,8 +353,135 @@ impl WasmStoreData {
     fn for_instance(instance: &ProcessorInstance) -> Self {
         Self {
             host: HostBridgeState::for_instance(instance),
-            memory: None,
         }
+    }
+}
+
+impl processor_component::cosmos::processor::system::Host for WasmStoreData {
+    fn tick(&mut self) -> wasmtime::Result<u64> {
+        u64::try_from(
+            self.host
+                .system_tick()
+                .map_err(|error| wasmtime::Error::msg(error.to_string()))?,
+        )
+        .map_err(|_| wasmtime::Error::msg("system.tick overflowed u64"))
+    }
+}
+
+impl processor_component::cosmos::processor::sensor::Host for WasmStoreData {
+    fn voxel(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<u16> {
+        self.host
+            .sensor_voxel(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+}
+
+impl processor_component::cosmos::processor::builder::Host for WasmStoreData {
+    fn place(&mut self, dx: i16, dy: i16, dz: i16, material: u16) -> wasmtime::Result<()> {
+        self.host
+            .builder_place(
+                i32::from(dx),
+                i32::from(dy),
+                i32::from(dz),
+                i32::from(material),
+            )
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn remove(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<()> {
+        self.host
+            .builder_remove(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+}
+
+impl processor_component::cosmos::processor::robot::Host for WasmStoreData {
+    fn move_by(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<()> {
+        self.host
+            .robot_move(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+}
+
+impl processor_component::cosmos::processor::signal::Host for WasmStoreData {
+    fn read(&mut self, dx: i16, dy: i16, dz: i16, channel: u8) -> wasmtime::Result<u8> {
+        u8::try_from(
+            self.host
+                .signal_read(
+                    i32::from(dx),
+                    i32::from(dy),
+                    i32::from(dz),
+                    i32::from(channel),
+                )
+                .map_err(|error| wasmtime::Error::msg(error.to_string()))?,
+        )
+        .map_err(|_| wasmtime::Error::msg("signal.read returned value outside u8 range"))
+    }
+
+    fn write(
+        &mut self,
+        dx: i16,
+        dy: i16,
+        dz: i16,
+        value: u8,
+        channel: u8,
+    ) -> wasmtime::Result<()> {
+        self.host
+            .signal_write(
+                i32::from(dx),
+                i32::from(dy),
+                i32::from(dz),
+                i32::from(value),
+                i32::from(channel),
+            )
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+}
+
+impl processor_component::cosmos::processor::machine::Host for WasmStoreData {
+    fn status(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<i32> {
+        self.host
+            .machine_status(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn progress(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<u16> {
+        u16::try_from(
+            self.host
+                .machine_progress(i32::from(dx), i32::from(dy), i32::from(dz))
+                .map_err(|error| wasmtime::Error::msg(error.to_string()))?,
+        )
+        .map_err(|_| wasmtime::Error::msg("machine.progress returned value outside u16 range"))
+    }
+}
+
+impl processor_component::cosmos::processor::power::Host for WasmStoreData {
+    fn supply(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<i32> {
+        self.host
+            .power_supply(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn demand(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<i32> {
+        self.host
+            .power_demand(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn satisfaction(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<u16> {
+        u16::try_from(
+            self.host
+                .power_satisfaction(i32::from(dx), i32::from(dy), i32::from(dz))
+                .map_err(|error| wasmtime::Error::msg(error.to_string()))?,
+        )
+        .map_err(|_| wasmtime::Error::msg("power.satisfaction returned value outside u16 range"))
+    }
+}
+
+impl processor_component::cosmos::processor::display::Host for WasmStoreData {
+    fn print(&mut self, text: String) -> wasmtime::Result<()> {
+        self.host.display_print(text);
+        Ok(())
     }
 }
 
@@ -245,13 +494,14 @@ trait RunningProcessor {
         budget: ScriptRuntimeBudget,
         context: &ScriptTickContext,
     ) -> ScriptTickResult;
-    fn serialize_compiled_module(&self, engine: &Engine) -> anyhow::Result<Option<Vec<u8>>>;
+    fn serialize_compiled_module(&self) -> anyhow::Result<Option<Vec<u8>>>;
 }
 
 struct WasmProcessorRuntime {
     instance: ProcessorInstance,
+    component: Component,
     store: Store<WasmStoreData>,
-    tick: TypedFunc<(), ()>,
+    bindings: processor_component::Processor,
     active: bool,
 }
 
@@ -280,7 +530,11 @@ impl RunningProcessor for WasmProcessorRuntime {
         self.store
             .set_fuel(budget.granted_fuel_per_tick)
             .unwrap_or_else(|error| panic!("set processor fuel quota: {error}"));
-        match self.tick.call(&mut self.store, ()) {
+        match self
+            .bindings
+            .cosmos_processor_guest()
+            .call_tick(&mut self.store)
+        {
             Ok(()) => ScriptTickResult::Output(self.store.data_mut().host.take_output()),
             Err(error) => {
                 self.active = false;
@@ -289,17 +543,11 @@ impl RunningProcessor for WasmProcessorRuntime {
         }
     }
 
-    fn serialize_compiled_module(&self, engine: &Engine) -> anyhow::Result<Option<Vec<u8>>> {
-        let wasm_bytes = self
-            .instance
-            .module
-            .wasm_bytes
-            .as_deref()
-            .ok_or_else(|| anyhow!("wasm processor missing module bytes"))?;
-        let bytes = Module::from_binary(engine, wasm_bytes)
-            .map_err(|error| anyhow!("compile wasm module for serialization: {error}"))?
+    fn serialize_compiled_module(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        let bytes = self
+            .component
             .serialize()
-            .map_err(|error| anyhow!("serialize compiled wasm module: {error}"))?;
+            .map_err(|error| anyhow!("serialize compiled wasm component: {error}"))?;
         Ok(Some(bytes))
     }
 }
@@ -348,7 +596,7 @@ impl RunningProcessor for PythonProcessorRuntime {
         }
     }
 
-    fn serialize_compiled_module(&self, _engine: &Engine) -> anyhow::Result<Option<Vec<u8>>> {
+    fn serialize_compiled_module(&self) -> anyhow::Result<Option<Vec<u8>>> {
         Ok(None)
     }
 }
@@ -475,7 +723,11 @@ impl ScriptRuntime {
     #[must_use]
     pub fn new(engine: Engine) -> Self {
         let mut linker = Linker::new(&engine);
-        register_host_functions(&mut linker);
+        processor_component::Processor::add_to_linker::<WasmStoreData, HasSelf<WasmStoreData>>(
+            &mut linker,
+            |state| state,
+        )
+        .expect("register WIT processor host interfaces");
         Self {
             engine,
             linker,
@@ -505,20 +757,20 @@ impl ScriptRuntime {
             }
             ScriptLanguage::Wasm => {
                 let compiled = if let Some(cache) = compiled_cache {
-                    match validator.deserialize_cached_module(cache, instance.quota) {
-                        Ok(module) => module,
+                    match validator.deserialize_cached_component(cache, instance.quota) {
+                        Ok(component) => component,
                         Err(_) => validator
-                            .validate_module(&instance.module, instance.quota)
-                            .context("script module validation failed")?,
+                            .validate_component(&instance.module, instance.quota)
+                            .context("script component validation failed")?,
                     }
                 } else {
                     validator
-                        .validate_module(&instance.module, instance.quota)
-                        .context("script module validation failed")?
+                        .validate_component(&instance.module, instance.quota)
+                        .context("script component validation failed")?
                 };
                 let serialized = compiled
                     .serialize()
-                    .map_err(|error| anyhow!("serialize compiled wasm module: {error}"))?;
+                    .map_err(|error| anyhow!("serialize compiled wasm component: {error}"))?;
                 self.upsert_wasm_compiled(instance, compiled)?;
                 Ok(Some(serialized))
             }
@@ -536,10 +788,11 @@ impl ScriptRuntime {
                     .wasm_bytes
                     .as_deref()
                     .unwrap_or_else(|| panic!("wasm processor missing module bytes"));
-                let module = Module::from_binary(&self.engine, wasm_bytes)
-                    .unwrap_or_else(|error| panic!("compile script module for upsert: {error}"));
-                self.upsert_wasm_compiled(instance, module)
-                    .unwrap_or_else(|error| panic!("instantiate wasm processor runtime: {error}"));
+                let component = Component::from_binary(&self.engine, wasm_bytes)
+                    .unwrap_or_else(|error| panic!("compile script component for upsert: {error}"));
+                self.upsert_wasm_compiled(instance, component).unwrap_or_else(|error| {
+                    panic!("instantiate wasm processor runtime: {error}")
+                });
             }
         }
     }
@@ -559,7 +812,7 @@ impl ScriptRuntime {
     fn upsert_wasm_compiled(
         &mut self,
         instance: ProcessorInstance,
-        module: Module,
+        component: Component,
     ) -> anyhow::Result<()> {
         let active = self
             .processors
@@ -570,7 +823,7 @@ impl ScriptRuntime {
             &self.engine,
             &self.linker,
             instance,
-            module,
+            component,
         )?);
         processor.set_active(active);
         self.processors.insert(processor.instance().id, processor);
@@ -680,7 +933,7 @@ impl ScriptRuntime {
             .processors
             .get(&id)
             .ok_or_else(|| anyhow!("missing processor {id:?}"))?;
-        processor.serialize_compiled_module(&self.engine)
+        processor.serialize_compiled_module()
     }
 }
 
@@ -688,22 +941,16 @@ fn instantiate_wasm_processor(
     engine: &Engine,
     linker: &Linker<WasmStoreData>,
     instance: ProcessorInstance,
-    module: Module,
+    component: Component,
 ) -> anyhow::Result<WasmProcessorRuntime> {
     let mut store = Store::new(engine, WasmStoreData::for_instance(&instance));
-    let runtime_instance = linker
-        .instantiate(&mut store, &module)
-        .map_err(|error| anyhow!("instantiate processor module: {error}"))?;
-    let tick = runtime_instance
-        .get_typed_func::<(), ()>(&mut store, "tick")
-        .map_err(|error| {
-            anyhow!("processor module must export `tick` with signature () -> (): {error}")
-        })?;
-    store.data_mut().memory = runtime_instance.get_memory(&mut store, "memory");
+    let bindings = processor_component::Processor::instantiate(&mut store, &component, linker)
+        .map_err(|error| anyhow!("instantiate processor component: {error}"))?;
     Ok(WasmProcessorRuntime {
         instance,
+        component,
         store,
-        tick,
+        bindings,
         active: false,
     })
 }
@@ -854,6 +1101,122 @@ fn install_python_host_api(
     install_python_module(
         vm,
         scope,
+        "signal",
+        [
+            (
+                "read",
+                vm.new_function("read", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          channel: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<i32> {
+                        host.borrow()
+                            .signal_read(dx, dy, dz, channel)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "write",
+                vm.new_function("write", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          value: i32,
+                          channel: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<()> {
+                        host.borrow_mut()
+                            .signal_write(dx, dy, dz, value, channel)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+        ],
+    )?;
+    install_python_module(
+        vm,
+        scope,
+        "machine",
+        [
+            (
+                "status",
+                vm.new_function("status", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32, dy: i32, dz: i32, vm: &PythonVm| -> rustpython_vm::PyResult<i32> {
+                        host.borrow()
+                            .machine_status(dx, dy, dz)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "progress",
+                vm.new_function("progress", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32, dy: i32, dz: i32, vm: &PythonVm| -> rustpython_vm::PyResult<i32> {
+                        host.borrow()
+                            .machine_progress(dx, dy, dz)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+        ],
+    )?;
+    install_python_module(
+        vm,
+        scope,
+        "power",
+        [
+            (
+                "supply",
+                vm.new_function("supply", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32, dy: i32, dz: i32, vm: &PythonVm| -> rustpython_vm::PyResult<i32> {
+                        host.borrow()
+                            .power_supply(dx, dy, dz)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "demand",
+                vm.new_function("demand", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32, dy: i32, dz: i32, vm: &PythonVm| -> rustpython_vm::PyResult<i32> {
+                        host.borrow()
+                            .power_demand(dx, dy, dz)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "satisfaction",
+                vm.new_function("satisfaction", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32, dy: i32, dz: i32, vm: &PythonVm| -> rustpython_vm::PyResult<i32> {
+                        host.borrow()
+                            .power_satisfaction(dx, dy, dz)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+        ],
+    )?;
+    install_python_module(
+        vm,
+        scope,
         "display",
         [(
             "print",
@@ -902,104 +1265,6 @@ fn python_budget_timeout(budget: ScriptRuntimeBudget) -> Duration {
     Duration::from_millis(millis)
 }
 
-fn register_host_functions(linker: &mut Linker<WasmStoreData>) {
-    linker
-        .func_wrap(
-            "cosmos",
-            "system_tick",
-            |caller: Caller<'_, WasmStoreData>| -> wasmtime::Result<i64> {
-                caller
-                    .data()
-                    .host
-                    .system_tick()
-                    .map_err(|error| wasmtime::Error::msg(error.to_string()))
-            },
-        )
-        .expect("register system_tick host function");
-    linker
-        .func_wrap(
-            "cosmos",
-            "sensor_voxel",
-            |caller: Caller<'_, WasmStoreData>,
-             dx: i32,
-             dy: i32,
-             dz: i32|
-             -> wasmtime::Result<i32> {
-                caller
-                    .data()
-                    .host
-                    .sensor_voxel(dx, dy, dz)
-                    .map(i32::from)
-                    .map_err(|error| wasmtime::Error::msg(error.to_string()))
-            },
-        )
-        .expect("register sensor_voxel host function");
-    linker
-        .func_wrap(
-            "cosmos",
-            "builder_place",
-            |mut caller: Caller<'_, WasmStoreData>,
-             dx: i32,
-             dy: i32,
-             dz: i32,
-             material: i32|
-             -> wasmtime::Result<()> {
-                caller
-                    .data_mut()
-                    .host
-                    .builder_place(dx, dy, dz, material)
-                    .map_err(|error| wasmtime::Error::msg(error.to_string()))
-            },
-        )
-        .expect("register builder_place host function");
-    linker
-        .func_wrap(
-            "cosmos",
-            "builder_remove",
-            |mut caller: Caller<'_, WasmStoreData>,
-             dx: i32,
-             dy: i32,
-             dz: i32|
-             -> wasmtime::Result<()> {
-                caller
-                    .data_mut()
-                    .host
-                    .builder_remove(dx, dy, dz)
-                    .map_err(|error| wasmtime::Error::msg(error.to_string()))
-            },
-        )
-        .expect("register builder_remove host function");
-    linker
-        .func_wrap(
-            "cosmos",
-            "robot_move",
-            |mut caller: Caller<'_, WasmStoreData>,
-             dx: i32,
-             dy: i32,
-             dz: i32|
-             -> wasmtime::Result<()> {
-                caller
-                    .data_mut()
-                    .host
-                    .robot_move(dx, dy, dz)
-                    .map_err(|error| wasmtime::Error::msg(error.to_string()))
-            },
-        )
-        .expect("register robot_move host function");
-    linker
-        .func_wrap(
-            "cosmos",
-            "display_print",
-            |mut caller: Caller<'_, WasmStoreData>, ptr: i32, len: i32| -> wasmtime::Result<()> {
-                let text = read_guest_utf8(&mut caller, ptr, len)
-                    .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
-                caller.data_mut().host.display_print(text);
-                Ok(())
-            },
-        )
-        .expect("register display_print host function");
-}
-
 fn validated_offset(
     dx: i32,
     dy: i32,
@@ -1018,36 +1283,22 @@ fn validated_offset(
     Ok(CellOffset::new(dx, dy, dz))
 }
 
-fn read_guest_utf8(
-    caller: &mut Caller<'_, WasmStoreData>,
-    ptr: i32,
-    len: i32,
-) -> anyhow::Result<String> {
-    let memory = guest_memory(caller)?;
-    let start = usize::try_from(ptr).context("guest string pointer must be non-negative")?;
-    let len = usize::try_from(len).context("guest string length must be non-negative")?;
-    let end = start
-        .checked_add(len)
-        .ok_or_else(|| anyhow!("guest string bounds overflowed"))?;
-    let bytes = {
-        let data = memory.data(caller);
-        if end > data.len() {
-            bail!(
-                "guest string range {start}..{end} exceeds memory size {}",
-                data.len()
-            );
-        }
-        data[start..end].to_vec()
-    };
-    String::from_utf8(bytes).context("guest string must be valid UTF-8")
+fn validated_signal_channel(channel: i32, api_name: &str) -> anyhow::Result<SignalChannel> {
+    let channel = u8::try_from(channel)
+        .with_context(|| format!("{api_name} channel must fit within u8"))?;
+    if channel > 15 {
+        bail!("{api_name} channel {channel} exceeds supported range 0..=15");
+    }
+    Ok(channel)
 }
 
-fn guest_memory(caller: &mut Caller<'_, WasmStoreData>) -> anyhow::Result<Memory> {
-    caller.data().memory.clone().ok_or_else(|| {
-        let id = caller.data().host.processor_id();
-        let pos = caller.data().host.processor_pos();
-        anyhow!("processor {id:?} at {pos:?} must export memory")
-    })
+fn validated_signal_strength(value: i32, api_name: &str) -> anyhow::Result<SignalStrength> {
+    let value = u8::try_from(value)
+        .with_context(|| format!("{api_name} value must fit within u8"))?;
+    if value > 15 {
+        bail!("{api_name} value {value} exceeds supported range 0..=15");
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -1058,6 +1309,7 @@ mod tests {
     use cosmos_core::script::ScriptLanguage;
 
     use crate::api::CellOffset;
+    use crate::compile_wasm_component;
     use crate::quota::{ComputeChip, GlobalScriptBudget, ScriptRuntimeBudget};
     use crate::runtime::{
         ProcessorId, ProcessorInstance, SCRIPT_SENSOR_RANGE, ScriptEffect, ScriptRuntime,
@@ -1074,11 +1326,13 @@ mod tests {
         }
     }
 
-    fn script_module_wasm(pos: WorldPos, wat: &str) -> ScriptModule {
+    fn script_module_wasm(pos: WorldPos, module_text: &str) -> ScriptModule {
         ScriptModule {
             processor_pos: pos,
             language: ScriptLanguage::Wasm,
-            wasm_bytes: Some(wat::parse_str(wat).expect("compile wat to wasm")),
+            wasm_bytes: Some(
+                compile_wasm_component(module_text).expect("compile wasm text to component")
+            ),
         }
     }
 
@@ -1101,7 +1355,7 @@ mod tests {
             script_module_wasm(
                 pos,
                 r#"(module
-                    (func (export "tick"))
+                    (func (export "cosmos:processor/guest#tick"))
                 )"#,
             ),
         );
@@ -1129,7 +1383,7 @@ mod tests {
                         script_module_wasm(
                             pos,
                             r#"(module
-                                (func (export "tick"))
+                                (func (export "cosmos:processor/guest#tick"))
                             )"#,
                         ),
                     ),
@@ -1171,9 +1425,8 @@ mod tests {
                     script_module_wasm(
                         pos,
                         r#"(module
-                            (import "cosmos" "builder_place" (func $builder_place (param i32 i32 i32 i32)))
-                            (memory (export "memory") 1)
-                            (func (export "tick")
+                            (import "cosmos:processor/builder" "place" (func $builder_place (param i32 i32 i32 i32)))
+                            (func (export "cosmos:processor/guest#tick")
                                 i32.const 1
                                 i32.const 0
                                 i32.const 0
@@ -1193,6 +1446,7 @@ mod tests {
                 ScriptTickContext {
                     tick: 99,
                     sensed_voxels: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), 8)]),
+                    ..ScriptTickContext::default()
                 },
             )]),
         );
@@ -1241,6 +1495,7 @@ mod tests {
                 ScriptTickContext {
                     tick: 12,
                     sensed_voxels: FxHashMap::default(),
+                    ..ScriptTickContext::default()
                 },
             )]),
         );
@@ -1275,8 +1530,8 @@ mod tests {
                     script_module_wasm(
                         pos,
                         r#"(module
-                            (import "cosmos" "sensor_voxel" (func $sensor_voxel (param i32 i32 i32) (result i32)))
-                            (func (export "tick")
+                            (import "cosmos:processor/sensor" "voxel" (func $sensor_voxel (param i32 i32 i32) (result i32)))
+                            (func (export "cosmos:processor/guest#tick")
                                 i32.const 17
                                 i32.const 0
                                 i32.const 0
@@ -1296,6 +1551,7 @@ mod tests {
                 ScriptTickContext {
                     tick: 1,
                     sensed_voxels: FxHashMap::default(),
+                    ..ScriptTickContext::default()
                 },
             )]),
         );
@@ -1339,6 +1595,7 @@ mod tests {
                 ScriptTickContext {
                     tick: 1,
                     sensed_voxels: FxHashMap::default(),
+                    ..ScriptTickContext::default()
                 },
             )]),
         );

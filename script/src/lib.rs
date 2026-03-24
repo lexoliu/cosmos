@@ -1,3 +1,4 @@
+mod component_api;
 pub mod api;
 pub mod quota;
 pub mod runtime;
@@ -16,6 +17,8 @@ pub use quota::{
 pub use runtime::{
     ProcessorId, ProcessorInstance, SCRIPT_ACTION_RANGE, SCRIPT_SENSOR_RANGE, ScriptEffect,
     ScriptRuntime, ScriptTickContext, ScriptTickOutput, ScriptTickResult, ScriptTrap,
+    SignalSampleKey,
 };
+pub use component_api::{compile_wasm_component, processor_world};
 pub use script::{ScriptModule, ScriptSource};
 pub use validate::ScriptValidator;

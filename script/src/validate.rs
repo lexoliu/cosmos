@@ -1,4 +1,5 @@
 use anyhow::{anyhow, bail};
+use wasmtime::component::Component;
 
 use cosmos_core::script::ScriptLanguage;
 
@@ -14,16 +15,17 @@ impl ScriptValidator {
     pub fn new() -> anyhow::Result<Self> {
         let mut config = wasmtime::Config::new();
         config.consume_fuel(true);
+        config.wasm_component_model(true);
         let engine = wasmtime::Engine::new(&config)
             .map_err(|error| anyhow!("create wasmtime engine: {error}"))?;
         Ok(Self { engine })
     }
 
-    pub fn validate_module(
+    pub fn validate_component(
         &self,
         module: &ScriptModule,
         quota: ScriptQuota,
-    ) -> anyhow::Result<wasmtime::Module> {
+    ) -> anyhow::Result<Component> {
         if module.language != ScriptLanguage::Wasm {
             bail!("wasm validator received non-wasm module");
         }
@@ -40,27 +42,27 @@ impl ScriptValidator {
         if wasm_bytes.len() > quota.max_memory_bytes {
             bail!("wasm module exceeds max configured size");
         }
-        let compiled = wasmtime::Module::from_binary(&self.engine, wasm_bytes)
-            .map_err(|error| anyhow!("validate/compile wasm module: {error}"))?;
+        let compiled = Component::from_binary(&self.engine, wasm_bytes)
+            .map_err(|error| anyhow!("validate/compile wasm component: {error}"))?;
         Ok(compiled)
     }
 
-    pub fn deserialize_cached_module(
+    pub fn deserialize_cached_component(
         &self,
         bytes: &[u8],
         quota: ScriptQuota,
-    ) -> anyhow::Result<wasmtime::Module> {
+    ) -> anyhow::Result<Component> {
         if quota.fuel_per_tick == 0 {
             bail!("script quota must provide positive fuel_per_tick");
         }
         if quota.max_table_elements == 0 {
             bail!("script quota must provide positive table capacity");
         }
-        // SAFETY: persisted cache bytes are only produced by `Module::serialize` in this
+        // SAFETY: persisted cache bytes are only produced by `Component::serialize` in this
         // codebase and round-trip through trusted local storage. Invalid or version-mismatched
         // bytes deterministically return an error.
-        unsafe { wasmtime::Module::deserialize(&self.engine, bytes) }
-            .map_err(|error| anyhow!("deserialize cached wasm module: {error}"))
+        unsafe { Component::deserialize(&self.engine, bytes) }
+            .map_err(|error| anyhow!("deserialize cached wasm component: {error}"))
     }
 
     #[must_use]
@@ -74,10 +76,11 @@ mod tests {
     use cosmos_core::coord::WorldPos;
     use cosmos_core::script::ScriptLanguage;
 
-    use crate::{ScriptModule, ScriptQuota, ScriptValidator};
+    use crate::{ScriptModule, ScriptQuota, ScriptValidator, compile_wasm_component};
 
     fn empty_wasm_module() -> Vec<u8> {
-        vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+        compile_wasm_component(r#"(module (func (export "cosmos:processor/guest#tick")))"#)
+            .expect("compile empty processor component")
     }
 
     #[test]
@@ -89,8 +92,8 @@ mod tests {
             wasm_bytes: Some(empty_wasm_module()),
         };
         validator
-            .validate_module(&module, ScriptQuota::default())
-            .expect("module should validate");
+            .validate_component(&module, ScriptQuota::default())
+            .expect("component should validate");
     }
 
     #[test]
@@ -105,9 +108,10 @@ mod tests {
             max_memory_bytes: 4,
             ..ScriptQuota::default()
         };
-        let error = validator
-            .validate_module(&module, quota)
-            .expect_err("module should be rejected");
+        let error = match validator.validate_component(&module, quota) {
+            Ok(_) => panic!("module should be rejected"),
+            Err(error) => error,
+        };
         assert!(error.to_string().contains("exceeds max configured size"));
     }
 }

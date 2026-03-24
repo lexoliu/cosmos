@@ -445,9 +445,12 @@ mod tests {
                 id: 7,
                 pos: cosmos_core::coord::WorldPos { x: 1, y: 2, z: 3 },
                 chip: cosmos_core::script::ComputeChip::StoneLogic,
-                language: cosmos_core::script::ScriptLanguage::Wasm,
-                source_code: b"src".to_vec(),
-                wasm_bytes: Some(b"wasm".to_vec()),
+                editor_buffer: b"(module)".to_vec(),
+                program: cosmos_core::script::ScriptProgram::Wasm(
+                    cosmos_core::script::WasmComponent {
+                        component_bytes: b"wasm".to_vec(),
+                    },
+                ),
                 compiled_cache: None,
                 running: false,
             },
@@ -464,7 +467,12 @@ mod tests {
         assert_eq!(stored, chunk);
         let scripts = worker.database().load_scripts().expect("load scripts");
         assert_eq!(scripts.len(), 1);
-        assert_eq!(scripts[0].1.wasm_bytes, Some(b"wasm".to_vec()));
+        assert_eq!(
+            scripts[0].1.program,
+            cosmos_core::script::ScriptProgram::Wasm(cosmos_core::script::WasmComponent {
+                component_bytes: b"wasm".to_vec(),
+            })
+        );
     }
 
     #[tokio::test]

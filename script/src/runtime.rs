@@ -1975,6 +1975,56 @@ mod tests {
     }
 
     #[test]
+    fn wasm_budget_exhaustion_traps_and_stops_processor() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 7, y: 0, z: 0 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(20),
+                    pos,
+                    ComputeChip::StoneLogic,
+                    script_source(pos, ScriptLanguage::Wasm, "loop forever"),
+                    script_module_wasm(
+                        pos,
+                        concat!(
+                            "(module\n",
+                            "  (func (export \"cosmos:processor/guest#tick\")\n",
+                            "    (loop\n",
+                            "      br 0)))",
+                        ),
+                    ),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(20)).expect("start processor");
+        let results = runtime.tick(
+            &FxHashMap::from_iter([(
+                ProcessorId(20),
+                ScriptRuntimeBudget {
+                    granted_fuel_per_tick: 1,
+                    throttled: true,
+                },
+            )]),
+            FxHashMap::from_iter([(
+                ProcessorId(20),
+                ScriptTickContext {
+                    tick: 1,
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Trap(error) = &results[0] else {
+            panic!("wasm budget exhaustion should trap: {:?}", results[0]);
+        };
+        assert!(error.error.contains("all fuel consumed"));
+        assert!(!runtime.is_running(ProcessorId(20)));
+    }
+
+    #[test]
     fn python_budget_timeout_traps_and_stops_processor() {
         let validator = ScriptValidator::new().expect("validator");
         let mut runtime = ScriptRuntime::new(validator.engine().clone());

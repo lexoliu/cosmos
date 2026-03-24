@@ -3562,6 +3562,71 @@ mod tests {
     }
 
     #[test]
+    fn python_script_reads_creatures_through_singleplayer_tick() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let sensor_range = session
+            .creatures
+            .values()
+            .map(|creature| {
+                let pos = creature.actor.pose.position;
+                (pos.x - processor_pos.x).abs()
+                    + (pos.y - processor_pos.y).abs()
+                    + (pos.z - processor_pos.z).abs()
+            })
+            .max()
+            .expect("bootstrapped creature distance");
+        let expected_count = session.creatures.len().to_string();
+        let expected_first = session
+            .creatures
+            .iter()
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, creature)| creature.species_name.clone())
+            .expect("bootstrapped creature");
+
+        assert!(session.open_processor_editor(processor_pos));
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.editor_buffer = format!(
+            "def tick():\n    creatures = sensor.creatures({sensor_range})\n    display.print(str(len(creatures)))\n    display.print(creatures[0]['type'])\n",
+        );
+
+        assert!(session.save_script_editor());
+        assert!(session.start_script_editor());
+        let _ = session.tick_world();
+
+        let terminal = &session
+            .script_editor()
+            .expect("processor editor should remain open")
+            .terminal;
+        assert!(terminal.iter().any(|entry| entry.text == expected_count));
+        assert!(terminal.iter().any(|entry| entry.text == expected_first));
+    }
+
+    #[test]
     fn spawning_creature_queues_creature_spawn_packet() {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();

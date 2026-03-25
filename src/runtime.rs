@@ -531,6 +531,7 @@ fn chat_color(kind: &ChatMessageKind) -> Color32 {
     match kind {
         ChatMessageKind::Player => Color32::WHITE,
         ChatMessageKind::Whisper { .. } => Color32::from_rgb(180, 140, 255),
+        ChatMessageKind::System => Color32::from_rgb(140, 200, 255),
         ChatMessageKind::PlayerJoined => Color32::from_rgb(120, 220, 160),
         ChatMessageKind::PlayerLeft => Color32::from_rgb(220, 170, 120),
         ChatMessageKind::Death => Color32::from_rgb(255, 110, 110),

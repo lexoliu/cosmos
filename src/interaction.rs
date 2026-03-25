@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use cosmos_core::achievement::{
     AchievementDef, AchievementId, AchievementRegistry, PlayerAchievements,
 };
@@ -211,6 +213,7 @@ impl Blueprint {
 pub enum ChatMessageKind {
     Player,
     Whisper { target: String },
+    System,
     PlayerJoined,
     PlayerLeft,
     Death,
@@ -228,6 +231,8 @@ pub struct ChatEntry {
 pub enum ChatCommand {
     Say { content: String },
     Whisper { player: String, content: String },
+    Mute { player: String },
+    Unmute { player: String },
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -235,6 +240,7 @@ pub struct ChatState {
     open: bool,
     draft: String,
     history: Vec<ChatEntry>,
+    muted_players: BTreeSet<String>,
 }
 
 impl ChatState {
@@ -278,12 +284,28 @@ impl ChatState {
     }
 
     pub fn push(&mut self, entry: ChatEntry) {
+        if self.is_message_muted(&entry) {
+            return;
+        }
         self.history.push(entry);
     }
 
     #[must_use]
     pub fn history(&self) -> &[ChatEntry] {
         &self.history
+    }
+
+    #[must_use]
+    pub fn is_muted(&self, player: &str) -> bool {
+        self.muted_players.contains(player)
+    }
+
+    pub fn mute(&mut self, player: impl Into<String>) -> bool {
+        self.muted_players.insert(player.into())
+    }
+
+    pub fn unmute(&mut self, player: &str) -> bool {
+        self.muted_players.remove(player)
     }
 
     pub fn take_submission(&mut self) -> Option<ChatCommand> {
@@ -314,9 +336,32 @@ impl ChatState {
                 content: content.to_owned(),
             });
         }
+        if let Some(player) = trimmed.strip_prefix("/mute ") {
+            let player = player.trim();
+            if player.is_empty() {
+                return None;
+            }
+            return Some(ChatCommand::Mute {
+                player: player.to_owned(),
+            });
+        }
+        if let Some(player) = trimmed.strip_prefix("/unmute ") {
+            let player = player.trim();
+            if player.is_empty() {
+                return None;
+            }
+            return Some(ChatCommand::Unmute {
+                player: player.to_owned(),
+            });
+        }
         Some(ChatCommand::Say {
             content: trimmed.to_owned(),
         })
+    }
+
+    fn is_message_muted(&self, entry: &ChatEntry) -> bool {
+        matches!(entry.kind, ChatMessageKind::Player | ChatMessageKind::Whisper { .. })
+            && self.is_muted(&entry.sender)
     }
 }
 
@@ -625,6 +670,18 @@ mod tests {
                 content: "hi".into(),
             })
         );
+        assert_eq!(
+            state.parse_input("/mute lex"),
+            Some(ChatCommand::Mute {
+                player: "lex".into(),
+            })
+        );
+        assert_eq!(
+            state.parse_input("/unmute lex"),
+            Some(ChatCommand::Unmute {
+                player: "lex".into(),
+            })
+        );
     }
 
     #[test]
@@ -638,6 +695,26 @@ mod tests {
         });
         assert!(state.is_open());
         assert_eq!(state.history().len(), 1);
+    }
+
+    #[test]
+    fn muted_players_are_filtered_from_chat_history() {
+        let mut state = ChatState::new();
+        assert!(state.mute("lex"));
+        state.push(ChatEntry {
+            sender: "lex".into(),
+            content: "secret".into(),
+            kind: ChatMessageKind::Player,
+        });
+        state.push(ChatEntry {
+            sender: "system".into(),
+            content: "joined".into(),
+            kind: ChatMessageKind::PlayerJoined,
+        });
+        assert_eq!(state.history().len(), 1);
+        assert_eq!(state.history()[0].sender, "system");
+        assert!(state.unmute("lex"));
+        assert!(!state.is_muted("lex"));
     }
 
     #[test]

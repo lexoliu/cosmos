@@ -36,6 +36,12 @@ fn blueprint_and_chat_state_hold_foundation_data() {
             content: "hello".into(),
         })
     );
+    assert_eq!(
+        chat.parse_input("/mute noisy"),
+        Some(ChatCommand::Mute {
+            player: "noisy".into(),
+        })
+    );
 }
 
 #[test]

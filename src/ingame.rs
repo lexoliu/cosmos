@@ -774,6 +774,30 @@ impl InGameSession {
                     kind: ChatMessageKind::Whisper { target: player },
                 });
             }
+            ChatCommand::Mute { player } => {
+                let changed = self.chat.mute(player.clone());
+                self.chat.push(ChatEntry {
+                    sender: "system".into(),
+                    content: if changed {
+                        format!("Muted {player}")
+                    } else {
+                        format!("{player} is already muted")
+                    },
+                    kind: ChatMessageKind::System,
+                });
+            }
+            ChatCommand::Unmute { player } => {
+                let changed = self.chat.unmute(&player);
+                self.chat.push(ChatEntry {
+                    sender: "system".into(),
+                    content: if changed {
+                        format!("Unmuted {player}")
+                    } else {
+                        format!("{player} was not muted")
+                    },
+                    kind: ChatMessageKind::System,
+                });
+            }
         }
         self.close_chat();
         true
@@ -3293,8 +3317,8 @@ mod tests {
     use smallvec::smallvec;
 
     use super::{
-        DEFAULT_SURVIVAL_VALUE, InGameSession, InteractionProbeResult, InteractionTarget,
-        QUICKBAR_SIZE,
+        ChatMessageKind, DEFAULT_SURVIVAL_VALUE, InGameSession, InteractionProbeResult,
+        InteractionTarget, QUICKBAR_SIZE,
     };
 
     fn registry() -> PlanetRegistry {
@@ -5645,6 +5669,44 @@ mod tests {
             ServerPacket::CreatureDeath(death)
                 if death.creature_id == creature_id && death.pose.position == pos
         )));
+    }
+
+    #[test]
+    fn mute_and_unmute_commands_update_chat_state() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+
+        session.chat_mut().draft_mut().push_str("/mute lex");
+        assert!(session.submit_chat("player-local"));
+        assert!(session.chat().is_muted("lex"));
+        assert!(matches!(
+            session.chat().history().last(),
+            Some(entry)
+                if entry.kind == ChatMessageKind::System && entry.content == "Muted lex"
+        ));
+
+        session.chat_mut().push(crate::interaction::ChatEntry {
+            sender: "lex".into(),
+            content: "hidden".into(),
+            kind: ChatMessageKind::Player,
+        });
+        assert!(session.chat().history().iter().all(|entry| entry.content != "hidden"));
+
+        session.chat_mut().draft_mut().push_str("/unmute lex");
+        assert!(session.submit_chat("player-local"));
+        assert!(!session.chat().is_muted("lex"));
     }
 
     #[test]

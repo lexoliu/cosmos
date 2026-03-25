@@ -1199,6 +1199,7 @@ name = "cosmos-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bitcode",
  "clap",
  "cosmos-audio",
  "cosmos-compiled-assets",
@@ -1211,6 +1212,7 @@ dependencies = [
  "cosmos-simulate",
  "cosmos-storage",
  "cosmos-voxel",
+ "data-encoding",
  "ed25519-dalek",
  "quinn",
  "rand_core 0.6.4",

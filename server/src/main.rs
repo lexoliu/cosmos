@@ -23,7 +23,9 @@ use cosmos_core::creature::{
 };
 use cosmos_core::crop::CropRegistry;
 use cosmos_core::direction::Direction;
-use cosmos_core::identity::{IdentityCode, SignedPlayerIdentity};
+use cosmos_core::identity::{
+    IdentityCode, PUBLIC_KEY_BYTES, SIGNATURE_BYTES, SignedPlayerIdentity,
+};
 use cosmos_core::item::{Inventory, ItemRegistry, ItemStack};
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::recipe::RecipeRegistry;
@@ -59,6 +61,8 @@ use cosmos_storage::{
     PlayerStatsRecord, ScriptDiskPageRecord, ScriptRecord, StorageDatabase, chunk_coord_key,
     world_pos_key,
 };
+use data_encoding::BASE32_NOPAD;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
 use quinn::{RecvStream, SendStream};
 use rand_core::RngCore;
 use rustc_hash::FxHashMap;
@@ -72,6 +76,11 @@ pub const CREATURE_RESPAWN_INTERVAL_TICKS: u64 = 180;
 pub const DIRTY_FLUSH_INTERVAL_TICKS: u64 = 100;
 const STANDARD_ATMOSPHERE_PRESSURE_KPA: f32 = 101.3;
 const THIN_ATMOSPHERE_DENSITY_CUTOFF: f32 = 0.75;
+const INVITE_CODE_PREFIX: &str = "INV";
+const INVITE_ID_BYTES: usize = 8;
+const INVITE_ID_ENCODED_LEN: usize = 13;
+const INVITE_PAYLOAD_BYTES: usize = INVITE_ID_BYTES + 8 + PUBLIC_KEY_BYTES;
+const INVITE_TOKEN_BYTES: usize = INVITE_PAYLOAD_BYTES + SIGNATURE_BYTES;
 
 #[derive(Debug, Parser)]
 struct ServerArgs {
@@ -106,20 +115,151 @@ impl Default for ServerAccessConfig {
 }
 
 impl ServerAccessConfig {
-    fn authorize(&self, identity_code: IdentityCode) -> Result<(), String> {
-        if self.banned.contains(&identity_code) {
-            return Err(format!("identity {identity_code} is banned"));
+    fn is_admin(&self, identity_code: IdentityCode) -> bool {
+        self.admins.contains(&identity_code)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct InviteId([u8; INVITE_ID_BYTES]);
+
+impl InviteId {
+    fn random(rng: &mut impl RngCore) -> Self {
+        let mut bytes = [0_u8; INVITE_ID_BYTES];
+        rng.fill_bytes(&mut bytes);
+        Self(bytes)
+    }
+
+    const fn bytes(self) -> [u8; INVITE_ID_BYTES] {
+        self.0
+    }
+
+    fn encoded_payload(self) -> String {
+        BASE32_NOPAD.encode(&self.0)
+    }
+}
+
+impl std::fmt::Display for InviteId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let payload = self.encoded_payload();
+        write!(f, "{}-{}-{}", &payload[..4], &payload[4..8], &payload[8..],)
+    }
+}
+
+impl FromStr for InviteId {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let compact = value.replace('-', "");
+        if compact.len() != INVITE_ID_ENCODED_LEN {
+            return Err(format!(
+                "invite id payload must be {INVITE_ID_ENCODED_LEN} base32 characters, got {}",
+                compact.len()
+            ));
         }
-        if self.admins.contains(&identity_code) {
-            return Ok(());
+        let bytes = BASE32_NOPAD
+            .decode(compact.as_bytes())
+            .map_err(|_| "invite id contains invalid base32 data".to_owned())?;
+        Ok(Self(bytes.try_into().map_err(|_| {
+            "invite id contains invalid base32 data".to_owned()
+        })?))
+    }
+}
+
+impl Serialize for InviteId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for InviteId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        value.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InvitationTokenPayload {
+    invite_id: InviteId,
+    expires_at_millis: u64,
+    server_public_key: [u8; PUBLIC_KEY_BYTES],
+}
+
+impl InvitationTokenPayload {
+    const fn encode_bytes(self) -> [u8; INVITE_PAYLOAD_BYTES] {
+        let mut bytes = [0_u8; INVITE_PAYLOAD_BYTES];
+        let invite = self.invite_id.bytes();
+        let expires = self.expires_at_millis.to_le_bytes();
+        let mut cursor = 0;
+        while cursor < INVITE_ID_BYTES {
+            bytes[cursor] = invite[cursor];
+            cursor += 1;
         }
-        if self.invite_only && !self.allowed.contains(&identity_code) {
-            return Err(format!("identity {identity_code} is not invited"));
+        let mut expires_index = 0;
+        while expires_index < 8 {
+            bytes[INVITE_ID_BYTES + expires_index] = expires[expires_index];
+            expires_index += 1;
         }
-        if self.whitelist_enabled && !self.allowed.contains(&identity_code) {
-            return Err(format!("identity {identity_code} is not whitelisted"));
+        let mut key_index = 0;
+        while key_index < PUBLIC_KEY_BYTES {
+            bytes[INVITE_ID_BYTES + 8 + key_index] = self.server_public_key[key_index];
+            key_index += 1;
         }
-        Ok(())
+        bytes
+    }
+
+    fn decode_bytes(bytes: [u8; INVITE_PAYLOAD_BYTES]) -> Self {
+        let invite_id = InviteId(
+            bytes[..INVITE_ID_BYTES]
+                .try_into()
+                .expect("invite id payload must match exact byte length"),
+        );
+        let expires_at_millis = u64::from_le_bytes(
+            bytes[INVITE_ID_BYTES..INVITE_ID_BYTES + 8]
+                .try_into()
+                .expect("invite expiry payload must match exact byte length"),
+        );
+        let server_public_key = bytes[INVITE_ID_BYTES + 8..]
+            .try_into()
+            .expect("invite public key payload must match exact byte length");
+        Self {
+            invite_id,
+            expires_at_millis,
+            server_public_key,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ServerInvitationRecord {
+    invite_id: InviteId,
+    issued_for: String,
+    expires_at_millis: u64,
+    remaining_uses: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct ServerFileInvitationConfig {
+    expiry_hours: u64,
+    use_limit: u32,
+    active: Vec<ServerInvitationRecord>,
+}
+
+impl Default for ServerFileInvitationConfig {
+    fn default() -> Self {
+        Self {
+            expiry_hours: 24 * 7,
+            use_limit: 1,
+            active: Vec::new(),
+        }
     }
 }
 
@@ -182,6 +322,8 @@ struct ServerFileConfig {
     world: ServerWorldConfig,
     #[serde(default)]
     performance: ServerFilePerformanceConfig,
+    #[serde(default)]
+    invitations: ServerFileInvitationConfig,
 }
 
 impl Default for ServerFileConfig {
@@ -191,6 +333,7 @@ impl Default for ServerFileConfig {
             access: ServerAccessConfig::default(),
             world: ServerWorldConfig::default(),
             performance: ServerFilePerformanceConfig::default(),
+            invitations: ServerFileInvitationConfig::default(),
         }
     }
 }
@@ -325,6 +468,9 @@ enum AdminCommand {
     },
     Weather {
         weather: ServerWeatherKind,
+    },
+    Invite {
+        issued_for: String,
     },
     Backup,
     WhitelistAdd {
@@ -465,6 +611,7 @@ enum ServerEvent {
     Connected {
         session: SessionId,
         identity: SignedPlayerIdentity,
+        invitation_code: Option<String>,
         outbound: mpsc::UnboundedSender<ServerFrame>,
         transport: quinn::Connection,
     },
@@ -475,6 +622,12 @@ enum ServerEvent {
     Disconnected {
         session: SessionId,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifiedAuth {
+    identity: SignedPlayerIdentity,
+    invitation_code: Option<String>,
 }
 
 impl PacketOutcome {
@@ -546,6 +699,9 @@ impl AdminCommand {
             "weather" => Ok(Self::Weather {
                 weather: ServerWeatherKind::from_str(parse_single_arg(&parts, "/weather <type>")?)?,
             }),
+            "invite" => Ok(Self::Invite {
+                issued_for: parse_single_arg(&parts, "/invite <player>")?.to_owned(),
+            }),
             "backup" => {
                 parse_exact_args(&parts, 1, "/backup")?;
                 Ok(Self::Backup)
@@ -581,12 +737,83 @@ fn parse_exact_args<'a>(
 }
 
 fn load_server_file_config(path: &PathBuf) -> ServerFileConfig {
-    match fs::read_to_string(path) {
+    let config = match fs::read_to_string(path) {
         Ok(content) => toml::from_str(&content)
             .unwrap_or_else(|error| panic!("parse server config {}: {error}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => ServerFileConfig::default(),
         Err(error) => panic!("read server config {}: {error}", path.display()),
+    };
+    assert!(
+        config.invitations.expiry_hours > 0,
+        "server invitation expiry_hours must be positive"
+    );
+    assert!(
+        config.invitations.use_limit > 0,
+        "server invitation use_limit must be positive"
+    );
+    config
+}
+
+fn load_or_create_invite_signing_key(storage_path: &PathBuf) -> SigningKey {
+    let key_path = storage_path
+        .parent()
+        .unwrap_or_else(|| panic!("storage path must have parent: {:?}", storage_path))
+        .join("invite-signing.key");
+    match fs::read(&key_path) {
+        Ok(bytes) => {
+            let key_bytes: [u8; 32] = bytes.try_into().unwrap_or_else(|bytes: Vec<u8>| {
+                panic!(
+                    "invite signing key {} must be exactly 32 bytes, got {}",
+                    key_path.display(),
+                    bytes.len()
+                )
+            });
+            SigningKey::from_bytes(&key_bytes)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = key_path.parent() {
+                fs::create_dir_all(parent).unwrap_or_else(|create_error| {
+                    panic!(
+                        "create invite key directory {}: {create_error}",
+                        parent.display()
+                    )
+                });
+            }
+            let signing_key = SigningKey::generate(&mut rand_core::OsRng);
+            fs::write(&key_path, signing_key.to_bytes()).unwrap_or_else(|write_error| {
+                panic!(
+                    "write invite signing key {}: {write_error}",
+                    key_path.display()
+                )
+            });
+            signing_key
+        }
+        Err(error) => panic!("read invite signing key {}: {error}", key_path.display()),
     }
+}
+
+fn current_unix_millis() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time must not precede unix epoch")
+            .as_millis(),
+    )
+    .expect("unix millis overflowed u64")
+}
+
+fn format_grouped_code(prefix: &str, encoded: &str, chunk_len: usize) -> String {
+    let mut grouped =
+        String::with_capacity(prefix.len() + 1 + encoded.len() + encoded.len() / chunk_len);
+    grouped.push_str(prefix);
+    grouped.push('-');
+    for (index, ch) in encoded.chars().enumerate() {
+        if index > 0 && index % chunk_len == 0 {
+            grouped.push('-');
+        }
+        grouped.push(ch);
+    }
+    grouped
 }
 
 impl WorldActor for ServerCreatureState {
@@ -622,6 +849,7 @@ pub struct Server {
     config: ServerConfig,
     tick: Tick,
     weather: ServerWeatherKind,
+    invite_signing_key: SigningKey,
     storage_path: PathBuf,
     config_path: PathBuf,
     file_config: ServerFileConfig,
@@ -665,6 +893,7 @@ impl Server {
             .unwrap_or_else(|| panic!("storage path must have parent: {:?}", storage_path))
             .join("server.toml");
         let file_config = load_server_file_config(&config_path);
+        let invite_signing_key = load_or_create_invite_signing_key(&storage_path);
         let planets = compiled_assets::planets();
         let materials = compiled_assets::materials();
         let items = compiled_assets::items();
@@ -690,6 +919,7 @@ impl Server {
             config: ServerConfig::from_file(&file_config),
             tick: Tick(0),
             weather: ServerWeatherKind::Clear,
+            invite_signing_key,
             storage_path: storage.path().to_path_buf(),
             config_path,
             file_config,
@@ -775,6 +1005,190 @@ impl Server {
         Ok(())
     }
 
+    fn encode_invitation_code(&self, payload: InvitationTokenPayload) -> String {
+        let payload_bytes = payload.encode_bytes();
+        let signature = self.invite_signing_key.sign(&payload_bytes).to_bytes();
+        let mut bytes = Vec::with_capacity(INVITE_TOKEN_BYTES);
+        bytes.extend_from_slice(&payload_bytes);
+        bytes.extend_from_slice(&signature);
+        format_grouped_code(INVITE_CODE_PREFIX, &BASE32_NOPAD.encode(&bytes), 6)
+    }
+
+    fn decode_invitation_code(
+        &self,
+        invitation_code: &str,
+    ) -> Result<(InvitationTokenPayload, [u8; SIGNATURE_BYTES]), String> {
+        let compact = invitation_code
+            .strip_prefix(&format!("{INVITE_CODE_PREFIX}-"))
+            .ok_or_else(|| format!("invitation code must start with {INVITE_CODE_PREFIX}-"))?
+            .replace('-', "");
+        let decoded = BASE32_NOPAD
+            .decode(compact.as_bytes())
+            .map_err(|_| "invitation code contains invalid base32 data".to_owned())?;
+        let decoded: [u8; INVITE_TOKEN_BYTES] = decoded.try_into().map_err(|bytes: Vec<u8>| {
+            format!(
+                "invitation code must decode to exactly {INVITE_TOKEN_BYTES} bytes, got {}",
+                bytes.len()
+            )
+        })?;
+        let payload = InvitationTokenPayload::decode_bytes(
+            decoded[..INVITE_PAYLOAD_BYTES]
+                .try_into()
+                .expect("invite payload slice must match exact byte length"),
+        );
+        let signature = decoded[INVITE_PAYLOAD_BYTES..]
+            .try_into()
+            .expect("invite signature slice must match exact byte length");
+        Ok((payload, signature))
+    }
+
+    fn prune_expired_invitations(&mut self, now_millis: u64) -> bool {
+        let previous_len = self.file_config.invitations.active.len();
+        self.file_config
+            .invitations
+            .active
+            .retain(|record| record.remaining_uses > 0 && record.expires_at_millis >= now_millis);
+        previous_len != self.file_config.invitations.active.len()
+    }
+
+    fn next_invite_id(&self) -> InviteId {
+        let mut rng = rand_core::OsRng;
+        loop {
+            let candidate = InviteId::random(&mut rng);
+            if self
+                .file_config
+                .invitations
+                .active
+                .iter()
+                .all(|record| record.invite_id != candidate)
+            {
+                return candidate;
+            }
+        }
+    }
+
+    fn command_invite(&mut self, issued_for: &str) -> Result<PacketOutcome, String> {
+        let now_millis = current_unix_millis();
+        let pruned = self.prune_expired_invitations(now_millis);
+        let expires_at_millis = now_millis
+            .checked_add(
+                self.file_config
+                    .invitations
+                    .expiry_hours
+                    .checked_mul(60 * 60 * 1000)
+                    .expect("invitation expiry_hours overflowed millis"),
+            )
+            .expect("invitation expiry timestamp overflowed u64");
+        let invite_id = self.next_invite_id();
+        let payload = InvitationTokenPayload {
+            invite_id,
+            expires_at_millis,
+            server_public_key: self.invite_signing_key.verifying_key().to_bytes(),
+        };
+        let invitation_code = self.encode_invitation_code(payload);
+        self.file_config
+            .invitations
+            .active
+            .push(ServerInvitationRecord {
+                invite_id,
+                issued_for: issued_for.to_owned(),
+                expires_at_millis,
+                remaining_uses: self.file_config.invitations.use_limit,
+            });
+        self.persist_config_file()
+            .map_err(|error| error.to_string())?;
+        if pruned {
+            info!(
+                expired_invites_pruned = true,
+                "issued fresh invitation after pruning expired records"
+            );
+        }
+        Ok(PacketOutcome::from_direct(vec![
+            Self::player_summary_packet(format!("invitation for {issued_for}: {invitation_code}")),
+        ]))
+    }
+
+    fn authorize_identity(
+        &mut self,
+        identity_code: IdentityCode,
+        invitation_code: Option<&str>,
+    ) -> Result<(), String> {
+        if self.config.access.banned.contains(&identity_code) {
+            return Err(format!("identity {identity_code} is banned"));
+        }
+        if self.config.access.is_admin(identity_code) {
+            return Ok(());
+        }
+        if self.config.access.invite_only && !self.config.access.allowed.contains(&identity_code) {
+            let invitation_code = invitation_code
+                .ok_or_else(|| format!("identity {identity_code} is not invited"))?;
+            self.register_invited_identity(identity_code, invitation_code)?;
+        }
+        if self.config.access.whitelist_enabled
+            && !self.config.access.allowed.contains(&identity_code)
+        {
+            return Err(format!("identity {identity_code} is not whitelisted"));
+        }
+        Ok(())
+    }
+
+    fn register_invited_identity(
+        &mut self,
+        identity_code: IdentityCode,
+        invitation_code: &str,
+    ) -> Result<(), String> {
+        let now_millis = current_unix_millis();
+        let pruned = self.prune_expired_invitations(now_millis);
+        let (payload, signature_bytes) = self.decode_invitation_code(invitation_code)?;
+        if payload.server_public_key != self.invite_signing_key.verifying_key().to_bytes() {
+            return Err("invitation is for a different server".to_owned());
+        }
+        let signature = Signature::from_bytes(&signature_bytes);
+        self.invite_signing_key
+            .verifying_key()
+            .verify(&payload.encode_bytes(), &signature)
+            .map_err(|_| "invitation signature verification failed".to_owned())?;
+        if payload.expires_at_millis < now_millis {
+            if pruned {
+                self.persist_config_file()
+                    .map_err(|error| error.to_string())?;
+            }
+            return Err("invitation expired".to_owned());
+        }
+        let invite_index = self
+            .file_config
+            .invitations
+            .active
+            .iter()
+            .position(|record| {
+                record.invite_id == payload.invite_id
+                    && record.expires_at_millis == payload.expires_at_millis
+            })
+            .ok_or_else(|| "invitation is not active".to_owned())?;
+        let remaining_uses = {
+            let record = self
+                .file_config
+                .invitations
+                .active
+                .get_mut(invite_index)
+                .expect("invite record index must exist");
+            assert!(
+                record.remaining_uses > 0,
+                "active invitation {} must have at least one remaining use",
+                record.invite_id
+            );
+            record.remaining_uses -= 1;
+            record.remaining_uses
+        };
+        if remaining_uses == 0 {
+            let _ = self.file_config.invitations.active.remove(invite_index);
+        }
+        self.config.access.allowed.insert(identity_code);
+        self.file_config.access = self.config.access.clone();
+        self.persist_config_file()
+            .map_err(|error| error.to_string())
+    }
+
     #[must_use]
     pub const fn protocol(&self) -> u32 {
         self.config.protocol
@@ -782,13 +1196,16 @@ impl Server {
 
     #[must_use]
     pub fn connect_local(&mut self, session: SessionId, auth: AuthRequest) -> ServerFrame {
-        let packets = match authenticate_connection(
-            &self.config,
+        let packets = match verify_auth_request(
+            self.config.protocol,
             self.config.protocol,
             auth,
             [0; AUTH_CHALLENGE_BYTES],
         ) {
-            Ok(identity) => self.connect(session, identity),
+            Ok(verified) => match self.connect_verified(session, verified) {
+                Ok(packets) => packets,
+                Err(message) => vec![ServerPacket::error(message).into_routed()],
+            },
             Err(message) => vec![ServerPacket::error(message).into_routed()],
         };
         ServerFrame::from_routed_packets(self.tick, packets)
@@ -930,13 +1347,18 @@ impl Server {
                 session,
                 protocol,
                 auth,
-            } => match authenticate_connection(
-                &self.config,
+            } => match verify_auth_request(
+                self.config.protocol,
                 protocol,
                 auth,
                 [0; AUTH_CHALLENGE_BYTES],
             ) {
-                Ok(identity) => PacketOutcome::from_direct(self.connect(session, identity)),
+                Ok(verified) => match self.connect_verified(session, verified) {
+                    Ok(packets) => PacketOutcome::from_direct(packets),
+                    Err(message) => {
+                        PacketOutcome::from_direct(vec![ServerPacket::error(message).into_routed()])
+                    }
+                },
                 Err(message) => {
                     PacketOutcome::from_direct(vec![ServerPacket::error(message).into_routed()])
                 }
@@ -1031,6 +1453,18 @@ impl Server {
             });
         }
         packets
+    }
+
+    fn connect_verified(
+        &mut self,
+        session: SessionId,
+        verified: VerifiedAuth,
+    ) -> Result<Vec<RoutedPacket<ServerPacket>>, String> {
+        self.authorize_identity(
+            verified.identity.code(),
+            verified.invitation_code.as_deref(),
+        )?;
+        Ok(self.connect(session, verified.identity))
     }
 
     fn handle_subscribe(
@@ -1392,6 +1826,7 @@ impl Server {
             }
             AdminCommand::Time { ticks } => self.command_time(ticks),
             AdminCommand::Weather { weather } => self.command_weather(weather),
+            AdminCommand::Invite { issued_for } => self.command_invite(&issued_for),
             AdminCommand::Backup => self.command_backup(),
             AdminCommand::WhitelistAdd { identity_code } => {
                 self.command_whitelist_add(identity_code)
@@ -3380,6 +3815,7 @@ impl Server {
             ServerEvent::Connected {
                 session,
                 identity,
+                invitation_code,
                 outbound,
                 transport,
             } => {
@@ -3395,12 +3831,24 @@ impl Server {
                         .is_none(),
                     "duplicate active session {session:?}"
                 );
-                send_direct_packets(
-                    connections,
+                match self.connect_verified(
                     session,
-                    self.tick,
-                    self.connect(session, identity),
-                );
+                    VerifiedAuth {
+                        identity,
+                        invitation_code,
+                    },
+                ) {
+                    Ok(packets) => send_direct_packets(connections, session, self.tick, packets),
+                    Err(message) => {
+                        send_direct_packets(
+                            connections,
+                            session,
+                            self.tick,
+                            vec![ServerPacket::error(message).into_routed()],
+                        );
+                        dispatch_disconnect_packets(connections, session, self.tick, Vec::new());
+                    }
+                }
             }
             ServerEvent::Packet { session, packet } => match packet {
                 ClientPacket::VoiceFrame { opus_data } => {
@@ -3479,22 +3927,25 @@ fn candidate_directions(origin: WorldPos, target: WorldPos) -> Vec<Direction> {
     directions
 }
 
-fn authenticate_connection(
-    config: &ServerConfig,
+fn verify_auth_request(
+    expected_protocol: u32,
     protocol: u32,
     auth: AuthRequest,
     challenge_nonce: [u8; AUTH_CHALLENGE_BYTES],
-) -> Result<SignedPlayerIdentity, String> {
-    if protocol != config.protocol {
+) -> Result<VerifiedAuth, String> {
+    if protocol != expected_protocol {
         return Err(format!(
             "client protocol {} does not match server protocol {}",
-            protocol, config.protocol
+            protocol, expected_protocol
         ));
     }
     let identity = auth
         .verify(challenge_nonce)
         .map_err(|error| format!("identity verification failed: {error}"))?;
-    config.access.authorize(identity.code()).map(|()| identity)
+    Ok(VerifiedAuth {
+        identity,
+        invitation_code: auth.invitation_code,
+    })
 }
 
 fn player_position_wire(pos: WorldPos) -> cosmos_net::Vec3Wire {
@@ -3564,13 +4015,13 @@ async fn handle_connection(
         ),
     )
     .await?;
-    let (session, identity) = match read_client_packet(&mut recv).await? {
+    let (session, verified) = match read_client_packet(&mut recv).await? {
         Some(ClientPacket::Hello {
             session,
             protocol,
             auth,
-        }) => match authenticate_connection(config, protocol, auth, challenge_nonce) {
-            Ok(identity) => (session, identity),
+        }) => match verify_auth_request(config.protocol, protocol, auth, challenge_nonce) {
+            Ok(verified) => (session, verified),
             Err(message) => {
                 write_server_frame(
                     &mut send,
@@ -3599,7 +4050,8 @@ async fn handle_connection(
     event_tx
         .send(ServerEvent::Connected {
             session,
-            identity,
+            identity: verified.identity,
+            invitation_code: verified.invitation_code,
             outbound: outbound_tx.clone(),
             transport: connection.clone(),
         })
@@ -3813,8 +4265,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        CREATURE_RESPAWN_INTERVAL_TICKS, DisconnectRequest, Server, ServerConfig, ServerPlayerMode,
-        ServerWeatherKind, read_message_bytes, write_message_bytes,
+        CREATURE_RESPAWN_INTERVAL_TICKS, DisconnectRequest, PacketOutcome, Server, ServerConfig,
+        ServerPlayerMode, ServerWeatherKind, read_message_bytes, write_message_bytes,
     };
     use cosmos_audio::VoiceRouting;
     use cosmos_core::coord::{ChunkCoord, WorldPos};
@@ -3843,18 +4295,37 @@ mod tests {
     use tokio::time::{Duration, Instant, timeout};
 
     fn test_auth(session: SessionId, challenge_nonce: [u8; AUTH_CHALLENGE_BYTES]) -> AuthRequest {
+        test_auth_with_invitation(session, challenge_nonce, None)
+    }
+
+    fn test_auth_with_invitation(
+        session: SessionId,
+        challenge_nonce: [u8; AUTH_CHALLENGE_BYTES],
+        invitation_code: Option<String>,
+    ) -> AuthRequest {
         let seed = u8::try_from(session.0).expect("test session id must fit in u8");
         AuthRequest::signed(
             &SigningKey::from_bytes(&[seed; 32]),
             DisplayName::new(format!("player-{}", session.0)).expect("display name"),
             challenge_nonce,
             session.0,
-            None,
+            invitation_code,
         )
     }
 
     fn test_hello(session: SessionId) -> ClientPacket {
         ClientPacket::hello(session, 1, test_auth(session, [0; AUTH_CHALLENGE_BYTES]))
+    }
+
+    fn extract_invitation_code(outcome: &PacketOutcome) -> String {
+        match &outcome.direct[0].packet {
+            ServerPacket::ChatBroadcast { content, .. } => content
+                .split(": ")
+                .nth(1)
+                .expect("invitation message must contain code")
+                .to_owned(),
+            packet => panic!("expected invitation chat packet, got {packet:?}"),
+        }
     }
 
     fn tick_wasm(body: &str) -> Vec<u8> {
@@ -3970,6 +4441,120 @@ mod tests {
             ServerPacket::Welcome { .. }
         ));
         assert_eq!(server.clients.len(), 1);
+    }
+
+    #[test]
+    fn invite_only_accepts_valid_invitation_and_registers_identity() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = ServerConfig::new(1);
+        config.access.invite_only = true;
+        let admin_code = test_auth(SessionId(60), [0; AUTH_CHALLENGE_BYTES])
+            .identity
+            .into_signed()
+            .expect("signed admin identity")
+            .code();
+        let invited_code = test_auth(SessionId(61), [0; AUTH_CHALLENGE_BYTES])
+            .identity
+            .into_signed()
+            .expect("signed invited identity")
+            .code();
+        config.access.admins.insert(admin_code);
+        let mut server = Server::with_config(dir.path().join("server.redb"), config);
+        let _ = server.handle_client_packet(SessionId(60), test_hello(SessionId(60)));
+
+        let blocked = server.handle_client_packet(
+            SessionId(61),
+            ClientPacket::hello(
+                SessionId(61),
+                1,
+                test_auth_with_invitation(SessionId(61), [0; AUTH_CHALLENGE_BYTES], None),
+            ),
+        );
+        assert!(matches!(
+            &blocked[0].packet,
+            ServerPacket::Error { message } if message.contains("not invited")
+        ));
+
+        let invite = server
+            .handle_client_packet_outcome(SessionId(60), ClientPacket::chat("/invite player-61"));
+        let invitation_code = extract_invitation_code(&invite);
+        assert_eq!(server.file_config.invitations.active.len(), 1);
+
+        let joined = server.handle_client_packet(
+            SessionId(61),
+            ClientPacket::hello(
+                SessionId(61),
+                1,
+                test_auth_with_invitation(
+                    SessionId(61),
+                    [0; AUTH_CHALLENGE_BYTES],
+                    Some(invitation_code),
+                ),
+            ),
+        );
+        assert!(
+            matches!(joined[0].packet, ServerPacket::Welcome { .. }),
+            "expected welcome packet, got {:?}",
+            joined[0].packet
+        );
+        assert!(server.config.access.allowed.contains(&invited_code));
+        assert!(server.file_config.invitations.active.is_empty());
+        let config_text =
+            fs::read_to_string(dir.path().join("server.toml")).expect("read persisted config");
+        assert!(config_text.contains(&invited_code.to_string()));
+    }
+
+    #[test]
+    fn invitation_codes_respect_single_use_limit() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = ServerConfig::new(1);
+        config.access.invite_only = true;
+        let admin_code = test_auth(SessionId(62), [0; AUTH_CHALLENGE_BYTES])
+            .identity
+            .into_signed()
+            .expect("signed admin identity")
+            .code();
+        config.access.admins.insert(admin_code);
+        let mut server = Server::with_config(dir.path().join("server.redb"), config);
+        let _ = server.handle_client_packet(SessionId(62), test_hello(SessionId(62)));
+        let invite = server
+            .handle_client_packet_outcome(SessionId(62), ClientPacket::chat("/invite player-63"));
+        let invitation_code = extract_invitation_code(&invite);
+
+        let first_join = server.handle_client_packet(
+            SessionId(63),
+            ClientPacket::hello(
+                SessionId(63),
+                1,
+                test_auth_with_invitation(
+                    SessionId(63),
+                    [0; AUTH_CHALLENGE_BYTES],
+                    Some(invitation_code.clone()),
+                ),
+            ),
+        );
+        assert!(
+            matches!(first_join[0].packet, ServerPacket::Welcome { .. }),
+            "expected welcome packet, got {:?}",
+            first_join[0].packet
+        );
+
+        let second_join = server.handle_client_packet(
+            SessionId(64),
+            ClientPacket::hello(
+                SessionId(64),
+                1,
+                test_auth_with_invitation(
+                    SessionId(64),
+                    [0; AUTH_CHALLENGE_BYTES],
+                    Some(invitation_code),
+                ),
+            ),
+        );
+        assert!(matches!(
+            &second_join[0].packet,
+            ServerPacket::Error { message } if message.contains("not active")
+        ));
     }
 
     #[test]

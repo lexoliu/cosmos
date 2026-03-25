@@ -69,6 +69,11 @@ kind = "Component"
 max_stack = 16
 
 [[item]]
+name = "signal_probe"
+kind = "Component"
+max_stack = 1
+
+[[item]]
 name = "cryo_compute_chip"
 kind = "Component"
 max_stack = 16

@@ -2,12 +2,13 @@ use cosmos::actors::{BodyPartState, PlayerBodyParts};
 use cosmos::camera::CameraState;
 use cosmos::game_mode::GameMode;
 use cosmos::i18n::{Language, Localizer};
-use cosmos::ingame::{InGameSession, SurvivalMeter, SurvivalStats};
+use cosmos::ingame::{
+    InGameSession, InteractionProbeResult, InteractionTarget, SurvivalMeter, SurvivalStats,
+};
 use cosmos::interaction::{
     AchievementMenuViewModel, Blueprint, BlueprintVoxel, BodySilhouetteViewModel, BuildBrush,
     ChatCommand, ChatState, DebugOverlayViewModel, MachinePanelViewModel, MirrorPlane,
-    SurvivalHudViewModel,
-    WarningOverlayKind, WarningOverlayViewModel,
+    SurvivalHudViewModel, WarningOverlayKind, WarningOverlayViewModel,
 };
 use cosmos::settings::GameplaySettings;
 use cosmos_compiled_assets as compiled_assets;
@@ -276,6 +277,70 @@ fn machine_panel_view_model_reports_live_machine_state() {
     assert_eq!(panel.status_value, "Working");
     assert_eq!(panel.input_label, "Input");
     assert_eq!(panel.output_label, "Output");
+}
+
+#[test]
+fn signal_probe_hud_surfaces_target_machine_diagnostics() {
+    let mut session = session_for_hud();
+    let localizer = Localizer::load(Language::English);
+    let camera = CameraState::from_spawn(session.player_position());
+    let furnace_material = session
+        .materials()
+        .id_of("furnace")
+        .expect("furnace material");
+    let machine_pos = WorldPos {
+        x: session.player_position().x,
+        y: session.player_position().y + 2,
+        z: session.player_position().z,
+    };
+    let _ = session.world_mut().set_voxel_lazy(
+        machine_pos,
+        cosmos_core::voxel::Voxel {
+            material: furnace_material,
+            temperature: 293,
+            ..cosmos_core::voxel::Voxel::VACUUM
+        },
+    );
+    assert!(session.open_machine_panel(machine_pos));
+    session.select_slot(8);
+    assert_eq!(session.selected_item_name(), "signal_probe");
+    session.apply_probe(InteractionProbeResult {
+        hit: Some(InteractionTarget {
+            hit: machine_pos,
+            place: WorldPos {
+                x: machine_pos.x,
+                y: machine_pos.y + 1,
+                z: machine_pos.z,
+            },
+            face: Direction::PosY,
+            material: furnace_material,
+        }),
+    });
+
+    let hud = SurvivalHudViewModel::from_session(
+        &mut session,
+        Some(camera),
+        Vec::new(),
+        &localizer,
+        GameplaySettings::default(),
+    );
+
+    let diagnostics = hud
+        .target_diagnostics
+        .expect("signal probe should expose diagnostics");
+    assert_eq!(
+        diagnostics.title,
+        format!(
+            "Signal Probe ({}, {}, {})",
+            machine_pos.x, machine_pos.y, machine_pos.z
+        )
+    );
+    assert!(
+        diagnostics
+            .lines
+            .iter()
+            .any(|line| line.contains("Machine: Working | Progress 0% | Power 100%"))
+    );
 }
 
 fn session_for_hud() -> InGameSession {

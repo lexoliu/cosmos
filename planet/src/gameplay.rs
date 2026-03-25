@@ -120,7 +120,12 @@ pub fn starter_inventory(
         );
         assert!(leftover.is_none(), "starter inventory overflowed");
     }
-    for item_name in ["stone_pickaxe", "processor_block", "silicon_control_chip"] {
+    for item_name in [
+        "stone_pickaxe",
+        "processor_block",
+        "silicon_control_chip",
+        "signal_probe",
+    ] {
         let (item, def) = items
             .get_by_name(item_name)
             .unwrap_or_else(|| panic!("missing starter item {item_name}"));

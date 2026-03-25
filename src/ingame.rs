@@ -20,8 +20,8 @@ use cosmos_core::voxel::MaterialId;
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
 use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
 use cosmos_industry::{
-    AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState, MachineStatus,
-    MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
+    AgricultureConfig, ChunkAgriData, LogisticsKind, LogisticsState, MachineRegistry, MachineState,
+    MachineStatus, MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
     machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
 };
 use cosmos_net::{ScriptId, ServerPacket};
@@ -282,6 +282,42 @@ pub struct MachinePanelSnapshot {
     pub can_extract_output: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetSignalSnapshot {
+    pub channel: u8,
+    pub strength: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetMachineDiagnosticsSnapshot {
+    pub status: MachineStatus,
+    pub recipe_name: String,
+    pub progress_percent: u8,
+    pub power_percent: u8,
+    pub temperature_kelvin: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetLogisticsDiagnosticsSnapshot {
+    pub kind_name: &'static str,
+    pub direction: Option<Direction>,
+    pub speed_tenths: Option<u16>,
+    pub filter_name: Option<String>,
+    pub capacity: Option<u16>,
+    pub stored_items: Option<u16>,
+    pub powered: bool,
+    pub fluid_only: Option<bool>,
+    pub rate_tenths: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetDiagnosticsSnapshot {
+    pub pos: WorldPos,
+    pub signal: Option<TargetSignalSnapshot>,
+    pub machine: Option<TargetMachineDiagnosticsSnapshot>,
+    pub logistics: Option<TargetLogisticsDiagnosticsSnapshot>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DebugOverlaySnapshot {
     pub player_position: WorldPos,
@@ -456,6 +492,18 @@ impl InGameSession {
     }
 
     #[must_use]
+    fn signal_probe_selected(&self) -> bool {
+        self.selected_item().is_some_and(|stack| {
+            stack.item
+                == self
+                    .items
+                    .get_by_name("signal_probe")
+                    .expect("items.toml must define signal_probe")
+                    .0
+        })
+    }
+
+    #[must_use]
     pub fn selected_item_stack_count(&self) -> u16 {
         self.selected_item().map(|stack| stack.count).unwrap_or(0)
     }
@@ -571,6 +619,93 @@ impl InGameSession {
                 ) || machine.state.input_buffer.len() < usize::from(machine_def.max_input_slots)
             }),
             can_extract_output: !machine.state.output_buffer.is_empty(),
+        })
+    }
+
+    #[must_use]
+    pub fn target_diagnostics_snapshot(&self) -> Option<TargetDiagnosticsSnapshot> {
+        if !self.signal_probe_selected() {
+            return None;
+        }
+        let target = self.target?;
+        let signal = self
+            .signal_state
+            .voxels
+            .get(&target.hit)
+            .map(|signal| TargetSignalSnapshot {
+                channel: signal.channel,
+                strength: signal.strength,
+            });
+        let machine =
+            self.machine_blocks
+                .get(&target.hit)
+                .map(|machine| TargetMachineDiagnosticsSnapshot {
+                    status: machine.state.status(),
+                    recipe_name: machine
+                        .state
+                        .recipe_name(&self.recipes)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    progress_percent: (machine.state.progress_fraction(&self.recipes) * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u8,
+                    power_percent: (power_satisfaction_milli(machine.state.powered) / 10) as u8,
+                    temperature_kelvin: machine.state.temperature,
+                });
+        let logistics = self.logistics_blocks.get(&target.hit).map(|logistics| {
+            TargetLogisticsDiagnosticsSnapshot {
+                kind_name: match &logistics.kind {
+                    LogisticsKind::Belt { .. } => "belt",
+                    LogisticsKind::Sorter { .. } => "sorter",
+                    LogisticsKind::Container { .. } => "container",
+                    LogisticsKind::Pipe { .. } => "pipe",
+                    LogisticsKind::Pump { .. } => "pump",
+                    LogisticsKind::Hopper => "hopper",
+                },
+                direction: match &logistics.kind {
+                    LogisticsKind::Belt { direction, .. } => Some(*direction),
+                    _ => None,
+                },
+                speed_tenths: match &logistics.kind {
+                    LogisticsKind::Belt { speed, .. } => {
+                        Some((speed * 10.0).round().clamp(0.0, u16::MAX as f32) as u16)
+                    }
+                    _ => None,
+                },
+                filter_name: match &logistics.kind {
+                    LogisticsKind::Sorter { filter } => filter.map(|material| {
+                        self.materials
+                            .name_of(material)
+                            .unwrap_or_else(|| panic!("missing material name for {material}"))
+                            .to_owned()
+                    }),
+                    _ => None,
+                },
+                capacity: logistics.container_capacity(),
+                stored_items: logistics
+                    .container_items()
+                    .map(|items| items.iter().map(|stack| stack.count).sum()),
+                powered: logistics.powered,
+                fluid_only: match &logistics.kind {
+                    LogisticsKind::Pipe { fluid_only } => Some(*fluid_only),
+                    _ => None,
+                },
+                rate_tenths: match &logistics.kind {
+                    LogisticsKind::Pump { rate } => {
+                        Some((rate * 10.0).round().clamp(0.0, u16::MAX as f32) as u16)
+                    }
+                    _ => None,
+                },
+            }
+        });
+        if signal.is_none() && machine.is_none() && logistics.is_none() {
+            return None;
+        }
+        Some(TargetDiagnosticsSnapshot {
+            pos: target.hit,
+            signal,
+            machine,
+            logistics,
         })
     }
 
@@ -3685,8 +3820,8 @@ mod tests {
     use cosmos_core::recipe::RecipeRegistry;
     use cosmos_core::script::{ComputeChip, ScriptLanguage};
     use cosmos_industry::{
-        ChunkAgriData, CropState, LogisticsKind, LogisticsState, MachineRegistry, MechanicalKind,
-        MechanicalState, SoilState,
+        ChunkAgriData, CropState, LogisticsKind, LogisticsState, MachineRegistry, MachineStatus,
+        MechanicalKind, MechanicalState, SignalVoxelState, SoilState,
     };
     use cosmos_net::ServerPacket;
     use cosmos_physics::KeplerOrbit;
@@ -4114,6 +4249,193 @@ mod tests {
         );
         session.apply_probe(InteractionProbeResult { hit: None });
         assert!(session.target().is_none());
+    }
+
+    #[test]
+    fn signal_probe_reports_signal_snapshot_for_target() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let item_registry = items();
+        let probe_item = item_id(&item_registry, "signal_probe");
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            item_registry,
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let probe_slot = session
+            .inventory
+            .slots()
+            .iter()
+            .position(|slot| slot.stack.map(|stack| stack.item) == Some(probe_item))
+            .expect("signal probe slot");
+        session.quickbar[8] = probe_slot;
+        session.select_slot(8);
+        let target_pos = offset(session.player_position(), 0, 2, 0);
+        let _ = session.world_mut().set_voxel_lazy(
+            target_pos,
+            cosmos_core::voxel::Voxel {
+                material: active_planet.surface_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        session.signal_state.voxels.insert(
+            target_pos,
+            SignalVoxelState {
+                channel: 3,
+                strength: 12,
+            },
+        );
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: target_pos,
+                place: offset(target_pos, 0, 1, 0),
+                face: Direction::PosY,
+                material: active_planet.surface_material,
+            }),
+        });
+
+        let diagnostics = session
+            .target_diagnostics_snapshot()
+            .expect("signal probe diagnostics");
+        let signal = diagnostics.signal.expect("signal snapshot");
+        assert_eq!(signal.channel, 3);
+        assert_eq!(signal.strength, 12);
+    }
+
+    #[test]
+    fn signal_probe_reports_machine_snapshot_for_target() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let item_registry = items();
+        let probe_item = item_id(&item_registry, "signal_probe");
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            item_registry,
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let probe_slot = session
+            .inventory
+            .slots()
+            .iter()
+            .position(|slot| slot.stack.map(|stack| stack.item) == Some(probe_item))
+            .expect("signal probe slot");
+        session.quickbar[8] = probe_slot;
+        session.select_slot(8);
+        let furnace_material = session
+            .materials
+            .id_of("furnace")
+            .expect("furnace material");
+        let machine_pos = offset(session.player_position(), 0, 2, 0);
+        let _ = session.world_mut().set_voxel_lazy(
+            machine_pos,
+            cosmos_core::voxel::Voxel {
+                material: furnace_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        session.machine_blocks.insert(
+            machine_pos,
+            session.default_machine_state(machine_pos, furnace_material),
+        );
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: machine_pos,
+                place: offset(machine_pos, 0, 1, 0),
+                face: Direction::PosY,
+                material: furnace_material,
+            }),
+        });
+
+        let diagnostics = session
+            .target_diagnostics_snapshot()
+            .expect("machine diagnostics");
+        let machine = diagnostics.machine.expect("machine snapshot");
+        assert_eq!(machine.status, MachineStatus::Working);
+        assert_eq!(machine.progress_percent, 0);
+        assert_eq!(machine.power_percent, 100);
+    }
+
+    #[test]
+    fn signal_probe_reports_logistics_snapshot_for_target() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let item_registry = items();
+        let probe_item = item_id(&item_registry, "signal_probe");
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            item_registry,
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let probe_slot = session
+            .inventory
+            .slots()
+            .iter()
+            .position(|slot| slot.stack.map(|stack| stack.item) == Some(probe_item))
+            .expect("signal probe slot");
+        session.quickbar[8] = probe_slot;
+        session.select_slot(8);
+        let target_pos = offset(session.player_position(), 0, 2, 0);
+        let ore_item = item_id(&session.items, "iron_ore_block");
+        let _ = session.world_mut().set_voxel_lazy(
+            target_pos,
+            cosmos_core::voxel::Voxel {
+                material: active_planet.surface_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        session.logistics_blocks.insert(
+            target_pos,
+            LogisticsState {
+                kind: LogisticsKind::Container { capacity: 12 },
+                items: smallvec![ItemStack {
+                    item: ore_item,
+                    count: 4,
+                    durability: None,
+                }],
+                powered: true,
+            },
+        );
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: target_pos,
+                place: offset(target_pos, 0, 1, 0),
+                face: Direction::PosY,
+                material: active_planet.surface_material,
+            }),
+        });
+
+        let diagnostics = session
+            .target_diagnostics_snapshot()
+            .expect("logistics diagnostics");
+        let logistics = diagnostics.logistics.expect("logistics snapshot");
+        assert_eq!(logistics.kind_name, "container");
+        assert_eq!(logistics.capacity, Some(12));
+        assert_eq!(logistics.stored_items, Some(4));
+        assert!(logistics.powered);
     }
 
     #[test]

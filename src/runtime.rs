@@ -1312,6 +1312,20 @@ fn draw_screen_ui(
                     ui.label(crosshair);
                 });
 
+            if let Some(target_diagnostics) = &hud.target_diagnostics {
+                egui::Area::new("target_diagnostics".into())
+                    .anchor(Align2::CENTER_CENTER, [0.0, 64.0])
+                    .show(ctx, |ui| {
+                        egui::Frame::window(ui.style()).show(ui, |ui| {
+                            ui.set_min_width(260.0);
+                            ui.label(RichText::new(&target_diagnostics.title).strong());
+                            for line in &target_diagnostics.lines {
+                                ui.small(line);
+                            }
+                        });
+                    });
+            }
+
             egui::TopBottomPanel::top("hud_top")
                 .exact_height(64.0)
                 .show(ctx, |ui| {

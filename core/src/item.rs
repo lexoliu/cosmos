@@ -550,7 +550,10 @@ mod tests {
         );
 
         assert_eq!(inventory.spend_hotbar_durability(0, 1), Some(3));
-        assert_eq!(inventory.slots()[0].stack.expect("tool stack").durability, Some(3));
+        assert_eq!(
+            inventory.slots()[0].stack.expect("tool stack").durability,
+            Some(3)
+        );
         assert_eq!(inventory.spend_hotbar_durability(0, 3), Some(0));
         assert!(inventory.slots()[0].stack.is_none());
     }

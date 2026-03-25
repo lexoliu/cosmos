@@ -494,6 +494,12 @@ pub struct MachinePanelViewModel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetDiagnosticsViewModel {
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurvivalHudViewModel {
     pub compass: CompassViewModel,
     pub body_silhouette: BodySilhouetteViewModel,
@@ -512,6 +518,7 @@ pub struct SurvivalHudViewModel {
     pub selected_item_name: String,
     pub quickbar: Vec<QuickbarSlotViewModel>,
     pub target: TargetViewModel,
+    pub target_diagnostics: Option<TargetDiagnosticsViewModel>,
     pub next_hint_label: String,
     pub next_hint: Option<String>,
     pub coordinates: Option<String>,
@@ -750,6 +757,105 @@ impl MachinePanelViewModel {
     }
 }
 
+impl TargetDiagnosticsViewModel {
+    #[must_use]
+    pub fn from_session(session: &InGameSession, strings: &HudStrings) -> Option<Self> {
+        let snapshot = session.target_diagnostics_snapshot()?;
+        let mut lines = Vec::new();
+        if let Some(signal) = snapshot.signal {
+            lines.push(format!(
+                "{}: {} {} | {} {}/15",
+                strings.probe_signal,
+                strings.probe_channel,
+                signal.channel,
+                strings.probe_strength,
+                signal.strength
+            ));
+        }
+        if let Some(machine) = snapshot.machine {
+            lines.push(format!(
+                "{}: {} | {} {}% | {} {}%",
+                strings.probe_machine,
+                machine_status_label(machine.status, strings),
+                strings.machine_progress,
+                machine.progress_percent,
+                strings.machine_power,
+                machine.power_percent,
+            ));
+            lines.push(format!(
+                "{}: {} | {}: {}K",
+                strings.machine_recipe,
+                if machine.recipe_name.is_empty() {
+                    strings.machine_no_recipe.as_str()
+                } else {
+                    machine.recipe_name.as_str()
+                },
+                strings.machine_temperature,
+                machine.temperature_kelvin,
+            ));
+        }
+        if let Some(logistics) = snapshot.logistics {
+            lines.push(format!(
+                "{}: {} {} | {} {}",
+                strings.probe_logistics,
+                strings.probe_kind,
+                logistics_kind_label(&logistics, strings),
+                strings.probe_powered,
+                bool_label(logistics.powered, &strings.probe_on, &strings.probe_off),
+            ));
+            if let Some(direction) = logistics.direction {
+                lines.push(format!(
+                    "{}: {}",
+                    strings.probe_direction,
+                    direction_label(direction),
+                ));
+            }
+            if let Some(speed_tenths) = logistics.speed_tenths {
+                lines.push(format!(
+                    "{}: {}.{}",
+                    strings.probe_speed,
+                    speed_tenths / 10,
+                    speed_tenths % 10,
+                ));
+            }
+            if let Some(filter_name) = logistics.filter_name {
+                lines.push(format!("{}: {}", strings.probe_filter, filter_name));
+            }
+            if let Some(capacity) = logistics.capacity {
+                let stored = logistics.stored_items.unwrap_or(0);
+                lines.push(format!(
+                    "{}: {}/{}",
+                    strings.probe_capacity, stored, capacity
+                ));
+            } else if let Some(stored) = logistics.stored_items {
+                lines.push(format!("{}: {}", strings.probe_stored, stored));
+            }
+            if let Some(fluid_only) = logistics.fluid_only {
+                lines.push(format!(
+                    "{}: {}",
+                    strings.probe_fluid_only,
+                    bool_label(fluid_only, &strings.probe_yes, &strings.probe_no),
+                ));
+            }
+            if let Some(rate_tenths) = logistics.rate_tenths {
+                lines.push(format!(
+                    "{}: {}.{}",
+                    strings.probe_speed,
+                    rate_tenths / 10,
+                    rate_tenths % 10,
+                ));
+            }
+        }
+        Some(Self {
+            title: format!(
+                "{} ({}, {}, {})",
+                strings.probe_title, snapshot.pos.x, snapshot.pos.y, snapshot.pos.z
+            ),
+            lines,
+        })
+    }
+}
+
 impl SurvivalHudViewModel {
     #[must_use]
     pub fn from_session(
@@ -826,6 +932,7 @@ impl SurvivalHudViewModel {
             selected_item_name,
             quickbar,
             target: TargetViewModel::from_target(session.target(), session, hud),
+            target_diagnostics: TargetDiagnosticsViewModel::from_session(session, hud),
             next_hint_label: hud.next_hint.clone(),
             next_hint: next_hint_for_session(session, localizer, gameplay),
             coordinates,
@@ -893,6 +1000,36 @@ fn machine_buffer_entry_view_model(
         name: entry.name,
         count: entry.count,
         durability_percent: entry.durability_percent,
+    }
+}
+
+fn logistics_kind_label<'a>(
+    logistics: &crate::ingame::TargetLogisticsDiagnosticsSnapshot,
+    strings: &'a HudStrings,
+) -> &'a str {
+    match logistics.kind_name {
+        "belt" => &strings.probe_belt,
+        "sorter" => &strings.probe_sorter,
+        "container" => &strings.probe_container,
+        "pipe" => &strings.probe_pipe,
+        "pump" => &strings.probe_pump,
+        "hopper" => &strings.probe_hopper,
+        unexpected => panic!("unexpected logistics kind {unexpected}"),
+    }
+}
+
+fn bool_label<'a>(value: bool, enabled: &'a str, disabled: &'a str) -> &'a str {
+    if value { enabled } else { disabled }
+}
+
+fn direction_label(direction: Direction) -> &'static str {
+    match direction {
+        Direction::PosX => "+X",
+        Direction::NegX => "-X",
+        Direction::PosY => "+Y",
+        Direction::NegY => "-Y",
+        Direction::PosZ => "+Z",
+        Direction::NegZ => "-Z",
     }
 }
 

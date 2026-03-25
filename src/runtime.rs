@@ -1754,6 +1754,7 @@ fn draw_screen_ui(
                             "{}: {}",
                             hud_strings.blueprint_active, active_value
                         ));
+                        let system_strings = &localizer.strings().system;
                         ui.horizontal(|ui| {
                             ui.label(&hud_strings.blueprint_name);
                             ui.add(
@@ -1800,14 +1801,14 @@ fn draw_screen_ui(
                                 match save::save_blueprint(&blueprint_name, &blueprint) {
                                     Ok(_) => {
                                         session.push_system_message(format!(
-                                            "Saved blueprint {}",
-                                            blueprint_name
+                                            "{} {}",
+                                            system_strings.blueprint_saved, blueprint_name
                                         ));
                                     }
                                     Err(error) => {
                                         session.push_system_message(format!(
-                                            "Failed to save blueprint {}: {error}",
-                                            blueprint_name
+                                            "{} {}: {error}",
+                                            system_strings.blueprint_save_failed, blueprint_name
                                         ));
                                     }
                                 }
@@ -1824,14 +1825,14 @@ fn draw_screen_ui(
                                         let voxel_count = blueprint.voxels.len();
                                         session.set_active_blueprint(blueprint);
                                         session.push_system_message(format!(
-                                            "Loaded blueprint {} ({voxel_count} voxels)",
-                                            blueprint_name
+                                            "{} {} ({voxel_count} voxels)",
+                                            system_strings.blueprint_loaded, blueprint_name
                                         ));
                                     }
                                     Err(error) => {
                                         session.push_system_message(format!(
-                                            "Failed to load blueprint {}: {error}",
-                                            blueprint_name
+                                            "{} {}: {error}",
+                                            system_strings.blueprint_load_failed, blueprint_name
                                         ));
                                     }
                                 }
@@ -1855,13 +1856,15 @@ fn draw_screen_ui(
                                     {
                                         Ok(exported_path) => {
                                             session.push_system_message(format!(
-                                                "Exported blueprint to {}",
+                                                "{} {}",
+                                                system_strings.blueprint_exported,
                                                 exported_path.display()
                                             ));
                                         }
                                         Err(error) => {
                                             session.push_system_message(format!(
-                                                "Failed to export blueprint {}: {error}",
+                                                "{} {}: {error}",
+                                                system_strings.blueprint_export_failed,
                                                 blueprint_name
                                             ));
                                         }
@@ -1878,13 +1881,15 @@ fn draw_screen_ui(
                                             *session.blueprint_name_mut() = imported.name;
                                             session.set_active_blueprint(imported.blueprint);
                                             session.push_system_message(format!(
-                                                "Imported blueprint from {}",
+                                                "{} {}",
+                                                system_strings.blueprint_imported,
                                                 path.display()
                                             ));
                                         }
                                         Err(error) => {
                                             session.push_system_message(format!(
-                                                "Failed to import blueprint {}: {error}",
+                                                "{} {}: {error}",
+                                                system_strings.blueprint_import_failed,
                                                 path.display()
                                             ));
                                         }
@@ -1899,10 +1904,10 @@ fn draw_screen_ui(
                                 .clicked()
                             {
                                 if session.stamp_active_blueprint() {
-                                    session.push_system_message("Stamped active blueprint");
+                                    session.push_system_message(&system_strings.blueprint_stamped);
                                 } else {
                                     session.push_system_message(
-                                        "Blueprint stamp requires a valid target and materials",
+                                        &system_strings.blueprint_stamp_failed,
                                     );
                                 }
                             }
@@ -1998,7 +2003,8 @@ fn draw_screen_ui(
 
             if let Some(editor) = session.script_editor().cloned() {
                 let mut selected_language = editor.language;
-                egui::Window::new(format!("Processor {:?}", editor.pos))
+                let script_strings = &localizer.strings().script_editor;
+                egui::Window::new(format!("{} {:?}", script_strings.title, editor.pos))
                     .default_width(520.0)
                     .default_height(420.0)
                     .show(ctx, |ui| {
@@ -2006,43 +2012,59 @@ fn draw_screen_ui(
                             .script_editor_powered()
                             .expect("processor editor window requires live power state");
                         ui.label(format!(
-                            "runtime: {} | chip: {} | power: {} | running: {} | fuel/tick: {} | memory: {} KB",
+                            "{}: {} | {}: {} | {}: {} | {}: {} | {}: {} | {}: {} KB",
+                            script_strings.runtime,
                             editor.language.as_str(),
+                            script_strings.chip,
                             editor.chip.as_str(),
-                            if powered { "on" } else { "off" },
+                            script_strings.power,
+                            if powered {
+                                &script_strings.on
+                            } else {
+                                &script_strings.off
+                            },
+                            script_strings.running,
                             editor.running,
+                            script_strings.fuel_per_tick,
                             editor.chip.quota().fuel_per_tick,
+                            script_strings.memory,
                             editor.chip.quota().max_memory_bytes / 1024,
                         ));
                         ui.horizontal(|ui| {
-                            ui.label("Target");
-                            ui.radio_value(&mut selected_language, ScriptLanguage::Python, "Python");
-                            ui.radio_value(&mut selected_language, ScriptLanguage::Wasm, "Wasm");
+                            ui.label(&script_strings.target);
+                            ui.radio_value(
+                                &mut selected_language,
+                                ScriptLanguage::Python,
+                                &script_strings.python,
+                            );
+                            ui.radio_value(
+                                &mut selected_language,
+                                ScriptLanguage::Wasm,
+                                &script_strings.wasm,
+                            );
                         });
                         match selected_language {
                             ScriptLanguage::Python => {
-                                ui.small("RustPython runs the source directly for interactive iteration.");
+                                ui.small(&script_strings.python_help);
                             }
                             ScriptLanguage::Wasm => {
-                                ui.small(
-                                    "Wasm mode saves compiled processor component bytes; the editor buffer is only an authoring input.",
-                                );
+                                ui.small(&script_strings.wasm_help);
                             }
                         }
                         ui.horizontal(|ui| {
-                            if ui.button("Save").clicked() {
+                            if ui.button(&script_strings.save).clicked() {
                                 let _ = session.save_script_editor();
                             }
-                            if ui.button("Run").clicked() {
+                            if ui.button(&script_strings.run).clicked() {
                                 let _ = session.start_script_editor();
                             }
-                            if ui.button("Stop").clicked() {
+                            if ui.button(&script_strings.stop).clicked() {
                                 let _ = session.stop_script_editor();
                             }
-                            if ui.button("Reset").clicked() {
+                            if ui.button(&script_strings.reset).clicked() {
                                 let _ = session.reset_script_editor();
                             }
-                            if ui.button("Close").clicked() {
+                            if ui.button(&script_strings.close).clicked() {
                                 session.close_script_editor();
                             }
                         });
@@ -2063,7 +2085,7 @@ fn draw_screen_ui(
                                     .desired_width(f32::INFINITY),
                             );
                             ui.separator();
-                            ui.label("Terminal");
+                            ui.label(&script_strings.terminal);
                             egui::ScrollArea::vertical()
                                 .max_height(160.0)
                                 .show(ui, |ui| {

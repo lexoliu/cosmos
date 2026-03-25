@@ -230,6 +230,44 @@ pub struct HintStrings {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct ScriptEditorStrings {
+    pub title: String,
+    pub runtime: String,
+    pub chip: String,
+    pub power: String,
+    pub running: String,
+    pub fuel_per_tick: String,
+    pub memory: String,
+    pub on: String,
+    pub off: String,
+    pub target: String,
+    pub python: String,
+    pub wasm: String,
+    pub python_help: String,
+    pub wasm_help: String,
+    pub save: String,
+    pub run: String,
+    pub stop: String,
+    pub reset: String,
+    pub close: String,
+    pub terminal: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SystemStrings {
+    pub blueprint_saved: String,
+    pub blueprint_save_failed: String,
+    pub blueprint_loaded: String,
+    pub blueprint_load_failed: String,
+    pub blueprint_exported: String,
+    pub blueprint_export_failed: String,
+    pub blueprint_imported: String,
+    pub blueprint_import_failed: String,
+    pub blueprint_stamped: String,
+    pub blueprint_stamp_failed: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct Strings {
     pub menu: MenuStrings,
     pub game_mode: GameModeStrings,
@@ -237,6 +275,8 @@ pub struct Strings {
     pub settings: SettingsStrings,
     pub hud: HudStrings,
     pub hints: HintStrings,
+    pub script_editor: ScriptEditorStrings,
+    pub system: SystemStrings,
 }
 
 #[derive(Debug, Clone)]

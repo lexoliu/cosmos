@@ -61,6 +61,20 @@ fn language_bundles_load() {
     assert_eq!(zh.strings().settings.coordinates_visible, "显示坐标");
     assert_eq!(zh.strings().settings.accessibility, "辅助功能");
     assert_eq!(ja.strings().settings.back, "戻る");
+    assert_eq!(en.strings().script_editor.title, "Processor");
+    assert_eq!(ja.strings().script_editor.save, "保存");
+    assert_eq!(zh.strings().script_editor.terminal, "终端");
+    assert_eq!(ko.strings().script_editor.power, "전력");
+    assert_eq!(en.strings().system.blueprint_saved, "Saved blueprint");
+    assert_eq!(
+        ja.strings().system.blueprint_import_failed,
+        "ブループリントのインポートに失敗"
+    );
+    assert_eq!(zh.strings().system.blueprint_stamped, "已放置当前蓝图");
+    assert_eq!(
+        ko.strings().system.blueprint_stamp_failed,
+        "청사진 배치에는 유효한 대상과 재료가 필요합니다"
+    );
 }
 
 #[test]

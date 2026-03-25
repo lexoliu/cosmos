@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -351,9 +352,12 @@ impl Default for ServerWorldConfig {
 pub struct ServerConfig {
     protocol: u32,
     prewarm_radius: i32,
+    max_players: NonZeroU32,
+    tick_rate_hz: NonZeroU32,
     script_budget: GlobalScriptBudget,
     voice_routing: VoiceRouting,
     default_player_mode: ServerPlayerMode,
+    pvp_enabled: bool,
     access: ServerAccessConfig,
     world: ServerWorldConfig,
 }
@@ -365,11 +369,14 @@ impl ServerConfig {
         Self {
             protocol: Self::CURRENT_PROTOCOL,
             prewarm_radius,
+            max_players: NonZeroU32::new(32).expect("default max players must be non-zero"),
+            tick_rate_hz: NonZeroU32::new(20).expect("default tick rate must be non-zero"),
             script_budget: GlobalScriptBudget {
                 fuel_ceiling_per_tick: 1_000_000,
             },
             voice_routing: VoiceRouting::default(),
             default_player_mode: ServerPlayerMode::Survival,
+            pvp_enabled: true,
             access: ServerAccessConfig::default(),
             world: ServerWorldConfig::default(),
         }
@@ -379,10 +386,23 @@ impl ServerConfig {
         let prewarm_radius = i32::try_from(file_config.server.view_distance)
             .expect("server view distance overflowed i32");
         let mut config = Self::new(prewarm_radius);
+        config.max_players = NonZeroU32::new(file_config.server.max_players)
+            .expect("server max_players must be positive");
+        config.tick_rate_hz = NonZeroU32::new(file_config.server.tick_rate)
+            .expect("server tick_rate must be positive");
         config.default_player_mode = file_config.server.game_mode;
+        config.pvp_enabled = file_config.server.pvp;
         config.access = file_config.access.clone();
         config.world = file_config.world.clone();
         config
+    }
+
+    fn tick_interval(&self) -> Duration {
+        Duration::from_nanos(1_000_000_000 / u64::from(self.tick_rate_hz.get()))
+    }
+
+    fn tick_millis(&self) -> u64 {
+        1_000u64.div_ceil(u64::from(self.tick_rate_hz.get()))
     }
 }
 
@@ -969,6 +989,9 @@ impl Server {
         server.config = config;
         server.file_config.access = server.config.access.clone();
         server.file_config.world = server.config.world.clone();
+        server.file_config.server.max_players = server.config.max_players.get();
+        server.file_config.server.tick_rate = server.config.tick_rate_hz.get();
+        server.file_config.server.pvp = server.config.pvp_enabled;
         server.file_config.server.game_mode = server.config.default_player_mode;
         server.file_config.server.view_distance =
             u32::try_from(server.config.prewarm_radius).expect("prewarm radius overflowed u32");
@@ -1464,7 +1487,22 @@ impl Server {
             verified.identity.code(),
             verified.invitation_code.as_deref(),
         )?;
+        let connected_players = self.connected_player_count();
+        let max_players = usize::try_from(self.config.max_players.get())
+            .expect("server max_players overflowed usize");
+        if connected_players >= max_players {
+            return Err(format!(
+                "server is full ({connected_players}/{max_players})"
+            ));
+        }
         Ok(self.connect(session, verified.identity))
+    }
+
+    fn connected_player_count(&self) -> usize {
+        self.players
+            .iter()
+            .filter(|player| player.connected)
+            .count()
     }
 
     fn handle_subscribe(
@@ -1770,11 +1808,12 @@ impl Server {
             return self.handle_admin_chat_command(session, &content);
         }
         let sender = self.player_for_session(session).display_name.clone();
+        let timestamp_millis = self.tick.0 * self.config.tick_millis();
         self.storage
             .append_chat(
-                self.tick.0 * SERVER_TICK_MILLIS,
+                timestamp_millis,
                 &cosmos_storage::ChatRecord {
-                    timestamp_millis: self.tick.0 * SERVER_TICK_MILLIS,
+                    timestamp_millis,
                     sender: sender.clone(),
                     content: content.clone(),
                 },
@@ -3718,7 +3757,7 @@ impl Server {
             accept_connections(accept_endpoint, event_tx, connection_config).await;
         });
         let mut connections: FxHashMap<SessionId, RuntimeConnection> = FxHashMap::default();
-        let mut interval = tokio::time::interval(Duration::from_millis(SERVER_TICK_MILLIS));
+        let mut interval = tokio::time::interval(self.config.tick_interval());
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             if let Some(shutdown_rx) = shutdown.as_mut() {
@@ -3784,7 +3823,7 @@ impl Server {
     }
 
     pub async fn run(&mut self, max_ticks: Option<u64>) {
-        let mut interval = tokio::time::interval(Duration::from_millis(SERVER_TICK_MILLIS));
+        let mut interval = tokio::time::interval(self.config.tick_interval());
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
@@ -4261,6 +4300,7 @@ async fn main() {
 mod tests {
     use std::fs;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::num::NonZeroU32;
 
     use tempfile::tempdir;
 
@@ -4441,6 +4481,23 @@ mod tests {
             ServerPacket::Welcome { .. }
         ));
         assert_eq!(server.clients.len(), 1);
+    }
+
+    #[test]
+    fn max_players_limit_rejects_extra_connection() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = ServerConfig::new(1);
+        config.max_players = NonZeroU32::new(1).expect("max players");
+        let mut server = Server::with_config(dir.path().join("server.redb"), config);
+
+        let first = server.handle_client_packet(SessionId(70), test_hello(SessionId(70)));
+        assert!(matches!(first[0].packet, ServerPacket::Welcome { .. }));
+
+        let second = server.handle_client_packet(SessionId(71), test_hello(SessionId(71)));
+        assert!(matches!(
+            &second[0].packet,
+            ServerPacket::Error { message } if message.contains("server is full")
+        ));
     }
 
     #[test]
@@ -4772,7 +4829,7 @@ mod tests {
         fs::write(
             dir.path().join("server.toml"),
             format!(
-                "[server]\nview_distance = 6\ngame_mode = \"creative\"\n\n[access]\nwhitelist_enabled = true\nadmins = [\"{admin_code}\"]\n\n[world]\nbackup_count = 2\n"
+                "[server]\nmax_players = 7\ntick_rate = 40\nview_distance = 6\npvp = false\ngame_mode = \"creative\"\n\n[access]\nwhitelist_enabled = true\nadmins = [\"{admin_code}\"]\n\n[world]\nbackup_count = 2\n"
             ),
         )
         .expect("write server config");
@@ -4780,10 +4837,14 @@ mod tests {
         let server = Server::new(storage_path);
 
         assert_eq!(server.config.prewarm_radius, 6);
+        assert_eq!(server.config.max_players.get(), 7);
+        assert_eq!(server.config.tick_rate_hz.get(), 40);
+        assert_eq!(server.config.tick_interval(), Duration::from_millis(25));
         assert_eq!(
             server.config.default_player_mode,
             ServerPlayerMode::Creative
         );
+        assert!(!server.config.pvp_enabled);
         assert!(server.config.access.whitelist_enabled);
         assert!(server.config.access.admins.contains(&admin_code));
         assert_eq!(server.config.world.backup_count, 2);

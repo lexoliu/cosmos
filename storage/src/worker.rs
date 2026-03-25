@@ -7,12 +7,15 @@ use tokio::sync::mpsc;
 
 use crate::facade::{DirtyChunk, StorageCommand};
 use crate::record::{
-    CHUNK_KEY_LEN, ChatRecord, CreatureRecord, PlayerRecord, ScriptRecord, WORLD_POS_KEY_LEN,
+    CHUNK_KEY_LEN, ChatRecord, CreatureRecord, MachineRecord, PlayerRecord, ScriptRecord,
+    WORLD_POS_KEY_LEN,
 };
 
 const CHUNK_TABLE: TableDefinition<[u8; CHUNK_KEY_LEN], &[u8]> = TableDefinition::new("chunk");
 const SCRIPT_TABLE: TableDefinition<[u8; WORLD_POS_KEY_LEN], &[u8]> =
     TableDefinition::new("script");
+const MACHINE_TABLE: TableDefinition<[u8; WORLD_POS_KEY_LEN], &[u8]> =
+    TableDefinition::new("machine");
 const CHAT_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("chat");
 const CREATURE_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("creature");
 const PLAYER_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("player");
@@ -58,6 +61,9 @@ impl StorageDatabase {
             let _ = write
                 .open_table(SCRIPT_TABLE)
                 .context("open script table")?;
+            let _ = write
+                .open_table(MACHINE_TABLE)
+                .context("open machine table")?;
             let _ = write.open_table(CHAT_TABLE).context("open chat table")?;
             let _ = write
                 .open_table(CREATURE_TABLE)
@@ -144,6 +150,39 @@ impl StorageDatabase {
             }
         }
         write.commit().context("commit script batch")?;
+        Ok(())
+    }
+
+    pub fn replace_machines(&self, machines: &[MachineRecord]) -> anyhow::Result<()> {
+        let write = self.db.begin_write().context("begin machine batch write")?;
+        {
+            let mut table = write
+                .open_table(MACHINE_TABLE)
+                .context("open machine table for batch write")?;
+            let mut existing = Vec::new();
+            for entry in table.iter().context("iterate machine table")? {
+                let (key, _) = entry.context("read machine entry")?;
+                existing.push(key.value());
+            }
+            for key in existing {
+                if machines
+                    .iter()
+                    .any(|record| crate::record::world_pos_key(record.pos) == key)
+                {
+                    continue;
+                }
+                table.remove(key).context("remove stale machine record")?;
+            }
+            for record in machines {
+                table
+                    .insert(
+                        crate::record::world_pos_key(record.pos),
+                        bitcode::encode(record).as_slice(),
+                    )
+                    .context("insert machine record")?;
+            }
+        }
+        write.commit().context("commit machine batch")?;
         Ok(())
     }
 
@@ -282,6 +321,21 @@ impl StorageDatabase {
         Ok(scripts)
     }
 
+    pub fn load_machines(&self) -> anyhow::Result<Vec<MachineRecord>> {
+        let read = self.db.begin_read().context("begin machine read")?;
+        let table = read
+            .open_table(MACHINE_TABLE)
+            .context("open machine table for read")?;
+        let mut machines = Vec::new();
+        for entry in table.iter().context("iterate machine table")? {
+            let (_, value) = entry.context("read machine entry")?;
+            machines.push(
+                bitcode::decode::<MachineRecord>(value.value()).context("decode machine record")?,
+            );
+        }
+        Ok(machines)
+    }
+
     pub fn load_chat_history(&self, limit: usize) -> anyhow::Result<Vec<ChatRecord>> {
         let read = self.db.begin_read().context("begin chat read")?;
         let table = read
@@ -414,14 +468,15 @@ impl StorageWorker {
 #[cfg(test)]
 mod tests {
     use cosmos_core::coord::WorldPos;
+    use cosmos_core::item::ItemStack;
     use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram, WasmComponent};
     use tempfile::tempdir;
     use tokio::sync::mpsc;
 
     use crate::facade::StorageCommand;
     use crate::record::{
-        ChatRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord, PlayerAchievementRecord,
-        PlayerRecord, PlayerStatsRecord, ScriptRecord, chunk_coord_key,
+        ChatRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord,
+        PlayerAchievementRecord, PlayerRecord, PlayerStatsRecord, ScriptRecord, chunk_coord_key,
     };
     use crate::worker::{StorageBatchPolicy, StorageDatabase, StorageWorker};
 
@@ -451,6 +506,27 @@ mod tests {
             }),
             compiled_cache: None,
             running: true,
+        }
+    }
+
+    fn make_machine_record() -> MachineRecord {
+        MachineRecord {
+            pos: WorldPos { x: 3, y: -2, z: 9 },
+            material: 6,
+            recipe: Some(1),
+            progress: 99,
+            input_buffer: vec![ItemStack {
+                item: 8,
+                count: 1,
+                durability: None,
+            }],
+            output_buffer: vec![ItemStack {
+                item: 3,
+                count: 2,
+                durability: None,
+            }],
+            powered: true,
+            temperature: 901,
         }
     }
 
@@ -624,5 +700,17 @@ mod tests {
             .expect("stored player");
 
         assert_eq!(loaded, record);
+    }
+
+    #[test]
+    fn database_round_trips_machine_records() {
+        let dir = tempdir().expect("tempdir");
+        let db = StorageDatabase::open(dir.path().join("storage.redb")).expect("open db");
+        let machines = vec![make_machine_record()];
+
+        db.replace_machines(&machines).expect("write machines");
+        let loaded = db.load_machines().expect("load machines");
+
+        assert_eq!(loaded, machines);
     }
 }

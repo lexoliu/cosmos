@@ -38,8 +38,8 @@ use cosmos_script::{
     SignalSampleKey,
 };
 use cosmos_storage::{
-    ChunkRecord, CreatureNeedsRecord, CreatureRecord, PlayerRecord, PlayerStatsRecord,
-    ScriptRecord, StorageDatabase, chunk_coord_key, world_pos_key,
+    ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerRecord,
+    PlayerStatsRecord, ScriptRecord, StorageDatabase, chunk_coord_key, world_pos_key,
 };
 use quinn::{RecvStream, SendStream};
 use rustc_hash::FxHashMap;
@@ -890,6 +890,28 @@ impl Server {
             .expect("persist creature snapshot");
     }
 
+    fn snapshot_machine_records(&self) -> Vec<MachineRecord> {
+        self.machine_blocks
+            .iter()
+            .map(|(pos, machine)| MachineRecord {
+                pos: *pos,
+                material: machine.material,
+                recipe: machine.state.recipe,
+                progress: machine.state.progress,
+                input_buffer: machine.state.input_buffer.iter().copied().collect(),
+                output_buffer: machine.state.output_buffer.iter().copied().collect(),
+                powered: machine.state.powered,
+                temperature: machine.state.temperature,
+            })
+            .collect()
+    }
+
+    fn persist_machines(&self) {
+        self.storage
+            .replace_machines(&self.snapshot_machine_records())
+            .expect("persist machine snapshot");
+    }
+
     fn persist_player(&self, player: PlayerId) {
         let state = self
             .players
@@ -1100,6 +1122,28 @@ impl Server {
 
     fn restore_machine_blocks(&mut self) {
         self.machine_blocks.clear();
+        for record in self.storage.load_machines().expect("load machine snapshot") {
+            let world_material = self.world.get_voxel_lazy(record.pos).material;
+            assert_eq!(
+                world_material, record.material,
+                "persisted machine at {:?} expected material {} but found {}",
+                record.pos, record.material, world_material
+            );
+            self.machine_blocks.insert(
+                record.pos,
+                ServerMachineState {
+                    material: record.material,
+                    state: MachineState {
+                        recipe: record.recipe,
+                        progress: record.progress,
+                        input_buffer: record.input_buffer.into_iter().collect(),
+                        output_buffer: record.output_buffer.into_iter().collect(),
+                        powered: record.powered,
+                        temperature: record.temperature,
+                    },
+                },
+            );
+        }
         for (coord, chunk) in self.world.voxels().iter_chunks() {
             for (index, material) in chunk.material.iter().copied().enumerate() {
                 if self.machines.get_by_material(material).is_none() {
@@ -1107,8 +1151,10 @@ impl Server {
                 }
                 let local = cosmos_core::coord::LocalPos::from_index(index);
                 let pos = coord.to_world_pos(local);
-                self.machine_blocks
-                    .insert(pos, self.default_machine_state(material));
+                if !self.machine_blocks.contains_key(&pos) {
+                    self.machine_blocks
+                        .insert(pos, self.default_machine_state(material));
+                }
             }
         }
     }
@@ -1849,6 +1895,7 @@ impl Server {
         }
         if self.tick.0 % DIRTY_FLUSH_INTERVAL_TICKS == 0 {
             self.persist_dirty_chunks();
+            self.persist_machines();
             self.persist_creatures();
             self.persist_players();
         }
@@ -3066,6 +3113,67 @@ mod tests {
                     if *pos == processor_pos && text == "iron_ingot"
             )
         }));
+    }
+
+    #[test]
+    fn machine_recipe_state_restores_after_server_restart() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("server.redb");
+        let mut server = Server::with_config(&path, ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(25), ClientPacket::hello(SessionId(25), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let furnace_material = server.materials.id_of("furnace").expect("furnace material");
+        let machine_pos = WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let _ = server.world.set_voxel_lazy(
+            machine_pos,
+            Voxel {
+                material: furnace_material,
+                temperature: 293,
+                ..Voxel::VACUUM
+            },
+        );
+        let mut machine = server.default_machine_state(furnace_material);
+        machine.state.set_recipe(None);
+        server.machine_blocks.insert(machine_pos, machine);
+        let source = "def tick():\n    machine.set_recipe(1, 0, 0, 'iron_ingot')\n";
+        let _ = server.handle_client_packet(
+            SessionId(25),
+            ClientPacket::ScriptSave {
+                id: ScriptId(62),
+                pos: processor_pos,
+                editor_buffer: source.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source.into(),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(25),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+        let _ = server.tick_n(1);
+        server.persist_dirty_chunks();
+        server.persist_machines();
+        drop(server);
+
+        let server = Server::with_config(&path, ServerConfig::new(1));
+        let machine = server
+            .machine_blocks
+            .get(&machine_pos)
+            .expect("restored machine block state");
+        assert_eq!(
+            machine.state.recipe_name(&server.recipes),
+            Some("iron_ingot")
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@ use cosmos_core::achievement::AchievementId;
 use cosmos_core::actor::{ActorPose, ActorProfile};
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::creature::BodyVariation;
-use cosmos_core::item::Inventory;
+use cosmos_core::item::{Inventory, ItemStack};
 use cosmos_core::script::{ComputeChip, ScriptProgram};
 use cosmos_core::voxel::MaterialId;
 
@@ -56,6 +56,18 @@ pub struct ScriptRecord {
     pub program: ScriptProgram,
     pub compiled_cache: Option<Vec<u8>>,
     pub running: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub struct MachineRecord {
+    pub pos: WorldPos,
+    pub material: MaterialId,
+    pub recipe: Option<u16>,
+    pub progress: u32,
+    pub input_buffer: Vec<ItemStack>,
+    pub output_buffer: Vec<ItemStack>,
+    pub powered: bool,
+    pub temperature: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -120,11 +132,11 @@ pub struct ScriptKey {
 mod tests {
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::direction::Direction;
-    use cosmos_core::item::Inventory;
+    use cosmos_core::item::{Inventory, ItemStack};
     use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram, WasmComponent};
 
     use super::{
-        CHUNK_KEY_LEN, ChatRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord,
+        CHUNK_KEY_LEN, ChatRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord,
         PlayerAchievementRecord, PlayerRecord, PlayerStatsRecord, ScriptKey, ScriptRecord,
         WORLD_POS_KEY_LEN, chunk_coord_key, world_pos_from_key, world_pos_key,
     };
@@ -164,6 +176,24 @@ mod tests {
             timestamp_millis: 42,
             sender: "lexoliu".to_owned(),
             content: "hello".to_owned(),
+        };
+        let machine = MachineRecord {
+            pos: WorldPos { x: 2, y: 3, z: 4 },
+            material: 6,
+            recipe: Some(1),
+            progress: 77,
+            input_buffer: vec![ItemStack {
+                item: 8,
+                count: 2,
+                durability: None,
+            }],
+            output_buffer: vec![ItemStack {
+                item: 3,
+                count: 1,
+                durability: None,
+            }],
+            powered: true,
+            temperature: 912,
         };
         let creature = CreatureRecord {
             id: 9,
@@ -229,6 +259,7 @@ mod tests {
         let chunk_bytes = bitcode::encode(&chunk);
         let script_bytes = bitcode::encode(&script);
         let chat_bytes = bitcode::encode(&chat);
+        let machine_bytes = bitcode::encode(&machine);
         let creature_bytes = bitcode::encode(&creature);
         let player_bytes = bitcode::encode(&player);
         let key_bytes = bitcode::encode(&key);
@@ -244,6 +275,10 @@ mod tests {
         assert_eq!(
             bitcode::decode::<ChatRecord>(&chat_bytes).expect("decode chat"),
             chat
+        );
+        assert_eq!(
+            bitcode::decode::<MachineRecord>(&machine_bytes).expect("decode machine"),
+            machine
         );
         assert_eq!(
             bitcode::decode::<CreatureRecord>(&creature_bytes).expect("decode creature"),

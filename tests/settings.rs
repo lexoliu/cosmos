@@ -14,6 +14,7 @@ fn settings_persist_language_quality_audio_and_bindings() {
         graphics_quality: GraphicsQuality::High,
         render_scale: RenderScale::new(0.75),
         vsync_enabled: false,
+        fps_cap: Some(120),
         ..AppSettings::default()
     };
     settings.audio.master = 0.55;
@@ -41,5 +42,6 @@ fn settings_persist_language_quality_audio_and_bindings() {
     assert!(source.contains("graphics_quality = \"High\""));
     assert!(source.contains("render_scale = 0.75"));
     assert!(source.contains("vsync_enabled = false"));
+    assert!(source.contains("fps_cap = 120"));
     assert!(source.contains("camera_fov_degrees = 72.0"));
 }

@@ -392,6 +392,7 @@ pub struct AppSettings {
     pub graphics_quality: GraphicsQuality,
     pub render_scale: RenderScale,
     pub vsync_enabled: bool,
+    pub fps_cap: Option<u16>,
     pub audio: AudioLevels,
     pub controls: InputBindings,
     pub gamepad: GamepadBindings,
@@ -407,6 +408,7 @@ impl Default for AppSettings {
             graphics_quality: GraphicsQuality::default(),
             render_scale: RenderScale::full(),
             vsync_enabled: true,
+            fps_cap: None,
             audio: AudioLevels::default(),
             controls: InputBindings::default(),
             gamepad: GamepadBindings::default(),
@@ -443,6 +445,12 @@ impl AppSettings {
     }
 
     pub fn validate(&self) {
+        if let Some(fps_cap) = self.fps_cap {
+            assert!(
+                (30..=240).contains(&fps_cap),
+                "fps cap {fps_cap} is outside 30..=240"
+            );
+        }
         self.audio.validate();
         self.look.validate();
         self.gameplay.validate();
@@ -525,6 +533,7 @@ mod tests {
             graphics_quality: GraphicsQuality::High,
             render_scale: RenderScale::new(0.75),
             vsync_enabled: false,
+            fps_cap: Some(120),
             look: LookSettings {
                 mouse_sensitivity: 1.75,
                 invert_y: true,
@@ -580,6 +589,16 @@ mod tests {
                 camera_fov_degrees: 45.0,
                 ..GameplaySettings::default()
             },
+            ..AppSettings::default()
+        };
+        let result = std::panic::catch_unwind(|| settings.validate());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn fps_cap_rejects_out_of_range_values() {
+        let settings = AppSettings {
+            fps_cap: Some(241),
             ..AppSettings::default()
         };
         let result = std::panic::catch_unwind(|| settings.validate());

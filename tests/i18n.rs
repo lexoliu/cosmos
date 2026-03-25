@@ -28,6 +28,8 @@ fn language_bundles_load() {
     assert_eq!(en.strings().settings.quality_standard, "Standard");
     assert_eq!(en.strings().settings.render_scale, "Render Scale");
     assert_eq!(en.strings().settings.vsync, "VSync");
+    assert_eq!(en.strings().settings.fps_cap, "FPS Cap");
+    assert_eq!(en.strings().settings.uncapped, "Uncapped");
     assert_eq!(zh.strings().settings.master_volume, "主音量");
     assert_eq!(en.strings().settings.camera_fov, "Field of View");
     assert_eq!(

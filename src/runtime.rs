@@ -3,6 +3,7 @@ use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
 use image::codecs::jpeg::JpegEncoder;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -44,6 +45,10 @@ struct SaveThumbnailTexture {
     texture: TextureHandle,
 }
 
+fn fps_cap_interval(fps_cap: Option<u16>) -> Option<Duration> {
+    fps_cap.map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps)))
+}
+
 pub struct ClientRuntime {
     app: CosmosApp,
     gilrs: Gilrs,
@@ -58,6 +63,7 @@ pub struct ClientRuntime {
     save_thumbnail: Option<SaveThumbnailTexture>,
     frame_index: u32,
     scene_uploaded: bool,
+    next_redraw_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +104,7 @@ impl ClientRuntime {
             save_thumbnail: None,
             frame_index: 0,
             scene_uploaded: false,
+            next_redraw_at: None,
         }
     }
 
@@ -463,6 +470,25 @@ impl ClientRuntime {
         self.app
             .localizer
             .language_label(self.app.localizer.language())
+    }
+
+    fn frame_interval(&self) -> Option<Duration> {
+        fps_cap_interval(self.app.settings.fps_cap)
+    }
+
+    fn schedule_next_redraw(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        if let Some(frame_interval) = self.frame_interval() {
+            let next_redraw_at = Instant::now() + frame_interval;
+            self.next_redraw_at = Some(next_redraw_at);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next_redraw_at));
+            return;
+        }
+        self.next_redraw_at = None;
+        event_loop.set_control_flow(ControlFlow::Poll);
+        window.request_redraw();
     }
 
     fn reset_scene_upload(&mut self) {
@@ -1427,6 +1453,22 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
                 draft.render_scale = RenderScale::new(render_scale);
             }
             ui.checkbox(&mut draft.vsync_enabled, &settings.vsync);
+            let mut uncapped = draft.fps_cap.is_none();
+            ui.checkbox(&mut uncapped, &settings.uncapped);
+            let mut fps_cap = draft.fps_cap.unwrap_or(60);
+            let changed = ui
+                .add_enabled(
+                    !uncapped,
+                    egui::Slider::new(&mut fps_cap, 30..=240)
+                        .text(&settings.fps_cap)
+                        .suffix(" FPS"),
+                )
+                .changed();
+            if uncapped {
+                draft.fps_cap = None;
+            } else if changed || draft.fps_cap.is_none() {
+                draft.fps_cap = Some(fps_cap);
+            }
             ui.add_space(12.0);
             ui.heading(&settings.audio);
             ui.add(
@@ -1720,11 +1762,46 @@ impl ApplicationHandler for ClientRuntime {
             }
             WindowEvent::RedrawRequested => {
                 self.render_frame(event_loop);
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.schedule_next_redraw(event_loop);
             }
             _ => {}
         }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        let Some(next_redraw_at) = self.next_redraw_at else {
+            return;
+        };
+        if Instant::now() < next_redraw_at {
+            return;
+        }
+        self.next_redraw_at = None;
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::fps_cap_interval;
+
+    #[test]
+    fn fps_cap_interval_is_none_when_uncapped() {
+        assert_eq!(fps_cap_interval(None), None);
+    }
+
+    #[test]
+    fn fps_cap_interval_matches_requested_rate() {
+        assert_eq!(
+            fps_cap_interval(Some(60)),
+            Some(Duration::from_secs_f64(1.0 / 60.0))
+        );
+        assert_eq!(
+            fps_cap_interval(Some(120)),
+            Some(Duration::from_secs_f64(1.0 / 120.0))
+        );
     }
 }

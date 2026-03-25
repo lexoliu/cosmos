@@ -73,6 +73,8 @@ pub struct SettingsStrings {
     pub quality: String,
     pub render_scale: String,
     pub vsync: String,
+    pub fps_cap: String,
+    pub uncapped: String,
     pub quality_standard: String,
     pub quality_high: String,
     pub audio: String,

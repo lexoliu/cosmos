@@ -490,6 +490,7 @@ mod tests {
                 component_bytes: b"wasm".to_vec(),
             }),
             compiled_cache: None,
+            disk_pages: Vec::new(),
             running: false,
         }
     }
@@ -505,6 +506,7 @@ mod tests {
                 source_text: source.into(),
             }),
             compiled_cache: None,
+            disk_pages: Vec::new(),
             running: true,
         }
     }

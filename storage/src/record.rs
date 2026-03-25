@@ -48,6 +48,12 @@ pub struct ChunkRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub struct ScriptDiskPageRecord {
+    pub addr: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ScriptRecord {
     pub id: u64,
     pub pos: WorldPos,
@@ -55,6 +61,7 @@ pub struct ScriptRecord {
     pub editor_buffer: Vec<u8>,
     pub program: ScriptProgram,
     pub compiled_cache: Option<Vec<u8>>,
+    pub disk_pages: Vec<ScriptDiskPageRecord>,
     pub running: bool,
 }
 
@@ -151,6 +158,7 @@ mod tests {
                 source_text: source.into(),
             }),
             compiled_cache: None,
+            disk_pages: Vec::new(),
             running: false,
         }
     }
@@ -170,6 +178,7 @@ mod tests {
                 component_bytes: vec![0, 97, 115, 109],
             }),
             compiled_cache: Some(vec![1, 2, 3]),
+            disk_pages: Vec::new(),
             running: true,
         };
         let chat = ChatRecord {

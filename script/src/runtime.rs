@@ -1,4 +1,6 @@
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,11 +11,19 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
 use bitcode::{Decode, Encode};
 use rustc_hash::FxHashMap;
+use rustpython_ast::{Ranged, fold::Fold};
+use rustpython_compiler::codegen::compile::compile_top as compile_python_ast;
+use rustpython_compiler::{
+    CodeObject as PythonCodeObject, CompileOpts as PythonCompileOpts, LinearLocator,
+    Mode as PythonCompileMode,
+};
+use rustpython_parser::Mode as PythonParseMode;
+use rustpython_parser::{ast as pyast, parse as parse_python_module, source_code::SourceRange};
 use rustpython_vm::builtins::PyBaseExceptionRef;
+use rustpython_vm::protocol::{PyIter, PyIterReturn};
 use rustpython_vm::scope::Scope as PythonScope;
 use rustpython_vm::{
-    Interpreter as PythonInterpreter, PyObjectRef, VirtualMachine as PythonVm,
-    compiler::Mode as PythonMode,
+    Interpreter as PythonInterpreter, PyObjectRef, TryFromObject, VirtualMachine as PythonVm,
 };
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Engine, Store};
@@ -42,6 +52,7 @@ mod processor_component {
 
 pub const SCRIPT_SENSOR_RANGE: i16 = 16;
 pub const SCRIPT_ACTION_RANGE: i16 = 8;
+const PYTHON_BLOCKING_HOST_SOURCE: &str = include_str!("../python/blocking_host.py");
 
 #[derive(Debug, Encode, Decode)]
 struct WasmCompiledCacheRecord {
@@ -150,6 +161,17 @@ pub enum ScriptEffect {
     SetThrusterPower {
         power: f32,
     },
+    RadioSend {
+        channel: u8,
+        data: Vec<u8>,
+    },
+    RadioConsume {
+        channel: u8,
+    },
+    DiskWrite {
+        addr: u64,
+        data: Vec<u8>,
+    },
     ContainerInsert {
         offset: CellOffset,
         material: MaterialId,
@@ -227,6 +249,17 @@ pub struct OrbitTransferSample {
     pub transfer_time_seconds: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BlockingRequestState {
+    RadioRecv {
+        channel: u8,
+    },
+    DiskRead {
+        addr: u64,
+        requested_tick: u64,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScriptTickContext {
     pub tick: u64,
@@ -251,6 +284,8 @@ pub struct ScriptTickContext {
     pub power_supply_milliwatts: FxHashMap<CellOffset, i32>,
     pub power_demand_milliwatts: FxHashMap<CellOffset, i32>,
     pub power_satisfaction_milli: FxHashMap<CellOffset, u16>,
+    pub radio_messages: FxHashMap<u8, VecDeque<Vec<u8>>>,
+    pub disk_pages: FxHashMap<u64, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -270,6 +305,7 @@ pub struct ScriptTrap {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptTickResult {
     Output(ScriptTickOutput),
+    Pending(ScriptTickOutput),
     Trap(ScriptTrap),
 }
 
@@ -299,6 +335,10 @@ struct HostBridgeState {
     power_supply_milliwatts: FxHashMap<CellOffset, i32>,
     power_demand_milliwatts: FxHashMap<CellOffset, i32>,
     power_satisfaction_milli: FxHashMap<CellOffset, u16>,
+    radio_messages: FxHashMap<u8, VecDeque<Vec<u8>>>,
+    disk_pages: FxHashMap<u64, Vec<u8>>,
+    next_request_id: u64,
+    blocking_requests: FxHashMap<u64, BlockingRequestState>,
     effects: Vec<ScriptEffect>,
 }
 
@@ -330,6 +370,10 @@ impl HostBridgeState {
             power_supply_milliwatts: FxHashMap::default(),
             power_demand_milliwatts: FxHashMap::default(),
             power_satisfaction_milli: FxHashMap::default(),
+            radio_messages: FxHashMap::default(),
+            disk_pages: FxHashMap::default(),
+            next_request_id: 1,
+            blocking_requests: FxHashMap::default(),
             effects: Vec::new(),
         }
     }
@@ -357,6 +401,8 @@ impl HostBridgeState {
         self.power_supply_milliwatts = context.power_supply_milliwatts.clone();
         self.power_demand_milliwatts = context.power_demand_milliwatts.clone();
         self.power_satisfaction_milli = context.power_satisfaction_milli.clone();
+        self.radio_messages = context.radio_messages.clone();
+        self.disk_pages = context.disk_pages.clone();
         self.effects.clear();
     }
 
@@ -557,6 +603,106 @@ impl HostBridgeState {
         Ok(sample
             .orbit
             .circularize_delta_v(sample.mu, sample.current_radius))
+    }
+
+    fn radio_send(&mut self, channel: u8, data: Vec<u8>) {
+        self.effects.push(ScriptEffect::RadioSend { channel, data });
+    }
+
+    fn radio_recv_now(&mut self, channel: u8) -> anyhow::Result<Vec<u8>> {
+        let queue = self
+            .radio_messages
+            .get_mut(&channel)
+            .ok_or_else(|| anyhow!("radio.recv channel {channel} has no queued messages"))?;
+        let data = queue
+            .pop_front()
+            .ok_or_else(|| anyhow!("radio.recv channel {channel} has no queued messages"))?;
+        self.effects.push(ScriptEffect::RadioConsume { channel });
+        Ok(data)
+    }
+
+    fn disk_read_now(&self, addr: u64) -> Vec<u8> {
+        self.disk_pages.get(&addr).cloned().unwrap_or_default()
+    }
+
+    fn disk_write(&mut self, addr: u64, data: Vec<u8>) {
+        self.disk_pages.insert(addr, data.clone());
+        self.effects.push(ScriptEffect::DiskWrite { addr, data });
+    }
+
+    fn begin_radio_recv(&mut self, channel: u8) -> u64 {
+        let request_id = self.next_request_id;
+        self.next_request_id = self
+            .next_request_id
+            .checked_add(1)
+            .expect("blocking request id overflowed");
+        let replaced = self
+            .blocking_requests
+            .insert(request_id, BlockingRequestState::RadioRecv { channel });
+        assert!(
+            replaced.is_none(),
+            "blocking request id must not be reused while active"
+        );
+        request_id
+    }
+
+    fn begin_disk_read(&mut self, addr: u64) -> u64 {
+        let request_id = self.next_request_id;
+        self.next_request_id = self
+            .next_request_id
+            .checked_add(1)
+            .expect("blocking request id overflowed");
+        let replaced = self.blocking_requests.insert(
+            request_id,
+            BlockingRequestState::DiskRead {
+                addr,
+                requested_tick: self.tick,
+            },
+        );
+        assert!(
+            replaced.is_none(),
+            "blocking request id must not be reused while active"
+        );
+        request_id
+    }
+
+    fn poll_blocking_request(&mut self, request_id: u64) -> anyhow::Result<Option<Vec<u8>>> {
+        let request = self
+            .blocking_requests
+            .get(&request_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("blocking request {request_id} is missing"))?;
+        match request {
+            BlockingRequestState::RadioRecv { channel } => {
+                let Some(queue) = self.radio_messages.get_mut(&channel) else {
+                    return Ok(None);
+                };
+                let Some(data) = queue.pop_front() else {
+                    return Ok(None);
+                };
+                let removed = self.blocking_requests.remove(&request_id);
+                assert!(
+                    removed.is_some(),
+                    "blocking radio request must exist when resolved"
+                );
+                self.effects.push(ScriptEffect::RadioConsume { channel });
+                Ok(Some(data))
+            }
+            BlockingRequestState::DiskRead {
+                addr,
+                requested_tick,
+            } => {
+                if self.tick == requested_tick {
+                    return Ok(None);
+                }
+                let removed = self.blocking_requests.remove(&request_id);
+                assert!(
+                    removed.is_some(),
+                    "blocking disk request must exist when resolved"
+                );
+                Ok(Some(self.disk_read_now(addr)))
+            }
+        }
     }
 
     fn container_list(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<Vec<ContainerItemSample>> {
@@ -1137,6 +1283,30 @@ impl processor_component::cosmos::processor::orbit::Host for WasmStoreData {
     }
 }
 
+impl processor_component::cosmos::processor::radio::Host for WasmStoreData {
+    fn send(&mut self, channel: u8, data: Vec<u8>) -> wasmtime::Result<()> {
+        self.host.radio_send(channel, data);
+        Ok(())
+    }
+
+    fn recv(&mut self, channel: u8) -> wasmtime::Result<Vec<u8>> {
+        self.host
+            .radio_recv_now(channel)
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+}
+
+impl processor_component::cosmos::processor::disk::Host for WasmStoreData {
+    fn read(&mut self, addr: u64) -> wasmtime::Result<Vec<u8>> {
+        Ok(self.host.disk_read_now(addr))
+    }
+
+    fn write(&mut self, addr: u64, data: Vec<u8>) -> wasmtime::Result<()> {
+        self.host.disk_write(addr, data);
+        Ok(())
+    }
+}
+
 impl processor_component::cosmos::processor::sorter::Host for WasmStoreData {
     fn set_filter(&mut self, dx: i16, dy: i16, dz: i16, material: u16) -> wasmtime::Result<()> {
         self.host
@@ -1366,9 +1536,18 @@ struct PythonProcessorRuntime {
     interpreter: PythonInterpreter,
     _scope: PythonScope,
     tick_function: PyObjectRef,
+    tick_kind: PythonTickKind,
+    pending_generator: Option<PyObjectRef>,
+    pending_token: Option<PyObjectRef>,
     host: Rc<RefCell<HostBridgeState>>,
     watchdog: PythonWatchdog,
     active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PythonTickKind {
+    Plain,
+    BlockingGenerator,
 }
 
 impl RunningProcessor for PythonProcessorRuntime {
@@ -1391,22 +1570,101 @@ impl RunningProcessor for PythonProcessorRuntime {
     ) -> ScriptTickResult {
         self.host.borrow_mut().prepare_tick(context);
         self.watchdog.arm(python_budget_timeout(budget));
-        let result = self.interpreter.enter(|vm| self.tick_function.call((), vm));
-        self.watchdog.disarm();
-        match result {
-            Ok(_) => ScriptTickResult::Output(self.host.borrow_mut().take_output()),
-            Err(error) => {
-                self.active = false;
-                let error = self
+        match self.tick_kind {
+            PythonTickKind::Plain => {
+                let result = self.interpreter.enter(|vm| self.tick_function.call((), vm));
+                self.watchdog.disarm();
+                match result {
+                    Ok(_) => ScriptTickResult::Output(self.host.borrow_mut().take_output()),
+                    Err(error) => {
+                        self.active = false;
+                        let error = self
+                            .interpreter
+                            .enter(|vm| format_python_exception(vm, &error));
+                        ScriptTickResult::Trap(self.host.borrow().trap(error))
+                    }
+                }
+            }
+            PythonTickKind::BlockingGenerator => {
+                let tick_function = self.tick_function.clone();
+                let pending_token = self
+                    .pending_token
+                    .clone()
+                    .expect("blocking python tick missing pending token");
+                let result = self
                     .interpreter
-                    .enter(|vm| format_python_exception(vm, &error));
-                ScriptTickResult::Trap(self.host.borrow().trap(error))
+                    .enter(|vm| {
+                        resume_or_start_blocking_tick(
+                            vm,
+                            &tick_function,
+                            &mut self.pending_generator,
+                            &pending_token,
+                        )
+                    });
+                self.watchdog.disarm();
+                match result {
+                    Ok(PythonTickStep::Completed) => {
+                        self.pending_generator = None;
+                        ScriptTickResult::Output(self.host.borrow_mut().take_output())
+                    }
+                    Ok(PythonTickStep::Pending) => {
+                        ScriptTickResult::Pending(self.host.borrow_mut().take_output())
+                    }
+                    Err(error) => {
+                        self.active = false;
+                        self.pending_generator = None;
+                        let error = self
+                            .interpreter
+                            .enter(|vm| format_python_exception(vm, &error));
+                        ScriptTickResult::Trap(self.host.borrow().trap(error))
+                    }
+                }
             }
         }
     }
 
     fn serialize_compiled_module(&self) -> anyhow::Result<Option<Vec<u8>>> {
         Ok(None)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PythonTickStep {
+    Completed,
+    Pending,
+}
+
+fn resume_or_start_blocking_tick(
+    vm: &PythonVm,
+    tick_function: &PyObjectRef,
+    pending_generator: &mut Option<PyObjectRef>,
+    pending_token: &PyObjectRef,
+) -> rustpython_vm::PyResult<PythonTickStep> {
+    if pending_generator.is_none() {
+        let generator = tick_function.call((), vm)?;
+        let iter = PyIter::try_from_object(vm, generator).map_err(|_| {
+            vm.new_type_error(
+                "tick with blocking host calls must return an iterator-backed generator"
+                    .to_owned(),
+            )
+        })?;
+        *pending_generator = Some(iter.into());
+    }
+
+    let generator = pending_generator
+        .clone()
+        .expect("blocking python tick must have an active generator");
+    let step = PyIter::new(generator).next(vm)?;
+    match step {
+        PyIterReturn::Return(value) => {
+            if value.as_raw() != pending_token.as_raw() {
+                return Err(vm.new_runtime_error(
+                    "blocking tick yielded an unexpected value".to_owned(),
+                ));
+            }
+            Ok(PythonTickStep::Pending)
+        }
+        PyIterReturn::StopIteration(_) => Ok(PythonTickStep::Completed),
     }
 }
 
@@ -1771,6 +2029,117 @@ fn instantiate_wasm_processor(
     })
 }
 
+#[derive(Debug)]
+struct PythonSourceTransform {
+    module: pyast::Mod<SourceRange>,
+    tick_kind: PythonTickKind,
+}
+
+#[derive(Debug, Default)]
+struct BlockingTickTransformer {
+    in_tick: bool,
+    saw_blocking_call: bool,
+}
+
+impl Fold<rustpython_parser::text_size::TextRange> for BlockingTickTransformer {
+    type Error = Infallible;
+    type TargetU = rustpython_parser::text_size::TextRange;
+    type UserContext = ();
+
+    fn will_map_user(&mut self, _user: &rustpython_parser::text_size::TextRange) -> Self::UserContext {}
+
+    fn map_user(
+        &mut self,
+        user: rustpython_parser::text_size::TextRange,
+        _context: Self::UserContext,
+    ) -> Result<Self::TargetU, Self::Error> {
+        Ok(user)
+    }
+
+    fn fold_stmt_function_def(
+        &mut self,
+        node: pyast::StmtFunctionDef<Self::TargetU>,
+    ) -> Result<pyast::StmtFunctionDef<Self::TargetU>, Self::Error> {
+        let previous = self.in_tick;
+        if !self.in_tick && node.name.as_str() == "tick" {
+            self.in_tick = true;
+        }
+        let folded = pyast::fold::fold_stmt_function_def(self, node)?;
+        self.in_tick = previous;
+        Ok(folded)
+    }
+
+    fn fold_expr(
+        &mut self,
+        node: pyast::Expr<Self::TargetU>,
+    ) -> Result<pyast::Expr<Self::TargetU>, Self::Error> {
+        let folded = pyast::fold::fold_expr(self, node)?;
+        if self.in_tick && matches_blocking_python_call(&folded) {
+            self.saw_blocking_call = true;
+            let range = folded.range();
+            return Ok(pyast::ExprYieldFrom {
+                value: Box::new(folded),
+                range,
+            }
+            .into());
+        }
+        Ok(folded)
+    }
+}
+
+fn matches_blocking_python_call(expr: &pyast::Expr) -> bool {
+    let pyast::Expr::Call(call) = expr else {
+        return false;
+    };
+    let pyast::Expr::Attribute(attribute) = call.func.as_ref() else {
+        return false;
+    };
+    let pyast::Expr::Name(name) = attribute.value.as_ref() else {
+        return false;
+    };
+    matches!(
+        (name.id.as_str(), attribute.attr.as_str()),
+        ("radio", "recv") | ("disk", "read")
+    )
+}
+
+fn transform_blocking_python_tick(
+    source: &str,
+    source_path: &str,
+) -> anyhow::Result<PythonSourceTransform> {
+    let module = parse_python_module(source, PythonParseMode::Module, source_path)
+        .map_err(|error| anyhow!("parse python source for blocking transform: {error}"))?;
+    let mut transformer = BlockingTickTransformer::default();
+    let module = transformer
+        .fold_mod(module)
+        .unwrap_or_else(|never| match never {});
+    let mut locator = LinearLocator::new(source);
+    let module = locator
+        .fold_mod(module)
+        .unwrap_or_else(|never| match never {});
+    Ok(PythonSourceTransform {
+        module,
+        tick_kind: if transformer.saw_blocking_call {
+            PythonTickKind::BlockingGenerator
+        } else {
+            PythonTickKind::Plain
+        },
+    })
+}
+
+fn compile_python_source(
+    transformed: &PythonSourceTransform,
+    source_path: &str,
+) -> anyhow::Result<PythonCodeObject> {
+    compile_python_ast(
+        &transformed.module,
+        source_path.to_owned(),
+        PythonCompileMode::Exec,
+        PythonCompileOpts::default(),
+    )
+    .map_err(|error| anyhow!("compile transformed python source: {error}"))
+}
+
 fn build_python_processor(instance: ProcessorInstance) -> anyhow::Result<PythonProcessorRuntime> {
     if instance.source.language != ScriptLanguage::Python {
         bail!("python processor builder received non-python source");
@@ -1789,13 +2158,12 @@ fn build_python_processor(instance: ProcessorInstance) -> anyhow::Result<PythonP
     });
     let host = Rc::new(RefCell::new(HostBridgeState::for_instance(&instance)));
     let source_path = format!("<processor:{}>", instance.id.0);
+    let transformed = transform_blocking_python_tick(source, &source_path)?;
+    let code = compile_python_source(&transformed, &source_path)?;
     let scope_and_tick = interpreter.enter(|vm| {
         let scope = vm.new_scope_with_builtins();
-        install_python_host_api(vm, &scope, Rc::clone(&host))?;
-        let code = vm
-            .compile(source, PythonMode::Exec, source_path.clone())
-            .map_err(|error| vm.new_syntax_error(&error, Some(source)))?;
-        vm.run_code_obj(code, scope.clone())?;
+        let host_api = install_python_host_api(vm, &scope, Rc::clone(&host))?;
+        vm.run_code_obj(vm.ctx.new_code(code), scope.clone())?;
         let tick_function = scope.globals.get_item_opt("tick", vm)?.ok_or_else(|| {
             vm.new_name_error(
                 "script must define tick()".to_owned(),
@@ -1805,9 +2173,9 @@ fn build_python_processor(instance: ProcessorInstance) -> anyhow::Result<PythonP
         if !tick_function.is_callable() {
             return Err(vm.new_type_error("tick must be callable".to_owned()));
         }
-        Ok::<_, PyBaseExceptionRef>((scope, tick_function))
+        Ok::<_, PyBaseExceptionRef>((scope, tick_function, host_api, transformed.tick_kind))
     });
-    let (scope, tick_function) = scope_and_tick
+    let (scope, tick_function, host_api, tick_kind) = scope_and_tick
         .map_err(|error| anyhow!(format_python_exception_inner(&interpreter, &error)))?;
 
     Ok(PythonProcessorRuntime {
@@ -1815,6 +2183,9 @@ fn build_python_processor(instance: ProcessorInstance) -> anyhow::Result<PythonP
         interpreter,
         _scope: scope,
         tick_function,
+        tick_kind,
+        pending_generator: None,
+        pending_token: host_api.pending_token,
         host,
         watchdog: PythonWatchdog::new(signal_tx),
         active: false,
@@ -1852,11 +2223,72 @@ fn deserialize_wasm_compiled_cache(
     validator.deserialize_cached_component(&cache.serialized_component, quota)
 }
 
+struct PythonHostApiInstall {
+    pending_token: Option<PyObjectRef>,
+}
+
 fn install_python_host_api(
     vm: &PythonVm,
     scope: &PythonScope,
     host: Rc<RefCell<HostBridgeState>>,
-) -> rustpython_vm::PyResult<()> {
+) -> rustpython_vm::PyResult<PythonHostApiInstall> {
+    install_python_module(
+        vm,
+        scope,
+        "__cosmos_host",
+        [
+            (
+                "begin_radio_recv",
+                vm.new_function("begin_radio_recv", {
+                    let host = Rc::clone(&host);
+                    move |channel: u8| -> u64 { host.borrow_mut().begin_radio_recv(channel) }
+                })
+                .into(),
+            ),
+            (
+                "poll_radio_recv",
+                vm.new_function("poll_radio_recv", {
+                    let host = Rc::clone(&host);
+                    move |request_id: u64, vm: &PythonVm| -> rustpython_vm::PyResult<(bool, PyObjectRef)> {
+                        let data = host
+                            .borrow_mut()
+                            .poll_blocking_request(request_id)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))?;
+                        match data {
+                            Some(bytes) => Ok((true, vm.ctx.new_bytes(bytes).into())),
+                            None => Ok((false, vm.ctx.none())),
+                        }
+                    }
+                })
+                .into(),
+            ),
+            (
+                "begin_disk_read",
+                vm.new_function("begin_disk_read", {
+                    let host = Rc::clone(&host);
+                    move |addr: u64| -> u64 { host.borrow_mut().begin_disk_read(addr) }
+                })
+                .into(),
+            ),
+            (
+                "poll_disk_read",
+                vm.new_function("poll_disk_read", {
+                    let host = Rc::clone(&host);
+                    move |request_id: u64, vm: &PythonVm| -> rustpython_vm::PyResult<(bool, PyObjectRef)> {
+                        let data = host
+                            .borrow_mut()
+                            .poll_blocking_request(request_id)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))?;
+                        match data {
+                            Some(bytes) => Ok((true, vm.ctx.new_bytes(bytes).into())),
+                            None => Ok((false, vm.ctx.none())),
+                        }
+                    }
+                })
+                .into(),
+            ),
+        ],
+    )?;
     install_python_module(
         vm,
         scope,
@@ -2622,7 +3054,65 @@ fn install_python_host_api(
             .into(),
         )],
     )?;
-    Ok(())
+    let helper_source = transform_blocking_python_tick(
+        PYTHON_BLOCKING_HOST_SOURCE,
+        "<cosmos-blocking-host>",
+    )
+    .map_err(|error| vm.new_runtime_error(error.to_string()))?;
+    let helper_code = compile_python_source(&helper_source, "<cosmos-blocking-host>")
+        .map_err(|error| vm.new_runtime_error(error.to_string()))?;
+    vm.run_code_obj(vm.ctx.new_code(helper_code), scope.clone())?;
+    let radio_recv = scope
+        .globals
+        .get_item_opt("__cosmos_radio_recv", vm)?
+        .ok_or_else(|| vm.new_runtime_error("missing __cosmos_radio_recv helper".to_owned()))?;
+    let disk_read = scope
+        .globals
+        .get_item_opt("__cosmos_disk_read", vm)?
+        .ok_or_else(|| vm.new_runtime_error("missing __cosmos_disk_read helper".to_owned()))?;
+    let pending_token = scope
+        .globals
+        .get_item_opt("__cosmos_pending_token", vm)?
+        .ok_or_else(|| vm.new_runtime_error("missing __cosmos_pending_token helper".to_owned()))?;
+    install_python_module(
+        vm,
+        scope,
+        "radio",
+        [
+            (
+                "send",
+                vm.new_function("send", {
+                    let host = Rc::clone(&host);
+                    move |channel: u8, data: Vec<u8>| {
+                        host.borrow_mut().radio_send(channel, data);
+                    }
+                })
+                .into(),
+            ),
+            ("recv", radio_recv.into()),
+        ],
+    )?;
+    install_python_module(
+        vm,
+        scope,
+        "disk",
+        [
+            (
+                "write",
+                vm.new_function("write", {
+                    let host = Rc::clone(&host);
+                    move |addr: u64, data: Vec<u8>| {
+                        host.borrow_mut().disk_write(addr, data);
+                    }
+                })
+                .into(),
+            ),
+            ("read", disk_read.into()),
+        ],
+    )?;
+    Ok(PythonHostApiInstall {
+        pending_token: Some(pending_token),
+    })
 }
 
 fn install_python_module<const N: usize>(
@@ -2779,6 +3269,8 @@ pub fn sensor_distance_ahead(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use rustc_hash::FxHashMap;
 
     use cosmos_core::coord::WorldPos;
@@ -2869,6 +3361,8 @@ mod tests {
             power_supply_milliwatts: FxHashMap::from_iter([(CellOffset::new(4, 0, 0), 500)]),
             power_demand_milliwatts: FxHashMap::from_iter([(CellOffset::new(4, 0, 0), 750)]),
             power_satisfaction_milli: FxHashMap::from_iter([(CellOffset::new(4, 0, 0), 666)]),
+            radio_messages: FxHashMap::default(),
+            disk_pages: FxHashMap::default(),
         }
     }
 
@@ -5215,6 +5709,275 @@ mod tests {
                     offset: CellOffset::new(1, 0, 0),
                     recipe_name: "iron_ingot".to_owned(),
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn python_runtime_yields_and_resumes_radio_recv() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 11, y: 4, z: 2 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(57),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    data = radio.recv(7)\n    if data == b'ping':\n        display.print('ping')\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(57)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+
+        let first_results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(57),
+                ScriptTickContext {
+                    tick: 1,
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+        let ScriptTickResult::Pending(first_output) = &first_results[0] else {
+            panic!("python radio.recv should yield pending: {:?}", first_results[0]);
+        };
+        assert!(first_output.effects.is_empty());
+
+        let second_results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(57),
+                ScriptTickContext {
+                    tick: 2,
+                    radio_messages: FxHashMap::from_iter([(
+                        7,
+                        VecDeque::from_iter([b"ping".to_vec()]),
+                    )]),
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+        let ScriptTickResult::Output(second_output) = &second_results[0] else {
+            panic!(
+                "python radio.recv should resume to completion: {:?}",
+                second_results[0]
+            );
+        };
+        assert_eq!(
+            second_output.effects,
+            vec![
+                ScriptEffect::RadioConsume { channel: 7 },
+                ScriptEffect::Print("ping".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn python_runtime_yields_and_resumes_disk_read() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 12, y: 4, z: 2 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(58),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    data = disk.read(9)\n    if data == b'ore':\n        display.print('ore')\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(58)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+
+        let first_results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(58),
+                ScriptTickContext {
+                    tick: 1,
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+        let ScriptTickResult::Pending(first_output) = &first_results[0] else {
+            panic!("python disk.read should yield pending: {:?}", first_results[0]);
+        };
+        assert!(first_output.effects.is_empty());
+
+        let second_results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(58),
+                ScriptTickContext {
+                    tick: 2,
+                    disk_pages: FxHashMap::from_iter([(9, b"ore".to_vec())]),
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+        let ScriptTickResult::Output(second_output) = &second_results[0] else {
+            panic!(
+                "python disk.read should resume to completion: {:?}",
+                second_results[0]
+            );
+        };
+        assert_eq!(
+            second_output.effects,
+            vec![ScriptEffect::Print("ore".to_owned())]
+        );
+    }
+
+    #[test]
+    fn wasm_runtime_exposes_radio_and_disk_capabilities() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 13, y: 4, z: 2 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(59),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(pos, ScriptLanguage::Wasm, "radio/disk"),
+                    script_module_wasm(
+                        pos,
+                        concat!(
+                            "(module\n",
+                            "  (import \"cosmos:processor/radio\" \"send\" (func $radio_send (param i32 i32 i32)))\n",
+                            "  (import \"cosmos:processor/radio\" \"recv\" (func $radio_recv (param i32 i32)))\n",
+                            "  (import \"cosmos:processor/disk\" \"read\" (func $disk_read (param i64 i32)))\n",
+                            "  (import \"cosmos:processor/disk\" \"write\" (func $disk_write (param i64 i32 i32)))\n",
+                            "  (memory (export \"memory\") 1)\n",
+                            "  (global $heap (mut i32) (i32.const 64))\n",
+                            "  (func (export \"cabi_realloc\") (param i32 i32 i32 i32) (result i32)\n",
+                            "    (local $ptr i32)\n",
+                            "    global.get $heap\n",
+                            "    local.set $ptr\n",
+                            "    local.get $ptr\n",
+                            "    local.get 3\n",
+                            "    i32.add\n",
+                            "    global.set $heap\n",
+                            "    local.get $ptr)\n",
+                            "  (data (i32.const 0) \"tx\")\n",
+                            "  (func (export \"cosmos:processor/guest#tick\")\n",
+                            "    (local $radio_ptr i32)\n",
+                            "    (local $disk_ptr i32)\n",
+                            "    i32.const 4\n",
+                            "    i32.const 0\n",
+                            "    i32.const 2\n",
+                            "    call $radio_send\n",
+                            "    i64.const 9\n",
+                            "    i32.const 0\n",
+                            "    i32.const 2\n",
+                            "    call $disk_write\n",
+                            "    i32.const 4\n",
+                            "    i32.const 16\n",
+                            "    call $radio_recv\n",
+                            "    i32.const 16\n",
+                            "    i32.load\n",
+                            "    local.set $radio_ptr\n",
+                            "    i32.const 20\n",
+                            "    i32.load\n",
+                            "    i32.const 2\n",
+                            "    i32.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    local.get $radio_ptr\n",
+                            "    i32.load8_u\n",
+                            "    i32.const 114\n",
+                            "    i32.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    local.get $radio_ptr\n",
+                            "    i32.load8_u offset=1\n",
+                            "    i32.const 120\n",
+                            "    i32.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    i64.const 9\n",
+                            "    i32.const 24\n",
+                            "    call $disk_read\n",
+                            "    i32.const 24\n",
+                            "    i32.load\n",
+                            "    local.set $disk_ptr\n",
+                            "    i32.const 28\n",
+                            "    i32.load\n",
+                            "    i32.const 2\n",
+                            "    i32.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    local.get $disk_ptr\n",
+                            "    i32.load8_u\n",
+                            "    i32.const 116\n",
+                            "    i32.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    local.get $disk_ptr\n",
+                            "    i32.load8_u offset=1\n",
+                            "    i32.const 120\n",
+                            "    i32.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end)\n",
+                            ")",
+                        ),
+                    ),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(59)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(59),
+                ScriptTickContext {
+                    radio_messages: FxHashMap::from_iter([(
+                        4,
+                        VecDeque::from_iter([b"rx".to_vec()]),
+                    )]),
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("wasm radio/disk access should succeed: {:?}", results[0]);
+        };
+        assert_eq!(
+            output.effects,
+            vec![
+                ScriptEffect::RadioSend {
+                    channel: 4,
+                    data: b"tx".to_vec(),
+                },
+                ScriptEffect::DiskWrite {
+                    addr: 9,
+                    data: b"tx".to_vec(),
+                },
+                ScriptEffect::RadioConsume { channel: 4 },
             ]
         );
     }

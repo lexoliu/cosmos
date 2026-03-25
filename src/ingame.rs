@@ -41,7 +41,7 @@ use cosmos_script::runtime::{
 };
 use cosmos_storage::{
     ChatRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerAchievementRecord,
-    PlayerRecord, PlayerStatsRecord, ScriptRecord,
+    PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord, ScriptRecord,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -216,6 +216,8 @@ pub struct InGameSession {
     mechanical_blocks: FxHashMap<WorldPos, MechanicalState>,
     processor_thrusters: FxHashMap<WorldPos, ThrusterSample>,
     processor_orbits: FxHashMap<WorldPos, OrbitContextSample>,
+    processor_radios: FxHashMap<WorldPos, FxHashMap<u8, VecDeque<Vec<u8>>>>,
+    processor_disks: FxHashMap<WorldPos, FxHashMap<u64, Vec<u8>>>,
     logistics_blocks: FxHashMap<WorldPos, LogisticsState>,
     processor_blocks: FxHashMap<WorldPos, ProcessorBlockState>,
     signal_state: SignalNetworkState,
@@ -291,6 +293,8 @@ impl InGameSession {
             mechanical_blocks: FxHashMap::default(),
             processor_thrusters: FxHashMap::default(),
             processor_orbits: FxHashMap::default(),
+            processor_radios: FxHashMap::default(),
+            processor_disks: FxHashMap::default(),
             logistics_blocks: FxHashMap::default(),
             processor_blocks: FxHashMap::default(),
             signal_state: SignalNetworkState::default(),
@@ -618,27 +622,26 @@ impl InGameSession {
                 chip: processor.processor.chip,
                 editor_buffer: processor.processor.editor_buffer.clone().into_bytes(),
                 program: match processor.processor.language {
-                    ScriptLanguage::Python => {
-                        cosmos_core::script::ScriptProgram::Python(cosmos_core::script::PythonSource {
+                    ScriptLanguage::Python => cosmos_core::script::ScriptProgram::Python(
+                        cosmos_core::script::PythonSource {
                             source_text: processor.processor.editor_buffer.clone(),
-                        })
-                    }
-                    ScriptLanguage::Wasm => {
-                        cosmos_core::script::ScriptProgram::Wasm(cosmos_core::script::WasmComponent {
-                            component_bytes: processor
-                                .processor
-                                .wasm_bytes
-                                .clone()
-                                .unwrap_or_else(|| {
+                        },
+                    ),
+                    ScriptLanguage::Wasm => cosmos_core::script::ScriptProgram::Wasm(
+                        cosmos_core::script::WasmComponent {
+                            component_bytes: processor.processor.wasm_bytes.clone().unwrap_or_else(
+                                || {
                                     panic!(
                                         "wasm processor missing component bytes at {:?}",
                                         processor.processor.pos
                                     )
-                                }),
-                        })
-                    }
+                                },
+                            ),
+                        },
+                    ),
                 },
                 compiled_cache: processor.processor.compiled_cache.clone(),
+                disk_pages: self.serialized_disk_pages(processor.processor.pos),
                 running: processor.processor.running,
             })
             .collect()
@@ -646,6 +649,8 @@ impl InGameSession {
 
     pub fn restore_script_records(&mut self, records: &[ScriptRecord]) {
         self.processor_blocks.clear();
+        self.processor_radios.clear();
+        self.processor_disks.clear();
         let processor_material = self.processor_material();
         for record in records {
             let replaced = self.world.set_voxel_lazy(
@@ -699,6 +704,15 @@ impl InGameSession {
                     .start(state.processor.runtime_id())
                     .expect("start restored processor runtime");
             }
+            self.processor_radios.insert(record.pos, FxHashMap::default());
+            self.processor_disks.insert(
+                record.pos,
+                record
+                    .disk_pages
+                    .iter()
+                    .map(|page| (page.addr, page.data.clone()))
+                    .collect(),
+            );
             self.processor_blocks.insert(record.pos, state);
         }
     }
@@ -900,6 +914,10 @@ impl InGameSession {
             let state = self.default_processor_state(target.place, material);
             self.machine_blocks
                 .insert(target.place, state.machine.clone());
+            self.processor_radios
+                .insert(target.place, FxHashMap::default());
+            self.processor_disks
+                .insert(target.place, FxHashMap::default());
             self.processor_blocks.insert(target.place, state);
         } else if self.machines.get_by_material(material).is_some() {
             let state = self.default_machine_state(target.place, material);
@@ -1191,6 +1209,14 @@ impl InGameSession {
 
     fn ensure_processor_block(&mut self, pos: WorldPos) {
         if self.processor_blocks.contains_key(&pos) {
+            let _ = self
+                .processor_radios
+                .entry(pos)
+                .or_insert_with(FxHashMap::default);
+            let _ = self
+                .processor_disks
+                .entry(pos)
+                .or_insert_with(FxHashMap::default);
             return;
         }
         let material = self.world.get_voxel_lazy(pos).material;
@@ -1201,6 +1227,8 @@ impl InGameSession {
         );
         let state = self.default_processor_state(pos, material);
         self.machine_blocks.insert(pos, state.machine.clone());
+        self.processor_radios.insert(pos, FxHashMap::default());
+        self.processor_disks.insert(pos, FxHashMap::default());
         self.processor_blocks.insert(pos, state);
     }
 
@@ -1400,7 +1428,23 @@ impl InGameSession {
                 .set_voxel_lazy(robot.pose().position, cosmos_core::voxel::Voxel::VACUUM);
             return Some(robot.material);
         }
-        remove_voxel_for_player(&mut self.world, pos)
+        let removed = remove_voxel_for_player(&mut self.world, pos);
+        if removed == Some(self.processor_material()) {
+            self.remove_processor_block(pos);
+        }
+        removed
+    }
+
+    fn remove_processor_block(&mut self, pos: WorldPos) {
+        if let Some(processor) = self.processor_blocks.remove(&pos) {
+            let _ = self.script_runtime.remove(processor.processor.runtime_id());
+            if self.script_editor.as_ref().is_some_and(|editor| editor.pos == pos) {
+                self.script_editor = None;
+            }
+        }
+        self.machine_blocks.remove(&pos);
+        self.processor_radios.remove(&pos);
+        self.processor_disks.remove(&pos);
     }
 
     fn toggle_robot_mode(&mut self, pos: WorldPos) -> bool {
@@ -1619,6 +1663,16 @@ impl InGameSession {
             power_supply_milliwatts,
             power_demand_milliwatts,
             power_satisfaction_milli: power_satisfaction_levels_milli,
+            radio_messages: self
+                .processor_radios
+                .get(&pos)
+                .cloned()
+                .unwrap_or_else(FxHashMap::default),
+            disk_pages: self
+                .processor_disks
+                .get(&pos)
+                .cloned()
+                .unwrap_or_else(FxHashMap::default),
         }
     }
 
@@ -1821,6 +1875,43 @@ impl InGameSession {
                 thruster.target_power = power;
                 Ok(())
             }
+            ScriptEffect::RadioSend { channel, data } => {
+                for queues in self.processor_radios.values_mut() {
+                    queues
+                        .entry(channel)
+                        .or_insert_with(VecDeque::new)
+                        .push_back(data.clone());
+                }
+                Ok(())
+            }
+            ScriptEffect::RadioConsume { channel } => {
+                let Some(queues) = self.processor_radios.get_mut(&processor_pos) else {
+                    return Err(format!(
+                        "script radio consume missing processor queues at {:?}",
+                        processor_pos
+                    ));
+                };
+                let Some(queue) = queues.get_mut(&channel) else {
+                    return Err(format!(
+                        "script radio consume missing channel {} at {:?}",
+                        channel, processor_pos
+                    ));
+                };
+                let Some(_) = queue.pop_front() else {
+                    return Err(format!(
+                        "script radio consume found empty channel {} at {:?}",
+                        channel, processor_pos
+                    ));
+                };
+                Ok(())
+            }
+            ScriptEffect::DiskWrite { addr, data } => {
+                self.processor_disks
+                    .entry(processor_pos)
+                    .or_insert_with(FxHashMap::default)
+                    .insert(addr, data);
+                Ok(())
+            }
             ScriptEffect::ContainerInsert {
                 offset,
                 material,
@@ -1916,7 +2007,7 @@ impl InGameSession {
             .collect::<FxHashMap<_, _>>();
         for result in self.script_runtime.tick(&budgets, contexts) {
             match result {
-                ScriptTickResult::Output(output) => {
+                ScriptTickResult::Output(output) | ScriptTickResult::Pending(output) => {
                     for effect in output.effects {
                         if let Err(error) = self.apply_script_effect(output.pos, effect) {
                             if let Some(editor) = &mut self.script_editor
@@ -1963,6 +2054,21 @@ impl InGameSession {
                 }
             }
         }
+    }
+
+    fn serialized_disk_pages(&self, pos: WorldPos) -> Vec<ScriptDiskPageRecord> {
+        let mut pages = self
+            .processor_disks
+            .get(&pos)
+            .into_iter()
+            .flat_map(|disk| disk.iter())
+            .map(|(addr, data)| ScriptDiskPageRecord {
+                addr: *addr,
+                data: data.clone(),
+            })
+            .collect::<Vec<_>>();
+        pages.sort_by_key(|page| page.addr);
+        pages
     }
 
     fn tick_agriculture(&mut self) {
@@ -3308,6 +3414,21 @@ mod tests {
             creatures(),
             behaviors(),
         )
+    }
+
+    fn python_script_record(id: u64, pos: WorldPos, source: &str) -> cosmos_storage::ScriptRecord {
+        cosmos_storage::ScriptRecord {
+            id,
+            pos,
+            chip: ComputeChip::SiliconControl,
+            editor_buffer: source.as_bytes().to_vec(),
+            program: cosmos_core::script::ScriptProgram::Python(cosmos_core::script::PythonSource {
+                source_text: source.to_owned(),
+            }),
+            compiled_cache: None,
+            disk_pages: Vec::new(),
+            running: true,
+        }
     }
 
     #[test]
@@ -5427,7 +5548,10 @@ mod tests {
             .machine_blocks
             .get(&machine_pos)
             .expect("machine block state");
-        assert_eq!(machine.state.recipe_name(&session.recipes), Some("iron_ingot"));
+        assert_eq!(
+            machine.state.recipe_name(&session.recipes),
+            Some("iron_ingot")
+        );
         let terminal = &session
             .script_editor()
             .expect("processor editor should remain open")
@@ -5521,5 +5645,119 @@ mod tests {
             ServerPacket::CreatureDeath(death)
                 if death.creature_id == creature_id && death.pose.position == pos
         )));
+    }
+
+    #[test]
+    fn python_scripts_exchange_radio_messages_across_ticks() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let spawn = active_planet.spawn_point.expect("spawn point");
+        let sender_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y + 2,
+            z: spawn.z,
+        };
+        let receiver_pos = WorldPos {
+            x: spawn.x + 1,
+            y: spawn.y + 2,
+            z: spawn.z,
+        };
+
+        session.restore_script_records(&[
+            python_script_record(101, sender_pos, "def tick():\n    radio.send(4, b'ping')\n"),
+            python_script_record(
+                102,
+                receiver_pos,
+                "def tick():\n    data = radio.recv(4)\n    if data == b'ping':\n        display.print('ping')\n",
+            ),
+        ]);
+
+        let _ = session.tick_world();
+        assert!(!session.drain_packets().iter().any(|packet| {
+            matches!(
+                packet,
+                ServerPacket::ScriptOutput { pos, text } if *pos == receiver_pos && text == "ping"
+            )
+        }));
+
+        let _ = session.tick_world();
+        let packets = session.drain_packets();
+        assert!(packets.iter().any(|packet| {
+            matches!(
+                packet,
+                ServerPacket::ScriptOutput { pos, text } if *pos == receiver_pos && text == "ping"
+            )
+        }));
+    }
+
+    #[test]
+    fn python_script_writes_disk_and_reads_it_on_next_tick() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let spawn = active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y + 2,
+            z: spawn.z,
+        };
+
+        session.restore_script_records(&[python_script_record(
+            103,
+            processor_pos,
+            "def tick():\n    disk.write(9, b'ore')\n    data = disk.read(9)\n    if data == b'ore':\n        display.print('ore')\n",
+        )]);
+
+        let _ = session.tick_world();
+        let first_snapshot = session.snapshot_script_records();
+        let persisted = first_snapshot
+            .iter()
+            .find(|record| record.pos == processor_pos)
+            .expect("persisted processor snapshot");
+        assert_eq!(
+            persisted.disk_pages,
+            vec![cosmos_storage::ScriptDiskPageRecord {
+                addr: 9,
+                data: b"ore".to_vec(),
+            }]
+        );
+        assert!(!session.drain_packets().iter().any(|packet| {
+            matches!(
+                packet,
+                ServerPacket::ScriptOutput { pos, text } if *pos == processor_pos && text == "ore"
+            )
+        }));
+
+        let _ = session.tick_world();
+        let packets = session.drain_packets();
+        assert!(packets.iter().any(|packet| {
+            matches!(
+                packet,
+                ServerPacket::ScriptOutput { pos, text } if *pos == processor_pos && text == "ore"
+            )
+        }));
     }
 }

@@ -279,7 +279,8 @@ mod tests {
                 ..cosmos_core::voxel::Voxel::VACUUM
             },
         );
-        let source = "def tick():\n    builder.place(1, 0, 0, 4)\n    display.print('save-restore-ok')\n";
+        let source =
+            "def tick():\n    builder.place(1, 0, 0, 4)\n    display.print('save-restore-ok')\n";
         session.restore_script_records(&[cosmos_storage::ScriptRecord {
             id: 1,
             pos: processor_pos,
@@ -291,6 +292,7 @@ mod tests {
                 },
             ),
             compiled_cache: None,
+            disk_pages: Vec::new(),
             running: true,
         }]);
         assert_eq!(session.world().voxels().get_voxel(target_pos).material, 0);
@@ -313,6 +315,7 @@ mod tests {
                     },
                 ),
                 compiled_cache: None,
+                disk_pages: Vec::new(),
                 running: true,
             }
         );
@@ -353,6 +356,111 @@ mod tests {
             )
         }));
         assert_eq!(restored.world().voxels().get_voxel(target_pos).material, 4);
+    }
+
+    #[test]
+    fn singleplayer_save_round_trips_python_script_disk_pages() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("singleplayer.redb");
+        let planets = compiled_assets::planets();
+        let biomes = compiled_assets::biomes();
+        let vegetation = compiled_assets::vegetation();
+        let pois = compiled_assets::pois();
+        let items = compiled_assets::items();
+        let materials = compiled_assets::materials();
+        let machines = compiled_assets::machines();
+        let recipes = compiled_assets::recipes();
+        let achievements = compiled_assets::achievements();
+        let creatures = compiled_assets::creatures();
+        let behaviors = compiled_assets::behaviors();
+        let active_planet = planets
+            .get_by_name("start")
+            .expect("missing start planet")
+            .clone();
+        let mut world = GameWorld::new(
+            planets.clone(),
+            biomes.clone(),
+            vegetation.clone(),
+            pois.clone(),
+            creatures.clone(),
+            behaviors.clone(),
+        );
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            items.clone(),
+            materials.clone(),
+            machines.clone(),
+            recipes.clone(),
+            achievements.clone(),
+        );
+        let processor_material = materials
+            .id_of("processor_block")
+            .expect("processor material");
+        let processor_pos = cosmos_core::coord::WorldPos {
+            x: session.player_position().x,
+            y: session.player_position().y + 2,
+            z: session.player_position().z,
+        };
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let source = "def tick():\n    disk.write(9, b'ore')\n";
+        session.restore_script_records(&[cosmos_storage::ScriptRecord {
+            id: 4,
+            pos: processor_pos,
+            chip: cosmos_core::script::ComputeChip::SiliconControl,
+            editor_buffer: source.as_bytes().to_vec(),
+            program: cosmos_core::script::ScriptProgram::Python(
+                cosmos_core::script::PythonSource {
+                    source_text: source.into(),
+                },
+            ),
+            compiled_cache: None,
+            disk_pages: Vec::new(),
+            running: true,
+        }]);
+
+        let _ = session.tick_world();
+        save_singleplayer_session(&path, &session).expect("save session");
+        let snapshot = load_singleplayer_snapshot(&path)
+            .expect("load snapshot")
+            .expect("saved snapshot");
+        assert_eq!(snapshot.scripts.len(), 1);
+        assert_eq!(
+            snapshot.scripts[0].disk_pages,
+            vec![cosmos_storage::ScriptDiskPageRecord {
+                addr: 9,
+                data: b"ore".to_vec(),
+            }]
+        );
+
+        let mut restored_world =
+            GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
+        restored_world.prewarm_spawn_area(&active_planet, 1);
+        snapshot
+            .restore_world(&mut restored_world)
+            .expect("restore world");
+        let mut restored = InGameSession::new(
+            restored_world,
+            active_planet,
+            GameMode::Survival,
+            items,
+            materials,
+            machines,
+            recipes,
+            achievements,
+        );
+        restored.restore_script_records(&snapshot.scripts);
+
+        assert_eq!(restored.snapshot_script_records(), snapshot.scripts);
     }
 
     #[test]
@@ -436,12 +544,11 @@ mod tests {
             pos: processor_pos,
             chip: cosmos_core::script::ComputeChip::CryoCompute,
             editor_buffer: editor_buffer.as_bytes().to_vec(),
-            program: cosmos_core::script::ScriptProgram::Wasm(
-                cosmos_core::script::WasmComponent {
-                    component_bytes: component_bytes.clone(),
-                },
-            ),
+            program: cosmos_core::script::ScriptProgram::Wasm(cosmos_core::script::WasmComponent {
+                component_bytes: component_bytes.clone(),
+            }),
             compiled_cache: None,
+            disk_pages: Vec::new(),
             running: true,
         }]);
         assert_eq!(session.world().voxels().get_voxel(target_pos).material, 0);
@@ -453,8 +560,14 @@ mod tests {
         assert_eq!(snapshot.scripts.len(), 1);
         assert_eq!(snapshot.scripts[0].id, 2);
         assert_eq!(snapshot.scripts[0].pos, processor_pos);
-        assert_eq!(snapshot.scripts[0].chip, cosmos_core::script::ComputeChip::CryoCompute);
-        assert_eq!(snapshot.scripts[0].editor_buffer, editor_buffer.as_bytes().to_vec());
+        assert_eq!(
+            snapshot.scripts[0].chip,
+            cosmos_core::script::ComputeChip::CryoCompute
+        );
+        assert_eq!(
+            snapshot.scripts[0].editor_buffer,
+            editor_buffer.as_bytes().to_vec()
+        );
         assert_eq!(
             snapshot.scripts[0].program,
             cosmos_core::script::ScriptProgram::Wasm(cosmos_core::script::WasmComponent {
@@ -596,6 +709,7 @@ mod tests {
                 },
             ),
             compiled_cache: None,
+            disk_pages: Vec::new(),
             running: true,
         }]);
 

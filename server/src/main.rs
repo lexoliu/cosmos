@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -48,7 +49,8 @@ use cosmos_script::runtime::{
 };
 use cosmos_storage::{
     ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerRecord,
-    PlayerStatsRecord, ScriptRecord, StorageDatabase, chunk_coord_key, world_pos_key,
+    PlayerStatsRecord, ScriptDiskPageRecord, ScriptRecord, StorageDatabase, chunk_coord_key,
+    world_pos_key,
 };
 use quinn::{RecvStream, SendStream};
 use rustc_hash::FxHashMap;
@@ -232,6 +234,8 @@ pub struct Server {
     mechanical_blocks: FxHashMap<WorldPos, MechanicalState>,
     processor_thrusters: FxHashMap<WorldPos, ThrusterSample>,
     processor_orbits: FxHashMap<WorldPos, OrbitContextSample>,
+    processor_radios: FxHashMap<WorldPos, FxHashMap<u8, VecDeque<Vec<u8>>>>,
+    processor_disks: FxHashMap<WorldPos, FxHashMap<u64, Vec<u8>>>,
     logistics_blocks: FxHashMap<WorldPos, LogisticsState>,
     creatures: Vec<ServerCreatureState>,
     next_creature_id: u64,
@@ -289,6 +293,8 @@ impl Server {
             mechanical_blocks: FxHashMap::default(),
             processor_thrusters: FxHashMap::default(),
             processor_orbits: FxHashMap::default(),
+            processor_radios: FxHashMap::default(),
+            processor_disks: FxHashMap::default(),
             logistics_blocks: FxHashMap::default(),
             creatures: Vec::new(),
             next_creature_id: 1,
@@ -667,21 +673,23 @@ impl Server {
             processor,
             None,
         ) {
-            Ok(compiled_cache) => {
+            Ok(_) => {
                 self.script_owners.insert(script_id, player);
+                let _ = self
+                    .processor_radios
+                    .entry(request.pos)
+                    .or_insert_with(FxHashMap::default);
+                let _ = self
+                    .processor_disks
+                    .entry(request.pos)
+                    .or_insert_with(FxHashMap::default);
+                let persisted = self
+                    .script_runtime
+                    .get(script_id)
+                    .map(|processor| self.script_record(processor, false))
+                    .expect("saved processor must exist after validation");
                 self.storage
-                    .write_script(
-                        world_pos_key(request.pos),
-                        &ScriptRecord {
-                            id: script_id.0,
-                            pos: request.pos,
-                            chip,
-                            editor_buffer: request.editor_buffer.clone().into_bytes(),
-                            program: request.program.clone(),
-                            compiled_cache,
-                            running: false,
-                        },
-                    )
+                    .write_script(world_pos_key(request.pos), &persisted)
                     .expect("persist script record");
                 let mut outgoing = vec![
                     ServerPacket::ScriptSaved {
@@ -1127,6 +1135,14 @@ impl Server {
         if removed.is_some() {
             self.machine_blocks.remove(&pos);
             self.mechanical_blocks.remove(&pos);
+            if let Some(processor) = self.script_runtime.get_by_pos(pos).cloned() {
+                let _ = self.script_runtime.remove(processor.id);
+                self.script_owners.remove(&processor.id);
+                self.processor_targets.remove(&processor.id);
+                self.processor_radios.remove(&pos);
+                self.processor_disks.remove(&pos);
+                self.persist_all_scripts();
+            }
         }
         removed
     }
@@ -1233,6 +1249,8 @@ impl Server {
     }
 
     fn restore_scripts(&mut self) {
+        self.processor_radios.clear();
+        self.processor_disks.clear();
         let records = self.storage.load_scripts().expect("load persisted scripts");
         for (_, record) in records {
             let processor = ProcessorInstance::new(
@@ -1262,6 +1280,15 @@ impl Server {
                 .unwrap_or_else(|error| {
                     panic!("restore persisted script at {:?}: {error}", record.pos)
                 });
+            self.processor_radios.insert(record.pos, FxHashMap::default());
+            self.processor_disks.insert(
+                record.pos,
+                record
+                    .disk_pages
+                    .iter()
+                    .map(|page| (page.addr, page.data.clone()))
+                    .collect(),
+            );
             if record.running {
                 let processor_id = self
                     .script_runtime
@@ -1280,42 +1307,68 @@ impl Server {
             .script_runtime
             .get(id)
             .unwrap_or_else(|| panic!("persisted processor state missing {id:?}"));
+        let record = self.script_record(processor, running);
         self.storage
-            .write_script(
-                world_pos_key(processor.pos),
-                &ScriptRecord {
-                    id: processor.id.0,
-                    pos: processor.pos,
-                    chip: processor.chip,
-                    editor_buffer: processor.source.source_code.clone(),
-                    program: match processor.source.language {
-                        ScriptLanguage::Python => {
-                            let source_text =
-                                String::from_utf8(processor.source.source_code.clone())
-                                    .unwrap_or_else(|error| {
-                                        panic!("persisted python source must be utf8: {error}")
-                                    });
-                            ScriptProgram::Python(PythonSource { source_text })
-                        }
-                        ScriptLanguage::Wasm => ScriptProgram::Wasm(WasmComponent {
-                            component_bytes: processor.module.wasm_bytes.clone().unwrap_or_else(
-                                || {
-                                    panic!(
-                                        "persisted wasm processor missing component bytes {:?}",
-                                        processor.id
-                                    )
-                                },
-                            ),
-                        }),
-                    },
-                    compiled_cache: self
-                        .script_runtime
-                        .serialize_compiled_module(id)
-                        .expect("serialize processor compiled cache"),
-                    running,
-                },
-            )
+            .write_script(world_pos_key(processor.pos), &record)
             .expect("persist processor script state");
+    }
+
+    fn persist_all_scripts(&self) {
+        let records = self
+            .script_runtime
+            .iter()
+            .map(|(_, processor)| self.script_record(processor, self.script_runtime.is_running(processor.id)))
+            .collect::<Vec<_>>();
+        self.storage
+            .replace_scripts(&records)
+            .expect("replace persisted script snapshot");
+    }
+
+    fn script_record(&self, processor: &ProcessorInstance, running: bool) -> ScriptRecord {
+        ScriptRecord {
+            id: processor.id.0,
+            pos: processor.pos,
+            chip: processor.chip,
+            editor_buffer: processor.source.source_code.clone(),
+            program: match processor.source.language {
+                ScriptLanguage::Python => {
+                    let source_text =
+                        String::from_utf8(processor.source.source_code.clone()).unwrap_or_else(
+                            |error| panic!("persisted python source must be utf8: {error}"),
+                        );
+                    ScriptProgram::Python(PythonSource { source_text })
+                }
+                ScriptLanguage::Wasm => ScriptProgram::Wasm(WasmComponent {
+                    component_bytes: processor.module.wasm_bytes.clone().unwrap_or_else(|| {
+                        panic!(
+                            "persisted wasm processor missing component bytes {:?}",
+                            processor.id
+                        )
+                    }),
+                }),
+            },
+            compiled_cache: self
+                .script_runtime
+                .serialize_compiled_module(processor.id)
+                .expect("serialize processor compiled cache"),
+            disk_pages: self.serialized_disk_pages(processor.pos),
+            running,
+        }
+    }
+
+    fn serialized_disk_pages(&self, pos: WorldPos) -> Vec<ScriptDiskPageRecord> {
+        let mut pages = self
+            .processor_disks
+            .get(&pos)
+            .into_iter()
+            .flat_map(|disk| disk.iter())
+            .map(|(addr, data)| ScriptDiskPageRecord {
+                addr: *addr,
+                data: data.clone(),
+            })
+            .collect::<Vec<_>>();
+        pages.sort_by_key(|page| page.addr);
+        pages
     }
 
     fn apply_script_event(
@@ -1686,6 +1739,16 @@ impl Server {
             power_supply_milliwatts,
             power_demand_milliwatts,
             power_satisfaction_milli: power_satisfaction_levels_milli,
+            radio_messages: self
+                .processor_radios
+                .get(&pos)
+                .cloned()
+                .unwrap_or_else(FxHashMap::default),
+            disk_pages: self
+                .processor_disks
+                .get(&pos)
+                .cloned()
+                .unwrap_or_else(FxHashMap::default),
         }
     }
 
@@ -1708,7 +1771,8 @@ impl Server {
         let mut outgoing = Vec::new();
         for result in self.script_runtime.tick(&budgets, contexts) {
             match result {
-                ScriptTickResult::Output(output) => {
+                ScriptTickResult::Output(output) | ScriptTickResult::Pending(output) => {
+                    let processor_id = output.processor;
                     if let Err(error) = self.apply_script_output(&mut outgoing, output) {
                         outgoing.push(
                             ServerPacket::ScriptError {
@@ -1726,6 +1790,8 @@ impl Server {
                             .stop(processor_id)
                             .expect("stop trapping processor");
                         self.persist_processor_state(processor_id, false);
+                    } else {
+                        self.persist_processor_state(processor_id, true);
                     }
                 }
                 ScriptTickResult::Trap(trap) => {
@@ -1758,6 +1824,46 @@ impl Server {
                         }
                         .into_routed(),
                     );
+                }
+                ScriptEffect::RadioSend { channel, data } => {
+                    for queues in self.processor_radios.values_mut() {
+                        queues
+                            .entry(channel)
+                            .or_insert_with(VecDeque::new)
+                            .push_back(data.clone());
+                    }
+                }
+                ScriptEffect::RadioConsume { channel } => {
+                    let Some(queues) = self.processor_radios.get_mut(&output.pos) else {
+                        return Err((
+                            output.pos,
+                            format!("script radio consume missing processor queues at {:?}", output.pos),
+                        ));
+                    };
+                    let Some(queue) = queues.get_mut(&channel) else {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script radio consume missing channel {} at {:?}",
+                                channel, output.pos
+                            ),
+                        ));
+                    };
+                    let Some(_) = queue.pop_front() else {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script radio consume found empty channel {} at {:?}",
+                                channel, output.pos
+                            ),
+                        ));
+                    };
+                }
+                ScriptEffect::DiskWrite { addr, data } => {
+                    self.processor_disks
+                        .entry(output.pos)
+                        .or_insert_with(FxHashMap::default)
+                        .insert(addr, data);
                 }
                 ScriptEffect::PlaceVoxel { offset, material } => {
                     if self.materials.get(material).is_none() {
@@ -2727,6 +2833,7 @@ mod tests {
     };
     use cosmos_script::runtime::{OrbitContextSample, ThrusterSample};
     use cosmos_script::{ProcessorId, SCRIPT_ACTION_RANGE, compile_wasm_component};
+    use cosmos_storage::ScriptDiskPageRecord;
     use rustc_hash::FxHashMap;
     fn tick_wasm(body: &str) -> Vec<u8> {
         compile_wasm_component(&format!("(module {body})")).expect("compile test wasm component")
@@ -4616,6 +4723,131 @@ mod tests {
                 &packet.packet,
                 ServerPacket::ScriptOutput { pos, text }
                     if *pos == processor_pos && text == "iron_ingot"
+            )
+        }));
+    }
+
+    #[test]
+    fn python_scripts_exchange_radio_messages_across_server_ticks() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(26), ClientPacket::hello(SessionId(26), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let sender_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let receiver_pos = WorldPos {
+            x: spawn.x + 1,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let sender = "def tick():\n    radio.send(4, b'ping')\n";
+        let receiver =
+            "def tick():\n    data = radio.recv(4)\n    if data == b'ping':\n        display.print('ping')\n";
+        let _ = server.handle_client_packet(
+            SessionId(26),
+            ClientPacket::ScriptSave {
+                id: ScriptId(71),
+                pos: sender_pos,
+                editor_buffer: sender.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: sender.into(),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(26),
+            ClientPacket::ScriptSave {
+                id: ScriptId(72),
+                pos: receiver_pos,
+                editor_buffer: receiver.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: receiver.into(),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(SessionId(26), ClientPacket::ScriptRun { pos: sender_pos });
+        let _ = server.handle_client_packet(
+            SessionId(26),
+            ClientPacket::ScriptRun { pos: receiver_pos },
+        );
+
+        let first_packets = server.tick_n(1);
+        assert!(!first_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text } if *pos == receiver_pos && text == "ping"
+            )
+        }));
+
+        let second_packets = server.tick_n(1);
+        assert!(second_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text } if *pos == receiver_pos && text == "ping"
+            )
+        }));
+    }
+
+    #[test]
+    fn python_script_persists_disk_pages_and_reads_them_on_next_tick() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("server.redb");
+        let mut server = Server::with_config(&path, ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(27), ClientPacket::hello(SessionId(27), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let source = "def tick():\n    disk.write(9, b'ore')\n    data = disk.read(9)\n    if data == b'ore':\n        display.print('ore')\n";
+        let _ = server.handle_client_packet(
+            SessionId(27),
+            ClientPacket::ScriptSave {
+                id: ScriptId(73),
+                pos: processor_pos,
+                editor_buffer: source.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source.into(),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(27),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let first_packets = server.tick_n(1);
+        assert!(!first_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text } if *pos == processor_pos && text == "ore"
+            )
+        }));
+        let persisted = server
+            .storage
+            .load_scripts()
+            .expect("load persisted scripts")
+            .into_iter()
+            .find(|(_, record)| record.pos == processor_pos)
+            .map(|(_, record)| record)
+            .expect("persisted processor");
+        assert_eq!(
+            persisted.disk_pages,
+            vec![ScriptDiskPageRecord {
+                addr: 9,
+                data: b"ore".to_vec(),
+            }]
+        );
+
+        let second_packets = server.tick_n(1);
+        assert!(second_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text } if *pos == processor_pos && text == "ore"
             )
         }));
     }

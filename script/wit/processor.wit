@@ -80,6 +80,16 @@ interface orbit {
     circularize: func() -> f64;
 }
 
+interface radio {
+    send: func(channel: u8, data: list<u8>);
+    recv: func(channel: u8) -> list<u8>;
+}
+
+interface disk {
+    read: func(addr: u64) -> list<u8>;
+    write: func(addr: u64, data: list<u8>);
+}
+
 interface sorter {
     set-filter: func(dx: s16, dy: s16, dz: s16, material: u16);
 }
@@ -135,6 +145,8 @@ world processor {
     import piston;
     import thruster;
     import orbit;
+    import radio;
+    import disk;
     import sorter;
     import builder;
     import robot;

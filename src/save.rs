@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use cosmos_net::ChunkDataPacket;
@@ -6,10 +7,23 @@ use cosmos_storage::{
     ChatRecord, ChunkRecord, CreatureRecord, DirtyChunk, MachineRecord, ScriptRecord,
     StorageDatabase,
 };
+use serde::{Deserialize, Serialize};
 
+use crate::game_mode::GameMode;
 use crate::ingame::InGameSession;
 pub const LOCAL_PLAYER_ID: u64 = 1;
 pub const CHAT_HISTORY_LIMIT: usize = 100_000;
+pub const DEFAULT_SAVE_NAME: &str = "singleplayer";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveMeta {
+    pub name: String,
+    pub created: u64,
+    pub last_played: u64,
+    pub play_time_seconds: u64,
+    pub world_seed: u64,
+    pub game_mode: GameMode,
+}
 
 #[derive(Debug, Clone)]
 pub struct ResumeSnapshot {
@@ -22,26 +36,43 @@ pub struct ResumeSnapshot {
 }
 
 #[must_use]
-pub fn default_singleplayer_save_path() -> PathBuf {
-    dirs::data_local_dir()
+pub fn save_root_dir() -> PathBuf {
+    dirs::data_dir()
         .unwrap_or_else(|| panic!("local data directory is unavailable"))
         .join("cosmos")
-        .join("singleplayer.redb")
+        .join("saves")
 }
 
 #[must_use]
-pub fn has_singleplayer_save(path: &Path) -> bool {
-    path.exists()
+pub fn default_singleplayer_save_dir() -> PathBuf {
+    save_root_dir().join(DEFAULT_SAVE_NAME)
 }
 
-pub fn save_singleplayer_session(path: &Path, session: &InGameSession) -> anyhow::Result<()> {
-    let Some(parent) = path.parent() else {
-        panic!("save path {} has no parent directory", path.display());
-    };
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("create save directory {}", parent.display()))?;
-    let storage = StorageDatabase::open(path)
-        .with_context(|| format!("open save database {}", path.display()))?;
+#[must_use]
+pub fn world_database_path(save_dir: &Path) -> PathBuf {
+    save_dir.join("world.redb")
+}
+
+#[must_use]
+pub fn save_meta_path(save_dir: &Path) -> PathBuf {
+    save_dir.join("meta.toml")
+}
+
+#[must_use]
+pub fn has_singleplayer_save(save_dir: &Path) -> bool {
+    world_database_path(save_dir).exists()
+}
+
+pub fn save_singleplayer_session(
+    save_dir: &Path,
+    session: &InGameSession,
+    elapsed: Duration,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(save_dir)
+        .with_context(|| format!("create save directory {}", save_dir.display()))?;
+    let database_path = world_database_path(save_dir);
+    let storage = StorageDatabase::open(&database_path)
+        .with_context(|| format!("open save database {}", database_path.display()))?;
     let chunks = session
         .world()
         .voxels()
@@ -62,15 +93,25 @@ pub fn save_singleplayer_session(path: &Path, session: &InGameSession) -> anyhow
     storage.replace_machines(&session.snapshot_machine_records())?;
     storage.replace_scripts(&session.snapshot_script_records())?;
     storage.replace_chat_history(&snapshot_chat_records(session))?;
+    let prior = load_save_meta(save_dir)?;
+    let meta = SaveMeta::updated(
+        prior.as_ref(),
+        DEFAULT_SAVE_NAME,
+        session.active_planet().seed,
+        session.game_mode(),
+        elapsed,
+    );
+    save_save_meta(save_dir, &meta)?;
     Ok(())
 }
 
-pub fn load_singleplayer_snapshot(path: &Path) -> anyhow::Result<Option<ResumeSnapshot>> {
-    if !has_singleplayer_save(path) {
+pub fn load_singleplayer_snapshot(save_dir: &Path) -> anyhow::Result<Option<ResumeSnapshot>> {
+    if !has_singleplayer_save(save_dir) {
         return Ok(None);
     }
-    let storage = StorageDatabase::open(path)
-        .with_context(|| format!("open save database {}", path.display()))?;
+    let database_path = world_database_path(save_dir);
+    let storage = StorageDatabase::open(&database_path)
+        .with_context(|| format!("open save database {}", database_path.display()))?;
     let Some(player) = storage.load_player(LOCAL_PLAYER_ID)? else {
         return Ok(None);
     };
@@ -111,6 +152,52 @@ impl ResumeSnapshot {
     }
 }
 
+impl SaveMeta {
+    #[must_use]
+    pub fn updated(
+        previous: Option<&Self>,
+        name: &str,
+        world_seed: u64,
+        game_mode: GameMode,
+        elapsed: Duration,
+    ) -> Self {
+        let now = unix_timestamp_now();
+        let elapsed_seconds = elapsed.as_secs();
+        let created = previous.map_or(now, |meta| meta.created);
+        let play_time_seconds = previous.map_or(elapsed_seconds, |meta| {
+            meta.play_time_seconds.saturating_add(elapsed_seconds)
+        });
+        Self {
+            name: name.to_owned(),
+            created,
+            last_played: now,
+            play_time_seconds,
+            world_seed,
+            game_mode,
+        }
+    }
+}
+
+pub fn load_save_meta(save_dir: &Path) -> anyhow::Result<Option<SaveMeta>> {
+    let path = save_meta_path(save_dir);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let source = std::fs::read_to_string(&path)
+        .with_context(|| format!("read save metadata {}", path.display()))?;
+    let meta = toml::from_str(&source)
+        .with_context(|| format!("parse save metadata {}", path.display()))?;
+    Ok(Some(meta))
+}
+
+pub fn save_save_meta(save_dir: &Path, meta: &SaveMeta) -> anyhow::Result<()> {
+    std::fs::create_dir_all(save_dir)
+        .with_context(|| format!("create save directory {}", save_dir.display()))?;
+    let path = save_meta_path(save_dir);
+    let source = toml::to_string_pretty(meta).context("serialize save metadata")?;
+    std::fs::write(&path, source).with_context(|| format!("write save metadata {}", path.display()))
+}
+
 fn snapshot_chat_records(session: &InGameSession) -> Vec<ChatRecord> {
     session
         .chat()
@@ -125,12 +212,22 @@ fn snapshot_chat_records(session: &InGameSession) -> Vec<ChatRecord> {
         .collect()
 }
 
+fn unix_timestamp_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time is before unix epoch")
+        .as_secs()
+}
+
 #[cfg(test)]
 mod tests {
     use cosmos_script::compile_wasm_component;
     use tempfile::tempdir;
 
-    use super::{load_singleplayer_snapshot, save_singleplayer_session};
+    use super::{
+        DEFAULT_SAVE_NAME, load_save_meta, load_singleplayer_snapshot, save_meta_path,
+        save_singleplayer_session, world_database_path,
+    };
     use crate::game_mode::GameMode;
     use crate::ingame::InGameSession;
     use cosmos_compiled_assets as compiled_assets;
@@ -140,7 +237,7 @@ mod tests {
     #[test]
     fn singleplayer_save_round_trips_world_player_chat_and_creatures() {
         let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("singleplayer.redb");
+        let save_dir = dir.path().join("singleplayer");
         let planets = compiled_assets::planets();
         let biomes = compiled_assets::biomes();
         let vegetation = compiled_assets::vegetation();
@@ -183,10 +280,14 @@ mod tests {
         let _ = session.tick_world();
         assert!(session.creature_count() > 0);
 
-        save_singleplayer_session(&path, &session).expect("save session");
-        let snapshot = load_singleplayer_snapshot(&path)
+        save_singleplayer_session(&save_dir, &session, std::time::Duration::from_secs(5))
+            .expect("save session");
+        let snapshot = load_singleplayer_snapshot(&save_dir)
             .expect("load snapshot")
             .expect("saved snapshot");
+        let meta = load_save_meta(&save_dir)
+            .expect("load save meta")
+            .expect("saved metadata");
 
         assert_eq!(snapshot.player.position, session.player_position());
         assert_eq!(snapshot.player.inventory, *session.inventory());
@@ -194,6 +295,12 @@ mod tests {
         assert!(!snapshot.chunks.is_empty());
         assert_eq!(snapshot.chat.len(), 1);
         assert_eq!(snapshot.creatures.len(), session.creature_count());
+        assert_eq!(meta.name, DEFAULT_SAVE_NAME);
+        assert_eq!(meta.world_seed, active_planet.seed);
+        assert_eq!(meta.game_mode, GameMode::Survival);
+        assert_eq!(meta.play_time_seconds, 5);
+        assert!(world_database_path(&save_dir).exists());
+        assert!(save_meta_path(&save_dir).exists());
 
         let mut restored_world =
             GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
@@ -223,7 +330,7 @@ mod tests {
     #[test]
     fn singleplayer_save_round_trips_running_python_script_state() {
         let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("singleplayer.redb");
+        let save_dir = dir.path().join("singleplayer");
         let planets = compiled_assets::planets();
         let biomes = compiled_assets::biomes();
         let vegetation = compiled_assets::vegetation();
@@ -297,8 +404,9 @@ mod tests {
         }]);
         assert_eq!(session.world().voxels().get_voxel(target_pos).material, 0);
 
-        save_singleplayer_session(&path, &session).expect("save session");
-        let snapshot = load_singleplayer_snapshot(&path)
+        save_singleplayer_session(&save_dir, &session, std::time::Duration::from_secs(5))
+            .expect("save session");
+        let snapshot = load_singleplayer_snapshot(&save_dir)
             .expect("load snapshot")
             .expect("saved snapshot");
         assert_eq!(snapshot.scripts.len(), 1);
@@ -361,7 +469,7 @@ mod tests {
     #[test]
     fn singleplayer_save_round_trips_python_script_disk_pages() {
         let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("singleplayer.redb");
+        let save_dir = dir.path().join("singleplayer");
         let planets = compiled_assets::planets();
         let biomes = compiled_assets::biomes();
         let vegetation = compiled_assets::vegetation();
@@ -429,8 +537,9 @@ mod tests {
         }]);
 
         let _ = session.tick_world();
-        save_singleplayer_session(&path, &session).expect("save session");
-        let snapshot = load_singleplayer_snapshot(&path)
+        save_singleplayer_session(&save_dir, &session, std::time::Duration::from_secs(5))
+            .expect("save session");
+        let snapshot = load_singleplayer_snapshot(&save_dir)
             .expect("load snapshot")
             .expect("saved snapshot");
         assert_eq!(snapshot.scripts.len(), 1);
@@ -466,7 +575,7 @@ mod tests {
     #[test]
     fn singleplayer_save_round_trips_running_wasm_script_state() {
         let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("singleplayer.redb");
+        let save_dir = dir.path().join("singleplayer");
         let planets = compiled_assets::planets();
         let biomes = compiled_assets::biomes();
         let vegetation = compiled_assets::vegetation();
@@ -553,8 +662,9 @@ mod tests {
         }]);
         assert_eq!(session.world().voxels().get_voxel(target_pos).material, 0);
 
-        save_singleplayer_session(&path, &session).expect("save session");
-        let snapshot = load_singleplayer_snapshot(&path)
+        save_singleplayer_session(&save_dir, &session, std::time::Duration::from_secs(5))
+            .expect("save session");
+        let snapshot = load_singleplayer_snapshot(&save_dir)
             .expect("load snapshot")
             .expect("saved snapshot");
         assert_eq!(snapshot.scripts.len(), 1);
@@ -618,7 +728,7 @@ mod tests {
     #[test]
     fn singleplayer_save_round_trips_machine_state() {
         let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("singleplayer.redb");
+        let save_dir = dir.path().join("singleplayer");
         let planets = compiled_assets::planets();
         let biomes = compiled_assets::biomes();
         let vegetation = compiled_assets::vegetation();
@@ -713,8 +823,9 @@ mod tests {
             running: true,
         }]);
 
-        save_singleplayer_session(&path, &session).expect("save session");
-        let snapshot = load_singleplayer_snapshot(&path)
+        save_singleplayer_session(&save_dir, &session, std::time::Duration::from_secs(5))
+            .expect("save session");
+        let snapshot = load_singleplayer_snapshot(&save_dir)
             .expect("load snapshot")
             .expect("saved snapshot");
         assert_eq!(snapshot.machines.len(), 2);

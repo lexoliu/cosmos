@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::achievement::AchievementRegistry;
@@ -134,9 +135,10 @@ pub struct CosmosApp {
     pub creatures: CreatureRegistry,
     pub behaviors: BehaviorTreeRegistry,
     pub localizer: Localizer,
-    pub save_path: PathBuf,
+    pub save_dir: PathBuf,
     pub settings: AppSettings,
     settings_path: PathBuf,
+    session_started_at: Option<Instant>,
 }
 
 impl CosmosApp {
@@ -153,11 +155,11 @@ impl CosmosApp {
         let achievements = compiled_assets::achievements();
         let creatures = compiled_assets::creatures();
         let behaviors = compiled_assets::behaviors();
-        let save_path = save::default_singleplayer_save_path();
+        let save_dir = save::default_singleplayer_save_dir();
         let settings_path = default_settings_path();
         let settings = AppSettings::load_or_default(&settings_path).expect("load app settings");
         let mut menu = StartMenuState::default();
-        menu.set_continue_available(save::has_singleplayer_save(&save_path));
+        menu.set_continue_available(save::has_singleplayer_save(&save_dir));
         Self {
             screen: AppScreen::StartMenu(menu),
             planets,
@@ -172,9 +174,10 @@ impl CosmosApp {
             creatures,
             behaviors,
             localizer: Localizer::load(settings.language),
-            save_path,
+            save_dir,
             settings,
             settings_path,
+            session_started_at: None,
         }
     }
 
@@ -219,6 +222,7 @@ impl CosmosApp {
                     if let Some(snapshot) = resume {
                         snapshot.restore_session(&mut session);
                     }
+                    self.session_started_at = Some(Instant::now());
                     self.screen = AppScreen::InGame(session);
                 }
                 0
@@ -271,7 +275,7 @@ impl CosmosApp {
                 ))
             }
             StartMenuAction::Continue => {
-                let snapshot = save::load_singleplayer_snapshot(&self.save_path)
+                let snapshot = save::load_singleplayer_snapshot(&self.save_dir)
                     .expect("load singleplayer save snapshot")
                     .expect("continue selected without save data");
                 let active_planet = self
@@ -299,19 +303,28 @@ impl CosmosApp {
 
     pub fn return_to_start_menu(&mut self) {
         let mut menu = StartMenuState::default();
-        menu.set_continue_available(save::has_singleplayer_save(&self.save_path));
-        if let AppScreen::InGame(session) = &self.screen {
-            save::save_singleplayer_session(&self.save_path, session)
+        menu.set_continue_available(save::has_singleplayer_save(&self.save_dir));
+        let elapsed = self.elapsed_session_time();
+        let saved = if let AppScreen::InGame(session) = &self.screen {
+            save::save_singleplayer_session(&self.save_dir, session, elapsed)
                 .expect("save singleplayer session");
+            true
+        } else {
+            false
+        };
+        if saved {
             menu.set_continue_available(true);
+            self.session_started_at = None;
         }
         self.screen = AppScreen::StartMenu(menu);
     }
 
     pub fn prepare_exit(&mut self) {
+        let elapsed = self.elapsed_session_time();
         if let AppScreen::InGame(session) = &self.screen {
-            save::save_singleplayer_session(&self.save_path, session)
+            save::save_singleplayer_session(&self.save_dir, session, elapsed)
                 .expect("save singleplayer session");
+            self.session_started_at = None;
         }
         self.screen = AppScreen::Exiting;
     }
@@ -343,5 +356,10 @@ impl CosmosApp {
         self.settings
             .save(&self.settings_path)
             .expect("persist app settings");
+    }
+
+    fn elapsed_session_time(&self) -> Duration {
+        self.session_started_at
+            .map_or(Duration::ZERO, |started_at| started_at.elapsed())
     }
 }

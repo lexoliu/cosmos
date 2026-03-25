@@ -1,6 +1,6 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Language {
     English,
     Japanese,
@@ -59,6 +59,23 @@ pub struct LoadingStrings {
 pub struct SettingsStrings {
     pub title: String,
     pub language: String,
+    pub quality: String,
+    pub quality_standard: String,
+    pub quality_high: String,
+    pub audio: String,
+    pub master_volume: String,
+    pub music_volume: String,
+    pub effects_volume: String,
+    pub voice_volume: String,
+    pub ambient_volume: String,
+    pub controls: String,
+    pub move_forward: String,
+    pub move_backward: String,
+    pub move_left: String,
+    pub move_right: String,
+    pub open_chat: String,
+    pub toggle_script_editor: String,
+    pub press_key: String,
     pub english: String,
     pub japanese: String,
     pub simplified_chinese: String,
@@ -118,7 +135,10 @@ impl Localizer {
                 include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/i18n/ja.toml"))
             }
             Language::SimplifiedChinese => {
-                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/i18n/zh-CN.toml"))
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/assets/i18n/zh-CN.toml"
+                ))
             }
             Language::Korean => {
                 include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/i18n/ko.toml"))

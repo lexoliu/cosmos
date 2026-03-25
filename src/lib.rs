@@ -8,3 +8,4 @@ pub mod menu;
 pub mod menu_view;
 pub mod save;
 pub mod scripting;
+pub mod settings;

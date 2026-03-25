@@ -17,6 +17,7 @@ use crate::interaction::{
 use crate::menu_view::{LoadingViewModel, StartMenuItemViewModel, StartMenuViewModel};
 use crate::render_bridge::RenderBridge;
 use crate::scripting::ScriptMessageKind;
+use crate::settings::{BindingAction, CharacterBinding, GraphicsQuality};
 use cosmos_core::script::ScriptLanguage;
 use cosmos_render::GpuContext;
 
@@ -124,7 +125,7 @@ impl ClientRuntime {
                         .label(&self.app.localizer.strings().game_mode),
                 )
             }
-            AppScreen::Settings => {
+            AppScreen::Settings(_) => {
                 let strings = &self.app.localizer.strings().settings;
                 format!("{} — {}", strings.title, self.current_language_label())
             }
@@ -186,6 +187,33 @@ impl ClientRuntime {
     }
 
     fn handle_pressed_key(&mut self, event_loop: &ActiveEventLoop, key: &Key) {
+        let pending_binding = match &self.app.screen {
+            AppScreen::Settings(state) => state.awaiting_binding,
+            AppScreen::StartMenu(_)
+            | AppScreen::Loading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Exiting => None,
+        };
+        if let Some(action) = pending_binding {
+            match key {
+                Key::Named(NamedKey::Escape) => {
+                    if let AppScreen::Settings(state) = &mut self.app.screen {
+                        state.awaiting_binding = None;
+                    }
+                }
+                _ => {
+                    if let Some(binding) = CharacterBinding::from_key(key) {
+                        self.app.rebind_control(action, binding);
+                        if let AppScreen::Settings(state) = &mut self.app.screen {
+                            state.awaiting_binding = None;
+                        }
+                    }
+                }
+            }
+            self.update_window_title();
+            return;
+        }
+
         let action = match &self.app.screen {
             AppScreen::StartMenu(_) => match key {
                 Key::Named(NamedKey::ArrowDown) => InputAction::MenuNext,
@@ -200,33 +228,63 @@ impl ClientRuntime {
             AppScreen::InGame(session) => match key {
                 Key::Named(NamedKey::Escape) if session.chat().is_open() => InputAction::Activate,
                 Key::Named(NamedKey::Escape) => InputAction::ReturnToMenu,
-                Key::Character(text)
-                    if (text == "t" || text == "T") && !session.chat().is_open() =>
+                _ if self
+                    .app
+                    .settings
+                    .controls
+                    .binding(BindingAction::OpenChat)
+                    .matches(key)
+                    && !session.chat().is_open() =>
                 {
                     InputAction::OpenChat
                 }
-                Key::Character(text)
-                    if !session.chat().is_open() && (text == "p" || text == "P") =>
+                _ if self
+                    .app
+                    .settings
+                    .controls
+                    .binding(BindingAction::ToggleScriptEditor)
+                    .matches(key)
+                    && !session.chat().is_open() =>
                 {
                     InputAction::ToggleScriptEditor
                 }
-                Key::Character(text)
-                    if !session.chat().is_open() && (text == "w" || text == "W") =>
+                _ if self
+                    .app
+                    .settings
+                    .controls
+                    .binding(BindingAction::MoveForward)
+                    .matches(key)
+                    && !session.chat().is_open() =>
                 {
                     InputAction::Move(CameraMove::Forward)
                 }
-                Key::Character(text)
-                    if !session.chat().is_open() && (text == "s" || text == "S") =>
+                _ if self
+                    .app
+                    .settings
+                    .controls
+                    .binding(BindingAction::MoveBackward)
+                    .matches(key)
+                    && !session.chat().is_open() =>
                 {
                     InputAction::Move(CameraMove::Backward)
                 }
-                Key::Character(text)
-                    if !session.chat().is_open() && (text == "a" || text == "A") =>
+                _ if self
+                    .app
+                    .settings
+                    .controls
+                    .binding(BindingAction::MoveLeft)
+                    .matches(key)
+                    && !session.chat().is_open() =>
                 {
                     InputAction::Move(CameraMove::Left)
                 }
-                Key::Character(text)
-                    if !session.chat().is_open() && (text == "d" || text == "D") =>
+                _ if self
+                    .app
+                    .settings
+                    .controls
+                    .binding(BindingAction::MoveRight)
+                    .matches(key)
+                    && !session.chat().is_open() =>
                 {
                     InputAction::Move(CameraMove::Right)
                 }
@@ -259,7 +317,7 @@ impl ClientRuntime {
                 }
                 _ => InputAction::None,
             },
-            AppScreen::Settings => match key {
+            AppScreen::Settings(_) => match key {
                 Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape) => {
                     InputAction::ReturnToMenu
                 }
@@ -358,7 +416,7 @@ impl ClientRuntime {
                 let state = session.state();
                 (state.completed_steps() as u32, state.total_steps() as u32)
             }
-            AppScreen::Settings => match self.app.localizer.language() {
+            AppScreen::Settings(_) => match self.app.localizer.language() {
                 Language::English => (0, 4),
                 Language::Japanese => (1, 4),
                 Language::SimplifiedChinese => (2, 4),
@@ -390,7 +448,7 @@ impl ClientRuntime {
                 1
             }
             AppScreen::InGame(_) => 0,
-            AppScreen::Settings => 5,
+            AppScreen::Settings(_) => 5,
             AppScreen::Exiting => {
                 event_loop.exit();
                 0
@@ -546,6 +604,10 @@ fn draw_screen_ui(
     frame_index: u32,
 ) {
     let localizer = app.localizer.clone();
+    if matches!(app.screen, AppScreen::Settings(_)) {
+        draw_settings_ui(ctx, app, &localizer);
+        return;
+    }
     match &mut app.screen {
         AppScreen::StartMenu(menu) => {
             let model = StartMenuViewModel::from_state(menu, &localizer);
@@ -617,36 +679,6 @@ fn draw_screen_ui(
                     );
                 });
             });
-        }
-        AppScreen::Settings => {
-            let settings = &localizer.strings().settings;
-            let mut selected_language = app.localizer.language();
-            let mut go_back = false;
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(60.0);
-                    ui.heading(&settings.title);
-                    ui.add_space(12.0);
-                    ui.label(&settings.language);
-                    for language in Language::all() {
-                        ui.radio_value(
-                            &mut selected_language,
-                            language,
-                            app.localizer.language_label(language),
-                        );
-                    }
-                    ui.add_space(12.0);
-                    if ui.button(&settings.back).clicked() {
-                        go_back = true;
-                    }
-                });
-            });
-            if selected_language != app.localizer.language() {
-                app.set_language(selected_language);
-            }
-            if go_back {
-                app.return_to_start_menu();
-            }
         }
         AppScreen::InGame(session) => {
             let hud =
@@ -852,7 +884,102 @@ fn draw_screen_ui(
                 ctx.request_repaint();
             }
         }
+        AppScreen::Settings(_) => unreachable!("settings screen handled before UI match"),
         AppScreen::Exiting => {}
+    }
+}
+
+fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate::i18n::Localizer) {
+    let settings = &localizer.strings().settings;
+    let mut draft = app.settings.clone();
+    let mut go_back = false;
+    let mut awaiting_binding = match &app.screen {
+        AppScreen::Settings(state) => state.awaiting_binding,
+        AppScreen::StartMenu(_)
+        | AppScreen::Loading(_)
+        | AppScreen::InGame(_)
+        | AppScreen::Exiting => panic!("settings UI rendered outside settings screen"),
+    };
+
+    egui::CentralPanel::default().show(ctx, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(60.0);
+            ui.heading(&settings.title);
+            ui.add_space(12.0);
+            ui.label(&settings.language);
+            for language in Language::all() {
+                ui.radio_value(
+                    &mut draft.language,
+                    language,
+                    app.localizer.language_label(language),
+                );
+            }
+            ui.add_space(12.0);
+            ui.label(&settings.quality);
+            for quality in GraphicsQuality::all() {
+                let label = match quality {
+                    GraphicsQuality::Standard => &settings.quality_standard,
+                    GraphicsQuality::High => &settings.quality_high,
+                };
+                ui.radio_value(&mut draft.graphics_quality, quality, label);
+            }
+            ui.add_space(12.0);
+            ui.heading(&settings.audio);
+            ui.add(
+                egui::Slider::new(&mut draft.audio.master, 0.0..=1.0).text(&settings.master_volume),
+            );
+            ui.add(
+                egui::Slider::new(&mut draft.audio.music, 0.0..=1.0).text(&settings.music_volume),
+            );
+            ui.add(
+                egui::Slider::new(&mut draft.audio.effects, 0.0..=1.0)
+                    .text(&settings.effects_volume),
+            );
+            ui.add(
+                egui::Slider::new(&mut draft.audio.voice, 0.0..=1.0).text(&settings.voice_volume),
+            );
+            ui.add(
+                egui::Slider::new(&mut draft.audio.ambient, 0.0..=1.0)
+                    .text(&settings.ambient_volume),
+            );
+            ui.add_space(12.0);
+            ui.heading(&settings.controls);
+            for action in BindingAction::all() {
+                let action_label = match action {
+                    BindingAction::MoveForward => &settings.move_forward,
+                    BindingAction::MoveBackward => &settings.move_backward,
+                    BindingAction::MoveLeft => &settings.move_left,
+                    BindingAction::MoveRight => &settings.move_right,
+                    BindingAction::OpenChat => &settings.open_chat,
+                    BindingAction::ToggleScriptEditor => &settings.toggle_script_editor,
+                };
+                ui.horizontal(|ui| {
+                    ui.label(action_label);
+                    let button_label = if awaiting_binding == Some(action) {
+                        settings.press_key.clone()
+                    } else {
+                        app.settings.controls.binding(action).label()
+                    };
+                    if ui.button(button_label).clicked() {
+                        awaiting_binding = Some(action);
+                    }
+                });
+            }
+            ui.add_space(12.0);
+            if ui.button(&settings.back).clicked() {
+                go_back = true;
+            }
+        });
+    });
+
+    if draft != app.settings {
+        app.apply_settings(draft);
+    }
+    if let AppScreen::Settings(state) = &mut app.screen {
+        state.awaiting_binding = awaiting_binding;
+    }
+    if go_back {
+        app.return_to_start_menu();
     }
 }
 

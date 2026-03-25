@@ -22,6 +22,12 @@ fn language_bundles_load() {
     assert_eq!(en.strings().loading.title, "Launching Cosmos");
     assert_eq!(ja.strings().loading.generate_world, "ワールドを生成中");
     assert_eq!(en.strings().settings.language, "Language");
+    assert_eq!(en.strings().settings.quality_standard, "Standard");
+    assert_eq!(zh.strings().settings.master_volume, "主音量");
+    assert_eq!(
+        ja.strings().settings.toggle_script_editor,
+        "スクリプトエディタ切替"
+    );
     assert_eq!(ja.strings().settings.back, "戻る");
 }
 

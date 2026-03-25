@@ -13,6 +13,7 @@ mod render_bridge;
 mod runtime;
 mod save;
 mod scripting;
+mod settings;
 
 use app::CosmosApp;
 use runtime::ClientRuntime;

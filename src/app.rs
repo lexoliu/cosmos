@@ -19,13 +19,16 @@ use crate::ingame::InGameSession;
 use crate::loading::{LoadingPhase, LoadingState};
 use crate::menu::{StartMenuAction, StartMenuState};
 use crate::save::{self, ResumeSnapshot};
+use crate::settings::{
+    AppSettings, BindingAction, CharacterBinding, SettingsScreenState, default_settings_path,
+};
 
 #[derive(Debug)]
 pub enum AppScreen {
     StartMenu(StartMenuState),
     Loading(LoadingSession),
     InGame(InGameSession),
-    Settings,
+    Settings(SettingsScreenState),
     Exiting,
 }
 
@@ -132,6 +135,8 @@ pub struct CosmosApp {
     pub behaviors: BehaviorTreeRegistry,
     pub localizer: Localizer,
     pub save_path: PathBuf,
+    pub settings: AppSettings,
+    settings_path: PathBuf,
 }
 
 impl CosmosApp {
@@ -149,6 +154,8 @@ impl CosmosApp {
         let creatures = compiled_assets::creatures();
         let behaviors = compiled_assets::behaviors();
         let save_path = save::default_singleplayer_save_path();
+        let settings_path = default_settings_path();
+        let settings = AppSettings::load_or_default(&settings_path).expect("load app settings");
         let mut menu = StartMenuState::default();
         menu.set_continue_available(save::has_singleplayer_save(&save_path));
         Self {
@@ -164,8 +171,10 @@ impl CosmosApp {
             achievements,
             creatures,
             behaviors,
-            localizer: Localizer::load(Language::English),
+            localizer: Localizer::load(settings.language),
             save_path,
+            settings,
+            settings_path,
         }
     }
 
@@ -175,7 +184,7 @@ impl CosmosApp {
             AppScreen::InGame(session) => session.active_planet().spawn_point,
             AppScreen::StartMenu(_)
             | AppScreen::Loading(_)
-            | AppScreen::Settings
+            | AppScreen::Settings(_)
             | AppScreen::Exiting => None,
         }
     }
@@ -220,7 +229,7 @@ impl CosmosApp {
                     .get_voxel_lazy(WorldPos { x: 0, y: 0, z: 0 });
                 if voxel.material != 0 { 1 } else { 0 }
             }
-            AppScreen::Settings | AppScreen::Exiting => 0,
+            AppScreen::Settings(_) | AppScreen::Exiting => 0,
         }
     }
 
@@ -233,7 +242,7 @@ impl CosmosApp {
             ),
             AppScreen::Loading(_)
             | AppScreen::InGame(_)
-            | AppScreen::Settings
+            | AppScreen::Settings(_)
             | AppScreen::Exiting => return,
         };
 
@@ -283,7 +292,7 @@ impl CosmosApp {
                     Some(snapshot),
                 ))
             }
-            StartMenuAction::Settings => AppScreen::Settings,
+            StartMenuAction::Settings => AppScreen::Settings(SettingsScreenState::default()),
             StartMenuAction::Exit => AppScreen::Exiting,
         };
     }
@@ -308,11 +317,31 @@ impl CosmosApp {
     }
 
     pub fn set_language(&mut self, language: Language) {
+        self.settings.language = language;
         self.localizer = Localizer::load(language);
+        self.persist_settings();
     }
 
     pub fn cycle_language(&mut self) {
         let next = self.localizer.language().next();
         self.set_language(next);
+    }
+
+    pub fn apply_settings(&mut self, settings: AppSettings) {
+        settings.validate();
+        self.localizer = Localizer::load(settings.language);
+        self.settings = settings;
+        self.persist_settings();
+    }
+
+    pub fn rebind_control(&mut self, action: BindingAction, binding: CharacterBinding) {
+        self.settings.controls.set_binding(action, binding);
+        self.persist_settings();
+    }
+
+    fn persist_settings(&self) {
+        self.settings
+            .save(&self.settings_path)
+            .expect("persist app settings");
     }
 }

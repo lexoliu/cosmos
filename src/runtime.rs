@@ -1508,6 +1508,7 @@ fn draw_screen_ui(
             });
         }
         AppScreen::InGame(session) => {
+            let hud_strings = &localizer.strings().hud;
             let hud = SurvivalHudViewModel::from_session(
                 session,
                 camera,
@@ -1519,11 +1520,10 @@ fn draw_screen_ui(
                 crate::interaction::DebugOverlayViewModel::from_session(
                     session,
                     smoothed_fps.round() as u16,
-                    &localizer.strings().hud,
+                    hud_strings,
                 )
             });
-            let machine_panel =
-                MachinePanelViewModel::from_session(session, &localizer.strings().hud);
+            let machine_panel = MachinePanelViewModel::from_session(session, hud_strings);
             let achievements =
                 AchievementMenuViewModel::from_progress(session.achievements(), session.progress());
             draw_warning_overlay(ctx, &hud.warning_overlay, frame_index);
@@ -1715,6 +1715,143 @@ fn draw_screen_ui(
                                 secondary,
                             });
                         }
+                        ui.separator();
+                        let selection = session.blueprint_selection();
+                        let selection_value = selection
+                            .map(|selection| {
+                                format!(
+                                    "{}x{}x{} ({}, {}, {}) -> ({}, {}, {})",
+                                    selection.size[0],
+                                    selection.size[1],
+                                    selection.size[2],
+                                    selection.start.x,
+                                    selection.start.y,
+                                    selection.start.z,
+                                    selection.end.x,
+                                    selection.end.y,
+                                    selection.end.z
+                                )
+                            })
+                            .unwrap_or_else(|| hud_strings.blueprint_none.clone());
+                        ui.label(format!(
+                            "{}: {}",
+                            hud_strings.blueprint_selection, selection_value
+                        ));
+                        let active_blueprint = session.active_blueprint().cloned();
+                        let active_value = active_blueprint
+                            .as_ref()
+                            .map(|blueprint| {
+                                format!(
+                                    "{}x{}x{} / {}",
+                                    blueprint.size[0],
+                                    blueprint.size[1],
+                                    blueprint.size[2],
+                                    blueprint.voxels.len()
+                                )
+                            })
+                            .unwrap_or_else(|| hud_strings.blueprint_none.clone());
+                        ui.label(format!(
+                            "{}: {}",
+                            hud_strings.blueprint_active, active_value
+                        ));
+                        ui.horizontal(|ui| {
+                            ui.label(&hud_strings.blueprint_name);
+                            ui.add(
+                                egui::TextEdit::singleline(session.blueprint_name_mut())
+                                    .desired_width(144.0),
+                            );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(target) = session.target() {
+                                if ui.button(&hud_strings.blueprint_start).clicked() {
+                                    session.start_blueprint_selection(target.hit);
+                                }
+                                if ui.button(&hud_strings.blueprint_end).clicked() {
+                                    session.finish_blueprint_selection(target.hit);
+                                }
+                            }
+                            if ui.button(&hud_strings.blueprint_clear).clicked() {
+                                session.clear_blueprint_selection();
+                            }
+                        });
+                        let blueprint_name = session.blueprint_name().trim().to_owned();
+                        let can_capture = selection.is_some_and(|selection| selection.capturable);
+                        if ui
+                            .add_enabled(
+                                can_capture,
+                                egui::Button::new(&hud_strings.blueprint_capture),
+                            )
+                            .clicked()
+                        {
+                            let _ = session.capture_blueprint_selection();
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let has_blueprint = active_blueprint.is_some();
+                            if ui
+                                .add_enabled(
+                                    has_blueprint && !blueprint_name.is_empty(),
+                                    egui::Button::new(&hud_strings.blueprint_save),
+                                )
+                                .clicked()
+                            {
+                                let blueprint = active_blueprint
+                                    .clone()
+                                    .expect("save button requires an active blueprint");
+                                match save::save_blueprint(&blueprint_name, &blueprint) {
+                                    Ok(_) => {
+                                        session.push_system_message(format!(
+                                            "Saved blueprint {}",
+                                            blueprint_name
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        session.push_system_message(format!(
+                                            "Failed to save blueprint {}: {error}",
+                                            blueprint_name
+                                        ));
+                                    }
+                                }
+                            }
+                            if ui
+                                .add_enabled(
+                                    !blueprint_name.is_empty(),
+                                    egui::Button::new(&hud_strings.blueprint_load),
+                                )
+                                .clicked()
+                            {
+                                match save::load_blueprint(&blueprint_name) {
+                                    Ok(blueprint) => {
+                                        let voxel_count = blueprint.voxels.len();
+                                        session.set_active_blueprint(blueprint);
+                                        session.push_system_message(format!(
+                                            "Loaded blueprint {} ({voxel_count} voxels)",
+                                            blueprint_name
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        session.push_system_message(format!(
+                                            "Failed to load blueprint {}: {error}",
+                                            blueprint_name
+                                        ));
+                                    }
+                                }
+                            }
+                            if ui
+                                .add_enabled(
+                                    has_blueprint,
+                                    egui::Button::new(&hud_strings.blueprint_stamp),
+                                )
+                                .clicked()
+                            {
+                                if session.stamp_active_blueprint() {
+                                    session.push_system_message("Stamped active blueprint");
+                                } else {
+                                    session.push_system_message(
+                                        "Blueprint stamp requires a valid target and materials",
+                                    );
+                                }
+                            }
+                        });
                     });
                 });
 

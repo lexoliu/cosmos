@@ -7,6 +7,7 @@ use cosmos_core::coord::{LocalPos, WorldPos};
 use cosmos_core::direction::Direction;
 use cosmos_core::voxel::MaterialId;
 use cosmos_industry::MachineStatus;
+use serde::{Deserialize, Serialize};
 
 use crate::actors::PlayerBodyParts;
 use crate::camera::CameraState;
@@ -193,13 +194,13 @@ impl MirrorPlane {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlueprintVoxel {
     pub local: LocalPos,
     pub material: MaterialId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Blueprint {
     pub size: [u8; 3],
     pub voxels: Vec<BlueprintVoxel>,

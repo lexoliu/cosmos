@@ -5,7 +5,7 @@ use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
 use cosmos_core::actor::{ActorPose, MoveOutcome, WorldActor, can_interact_with, can_see_target};
 use cosmos_core::behavior::BehaviorNode;
 use cosmos_core::behavior::behavior_tree_can_attack;
-use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_core::coord::{CHUNK_SIZE, ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::creature::{
     CreatureDef, LocomotionType, creature_display_material_runtime,
     spawn_allows_planet_type_runtime,
@@ -51,8 +51,8 @@ use crate::actors::{
 };
 use crate::game_mode::GameMode;
 use crate::interaction::{
-    AchievementToastViewModel, BrushShape, BuildBrush, ChatCommand, ChatEntry, ChatMessageKind,
-    ChatState, MirrorPlane,
+    AchievementToastViewModel, Blueprint, BlueprintVoxel, BrushShape, BuildBrush, ChatCommand,
+    ChatEntry, ChatMessageKind, ChatState, MirrorPlane,
 };
 use crate::scripting::{
     ScriptEditorState, ScriptMessageKind, ScriptProcessorState, compile_wasm_program,
@@ -61,6 +61,7 @@ use crate::scripting::{
 pub const QUICKBAR_SIZE: usize = HOTBAR_SIZE;
 pub const DEFAULT_SURVIVAL_VALUE: u16 = 100;
 const MAX_BUILD_BRUSH_DIMENSION: u8 = 8;
+const MAX_BLUEPRINT_DIMENSION: u16 = CHUNK_SIZE as u16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InteractionTarget {
@@ -236,6 +237,9 @@ pub struct InGameSession {
     inventory: Inventory,
     target: Option<InteractionTarget>,
     build_tool: BuildToolState,
+    blueprint_selection: Option<BlueprintSelection>,
+    active_blueprint: Option<Blueprint>,
+    blueprint_name: String,
     chat: ChatState,
     toasts: VecDeque<AchievementToastViewModel>,
     pending_packets: Vec<ServerPacket>,
@@ -259,6 +263,20 @@ pub struct MachinePanelState {
 pub struct BuildToolState {
     pub brush: BuildBrush,
     pub symmetry: Option<MirrorPlane>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlueprintSelection {
+    pub start: WorldPos,
+    pub end: WorldPos,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlueprintSelectionSnapshot {
+    pub start: WorldPos,
+    pub end: WorldPos,
+    pub size: [u16; 3],
+    pub capturable: bool,
 }
 
 impl Default for BuildToolState {
@@ -299,6 +317,30 @@ impl BuildToolState {
             BrushShape::Cylinder => BuildBrush::cylinder(brush.primary, brush.secondary),
         };
     }
+}
+
+fn blueprint_bounds(selection: BlueprintSelection) -> (WorldPos, WorldPos) {
+    (
+        WorldPos {
+            x: selection.start.x.min(selection.end.x),
+            y: selection.start.y.min(selection.end.y),
+            z: selection.start.z.min(selection.end.z),
+        },
+        WorldPos {
+            x: selection.start.x.max(selection.end.x),
+            y: selection.start.y.max(selection.end.y),
+            z: selection.start.z.max(selection.end.z),
+        },
+    )
+}
+
+fn blueprint_selection_size(selection: BlueprintSelection) -> [u16; 3] {
+    let (min, max) = blueprint_bounds(selection);
+    [
+        u16::try_from(max.x - min.x + 1).expect("blueprint width overflowed u16"),
+        u16::try_from(max.y - min.y + 1).expect("blueprint height overflowed u16"),
+        u16::try_from(max.z - min.z + 1).expect("blueprint depth overflowed u16"),
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -443,6 +485,9 @@ impl InGameSession {
             inventory,
             target: None,
             build_tool: BuildToolState::default(),
+            blueprint_selection: None,
+            active_blueprint: None,
+            blueprint_name: "blueprint".to_owned(),
             chat: ChatState::new(),
             toasts: VecDeque::new(),
             pending_packets: Vec::new(),
@@ -1110,6 +1155,35 @@ impl InGameSession {
         self.build_tool
     }
 
+    #[must_use]
+    pub fn blueprint_selection(&self) -> Option<BlueprintSelectionSnapshot> {
+        self.blueprint_selection.map(|selection| {
+            let size = blueprint_selection_size(selection);
+            BlueprintSelectionSnapshot {
+                start: selection.start,
+                end: selection.end,
+                size,
+                capturable: size
+                    .into_iter()
+                    .all(|extent| extent <= MAX_BLUEPRINT_DIMENSION),
+            }
+        })
+    }
+
+    #[must_use]
+    pub fn active_blueprint(&self) -> Option<&Blueprint> {
+        self.active_blueprint.as_ref()
+    }
+
+    #[must_use]
+    pub fn blueprint_name(&self) -> &str {
+        &self.blueprint_name
+    }
+
+    pub fn blueprint_name_mut(&mut self) -> &mut String {
+        &mut self.blueprint_name
+    }
+
     pub fn apply_probe(&mut self, probe: InteractionProbeResult) {
         self.target = probe.hit.and_then(|mut target| {
             target.material = self.world.get_voxel_lazy(target.hit).material;
@@ -1191,6 +1265,14 @@ impl InGameSession {
         true
     }
 
+    pub fn push_system_message(&mut self, content: impl Into<String>) {
+        self.chat.push(ChatEntry {
+            sender: "system".into(),
+            content: content.into(),
+            kind: ChatMessageKind::System,
+        });
+    }
+
     #[must_use]
     pub fn progress(&self) -> &PlayerAchievements {
         &self.progress
@@ -1243,6 +1325,56 @@ impl InGameSession {
 
     pub fn set_build_symmetry(&mut self, symmetry: Option<MirrorPlane>) {
         self.build_tool.symmetry = symmetry;
+    }
+
+    pub fn start_blueprint_selection(&mut self, pos: WorldPos) {
+        self.blueprint_selection = Some(BlueprintSelection {
+            start: pos,
+            end: pos,
+        });
+    }
+
+    pub fn finish_blueprint_selection(&mut self, pos: WorldPos) {
+        let Some(selection) = self.blueprint_selection.as_mut() else {
+            self.start_blueprint_selection(pos);
+            return;
+        };
+        selection.end = pos;
+    }
+
+    pub fn clear_blueprint_selection(&mut self) {
+        self.blueprint_selection = None;
+    }
+
+    pub fn capture_blueprint_selection(&mut self) -> bool {
+        let Some(selection) = self.blueprint_selection else {
+            return false;
+        };
+        let size = blueprint_selection_size(selection);
+        assert!(
+            size.into_iter()
+                .all(|extent| extent <= MAX_BLUEPRINT_DIMENSION),
+            "blueprint selection exceeds supported {}x{}x{} volume",
+            MAX_BLUEPRINT_DIMENSION,
+            MAX_BLUEPRINT_DIMENSION,
+            MAX_BLUEPRINT_DIMENSION
+        );
+        self.active_blueprint = Some(self.capture_blueprint(selection));
+        true
+    }
+
+    pub fn set_active_blueprint(&mut self, blueprint: Blueprint) {
+        self.active_blueprint = Some(blueprint);
+    }
+
+    pub fn stamp_active_blueprint(&mut self) -> bool {
+        let Some(target) = self.target else {
+            return false;
+        };
+        let Some(blueprint) = self.active_blueprint.clone() else {
+            return false;
+        };
+        self.place_blueprint(target.place, &blueprint)
     }
 
     pub fn cycle_slot(&mut self, delta: i32) {
@@ -1374,55 +1506,12 @@ impl InGameSession {
         if material == 0 {
             return false;
         }
-        let placements = self
-            .build_target_positions(target.place, target.face)
-            .into_iter()
-            .filter(|&pos| can_interact_with(&self.player, pos))
-            .filter(|&pos| self.world.get_voxel_lazy(pos).material == 0)
-            .collect::<Vec<_>>();
-        if placements.is_empty() {
-            return false;
-        }
-        let placement_count =
-            u16::try_from(placements.len()).expect("build placement count overflowed u16");
-        if self.available_count(material) < placement_count {
-            return false;
-        }
-        let extracted = extract_stack(&mut self.inventory, &self.items, material, placement_count);
-        assert_eq!(
-            extracted, placement_count,
-            "inventory extraction must match validated build placement count"
+        let placements = self.collect_placeable_positions(
+            self.build_target_positions(target.place, target.face)
+                .into_iter()
+                .map(|pos| (pos, material)),
         );
-        let mut built_any = false;
-        let mut built_shelter = false;
-        for pos in placements {
-            if material == self.robot_material() {
-                built_any |= self.deploy_robot(pos);
-                continue;
-            }
-            built_shelter |=
-                place_voxel_for_player(&mut self.world, &self.materials, pos, material);
-            if material == self.processor_material() {
-                let state = self.default_processor_state(pos, material);
-                self.machine_blocks.insert(pos, state.machine.clone());
-                self.processor_radios.insert(pos, FxHashMap::default());
-                self.processor_disks.insert(pos, FxHashMap::default());
-                self.processor_blocks.insert(pos, state);
-            } else if self.machines.get_by_material(material).is_some() {
-                let state = self.default_machine_state(pos, material);
-                self.machine_blocks.entry(pos).or_insert(state);
-            }
-            self.pending_packets
-                .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                    pos,
-                    material,
-                }));
-            built_any = true;
-        }
-        if built_shelter {
-            self.apply_event("build_shelter", 1);
-        }
-        built_any
+        self.place_materials(&placements)
     }
 
     pub fn interact_target(&mut self) -> bool {
@@ -1996,6 +2085,128 @@ impl InGameSession {
             }
         }
         positions
+    }
+
+    fn collect_placeable_positions<I>(&mut self, placements: I) -> Vec<(WorldPos, MaterialId)>
+    where
+        I: IntoIterator<Item = (WorldPos, MaterialId)>,
+    {
+        placements
+            .into_iter()
+            .filter(|(pos, _)| can_interact_with(&self.player, *pos))
+            .filter(|(pos, _)| self.world.get_voxel_lazy(*pos).material == 0)
+            .collect()
+    }
+
+    fn place_materials(&mut self, placements: &[(WorldPos, MaterialId)]) -> bool {
+        if placements.is_empty() {
+            return false;
+        }
+        let mut requirements = FxHashMap::<MaterialId, u16>::default();
+        for &(_, material) in placements {
+            let count = requirements.entry(material).or_insert(0);
+            *count = count
+                .checked_add(1)
+                .expect("build material requirement overflowed u16");
+        }
+        if requirements
+            .iter()
+            .any(|(&material, &count)| self.available_count(material) < count)
+        {
+            return false;
+        }
+        for (&material, &count) in &requirements {
+            let extracted = extract_stack(&mut self.inventory, &self.items, material, count);
+            assert_eq!(
+                extracted, count,
+                "inventory extraction must match validated build placement count"
+            );
+        }
+        let mut built_any = false;
+        let mut built_shelter = false;
+        for &(pos, material) in placements {
+            let (placed, shelter) = self.place_material_at(pos, material);
+            built_any |= placed;
+            built_shelter |= shelter;
+        }
+        if built_shelter {
+            self.apply_event("build_shelter", 1);
+        }
+        built_any
+    }
+
+    fn place_material_at(&mut self, pos: WorldPos, material: MaterialId) -> (bool, bool) {
+        if material == self.robot_material() {
+            return (self.deploy_robot(pos), false);
+        }
+        let built_shelter = place_voxel_for_player(&mut self.world, &self.materials, pos, material);
+        if material == self.processor_material() {
+            let state = self.default_processor_state(pos, material);
+            self.machine_blocks.insert(pos, state.machine.clone());
+            self.processor_radios.insert(pos, FxHashMap::default());
+            self.processor_disks.insert(pos, FxHashMap::default());
+            self.processor_blocks.insert(pos, state);
+        } else if self.machines.get_by_material(material).is_some() {
+            let state = self.default_machine_state(pos, material);
+            self.machine_blocks.entry(pos).or_insert(state);
+        }
+        self.pending_packets
+            .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                pos,
+                material,
+            }));
+        (true, built_shelter)
+    }
+
+    fn capture_blueprint(&mut self, selection: BlueprintSelection) -> Blueprint {
+        let (min, _) = blueprint_bounds(selection);
+        let size = blueprint_selection_size(selection);
+        let mut voxels = Vec::new();
+        for z in 0..size[2] {
+            for y in 0..size[1] {
+                for x in 0..size[0] {
+                    let pos = WorldPos {
+                        x: min.x + i64::from(x),
+                        y: min.y + i64::from(y),
+                        z: min.z + i64::from(z),
+                    };
+                    let material = self.world.get_voxel_lazy(pos).material;
+                    if material == 0 {
+                        continue;
+                    }
+                    voxels.push(BlueprintVoxel {
+                        local: LocalPos::new(
+                            u8::try_from(x).expect("blueprint local x overflowed u8"),
+                            u8::try_from(y).expect("blueprint local y overflowed u8"),
+                            u8::try_from(z).expect("blueprint local z overflowed u8"),
+                        ),
+                        material,
+                    });
+                }
+            }
+        }
+        Blueprint::new(
+            [
+                u8::try_from(size[0]).expect("blueprint width overflowed u8"),
+                u8::try_from(size[1]).expect("blueprint height overflowed u8"),
+                u8::try_from(size[2]).expect("blueprint depth overflowed u8"),
+            ],
+            voxels,
+        )
+    }
+
+    fn place_blueprint(&mut self, origin: WorldPos, blueprint: &Blueprint) -> bool {
+        let placements = self.collect_placeable_positions(blueprint.voxels.iter().map(|voxel| {
+            (
+                WorldPos {
+                    x: origin.x + i64::from(voxel.local.x),
+                    y: origin.y + i64::from(voxel.local.y),
+                    z: origin.z + i64::from(voxel.local.z),
+                },
+                voxel.material,
+            )
+        }));
+        self.place_materials(&placements)
     }
 
     fn remove_processor_block(&mut self, pos: WorldPos) {
@@ -3922,7 +4133,7 @@ mod tests {
     use cosmos_compiled_assets as compiled_assets;
     use cosmos_core::achievement::AchievementRegistry;
     use cosmos_core::biome::BiomeRegistry;
-    use cosmos_core::coord::WorldPos;
+    use cosmos_core::coord::{LocalPos, WorldPos};
     use cosmos_core::direction::Direction;
     use cosmos_core::item::{ItemRegistry, ItemStack};
     use cosmos_core::material::MaterialRegistry;
@@ -3942,8 +4153,9 @@ mod tests {
     use smallvec::smallvec;
 
     use super::{
-        BuildBrush, ChatMessageKind, DEFAULT_SURVIVAL_VALUE, InGameSession, InteractionProbeResult,
-        InteractionTarget, MachinePanelState, MirrorPlane, QUICKBAR_SIZE,
+        Blueprint, BlueprintVoxel, BuildBrush, ChatMessageKind, DEFAULT_SURVIVAL_VALUE,
+        InGameSession, InteractionProbeResult, InteractionTarget, MachinePanelState, MirrorPlane,
+        QUICKBAR_SIZE,
     };
 
     fn registry() -> PlanetRegistry {
@@ -4362,6 +4574,109 @@ mod tests {
         assert_eq!(
             session.available_count(active_planet.surface_material),
             before + 2
+        );
+    }
+
+    #[test]
+    fn blueprint_capture_records_non_air_voxels_with_local_offsets() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let origin = session.player_position();
+        let first = offset(origin, 1, 1, 0);
+        let second = offset(origin, 2, 1, 0);
+        for pos in [first, second] {
+            let _ = session.world_mut().set_voxel_lazy(
+                pos,
+                cosmos_core::voxel::Voxel {
+                    material: active_planet.surface_material,
+                    ..cosmos_core::voxel::Voxel::VACUUM
+                },
+            );
+        }
+
+        session.start_blueprint_selection(first);
+        session.finish_blueprint_selection(second);
+        assert!(session.capture_blueprint_selection());
+
+        let blueprint = session.active_blueprint().expect("captured blueprint");
+        assert_eq!(blueprint.size, [2, 1, 1]);
+        assert_eq!(blueprint.voxels.len(), 2);
+        assert_eq!(blueprint.voxels[0].local, LocalPos::new(0, 0, 0));
+        assert_eq!(blueprint.voxels[1].local, LocalPos::new(1, 0, 0));
+    }
+
+    #[test]
+    fn active_blueprint_stamp_places_multiple_voxels() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let origin = session.player_position();
+        session.set_active_blueprint(Blueprint::new(
+            [2, 1, 1],
+            vec![
+                BlueprintVoxel {
+                    local: LocalPos::new(0, 0, 0),
+                    material: active_planet.surface_material,
+                },
+                BlueprintVoxel {
+                    local: LocalPos::new(1, 0, 0),
+                    material: active_planet.surface_material,
+                },
+            ],
+        ));
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: offset(origin, 0, 1, 0),
+                place: offset(origin, 1, 1, 0),
+                face: Direction::PosX,
+                material: active_planet.surface_material,
+            }),
+        });
+        let before = session.available_count(active_planet.surface_material);
+
+        assert!(session.stamp_active_blueprint());
+        assert_eq!(
+            session
+                .world()
+                .voxels()
+                .get_voxel(offset(origin, 1, 1, 0))
+                .material,
+            active_planet.surface_material
+        );
+        assert_eq!(
+            session
+                .world()
+                .voxels()
+                .get_voxel(offset(origin, 2, 1, 0))
+                .material,
+            active_planet.surface_material
+        );
+        assert_eq!(
+            session.available_count(active_planet.surface_material),
+            before - 2
         );
     }
 

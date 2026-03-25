@@ -17,12 +17,14 @@ use zip::write::FileOptions;
 
 use crate::game_mode::GameMode;
 use crate::ingame::InGameSession;
+use crate::interaction::Blueprint;
 pub const LOCAL_PLAYER_ID: u64 = 1;
 pub const CHAT_HISTORY_LIMIT: usize = 100_000;
 pub const DEFAULT_SAVE_NAME: &str = "singleplayer";
 const WORLD_DATABASE_FILE_NAME: &str = "world.redb";
 const SAVE_META_FILE_NAME: &str = "meta.toml";
 const SAVE_THUMBNAIL_FILE_NAME: &str = "thumbnail.jpg";
+const BLUEPRINT_EXTENSION: &str = "toml";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveMeta {
@@ -39,6 +41,18 @@ pub struct SaveSlotSummary {
     pub save_dir: PathBuf,
     pub directory_name: String,
     pub meta: SaveMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlueprintSummary {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredBlueprint {
+    pub name: String,
+    pub blueprint: Blueprint,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +76,91 @@ pub fn save_root_dir() -> PathBuf {
 #[must_use]
 pub fn default_singleplayer_save_dir() -> PathBuf {
     save_root_dir().join(DEFAULT_SAVE_NAME)
+}
+
+#[must_use]
+pub fn blueprint_root_dir() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| panic!("local data directory is unavailable"))
+        .join("cosmos")
+        .join("blueprints")
+}
+
+#[must_use]
+pub fn blueprint_file_name(name: &str) -> String {
+    format!(
+        "{}.{BLUEPRINT_EXTENSION}",
+        sanitize_storage_name(name, "blueprint")
+    )
+}
+
+#[must_use]
+pub fn blueprint_path(name: &str) -> PathBuf {
+    blueprint_root_dir().join(blueprint_file_name(name))
+}
+
+pub fn list_blueprints() -> anyhow::Result<Vec<BlueprintSummary>> {
+    let root = blueprint_root_dir();
+    list_blueprints_in(&root)
+}
+
+fn list_blueprints_in(root: &Path) -> anyhow::Result<Vec<BlueprintSummary>> {
+    std::fs::create_dir_all(&root)
+        .with_context(|| format!("create blueprint root directory {}", root.display()))?;
+    let mut entries = std::fs::read_dir(&root)
+        .with_context(|| format!("read blueprint root directory {}", root.display()))?
+        .map(|entry| {
+            let entry = entry.with_context(|| format!("read entry under {}", root.display()))?;
+            let path = entry.path();
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some(BLUEPRINT_EXTENSION) {
+                return Ok(None);
+            }
+            let source = std::fs::read_to_string(&path)
+                .with_context(|| format!("read blueprint file {}", path.display()))?;
+            let stored: StoredBlueprint = toml::from_str(&source)
+                .with_context(|| format!("parse blueprint file {}", path.display()))?;
+            Ok(Some(BlueprintSummary {
+                name: stored.name,
+                path,
+            }))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(entries)
+}
+
+pub fn save_blueprint(name: &str, blueprint: &Blueprint) -> anyhow::Result<PathBuf> {
+    let root = blueprint_root_dir();
+    save_blueprint_in(&root, name, blueprint)
+}
+
+fn save_blueprint_in(root: &Path, name: &str, blueprint: &Blueprint) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(&root)
+        .with_context(|| format!("create blueprint root directory {}", root.display()))?;
+    let path = root.join(blueprint_file_name(name));
+    let source = toml::to_string_pretty(&StoredBlueprint {
+        name: name.trim().to_owned(),
+        blueprint: blueprint.clone(),
+    })
+    .context("serialize blueprint")?;
+    std::fs::write(&path, source).with_context(|| format!("write blueprint {}", path.display()))?;
+    Ok(path)
+}
+
+pub fn load_blueprint(name: &str) -> anyhow::Result<Blueprint> {
+    let path = blueprint_path(name);
+    load_blueprint_from_path(&path)
+}
+
+fn load_blueprint_from_path(path: &Path) -> anyhow::Result<Blueprint> {
+    let source = std::fs::read_to_string(&path)
+        .with_context(|| format!("read blueprint {}", path.display()))?;
+    let stored: StoredBlueprint =
+        toml::from_str(&source).with_context(|| format!("parse blueprint {}", path.display()))?;
+    Ok(stored.blueprint)
 }
 
 #[must_use]
@@ -231,7 +330,7 @@ pub fn format_play_time(seconds: u64) -> String {
 
 #[must_use]
 pub fn archive_file_name(name: &str) -> String {
-    format!("{}.zip", sanitize_save_name(name))
+    format!("{}.zip", sanitize_storage_name(name, "save"))
 }
 
 #[must_use]
@@ -554,7 +653,7 @@ fn allocate_directory_name(root: &Path, requested_name: &str) -> String {
 }
 
 fn allocate_directory_name_excluding(root: &Path, requested_name: &str, current: &str) -> String {
-    let base = sanitize_save_name(requested_name);
+    let base = sanitize_storage_name(requested_name, "save");
     for suffix in 0u32.. {
         let candidate = if suffix == 0 {
             base.clone()
@@ -568,9 +667,9 @@ fn allocate_directory_name_excluding(root: &Path, requested_name: &str, current:
     panic!("exhausted save slot directory names for {requested_name}");
 }
 
-fn sanitize_save_name(requested_name: &str) -> String {
+fn sanitize_storage_name(requested_name: &str, kind: &str) -> String {
     let trimmed = requested_name.trim();
-    assert!(!trimmed.is_empty(), "save name must not be empty");
+    assert!(!trimmed.is_empty(), "{kind} name must not be empty");
     let mut slug = String::new();
     let mut previous_dash = false;
     for character in trimmed.chars() {
@@ -585,7 +684,7 @@ fn sanitize_save_name(requested_name: &str) -> String {
     let slug = slug.trim_matches('-').to_owned();
     assert!(
         !slug.is_empty(),
-        "save name {requested_name:?} has no valid path characters"
+        "{kind} name {requested_name:?} has no valid path characters"
     );
     slug
 }
@@ -607,7 +706,9 @@ mod tests {
     };
     use crate::game_mode::GameMode;
     use crate::ingame::InGameSession;
+    use crate::interaction::{Blueprint, BlueprintVoxel};
     use cosmos_compiled_assets as compiled_assets;
+    use cosmos_core::coord::LocalPos;
     use cosmos_core::direction::Direction;
     use cosmos_planet::GameWorld;
 
@@ -1388,5 +1489,31 @@ mod tests {
         assert_eq!(saves.len(), 2);
         assert_eq!(saves[0].meta.name, "Newer Save");
         assert_eq!(saves[1].meta.name, "Older Save");
+    }
+
+    #[test]
+    fn blueprints_round_trip_inside_custom_root() {
+        let dir = tempdir().expect("tempdir");
+        let blueprint = Blueprint::new(
+            [2, 1, 1],
+            vec![BlueprintVoxel {
+                local: LocalPos::new(1, 0, 0),
+                material: 7,
+            }],
+        );
+
+        let path =
+            super::save_blueprint_in(dir.path(), "Assembler Wing", &blueprint).expect("save");
+        assert_eq!(
+            path.file_name().and_then(std::ffi::OsStr::to_str),
+            Some("assembler-wing.toml")
+        );
+
+        let summaries = super::list_blueprints_in(dir.path()).expect("list blueprints");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].name, "Assembler Wing");
+
+        let loaded = super::load_blueprint_from_path(&path).expect("load blueprint");
+        assert_eq!(loaded, blueprint);
     }
 }

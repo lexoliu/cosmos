@@ -4,6 +4,10 @@ use bytemuck::{Pod, Zeroable, cast_slice};
 
 use crate::GpuContext;
 
+pub const MIN_CAMERA_FOV_DEGREES: f32 = 60.0;
+pub const MAX_CAMERA_FOV_DEGREES: f32 = 120.0;
+pub const DEFAULT_CAMERA_FOV_DEGREES: f32 = 2.0 * 0.95 * 180.0 / std::f32::consts::PI;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct Params {
@@ -20,6 +24,7 @@ struct Params {
     camera_z: i32,
     camera_yaw: f32,
     camera_pitch: f32,
+    camera_fov_degrees: f32,
     _padding: [u32; 2],
 }
 
@@ -92,6 +97,7 @@ pub struct ComputePresenter {
     overlay_max: u32,
     camera_origin: [i32; 3],
     camera_angles: [f32; 2],
+    camera_fov_degrees: f32,
 }
 
 fn align_to(value: u32, alignment: u32) -> u32 {
@@ -255,6 +261,7 @@ impl ComputePresenter {
             overlay_max: 1,
             camera_origin: [0, 0, 0],
             camera_angles: [0.0, 0.0],
+            camera_fov_degrees: DEFAULT_CAMERA_FOV_DEGREES,
         };
 
         presenter.write_params(None);
@@ -276,6 +283,7 @@ impl ComputePresenter {
             camera_z: self.camera_origin[2],
             camera_yaw: self.camera_angles[0],
             camera_pitch: self.camera_angles[1],
+            camera_fov_degrees: self.camera_fov_degrees,
             _padding: [0, 0],
         };
         if let Some(queue) = queue {
@@ -319,6 +327,14 @@ impl ComputePresenter {
 
     pub fn set_camera_angles(&mut self, yaw_radians: f32, pitch_radians: f32) {
         self.camera_angles = [yaw_radians, pitch_radians];
+    }
+
+    pub fn set_camera_fov_degrees(&mut self, camera_fov_degrees: f32) {
+        assert!(
+            (MIN_CAMERA_FOV_DEGREES..=MAX_CAMERA_FOV_DEGREES).contains(&camera_fov_degrees),
+            "camera fov {camera_fov_degrees} is outside {MIN_CAMERA_FOV_DEGREES}..={MAX_CAMERA_FOV_DEGREES}",
+        );
+        self.camera_fov_degrees = camera_fov_degrees;
     }
 
     pub fn upload_scene_words(

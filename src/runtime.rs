@@ -25,7 +25,7 @@ use crate::settings::{
     GraphicsQuality, PendingBinding,
 };
 use cosmos_core::script::ScriptLanguage;
-use cosmos_render::GpuContext;
+use cosmos_render::{GpuContext, MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES};
 
 struct ActiveToast {
     toast: AchievementToastViewModel,
@@ -536,6 +536,7 @@ impl ClientRuntime {
             i32::try_from(camera.position.z).expect("camera z overflowed i32"),
         );
         presenter.set_camera_angles(camera.yaw_radians, camera.pitch_radians);
+        presenter.set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
         presenter.upload_scene_words(&gpu.device, &gpu.queue, self.render_bridge.payload_words());
         let preset = if self.render_bridge.uploaded_chunk_count() > 0
             && self.render_bridge.uploaded_word_count() > 0
@@ -821,6 +822,8 @@ impl ClientRuntime {
             gpu.presenter
                 .set_camera_angles(camera.yaw_radians, camera.pitch_radians);
         }
+        gpu.presenter
+            .set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
         gpu.presenter
             .upload_scene_words(&gpu.device, &gpu.queue, &scene_words);
 
@@ -1488,6 +1491,15 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
             ui.checkbox(
                 &mut draft.gameplay.coordinates_visible,
                 &settings.coordinates_visible,
+            );
+            ui.add(
+                egui::Slider::new(
+                    &mut draft.gameplay.camera_fov_degrees,
+                    MIN_CAMERA_FOV_DEGREES..=MAX_CAMERA_FOV_DEGREES,
+                )
+                .text(&settings.camera_fov)
+                .suffix("°")
+                .fixed_decimals(0),
             );
             ui.label(&settings.crosshair_style);
             for style in CrosshairStyle::all() {

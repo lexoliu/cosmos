@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use cosmos_render::{
+    DEFAULT_CAMERA_FOV_DEGREES, MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES,
+};
 use serde::{Deserialize, Serialize};
 use winit::keyboard::Key;
 
@@ -56,11 +59,12 @@ impl AudioLevels {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GameplaySettings {
     pub hints_enabled: bool,
     pub coordinates_visible: bool,
     pub crosshair_style: CrosshairStyle,
+    pub camera_fov_degrees: f32,
 }
 
 impl Default for GameplaySettings {
@@ -69,7 +73,21 @@ impl Default for GameplaySettings {
             hints_enabled: true,
             coordinates_visible: false,
             crosshair_style: CrosshairStyle::Plus,
+            camera_fov_degrees: DEFAULT_CAMERA_FOV_DEGREES,
         }
+    }
+}
+
+impl GameplaySettings {
+    pub fn validate(self) {
+        assert!(
+            (MIN_CAMERA_FOV_DEGREES..=MAX_CAMERA_FOV_DEGREES)
+                .contains(&self.camera_fov_degrees),
+            "camera fov {} is outside {}..={}",
+            self.camera_fov_degrees,
+            MIN_CAMERA_FOV_DEGREES,
+            MAX_CAMERA_FOV_DEGREES
+        );
     }
 }
 
@@ -424,6 +442,7 @@ impl AppSettings {
     pub fn validate(&self) {
         self.audio.validate();
         self.look.validate();
+        self.gameplay.validate();
         self.accessibility.validate();
     }
 }
@@ -508,6 +527,7 @@ mod tests {
                 hints_enabled: false,
                 coordinates_visible: true,
                 crosshair_style: CrosshairStyle::Ring,
+                camera_fov_degrees: 72.0,
             },
             accessibility: AccessibilitySettings { ui_scale: 1.25 },
             ..AppSettings::default()
@@ -541,6 +561,19 @@ mod tests {
     fn accessibility_settings_reject_out_of_range_scale() {
         let settings = AppSettings {
             accessibility: AccessibilitySettings { ui_scale: 2.0 },
+            ..AppSettings::default()
+        };
+        let result = std::panic::catch_unwind(|| settings.validate());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn gameplay_settings_reject_out_of_range_fov() {
+        let settings = AppSettings {
+            gameplay: GameplaySettings {
+                camera_fov_degrees: 45.0,
+                ..GameplaySettings::default()
+            },
             ..AppSettings::default()
         };
         let result = std::panic::catch_unwind(|| settings.validate());

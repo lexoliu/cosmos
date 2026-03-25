@@ -14,6 +14,7 @@ struct Params {
     camera_z: i32,
     camera_yaw: f32,
     camera_pitch: f32,
+    camera_fov_degrees: f32,
     _pad0: u32,
     _pad1: u32,
 }
@@ -291,7 +292,7 @@ fn trace_scene(origin: vec3<f32>, ray_dir: vec3<f32>, max_distance: f32) -> RayH
 
 fn view_ray(uv: vec2<f32>) -> vec3<f32> {
     let aspect = f32(params.width) / f32(params.height);
-    let half_fov = 0.95;
+    let half_fov = 0.5 * radians(params.camera_fov_degrees);
     let screen = vec2<f32>(
         (uv.x * 2.0 - 1.0) * aspect * tan(half_fov),
         (1.0 - uv.y * 2.0) * tan(half_fov),

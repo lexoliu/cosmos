@@ -97,6 +97,7 @@ pub struct SettingsStrings {
     pub gameplay: String,
     pub hints_enabled: String,
     pub coordinates_visible: String,
+    pub camera_fov: String,
     pub crosshair_style: String,
     pub crosshair_plus: String,
     pub crosshair_dot: String,

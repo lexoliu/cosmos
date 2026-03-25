@@ -27,12 +27,14 @@ fn language_bundles_load() {
     assert_eq!(en.strings().settings.language, "Language");
     assert_eq!(en.strings().settings.quality_standard, "Standard");
     assert_eq!(zh.strings().settings.master_volume, "主音量");
+    assert_eq!(en.strings().settings.camera_fov, "Field of View");
     assert_eq!(
         ja.strings().settings.toggle_script_editor,
         "スクリプトエディタ切替"
     );
     assert_eq!(en.strings().settings.hints_enabled, "Show task hints");
     assert_eq!(zh.strings().settings.coordinates_visible, "显示坐标");
+    assert_eq!(zh.strings().settings.accessibility, "辅助功能");
     assert_eq!(ja.strings().settings.back, "戻る");
 }
 

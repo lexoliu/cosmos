@@ -18,6 +18,7 @@ fn settings_persist_language_quality_audio_and_bindings() {
     settings.audio.effects = 0.9;
     settings.audio.voice = 0.45;
     settings.audio.ambient = 0.35;
+    settings.gameplay.camera_fov_degrees = 72.0;
     settings.gameplay.hints_enabled = false;
     settings.gameplay.coordinates_visible = true;
     settings
@@ -35,4 +36,5 @@ fn settings_persist_language_quality_audio_and_bindings() {
     let source = fs::read_to_string(&path).expect("read settings source");
     assert!(source.contains("language = \"SimplifiedChinese\""));
     assert!(source.contains("graphics_quality = \"High\""));
+    assert!(source.contains("camera_fov_degrees = 72.0"));
 }

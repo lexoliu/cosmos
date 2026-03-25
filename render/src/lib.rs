@@ -24,6 +24,9 @@ pub use platform::{
     BufferUploadPath, DenoiserBackend, FrameInterpolationBackend, InferenceBackend,
     PlatformCapabilities, RayTracingBackend, UpscalerBackend,
 };
-pub use present::{ComputePresenter, InteractionProbe, PresentedRgbFrame};
+pub use present::{
+    ComputePresenter, DEFAULT_CAMERA_FOV_DEGREES, InteractionProbe, MAX_CAMERA_FOV_DEGREES,
+    MIN_CAMERA_FOV_DEGREES, PresentedRgbFrame,
+};
 pub use quality::{DynamicResolutionController, QualityPreset, RenderScale};
 pub use s64::{S64, S64Builder};

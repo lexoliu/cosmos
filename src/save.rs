@@ -8,6 +8,7 @@ use cosmos_storage::{
     StorageDatabase,
 };
 use serde::{Deserialize, Serialize};
+use time::{OffsetDateTime, format_description::FormatItem, macros::format_description};
 
 use crate::game_mode::GameMode;
 use crate::ingame::InGameSession;
@@ -23,6 +24,13 @@ pub struct SaveMeta {
     pub play_time_seconds: u64,
     pub world_seed: u64,
     pub game_mode: GameMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveSlotSummary {
+    pub save_dir: PathBuf,
+    pub directory_name: String,
+    pub meta: SaveMeta,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +71,126 @@ pub fn has_singleplayer_save(save_dir: &Path) -> bool {
     world_database_path(save_dir).exists()
 }
 
+pub fn list_save_slots() -> anyhow::Result<Vec<SaveSlotSummary>> {
+    let root = save_root_dir();
+    std::fs::create_dir_all(&root)
+        .with_context(|| format!("create save root directory {}", root.display()))?;
+    let mut saves = std::fs::read_dir(&root)
+        .with_context(|| format!("read save root directory {}", root.display()))?
+        .map(|entry| {
+            let entry = entry.with_context(|| format!("read entry under {}", root.display()))?;
+            let file_type = entry
+                .file_type()
+                .with_context(|| format!("read type for {}", entry.path().display()))?;
+            if !file_type.is_dir() {
+                return Ok(None);
+            }
+            let save_dir = entry.path();
+            if !world_database_path(&save_dir).exists() {
+                return Ok(None);
+            }
+            let Some(meta) = load_save_meta(&save_dir)? else {
+                anyhow::bail!("save slot {} is missing metadata", save_dir.display());
+            };
+            Ok(Some(SaveSlotSummary {
+                directory_name: entry.file_name().to_string_lossy().into_owned(),
+                save_dir,
+                meta,
+            }))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    saves.sort_by(|left, right| right.meta.last_played.cmp(&left.meta.last_played));
+    Ok(saves)
+}
+
+pub fn create_save_slot(
+    requested_name: &str,
+    world_seed: u64,
+    game_mode: GameMode,
+) -> anyhow::Result<PathBuf> {
+    let root = save_root_dir();
+    std::fs::create_dir_all(&root)
+        .with_context(|| format!("create save root directory {}", root.display()))?;
+    let directory_name = allocate_directory_name(&root, requested_name);
+    let save_dir = root.join(&directory_name);
+    let meta = SaveMeta::updated(None, requested_name, world_seed, game_mode, Duration::ZERO);
+    save_save_meta(&save_dir, &meta)?;
+    Ok(save_dir)
+}
+
+pub fn rename_save_slot(save_dir: &Path, requested_name: &str) -> anyhow::Result<PathBuf> {
+    let root = save_root_dir();
+    let current = save_dir
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or_else(|| panic!("save path {} has no terminal name", save_dir.display()));
+    let next = allocate_directory_name_excluding(&root, requested_name, current);
+    let renamed_dir = root.join(&next);
+    if renamed_dir != save_dir {
+        std::fs::rename(save_dir, &renamed_dir).with_context(|| {
+            format!(
+                "rename save slot {} to {}",
+                save_dir.display(),
+                renamed_dir.display()
+            )
+        })?;
+    }
+    let mut meta = load_save_meta(&renamed_dir)?
+        .unwrap_or_else(|| panic!("save slot {} is missing metadata", renamed_dir.display()));
+    meta.name = requested_name.trim().to_owned();
+    save_save_meta(&renamed_dir, &meta)?;
+    Ok(renamed_dir)
+}
+
+pub fn delete_save_slot(save_dir: &Path) -> anyhow::Result<()> {
+    std::fs::remove_dir_all(save_dir)
+        .with_context(|| format!("delete save slot {}", save_dir.display()))
+}
+
+#[must_use]
+pub fn next_default_save_name(existing: &[SaveSlotSummary]) -> String {
+    let mut index = 1u32;
+    loop {
+        let candidate = format!("Save {index}");
+        if existing.iter().all(|save| save.meta.name != candidate) {
+            return candidate;
+        }
+        index = index
+            .checked_add(1)
+            .expect("save name index overflowed u32");
+    }
+}
+
+#[must_use]
+pub fn format_last_played(timestamp: u64) -> String {
+    let format: &[FormatItem<'static>] =
+        format_description!("[year]-[month]-[day] [hour]:[minute] UTC");
+    let datetime = OffsetDateTime::from_unix_timestamp(
+        i64::try_from(timestamp).expect("last played timestamp overflowed i64"),
+    )
+    .expect("invalid last played timestamp");
+    datetime
+        .format(format)
+        .expect("format last played timestamp")
+}
+
+#[must_use]
+pub fn format_play_time(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let remaining_seconds = seconds % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {remaining_seconds}s")
+    } else {
+        format!("{remaining_seconds}s")
+    }
+}
+
 pub fn save_singleplayer_session(
     save_dir: &Path,
     session: &InGameSession,
@@ -94,9 +222,19 @@ pub fn save_singleplayer_session(
     storage.replace_scripts(&session.snapshot_script_records())?;
     storage.replace_chat_history(&snapshot_chat_records(session))?;
     let prior = load_save_meta(save_dir)?;
+    let save_name = prior.as_ref().map_or_else(
+        || {
+            save_dir
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or(DEFAULT_SAVE_NAME)
+                .to_owned()
+        },
+        |meta| meta.name.clone(),
+    );
     let meta = SaveMeta::updated(
         prior.as_ref(),
-        DEFAULT_SAVE_NAME,
+        &save_name,
         session.active_planet().seed,
         session.game_mode(),
         elapsed,
@@ -217,6 +355,47 @@ fn unix_timestamp_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .expect("system time is before unix epoch")
         .as_secs()
+}
+
+fn allocate_directory_name(root: &Path, requested_name: &str) -> String {
+    allocate_directory_name_excluding(root, requested_name, "")
+}
+
+fn allocate_directory_name_excluding(root: &Path, requested_name: &str, current: &str) -> String {
+    let base = sanitize_save_name(requested_name);
+    for suffix in 0u32.. {
+        let candidate = if suffix == 0 {
+            base.clone()
+        } else {
+            format!("{base}-{suffix}")
+        };
+        if candidate == current || !root.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    panic!("exhausted save slot directory names for {requested_name}");
+}
+
+fn sanitize_save_name(requested_name: &str) -> String {
+    let trimmed = requested_name.trim();
+    assert!(!trimmed.is_empty(), "save name must not be empty");
+    let mut slug = String::new();
+    let mut previous_dash = false;
+    for character in trimmed.chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+            previous_dash = false;
+        } else if !previous_dash {
+            slug.push('-');
+            previous_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-').to_owned();
+    assert!(
+        !slug.is_empty(),
+        "save name {requested_name:?} has no valid path characters"
+    );
+    slug
 }
 
 #[cfg(test)]

@@ -604,66 +604,15 @@ fn draw_screen_ui(
     frame_index: u32,
 ) {
     let localizer = app.localizer.clone();
+    if matches!(app.screen, AppScreen::StartMenu(_)) {
+        draw_start_menu_ui(ctx, app, &localizer);
+        return;
+    }
     if matches!(app.screen, AppScreen::Settings(_)) {
         draw_settings_ui(ctx, app, &localizer);
         return;
     }
     match &mut app.screen {
-        AppScreen::StartMenu(menu) => {
-            let model = StartMenuViewModel::from_state(menu, &localizer);
-            let mut activate = None;
-            let mut selected_mode = model.selected_mode;
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(80.0);
-                    ui.heading(&model.title);
-                    ui.add_space(16.0);
-                    ui.label(format!(
-                        "{}: {}",
-                        model.game_mode_label, model.selected_mode_label
-                    ));
-                    ui.horizontal(|ui| {
-                        for mode in GameMode::ALL {
-                            if ui
-                                .radio_value(
-                                    &mut selected_mode,
-                                    mode,
-                                    mode.label(&localizer.strings().game_mode),
-                                )
-                                .clicked()
-                            {
-                                menu.select_mode(mode);
-                            }
-                        }
-                    });
-                    if let Some(continue_hint) = &model.continue_hint {
-                        ui.small(continue_hint);
-                    }
-                    ui.add_space(12.0);
-                    for StartMenuItemViewModel {
-                        action,
-                        label,
-                        enabled,
-                    } in &model.items
-                    {
-                        let response = ui.add_enabled(
-                            *enabled,
-                            egui::Button::new(label).selected(*action == model.selected),
-                        );
-                        if response.clicked() {
-                            activate = Some(*action);
-                        }
-                    }
-                });
-            });
-            if selected_mode != model.selected_mode {
-                menu.select_mode(selected_mode);
-            }
-            if let Some(action) = activate {
-                menu.select(action);
-                app.activate_menu_selection();
-            }
-        }
         AppScreen::Loading(session) => {
             let model = LoadingViewModel::from_state(session.state(), &localizer);
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -891,8 +840,153 @@ fn draw_screen_ui(
                 ctx.request_repaint();
             }
         }
+        AppScreen::StartMenu(_) => unreachable!("start menu handled before UI match"),
         AppScreen::Settings(_) => unreachable!("settings screen handled before UI match"),
         AppScreen::Exiting => {}
+    }
+}
+
+fn draw_start_menu_ui(
+    ctx: &egui::Context,
+    app: &mut CosmosApp,
+    localizer: &crate::i18n::Localizer,
+) {
+    let mut activate = None;
+    let mut load_selected = false;
+    let mut rename_selected = false;
+    let mut delete_selected = false;
+
+    {
+        let menu = match &mut app.screen {
+            AppScreen::StartMenu(menu) => menu,
+            AppScreen::Loading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => panic!("start menu UI rendered outside start menu screen"),
+        };
+        let model = StartMenuViewModel::from_state(menu, localizer);
+        let mut selected_mode = model.selected_mode;
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(48.0);
+                ui.heading(&model.title);
+                ui.add_space(16.0);
+                ui.label(format!(
+                    "{}: {}",
+                    model.game_mode_label, model.selected_mode_label
+                ));
+                ui.horizontal(|ui| {
+                    for mode in GameMode::ALL {
+                        if ui
+                            .radio_value(
+                                &mut selected_mode,
+                                mode,
+                                mode.label(&localizer.strings().game_mode),
+                            )
+                            .clicked()
+                        {
+                            menu.select_mode(mode);
+                        }
+                    }
+                });
+                if let Some(continue_hint) = &model.continue_hint {
+                    ui.small(continue_hint);
+                }
+                ui.add_space(12.0);
+                for StartMenuItemViewModel {
+                    action,
+                    label,
+                    enabled,
+                } in &model.items
+                {
+                    let response = ui.add_enabled(
+                        *enabled,
+                        egui::Button::new(label).selected(*action == model.selected),
+                    );
+                    if response.clicked() {
+                        activate = Some(*action);
+                    }
+                }
+
+                if model.save_browser_open {
+                    ui.add_space(24.0);
+                    ui.separator();
+                    ui.add_space(12.0);
+                    ui.heading(&model.saves_title);
+                    if model.save_slots.is_empty() {
+                        ui.small(&model.no_saves_label);
+                    } else {
+                        ui.columns(2, |columns| {
+                            columns[0].vertical(|ui| {
+                                for slot in &model.save_slots {
+                                    if ui.selectable_label(slot.selected, &slot.name).clicked() {
+                                        menu.select_save(slot.index);
+                                    }
+                                }
+                            });
+                            columns[1].vertical(|ui| {
+                                let selected = model
+                                    .selected_save
+                                    .and_then(|index| {
+                                        model.save_slots.iter().find(|slot| slot.index == index)
+                                    })
+                                    .unwrap_or_else(|| {
+                                        panic!(
+                                            "save browser open without a selected save view model"
+                                        )
+                                    });
+                                ui.label(format!("{}: {}", model.save_name_label, selected.name));
+                                ui.label(format!(
+                                    "{}: {}",
+                                    model.game_mode_label, selected.game_mode_label
+                                ));
+                                ui.label(format!(
+                                    "{}: {}",
+                                    model.last_played_label, selected.last_played
+                                ));
+                                ui.label(format!(
+                                    "{}: {}",
+                                    model.play_time_label, selected.play_time
+                                ));
+                                ui.small(&model.thumbnail_unavailable_label);
+                                ui.add_space(8.0);
+                                ui.text_edit_singleline(menu.rename_buffer_mut());
+                                ui.horizontal(|ui| {
+                                    if ui.button(&model.load_save_label).clicked() {
+                                        load_selected = true;
+                                    }
+                                    if ui.button(&model.rename_save_label).clicked() {
+                                        rename_selected = true;
+                                    }
+                                    if ui.button(&model.delete_save_label).clicked() {
+                                        delete_selected = true;
+                                    }
+                                });
+                            });
+                        });
+                    }
+                }
+            });
+        });
+        if selected_mode != model.selected_mode {
+            menu.select_mode(selected_mode);
+        }
+        if let Some(action) = activate {
+            menu.select(action);
+        }
+    }
+
+    if rename_selected {
+        app.rename_selected_save();
+    }
+    if delete_selected {
+        app.delete_selected_save();
+    }
+    if load_selected {
+        app.load_selected_save();
+    } else if activate.is_some() {
+        app.activate_menu_selection();
     }
 }
 

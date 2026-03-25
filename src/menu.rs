@@ -1,5 +1,6 @@
 use crate::game_mode::GameMode;
 use crate::i18n::MenuStrings;
+use crate::save::SaveSlotSummary;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartMenuAction {
@@ -13,7 +14,10 @@ pub enum StartMenuAction {
 pub struct StartMenuState {
     selected_action: usize,
     selected_mode: GameMode,
-    continue_available: bool,
+    save_browser_open: bool,
+    selected_save: Option<usize>,
+    rename_buffer: String,
+    save_slots: Vec<SaveSlotSummary>,
 }
 
 impl Default for StartMenuState {
@@ -21,7 +25,10 @@ impl Default for StartMenuState {
         Self {
             selected_action: 0,
             selected_mode: GameMode::default(),
-            continue_available: false,
+            save_browser_open: false,
+            selected_save: None,
+            rename_buffer: String::new(),
+            save_slots: Vec::new(),
         }
     }
 }
@@ -58,7 +65,7 @@ impl StartMenuState {
 
     #[must_use]
     pub fn continue_available(&self) -> bool {
-        self.continue_available
+        !self.save_slots.is_empty()
     }
 
     pub fn select(&mut self, action: StartMenuAction) {
@@ -66,14 +73,83 @@ impl StartMenuState {
             .iter()
             .position(|candidate| *candidate == action)
             .expect("selected start menu action must exist in menu items");
+        if action != StartMenuAction::Continue {
+            self.close_save_browser();
+        }
     }
 
     pub fn select_mode(&mut self, mode: GameMode) {
         self.selected_mode = mode;
     }
 
-    pub fn set_continue_available(&mut self, continue_available: bool) {
-        self.continue_available = continue_available;
+    pub fn replace_saves(&mut self, save_slots: Vec<SaveSlotSummary>) {
+        self.save_slots = save_slots;
+        if self.save_slots.is_empty() {
+            self.save_browser_open = false;
+            self.selected_save = None;
+            self.rename_buffer.clear();
+            return;
+        }
+        let selected = self
+            .selected_save
+            .unwrap_or(0)
+            .min(self.save_slots.len() - 1);
+        self.selected_save = Some(selected);
+        self.rename_buffer = self.save_slots[selected].meta.name.clone();
+    }
+
+    #[must_use]
+    pub fn save_browser_open(&self) -> bool {
+        self.save_browser_open
+    }
+
+    pub fn open_save_browser(&mut self) {
+        assert!(
+            self.continue_available(),
+            "cannot open save browser without saves"
+        );
+        self.save_browser_open = true;
+        if self.selected_save.is_none() {
+            self.select_save(0);
+        }
+    }
+
+    pub fn close_save_browser(&mut self) {
+        self.save_browser_open = false;
+    }
+
+    #[must_use]
+    pub fn save_slots(&self) -> &[SaveSlotSummary] {
+        &self.save_slots
+    }
+
+    #[must_use]
+    pub fn selected_save_index(&self) -> Option<usize> {
+        self.selected_save
+    }
+
+    #[must_use]
+    pub fn selected_save(&self) -> Option<&SaveSlotSummary> {
+        self.selected_save.map(|index| &self.save_slots[index])
+    }
+
+    pub fn select_save(&mut self, index: usize) {
+        assert!(
+            index < self.save_slots.len(),
+            "save slot index out of range"
+        );
+        self.selected_save = Some(index);
+        self.rename_buffer = self.save_slots[index].meta.name.clone();
+    }
+
+    #[must_use]
+    pub fn rename_buffer(&self) -> &str {
+        &self.rename_buffer
+    }
+
+    #[must_use]
+    pub fn rename_buffer_mut(&mut self) -> &mut String {
+        &mut self.rename_buffer
     }
 
     pub fn move_next(&mut self) {
@@ -99,7 +175,7 @@ impl StartMenuState {
     #[must_use]
     pub fn is_enabled(&self, action: StartMenuAction) -> bool {
         match action {
-            StartMenuAction::Continue => self.continue_available,
+            StartMenuAction::Continue => self.continue_available(),
             StartMenuAction::NewGame | StartMenuAction::Settings | StartMenuAction::Exit => true,
         }
     }

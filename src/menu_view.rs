@@ -2,6 +2,7 @@ use crate::game_mode::GameMode;
 use crate::i18n::Localizer;
 use crate::loading::LoadingState;
 use crate::menu::{StartMenuAction, StartMenuState};
+use crate::save::{format_last_played, format_play_time};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartMenuItemViewModel {
@@ -17,8 +18,30 @@ pub struct StartMenuViewModel {
     pub selected_mode: GameMode,
     pub selected_mode_label: String,
     pub continue_hint: Option<String>,
+    pub saves_title: String,
+    pub no_saves_label: String,
+    pub save_name_label: String,
+    pub last_played_label: String,
+    pub play_time_label: String,
+    pub load_save_label: String,
+    pub rename_save_label: String,
+    pub delete_save_label: String,
+    pub thumbnail_unavailable_label: String,
+    pub save_browser_open: bool,
+    pub selected_save: Option<usize>,
+    pub save_slots: Vec<SaveSlotViewModel>,
     pub items: Vec<StartMenuItemViewModel>,
     pub selected: StartMenuAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveSlotViewModel {
+    pub index: usize,
+    pub name: String,
+    pub game_mode_label: String,
+    pub last_played: String,
+    pub play_time: String,
+    pub selected: bool,
 }
 
 impl StartMenuViewModel {
@@ -41,6 +64,30 @@ impl StartMenuViewModel {
             selected_mode: state.selected_mode(),
             selected_mode_label: state.selected_mode().label(game_modes).to_owned(),
             continue_hint: (!state.continue_available()).then(|| menu.continue_unavailable.clone()),
+            saves_title: menu.saves_title.clone(),
+            no_saves_label: menu.no_saves.clone(),
+            save_name_label: menu.save_name.clone(),
+            last_played_label: menu.last_played.clone(),
+            play_time_label: menu.play_time.clone(),
+            load_save_label: menu.load_save.clone(),
+            rename_save_label: menu.rename_save.clone(),
+            delete_save_label: menu.delete_save.clone(),
+            thumbnail_unavailable_label: menu.thumbnail_unavailable.clone(),
+            save_browser_open: state.save_browser_open(),
+            selected_save: state.selected_save_index(),
+            save_slots: state
+                .save_slots()
+                .iter()
+                .enumerate()
+                .map(|(index, save)| SaveSlotViewModel {
+                    index,
+                    name: save.meta.name.clone(),
+                    game_mode_label: save.meta.game_mode.label(game_modes).to_owned(),
+                    last_played: format_last_played(save.meta.last_played),
+                    play_time: format_play_time(save.meta.play_time_seconds),
+                    selected: state.selected_save_index() == Some(index),
+                })
+                .collect(),
             items,
             selected: state.selected(),
         }

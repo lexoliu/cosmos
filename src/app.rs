@@ -158,9 +158,8 @@ impl CosmosApp {
         let save_dir = save::default_singleplayer_save_dir();
         let settings_path = default_settings_path();
         let settings = AppSettings::load_or_default(&settings_path).expect("load app settings");
-        let mut menu = StartMenuState::default();
-        menu.set_continue_available(save::has_singleplayer_save(&save_dir));
-        Self {
+        let menu = StartMenuState::default();
+        let mut app = Self {
             screen: AppScreen::StartMenu(menu),
             planets,
             biomes,
@@ -178,7 +177,9 @@ impl CosmosApp {
             settings,
             settings_path,
             session_started_at: None,
-        }
+        };
+        app.refresh_start_menu_saves();
+        app
     }
 
     #[must_use]
@@ -261,6 +262,16 @@ impl CosmosApp {
                     .get_by_name("start")
                     .expect("missing start planet definition")
                     .clone();
+                let save_name = match &self.screen {
+                    AppScreen::StartMenu(menu) => save::next_default_save_name(menu.save_slots()),
+                    AppScreen::Loading(_)
+                    | AppScreen::InGame(_)
+                    | AppScreen::Settings(_)
+                    | AppScreen::Exiting => unreachable!("new game can only start from menu"),
+                };
+                self.save_dir =
+                    save::create_save_slot(&save_name, active_planet.seed, selected_mode)
+                        .expect("create save slot");
                 AppScreen::Loading(LoadingSession::new(
                     &self.planets,
                     &self.biomes,
@@ -275,6 +286,21 @@ impl CosmosApp {
                 ))
             }
             StartMenuAction::Continue => {
+                let selected_save_dir = match &mut self.screen {
+                    AppScreen::StartMenu(menu) if !menu.save_browser_open() => {
+                        menu.open_save_browser();
+                        return;
+                    }
+                    AppScreen::StartMenu(menu) => menu
+                        .selected_save()
+                        .map(|save| save.save_dir.clone())
+                        .expect("continue selected without a highlighted save"),
+                    AppScreen::Loading(_)
+                    | AppScreen::InGame(_)
+                    | AppScreen::Settings(_)
+                    | AppScreen::Exiting => unreachable!("continue can only start from menu"),
+                };
+                self.save_dir = selected_save_dir;
                 let snapshot = save::load_singleplayer_snapshot(&self.save_dir)
                     .expect("load singleplayer save snapshot")
                     .expect("continue selected without save data");
@@ -302,8 +328,6 @@ impl CosmosApp {
     }
 
     pub fn return_to_start_menu(&mut self) {
-        let mut menu = StartMenuState::default();
-        menu.set_continue_available(save::has_singleplayer_save(&self.save_dir));
         let elapsed = self.elapsed_session_time();
         let saved = if let AppScreen::InGame(session) = &self.screen {
             save::save_singleplayer_session(&self.save_dir, session, elapsed)
@@ -312,10 +336,11 @@ impl CosmosApp {
         } else {
             false
         };
+        let mut menu = StartMenuState::default();
         if saved {
-            menu.set_continue_available(true);
             self.session_started_at = None;
         }
+        menu.replace_saves(save::list_save_slots().expect("list save slots"));
         self.screen = AppScreen::StartMenu(menu);
     }
 
@@ -361,5 +386,52 @@ impl CosmosApp {
     fn elapsed_session_time(&self) -> Duration {
         self.session_started_at
             .map_or(Duration::ZERO, |started_at| started_at.elapsed())
+    }
+
+    pub fn load_selected_save(&mut self) {
+        self.activate_menu_selection();
+    }
+
+    pub fn rename_selected_save(&mut self) {
+        let (save_dir, requested_name) = match &self.screen {
+            AppScreen::StartMenu(menu) => (
+                menu.selected_save()
+                    .map(|save| save.save_dir.clone())
+                    .expect("rename requested without a selected save"),
+                menu.rename_buffer().to_owned(),
+            ),
+            AppScreen::Loading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => unreachable!("rename only available from start menu"),
+        };
+        let renamed_dir =
+            save::rename_save_slot(&save_dir, &requested_name).expect("rename save slot");
+        if self.save_dir == save_dir {
+            self.save_dir = renamed_dir;
+        }
+        self.refresh_start_menu_saves();
+    }
+
+    pub fn delete_selected_save(&mut self) {
+        let save_dir = match &self.screen {
+            AppScreen::StartMenu(menu) => menu
+                .selected_save()
+                .map(|save| save.save_dir.clone())
+                .expect("delete requested without a selected save"),
+            AppScreen::Loading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => unreachable!("delete only available from start menu"),
+        };
+        save::delete_save_slot(&save_dir).expect("delete save slot");
+        self.refresh_start_menu_saves();
+    }
+
+    fn refresh_start_menu_saves(&mut self) {
+        let saves = save::list_save_slots().expect("list save slots");
+        if let AppScreen::StartMenu(menu) = &mut self.screen {
+            menu.replace_saves(saves);
+        }
     }
 }

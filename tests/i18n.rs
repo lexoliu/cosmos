@@ -20,6 +20,9 @@ fn language_bundles_load() {
     assert_eq!(en.strings().menu.import_save, "Import");
     assert_eq!(en.strings().game_mode.survival, "Survival");
     assert_eq!(ja.strings().hud.body_temperature, "体温");
+    assert_eq!(en.strings().hud.compass, "Compass");
+    assert_eq!(ja.strings().hud.north, "北");
+    assert_eq!(zh.strings().hud.spawn, "出生点");
     assert_eq!(zh.strings().settings.simplified_chinese, "简体中文");
     assert_eq!(ko.strings().settings.korean, "한국어");
     assert_eq!(en.strings().loading.title, "Launching Cosmos");

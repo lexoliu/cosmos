@@ -70,6 +70,11 @@ impl CameraState {
     pub fn facing_direction(self) -> Direction {
         cardinal_direction(self.yaw_radians)
     }
+
+    #[must_use]
+    pub fn heading_degrees(self) -> u16 {
+        self.yaw_radians.to_degrees().round().rem_euclid(360.0) as u16
+    }
 }
 
 #[must_use]
@@ -116,5 +121,15 @@ mod tests {
         inverted.turn_with_profile(0.0, 100.0, 1.0, true);
         assert!(normal.pitch_radians < -0.2);
         assert!(inverted.pitch_radians > -0.2);
+    }
+
+    #[test]
+    fn heading_degrees_wraps_into_compass_range() {
+        let mut camera = CameraState::from_spawn(WorldPos { x: 0, y: 0, z: 0 });
+        assert_eq!(camera.heading_degrees(), 0);
+        camera.turn(600.0, 0.0);
+        assert_eq!(camera.heading_degrees(), 120);
+        camera.turn(-1_500.0, 0.0);
+        assert_eq!(camera.heading_degrees(), 180);
     }
 }

@@ -118,6 +118,12 @@ pub struct SettingsStrings {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HudStrings {
+    pub compass: String,
+    pub north: String,
+    pub east: String,
+    pub south: String,
+    pub west: String,
+    pub spawn: String,
     pub health: String,
     pub hunger: String,
     pub oxygen: String,

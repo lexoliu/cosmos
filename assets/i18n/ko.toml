@@ -77,6 +77,12 @@ korean = "한국어"
 back = "뒤로"
 
 [hud]
+compass = "방향"
+north = "북"
+east = "동"
+south = "남"
+west = "서"
+spawn = "스폰"
 health = "체력"
 hunger = "허기"
 oxygen = "산소"

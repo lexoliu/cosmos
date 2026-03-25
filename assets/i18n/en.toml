@@ -77,6 +77,12 @@ korean = "한국어"
 back = "Back"
 
 [hud]
+compass = "Compass"
+north = "N"
+east = "E"
+south = "S"
+west = "W"
+spawn = "Spawn"
 health = "Health"
 hunger = "Hunger"
 oxygen = "Oxygen"

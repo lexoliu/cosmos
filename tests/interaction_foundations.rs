@@ -1,3 +1,4 @@
+use cosmos::camera::CameraState;
 use cosmos::game_mode::GameMode;
 use cosmos::i18n::{Language, Localizer};
 use cosmos::ingame::InGameSession;
@@ -84,6 +85,7 @@ fn hud_view_model_respects_gameplay_settings() {
     let localizer = Localizer::load(Language::English);
     let visible = SurvivalHudViewModel::from_session(
         &session,
+        Some(CameraState::from_spawn(session.player_position())),
         Vec::new(),
         &localizer,
         GameplaySettings {
@@ -94,9 +96,12 @@ fn hud_view_model_respects_gameplay_settings() {
     );
     assert!(visible.next_hint.is_some());
     assert!(visible.coordinates.is_some());
+    assert_eq!(visible.compass.cardinal, "N");
+    assert_eq!(visible.compass.markers.len(), 1);
 
     let hidden = SurvivalHudViewModel::from_session(
         &session,
+        Some(CameraState::from_spawn(session.player_position())),
         Vec::new(),
         &localizer,
         GameplaySettings {

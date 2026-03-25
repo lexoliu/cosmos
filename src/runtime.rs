@@ -885,6 +885,7 @@ impl ClientRuntime {
                     draw_screen_ui(
                         ctx,
                         app,
+                        self.camera,
                         &visible_toasts,
                         frame_index,
                         save_thumbnail.as_ref(),
@@ -984,6 +985,7 @@ fn chat_color(kind: &ChatMessageKind) -> Color32 {
 fn draw_screen_ui(
     ctx: &egui::Context,
     app: &mut CosmosApp,
+    camera: Option<CameraState>,
     visible_toasts: &[AchievementToastViewModel],
     frame_index: u32,
     save_thumbnail: Option<&TextureHandle>,
@@ -1018,6 +1020,7 @@ fn draw_screen_ui(
         AppScreen::InGame(session) => {
             let hud = SurvivalHudViewModel::from_session(
                 session,
+                camera,
                 visible_toasts.to_vec(),
                 &localizer,
                 app.settings.gameplay,
@@ -1039,6 +1042,16 @@ fn draw_screen_ui(
             egui::TopBottomPanel::top("hud_top")
                 .exact_height(64.0)
                 .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!(
+                            "{} {} {}°",
+                            hud.compass.title, hud.compass.cardinal, hud.compass.heading_degrees
+                        ));
+                        for marker in &hud.compass.markers {
+                            ui.separator();
+                            ui.small(format!("{} {}m", marker.label, marker.distance_voxels));
+                        }
+                    });
                     ui.horizontal(|ui| {
                         ui.label(format!("{} {}", hud.health_label, hud.health_value));
                         ui.separator();

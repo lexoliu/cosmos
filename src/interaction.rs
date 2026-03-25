@@ -7,6 +7,7 @@ use cosmos_core::coord::{LocalPos, WorldPos};
 use cosmos_core::direction::Direction;
 use cosmos_core::voxel::MaterialId;
 
+use crate::camera::CameraState;
 use crate::i18n::{HudStrings, Localizer};
 use crate::ingame::{InGameSession, InteractionTarget, SurvivalStats};
 use crate::settings::GameplaySettings;
@@ -389,7 +390,22 @@ pub struct TargetViewModel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompassMarkerViewModel {
+    pub label: String,
+    pub distance_voxels: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompassViewModel {
+    pub title: String,
+    pub cardinal: String,
+    pub heading_degrees: u16,
+    pub markers: Vec<CompassMarkerViewModel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurvivalHudViewModel {
+    pub compass: CompassViewModel,
     pub health_label: String,
     pub health_value: u16,
     pub hunger_label: String,
@@ -450,15 +466,49 @@ impl TargetViewModel {
     }
 }
 
+impl CompassViewModel {
+    #[must_use]
+    pub fn from_session(
+        session: &InGameSession,
+        camera: CameraState,
+        strings: &HudStrings,
+    ) -> Self {
+        let cardinal = match camera.facing_direction() {
+            Direction::NegZ => strings.north.clone(),
+            Direction::PosX => strings.east.clone(),
+            Direction::PosZ => strings.south.clone(),
+            Direction::NegX => strings.west.clone(),
+            direction => panic!("unexpected non-cardinal camera direction {direction:?}"),
+        };
+        let markers = session
+            .active_planet()
+            .spawn_point
+            .map(|spawn| CompassMarkerViewModel {
+                label: strings.spawn.clone(),
+                distance_voxels: distance_between(session.player_position(), spawn),
+            })
+            .into_iter()
+            .collect();
+        Self {
+            title: strings.compass.clone(),
+            cardinal,
+            heading_degrees: camera.heading_degrees(),
+            markers,
+        }
+    }
+}
+
 impl SurvivalHudViewModel {
     #[must_use]
     pub fn from_session(
         session: &InGameSession,
+        camera: Option<CameraState>,
         toasts: Vec<AchievementToastViewModel>,
         localizer: &Localizer,
         gameplay: GameplaySettings,
     ) -> Self {
         let hud = &localizer.strings().hud;
+        let camera = camera.unwrap_or_else(|| CameraState::from_spawn(session.player_position()));
         let SurvivalStats {
             health,
             hunger,
@@ -493,6 +543,7 @@ impl SurvivalHudViewModel {
             .coordinates_visible
             .then(|| format_coordinates(session.player_position()));
         Self {
+            compass: CompassViewModel::from_session(session, camera, hud),
             health_label: hud.health.clone(),
             health_value: health.value(),
             hunger_label: hud.hunger.clone(),
@@ -516,6 +567,13 @@ impl SurvivalHudViewModel {
             toasts,
         }
     }
+}
+
+fn distance_between(a: WorldPos, b: WorldPos) -> u32 {
+    let dx = (a.x - b.x) as f64;
+    let dy = (a.y - b.y) as f64;
+    let dz = (a.z - b.z) as f64;
+    (dx.mul_add(dx, dy.mul_add(dy, dz * dz)).sqrt().round()) as u32
 }
 
 fn next_hint_for_session(
@@ -633,11 +691,18 @@ fn achievement_description<'a>(
 mod tests {
     use super::{
         AchievementMenuViewModel, Blueprint, BlueprintVoxel, BrushShape, BuildBrush, ChatCommand,
-        ChatEntry, ChatMessageKind, ChatState, MirrorPlane,
+        ChatEntry, ChatMessageKind, ChatState, CompassViewModel, MirrorPlane,
     };
+    use cosmos_compiled_assets as compiled_assets;
     use cosmos_core::achievement::{AchievementId, AchievementRegistry, PlayerAchievements};
     use cosmos_core::coord::{LocalPos, WorldPos};
     use cosmos_core::direction::Direction;
+
+    use crate::camera::CameraState;
+    use crate::game_mode::GameMode;
+    use crate::i18n::{Language, Localizer};
+    use crate::ingame::InGameSession;
+    use cosmos_planet::GameWorld;
 
     #[test]
     fn line_brush_follows_facing_direction() {
@@ -788,5 +853,52 @@ mod tests {
         }
         .affected_positions(WorldPos { x: 9, y: 8, z: 7 }, Direction::PosZ);
         assert_eq!(positions, vec![WorldPos { x: 9, y: 8, z: 7 }]);
+    }
+
+    #[test]
+    fn compass_view_tracks_heading_and_spawn_marker() {
+        let session = session_for_hud();
+        let localizer = Localizer::load(Language::English);
+        let mut camera = CameraState::from_spawn(session.player_position());
+        camera.turn(450.0, 0.0);
+
+        let compass = CompassViewModel::from_session(&session, camera, &localizer.strings().hud);
+
+        assert_eq!(compass.title, "Compass");
+        assert_eq!(compass.cardinal, "E");
+        assert_eq!(compass.heading_degrees, 90);
+        assert_eq!(compass.markers.len(), 1);
+        assert_eq!(compass.markers[0].label, "Spawn");
+        assert_eq!(compass.markers[0].distance_voxels, 0);
+    }
+
+    fn session_for_hud() -> InGameSession {
+        let planets = compiled_assets::planets();
+        let biomes = compiled_assets::biomes();
+        let vegetation = compiled_assets::vegetation();
+        let pois = compiled_assets::pois();
+        let items = compiled_assets::items();
+        let materials = compiled_assets::materials();
+        let machines = compiled_assets::machines();
+        let recipes = compiled_assets::recipes();
+        let achievements = compiled_assets::achievements();
+        let creatures = compiled_assets::creatures();
+        let behaviors = compiled_assets::behaviors();
+        let active_planet = planets
+            .get_by_name("start")
+            .expect("missing start planet")
+            .clone();
+        let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
+        world.prewarm_spawn_area(&active_planet, 1);
+        InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items,
+            materials,
+            machines,
+            recipes,
+            achievements,
+        )
     }
 }

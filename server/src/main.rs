@@ -468,7 +468,7 @@ enum AdminCommand {
         player_name: String,
     },
     Unban {
-        identity_code: IdentityCode,
+        target: UnbanTarget,
     },
     Teleport {
         player_name: String,
@@ -499,6 +499,36 @@ enum AdminCommand {
     WhitelistRemove {
         identity_code: IdentityCode,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnbanTarget {
+    value: String,
+}
+
+impl UnbanTarget {
+    fn parse(input: &str) -> Self {
+        Self {
+            value: input.to_owned(),
+        }
+    }
+
+    fn resolve(&self, server: &Server) -> Result<(IdentityCode, String), String> {
+        if let Ok(identity_code) = IdentityCode::from_str(&self.value) {
+            let label = server
+                .players
+                .iter()
+                .find(|player| player.identity_code == identity_code)
+                .map(|player| format!("{} ({identity_code})", player.display_name))
+                .unwrap_or_else(|| identity_code.to_string());
+            return Ok((identity_code, label));
+        }
+        let player = server.find_player_by_name(&self.value)?;
+        Ok((
+            player.identity_code,
+            format!("{} ({})", player.display_name, player.identity_code),
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -678,11 +708,7 @@ impl AdminCommand {
                 player_name: parse_single_arg(&parts, "/ban <player>")?.to_owned(),
             }),
             "unban" => Ok(Self::Unban {
-                identity_code: IdentityCode::from_str(parse_single_arg(
-                    &parts,
-                    "/unban <identity-code>",
-                )?)
-                .map_err(|error| error.to_string())?,
+                target: UnbanTarget::parse(parse_single_arg(&parts, "/unban <player>")?),
             }),
             "tp" => Ok(Self::Teleport {
                 player_name: parse_exact_args(&parts, 5, "/tp <player> <x> <y> <z>")?[1].to_owned(),
@@ -1850,7 +1876,7 @@ impl Server {
         match command {
             AdminCommand::Kick { player_name } => self.command_kick(&player_name),
             AdminCommand::Ban { player_name } => self.command_ban(&player_name),
-            AdminCommand::Unban { identity_code } => self.command_unban(identity_code),
+            AdminCommand::Unban { target } => self.command_unban(&target),
             AdminCommand::Teleport {
                 player_name,
                 position,
@@ -1937,13 +1963,14 @@ impl Server {
         Ok(outcome)
     }
 
-    fn command_unban(&mut self, identity_code: IdentityCode) -> Result<PacketOutcome, String> {
+    fn command_unban(&mut self, target: &UnbanTarget) -> Result<PacketOutcome, String> {
+        let (identity_code, label) = target.resolve(self)?;
         self.config.access.banned.remove(&identity_code);
         self.file_config.access = self.config.access.clone();
         self.persist_config_file()
             .map_err(|error| error.to_string())?;
         Ok(PacketOutcome::from_direct(vec![
-            Self::player_summary_packet(format!("unbanned {identity_code}")),
+            Self::player_summary_packet(format!("unbanned {label}")),
         ]))
     }
 
@@ -4647,6 +4674,36 @@ mod tests {
                     ServerPacket::Error { message } if message.contains("kicked by admin")
                 )
         }));
+    }
+
+    #[test]
+    fn admin_unban_command_accepts_player_name() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = ServerConfig::new(1);
+        let admin_code = test_auth(SessionId(42), [0; AUTH_CHALLENGE_BYTES])
+            .identity
+            .into_signed()
+            .expect("signed admin identity")
+            .code();
+        config.access.admins.insert(admin_code);
+        let mut server = Server::with_config(dir.path().join("server.redb"), config);
+        let _ = server.handle_client_packet(SessionId(42), test_hello(SessionId(42)));
+        let _ = server.handle_client_packet(SessionId(43), test_hello(SessionId(43)));
+
+        let banned_code = server.player_for_session(SessionId(43)).identity_code;
+        let _ = server
+            .handle_client_packet_outcome(SessionId(42), ClientPacket::chat("/ban player-43"));
+        assert!(server.config.access.banned.contains(&banned_code));
+
+        let outcome = server
+            .handle_client_packet_outcome(SessionId(42), ClientPacket::chat("/unban player-43"));
+
+        assert!(!server.config.access.banned.contains(&banned_code));
+        assert!(outcome.direct.iter().any(|packet| matches!(
+            &packet.packet,
+            ServerPacket::ChatBroadcast { sender_name, content }
+                if sender_name == "server" && content.contains("unbanned player-43")
+        )));
     }
 
     #[test]

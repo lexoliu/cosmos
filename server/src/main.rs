@@ -62,6 +62,7 @@ use cosmos_storage::{
 use quinn::{RecvStream, SendStream};
 use rand_core::RngCore;
 use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, MissedTickBehavior};
 use tracing::{info, warn};
@@ -82,7 +83,8 @@ struct ServerArgs {
     max_ticks: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerAccessConfig {
     whitelist_enabled: bool,
     invite_only: bool,
@@ -121,10 +123,76 @@ impl ServerAccessConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerWorldConfig {
     auto_save_interval_seconds: u64,
     backup_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct ServerFileServerConfig {
+    name: String,
+    max_players: u32,
+    tick_rate: u32,
+    view_distance: u32,
+    pvp: bool,
+    game_mode: String,
+}
+
+impl Default for ServerFileServerConfig {
+    fn default() -> Self {
+        Self {
+            name: "My Cosmos Server".to_owned(),
+            max_players: 32,
+            tick_rate: 20,
+            view_distance: 8,
+            pvp: true,
+            game_mode: "survival".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct ServerFilePerformanceConfig {
+    max_creatures: u32,
+    creature_view_distance: u32,
+    pathfinding_budget: u32,
+}
+
+impl Default for ServerFilePerformanceConfig {
+    fn default() -> Self {
+        Self {
+            max_creatures: 500,
+            creature_view_distance: 64,
+            pathfinding_budget: 50_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ServerFileConfig {
+    #[serde(default)]
+    server: ServerFileServerConfig,
+    #[serde(default)]
+    access: ServerAccessConfig,
+    #[serde(default)]
+    world: ServerWorldConfig,
+    #[serde(default)]
+    performance: ServerFilePerformanceConfig,
+}
+
+impl Default for ServerFileConfig {
+    fn default() -> Self {
+        Self {
+            server: ServerFileServerConfig::default(),
+            access: ServerAccessConfig::default(),
+            world: ServerWorldConfig::default(),
+            performance: ServerFilePerformanceConfig::default(),
+        }
+    }
 }
 
 impl Default for ServerWorldConfig {
@@ -160,6 +228,15 @@ impl ServerConfig {
             access: ServerAccessConfig::default(),
             world: ServerWorldConfig::default(),
         }
+    }
+
+    fn from_file(file_config: &ServerFileConfig) -> Self {
+        let prewarm_radius = i32::try_from(file_config.server.view_distance)
+            .expect("server view distance overflowed i32");
+        let mut config = Self::new(prewarm_radius);
+        config.access = file_config.access.clone();
+        config.world = file_config.world.clone();
+        config
     }
 }
 
@@ -396,6 +473,15 @@ fn parse_exact_args<'a>(
     Ok(parts)
 }
 
+fn load_server_file_config(path: &PathBuf) -> ServerFileConfig {
+    match fs::read_to_string(path) {
+        Ok(content) => toml::from_str(&content)
+            .unwrap_or_else(|error| panic!("parse server config {}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ServerFileConfig::default(),
+        Err(error) => panic!("read server config {}: {error}", path.display()),
+    }
+}
+
 impl WorldActor for ServerCreatureState {
     fn pose(&self) -> ActorPose {
         self.pose
@@ -429,6 +515,8 @@ pub struct Server {
     config: ServerConfig,
     tick: Tick,
     storage_path: PathBuf,
+    config_path: PathBuf,
+    file_config: ServerFileConfig,
     world: GameWorld,
     active_planet: PlanetDef,
     items: ItemRegistry,
@@ -464,6 +552,11 @@ pub struct Server {
 impl Server {
     pub fn new(storage_path: impl Into<PathBuf>) -> Self {
         let storage_path = storage_path.into();
+        let config_path = storage_path
+            .parent()
+            .unwrap_or_else(|| panic!("storage path must have parent: {:?}", storage_path))
+            .join("server.toml");
+        let file_config = load_server_file_config(&config_path);
         let planets = compiled_assets::planets();
         let materials = compiled_assets::materials();
         let items = compiled_assets::items();
@@ -486,9 +579,11 @@ impl Server {
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
         let storage = StorageDatabase::open(storage_path).expect("open server storage");
         let mut server = Self {
-            config: ServerConfig::new(1),
+            config: ServerConfig::from_file(&file_config),
             tick: Tick(0),
             storage_path: storage.path().to_path_buf(),
+            config_path,
+            file_config,
             world,
             active_planet,
             items,
@@ -533,6 +628,10 @@ impl Server {
     pub fn with_config(storage_path: impl Into<PathBuf>, config: ServerConfig) -> Self {
         let mut server = Self::new(storage_path);
         server.config = config;
+        server.file_config.access = server.config.access.clone();
+        server.file_config.world = server.config.world.clone();
+        server.file_config.server.view_distance =
+            u32::try_from(server.config.prewarm_radius).expect("prewarm radius overflowed u32");
         server.world = GameWorld::new(
             compiled_assets::planets(),
             compiled_assets::biomes(),
@@ -555,6 +654,15 @@ impl Server {
             server.bootstrap_creatures();
         }
         server
+    }
+
+    fn persist_config_file(&self) -> anyhow::Result<()> {
+        if let Some(parent) = self.config_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let encoded = toml::to_string_pretty(&self.file_config)?;
+        fs::write(&self.config_path, encoded)?;
+        Ok(())
     }
 
     #[must_use]
@@ -1158,7 +1266,7 @@ impl Server {
         match command {
             AdminCommand::Kick { player_name } => self.command_kick(&player_name),
             AdminCommand::Ban { player_name } => self.command_ban(&player_name),
-            AdminCommand::Unban { identity_code } => Ok(self.command_unban(identity_code)),
+            AdminCommand::Unban { identity_code } => self.command_unban(identity_code),
             AdminCommand::Teleport {
                 player_name,
                 position,
@@ -1170,10 +1278,10 @@ impl Server {
             } => self.command_give(&player_name, &item_name, count),
             AdminCommand::Backup => self.command_backup(),
             AdminCommand::WhitelistAdd { identity_code } => {
-                Ok(self.command_whitelist_add(identity_code))
+                self.command_whitelist_add(identity_code)
             }
             AdminCommand::WhitelistRemove { identity_code } => {
-                Ok(self.command_whitelist_remove(identity_code))
+                self.command_whitelist_remove(identity_code)
             }
         }
     }
@@ -1228,6 +1336,9 @@ impl Server {
             (target.display_name.clone(), target.identity_code)
         };
         self.config.access.banned.insert(identity_code);
+        self.file_config.access = self.config.access.clone();
+        self.persist_config_file()
+            .map_err(|error| error.to_string())?;
         let mut outcome = self.command_kick(player_name)?;
         outcome.direct.insert(
             0,
@@ -1236,11 +1347,14 @@ impl Server {
         Ok(outcome)
     }
 
-    fn command_unban(&mut self, identity_code: IdentityCode) -> PacketOutcome {
+    fn command_unban(&mut self, identity_code: IdentityCode) -> Result<PacketOutcome, String> {
         self.config.access.banned.remove(&identity_code);
-        PacketOutcome::from_direct(vec![Self::player_summary_packet(format!(
-            "unbanned {identity_code}"
-        ))])
+        self.file_config.access = self.config.access.clone();
+        self.persist_config_file()
+            .map_err(|error| error.to_string())?;
+        Ok(PacketOutcome::from_direct(vec![
+            Self::player_summary_packet(format!("unbanned {identity_code}")),
+        ]))
     }
 
     fn command_teleport(
@@ -1321,18 +1435,30 @@ impl Server {
         ]))
     }
 
-    fn command_whitelist_add(&mut self, identity_code: IdentityCode) -> PacketOutcome {
+    fn command_whitelist_add(
+        &mut self,
+        identity_code: IdentityCode,
+    ) -> Result<PacketOutcome, String> {
         self.config.access.allowed.insert(identity_code);
-        PacketOutcome::from_direct(vec![Self::player_summary_packet(format!(
-            "whitelist added {identity_code}"
-        ))])
+        self.file_config.access = self.config.access.clone();
+        self.persist_config_file()
+            .map_err(|error| error.to_string())?;
+        Ok(PacketOutcome::from_direct(vec![
+            Self::player_summary_packet(format!("whitelist added {identity_code}")),
+        ]))
     }
 
-    fn command_whitelist_remove(&mut self, identity_code: IdentityCode) -> PacketOutcome {
+    fn command_whitelist_remove(
+        &mut self,
+        identity_code: IdentityCode,
+    ) -> Result<PacketOutcome, String> {
         self.config.access.allowed.remove(&identity_code);
-        PacketOutcome::from_direct(vec![Self::player_summary_packet(format!(
-            "whitelist removed {identity_code}"
-        ))])
+        self.file_config.access = self.config.access.clone();
+        self.persist_config_file()
+            .map_err(|error| error.to_string())?;
+        Ok(PacketOutcome::from_direct(vec![
+            Self::player_summary_packet(format!("whitelist removed {identity_code}")),
+        ]))
     }
 
     fn create_backup_file(&self) -> anyhow::Result<PathBuf> {
@@ -3818,6 +3944,9 @@ mod tests {
             ClientPacket::chat(format!("/whitelist add {target_code}")),
         );
         assert!(server.config.access.allowed.contains(&target_code));
+        let config_text =
+            fs::read_to_string(dir.path().join("server.toml")).expect("read persisted config");
+        assert!(config_text.contains(&target_code.to_string()));
         assert!(matches!(
             add.direct[0].packet,
             ServerPacket::ChatBroadcast { .. }
@@ -3844,10 +3973,38 @@ mod tests {
             ClientPacket::chat(format!("/whitelist remove {target_code}")),
         );
         assert!(!server.config.access.allowed.contains(&target_code));
+        let config_text =
+            fs::read_to_string(dir.path().join("server.toml")).expect("read persisted config");
+        assert!(!config_text.contains(&target_code.to_string()));
         assert!(matches!(
             remove.direct[0].packet,
             ServerPacket::ChatBroadcast { .. }
         ));
+    }
+
+    #[test]
+    fn server_loads_access_and_world_from_server_toml() {
+        let dir = tempdir().expect("tempdir");
+        let storage_path = dir.path().join("server.redb");
+        let admin_code = test_auth(SessionId(46), [0; AUTH_CHALLENGE_BYTES])
+            .identity
+            .into_signed()
+            .expect("signed admin identity")
+            .code();
+        fs::write(
+            dir.path().join("server.toml"),
+            format!(
+                "[server]\nview_distance = 6\n\n[access]\nwhitelist_enabled = true\nadmins = [\"{admin_code}\"]\n\n[world]\nbackup_count = 2\n"
+            ),
+        )
+        .expect("write server config");
+
+        let server = Server::new(storage_path);
+
+        assert_eq!(server.config.prewarm_radius, 6);
+        assert!(server.config.access.whitelist_enabled);
+        assert!(server.config.access.admins.contains(&admin_code));
+        assert_eq!(server.config.world.backup_count, 2);
     }
 
     #[test]

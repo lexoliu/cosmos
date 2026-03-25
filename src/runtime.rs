@@ -1,4 +1,7 @@
-use egui::{Align2, Color32, FontData, FontDefinitions, FontFamily, RichText, TextureHandle};
+use egui::text::{LayoutJob, TextFormat};
+use egui::{
+    Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, RichText, TextureHandle,
+};
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
@@ -1095,6 +1098,230 @@ fn warning_overlay_color(kind: WarningOverlayKind, alpha: u8) -> Color32 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptHighlightKind {
+    Plain,
+    Keyword,
+    String,
+    Comment,
+    Number,
+    Symbol,
+}
+
+fn script_editor_text_format(kind: ScriptHighlightKind) -> TextFormat {
+    TextFormat {
+        font_id: FontId::monospace(14.0),
+        color: match kind {
+            ScriptHighlightKind::Plain => Color32::from_rgb(224, 228, 232),
+            ScriptHighlightKind::Keyword => Color32::from_rgb(255, 210, 92),
+            ScriptHighlightKind::String => Color32::from_rgb(255, 166, 87),
+            ScriptHighlightKind::Comment => Color32::from_rgb(120, 196, 124),
+            ScriptHighlightKind::Number => Color32::from_rgb(109, 218, 255),
+            ScriptHighlightKind::Symbol => Color32::from_rgb(198, 138, 255),
+        },
+        ..Default::default()
+    }
+}
+
+fn highlight_script_source(language: ScriptLanguage, source: &str) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let mut cursor = 0;
+    while cursor < source.len() {
+        if let Some(comment_end) = script_comment_end(language, source, cursor) {
+            append_script_span(
+                &mut job,
+                &source[cursor..comment_end],
+                ScriptHighlightKind::Comment,
+            );
+            cursor = comment_end;
+            continue;
+        }
+        let current = source[cursor..]
+            .chars()
+            .next()
+            .expect("highlight cursor must resolve to a character boundary");
+        if current == '"' || current == '\'' {
+            let string_end = scan_script_string(source, cursor, current);
+            append_script_span(
+                &mut job,
+                &source[cursor..string_end],
+                ScriptHighlightKind::String,
+            );
+            cursor = string_end;
+            continue;
+        }
+        if language == ScriptLanguage::Wasm && current == '$' {
+            let symbol_end = scan_wasm_symbol(source, cursor);
+            append_script_span(
+                &mut job,
+                &source[cursor..symbol_end],
+                ScriptHighlightKind::Symbol,
+            );
+            cursor = symbol_end;
+            continue;
+        }
+        if current.is_ascii_digit() {
+            let number_end = scan_script_number(source, cursor);
+            append_script_span(
+                &mut job,
+                &source[cursor..number_end],
+                ScriptHighlightKind::Number,
+            );
+            cursor = number_end;
+            continue;
+        }
+        if is_script_identifier_start(current) {
+            let ident_end = scan_script_identifier(source, cursor);
+            let ident = &source[cursor..ident_end];
+            let kind = if script_keywords(language).contains(&ident) {
+                ScriptHighlightKind::Keyword
+            } else {
+                ScriptHighlightKind::Plain
+            };
+            append_script_span(&mut job, ident, kind);
+            cursor = ident_end;
+            continue;
+        }
+        let next = cursor + current.len_utf8();
+        append_script_span(&mut job, &source[cursor..next], ScriptHighlightKind::Plain);
+        cursor = next;
+    }
+    job
+}
+
+fn append_script_span(job: &mut LayoutJob, text: &str, kind: ScriptHighlightKind) {
+    job.append(text, 0.0, script_editor_text_format(kind));
+}
+
+fn script_comment_end(language: ScriptLanguage, source: &str, start: usize) -> Option<usize> {
+    let remainder = &source[start..];
+    let is_comment = match language {
+        ScriptLanguage::Python => remainder.starts_with('#'),
+        ScriptLanguage::Wasm => remainder.starts_with(";;"),
+    };
+    is_comment.then(|| scan_line_end(source, start))
+}
+
+fn scan_line_end(source: &str, start: usize) -> usize {
+    for (offset, ch) in source[start..].char_indices() {
+        if ch == '\n' {
+            return start + offset;
+        }
+    }
+    source.len()
+}
+
+fn scan_script_string(source: &str, start: usize, quote: char) -> usize {
+    let mut escaped = false;
+    let mut cursor = start + quote.len_utf8();
+    while cursor < source.len() {
+        let ch = source[cursor..]
+            .chars()
+            .next()
+            .expect("string scanner must stay on a character boundary");
+        cursor += ch.len_utf8();
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote || ch == '\n' {
+            break;
+        }
+    }
+    cursor
+}
+
+fn scan_wasm_symbol(source: &str, start: usize) -> usize {
+    let mut cursor = start + '$'.len_utf8();
+    while cursor < source.len() {
+        let ch = source[cursor..]
+            .chars()
+            .next()
+            .expect("symbol scanner must stay on a character boundary");
+        if ch.is_whitespace() || matches!(ch, '(' | ')' | '"' | '\'' | ';') {
+            break;
+        }
+        cursor += ch.len_utf8();
+    }
+    cursor
+}
+
+fn scan_script_number(source: &str, start: usize) -> usize {
+    let mut cursor = start;
+    let mut seen_decimal = false;
+    while cursor < source.len() {
+        let ch = source[cursor..]
+            .chars()
+            .next()
+            .expect("number scanner must stay on a character boundary");
+        if ch.is_ascii_digit() || ch == '_' {
+            cursor += ch.len_utf8();
+            continue;
+        }
+        if ch == '.' && !seen_decimal {
+            seen_decimal = true;
+            cursor += ch.len_utf8();
+            continue;
+        }
+        break;
+    }
+    cursor
+}
+
+fn scan_script_identifier(source: &str, start: usize) -> usize {
+    let mut cursor = start;
+    while cursor < source.len() {
+        let ch = source[cursor..]
+            .chars()
+            .next()
+            .expect("identifier scanner must stay on a character boundary");
+        if !is_script_identifier_continue(ch) {
+            break;
+        }
+        cursor += ch.len_utf8();
+    }
+    cursor
+}
+
+fn is_script_identifier_start(ch: char) -> bool {
+    ch == '_' || ch.is_ascii_alphabetic()
+}
+
+fn is_script_identifier_continue(ch: char) -> bool {
+    is_script_identifier_start(ch) || ch.is_ascii_digit()
+}
+
+fn script_keywords(language: ScriptLanguage) -> &'static [&'static str] {
+    match language {
+        ScriptLanguage::Python => &[
+            "False", "None", "True", "and", "as", "break", "class", "continue", "def", "elif",
+            "else", "for", "from", "if", "import", "in", "is", "lambda", "not", "or", "pass",
+            "return", "while", "yield",
+        ],
+        ScriptLanguage::Wasm => &[
+            "call",
+            "component",
+            "core",
+            "data",
+            "export",
+            "func",
+            "i32.const",
+            "i64.const",
+            "import",
+            "instance",
+            "memory",
+            "module",
+            "param",
+            "result",
+            "type",
+        ],
+    }
+}
+
 fn draw_body_silhouette(
     ctx: &egui::Context,
     body: &crate::interaction::BodySilhouetteViewModel,
@@ -1535,9 +1762,17 @@ fn draw_screen_ui(
                         });
                         ui.separator();
                         if let Some(active) = session.script_editor_mut() {
+                            let mut layouter =
+                                |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+                                    let mut job =
+                                        highlight_script_source(selected_language, text.as_str());
+                                    job.wrap.max_width = wrap_width;
+                                    ui.fonts_mut(|fonts| fonts.layout_job(job))
+                                };
                             ui.add(
                                 egui::TextEdit::multiline(&mut active.editor_buffer)
                                     .font(egui::TextStyle::Monospace)
+                                    .layouter(&mut layouter)
                                     .desired_rows(14)
                                     .desired_width(f32::INFINITY),
                             );
@@ -2122,7 +2357,12 @@ impl ApplicationHandler for ClientRuntime {
 mod tests {
     use std::time::Duration;
 
-    use super::fps_cap_interval;
+    use egui::Color32;
+
+    use super::{
+        ScriptHighlightKind, fps_cap_interval, highlight_script_source, script_editor_text_format,
+    };
+    use cosmos_core::script::ScriptLanguage;
 
     #[test]
     fn fps_cap_interval_is_none_when_uncapped() {
@@ -2139,5 +2379,62 @@ mod tests {
             fps_cap_interval(Some(120)),
             Some(Duration::from_secs_f64(1.0 / 120.0))
         );
+    }
+
+    #[test]
+    fn python_editor_highlighting_marks_keywords_strings_and_comments() {
+        let job = highlight_script_source(
+            ScriptLanguage::Python,
+            "def tick():\n    return \"chip\" 42 # powered\n",
+        );
+
+        assert_eq!(
+            section_color(&job, "def"),
+            Some(script_editor_text_format(ScriptHighlightKind::Keyword).color)
+        );
+        assert_eq!(
+            section_color(&job, "\"chip\""),
+            Some(script_editor_text_format(ScriptHighlightKind::String).color)
+        );
+        assert_eq!(
+            section_color(&job, "42"),
+            Some(script_editor_text_format(ScriptHighlightKind::Number).color)
+        );
+        assert_eq!(
+            section_color(&job, "# powered"),
+            Some(script_editor_text_format(ScriptHighlightKind::Comment).color)
+        );
+    }
+
+    #[test]
+    fn wasm_editor_highlighting_marks_keywords_and_symbols() {
+        let job = highlight_script_source(
+            ScriptLanguage::Wasm,
+            "(component (func $tick (result i32) i32.const 7) ;; diagnostics\n)",
+        );
+
+        assert_eq!(
+            section_color(&job, "component"),
+            Some(script_editor_text_format(ScriptHighlightKind::Keyword).color)
+        );
+        assert_eq!(
+            section_color(&job, "$tick"),
+            Some(script_editor_text_format(ScriptHighlightKind::Symbol).color)
+        );
+        assert_eq!(
+            section_color(&job, "7"),
+            Some(script_editor_text_format(ScriptHighlightKind::Number).color)
+        );
+        assert_eq!(
+            section_color(&job, ";; diagnostics"),
+            Some(script_editor_text_format(ScriptHighlightKind::Comment).color)
+        );
+    }
+
+    fn section_color(job: &egui::text::LayoutJob, text: &str) -> Option<Color32> {
+        job.sections.iter().find_map(|section| {
+            let span = &job.text[section.byte_range.clone()];
+            (span == text).then_some(section.format.color)
+        })
     }
 }

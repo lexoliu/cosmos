@@ -31,8 +31,8 @@ use cosmos_script::{
     SignalSampleKey,
 };
 use cosmos_storage::{
-    ChatRecord, CreatureNeedsRecord, CreatureRecord, PlayerAchievementRecord, PlayerRecord,
-    PlayerStatsRecord, ScriptRecord,
+    ChatRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerAchievementRecord,
+    PlayerRecord, PlayerStatsRecord, ScriptRecord,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -544,6 +544,49 @@ impl InGameSession {
     }
 
     #[must_use]
+    pub fn snapshot_machine_records(&self) -> Vec<MachineRecord> {
+        self.machine_blocks
+            .iter()
+            .map(|(pos, machine)| MachineRecord {
+                pos: *pos,
+                material: machine.actor.material,
+                recipe: machine.state.recipe,
+                progress: machine.state.progress,
+                input_buffer: machine.state.input_buffer.iter().copied().collect(),
+                output_buffer: machine.state.output_buffer.iter().copied().collect(),
+                powered: machine.state.powered,
+                temperature: machine.state.temperature,
+            })
+            .collect()
+    }
+
+    pub fn restore_machine_records(&mut self, records: &[MachineRecord]) {
+        self.machine_blocks.clear();
+        for record in records {
+            let world_material = self.world.get_voxel_lazy(record.pos).material;
+            assert_eq!(
+                world_material, record.material,
+                "restored machine at {:?} expected material {} but found {}",
+                record.pos, record.material, world_material
+            );
+            self.machine_blocks.insert(
+                record.pos,
+                MachineBlockState {
+                    actor: MachineActorState::new(record.pos, record.material),
+                    state: MachineState {
+                        recipe: record.recipe,
+                        progress: record.progress,
+                        input_buffer: record.input_buffer.iter().copied().collect(),
+                        output_buffer: record.output_buffer.iter().copied().collect(),
+                        powered: record.powered,
+                        temperature: record.temperature,
+                    },
+                },
+            );
+        }
+    }
+
+    #[must_use]
     pub fn snapshot_script_records(&self) -> Vec<ScriptRecord> {
         self.processor_blocks
             .values()
@@ -598,6 +641,9 @@ impl InGameSession {
                 replaced.material
             );
             let mut state = self.default_processor_state(record.pos, processor_material);
+            if let Some(machine) = self.machine_blocks.get(&record.pos).cloned() {
+                state.machine = machine;
+            }
             state.processor.id = ScriptId(record.id);
             state.processor.chip = record.chip;
             state.processor.language = record.program.language();

@@ -1,4 +1,4 @@
-use egui::{Align2, Color32, FontData, FontDefinitions, FontFamily, RichText};
+use egui::{Align2, Color32, FontData, FontDefinitions, FontFamily, RichText, TextureHandle};
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
 use image::codecs::jpeg::JpegEncoder;
@@ -17,6 +17,7 @@ use crate::interaction::{
 };
 use crate::menu_view::{LoadingViewModel, StartMenuItemViewModel, StartMenuViewModel};
 use crate::render_bridge::RenderBridge;
+use crate::save;
 use crate::scripting::ScriptMessageKind;
 use crate::settings::{BindingAction, CharacterBinding, GraphicsQuality};
 use cosmos_core::script::ScriptLanguage;
@@ -34,6 +35,11 @@ struct EguiRuntime {
     toasts: Vec<ActiveToast>,
 }
 
+struct SaveThumbnailTexture {
+    path: std::path::PathBuf,
+    texture: TextureHandle,
+}
+
 pub struct ClientRuntime {
     app: CosmosApp,
     runtime: tokio::runtime::Runtime,
@@ -43,6 +49,7 @@ pub struct ClientRuntime {
     egui: Option<EguiRuntime>,
     render_bridge: RenderBridge,
     camera: Option<CameraState>,
+    save_thumbnail: Option<SaveThumbnailTexture>,
     frame_index: u32,
     scene_uploaded: bool,
 }
@@ -75,6 +82,7 @@ impl ClientRuntime {
             egui: None,
             render_bridge: RenderBridge::new(),
             camera: None,
+            save_thumbnail: None,
             frame_index: 0,
             scene_uploaded: false,
         }
@@ -144,6 +152,7 @@ impl ClientRuntime {
     fn reset_scene_upload(&mut self) {
         self.render_bridge = RenderBridge::new();
         self.camera = None;
+        self.save_thumbnail = None;
         self.scene_uploaded = false;
     }
 
@@ -225,6 +234,43 @@ impl ClientRuntime {
             .encode(&frame.rgb, frame.width, frame.height, image::ColorType::Rgb8.into())
             .expect("encode save thumbnail");
         Some(jpeg)
+    }
+
+    fn sync_save_thumbnail_texture(&mut self, ctx: &egui::Context) {
+        let selected_thumbnail_path = match &self.app.screen {
+            AppScreen::StartMenu(menu) => menu.selected_save().map(|save| save::save_thumbnail_path(&save.save_dir)),
+            AppScreen::Loading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => None,
+        };
+        let Some(path) = selected_thumbnail_path else {
+            self.save_thumbnail = None;
+            return;
+        };
+        if !path.exists() {
+            self.save_thumbnail = None;
+            return;
+        }
+        if self
+            .save_thumbnail
+            .as_ref()
+            .is_some_and(|thumbnail| thumbnail.path == path)
+        {
+            return;
+        }
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|error| panic!("read save thumbnail {}: {error}", path.display()));
+        let image = image::load_from_memory(&bytes)
+            .unwrap_or_else(|error| panic!("decode save thumbnail {}: {error}", path.display()))
+            .to_rgba8();
+        let size = [image.width() as usize, image.height() as usize];
+        let texture = ctx.load_texture(
+            "save-thumbnail",
+            egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
+            egui::TextureOptions::LINEAR,
+        );
+        self.save_thumbnail = Some(SaveThumbnailTexture { path, texture });
     }
 
     fn handle_pressed_key(&mut self, event_loop: &ActiveEventLoop, key: &Key) {
@@ -481,6 +527,9 @@ impl ClientRuntime {
 
         self.push_session_toasts();
         self.prune_toasts();
+        if let Some(thumbnail_ctx) = self.egui.as_ref().map(|egui_runtime| egui_runtime.ctx.clone()) {
+            self.sync_save_thumbnail_texture(&thumbnail_ctx);
+        }
 
         let preset = match &mut self.app.screen {
             AppScreen::StartMenu(_) => 3,
@@ -547,8 +596,18 @@ impl ClientRuntime {
             let full_output = {
                 let app = &mut self.app;
                 let frame_index = self.frame_index;
+                let save_thumbnail = self
+                    .save_thumbnail
+                    .as_ref()
+                    .map(|thumbnail| thumbnail.texture.clone());
                 egui_runtime.ctx.run(raw_input, |ctx| {
-                    draw_screen_ui(ctx, app, &visible_toasts, frame_index);
+                    draw_screen_ui(
+                        ctx,
+                        app,
+                        &visible_toasts,
+                        frame_index,
+                        save_thumbnail.as_ref(),
+                    );
                 })
             };
             let clipped_primitives = egui_runtime
@@ -646,10 +705,11 @@ fn draw_screen_ui(
     app: &mut CosmosApp,
     visible_toasts: &[AchievementToastViewModel],
     frame_index: u32,
+    save_thumbnail: Option<&TextureHandle>,
 ) {
     let localizer = app.localizer.clone();
     if matches!(app.screen, AppScreen::StartMenu(_)) {
-        draw_start_menu_ui(ctx, app, &localizer);
+        draw_start_menu_ui(ctx, app, &localizer, save_thumbnail);
         return;
     }
     if matches!(app.screen, AppScreen::Settings(_)) {
@@ -894,6 +954,7 @@ fn draw_start_menu_ui(
     ctx: &egui::Context,
     app: &mut CosmosApp,
     localizer: &crate::i18n::Localizer,
+    save_thumbnail: Option<&TextureHandle>,
 ) {
     let mut activate = None;
     let mut load_selected = false;
@@ -999,7 +1060,14 @@ fn draw_start_menu_ui(
                                     "{}: {}",
                                     model.play_time_label, selected.play_time
                                 ));
-                                ui.small(&model.thumbnail_unavailable_label);
+                                if let Some(save_thumbnail) = save_thumbnail {
+                                    ui.add(
+                                        egui::Image::new(save_thumbnail)
+                                            .fit_to_exact_size(egui::vec2(256.0, 144.0)),
+                                    );
+                                } else {
+                                    ui.small(&model.thumbnail_unavailable_label);
+                                }
                                 ui.add_space(8.0);
                                 ui.text_edit_singleline(menu.rename_buffer_mut());
                                 ui.horizontal(|ui| {

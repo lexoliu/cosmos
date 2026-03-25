@@ -35,7 +35,7 @@ use cosmos_script::{
     CellOffset, ComputeChip, CreatureSensorSample, GlobalScriptBudget, ProcessorId,
     ProcessorInstance, SCRIPT_ACTION_RANGE, ScriptEffect, ScriptLanguage, ScriptModule,
     ScriptRuntime, ScriptSource, ScriptTickContext, ScriptTickResult, ScriptValidator,
-    SignalSampleKey,
+    SignalSampleKey, sensor_distance_ahead,
 };
 use cosmos_storage::{
     ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerRecord,
@@ -131,6 +131,7 @@ struct ServerRobotState {
 
 #[derive(Debug, Clone, PartialEq)]
 struct ServerMachineState {
+    facing: Direction,
     material: MaterialId,
     state: MachineState,
 }
@@ -1033,6 +1034,7 @@ impl Server {
             .get_by_material(material)
             .unwrap_or_else(|| panic!("missing machine definition for material {material}"));
         ServerMachineState {
+            facing: Direction::PosZ,
             material,
             state: MachineState {
                 recipe: self.recipes.first_for_machine_material(material),
@@ -1132,6 +1134,7 @@ impl Server {
             self.machine_blocks.insert(
                 record.pos,
                 ServerMachineState {
+                    facing: Direction::PosZ,
                     material: record.material,
                     state: MachineState {
                         recipe: record.recipe,
@@ -1500,6 +1503,11 @@ impl Server {
     }
 
     fn sample_script_context(&mut self, pos: WorldPos) -> ScriptTickContext {
+        let facing = self
+            .machine_blocks
+            .get(&pos)
+            .map(|machine| machine.facing)
+            .unwrap_or(Direction::PosZ);
         let creature_samples = self
             .creatures
             .iter()
@@ -1574,6 +1582,12 @@ impl Server {
         }
         ScriptTickContext {
             tick: self.tick.0,
+            sensor_distance: sensor_distance_ahead(
+                pos,
+                facing,
+                cosmos_script::SCRIPT_SENSOR_RANGE,
+                |target| self.world.get_voxel_lazy(target).material,
+            ),
             processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
             creature_samples,
             sensed_voxels,
@@ -2772,6 +2786,57 @@ mod tests {
                 &packet.packet,
                 ServerPacket::ScriptOutput { pos, text }
                     if *pos == processor_pos && text == &expected
+            )
+        }));
+    }
+
+    #[test]
+    fn python_script_reads_distance_ahead_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(18), ClientPacket::hello(SessionId(18), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x + 2,
+            y: spawn.y - 1,
+            z: spawn.z + 3,
+        };
+        let obstacle_pos = WorldPos {
+            x: processor_pos.x,
+            y: processor_pos.y,
+            z: processor_pos.z + 2,
+        };
+        let _ = server.world.set_voxel_lazy(
+            obstacle_pos,
+            Voxel {
+                material: 4,
+                temperature: 293,
+                ..Voxel::VACUUM
+            },
+        );
+        let source = "def tick():\n    display.print(str(sensor.distance()))\n";
+        let _ = server.handle_client_packet(
+            SessionId(18),
+            ClientPacket::ScriptSave {
+                id: ScriptId(55),
+                pos: processor_pos,
+                editor_buffer: source.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source.into(),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(18),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "2"
             )
         }));
     }

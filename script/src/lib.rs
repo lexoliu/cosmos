@@ -17,7 +17,7 @@ pub use quota::{
 pub use runtime::{
     CreatureSensorSample, ProcessorId, ProcessorInstance, SCRIPT_ACTION_RANGE, SCRIPT_SENSOR_RANGE,
     ScriptEffect, ScriptRuntime, ScriptTickContext, ScriptTickOutput, ScriptTickResult,
-    ScriptTrap, SignalSampleKey,
+    ScriptTrap, SignalSampleKey, sensor_distance_ahead,
 };
 pub use component_api::{compile_wasm_component, processor_world};
 pub use script::{ScriptModule, ScriptSource};

@@ -13,6 +13,7 @@ interface sensor {
         health: s32,
     }
 
+    distance: func() -> s32;
     creatures: func(range: s64) -> list<creature-sample>;
     creature-type: func(id: u64) -> string;
     creature-health: func(id: u64) -> s32;

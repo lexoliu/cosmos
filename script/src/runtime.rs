@@ -19,6 +19,7 @@ use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Engine, Store};
 
 use cosmos_core::coord::WorldPos;
+use cosmos_core::direction::Direction;
 use cosmos_core::script::ScriptLanguage;
 use cosmos_core::signal::{SignalChannel, SignalStrength};
 use cosmos_core::voxel::MaterialId;
@@ -152,6 +153,7 @@ pub struct CreatureSensorSample {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScriptTickContext {
     pub tick: u64,
+    pub sensor_distance: i32,
     pub processor_temperature_kelvin: i32,
     pub creature_samples: Vec<CreatureSensorSample>,
     pub sensed_voxels: FxHashMap<CellOffset, MaterialId>,
@@ -189,6 +191,7 @@ struct HostBridgeState {
     processor_id: Option<ProcessorId>,
     processor_pos: Option<WorldPos>,
     tick: u64,
+    sensor_distance: i32,
     processor_temperature_kelvin: i32,
     creature_samples: Vec<CreatureSensorSample>,
     sensed_voxels: FxHashMap<CellOffset, MaterialId>,
@@ -209,6 +212,7 @@ impl HostBridgeState {
             processor_id: Some(instance.id),
             processor_pos: Some(instance.pos),
             tick: 0,
+            sensor_distance: -1,
             processor_temperature_kelvin: 293,
             creature_samples: Vec::new(),
             sensed_voxels: FxHashMap::default(),
@@ -225,6 +229,7 @@ impl HostBridgeState {
 
     fn prepare_tick(&mut self, context: &ScriptTickContext) {
         self.tick = context.tick;
+        self.sensor_distance = context.sensor_distance;
         self.processor_temperature_kelvin = context.processor_temperature_kelvin;
         self.creature_samples = context.creature_samples.clone();
         self.sensed_voxels = context.sensed_voxels.clone();
@@ -269,6 +274,10 @@ impl HostBridgeState {
 
     fn system_self_id(&self) -> anyhow::Result<i64> {
         i64::try_from(self.processor_id().0).map_err(|_| anyhow!("system.self_id overflowed i64"))
+    }
+
+    fn sensor_distance(&self) -> anyhow::Result<i32> {
+        Ok(self.sensor_distance)
     }
 
     fn sensor_voxel(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<MaterialId> {
@@ -517,6 +526,12 @@ impl processor_component::cosmos::processor::system::Host for WasmStoreData {
 }
 
 impl processor_component::cosmos::processor::sensor::Host for WasmStoreData {
+    fn distance(&mut self) -> wasmtime::Result<i32> {
+        self.host
+            .sensor_distance()
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
     fn creatures(
         &mut self,
         range: i64,
@@ -1318,6 +1333,18 @@ fn install_python_host_api(
         "sensor",
         [
             (
+                "distance",
+                vm.new_function("distance", {
+                    let host = Rc::clone(&host);
+                    move |vm: &PythonVm| -> rustpython_vm::PyResult<i32> {
+                        host.borrow()
+                            .sensor_distance()
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
                 "creatures",
                 vm.new_function("creatures", {
                     let host = Rc::clone(&host);
@@ -1781,11 +1808,33 @@ fn squared_distance(a: WorldPos, b: WorldPos) -> i128 {
     dx * dx + dy * dy + dz * dz
 }
 
+#[must_use]
+pub fn sensor_distance_ahead(
+    origin: WorldPos,
+    facing: Direction,
+    max_range: i16,
+    mut voxel_material_at: impl FnMut(WorldPos) -> MaterialId,
+) -> i32 {
+    let (dx, dy, dz) = facing.offset();
+    for step in 1..=i64::from(max_range) {
+        let sample = WorldPos {
+            x: origin.x + i64::from(dx) * step,
+            y: origin.y + i64::from(dy) * step,
+            z: origin.z + i64::from(dz) * step,
+        };
+        if voxel_material_at(sample) != 0 {
+            return i32::try_from(step).expect("sensor distance step overflowed i32");
+        }
+    }
+    -1
+}
+
 #[cfg(test)]
 mod tests {
     use rustc_hash::FxHashMap;
 
     use cosmos_core::coord::WorldPos;
+    use cosmos_core::direction::Direction;
     use cosmos_core::script::ScriptLanguage;
 
     use crate::api::CellOffset;
@@ -1793,7 +1842,7 @@ mod tests {
     use crate::quota::{ComputeChip, GlobalScriptBudget, ScriptRuntimeBudget};
     use crate::runtime::{
         CreatureSensorSample, ProcessorId, ProcessorInstance, SCRIPT_SENSOR_RANGE, ScriptEffect,
-        ScriptRuntime, ScriptTickContext, ScriptTickResult, SignalSampleKey,
+        ScriptRuntime, ScriptTickContext, ScriptTickResult, SignalSampleKey, sensor_distance_ahead,
     };
     use crate::script::{ScriptModule, ScriptSource};
     use crate::validate::ScriptValidator;
@@ -1827,6 +1876,7 @@ mod tests {
     fn shared_capability_context() -> ScriptTickContext {
         ScriptTickContext {
             tick: 44,
+            sensor_distance: 5,
             processor_temperature_kelvin: 293,
             creature_samples: vec![CreatureSensorSample {
                 id: 77,
@@ -2386,6 +2436,47 @@ mod tests {
     }
 
     #[test]
+    fn python_runtime_exposes_sensor_distance() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: -9, y: 3, z: 17 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(44),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    display.print(str(sensor.distance()))\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(44)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(44),
+                ScriptTickContext {
+                    tick: 12,
+                    sensor_distance: 5,
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("python processor distance should succeed: {:?}", results[0]);
+        };
+        assert_eq!(output.effects, vec![ScriptEffect::Print("5".to_owned())]);
+    }
+
+    #[test]
     fn wasm_runtime_exposes_sensor_gps() {
         let validator = ScriptValidator::new().expect("validator");
         let mut runtime = ScriptRuntime::new(validator.engine().clone());
@@ -2459,6 +2550,63 @@ mod tests {
             output.effects,
             vec![ScriptEffect::Print("-9,3,17".to_owned())]
         );
+    }
+
+    #[test]
+    fn wasm_runtime_exposes_sensor_distance() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: -9, y: 3, z: 17 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(45),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(pos, ScriptLanguage::Wasm, "sensor.distance"),
+                    script_module_wasm(
+                        pos,
+                        concat!(
+                            "(module\n",
+                            "  (import \"cosmos:processor/sensor\" \"distance\" (func $distance (result i32)))\n",
+                            "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+                            "  (memory (export \"memory\") 1)\n",
+                            "  (data (i32.const 0) \"5\")\n",
+                            "  (func (export \"cosmos:processor/guest#tick\")\n",
+                            "    call $distance\n",
+                            "    i32.const 5\n",
+                            "    i32.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    i32.const 0\n",
+                            "    i32.const 1\n",
+                            "    call $display_print)\n",
+                            ")",
+                        ),
+                    ),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(45)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(45),
+                ScriptTickContext {
+                    tick: 12,
+                    sensor_distance: 5,
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("wasm processor distance should succeed: {:?}", results[0]);
+        };
+        assert_eq!(output.effects, vec![ScriptEffect::Print("5".to_owned())]);
     }
 
     #[test]
@@ -3277,7 +3425,10 @@ mod tests {
         );
 
         let ScriptTickResult::Output(output) = &results[0] else {
-            panic!("python machine recipe access should succeed: {:?}", results[0]);
+            panic!(
+                "python machine recipe access should succeed: {:?}",
+                results[0]
+            );
         };
         assert_eq!(
             output.effects,
@@ -3289,6 +3440,22 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn sensor_distance_ahead_returns_first_solid_step_or_negative_one() {
+        let origin = WorldPos { x: 0, y: 0, z: 0 };
+        let hit = sensor_distance_ahead(origin, Direction::PosZ, 6, |sample| {
+            if sample == (WorldPos { x: 0, y: 0, z: 3 }) {
+                7
+            } else {
+                0
+            }
+        });
+        assert_eq!(hit, 3);
+
+        let miss = sensor_distance_ahead(origin, Direction::PosX, 4, |_| 0);
+        assert_eq!(miss, -1);
     }
 
     #[test]

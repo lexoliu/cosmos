@@ -28,7 +28,7 @@ use cosmos_planet::{
 use cosmos_script::{
     CellOffset, CreatureSensorSample, GlobalScriptBudget, SCRIPT_ACTION_RANGE, SCRIPT_SENSOR_RANGE,
     ScriptEffect, ScriptRuntime, ScriptTickContext, ScriptTickResult, ScriptValidator,
-    SignalSampleKey,
+    SignalSampleKey, sensor_distance_ahead,
 };
 use cosmos_storage::{
     ChatRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerAchievementRecord,
@@ -1438,6 +1438,11 @@ impl InGameSession {
     }
 
     fn sample_script_context(&mut self, pos: WorldPos) -> ScriptTickContext {
+        let facing = self
+            .processor_blocks
+            .get(&pos)
+            .map(|processor| processor.machine.actor.pose.facing)
+            .unwrap_or_else(|| panic!("missing processor block state at {pos:?}"));
         let creature_samples = self
             .creatures
             .iter()
@@ -1512,6 +1517,9 @@ impl InGameSession {
         }
         ScriptTickContext {
             tick: self.world_tick,
+            sensor_distance: sensor_distance_ahead(pos, facing, SCRIPT_SENSOR_RANGE, |target| {
+                self.world.get_voxel_lazy(target).material
+            }),
             processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
             creature_samples,
             sensed_voxels,
@@ -3779,6 +3787,60 @@ mod tests {
             .terminal;
         assert!(terminal.iter().any(|entry| entry.text == expected_count));
         assert!(terminal.iter().any(|entry| entry.text == expected_first));
+    }
+
+    #[test]
+    fn python_script_reads_distance_ahead_through_singleplayer_tick() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let obstacle_pos = offset(processor_pos, 0, 0, 2);
+        let _ = session.world_mut().set_voxel_lazy(
+            obstacle_pos,
+            cosmos_core::voxel::Voxel {
+                material: 4,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+
+        assert!(session.open_processor_editor(processor_pos));
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.editor_buffer =
+            "def tick():\n    display.print(str(sensor.distance()))\n".to_owned();
+
+        assert!(session.save_script_editor());
+        assert!(session.start_script_editor());
+        let _ = session.tick_world();
+
+        let terminal = &session
+            .script_editor()
+            .expect("processor editor should remain open")
+            .terminal;
+        assert!(terminal.iter().any(|entry| entry.text == "2"));
     }
 
     #[test]

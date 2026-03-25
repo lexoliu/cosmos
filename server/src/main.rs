@@ -20,6 +20,7 @@ use cosmos_core::material::MaterialRegistry;
 use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
 use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
 use cosmos_industry::{
     AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState,
     SignalNetworkState, SignalVoxelState, machine_power_demand_milliwatts,
@@ -1873,6 +1874,49 @@ impl Server {
                         .expect("recipe registry index must fit within u16");
                     machine.state.set_recipe(Some(recipe_id));
                 }
+                ScriptEffect::AgricultureHarvest { offset } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    harvest_crop(
+                        self.world.voxels_mut(),
+                        &mut self.agriculture,
+                        &self.crops,
+                        target,
+                    )
+                        .map_err(|error| {
+                            (
+                                output.pos,
+                                format!("script agri.harvest target {:?} failed: {}", target, error),
+                            )
+                        })?;
+                }
+                ScriptEffect::AgriculturePlant {
+                    offset,
+                    seed_material,
+                } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    plant_crop(
+                        self.world.voxels_mut(),
+                        &mut self.agriculture,
+                        &self.crops,
+                        target,
+                        seed_material,
+                    )
+                    .map_err(|error| {
+                        (
+                            output.pos,
+                            format!("script agri.plant target {:?} failed: {}", target, error),
+                        )
+                    })?;
+                }
+                ScriptEffect::AgricultureFertilize { offset } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    fertilize_crop(&mut self.agriculture, target).map_err(|error| {
+                        (
+                            output.pos,
+                            format!("script agri.fertilize target {:?} failed: {}", target, error),
+                        )
+                    })?;
+                }
                 ScriptEffect::ContainerInsert {
                     offset,
                     material,
@@ -3023,6 +3067,7 @@ mod tests {
                     local,
                     CropState {
                         crop_id: 0,
+                        resting_material: 2,
                         stage: 1,
                         progress: 0,
                         water_deficit: 0.0,
@@ -3119,6 +3164,7 @@ mod tests {
                     local,
                     CropState {
                         crop_id: 0,
+                        resting_material: 2,
                         stage: 1,
                         progress: 0,
                         water_deficit: 0.0,
@@ -3207,6 +3253,272 @@ mod tests {
                     if *pos == processor_pos && text == "agri-ok"
             )
         }));
+    }
+
+    #[test]
+    fn python_script_controls_agriculture_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(23), ClientPacket::hello(SessionId(23), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x + 2,
+            y: spawn.y - 1,
+            z: spawn.z + 3,
+        };
+        let harvest_pos = WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let plant_pos = WorldPos {
+            x: processor_pos.x + 2,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let _ = server.world.set_voxel_lazy(
+            harvest_pos,
+            Voxel {
+                material: 3,
+                temperature: 293,
+                ..Voxel::VACUUM
+            },
+        );
+        let _ = server.world.set_voxel_lazy(
+            plant_pos,
+            Voxel {
+                material: 2,
+                temperature: 293,
+                ..Voxel::VACUUM
+            },
+        );
+        let (coord, harvest_local) = harvest_pos.to_chunk_and_local();
+        let (_, plant_local) = plant_pos.to_chunk_and_local();
+        server.agriculture.insert(
+            coord,
+            ChunkAgriData {
+                crops: FxHashMap::from_iter([(
+                    harvest_local,
+                    CropState {
+                        crop_id: 0,
+                        resting_material: 2,
+                        stage: 1,
+                        progress: 0,
+                        water_deficit: 0.0,
+                        nutrient_deficit: 0.0,
+                        harvestable: true,
+                    },
+                )]),
+                soils: FxHashMap::from_iter([
+                    (
+                        harvest_local,
+                        SoilState {
+                            moisture: 0.4,
+                            nutrient: 0.7,
+                        },
+                    ),
+                    (
+                        plant_local,
+                        SoilState {
+                            moisture: 0.5,
+                            nutrient: 0.2,
+                        },
+                    ),
+                ]),
+            },
+        );
+        let source = "def tick():\n    agri.harvest(1, 0, 0)\n    agri.plant(2, 0, 0, 2)\n    agri.fertilize(2, 0, 0)\n    display.print('agri-act')\n";
+        let _ = server.handle_client_packet(
+            SessionId(23),
+            ClientPacket::ScriptSave {
+                id: ScriptId(60),
+                pos: processor_pos,
+                editor_buffer: source.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source.into(),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(23),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "agri-act"
+            )
+        }));
+        assert_eq!(server.world.get_voxel_lazy(harvest_pos).material, 2);
+        let chunk = server
+            .agriculture
+            .get(&coord)
+            .expect("agriculture chunk should exist");
+        assert!(chunk.crops.get(&harvest_local).is_none());
+        let planted = chunk
+            .crops
+            .get(&plant_local)
+            .expect("plant action should create crop overlay");
+        assert_eq!(planted.crop_id, 0);
+        assert_eq!(planted.resting_material, 2);
+        assert_eq!(planted.stage, 0);
+        assert_eq!(planted.progress, 1);
+        assert_eq!(
+            chunk
+                .soils
+                .get(&plant_local)
+                .expect("plant soil should exist after fertilize")
+                .nutrient,
+            0.9
+        );
+    }
+
+    #[test]
+    fn wasm_script_controls_agriculture_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(24), ClientPacket::hello(SessionId(24), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x + 2,
+            y: spawn.y - 1,
+            z: spawn.z + 3,
+        };
+        let harvest_pos = WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let plant_pos = WorldPos {
+            x: processor_pos.x + 2,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let _ = server.world.set_voxel_lazy(
+            harvest_pos,
+            Voxel {
+                material: 3,
+                temperature: 293,
+                ..Voxel::VACUUM
+            },
+        );
+        let _ = server.world.set_voxel_lazy(
+            plant_pos,
+            Voxel {
+                material: 2,
+                temperature: 293,
+                ..Voxel::VACUUM
+            },
+        );
+        let (coord, harvest_local) = harvest_pos.to_chunk_and_local();
+        let (_, plant_local) = plant_pos.to_chunk_and_local();
+        server.agriculture.insert(
+            coord,
+            ChunkAgriData {
+                crops: FxHashMap::from_iter([(
+                    harvest_local,
+                    CropState {
+                        crop_id: 0,
+                        resting_material: 2,
+                        stage: 1,
+                        progress: 0,
+                        water_deficit: 0.0,
+                        nutrient_deficit: 0.0,
+                        harvestable: true,
+                    },
+                )]),
+                soils: FxHashMap::from_iter([
+                    (
+                        harvest_local,
+                        SoilState {
+                            moisture: 0.4,
+                            nutrient: 0.7,
+                        },
+                    ),
+                    (
+                        plant_local,
+                        SoilState {
+                            moisture: 0.5,
+                            nutrient: 0.2,
+                        },
+                    ),
+                ]),
+            },
+        );
+        let module_body = concat!(
+            "(import \"cosmos:processor/agriculture\" \"harvest\" (func $harvest (param i32 i32 i32)))\n",
+            "(import \"cosmos:processor/agriculture\" \"plant\" (func $plant (param i32 i32 i32 i32)))\n",
+            "(import \"cosmos:processor/agriculture\" \"fertilize\" (func $fertilize (param i32 i32 i32)))\n",
+            "(import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "(memory (export \"memory\") 1)\n",
+            "(data (i32.const 0) \"agri-act\")\n",
+            "(func (export \"cosmos:processor/guest#tick\")\n",
+            "    i32.const 1\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    call $harvest\n",
+            "    i32.const 2\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    i32.const 2\n",
+            "    call $plant\n",
+            "    i32.const 2\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    call $fertilize\n",
+            "    i32.const 0\n",
+            "    i32.const 8\n",
+            "    call $display_print)\n",
+        );
+        let _ = server.handle_client_packet(
+            SessionId(24),
+            ClientPacket::ScriptSave {
+                id: ScriptId(61),
+                pos: processor_pos,
+                editor_buffer: "agri wasm actions".into(),
+                program: ScriptProgram::Wasm(WasmComponent {
+                    component_bytes: tick_wasm(module_body),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(24),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "agri-act"
+            )
+        }));
+        assert_eq!(server.world.get_voxel_lazy(harvest_pos).material, 2);
+        let chunk = server
+            .agriculture
+            .get(&coord)
+            .expect("agriculture chunk should exist");
+        assert!(chunk.crops.get(&harvest_local).is_none());
+        let planted = chunk
+            .crops
+            .get(&plant_local)
+            .expect("plant action should create crop overlay");
+        assert_eq!(planted.crop_id, 0);
+        assert_eq!(planted.resting_material, 2);
+        assert_eq!(planted.stage, 0);
+        assert_eq!(planted.progress, 1);
+        assert_eq!(
+            chunk
+                .soils
+                .get(&plant_local)
+                .expect("plant soil should exist after fertilize")
+                .nutrient,
+            0.9
+        );
     }
 
     #[test]

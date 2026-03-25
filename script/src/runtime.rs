@@ -128,6 +128,16 @@ pub enum ScriptEffect {
         offset: CellOffset,
         recipe_name: String,
     },
+    AgricultureHarvest {
+        offset: CellOffset,
+    },
+    AgriculturePlant {
+        offset: CellOffset,
+        seed_material: MaterialId,
+    },
+    AgricultureFertilize {
+        offset: CellOffset,
+    },
     ContainerInsert {
         offset: CellOffset,
         material: MaterialId,
@@ -376,6 +386,50 @@ impl HostBridgeState {
             .get(&offset)
             .copied()
             .ok_or_else(|| anyhow!("agri.crop_harvestable missing sampled offset {offset:?}"))
+    }
+
+    fn agriculture_harvest(&mut self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<()> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_ACTION_RANGE, "agri.harvest")?;
+        let Some(harvestable) = self.crop_harvestable.get(&offset).copied() else {
+            bail!("agri.harvest missing sampled offset {offset:?}");
+        };
+        if !harvestable {
+            bail!("agri.harvest target {offset:?} is not harvestable");
+        }
+        self.effects.push(ScriptEffect::AgricultureHarvest { offset });
+        Ok(())
+    }
+
+    fn agriculture_plant(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        dz: i32,
+        seed_material: i32,
+    ) -> anyhow::Result<()> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_ACTION_RANGE, "agri.plant")?;
+        let seed_material = validated_material_id(seed_material, "agri.plant")?;
+        if !self.soil_nutrient.contains_key(&offset) && !self.soil_moisture.contains_key(&offset) {
+            bail!("agri.plant target {offset:?} is missing sampled soil");
+        }
+        if self.crop_stage.contains_key(&offset) || self.crop_harvestable.contains_key(&offset) {
+            bail!("agri.plant target {offset:?} already contains a crop");
+        }
+        self.effects.push(ScriptEffect::AgriculturePlant {
+            offset,
+            seed_material,
+        });
+        Ok(())
+    }
+
+    fn agriculture_fertilize(&mut self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<()> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_ACTION_RANGE, "agri.fertilize")?;
+        if !self.soil_nutrient.contains_key(&offset) && !self.soil_moisture.contains_key(&offset) {
+            bail!("agri.fertilize target {offset:?} is missing sampled soil");
+        }
+        self.effects
+            .push(ScriptEffect::AgricultureFertilize { offset });
+        Ok(())
     }
 
     fn container_list(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<Vec<ContainerItemSample>> {
@@ -786,6 +840,29 @@ impl processor_component::cosmos::processor::agriculture::Host for WasmStoreData
     fn crop_harvestable(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<bool> {
         self.host
             .agriculture_crop_harvestable(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn harvest(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<()> {
+        self.host
+            .agriculture_harvest(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn plant(&mut self, dx: i16, dy: i16, dz: i16, seed: u16) -> wasmtime::Result<()> {
+        self.host
+            .agriculture_plant(
+                i32::from(dx),
+                i32::from(dy),
+                i32::from(dz),
+                i32::from(seed),
+            )
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn fertilize(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<()> {
+        self.host
+            .agriculture_fertilize(i32::from(dx), i32::from(dy), i32::from(dz))
             .map_err(|error| wasmtime::Error::msg(error.to_string()))
     }
 }
@@ -1779,6 +1856,47 @@ fn install_python_host_api(
                           -> rustpython_vm::PyResult<bool> {
                         host.borrow()
                             .agriculture_crop_harvestable(dx, dy, dz)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "harvest",
+                vm.new_function("harvest", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32, dy: i32, dz: i32, vm: &PythonVm| -> rustpython_vm::PyResult<()> {
+                        host.borrow_mut()
+                            .agriculture_harvest(dx, dy, dz)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "plant",
+                vm.new_function("plant", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          seed: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<()> {
+                        host.borrow_mut()
+                            .agriculture_plant(dx, dy, dz, seed)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "fertilize",
+                vm.new_function("fertilize", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32, dy: i32, dz: i32, vm: &PythonVm| -> rustpython_vm::PyResult<()> {
+                        host.borrow_mut()
+                            .agriculture_fertilize(dx, dy, dz)
                             .map_err(|error| vm.new_runtime_error(error.to_string()))
                     }
                 })
@@ -3030,6 +3148,72 @@ mod tests {
     }
 
     #[test]
+    fn python_runtime_exposes_agriculture_actions() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 2, y: 1, z: -3 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(61),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    agri.harvest(1, 0, 0)\n    agri.plant(2, 0, 0, 7)\n    agri.fertilize(2, 0, 0)\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(61)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(61),
+                ScriptTickContext {
+                    soil_moisture: FxHashMap::from_iter([
+                        (CellOffset::new(1, 0, 0), 0.4),
+                        (CellOffset::new(2, 0, 0), 0.5),
+                    ]),
+                    soil_nutrient: FxHashMap::from_iter([
+                        (CellOffset::new(1, 0, 0), 0.7),
+                        (CellOffset::new(2, 0, 0), 0.5),
+                    ]),
+                    crop_stage: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), 1)]),
+                    crop_harvestable: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), true)]),
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "python processor agriculture actions should succeed: {:?}",
+                results[0]
+            );
+        };
+        assert_eq!(
+            output.effects,
+            vec![
+                ScriptEffect::AgricultureHarvest {
+                    offset: CellOffset::new(1, 0, 0),
+                },
+                ScriptEffect::AgriculturePlant {
+                    offset: CellOffset::new(2, 0, 0),
+                    seed_material: 7,
+                },
+                ScriptEffect::AgricultureFertilize {
+                    offset: CellOffset::new(2, 0, 0),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn python_runtime_exposes_logistics_capabilities() {
         let validator = ScriptValidator::new().expect("validator");
         let mut runtime = ScriptRuntime::new(validator.engine().clone());
@@ -3457,6 +3641,91 @@ mod tests {
             );
         };
         assert!(output.effects.is_empty());
+    }
+
+    #[test]
+    fn wasm_runtime_exposes_agriculture_actions() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 2, y: 1, z: -3 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(62),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(pos, ScriptLanguage::Wasm, "agri.harvest"),
+                    script_module_wasm(
+                        pos,
+                        concat!(
+                            "(module\n",
+                            "  (import \"cosmos:processor/agriculture\" \"harvest\" (func $harvest (param i32 i32 i32)))\n",
+                            "  (import \"cosmos:processor/agriculture\" \"plant\" (func $plant (param i32 i32 i32 i32)))\n",
+                            "  (import \"cosmos:processor/agriculture\" \"fertilize\" (func $fertilize (param i32 i32 i32)))\n",
+                            "  (func (export \"cosmos:processor/guest#tick\")\n",
+                            "    i32.const 1\n",
+                            "    i32.const 0\n",
+                            "    i32.const 0\n",
+                            "    call $harvest\n",
+                            "    i32.const 2\n",
+                            "    i32.const 0\n",
+                            "    i32.const 0\n",
+                            "    i32.const 7\n",
+                            "    call $plant\n",
+                            "    i32.const 2\n",
+                            "    i32.const 0\n",
+                            "    i32.const 0\n",
+                            "    call $fertilize)\n",
+                            ")",
+                        ),
+                    ),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(62)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(62),
+                ScriptTickContext {
+                    soil_moisture: FxHashMap::from_iter([
+                        (CellOffset::new(1, 0, 0), 0.4),
+                        (CellOffset::new(2, 0, 0), 0.5),
+                    ]),
+                    soil_nutrient: FxHashMap::from_iter([
+                        (CellOffset::new(1, 0, 0), 0.7),
+                        (CellOffset::new(2, 0, 0), 0.5),
+                    ]),
+                    crop_stage: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), 1)]),
+                    crop_harvestable: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), true)]),
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "wasm processor agriculture actions should succeed: {:?}",
+                results[0]
+            );
+        };
+        assert_eq!(
+            output.effects,
+            vec![
+                ScriptEffect::AgricultureHarvest {
+                    offset: CellOffset::new(1, 0, 0),
+                },
+                ScriptEffect::AgriculturePlant {
+                    offset: CellOffset::new(2, 0, 0),
+                    seed_material: 7,
+                },
+                ScriptEffect::AgricultureFertilize {
+                    offset: CellOffset::new(2, 0, 0),
+                },
+            ]
+        );
     }
 
     #[test]

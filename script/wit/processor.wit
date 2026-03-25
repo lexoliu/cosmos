@@ -27,6 +27,9 @@ interface agriculture {
     soil-nutrient: func(dx: s16, dy: s16, dz: s16) -> f32;
     crop-stage: func(dx: s16, dy: s16, dz: s16) -> s32;
     crop-harvestable: func(dx: s16, dy: s16, dz: s16) -> bool;
+    harvest: func(dx: s16, dy: s16, dz: s16);
+    plant: func(dx: s16, dy: s16, dz: s16, seed: u16);
+    fertilize: func(dx: s16, dy: s16, dz: s16);
 }
 
 interface container {

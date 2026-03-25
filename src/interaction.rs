@@ -385,6 +385,7 @@ pub struct QuickbarSlotViewModel {
     pub index: usize,
     pub label: String,
     pub count: u16,
+    pub durability_percent: Option<u8>,
     pub selected: bool,
 }
 
@@ -786,6 +787,19 @@ impl SurvivalHudViewModel {
                     index,
                     label,
                     count: stack.map(|stack| stack.count).unwrap_or(0),
+                    durability_percent: stack.and_then(|stack| {
+                        stack.durability.map(|durability| {
+                            let max_durability = session.items()[stack.item]
+                                .default_durability()
+                                .unwrap_or_else(|| {
+                                    panic!(
+                                        "durable quickbar item {} is missing a max value",
+                                        stack.item
+                                    )
+                                });
+                            ((durability.min(max_durability) * 100) / max_durability.max(1)) as u8
+                        })
+                    }),
                     selected: index == session.selected_slot(),
                 }
             })

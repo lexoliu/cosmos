@@ -1363,11 +1363,22 @@ fn draw_screen_ui(
                     ui.horizontal_wrapped(|ui| {
                         ui.label(&hud.quickbar_label);
                         for slot in &hud.quickbar {
-                            let label =
-                                format!("{}:{} x{}", slot.index + 1, slot.label, slot.count);
-                            if ui.selectable_label(slot.selected, label).clicked() {
-                                session.select_slot(slot.index);
-                            }
+                            ui.vertical(|ui| {
+                                let label =
+                                    format!("{}:{} x{}", slot.index + 1, slot.label, slot.count);
+                                if ui.selectable_label(slot.selected, label).clicked() {
+                                    session.select_slot(slot.index);
+                                }
+                                if let Some(durability_percent) = slot.durability_percent {
+                                    ui.add(
+                                        egui::ProgressBar::new(
+                                            f32::from(durability_percent) / 100.0,
+                                        )
+                                        .desired_width(88.0)
+                                        .text(format!("{}%", durability_percent)),
+                                    );
+                                }
+                            });
                         }
                     });
                     ui.small(format!(

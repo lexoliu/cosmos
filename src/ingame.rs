@@ -1125,6 +1125,7 @@ impl InGameSession {
                 material: 0,
             }));
         self.apply_material_event(material, 1);
+        self.spend_selected_tool_durability(1);
         true
     }
 
@@ -1411,6 +1412,21 @@ impl InGameSession {
         if let Some(event) = gather_event_for_material(&self.materials, material) {
             self.apply_event(event, amount);
         }
+    }
+
+    fn spend_selected_tool_durability(&mut self, amount: u32) {
+        let Some(stack) = self.selected_item() else {
+            return;
+        };
+        if !matches!(
+            self.items[stack.item].kind,
+            cosmos_core::item::ItemKind::Tool { .. }
+        ) {
+            return;
+        }
+        let _ = self
+            .inventory
+            .spend_hotbar_durability(self.quickbar_index, amount);
     }
 
     fn machine_panel_buffer_entry(&self, stack: ItemStack) -> MachinePanelBufferEntrySnapshot {
@@ -3960,6 +3976,61 @@ mod tests {
         assert_eq!(
             session.available_count(session.selected_material()),
             before - 1
+        );
+    }
+
+    #[test]
+    fn breaking_voxels_spends_selected_tool_durability() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let item_registry = items();
+        let pickaxe_item = item_id(&item_registry, "stone_pickaxe");
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            item_registry.clone(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let pickaxe_slot = session
+            .inventory
+            .slots()
+            .iter()
+            .position(|slot| slot.stack.map(|stack| stack.item) == Some(pickaxe_item))
+            .expect("starter pickaxe slot");
+        session.quickbar[pickaxe_slot] = pickaxe_slot;
+        session.select_slot(pickaxe_slot);
+
+        assert_eq!(
+            session.selected_item().expect("selected pickaxe").durability,
+            Some(96)
+        );
+        let target_pos = offset(session.player_position(), 0, 1, 0);
+        let _ = session.world_mut().set_voxel_lazy(
+            target_pos,
+            cosmos_core::voxel::Voxel {
+                material: active_planet.surface_material,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: target_pos,
+                place: offset(session.player_position(), 0, 2, 0),
+                face: Direction::PosY,
+                material: active_planet.surface_material,
+            }),
+        });
+
+        assert!(session.break_target());
+        assert_eq!(
+            session.selected_item().expect("pickaxe after break").durability,
+            Some(95)
         );
     }
 

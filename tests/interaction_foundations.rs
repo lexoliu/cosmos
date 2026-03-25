@@ -104,6 +104,12 @@ fn hud_view_model_respects_gameplay_settings() {
     assert_eq!(visible.compass.markers.len(), 1);
     assert_eq!(visible.body_silhouette.head.label, "Head");
     assert_eq!(visible.body_silhouette.torso.health_value, 100);
+    assert!(
+        visible
+            .quickbar
+            .iter()
+            .any(|slot| slot.label == "stone_pickaxe" && slot.durability_percent == Some(100))
+    );
     assert!(visible.warning_overlay.entries.is_empty());
 
     let hidden = SurvivalHudViewModel::from_session(

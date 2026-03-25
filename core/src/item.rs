@@ -429,6 +429,24 @@ impl Inventory {
         }
         extracted
     }
+
+    pub fn spend_hotbar_durability(&mut self, hotbar_index: usize, amount: u32) -> Option<u32> {
+        assert!(amount > 0, "durability spend amount must be positive");
+        let slot_index = self.hotbar[hotbar_index];
+        let slot = self
+            .slots
+            .get_mut(slot_index)
+            .unwrap_or_else(|| panic!("hotbar slot index out of bounds: {slot_index}"));
+        let stack = slot.stack.as_mut()?;
+        let durability = stack.durability?;
+        if durability <= amount {
+            slot.stack = None;
+            return Some(0);
+        }
+        let remaining = durability - amount;
+        stack.durability = Some(remaining);
+        Some(remaining)
+    }
 }
 
 #[cfg(test)]
@@ -502,5 +520,38 @@ mod tests {
             inventory.slots()[0].stack.expect("tool stack").durability,
             Some(64)
         );
+    }
+
+    #[test]
+    fn spending_hotbar_durability_decrements_and_breaks_tools() {
+        let registry = ItemRegistry::new(vec![super::ItemDef {
+            name: "stone_pickaxe".into(),
+            kind: ItemKind::Tool {
+                tool_type: ToolType::Pickaxe,
+                tier: 1,
+                durability: 4,
+                efficiency: 1.0,
+            },
+            max_stack: 1,
+            material: None,
+        }]);
+        let mut inventory = Inventory::default_player();
+        assert!(
+            inventory
+                .insert_stack(
+                    &registry,
+                    super::ItemStack {
+                        item: 0,
+                        count: 1,
+                        durability: None,
+                    },
+                )
+                .is_none()
+        );
+
+        assert_eq!(inventory.spend_hotbar_durability(0, 1), Some(3));
+        assert_eq!(inventory.slots()[0].stack.expect("tool stack").durability, Some(3));
+        assert_eq!(inventory.spend_hotbar_durability(0, 3), Some(0));
+        assert!(inventory.slots()[0].stack.is_none());
     }
 }

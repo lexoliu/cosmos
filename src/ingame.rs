@@ -3,8 +3,8 @@ use std::collections::VecDeque;
 use cosmos_core::achievement::AchievementId;
 use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
 use cosmos_core::actor::{ActorPose, MoveOutcome, WorldActor, can_interact_with, can_see_target};
-use cosmos_core::behavior::behavior_tree_can_attack;
 use cosmos_core::behavior::BehaviorNode;
+use cosmos_core::behavior::behavior_tree_can_attack;
 use cosmos_core::coord::WorldPos;
 use cosmos_core::creature::{
     CreatureDef, LocomotionType, creature_display_material_runtime,
@@ -26,8 +26,9 @@ use cosmos_planet::{
     place_voxel_for_player, remove_voxel_for_player, starter_inventory, starter_quickbar,
 };
 use cosmos_script::{
-    CellOffset, CreatureSensorSample, GlobalScriptBudget, SCRIPT_SENSOR_RANGE, ScriptEffect,
-    ScriptRuntime, ScriptTickContext, ScriptTickResult, ScriptValidator, SignalSampleKey,
+    CellOffset, CreatureSensorSample, GlobalScriptBudget, SCRIPT_ACTION_RANGE, SCRIPT_SENSOR_RANGE,
+    ScriptEffect, ScriptRuntime, ScriptTickContext, ScriptTickResult, ScriptValidator,
+    SignalSampleKey,
 };
 use cosmos_storage::{
     ChatRecord, CreatureNeedsRecord, CreatureRecord, PlayerAchievementRecord, PlayerRecord,
@@ -1552,6 +1553,46 @@ impl InGameSession {
                 processor.target_creature = Some(id);
                 Ok(())
             }
+            ScriptEffect::FireWeapon => {
+                let Some(target_id) = self
+                    .processor_blocks
+                    .get(&processor_pos)
+                    .and_then(|processor| processor.target_creature)
+                else {
+                    return Err("script weapon has no selected creature".into());
+                };
+                let Some(target_pos) = self
+                    .creatures
+                    .get(&target_id)
+                    .map(|creature| creature.actor.pose().position)
+                else {
+                    return Err(format!(
+                        "script weapon target creature {target_id} is missing"
+                    ));
+                };
+                let dx = target_pos.x - processor_pos.x;
+                let dy = target_pos.y - processor_pos.y;
+                let dz = target_pos.z - processor_pos.z;
+                let max_distance_sq =
+                    i128::from(SCRIPT_ACTION_RANGE) * i128::from(SCRIPT_ACTION_RANGE);
+                let distance_sq = i128::from(dx) * i128::from(dx)
+                    + i128::from(dy) * i128::from(dy)
+                    + i128::from(dz) * i128::from(dz);
+                if distance_sq > max_distance_sq {
+                    return Err(format!(
+                        "script weapon target creature {target_id} is out of range from {:?}",
+                        processor_pos
+                    ));
+                }
+                let Some(creature) = self.remove_creature_by_id(target_id) else {
+                    return Err(format!(
+                        "script weapon target creature {target_id} is missing"
+                    ));
+                };
+                let def = self.find_creature_def(&creature.species_name).clone();
+                self.queue_creature_death(target_id, &creature, &def);
+                Ok(())
+            }
             ScriptEffect::SignalWrite {
                 offset,
                 value,
@@ -2126,19 +2167,32 @@ impl InGameSession {
     fn remove_creature_at(&mut self, pos: WorldPos) -> Option<(ActorId, CreatureState)> {
         let id = self.creature_id_at(pos)?;
         let creature = self
-            .creatures
-            .remove(&id)
+            .remove_creature_by_id(id)
             .expect("creature id lookup must resolve to a stored creature");
+        Some((id, creature))
+    }
+
+    fn clear_creature_target_references(&mut self, creature_id: ActorId) {
+        for processor in self.processor_blocks.values_mut() {
+            if processor.target_creature == Some(creature_id) {
+                processor.target_creature = None;
+            }
+        }
+    }
+
+    fn remove_creature_by_id(&mut self, id: ActorId) -> Option<CreatureState> {
+        let creature = self.creatures.remove(&id)?;
         let _ = self.world.set_voxel_lazy(
             creature.actor.pose().position,
             cosmos_core::voxel::Voxel::VACUUM,
         );
+        self.clear_creature_target_references(id);
         self.pending_packets
             .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                pos,
+                pos: creature.actor.pose().position,
                 material: 0,
             }));
-        Some((id, creature))
+        Some(creature)
     }
 
     fn harvest_creature(&mut self, pos: WorldPos) -> bool {
@@ -2822,6 +2876,7 @@ mod tests {
     use cosmos_industry::MachineRegistry;
     use cosmos_net::ServerPacket;
     use cosmos_planet::{GameWorld, PlanetRegistry, VegetationRegistry};
+    use cosmos_script::SCRIPT_ACTION_RANGE;
 
     use super::{
         DEFAULT_SURVIVAL_VALUE, InGameSession, InteractionProbeResult, InteractionTarget,
@@ -3713,6 +3768,73 @@ mod tests {
             .get(&processor_pos)
             .expect("processor block state");
         assert_eq!(processor.target_creature, Some(expected_target));
+    }
+
+    #[test]
+    fn python_script_fires_weapon_through_singleplayer_tick() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let (target_id, distance_sq) = session
+            .creatures
+            .iter()
+            .map(|(id, creature)| {
+                let pos = creature.actor.pose.position;
+                let dx = pos.x - processor_pos.x;
+                let dy = pos.y - processor_pos.y;
+                let dz = pos.z - processor_pos.z;
+                (*id, dx * dx + dy * dy + dz * dz)
+            })
+            .min_by_key(|(id, distance_sq)| (*distance_sq, *id))
+            .expect("bootstrapped creature");
+        assert!(
+            distance_sq <= i64::from(SCRIPT_ACTION_RANGE) * i64::from(SCRIPT_ACTION_RANGE),
+            "nearest creature must be in script action range"
+        );
+
+        assert!(session.open_processor_editor(processor_pos));
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.editor_buffer =
+            format!("def tick():\n    weapon.target_creature({target_id})\n    weapon.fire()\n");
+
+        assert!(session.save_script_editor());
+        assert!(session.start_script_editor());
+        let _ = session.tick_world();
+        let packets = session.drain_packets();
+
+        assert!(!session.creatures.contains_key(&target_id));
+        let processor = session
+            .processor_blocks
+            .get(&processor_pos)
+            .expect("processor block state");
+        assert_eq!(processor.target_creature, None);
+        assert!(packets.iter().any(|packet| matches!(
+            packet,
+            ServerPacket::CreatureDeath(death) if death.creature_id == target_id
+        )));
     }
 
     #[test]

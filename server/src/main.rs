@@ -29,8 +29,9 @@ use cosmos_planet::{
 };
 use cosmos_script::{
     CellOffset, ComputeChip, CreatureSensorSample, GlobalScriptBudget, ProcessorId,
-    ProcessorInstance, ScriptEffect, ScriptLanguage, ScriptModule, ScriptRuntime, ScriptSource,
-    ScriptTickContext, ScriptTickResult, ScriptValidator, SignalSampleKey,
+    ProcessorInstance, SCRIPT_ACTION_RANGE, ScriptEffect, ScriptLanguage, ScriptModule,
+    ScriptRuntime, ScriptSource, ScriptTickContext, ScriptTickResult, ScriptValidator,
+    SignalSampleKey,
 };
 use cosmos_storage::{
     ChunkRecord, CreatureNeedsRecord, CreatureRecord, PlayerRecord, PlayerStatsRecord,
@@ -1361,6 +1362,35 @@ impl Server {
         }
     }
 
+    fn creature_death_packet(
+        &self,
+        creature: &ServerCreatureState,
+        def: &CreatureDef,
+    ) -> cosmos_net::CreatureDeath {
+        cosmos_net::CreatureDeath {
+            creature_id: creature.id,
+            pose: creature.pose,
+            drops: def.drops.clone(),
+        }
+    }
+
+    fn remove_creature_by_id(&mut self, id: u64) -> Option<ServerCreatureState> {
+        let index = self
+            .creatures
+            .iter()
+            .position(|creature| creature.id == id)?;
+        let creature = self.creatures.remove(index);
+        let _ = self
+            .world
+            .set_voxel_lazy(creature.pose.position, Voxel::VACUUM);
+        Some(creature)
+    }
+
+    fn clear_creature_target_references(&mut self, creature_id: u64) {
+        self.processor_targets
+            .retain(|_, target| *target != creature_id);
+    }
+
     fn sample_script_context(&mut self, pos: WorldPos) -> ScriptTickContext {
         let creature_samples = self
             .creatures
@@ -1537,9 +1567,65 @@ impl Server {
                 }
                 ScriptEffect::TargetCreature { id } => {
                     if self.creatures.iter().all(|creature| creature.id != id) {
-                        return Err((output.pos, format!("script target creature {id} is missing")));
+                        return Err((
+                            output.pos,
+                            format!("script target creature {id} is missing"),
+                        ));
                     }
                     self.processor_targets.insert(output.processor, id);
+                }
+                ScriptEffect::FireWeapon => {
+                    let Some(target_id) = self.processor_targets.get(&output.processor).copied()
+                    else {
+                        return Err((output.pos, "script weapon has no selected creature".into()));
+                    };
+                    let Some(target_pos) = self
+                        .creatures
+                        .iter()
+                        .find(|creature| creature.id == target_id)
+                        .map(|creature| creature.pose.position)
+                    else {
+                        return Err((
+                            output.pos,
+                            format!("script weapon target creature {target_id} is missing"),
+                        ));
+                    };
+                    let dx = target_pos.x - output.pos.x;
+                    let dy = target_pos.y - output.pos.y;
+                    let dz = target_pos.z - output.pos.z;
+                    let max_distance_sq =
+                        i128::from(SCRIPT_ACTION_RANGE) * i128::from(SCRIPT_ACTION_RANGE);
+                    let distance_sq = i128::from(dx) * i128::from(dx)
+                        + i128::from(dy) * i128::from(dy)
+                        + i128::from(dz) * i128::from(dz);
+                    if distance_sq > max_distance_sq {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script weapon target creature {target_id} is out of range from {:?}",
+                                output.pos
+                            ),
+                        ));
+                    }
+                    let Some(creature) = self.remove_creature_by_id(target_id) else {
+                        return Err((
+                            output.pos,
+                            format!("script weapon target creature {target_id} is missing"),
+                        ));
+                    };
+                    let def = self.creature_def(&creature.species_name).clone();
+                    self.clear_creature_target_references(target_id);
+                    outgoing.push(
+                        ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                            pos: creature.pose.position,
+                            material: 0,
+                        })
+                        .into_routed(),
+                    );
+                    outgoing.push(
+                        ServerPacket::CreatureDeath(self.creature_death_packet(&creature, &def))
+                            .into_routed(),
+                    );
                 }
                 ScriptEffect::SignalWrite {
                     offset,
@@ -2181,7 +2267,7 @@ mod tests {
         ChunkDataPacket, ChunkSnapshotField, ClientEndpoint, ClientPacket, PacketKind,
         ProtocolError, ScriptId, ServerFrame, ServerPacket, SessionId, StreamChannel,
     };
-    use cosmos_script::{ProcessorId, compile_wasm_component};
+    use cosmos_script::{ProcessorId, SCRIPT_ACTION_RANGE, compile_wasm_component};
 
     fn tick_wasm(body: &str) -> Vec<u8> {
         compile_wasm_component(&format!("(module {body})")).expect("compile test wasm component")
@@ -2496,7 +2582,10 @@ mod tests {
         );
 
         let tick_packets = server.tick_n(1);
-        let expected = format!("{},{},{}", processor_pos.x, processor_pos.y, processor_pos.z);
+        let expected = format!(
+            "{},{},{}",
+            processor_pos.x, processor_pos.y, processor_pos.z
+        );
         assert!(tick_packets.iter().any(|packet| {
             matches!(
                 &packet.packet,
@@ -2697,8 +2786,7 @@ mod tests {
             })
             .max()
             .expect("bootstrapped creature distance");
-        let source =
-            format!("def tick():\n    weapon.target_nearest_creature({range})\n");
+        let source = format!("def tick():\n    weapon.target_nearest_creature({range})\n");
         let _ = server.handle_client_packet(
             SessionId(22),
             ClientPacket::ScriptSave {
@@ -2720,6 +2808,66 @@ mod tests {
             server.processor_targets.get(&ProcessorId(59)),
             Some(&target_id)
         );
+    }
+
+    #[test]
+    fn python_script_fires_weapon_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(23), ClientPacket::hello(SessionId(23), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let (target_id, distance_sq) = server
+            .creatures
+            .iter()
+            .map(|creature| {
+                let dx = creature.pose.position.x - processor_pos.x;
+                let dy = creature.pose.position.y - processor_pos.y;
+                let dz = creature.pose.position.z - processor_pos.z;
+                (creature.id, dx * dx + dy * dy + dz * dz)
+            })
+            .min_by_key(|(id, distance_sq)| (*distance_sq, *id))
+            .expect("bootstrapped creature");
+        assert!(
+            distance_sq <= i64::from(SCRIPT_ACTION_RANGE) * i64::from(SCRIPT_ACTION_RANGE),
+            "nearest creature must be in script action range"
+        );
+        let source =
+            format!("def tick():\n    weapon.target_creature({target_id})\n    weapon.fire()\n");
+        let _ = server.handle_client_packet(
+            SessionId(23),
+            ClientPacket::ScriptSave {
+                id: ScriptId(60),
+                pos: processor_pos,
+                editor_buffer: source.clone(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source,
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(23),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(
+            server
+                .creatures
+                .iter()
+                .all(|creature| creature.id != target_id)
+        );
+        assert_eq!(server.processor_targets.get(&ProcessorId(60)), None);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::CreatureDeath(death) if death.creature_id == target_id
+            )
+        }));
     }
 
     #[test]
@@ -2839,8 +2987,10 @@ mod tests {
                 }),
             },
         );
-        let run_packets = server
-            .handle_client_packet(SessionId(14), ClientPacket::ScriptRun { pos: processor_pos });
+        let run_packets = server.handle_client_packet(
+            SessionId(14),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
         assert!(matches!(
             run_packets[0].packet,
             ServerPacket::ScriptOutput { .. }
@@ -2920,7 +3070,10 @@ mod tests {
         let _ = server
             .handle_client_packet(SessionId(4), ClientPacket::ScriptRun { pos: processor_pos });
 
-        let persisted_scripts = server.storage.load_scripts().expect("load persisted scripts");
+        let persisted_scripts = server
+            .storage
+            .load_scripts()
+            .expect("load persisted scripts");
         assert_eq!(persisted_scripts.len(), 1);
         assert_eq!(persisted_scripts[0].1.pos, processor_pos);
         assert_eq!(
@@ -2952,12 +3105,16 @@ mod tests {
                     if *pos == target_pos && *material == expected_material
             )
         }));
-        assert_eq!(server.world.get_voxel_lazy(target_pos).material, expected_material);
+        assert_eq!(
+            server.world.get_voxel_lazy(target_pos).material,
+            expected_material
+        );
     }
 
     #[test]
     fn running_python_scripts_restore_as_active_after_restart() {
-        let source = "def tick():\n    builder.place(1, 0, 0, 4)\n    display.print('python-restart-ok')\n";
+        let source =
+            "def tick():\n    builder.place(1, 0, 0, 4)\n    display.print('python-restart-ok')\n";
         assert_running_script_restores_after_restart(
             ScriptId(77),
             source,

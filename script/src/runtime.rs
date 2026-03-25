@@ -122,6 +122,7 @@ pub enum ScriptEffect {
     TargetCreature {
         id: u64,
     },
+    FireWeapon,
     SignalWrite {
         offset: CellOffset,
         value: SignalStrength,
@@ -316,7 +317,8 @@ impl HostBridgeState {
     }
 
     fn weapon_target_creature(&mut self, id: i64) -> anyhow::Result<()> {
-        let id = u64::try_from(id).map_err(|_| anyhow!("weapon.target_creature id must fit u64"))?;
+        let id =
+            u64::try_from(id).map_err(|_| anyhow!("weapon.target_creature id must fit u64"))?;
         if self.creature_samples.iter().all(|sample| sample.id != id) {
             bail!("weapon.target_creature missing creature id {id}");
         }
@@ -345,6 +347,10 @@ impl HostBridgeState {
             self.effects.push(ScriptEffect::TargetCreature { id });
         }
         Ok(())
+    }
+
+    fn weapon_fire(&mut self) {
+        self.effects.push(ScriptEffect::FireWeapon);
     }
 
     fn builder_place(&mut self, dx: i32, dy: i32, dz: i32, material: i32) -> anyhow::Result<()> {
@@ -489,12 +495,14 @@ impl processor_component::cosmos::processor::sensor::Host for WasmStoreData {
             .map(|samples| {
                 samples
                     .into_iter()
-                    .map(|sample| processor_component::cosmos::processor::sensor::CreatureSample {
-                        id: sample.id,
-                        species_name: sample.species_name,
-                        pos: (sample.pos.x, sample.pos.y, sample.pos.z),
-                        health: sample.health_percent,
-                    })
+                    .map(
+                        |sample| processor_component::cosmos::processor::sensor::CreatureSample {
+                            id: sample.id,
+                            species_name: sample.species_name,
+                            pos: (sample.pos.x, sample.pos.y, sample.pos.z),
+                            health: sample.health_percent,
+                        },
+                    )
                     .collect()
             })
             .map_err(|error| wasmtime::Error::msg(error.to_string()))
@@ -563,6 +571,11 @@ impl processor_component::cosmos::processor::robot::Host for WasmStoreData {
 }
 
 impl processor_component::cosmos::processor::weapon::Host for WasmStoreData {
+    fn fire(&mut self) -> wasmtime::Result<()> {
+        self.host.weapon_fire();
+        Ok(())
+    }
+
     fn target_nearest_creature(&mut self, range: i64) -> wasmtime::Result<()> {
         self.host
             .weapon_target_nearest_creature(range)
@@ -570,7 +583,8 @@ impl processor_component::cosmos::processor::weapon::Host for WasmStoreData {
     }
 
     fn target_creature(&mut self, id: u64) -> wasmtime::Result<()> {
-        let id = i64::try_from(id).map_err(|_| wasmtime::Error::msg("weapon.target-creature id overflowed i64"))?;
+        let id = i64::try_from(id)
+            .map_err(|_| wasmtime::Error::msg("weapon.target-creature id overflowed i64"))?;
         self.host
             .weapon_target_creature(id)
             .map_err(|error| wasmtime::Error::msg(error.to_string()))
@@ -1397,6 +1411,18 @@ fn install_python_host_api(
         "weapon",
         [
             (
+                "fire",
+                vm.new_function("fire", {
+                    let host = Rc::clone(&host);
+                    move |vm: &PythonVm| -> rustpython_vm::PyResult<()> {
+                        host.borrow_mut().weapon_fire();
+                        let _ = vm;
+                        Ok(())
+                    }
+                })
+                .into(),
+            ),
+            (
                 "target_creature",
                 vm.new_function("target_creature", {
                     let host = Rc::clone(&host);
@@ -1596,10 +1622,15 @@ fn python_creature_sample(
 ) -> rustpython_vm::PyResult<PyObjectRef> {
     let dict = vm.ctx.new_dict();
     dict.set_item("id", vm.ctx.new_int(sample.id).into(), vm)?;
-    dict.set_item("type", vm.ctx.new_str(sample.species_name.clone()).into(), vm)?;
+    dict.set_item(
+        "type",
+        vm.ctx.new_str(sample.species_name.clone()).into(),
+        vm,
+    )?;
     dict.set_item(
         "pos",
-        vm.new_tuple((sample.pos.x, sample.pos.y, sample.pos.z)).into(),
+        vm.new_tuple((sample.pos.x, sample.pos.y, sample.pos.z))
+            .into(),
         vm,
     )?;
     dict.set_item("health", vm.ctx.new_int(sample.health_percent).into(), vm)?;
@@ -2440,7 +2471,10 @@ mod tests {
         );
 
         let ScriptTickResult::Output(output) = &results[0] else {
-            panic!("wasm processor temperature should succeed: {:?}", results[0]);
+            panic!(
+                "wasm processor temperature should succeed: {:?}",
+                results[0]
+            );
         };
         assert_eq!(output.effects, vec![ScriptEffect::Print("333".to_owned())]);
     }
@@ -2505,7 +2539,11 @@ mod tests {
     fn python_runtime_filters_creatures_by_range() {
         let validator = ScriptValidator::new().expect("validator");
         let mut runtime = ScriptRuntime::new(validator.engine().clone());
-        let pos = WorldPos { x: 10, y: 20, z: 30 };
+        let pos = WorldPos {
+            x: 10,
+            y: 20,
+            z: 30,
+        };
         runtime
             .validate_and_upsert(
                 &validator,
@@ -2534,21 +2572,33 @@ mod tests {
                         CreatureSensorSample {
                             id: 9,
                             species_name: "sunscale".to_owned(),
-                            pos: WorldPos { x: 14, y: 20, z: 30 },
+                            pos: WorldPos {
+                                x: 14,
+                                y: 20,
+                                z: 30,
+                            },
                             health_percent: 91,
                             hostile: true,
                         },
                         CreatureSensorSample {
                             id: 4,
                             species_name: "void_elk".to_owned(),
-                            pos: WorldPos { x: 10, y: 20, z: 33 },
+                            pos: WorldPos {
+                                x: 10,
+                                y: 20,
+                                z: 33,
+                            },
                             health_percent: 76,
                             hostile: false,
                         },
                         CreatureSensorSample {
                             id: 12,
                             species_name: "storm_mite".to_owned(),
-                            pos: WorldPos { x: 20, y: 20, z: 30 },
+                            pos: WorldPos {
+                                x: 20,
+                                y: 20,
+                                z: 30,
+                            },
                             health_percent: 65,
                             hostile: true,
                         },
@@ -2559,7 +2609,10 @@ mod tests {
         );
 
         let ScriptTickResult::Output(output) = &results[0] else {
-            panic!("python creature range query should succeed: {:?}", results[0]);
+            panic!(
+                "python creature range query should succeed: {:?}",
+                results[0]
+            );
         };
         assert_eq!(
             output.effects,
@@ -2615,9 +2668,58 @@ mod tests {
         let ScriptTickResult::Output(output) = &results[0] else {
             panic!("python creature targeting should succeed: {:?}", results[0]);
         };
+        assert_eq!(output.effects, vec![ScriptEffect::TargetCreature { id: 7 }]);
+    }
+
+    #[test]
+    fn python_runtime_fires_weapon_after_targeting_creature() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 18, y: 4, z: 2 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(54),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    weapon.target_creature(7)\n    weapon.fire()\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(54)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(54),
+                ScriptTickContext {
+                    creature_samples: vec![CreatureSensorSample {
+                        id: 7,
+                        species_name: "sunscale".to_owned(),
+                        pos: WorldPos { x: 19, y: 4, z: 2 },
+                        health_percent: 88,
+                        hostile: true,
+                    }],
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("python weapon fire should succeed: {:?}", results[0]);
+        };
         assert_eq!(
             output.effects,
-            vec![ScriptEffect::TargetCreature { id: 7 }]
+            vec![
+                ScriptEffect::TargetCreature { id: 7 },
+                ScriptEffect::FireWeapon
+            ]
         );
     }
 
@@ -2683,10 +2785,7 @@ mod tests {
                 results[0]
             );
         };
-        assert_eq!(
-            output.effects,
-            vec![ScriptEffect::TargetCreature { id: 5 }]
-        );
+        assert_eq!(output.effects, vec![ScriptEffect::TargetCreature { id: 5 }]);
     }
 
     #[test]
@@ -2738,9 +2837,66 @@ mod tests {
         let ScriptTickResult::Output(output) = &results[0] else {
             panic!("wasm creature targeting should succeed: {:?}", results[0]);
         };
+        assert_eq!(output.effects, vec![ScriptEffect::TargetCreature { id: 7 }]);
+    }
+
+    #[test]
+    fn wasm_runtime_fires_weapon_after_targeting_creature() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 14, y: 3, z: 5 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(55),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(pos, ScriptLanguage::Wasm, "weapon.fire"),
+                    script_module_wasm(
+                        pos,
+                        concat!(
+                            "(module\n",
+                            "  (import \"cosmos:processor/weapon\" \"target-creature\" (func $target_creature (param i64)))\n",
+                            "  (import \"cosmos:processor/weapon\" \"fire\" (func $fire))\n",
+                            "  (func (export \"cosmos:processor/guest#tick\")\n",
+                            "    i64.const 7\n",
+                            "    call $target_creature\n",
+                            "    call $fire)\n",
+                            ")",
+                        ),
+                    ),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(55)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(55),
+                ScriptTickContext {
+                    creature_samples: vec![CreatureSensorSample {
+                        id: 7,
+                        species_name: "boar".to_owned(),
+                        pos: WorldPos { x: 15, y: 3, z: 5 },
+                        health_percent: 100,
+                        hostile: true,
+                    }],
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("wasm weapon fire should succeed: {:?}", results[0]);
+        };
         assert_eq!(
             output.effects,
-            vec![ScriptEffect::TargetCreature { id: 7 }]
+            vec![
+                ScriptEffect::TargetCreature { id: 7 },
+                ScriptEffect::FireWeapon
+            ]
         );
     }
 
@@ -2812,10 +2968,7 @@ mod tests {
                 results[0]
             );
         };
-        assert_eq!(
-            output.effects,
-            vec![ScriptEffect::TargetCreature { id: 5 }]
-        );
+        assert_eq!(output.effects, vec![ScriptEffect::TargetCreature { id: 5 }]);
     }
 
     #[test]

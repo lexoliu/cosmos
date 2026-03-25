@@ -22,22 +22,20 @@ use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
 use cosmos_industry::{
     AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState,
     MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
-    machine_power_demand_milliwatts,
-    power_satisfaction_milli, step_agriculture,
+    machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
 };
 use cosmos_net::{ScriptId, ServerPacket};
 use cosmos_planet::{
     GameWorld, PlanetDef, extract_stack, gather_event_for_material, insert_stack,
     place_voxel_for_player, remove_voxel_for_player, starter_inventory, starter_quickbar,
 };
-use cosmos_script::{
-    CellOffset, CreatureSensorSample, GlobalScriptBudget, SCRIPT_ACTION_RANGE,
-    SCRIPT_SENSOR_RANGE, ScriptEffect, ScriptRuntime, ScriptTickContext, ScriptTickResult,
-    ScriptValidator, SignalSampleKey, sensor_distance_ahead,
-};
 use cosmos_script::runtime::{
-    ContainerItemSample, MechanicalSample, MechanicalSampleKind, OrbitContextSample,
-    ThrusterSample,
+    ContainerItemSample, MechanicalSample, MechanicalSampleKind, OrbitContextSample, ThrusterSample,
+};
+use cosmos_script::{
+    CellOffset, CreatureSensorSample, GlobalScriptBudget, SCRIPT_ACTION_RANGE, SCRIPT_SENSOR_RANGE,
+    ScriptEffect, ScriptRuntime, ScriptTickContext, ScriptTickResult, ScriptValidator,
+    SignalSampleKey, sensor_distance_ahead,
 };
 use cosmos_storage::{
     ChatRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerAchievementRecord,
@@ -704,7 +702,8 @@ impl InGameSession {
                     .start(state.processor.runtime_id())
                     .expect("start restored processor runtime");
             }
-            self.processor_radios.insert(record.pos, FxHashMap::default());
+            self.processor_radios
+                .insert(record.pos, FxHashMap::default());
             self.processor_disks.insert(
                 record.pos,
                 record
@@ -1462,7 +1461,11 @@ impl InGameSession {
     fn remove_processor_block(&mut self, pos: WorldPos) {
         if let Some(processor) = self.processor_blocks.remove(&pos) {
             let _ = self.script_runtime.remove(processor.processor.runtime_id());
-            if self.script_editor.as_ref().is_some_and(|editor| editor.pos == pos) {
+            if self
+                .script_editor
+                .as_ref()
+                .is_some_and(|editor| editor.pos == pos)
+            {
                 self.script_editor = None;
             }
         }
@@ -1629,7 +1632,10 @@ impl InGameSession {
                                 offset,
                                 items
                                     .into_iter()
-                                    .map(|(material, count)| ContainerItemSample { material, count })
+                                    .map(|(material, count)| ContainerItemSample {
+                                        material,
+                                        count,
+                                    })
                                     .collect(),
                             );
                             container_capacities.insert(
@@ -1857,7 +1863,9 @@ impl InGameSession {
                     &self.crops,
                     target,
                 )
-                    .map_err(|error| format!("script agri.harvest target {:?} failed: {}", target, error))
+                .map_err(|error| {
+                    format!("script agri.harvest target {:?} failed: {}", target, error)
+                })
             }
             ScriptEffect::AgriculturePlant {
                 offset,
@@ -1875,19 +1883,30 @@ impl InGameSession {
             }
             ScriptEffect::AgricultureFertilize { offset } => {
                 let target = Self::offset_world_pos(processor_pos, offset);
-                fertilize_crop(&mut self.agriculture, target)
-                    .map_err(|error| format!("script agri.fertilize target {:?} failed: {}", target, error))
+                fertilize_crop(&mut self.agriculture, target).map_err(|error| {
+                    format!(
+                        "script agri.fertilize target {:?} failed: {}",
+                        target, error
+                    )
+                })
             }
             ScriptEffect::SetMotorSpeed { offset, rpm } => {
                 let target = Self::offset_world_pos(processor_pos, offset);
-                set_motor_speed(&mut self.mechanical_blocks, target, rpm)
-                    .map_err(|error| format!("script motor.set_speed target {:?} failed: {}", target, error))
+                set_motor_speed(&mut self.mechanical_blocks, target, rpm).map_err(|error| {
+                    format!(
+                        "script motor.set_speed target {:?} failed: {}",
+                        target, error
+                    )
+                })
             }
             ScriptEffect::SetPistonTarget { offset, position } => {
                 let target = Self::offset_world_pos(processor_pos, offset);
-                set_piston_target(&mut self.mechanical_blocks, target, position).map_err(
-                    |error| format!("script piston.set_target target {:?} failed: {}", target, error),
-                )
+                set_piston_target(&mut self.mechanical_blocks, target, position).map_err(|error| {
+                    format!(
+                        "script piston.set_target target {:?} failed: {}",
+                        target, error
+                    )
+                })
             }
             ScriptEffect::SetThrusterPower { power } => {
                 let Some(thruster) = self.processor_thrusters.get_mut(&processor_pos) else {
@@ -1943,7 +1962,10 @@ impl InGameSession {
             } => {
                 let target = Self::offset_world_pos(processor_pos, offset);
                 let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
-                    return Err(format!("script container insert target {:?} is missing", target));
+                    return Err(format!(
+                        "script container insert target {:?} is missing",
+                        target
+                    ));
                 };
                 let Some(item) = self.items.item_for_material(material) else {
                     return Err(format!(
@@ -1958,7 +1980,10 @@ impl InGameSession {
                 }) {
                     Ok(())
                 } else {
-                    Err(format!("script container insert target {:?} is full", target))
+                    Err(format!(
+                        "script container insert target {:?} is full",
+                        target
+                    ))
                 }
             }
             ScriptEffect::ContainerExtract {
@@ -1968,7 +1993,10 @@ impl InGameSession {
             } => {
                 let target = Self::offset_world_pos(processor_pos, offset);
                 let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
-                    return Err(format!("script container extract target {:?} is missing", target));
+                    return Err(format!(
+                        "script container extract target {:?} is missing",
+                        target
+                    ));
                 };
                 let Some(item) = self.items.item_for_material(material) else {
                     return Err(format!(
@@ -1989,7 +2017,10 @@ impl InGameSession {
             ScriptEffect::SorterSetFilter { offset, material } => {
                 let target = Self::offset_world_pos(processor_pos, offset);
                 let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
-                    return Err(format!("script sorter set_filter target {:?} is missing", target));
+                    return Err(format!(
+                        "script sorter set_filter target {:?} is missing",
+                        target
+                    ));
                 };
                 logistics.set_sorter_filter(Some(material));
                 Ok(())
@@ -3304,15 +3335,15 @@ mod tests {
     use cosmos_core::poi::PoiRegistry;
     use cosmos_core::recipe::RecipeRegistry;
     use cosmos_core::script::{ComputeChip, ScriptLanguage};
-    use cosmos_physics::KeplerOrbit;
     use cosmos_industry::{
-        ChunkAgriData, CropState, LogisticsKind, LogisticsState, MachineRegistry,
-        MechanicalKind, MechanicalState, SoilState,
+        ChunkAgriData, CropState, LogisticsKind, LogisticsState, MachineRegistry, MechanicalKind,
+        MechanicalState, SoilState,
     };
     use cosmos_net::ServerPacket;
+    use cosmos_physics::KeplerOrbit;
     use cosmos_planet::{GameWorld, PlanetRegistry, VegetationRegistry};
-    use cosmos_script::runtime::{OrbitContextSample, ThrusterSample};
     use cosmos_script::SCRIPT_ACTION_RANGE;
+    use cosmos_script::runtime::{OrbitContextSample, ThrusterSample};
     use rustc_hash::FxHashMap;
     use smallvec::smallvec;
 
@@ -3446,9 +3477,11 @@ mod tests {
             pos,
             chip: ComputeChip::SiliconControl,
             editor_buffer: source.as_bytes().to_vec(),
-            program: cosmos_core::script::ScriptProgram::Python(cosmos_core::script::PythonSource {
-                source_text: source.to_owned(),
-            }),
+            program: cosmos_core::script::ScriptProgram::Python(
+                cosmos_core::script::PythonSource {
+                    source_text: source.to_owned(),
+                },
+            ),
             compiled_cache: None,
             disk_pages: Vec::new(),
             running: true,
@@ -5289,7 +5322,7 @@ mod tests {
                 "    i32.const {ore_material}\n",
                 "    i32.ne\n",
                 "    if\n",
-                  "      unreachable\n",
+                "      unreachable\n",
                 "    end\n",
                 "    local.get $items_ptr\n",
                 "    i32.load16_u offset=2\n",
@@ -5702,7 +5735,13 @@ mod tests {
             content: "hidden".into(),
             kind: ChatMessageKind::Player,
         });
-        assert!(session.chat().history().iter().all(|entry| entry.content != "hidden"));
+        assert!(
+            session
+                .chat()
+                .history()
+                .iter()
+                .all(|entry| entry.content != "hidden")
+        );
 
         session.chat_mut().draft_mut().push_str("/unmute lex");
         assert!(session.submit_chat("player-local"));

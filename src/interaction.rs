@@ -360,8 +360,10 @@ impl ChatState {
     }
 
     fn is_message_muted(&self, entry: &ChatEntry) -> bool {
-        matches!(entry.kind, ChatMessageKind::Player | ChatMessageKind::Whisper { .. })
-            && self.is_muted(&entry.sender)
+        matches!(
+            entry.kind,
+            ChatMessageKind::Player | ChatMessageKind::Whisper { .. }
+        ) && self.is_muted(&entry.sender)
     }
 }
 

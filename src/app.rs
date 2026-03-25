@@ -21,7 +21,8 @@ use crate::loading::{LoadingPhase, LoadingState};
 use crate::menu::{StartMenuAction, StartMenuState};
 use crate::save::{self, ResumeSnapshot};
 use crate::settings::{
-    AppSettings, BindingAction, CharacterBinding, SettingsScreenState, default_settings_path,
+    AppSettings, BindingAction, CharacterBinding, GamepadBindingAction, GamepadButtonBinding,
+    SettingsScreenState, default_settings_path,
 };
 
 #[derive(Debug)]
@@ -385,6 +386,15 @@ impl CosmosApp {
 
     pub fn rebind_control(&mut self, action: BindingAction, binding: CharacterBinding) {
         self.settings.controls.set_binding(action, binding);
+        self.persist_settings();
+    }
+
+    pub fn rebind_gamepad_control(
+        &mut self,
+        action: GamepadBindingAction,
+        binding: GamepadButtonBinding,
+    ) {
+        self.settings.gamepad.set_binding(action, binding);
         self.persist_settings();
     }
 

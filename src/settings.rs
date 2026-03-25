@@ -142,6 +142,124 @@ impl BindingAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GamepadBindingAction {
+    OpenChat,
+    ToggleScriptEditor,
+    InteractTarget,
+    BreakTarget,
+    QuickbarPrevious,
+    QuickbarNext,
+}
+
+impl GamepadBindingAction {
+    #[must_use]
+    pub const fn all() -> [Self; 6] {
+        [
+            Self::OpenChat,
+            Self::ToggleScriptEditor,
+            Self::InteractTarget,
+            Self::BreakTarget,
+            Self::QuickbarPrevious,
+            Self::QuickbarNext,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GamepadButtonBinding {
+    South,
+    East,
+    North,
+    West,
+    LeftTrigger,
+    RightTrigger,
+    LeftTrigger2,
+    RightTrigger2,
+    Select,
+    Start,
+    DPadUp,
+    DPadDown,
+    DPadLeft,
+    DPadRight,
+}
+
+impl GamepadButtonBinding {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::South => "South",
+            Self::East => "East",
+            Self::North => "North",
+            Self::West => "West",
+            Self::LeftTrigger => "L1",
+            Self::RightTrigger => "R1",
+            Self::LeftTrigger2 => "L2",
+            Self::RightTrigger2 => "R2",
+            Self::Select => "Select",
+            Self::Start => "Start",
+            Self::DPadUp => "D-Pad Up",
+            Self::DPadDown => "D-Pad Down",
+            Self::DPadLeft => "D-Pad Left",
+            Self::DPadRight => "D-Pad Right",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamepadBindings {
+    pub open_chat: GamepadButtonBinding,
+    pub toggle_script_editor: GamepadButtonBinding,
+    pub interact_target: GamepadButtonBinding,
+    pub break_target: GamepadButtonBinding,
+    pub quickbar_previous: GamepadButtonBinding,
+    pub quickbar_next: GamepadButtonBinding,
+}
+
+impl Default for GamepadBindings {
+    fn default() -> Self {
+        Self {
+            open_chat: GamepadButtonBinding::Select,
+            toggle_script_editor: GamepadButtonBinding::North,
+            interact_target: GamepadButtonBinding::South,
+            break_target: GamepadButtonBinding::West,
+            quickbar_previous: GamepadButtonBinding::LeftTrigger,
+            quickbar_next: GamepadButtonBinding::RightTrigger,
+        }
+    }
+}
+
+impl GamepadBindings {
+    #[must_use]
+    pub const fn binding(self, action: GamepadBindingAction) -> GamepadButtonBinding {
+        match action {
+            GamepadBindingAction::OpenChat => self.open_chat,
+            GamepadBindingAction::ToggleScriptEditor => self.toggle_script_editor,
+            GamepadBindingAction::InteractTarget => self.interact_target,
+            GamepadBindingAction::BreakTarget => self.break_target,
+            GamepadBindingAction::QuickbarPrevious => self.quickbar_previous,
+            GamepadBindingAction::QuickbarNext => self.quickbar_next,
+        }
+    }
+
+    pub fn set_binding(&mut self, action: GamepadBindingAction, binding: GamepadButtonBinding) {
+        match action {
+            GamepadBindingAction::OpenChat => self.open_chat = binding,
+            GamepadBindingAction::ToggleScriptEditor => self.toggle_script_editor = binding,
+            GamepadBindingAction::InteractTarget => self.interact_target = binding,
+            GamepadBindingAction::BreakTarget => self.break_target = binding,
+            GamepadBindingAction::QuickbarPrevious => self.quickbar_previous = binding,
+            GamepadBindingAction::QuickbarNext => self.quickbar_next = binding,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingBinding {
+    Keyboard(BindingAction),
+    Gamepad(GamepadBindingAction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputBindings {
     pub move_forward: CharacterBinding,
     pub move_backward: CharacterBinding,
@@ -195,6 +313,7 @@ pub struct AppSettings {
     pub graphics_quality: GraphicsQuality,
     pub audio: AudioLevels,
     pub controls: InputBindings,
+    pub gamepad: GamepadBindings,
     pub gameplay: GameplaySettings,
 }
 
@@ -205,6 +324,7 @@ impl Default for AppSettings {
             graphics_quality: GraphicsQuality::default(),
             audio: AudioLevels::default(),
             controls: InputBindings::default(),
+            gamepad: GamepadBindings::default(),
             gameplay: GameplaySettings::default(),
         }
     }
@@ -242,7 +362,7 @@ impl AppSettings {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SettingsScreenState {
-    pub awaiting_binding: Option<BindingAction>,
+    pub awaiting_binding: Option<PendingBinding>,
 }
 
 #[must_use]
@@ -266,8 +386,9 @@ mod tests {
     use winit::keyboard::Key;
 
     use super::{
-        AppSettings, BindingAction, CharacterBinding, GameplaySettings, GraphicsQuality,
-        InputBindings, default_settings_path,
+        AppSettings, BindingAction, CharacterBinding, GamepadBindingAction, GamepadBindings,
+        GamepadButtonBinding, GameplaySettings, GraphicsQuality, InputBindings,
+        default_settings_path,
     };
     use crate::i18n::Language;
 
@@ -285,6 +406,23 @@ mod tests {
         bindings.set_binding(BindingAction::OpenChat, CharacterBinding::new('y'));
         assert_eq!(bindings.binding(BindingAction::OpenChat).key(), 'y');
         assert_eq!(bindings.binding(BindingAction::MoveForward).key(), 'w');
+    }
+
+    #[test]
+    fn gamepad_bindings_can_update_target_action() {
+        let mut bindings = GamepadBindings::default();
+        bindings.set_binding(
+            GamepadBindingAction::ToggleScriptEditor,
+            GamepadButtonBinding::Start,
+        );
+        assert_eq!(
+            bindings.binding(GamepadBindingAction::ToggleScriptEditor),
+            GamepadButtonBinding::Start
+        );
+        assert_eq!(
+            bindings.binding(GamepadBindingAction::InteractTarget),
+            GamepadButtonBinding::South
+        );
     }
 
     #[test]

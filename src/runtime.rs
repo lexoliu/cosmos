@@ -1,6 +1,7 @@
 use egui::{Align2, Color32, FontData, FontDefinitions, FontFamily, RichText, TextureHandle};
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
+use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
 use image::codecs::jpeg::JpegEncoder;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -19,7 +20,10 @@ use crate::menu_view::{LoadingViewModel, StartMenuItemViewModel, StartMenuViewMo
 use crate::render_bridge::RenderBridge;
 use crate::save;
 use crate::scripting::ScriptMessageKind;
-use crate::settings::{BindingAction, CharacterBinding, GraphicsQuality};
+use crate::settings::{
+    BindingAction, CharacterBinding, GamepadBindingAction, GamepadButtonBinding, GraphicsQuality,
+    PendingBinding,
+};
 use cosmos_core::script::ScriptLanguage;
 use cosmos_render::GpuContext;
 
@@ -42,6 +46,8 @@ struct SaveThumbnailTexture {
 
 pub struct ClientRuntime {
     app: CosmosApp,
+    gilrs: Gilrs,
+    active_gamepad: Option<GamepadId>,
     runtime: tokio::runtime::Runtime,
     window: Option<std::sync::Arc<Window>>,
     window_id: Option<WindowId>,
@@ -68,13 +74,20 @@ enum InputAction {
     SelectQuickbar(usize),
     ReturnToMenu,
     Exit,
+    BreakTarget,
+    InteractTarget,
+    QuickbarPrevious,
+    QuickbarNext,
 }
 
 impl ClientRuntime {
     pub fn new(app: CosmosApp) -> Self {
         let runtime = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+        let gilrs = Gilrs::new().expect("failed to initialize gamepad input");
         Self {
             app,
+            gilrs,
+            active_gamepad: None,
             runtime,
             window: None,
             window_id: None,
@@ -86,6 +99,309 @@ impl ClientRuntime {
             frame_index: 0,
             scene_uploaded: false,
         }
+    }
+
+    fn map_gamepad_button(button: Button) -> Option<GamepadButtonBinding> {
+        match button {
+            Button::South => Some(GamepadButtonBinding::South),
+            Button::East => Some(GamepadButtonBinding::East),
+            Button::North => Some(GamepadButtonBinding::North),
+            Button::West => Some(GamepadButtonBinding::West),
+            Button::LeftTrigger => Some(GamepadButtonBinding::LeftTrigger),
+            Button::RightTrigger => Some(GamepadButtonBinding::RightTrigger),
+            Button::LeftTrigger2 => Some(GamepadButtonBinding::LeftTrigger2),
+            Button::RightTrigger2 => Some(GamepadButtonBinding::RightTrigger2),
+            Button::Select => Some(GamepadButtonBinding::Select),
+            Button::Start => Some(GamepadButtonBinding::Start),
+            Button::DPadUp => Some(GamepadButtonBinding::DPadUp),
+            Button::DPadDown => Some(GamepadButtonBinding::DPadDown),
+            Button::DPadLeft => Some(GamepadButtonBinding::DPadLeft),
+            Button::DPadRight => Some(GamepadButtonBinding::DPadRight),
+            _ => None,
+        }
+    }
+
+    fn poll_gamepad(&mut self, event_loop: &ActiveEventLoop) {
+        while let Some(event) = self.gilrs.next_event() {
+            self.active_gamepad = Some(event.id);
+            match event.event {
+                EventType::Connected => {
+                    self.active_gamepad = Some(event.id);
+                }
+                EventType::Disconnected => {
+                    if self.active_gamepad == Some(event.id) {
+                        self.active_gamepad = self.gilrs.gamepads().next().map(|(id, _)| id);
+                    }
+                }
+                EventType::ButtonPressed(button, _) => {
+                    if let Some(binding) = Self::map_gamepad_button(button) {
+                        self.handle_gamepad_button_pressed(event_loop, binding);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.apply_gamepad_axes();
+    }
+
+    fn handle_gamepad_button_pressed(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        binding: GamepadButtonBinding,
+    ) {
+        let pending_binding = match &self.app.screen {
+            AppScreen::Settings(state) => state.awaiting_binding,
+            AppScreen::StartMenu(_)
+            | AppScreen::Loading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Exiting => None,
+        };
+        if let Some(PendingBinding::Gamepad(action)) = pending_binding {
+            self.app.rebind_gamepad_control(action, binding);
+            if let AppScreen::Settings(state) = &mut self.app.screen {
+                state.awaiting_binding = None;
+            }
+            self.update_window_title();
+            return;
+        }
+        if pending_binding.is_some() {
+            return;
+        }
+
+        let action = match &self.app.screen {
+            AppScreen::StartMenu(_) => match binding {
+                GamepadButtonBinding::DPadDown => InputAction::MenuNext,
+                GamepadButtonBinding::DPadUp => InputAction::MenuPrev,
+                GamepadButtonBinding::DPadRight => InputAction::MenuModeNext,
+                GamepadButtonBinding::DPadLeft => InputAction::MenuModePrev,
+                GamepadButtonBinding::South => InputAction::Activate,
+                GamepadButtonBinding::East | GamepadButtonBinding::Start => InputAction::Exit,
+                _ => InputAction::None,
+            },
+            AppScreen::Loading(_) => InputAction::None,
+            AppScreen::InGame(session) => {
+                if session.chat().is_open() {
+                    match binding {
+                        GamepadButtonBinding::East => InputAction::Activate,
+                        _ => InputAction::None,
+                    }
+                } else if self
+                    .app
+                    .settings
+                    .gamepad
+                    .binding(GamepadBindingAction::OpenChat)
+                    == binding
+                {
+                    InputAction::OpenChat
+                } else if self
+                    .app
+                    .settings
+                    .gamepad
+                    .binding(GamepadBindingAction::ToggleScriptEditor)
+                    == binding
+                {
+                    InputAction::ToggleScriptEditor
+                } else if self
+                    .app
+                    .settings
+                    .gamepad
+                    .binding(GamepadBindingAction::InteractTarget)
+                    == binding
+                {
+                    InputAction::InteractTarget
+                } else if self
+                    .app
+                    .settings
+                    .gamepad
+                    .binding(GamepadBindingAction::BreakTarget)
+                    == binding
+                {
+                    InputAction::BreakTarget
+                } else if self
+                    .app
+                    .settings
+                    .gamepad
+                    .binding(GamepadBindingAction::QuickbarPrevious)
+                    == binding
+                {
+                    InputAction::QuickbarPrevious
+                } else if self
+                    .app
+                    .settings
+                    .gamepad
+                    .binding(GamepadBindingAction::QuickbarNext)
+                    == binding
+                {
+                    InputAction::QuickbarNext
+                } else if binding == GamepadButtonBinding::Start {
+                    InputAction::ReturnToMenu
+                } else {
+                    InputAction::None
+                }
+            }
+            AppScreen::Settings(_) => match binding {
+                GamepadButtonBinding::East | GamepadButtonBinding::Start => {
+                    InputAction::ReturnToMenu
+                }
+                _ => InputAction::None,
+            },
+            AppScreen::Exiting => InputAction::Exit,
+        };
+        self.apply_input_action(event_loop, action);
+    }
+
+    fn apply_gamepad_axes(&mut self) {
+        let Some(gamepad_id) = self.active_gamepad else {
+            return;
+        };
+        let Some(camera) = &mut self.camera else {
+            return;
+        };
+        let AppScreen::InGame(session) = &mut self.app.screen else {
+            return;
+        };
+        if session.chat().is_open() {
+            return;
+        }
+        let gamepad = self.gilrs.gamepad(gamepad_id);
+        let turn_x = gamepad.value(Axis::RightStickX);
+        let turn_y = gamepad.value(Axis::RightStickY);
+        if turn_x.abs() >= 0.2 || turn_y.abs() >= 0.2 {
+            camera.turn(f64::from(turn_x) * 6.0, f64::from(turn_y) * 6.0);
+        }
+
+        let move_x = gamepad.value(Axis::LeftStickX);
+        let move_y = gamepad.value(Axis::LeftStickY);
+        let movement = if move_y <= -0.6 {
+            Some(CameraMove::Forward)
+        } else if move_y >= 0.6 {
+            Some(CameraMove::Backward)
+        } else if move_x <= -0.6 {
+            Some(CameraMove::Left)
+        } else if move_x >= 0.6 {
+            Some(CameraMove::Right)
+        } else {
+            None
+        };
+        let Some(movement) = movement else {
+            return;
+        };
+        if self.frame_index % 8 != 0 {
+            return;
+        }
+        let direction = camera.direction(movement);
+        let _ = session.move_player(direction);
+        self.render_bridge.sync_world(session.world().voxels());
+        camera.set_position(session.player_position());
+    }
+
+    fn apply_input_action(&mut self, event_loop: &ActiveEventLoop, action: InputAction) {
+        match action {
+            InputAction::None => return,
+            InputAction::MenuNext => {
+                if let AppScreen::StartMenu(menu) = &mut self.app.screen {
+                    menu.move_next();
+                }
+            }
+            InputAction::MenuPrev => {
+                if let AppScreen::StartMenu(menu) = &mut self.app.screen {
+                    menu.move_prev();
+                }
+            }
+            InputAction::MenuModeNext => {
+                if let AppScreen::StartMenu(menu) = &mut self.app.screen {
+                    menu.cycle_mode_next();
+                }
+            }
+            InputAction::MenuModePrev => {
+                if let AppScreen::StartMenu(menu) = &mut self.app.screen {
+                    menu.cycle_mode_prev();
+                }
+            }
+            InputAction::Activate => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    session.close_chat();
+                } else {
+                    self.app.activate_menu_selection();
+                    self.reset_scene_upload();
+                }
+            }
+            InputAction::OpenChat => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    session.open_chat();
+                }
+            }
+            InputAction::ToggleScriptEditor => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    if session.script_editor().is_some() {
+                        session.close_script_editor();
+                    } else if let Some(target) = session.target() {
+                        let _ = session.interact_target();
+                        if session.target() != Some(target) && session.script_editor().is_none() {
+                            session.apply_probe(crate::ingame::InteractionProbeResult {
+                                hit: Some(target),
+                            });
+                        }
+                    }
+                }
+            }
+            InputAction::Move(movement) => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    let direction = self
+                        .camera
+                        .map(|camera| camera.direction(movement))
+                        .unwrap_or_else(|| {
+                            CameraState::from_spawn(session.player_position()).direction(movement)
+                        });
+                    let _ = session.move_player(direction);
+                    self.render_bridge.sync_world(session.world().voxels());
+                }
+                if let (Some(camera), AppScreen::InGame(session)) =
+                    (&mut self.camera, &self.app.screen)
+                {
+                    camera.set_position(session.player_position());
+                }
+            }
+            InputAction::SelectQuickbar(slot) => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    session.select_slot(slot);
+                }
+            }
+            InputAction::QuickbarPrevious => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    session.cycle_slot(-1);
+                }
+            }
+            InputAction::QuickbarNext => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    session.cycle_slot(1);
+                }
+            }
+            InputAction::BreakTarget => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    let _ = session.break_target();
+                    self.render_bridge.sync_world(session.world().voxels());
+                }
+            }
+            InputAction::InteractTarget => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    let _ = session.interact_target();
+                    self.render_bridge.sync_world(session.world().voxels());
+                }
+            }
+            InputAction::ReturnToMenu => {
+                let thumbnail = self.capture_save_thumbnail();
+                self.app
+                    .return_to_start_menu_with_thumbnail(thumbnail.as_deref());
+                self.reset_scene_upload();
+            }
+            InputAction::Exit => {
+                let thumbnail = self.capture_save_thumbnail();
+                self.app.prepare_exit_with_thumbnail(thumbnail.as_deref());
+                event_loop.exit();
+            }
+        }
+        self.update_window_title();
     }
 
     pub fn run(self) -> Result<(), winit::error::EventLoopError> {
@@ -289,7 +605,7 @@ impl ClientRuntime {
             | AppScreen::InGame(_)
             | AppScreen::Exiting => None,
         };
-        if let Some(action) = pending_binding {
+        if let Some(PendingBinding::Keyboard(action)) = pending_binding {
             match key {
                 Key::Named(NamedKey::Escape) => {
                     if let AppScreen::Settings(state) = &mut self.app.screen {
@@ -306,6 +622,9 @@ impl ClientRuntime {
                 }
             }
             self.update_window_title();
+            return;
+        }
+        if pending_binding.is_some() {
             return;
         }
 
@@ -421,90 +740,7 @@ impl ClientRuntime {
             AppScreen::Exiting => InputAction::Exit,
         };
 
-        match action {
-            InputAction::None => return,
-            InputAction::MenuNext => {
-                if let AppScreen::StartMenu(menu) = &mut self.app.screen {
-                    menu.move_next();
-                }
-            }
-            InputAction::MenuPrev => {
-                if let AppScreen::StartMenu(menu) = &mut self.app.screen {
-                    menu.move_prev();
-                }
-            }
-            InputAction::MenuModeNext => {
-                if let AppScreen::StartMenu(menu) = &mut self.app.screen {
-                    menu.cycle_mode_next();
-                }
-            }
-            InputAction::MenuModePrev => {
-                if let AppScreen::StartMenu(menu) = &mut self.app.screen {
-                    menu.cycle_mode_prev();
-                }
-            }
-            InputAction::Activate => {
-                if let AppScreen::InGame(session) = &mut self.app.screen {
-                    session.close_chat();
-                } else {
-                    self.app.activate_menu_selection();
-                    self.reset_scene_upload();
-                }
-            }
-            InputAction::OpenChat => {
-                if let AppScreen::InGame(session) = &mut self.app.screen {
-                    session.open_chat();
-                }
-            }
-            InputAction::ToggleScriptEditor => {
-                if let AppScreen::InGame(session) = &mut self.app.screen {
-                    if session.script_editor().is_some() {
-                        session.close_script_editor();
-                    } else if let Some(target) = session.target() {
-                        let _ = session.interact_target();
-                        if session.target() != Some(target) && session.script_editor().is_none() {
-                            session.apply_probe(crate::ingame::InteractionProbeResult {
-                                hit: Some(target),
-                            });
-                        }
-                    }
-                }
-            }
-            InputAction::Move(movement) => {
-                if let AppScreen::InGame(session) = &mut self.app.screen {
-                    let direction = self
-                        .camera
-                        .map(|camera| camera.direction(movement))
-                        .unwrap_or_else(|| {
-                            CameraState::from_spawn(session.player_position()).direction(movement)
-                        });
-                    let _ = session.move_player(direction);
-                    self.render_bridge.sync_world(session.world().voxels());
-                }
-                if let (Some(camera), AppScreen::InGame(session)) =
-                    (&mut self.camera, &self.app.screen)
-                {
-                    camera.set_position(session.player_position());
-                }
-            }
-            InputAction::SelectQuickbar(slot) => {
-                if let AppScreen::InGame(session) = &mut self.app.screen {
-                    session.select_slot(slot);
-                }
-            }
-            InputAction::ReturnToMenu => {
-                let thumbnail = self.capture_save_thumbnail();
-                self.app
-                    .return_to_start_menu_with_thumbnail(thumbnail.as_deref());
-                self.reset_scene_upload();
-            }
-            InputAction::Exit => {
-                let thumbnail = self.capture_save_thumbnail();
-                self.app.prepare_exit_with_thumbnail(thumbnail.as_deref());
-                event_loop.exit();
-            }
-        }
-        self.update_window_title();
+        self.apply_input_action(event_loop, action);
     }
 
     fn shell_metrics(&self) -> (u32, u32) {
@@ -526,6 +762,7 @@ impl ClientRuntime {
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
         self.frame_index = self.frame_index.wrapping_add(1);
+        self.poll_gamepad(event_loop);
 
         if matches!(self.app.screen, AppScreen::Loading(_)) {
             let _ = self.app.render_preset();
@@ -1198,13 +1435,38 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
                 };
                 ui.horizontal(|ui| {
                     ui.label(action_label);
-                    let button_label = if awaiting_binding == Some(action) {
+                    let button_label = if awaiting_binding == Some(PendingBinding::Keyboard(action))
+                    {
                         settings.press_key.clone()
                     } else {
                         app.settings.controls.binding(action).label()
                     };
                     if ui.button(button_label).clicked() {
-                        awaiting_binding = Some(action);
+                        awaiting_binding = Some(PendingBinding::Keyboard(action));
+                    }
+                });
+            }
+            ui.add_space(12.0);
+            ui.heading(&settings.gamepad);
+            for action in GamepadBindingAction::all() {
+                let action_label = match action {
+                    GamepadBindingAction::OpenChat => &settings.open_chat,
+                    GamepadBindingAction::ToggleScriptEditor => &settings.toggle_script_editor,
+                    GamepadBindingAction::InteractTarget => &settings.interact_target,
+                    GamepadBindingAction::BreakTarget => &settings.break_target,
+                    GamepadBindingAction::QuickbarPrevious => &settings.quickbar_previous,
+                    GamepadBindingAction::QuickbarNext => &settings.quickbar_next,
+                };
+                ui.horizontal(|ui| {
+                    ui.label(action_label);
+                    let button_label = if awaiting_binding == Some(PendingBinding::Gamepad(action))
+                    {
+                        settings.press_button.clone()
+                    } else {
+                        app.settings.gamepad.binding(action).label().to_owned()
+                    };
+                    if ui.button(button_label).clicked() {
+                        awaiting_binding = Some(PendingBinding::Gamepad(action));
                     }
                 });
             }

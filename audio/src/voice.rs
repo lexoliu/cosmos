@@ -158,7 +158,10 @@ impl VoiceRouting {
             gain,
             medium_effect: MediumEffect {
                 gain,
-                low_pass_hz: min_optional_u16(sender_effect.low_pass_hz, listener_effect.low_pass_hz),
+                low_pass_hz: min_optional_u16(
+                    sender_effect.low_pass_hz,
+                    listener_effect.low_pass_hz,
+                ),
                 pitch_ratio: sender_effect.pitch_ratio * listener_effect.pitch_ratio,
             },
             delay_seconds: distance_sq.sqrt() as f32 / sound_speed,
@@ -284,7 +287,10 @@ mod tests {
             .delivery(sender, listener)
             .expect("underwater listener should still hear filtered voice");
 
-        assert_eq!(delivery.medium_effect.low_pass_hz, Some(UNDERWATER_LOW_PASS_HZ));
+        assert_eq!(
+            delivery.medium_effect.low_pass_hz,
+            Some(UNDERWATER_LOW_PASS_HZ)
+        );
         assert!(delivery.gain < 1.0);
         assert!(delivery.delay_seconds > 0.0);
     }

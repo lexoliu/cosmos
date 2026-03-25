@@ -30,8 +30,7 @@ use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
 use cosmos_industry::{
     AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState,
     MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
-    machine_power_demand_milliwatts,
-    power_satisfaction_milli, step_agriculture,
+    machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
 };
 use cosmos_net::{
     ChunkDataPacket, ClientPacket, PlayerId, PredictedInput, PredictedState, PredictionHistory,
@@ -41,15 +40,14 @@ use cosmos_planet::{
     GameWorld, PlanetDef, gather_event_for_material, insert_stack, place_voxel_for_player,
     remove_voxel_for_player, starter_inventory,
 };
+use cosmos_script::runtime::{
+    ContainerItemSample, MechanicalSample, MechanicalSampleKind, OrbitContextSample, ThrusterSample,
+};
 use cosmos_script::{
     CellOffset, ComputeChip, CreatureSensorSample, GlobalScriptBudget, ProcessorId,
     ProcessorInstance, SCRIPT_ACTION_RANGE, ScriptEffect, ScriptLanguage, ScriptModule,
     ScriptRuntime, ScriptSource, ScriptTickContext, ScriptTickResult, ScriptValidator,
     SignalSampleKey, sensor_distance_ahead,
-};
-use cosmos_script::runtime::{
-    ContainerItemSample, MechanicalSample, MechanicalSampleKind, OrbitContextSample,
-    ThrusterSample,
 };
 use cosmos_storage::{
     ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerRecord,
@@ -372,7 +370,10 @@ impl Server {
                     .filter_map(|packet| (packet.session == session).then_some(packet.packet))
                     .collect::<Vec<_>>(),
             ),
-            packet => ServerFrame::from_routed_packets(self.tick, self.handle_client_packet(session, packet)),
+            packet => ServerFrame::from_routed_packets(
+                self.tick,
+                self.handle_client_packet(session, packet),
+            ),
         }
     }
 
@@ -509,7 +510,11 @@ impl Server {
         }
     }
 
-    fn route_voice_packets(&mut self, session: SessionId, opus_data: Vec<u8>) -> Vec<SessionPacket> {
+    fn route_voice_packets(
+        &mut self,
+        session: SessionId,
+        opus_data: Vec<u8>,
+    ) -> Vec<SessionPacket> {
         let sender = self.player_for_session(session).clone();
         let sender_state = VoiceSenderState {
             sender_id: sender.player.0,
@@ -536,7 +541,12 @@ impl Server {
                     medium: self.voice_medium_at(listener.position),
                 },
             );
-            if self.config.voice_routing.delivery(sender_state, target).is_none() {
+            if self
+                .config
+                .voice_routing
+                .delivery(sender_state, target)
+                .is_none()
+            {
                 continue;
             }
             packets.push(SessionPacket {
@@ -1120,7 +1130,8 @@ impl Server {
             return AcousticMedium::Vacuum;
         }
 
-        let density = (f32::from(voxel.pressure) / STANDARD_ATMOSPHERE_PRESSURE_KPA).clamp(0.0, 1.0);
+        let density =
+            (f32::from(voxel.pressure) / STANDARD_ATMOSPHERE_PRESSURE_KPA).clamp(0.0, 1.0);
         if density < THIN_ATMOSPHERE_DENSITY_CUTOFF {
             AcousticMedium::ThinAtmosphere {
                 density,
@@ -1361,7 +1372,8 @@ impl Server {
                 .unwrap_or_else(|error| {
                     panic!("restore persisted script at {:?}: {error}", record.pos)
                 });
-            self.processor_radios.insert(record.pos, FxHashMap::default());
+            self.processor_radios
+                .insert(record.pos, FxHashMap::default());
             self.processor_disks.insert(
                 record.pos,
                 record
@@ -1398,7 +1410,9 @@ impl Server {
         let records = self
             .script_runtime
             .iter()
-            .map(|(_, processor)| self.script_record(processor, self.script_runtime.is_running(processor.id)))
+            .map(|(_, processor)| {
+                self.script_record(processor, self.script_runtime.is_running(processor.id))
+            })
             .collect::<Vec<_>>();
         self.storage
             .replace_scripts(&records)
@@ -1413,10 +1427,10 @@ impl Server {
             editor_buffer: processor.source.source_code.clone(),
             program: match processor.source.language {
                 ScriptLanguage::Python => {
-                    let source_text =
-                        String::from_utf8(processor.source.source_code.clone()).unwrap_or_else(
-                            |error| panic!("persisted python source must be utf8: {error}"),
-                        );
+                    let source_text = String::from_utf8(processor.source.source_code.clone())
+                        .unwrap_or_else(|error| {
+                            panic!("persisted python source must be utf8: {error}")
+                        });
                     ScriptProgram::Python(PythonSource { source_text })
                 }
                 ScriptLanguage::Wasm => ScriptProgram::Wasm(WasmComponent {
@@ -1759,7 +1773,10 @@ impl Server {
                                 offset,
                                 items
                                     .into_iter()
-                                    .map(|(material, count)| ContainerItemSample { material, count })
+                                    .map(|(material, count)| ContainerItemSample {
+                                        material,
+                                        count,
+                                    })
                                     .collect(),
                             );
                             container_capacities.insert(
@@ -1918,7 +1935,10 @@ impl Server {
                     let Some(queues) = self.processor_radios.get_mut(&output.pos) else {
                         return Err((
                             output.pos,
-                            format!("script radio consume missing processor queues at {:?}", output.pos),
+                            format!(
+                                "script radio consume missing processor queues at {:?}",
+                                output.pos
+                            ),
                         ));
                     };
                     let Some(queue) = queues.get_mut(&channel) else {
@@ -2101,12 +2121,12 @@ impl Server {
                         &self.crops,
                         target,
                     )
-                        .map_err(|error| {
-                            (
-                                output.pos,
-                                format!("script agri.harvest target {:?} failed: {}", target, error),
-                            )
-                        })?;
+                    .map_err(|error| {
+                        (
+                            output.pos,
+                            format!("script agri.harvest target {:?} failed: {}", target, error),
+                        )
+                    })?;
                 }
                 ScriptEffect::AgriculturePlant {
                     offset,
@@ -2132,7 +2152,10 @@ impl Server {
                     fertilize_crop(&mut self.agriculture, target).map_err(|error| {
                         (
                             output.pos,
-                            format!("script agri.fertilize target {:?} failed: {}", target, error),
+                            format!(
+                                "script agri.fertilize target {:?} failed: {}",
+                                target, error
+                            ),
                         )
                     })?;
                 }
@@ -2141,7 +2164,10 @@ impl Server {
                     set_motor_speed(&mut self.mechanical_blocks, target, rpm).map_err(|error| {
                         (
                             output.pos,
-                            format!("script motor.set_speed target {:?} failed: {}", target, error),
+                            format!(
+                                "script motor.set_speed target {:?} failed: {}",
+                                target, error
+                            ),
                         )
                     })?;
                 }
@@ -2872,7 +2898,10 @@ fn dispatch_targeted_packets(
     }
     let mut grouped: FxHashMap<SessionId, Vec<RoutedPacket<ServerPacket>>> = FxHashMap::default();
     for packet in packets {
-        grouped.entry(packet.session).or_default().push(packet.packet);
+        grouped
+            .entry(packet.session)
+            .or_default()
+            .push(packet.packet);
     }
     for (session, packets) in grouped {
         send_direct_packets(connections, session, tick, packets);
@@ -2932,15 +2961,15 @@ mod tests {
     use cosmos_core::item::ItemStack;
     use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
     use cosmos_core::voxel::Voxel;
-    use cosmos_physics::KeplerOrbit;
     use cosmos_industry::{
-        ChunkAgriData, CropState, LogisticsKind, LogisticsState, MechanicalKind,
-        MechanicalState, SoilState,
+        ChunkAgriData, CropState, LogisticsKind, LogisticsState, MechanicalKind, MechanicalState,
+        SoilState,
     };
     use cosmos_net::{
         ChunkDataPacket, ChunkSnapshotField, ClientEndpoint, ClientPacket, PacketKind,
         ProtocolError, ScriptId, ServerFrame, ServerPacket, SessionId, StreamChannel,
     };
+    use cosmos_physics::KeplerOrbit;
     use cosmos_script::runtime::{OrbitContextSample, ThrusterSample};
     use cosmos_script::{ProcessorId, SCRIPT_ACTION_RANGE, compile_wasm_component};
     use cosmos_storage::ScriptDiskPageRecord;
@@ -4854,8 +4883,7 @@ mod tests {
             z: spawn.z + 1,
         };
         let sender = "def tick():\n    radio.send(4, b'ping')\n";
-        let receiver =
-            "def tick():\n    data = radio.recv(4)\n    if data == b'ping':\n        display.print('ping')\n";
+        let receiver = "def tick():\n    data = radio.recv(4)\n    if data == b'ping':\n        display.print('ping')\n";
         let _ = server.handle_client_packet(
             SessionId(26),
             ClientPacket::ScriptSave {
@@ -4878,11 +4906,10 @@ mod tests {
                 }),
             },
         );
-        let _ = server.handle_client_packet(SessionId(26), ClientPacket::ScriptRun { pos: sender_pos });
-        let _ = server.handle_client_packet(
-            SessionId(26),
-            ClientPacket::ScriptRun { pos: receiver_pos },
-        );
+        let _ =
+            server.handle_client_packet(SessionId(26), ClientPacket::ScriptRun { pos: sender_pos });
+        let _ = server
+            .handle_client_packet(SessionId(26), ClientPacket::ScriptRun { pos: receiver_pos });
 
         let first_packets = server.tick_n(1);
         assert!(!first_packets.iter().any(|packet| {

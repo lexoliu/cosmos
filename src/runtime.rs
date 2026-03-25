@@ -221,24 +221,32 @@ impl ClientRuntime {
         );
         presenter.set_camera_angles(camera.yaw_radians, camera.pitch_radians);
         presenter.upload_scene_words(&gpu.device, &gpu.queue, self.render_bridge.payload_words());
-        let preset =
-            if self.render_bridge.uploaded_chunk_count() > 0 && self.render_bridge.uploaded_word_count() > 0 {
-                1
-            } else {
-                0
-            };
+        let preset = if self.render_bridge.uploaded_chunk_count() > 0
+            && self.render_bridge.uploaded_word_count() > 0
+        {
+            1
+        } else {
+            0
+        };
         let frame = presenter.render_to_rgb(&gpu.device, &gpu.queue, preset);
         let mut jpeg = Vec::new();
         let mut encoder = JpegEncoder::new(&mut jpeg);
         encoder
-            .encode(&frame.rgb, frame.width, frame.height, image::ColorType::Rgb8.into())
+            .encode(
+                &frame.rgb,
+                frame.width,
+                frame.height,
+                image::ColorType::Rgb8.into(),
+            )
             .expect("encode save thumbnail");
         Some(jpeg)
     }
 
     fn sync_save_thumbnail_texture(&mut self, ctx: &egui::Context) {
         let selected_thumbnail_path = match &self.app.screen {
-            AppScreen::StartMenu(menu) => menu.selected_save().map(|save| save::save_thumbnail_path(&save.save_dir)),
+            AppScreen::StartMenu(menu) => menu
+                .selected_save()
+                .map(|save| save::save_thumbnail_path(&save.save_dir)),
             AppScreen::Loading(_)
             | AppScreen::InGame(_)
             | AppScreen::Settings(_)
@@ -527,7 +535,11 @@ impl ClientRuntime {
 
         self.push_session_toasts();
         self.prune_toasts();
-        if let Some(thumbnail_ctx) = self.egui.as_ref().map(|egui_runtime| egui_runtime.ctx.clone()) {
+        if let Some(thumbnail_ctx) = self
+            .egui
+            .as_ref()
+            .map(|egui_runtime| egui_runtime.ctx.clone())
+        {
             self.sync_save_thumbnail_texture(&thumbnail_ctx);
         }
 

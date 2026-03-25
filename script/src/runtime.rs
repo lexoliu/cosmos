@@ -251,13 +251,8 @@ pub struct OrbitTransferSample {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BlockingRequestState {
-    RadioRecv {
-        channel: u8,
-    },
-    DiskRead {
-        addr: u64,
-        requested_tick: u64,
-    },
+    RadioRecv { channel: u8 },
+    DiskRead { addr: u64, requested_tick: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -501,7 +496,8 @@ impl HostBridgeState {
         if !harvestable {
             bail!("agri.harvest target {offset:?} is not harvestable");
         }
-        self.effects.push(ScriptEffect::AgricultureHarvest { offset });
+        self.effects
+            .push(ScriptEffect::AgricultureHarvest { offset });
         Ok(())
     }
 
@@ -545,7 +541,8 @@ impl HostBridgeState {
         if sample.kind != MechanicalSampleKind::Motor {
             bail!("motor.set_speed target {offset:?} is not a motor");
         }
-        self.effects.push(ScriptEffect::SetMotorSpeed { offset, rpm });
+        self.effects
+            .push(ScriptEffect::SetMotorSpeed { offset, rpm });
         Ok(())
     }
 
@@ -705,7 +702,12 @@ impl HostBridgeState {
         }
     }
 
-    fn container_list(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<Vec<ContainerItemSample>> {
+    fn container_list(
+        &self,
+        dx: i32,
+        dy: i32,
+        dz: i32,
+    ) -> anyhow::Result<Vec<ContainerItemSample>> {
         let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "container.list")?;
         self.container_items
             .get(&offset)
@@ -791,7 +793,13 @@ impl HostBridgeState {
             .ok_or_else(|| anyhow!("belt.speed missing sampled offset {offset:?}"))
     }
 
-    fn sorter_set_filter(&mut self, dx: i32, dy: i32, dz: i32, material: i32) -> anyhow::Result<()> {
+    fn sorter_set_filter(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        dz: i32,
+        material: i32,
+    ) -> anyhow::Result<()> {
         let offset = validated_offset(dx, dy, dz, SCRIPT_ACTION_RANGE, "sorter.set_filter")?;
         let material = validated_material_id(material, "sorter.set_filter")?;
         self.effects
@@ -1124,12 +1132,7 @@ impl processor_component::cosmos::processor::agriculture::Host for WasmStoreData
 
     fn plant(&mut self, dx: i16, dy: i16, dz: i16, seed: u16) -> wasmtime::Result<()> {
         self.host
-            .agriculture_plant(
-                i32::from(dx),
-                i32::from(dy),
-                i32::from(dz),
-                i32::from(seed),
-            )
+            .agriculture_plant(i32::from(dx), i32::from(dy), i32::from(dz), i32::from(seed))
             .map_err(|error| wasmtime::Error::msg(error.to_string()))
     }
 
@@ -1222,13 +1225,7 @@ impl processor_component::cosmos::processor::motor::Host for WasmStoreData {
 }
 
 impl processor_component::cosmos::processor::piston::Host for WasmStoreData {
-    fn set_target(
-        &mut self,
-        dx: i16,
-        dy: i16,
-        dz: i16,
-        position: f32,
-    ) -> wasmtime::Result<()> {
+    fn set_target(&mut self, dx: i16, dy: i16, dz: i16, position: f32) -> wasmtime::Result<()> {
         self.host
             .piston_set_target(i32::from(dx), i32::from(dy), i32::from(dz), position)
             .map_err(|error| wasmtime::Error::msg(error.to_string()))
@@ -1591,16 +1588,14 @@ impl RunningProcessor for PythonProcessorRuntime {
                     .pending_token
                     .clone()
                     .expect("blocking python tick missing pending token");
-                let result = self
-                    .interpreter
-                    .enter(|vm| {
-                        resume_or_start_blocking_tick(
-                            vm,
-                            &tick_function,
-                            &mut self.pending_generator,
-                            &pending_token,
-                        )
-                    });
+                let result = self.interpreter.enter(|vm| {
+                    resume_or_start_blocking_tick(
+                        vm,
+                        &tick_function,
+                        &mut self.pending_generator,
+                        &pending_token,
+                    )
+                });
                 self.watchdog.disarm();
                 match result {
                     Ok(PythonTickStep::Completed) => {
@@ -1644,8 +1639,7 @@ fn resume_or_start_blocking_tick(
         let generator = tick_function.call((), vm)?;
         let iter = PyIter::try_from_object(vm, generator).map_err(|_| {
             vm.new_type_error(
-                "tick with blocking host calls must return an iterator-backed generator"
-                    .to_owned(),
+                "tick with blocking host calls must return an iterator-backed generator".to_owned(),
             )
         })?;
         *pending_generator = Some(iter.into());
@@ -1658,9 +1652,9 @@ fn resume_or_start_blocking_tick(
     match step {
         PyIterReturn::Return(value) => {
             if value.as_raw() != pending_token.as_raw() {
-                return Err(vm.new_runtime_error(
-                    "blocking tick yielded an unexpected value".to_owned(),
-                ));
+                return Err(
+                    vm.new_runtime_error("blocking tick yielded an unexpected value".to_owned())
+                );
             }
             Ok(PythonTickStep::Pending)
         }
@@ -2046,7 +2040,11 @@ impl Fold<rustpython_parser::text_size::TextRange> for BlockingTickTransformer {
     type TargetU = rustpython_parser::text_size::TextRange;
     type UserContext = ();
 
-    fn will_map_user(&mut self, _user: &rustpython_parser::text_size::TextRange) -> Self::UserContext {}
+    fn will_map_user(
+        &mut self,
+        _user: &rustpython_parser::text_size::TextRange,
+    ) -> Self::UserContext {
+    }
 
     fn map_user(
         &mut self,
@@ -2249,7 +2247,9 @@ fn install_python_host_api(
                 "poll_radio_recv",
                 vm.new_function("poll_radio_recv", {
                     let host = Rc::clone(&host);
-                    move |request_id: u64, vm: &PythonVm| -> rustpython_vm::PyResult<(bool, PyObjectRef)> {
+                    move |request_id: u64,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<(bool, PyObjectRef)> {
                         let data = host
                             .borrow_mut()
                             .poll_blocking_request(request_id)
@@ -2274,7 +2274,9 @@ fn install_python_host_api(
                 "poll_disk_read",
                 vm.new_function("poll_disk_read", {
                     let host = Rc::clone(&host);
-                    move |request_id: u64, vm: &PythonVm| -> rustpython_vm::PyResult<(bool, PyObjectRef)> {
+                    move |request_id: u64,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<(bool, PyObjectRef)> {
                         let data = host
                             .borrow_mut()
                             .poll_blocking_request(request_id)
@@ -2693,9 +2695,18 @@ fn install_python_host_api(
                         python_map(
                             vm,
                             [
-                                ("semi_major_axis", vm.ctx.new_float(sample.orbit.semi_major_axis).into()),
-                                ("eccentricity", vm.ctx.new_float(sample.orbit.eccentricity).into()),
-                                ("inclination", vm.ctx.new_float(sample.orbit.inclination).into()),
+                                (
+                                    "semi_major_axis",
+                                    vm.ctx.new_float(sample.orbit.semi_major_axis).into(),
+                                ),
+                                (
+                                    "eccentricity",
+                                    vm.ctx.new_float(sample.orbit.eccentricity).into(),
+                                ),
+                                (
+                                    "inclination",
+                                    vm.ctx.new_float(sample.orbit.inclination).into(),
+                                ),
                                 (
                                     "longitude_ascending",
                                     vm.ctx.new_float(sample.orbit.longitude_ascending).into(),
@@ -3054,11 +3065,9 @@ fn install_python_host_api(
             .into(),
         )],
     )?;
-    let helper_source = transform_blocking_python_tick(
-        PYTHON_BLOCKING_HOST_SOURCE,
-        "<cosmos-blocking-host>",
-    )
-    .map_err(|error| vm.new_runtime_error(error.to_string()))?;
+    let helper_source =
+        transform_blocking_python_tick(PYTHON_BLOCKING_HOST_SOURCE, "<cosmos-blocking-host>")
+            .map_err(|error| vm.new_runtime_error(error.to_string()))?;
     let helper_code = compile_python_source(&helper_source, "<cosmos-blocking-host>")
         .map_err(|error| vm.new_runtime_error(error.to_string()))?;
     vm.run_code_obj(vm.ctx.new_code(helper_code), scope.clone())?;
@@ -5748,7 +5757,10 @@ mod tests {
             )]),
         );
         let ScriptTickResult::Pending(first_output) = &first_results[0] else {
-            panic!("python radio.recv should yield pending: {:?}", first_results[0]);
+            panic!(
+                "python radio.recv should yield pending: {:?}",
+                first_results[0]
+            );
         };
         assert!(first_output.effects.is_empty());
 
@@ -5816,7 +5828,10 @@ mod tests {
             )]),
         );
         let ScriptTickResult::Pending(first_output) = &first_results[0] else {
-            panic!("python disk.read should yield pending: {:?}", first_results[0]);
+            panic!(
+                "python disk.read should yield pending: {:?}",
+                first_results[0]
+            );
         };
         assert!(first_output.effects.is_empty());
 

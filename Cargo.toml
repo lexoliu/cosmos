@@ -78,6 +78,9 @@ fontdb = "0.23"
 puffin = "0.20"
 criterion = "0.8"
 proptest = "1"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+data-encoding = "2"
 [dependencies]
 cosmos-core = { path = "core" }
 cosmos-voxel = { path = "voxel" }
@@ -111,6 +114,9 @@ rustc-hash.workspace = true
 dirs.workspace = true
 time.workspace = true
 wat.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true
+data-encoding.workspace = true
 rfd = "0.15"
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }

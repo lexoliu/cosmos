@@ -6,6 +6,7 @@ pub mod coord;
 pub mod creature;
 pub mod crop;
 pub mod direction;
+pub mod identity;
 pub mod item;
 pub mod material;
 pub mod poi;

@@ -13,3 +13,5 @@ glam.workspace = true
 bytemuck.workspace = true
 encase.workspace = true
 rustc-hash.workspace = true
+ed25519-dalek.workspace = true
+data-encoding.workspace = true

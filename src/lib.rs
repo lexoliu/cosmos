@@ -1,6 +1,7 @@
 pub mod actors;
 pub mod game_mode;
 pub mod i18n;
+pub mod identity;
 pub mod ingame;
 pub mod interaction;
 pub mod loading;

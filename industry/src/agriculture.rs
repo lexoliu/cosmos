@@ -86,9 +86,9 @@ impl Display for AgricultureActionError {
 
 #[must_use]
 pub fn crop_for_seed_material(crops: &CropRegistry, seed_material: MaterialId) -> Option<CropId> {
-    crops.iter().find_map(|(crop_id, crop)| {
-        (crop.seed_material == seed_material).then_some(crop_id)
-    })
+    crops
+        .iter()
+        .find_map(|(crop_id, crop)| (crop.seed_material == seed_material).then_some(crop_id))
 }
 
 pub fn plant_crop(

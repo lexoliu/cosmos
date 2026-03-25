@@ -87,18 +87,15 @@ impl S64Builder {
                     LeafBuild::Mixed { materials } => {
                         let payload_offset = self.payload.len();
                         self.payload.extend(pack_materials(&materials));
-                        self.leaves.push(LeafDescriptor::Mixed {
-                            payload_offset,
-                        });
+                        self.leaves.push(LeafDescriptor::Mixed { payload_offset });
                     }
                 }
             }
         }
 
         self.buffer.clear();
-        self.buffer.reserve(
-            1 + self.branches.len() * 2 + self.leaves.len() + self.payload.len(),
-        );
+        self.buffer
+            .reserve(1 + self.branches.len() * 2 + self.leaves.len() + self.payload.len());
         self.buffer.push(pack_header(
             root_mask,
             self.branches.len(),
@@ -106,9 +103,8 @@ impl S64Builder {
         ));
         for branch in &self.branches {
             self.buffer.push(branch.mask);
-            self.buffer.push(
-                u64::try_from(branch.leaf_base).expect("branch leaf base overflowed u64"),
-            );
+            self.buffer
+                .push(u64::try_from(branch.leaf_base).expect("branch leaf base overflowed u64"));
         }
         for leaf in &self.leaves {
             self.buffer.push(match leaf {
@@ -143,8 +139,12 @@ enum LeafDescriptor {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LeafBuild {
-    Uniform { material: MaterialId },
-    Mixed { materials: [MaterialId; LEAF_VOLUME] },
+    Uniform {
+        material: MaterialId,
+    },
+    Mixed {
+        materials: [MaterialId; LEAF_VOLUME],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,12 +158,10 @@ struct S64Layout<'a> {
 impl<'a> S64Layout<'a> {
     fn parse(words: &'a [u64]) -> Self {
         let header = *words.first().expect("s64 data must contain a header");
-        let branch_count = unpack_header_field(
-            header,
-            HEADER_BRANCH_COUNT_SHIFT,
-            HEADER_BRANCH_COUNT_MASK,
-        );
-        let leaf_count = unpack_header_field(header, HEADER_LEAF_COUNT_SHIFT, HEADER_LEAF_COUNT_MASK);
+        let branch_count =
+            unpack_header_field(header, HEADER_BRANCH_COUNT_SHIFT, HEADER_BRANCH_COUNT_MASK);
+        let leaf_count =
+            unpack_header_field(header, HEADER_LEAF_COUNT_SHIFT, HEADER_LEAF_COUNT_MASK);
         let minimum_words = 1 + branch_count * 2 + leaf_count;
         assert!(
             words.len() >= minimum_words,
@@ -295,7 +293,10 @@ fn rank_bits(mask: u64, child_index: usize) -> usize {
 
 fn uniform_material(materials: &[MaterialId; LEAF_VOLUME]) -> Option<MaterialId> {
     let candidate = materials[0];
-    materials.iter().all(|&material| material == candidate).then_some(candidate)
+    materials
+        .iter()
+        .all(|&material| material == candidate)
+        .then_some(candidate)
 }
 
 fn pack_materials(materials: &[MaterialId; LEAF_VOLUME]) -> [u64; MIXED_LEAF_WORDS] {
@@ -312,8 +313,7 @@ fn pack_header(root_mask: u8, branch_count: usize, leaf_count: usize) -> u64 {
     u64::from(root_mask)
         | (u64::try_from(branch_count).expect("branch count overflowed u64")
             << HEADER_BRANCH_COUNT_SHIFT)
-        | (u64::try_from(leaf_count).expect("leaf count overflowed u64")
-            << HEADER_LEAF_COUNT_SHIFT)
+        | (u64::try_from(leaf_count).expect("leaf count overflowed u64") << HEADER_LEAF_COUNT_SHIFT)
 }
 
 fn unpack_header_field(header: u64, shift: u32, mask: u64) -> usize {
@@ -366,7 +366,8 @@ mod tests {
             for y in 0..4 {
                 for x in 0..4 {
                     let local = LocalPos::new(x, y, z);
-                    materials[local.to_index()] = u16::from(x) + u16::from(y) * 4 + u16::from(z) * 16 + 1;
+                    materials[local.to_index()] =
+                        u16::from(x) + u16::from(y) * 4 + u16::from(z) * 16 + 1;
                 }
             }
         }

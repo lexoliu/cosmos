@@ -152,7 +152,11 @@ pub fn rename_save_slot(save_dir: &Path, requested_name: &str) -> anyhow::Result
     rename_save_slot_in(&root, save_dir, requested_name)
 }
 
-fn rename_save_slot_in(root: &Path, save_dir: &Path, requested_name: &str) -> anyhow::Result<PathBuf> {
+fn rename_save_slot_in(
+    root: &Path,
+    save_dir: &Path,
+    requested_name: &str,
+) -> anyhow::Result<PathBuf> {
     let current = save_dir
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
@@ -180,7 +184,8 @@ pub fn delete_save_slot(save_dir: &Path) -> anyhow::Result<()> {
 }
 
 fn delete_save_slot_in(save_dir: &Path) -> anyhow::Result<()> {
-    std::fs::remove_dir_all(save_dir).with_context(|| format!("delete save slot {}", save_dir.display()))
+    std::fs::remove_dir_all(save_dir)
+        .with_context(|| format!("delete save slot {}", save_dir.display()))
 }
 
 #[must_use]
@@ -476,7 +481,8 @@ fn import_save_slot_into(root: &Path, archive_path: &Path) -> anyhow::Result<Pat
             entry.name()
         );
         let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes)
+        entry
+            .read_to_end(&mut bytes)
             .with_context(|| format!("read archive entry {}", entry.name()))?;
         match entry.name() {
             SAVE_META_FILE_NAME => {
@@ -589,15 +595,15 @@ mod tests {
     use cosmos_script::compile_wasm_component;
     use std::fs::File;
     use std::io::Write;
+    use tempfile::tempdir;
     use zip::ZipWriter;
     use zip::write::FileOptions;
-    use tempfile::tempdir;
 
     use super::{
         DEFAULT_SAVE_NAME, create_save_slot_in, delete_save_slot_in, export_save_slot,
         import_save_slot_into, list_save_slots_in, load_save_meta, load_singleplayer_snapshot,
-        rename_save_slot_in, save_meta_path, save_singleplayer_session, save_thumbnail_jpeg,
-        save_thumbnail_path, save_save_meta, world_database_path,
+        rename_save_slot_in, save_meta_path, save_save_meta, save_singleplayer_session,
+        save_thumbnail_jpeg, save_thumbnail_path, world_database_path,
     };
     use crate::game_mode::GameMode;
     use crate::ingame::InGameSession;
@@ -1254,7 +1260,8 @@ mod tests {
         };
         save_save_meta(&save_dir, &meta).expect("write meta");
         std::fs::write(world_database_path(&save_dir), b"world-bytes").expect("write world");
-        std::fs::write(save_thumbnail_path(&save_dir), b"thumbnail-bytes").expect("write thumbnail");
+        std::fs::write(save_thumbnail_path(&save_dir), b"thumbnail-bytes")
+            .expect("write thumbnail");
 
         let archive_path = dir.path().join("alpha-save.zip");
         export_save_slot(&save_dir, &archive_path).expect("export save");
@@ -1297,7 +1304,10 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let save_dir = create_save_slot_in(dir.path(), "Alpha Save", 17, GameMode::Creative)
             .expect("create save slot");
-        assert_eq!(save_dir.file_name().and_then(std::ffi::OsStr::to_str), Some("alpha-save"));
+        assert_eq!(
+            save_dir.file_name().and_then(std::ffi::OsStr::to_str),
+            Some("alpha-save")
+        );
 
         let meta = load_save_meta(&save_dir)
             .expect("load created meta")
@@ -1310,7 +1320,10 @@ mod tests {
         save_thumbnail_jpeg(&save_dir, b"jpeg").expect("write thumbnail");
         let renamed_dir =
             rename_save_slot_in(dir.path(), &save_dir, "Beta Save").expect("rename save slot");
-        assert_eq!(renamed_dir.file_name().and_then(std::ffi::OsStr::to_str), Some("beta-save"));
+        assert_eq!(
+            renamed_dir.file_name().and_then(std::ffi::OsStr::to_str),
+            Some("beta-save")
+        );
         assert_eq!(
             load_save_meta(&renamed_dir)
                 .expect("load renamed meta")

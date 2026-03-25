@@ -88,10 +88,19 @@ pub enum SorterRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub enum MachineRequest {
-    Status { offset: CellOffset },
-    Recipe { offset: CellOffset },
-    Progress { offset: CellOffset },
-    SetRecipe { offset: CellOffset, recipe_name: String },
+    Status {
+        offset: CellOffset,
+    },
+    Recipe {
+        offset: CellOffset,
+    },
+    Progress {
+        offset: CellOffset,
+    },
+    SetRecipe {
+        offset: CellOffset,
+        recipe_name: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]

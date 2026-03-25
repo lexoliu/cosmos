@@ -7,8 +7,8 @@ const PROCESSOR_WIT_PATH: &str = "processor.wit";
 const PROCESSOR_WIT_SOURCE: &str = include_str!("../wit/processor.wit");
 
 pub fn compile_wasm_component(source: &str) -> anyhow::Result<Vec<u8>> {
-    let mut core_module = wat::parse_str(source)
-        .map_err(|error| anyhow!("compile wasm text module: {error}"))?;
+    let mut core_module =
+        wat::parse_str(source).map_err(|error| anyhow!("compile wasm text module: {error}"))?;
     let (resolve, world) = processor_world()?;
     embed_component_metadata(&mut core_module, &resolve, world, StringEncoding::UTF8)
         .context("embed processor WIT metadata into core wasm")?;

@@ -28,9 +28,5 @@ pub fn machine_power_demand_milliwatts(machine: Option<&MachineDef>) -> i32 {
 
 #[must_use]
 pub const fn power_satisfaction_milli(powered: bool) -> u16 {
-    if powered {
-        1000
-    } else {
-        0
-    }
+    if powered { 1000 } else { 0 }
 }

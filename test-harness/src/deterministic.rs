@@ -116,7 +116,11 @@ impl<I> DeterministicReplay<I> {
         let mut world = self.initial_world.to_world();
         for (tick, input) in &self.inputs {
             apply_input(&mut world, *tick, input);
-            if let Some(expected) = self.expected_checksums.iter().find(|item| item.tick == *tick) {
+            if let Some(expected) = self
+                .expected_checksums
+                .iter()
+                .find(|item| item.tick == *tick)
+            {
                 let actual = WorldSnapshot::from_world(&world).stable_hash();
                 assert_eq!(
                     actual, expected.hash,
@@ -142,7 +146,10 @@ mod tests {
         let world = TestWorldBuilder::sealed_box(4, [1, 2]).build();
         let restored = WorldSnapshot::from_world(&world).to_world();
 
-        assert_eq!(WorldSnapshot::from_world(&world), WorldSnapshot::from_world(&restored));
+        assert_eq!(
+            WorldSnapshot::from_world(&world),
+            WorldSnapshot::from_world(&restored)
+        );
     }
 
     #[test]

@@ -105,10 +105,7 @@ mod tests {
                 WorldPos { x: 2, y: 2, z: 2 },
                 5,
             )
-            .carve_box(
-                WorldPos { x: 1, y: 1, z: 1 },
-                WorldPos { x: 1, y: 1, z: 1 },
-            )
+            .carve_box(WorldPos { x: 1, y: 1, z: 1 }, WorldPos { x: 1, y: 1, z: 1 })
             .build();
 
         assert_eq!(world.get_voxel(WorldPos { x: 0, y: 0, z: 0 }).material, 5);

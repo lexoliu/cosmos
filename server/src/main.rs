@@ -58,9 +58,9 @@ use cosmos_script::{
     SignalSampleKey, sensor_distance_ahead,
 };
 use cosmos_storage::{
-    ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerRecord,
-    PlayerStatsRecord, ScriptDiskPageRecord, ScriptRecord, StorageDatabase, chunk_coord_key,
-    world_pos_key,
+    ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerBodyPartRecord,
+    PlayerBodyRecord, PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord, ScriptRecord,
+    StorageDatabase, chunk_coord_key, world_pos_key,
 };
 use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
@@ -2287,6 +2287,7 @@ impl Server {
                         body_temperature: 100,
                         radiation: 0,
                     },
+                    body: PlayerBodyRecord::uniform(PlayerBodyPartRecord::new(100, 0)),
                     achievements: cosmos_storage::PlayerAchievementRecord { unlocked, progress },
                 },
             )

@@ -668,6 +668,10 @@ mod tests {
 
         assert_eq!(snapshot.player.position, session.player_position());
         assert_eq!(snapshot.player.inventory, *session.inventory());
+        assert_eq!(
+            snapshot.player.body.head.health,
+            session.player_body_parts().head.health
+        );
         assert_eq!(snapshot.player.achievements.unlocked.len(), 0);
         assert!(!snapshot.chunks.is_empty());
         assert_eq!(snapshot.chat.len(), 1);
@@ -699,6 +703,7 @@ mod tests {
 
         assert_eq!(restored.player_position(), session.player_position());
         assert_eq!(restored.inventory(), session.inventory());
+        assert_eq!(restored.player_body_parts(), session.player_body_parts());
         assert_eq!(restored.progress(), session.progress());
         assert_eq!(restored.chat().history(), session.chat().history());
         assert_eq!(restored.creature_count(), session.creature_count());

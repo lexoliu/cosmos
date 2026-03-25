@@ -686,6 +686,9 @@ mod tests {
                 body_temperature: 63,
                 radiation: 9,
             },
+            body: crate::record::PlayerBodyRecord::uniform(
+                crate::record::PlayerBodyPartRecord::new(100, 0),
+            ),
             achievements: PlayerAchievementRecord {
                 unlocked: vec![cosmos_core::achievement::AchievementId::new("lumberjack")],
                 progress: vec![(

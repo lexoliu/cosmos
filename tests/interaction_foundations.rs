@@ -1,11 +1,12 @@
+use cosmos::actors::{BodyPartState, PlayerBodyParts};
 use cosmos::camera::CameraState;
 use cosmos::game_mode::GameMode;
 use cosmos::i18n::{Language, Localizer};
 use cosmos::ingame::{InGameSession, SurvivalMeter, SurvivalStats};
 use cosmos::interaction::{
-    AchievementMenuViewModel, Blueprint, BlueprintVoxel, BuildBrush, ChatCommand, ChatState,
-    DebugOverlayViewModel, MirrorPlane, SurvivalHudViewModel, WarningOverlayKind,
-    WarningOverlayViewModel,
+    AchievementMenuViewModel, Blueprint, BlueprintVoxel, BodySilhouetteViewModel, BuildBrush,
+    ChatCommand, ChatState, DebugOverlayViewModel, MirrorPlane, SurvivalHudViewModel,
+    WarningOverlayKind, WarningOverlayViewModel,
 };
 use cosmos::settings::GameplaySettings;
 use cosmos_compiled_assets as compiled_assets;
@@ -100,6 +101,8 @@ fn hud_view_model_respects_gameplay_settings() {
     assert!(visible.coordinates.is_some());
     assert_eq!(visible.compass.cardinal, "N");
     assert_eq!(visible.compass.markers.len(), 1);
+    assert_eq!(visible.body_silhouette.head.label, "Head");
+    assert_eq!(visible.body_silhouette.torso.health_value, 100);
     assert!(visible.warning_overlay.entries.is_empty());
 
     let hidden = SurvivalHudViewModel::from_session(
@@ -191,6 +194,44 @@ fn warning_overlay_detects_overheating() {
             && entry.label == "Overheating"
             && entry.strength_percent > 0
     }));
+}
+
+#[test]
+fn body_silhouette_reports_part_health() {
+    let localizer = Localizer::load(Language::English);
+    let silhouette = BodySilhouetteViewModel::from_parts(
+        PlayerBodyParts {
+            head: BodyPartState {
+                health: 82,
+                material: 1,
+            },
+            torso: BodyPartState {
+                health: 91,
+                material: 2,
+            },
+            left_arm: BodyPartState {
+                health: 54,
+                material: 3,
+            },
+            right_arm: BodyPartState {
+                health: 45,
+                material: 4,
+            },
+            left_leg: BodyPartState {
+                health: 33,
+                material: 5,
+            },
+            right_leg: BodyPartState {
+                health: 0,
+                material: 6,
+            },
+        },
+        &localizer.strings().hud,
+    );
+
+    assert_eq!(silhouette.head.label, "Head");
+    assert_eq!(silhouette.left_arm.health_value, 54);
+    assert_eq!(silhouette.right_leg.health_value, 0);
 }
 
 fn session_for_hud() -> InGameSession {

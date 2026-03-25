@@ -1095,6 +1095,49 @@ fn warning_overlay_color(kind: WarningOverlayKind, alpha: u8) -> Color32 {
     }
 }
 
+fn draw_body_silhouette(
+    ctx: &egui::Context,
+    body: &crate::interaction::BodySilhouetteViewModel,
+    chat_open: bool,
+) {
+    let bottom_offset = if chat_open { -240.0 } else { -132.0 };
+    egui::Area::new("body_silhouette".into())
+        .anchor(Align2::LEFT_BOTTOM, [16.0, bottom_offset])
+        .show(ctx, |ui| {
+            egui::Frame::window(ui.style()).show(ui, |ui| {
+                ui.vertical(|ui| {
+                    draw_body_part_label(ui, &body.head);
+                    ui.horizontal(|ui| {
+                        draw_body_part_label(ui, &body.left_arm);
+                        draw_body_part_label(ui, &body.torso);
+                        draw_body_part_label(ui, &body.right_arm);
+                    });
+                    ui.horizontal(|ui| {
+                        draw_body_part_label(ui, &body.left_leg);
+                        ui.add_space(48.0);
+                        draw_body_part_label(ui, &body.right_leg);
+                    });
+                });
+            });
+        });
+}
+
+fn draw_body_part_label(ui: &mut egui::Ui, part: &crate::interaction::BodyPartViewModel) {
+    ui.colored_label(
+        body_part_color(part.health_value),
+        RichText::new(format!("{} {}", part.label, part.health_value)).strong(),
+    );
+}
+
+fn body_part_color(health_value: u16) -> Color32 {
+    match health_value {
+        76..=u16::MAX => Color32::from_rgb(110, 220, 140),
+        41..=75 => Color32::from_rgb(255, 214, 102),
+        1..=40 => Color32::from_rgb(255, 110, 110),
+        0 => Color32::from_rgb(70, 70, 70),
+    }
+}
+
 fn draw_screen_ui(
     ctx: &egui::Context,
     app: &mut CosmosApp,
@@ -1150,6 +1193,7 @@ fn draw_screen_ui(
             let achievements =
                 AchievementMenuViewModel::from_progress(session.achievements(), session.progress());
             draw_warning_overlay(ctx, &hud.warning_overlay, frame_index);
+            draw_body_silhouette(ctx, &hud.body_silhouette, session.chat().is_open());
 
             egui::Area::new("crosshair".into())
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])

@@ -121,12 +121,50 @@ pub struct PlayerStatsRecord {
     pub radiation: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+pub struct PlayerBodyPartRecord {
+    pub health: u16,
+    pub material: MaterialId,
+}
+
+impl PlayerBodyPartRecord {
+    #[must_use]
+    pub const fn new(health: u16, material: MaterialId) -> Self {
+        Self { health, material }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+pub struct PlayerBodyRecord {
+    pub head: PlayerBodyPartRecord,
+    pub torso: PlayerBodyPartRecord,
+    pub left_arm: PlayerBodyPartRecord,
+    pub right_arm: PlayerBodyPartRecord,
+    pub left_leg: PlayerBodyPartRecord,
+    pub right_leg: PlayerBodyPartRecord,
+}
+
+impl PlayerBodyRecord {
+    #[must_use]
+    pub const fn uniform(part: PlayerBodyPartRecord) -> Self {
+        Self {
+            head: part,
+            torso: part,
+            left_arm: part,
+            right_arm: part,
+            left_leg: part,
+            right_leg: part,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct PlayerRecord {
     pub position: WorldPos,
     pub inventory: Inventory,
     pub selected_slot: usize,
     pub stats: PlayerStatsRecord,
+    pub body: PlayerBodyRecord,
     pub achievements: PlayerAchievementRecord,
 }
 
@@ -144,8 +182,9 @@ mod tests {
 
     use super::{
         CHUNK_KEY_LEN, ChatRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord,
-        PlayerAchievementRecord, PlayerRecord, PlayerStatsRecord, ScriptKey, ScriptRecord,
-        WORLD_POS_KEY_LEN, chunk_coord_key, world_pos_from_key, world_pos_key,
+        PlayerAchievementRecord, PlayerBodyPartRecord, PlayerBodyRecord, PlayerRecord,
+        PlayerStatsRecord, ScriptKey, ScriptRecord, WORLD_POS_KEY_LEN, chunk_coord_key,
+        world_pos_from_key, world_pos_key,
     };
 
     fn make_python_script_record(source: &str) -> ScriptRecord {
@@ -252,6 +291,32 @@ mod tests {
                 oxygen: 90,
                 body_temperature: 76,
                 radiation: 4,
+            },
+            body: PlayerBodyRecord {
+                head: PlayerBodyPartRecord {
+                    health: 95,
+                    material: 1,
+                },
+                torso: PlayerBodyPartRecord {
+                    health: 88,
+                    material: 2,
+                },
+                left_arm: PlayerBodyPartRecord {
+                    health: 70,
+                    material: 3,
+                },
+                right_arm: PlayerBodyPartRecord {
+                    health: 67,
+                    material: 4,
+                },
+                left_leg: PlayerBodyPartRecord {
+                    health: 92,
+                    material: 5,
+                },
+                right_leg: PlayerBodyPartRecord {
+                    health: 84,
+                    material: 6,
+                },
             },
             achievements: PlayerAchievementRecord {
                 unlocked: vec![cosmos_core::achievement::AchievementId::new("lumberjack")],

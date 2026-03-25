@@ -7,6 +7,7 @@ use cosmos_core::coord::{LocalPos, WorldPos};
 use cosmos_core::direction::Direction;
 use cosmos_core::voxel::MaterialId;
 
+use crate::actors::PlayerBodyParts;
 use crate::camera::CameraState;
 use crate::i18n::{HudStrings, Localizer};
 use crate::ingame::{
@@ -433,8 +434,25 @@ pub struct WarningOverlayViewModel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyPartViewModel {
+    pub label: String,
+    pub health_value: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodySilhouetteViewModel {
+    pub head: BodyPartViewModel,
+    pub torso: BodyPartViewModel,
+    pub left_arm: BodyPartViewModel,
+    pub right_arm: BodyPartViewModel,
+    pub left_leg: BodyPartViewModel,
+    pub right_leg: BodyPartViewModel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurvivalHudViewModel {
     pub compass: CompassViewModel,
+    pub body_silhouette: BodySilhouetteViewModel,
     pub health_label: String,
     pub health_value: u16,
     pub hunger_label: String,
@@ -607,6 +625,20 @@ impl WarningOverlayViewModel {
     }
 }
 
+impl BodySilhouetteViewModel {
+    #[must_use]
+    pub fn from_parts(parts: PlayerBodyParts, strings: &HudStrings) -> Self {
+        Self {
+            head: body_part_view_model(parts.head.health, &strings.head),
+            torso: body_part_view_model(parts.torso.health, &strings.torso),
+            left_arm: body_part_view_model(parts.left_arm.health, &strings.left_arm),
+            right_arm: body_part_view_model(parts.right_arm.health, &strings.right_arm),
+            left_leg: body_part_view_model(parts.left_leg.health, &strings.left_leg),
+            right_leg: body_part_view_model(parts.right_leg.health, &strings.right_leg),
+        }
+    }
+}
+
 impl SurvivalHudViewModel {
     #[must_use]
     pub fn from_session(
@@ -654,6 +686,7 @@ impl SurvivalHudViewModel {
             .then(|| format_coordinates(session.player_position()));
         Self {
             compass: CompassViewModel::from_session(session, camera, hud),
+            body_silhouette: BodySilhouetteViewModel::from_parts(session.player_body_parts(), hud),
             health_label: hud.health.clone(),
             health_value: health.value(),
             hunger_label: hud.hunger.clone(),
@@ -711,6 +744,13 @@ fn push_warning(
         label,
         strength_percent,
     });
+}
+
+fn body_part_view_model(health_value: u16, label: &str) -> BodyPartViewModel {
+    BodyPartViewModel {
+        label: label.to_owned(),
+        health_value,
+    }
 }
 
 fn remaining_meter_strength(value: u16, threshold: u16) -> u8 {

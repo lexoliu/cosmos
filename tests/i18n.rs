@@ -29,6 +29,10 @@ fn language_bundles_load() {
     assert_eq!(ja.strings().hud.warning_freezing, "低体温");
     assert_eq!(zh.strings().hud.warning_low_oxygen, "氧气不足");
     assert_eq!(ko.strings().hud.warning_radiation, "방사선 경보");
+    assert_eq!(en.strings().hud.head, "Head");
+    assert_eq!(ja.strings().hud.torso, "胴体");
+    assert_eq!(zh.strings().hud.left_arm, "左臂");
+    assert_eq!(ko.strings().hud.right_leg, "오른다리");
     assert_eq!(zh.strings().settings.simplified_chinese, "简体中文");
     assert_eq!(ko.strings().settings.korean, "한국어");
     assert_eq!(en.strings().loading.title, "Launching Cosmos");

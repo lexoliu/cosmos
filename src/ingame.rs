@@ -39,14 +39,15 @@ use cosmos_script::{
 };
 use cosmos_storage::{
     ChatRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerAchievementRecord,
-    PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord, ScriptRecord,
+    PlayerBodyPartRecord, PlayerBodyRecord, PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord,
+    ScriptRecord,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::actors::{
-    ActorId, CreatureActorState, MachineActorState, PlayerActorState, RobotActorState, RobotMode,
-    step_actor_towards,
+    ActorId, BodyPartState, CreatureActorState, MachineActorState, PlayerActorState,
+    PlayerBodyParts, RobotActorState, RobotMode, step_actor_towards,
 };
 use crate::game_mode::GameMode;
 use crate::interaction::{
@@ -443,6 +444,11 @@ impl InGameSession {
     }
 
     #[must_use]
+    pub fn player_body_parts(&self) -> crate::actors::PlayerBodyParts {
+        self.player.body
+    }
+
+    #[must_use]
     pub fn snapshot_player_record(&self) -> PlayerRecord {
         let (unlocked, progress) = self.progress.snapshot();
         PlayerRecord {
@@ -456,6 +462,7 @@ impl InGameSession {
                 body_temperature: self.stats.body_temperature.value(),
                 radiation: self.stats.radiation.value(),
             },
+            body: player_body_record(self.player.body),
             achievements: PlayerAchievementRecord { unlocked, progress },
         }
     }
@@ -481,6 +488,7 @@ impl InGameSession {
             body_temperature: SurvivalMeter::new(record.stats.body_temperature),
             radiation: SurvivalMeter::new(record.stats.radiation),
         };
+        self.player.body = restore_player_body(record.body);
         self.progress = PlayerAchievements::from_snapshot(
             record.achievements.unlocked,
             record.achievements.progress,
@@ -2954,12 +2962,11 @@ impl InGameSession {
     }
 
     fn apply_player_damage(&mut self, damage: f32) {
-        let next = self
-            .stats
-            .health
-            .value()
-            .saturating_sub(damage.round().clamp(1.0, 100.0) as u16);
+        let damage_points = damage.round().clamp(1.0, 100.0) as u16;
+        let next = self.stats.health.value().saturating_sub(damage_points);
         self.stats.health = SurvivalMeter::new(next);
+        let target = damage_body_part(&mut self.player.body, usize::from(next % 6));
+        target.health = target.health.saturating_sub(damage_points);
     }
 
     fn execute_creature_action(
@@ -3378,6 +3385,54 @@ fn restore_need(value: u16) -> f32 {
     f32::from(value) / NEED_SCALE
 }
 
+fn player_body_record(body: PlayerBodyParts) -> PlayerBodyRecord {
+    PlayerBodyRecord {
+        head: player_body_part_record(body.head),
+        torso: player_body_part_record(body.torso),
+        left_arm: player_body_part_record(body.left_arm),
+        right_arm: player_body_part_record(body.right_arm),
+        left_leg: player_body_part_record(body.left_leg),
+        right_leg: player_body_part_record(body.right_leg),
+    }
+}
+
+fn player_body_part_record(part: BodyPartState) -> PlayerBodyPartRecord {
+    PlayerBodyPartRecord {
+        health: part.health,
+        material: part.material,
+    }
+}
+
+fn restore_player_body(body: PlayerBodyRecord) -> PlayerBodyParts {
+    PlayerBodyParts {
+        head: restore_player_body_part(body.head),
+        torso: restore_player_body_part(body.torso),
+        left_arm: restore_player_body_part(body.left_arm),
+        right_arm: restore_player_body_part(body.right_arm),
+        left_leg: restore_player_body_part(body.left_leg),
+        right_leg: restore_player_body_part(body.right_leg),
+    }
+}
+
+fn restore_player_body_part(part: PlayerBodyPartRecord) -> BodyPartState {
+    BodyPartState {
+        health: part.health,
+        material: part.material,
+    }
+}
+
+fn damage_body_part(body: &mut PlayerBodyParts, selector: usize) -> &mut BodyPartState {
+    match selector {
+        0 => &mut body.head,
+        1 => &mut body.torso,
+        2 => &mut body.left_arm,
+        3 => &mut body.right_arm,
+        4 => &mut body.left_leg,
+        5 => &mut body.right_leg,
+        unexpected => panic!("body part selector out of range: {unexpected}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::actors::ActorId;
@@ -3785,6 +3840,33 @@ mod tests {
         assert_eq!(stats.oxygen.value(), DEFAULT_SURVIVAL_VALUE);
         assert_eq!(stats.body_temperature.value(), DEFAULT_SURVIVAL_VALUE);
         assert_eq!(stats.radiation.value(), 0);
+        let body = session.player_body_parts();
+        assert_eq!(body.head.health, DEFAULT_SURVIVAL_VALUE);
+        assert_eq!(body.torso.health, DEFAULT_SURVIVAL_VALUE);
+    }
+
+    #[test]
+    fn applying_player_damage_marks_a_body_part() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+
+        session.apply_player_damage(7.0);
+
+        assert_eq!(session.stats().health.value(), 93);
+        let body = session.player_body_parts();
+        assert!(body.right_arm.health < DEFAULT_SURVIVAL_VALUE);
     }
 
     #[test]

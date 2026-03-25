@@ -138,7 +138,7 @@ struct ServerFileServerConfig {
     tick_rate: u32,
     view_distance: u32,
     pvp: bool,
-    game_mode: String,
+    game_mode: ServerPlayerMode,
 }
 
 impl Default for ServerFileServerConfig {
@@ -149,7 +149,7 @@ impl Default for ServerFileServerConfig {
             tick_rate: 20,
             view_distance: 8,
             pvp: true,
-            game_mode: "survival".to_owned(),
+            game_mode: ServerPlayerMode::Survival,
         }
     }
 }
@@ -210,6 +210,7 @@ pub struct ServerConfig {
     prewarm_radius: i32,
     script_budget: GlobalScriptBudget,
     voice_routing: VoiceRouting,
+    default_player_mode: ServerPlayerMode,
     access: ServerAccessConfig,
     world: ServerWorldConfig,
 }
@@ -225,6 +226,7 @@ impl ServerConfig {
                 fuel_ceiling_per_tick: 1_000_000,
             },
             voice_routing: VoiceRouting::default(),
+            default_player_mode: ServerPlayerMode::Survival,
             access: ServerAccessConfig::default(),
             world: ServerWorldConfig::default(),
         }
@@ -234,6 +236,7 @@ impl ServerConfig {
         let prewarm_radius = i32::try_from(file_config.server.view_distance)
             .expect("server view distance overflowed i32");
         let mut config = Self::new(prewarm_radius);
+        config.default_player_mode = file_config.server.game_mode;
         config.access = file_config.access.clone();
         config.world = file_config.world.clone();
         config
@@ -253,6 +256,7 @@ struct PlayerState {
     session: SessionId,
     identity_code: IdentityCode,
     display_name: String,
+    mode: ServerPlayerMode,
     position: WorldPos,
     connected: bool,
     inventory: Inventory,
@@ -312,6 +316,16 @@ enum AdminCommand {
         item_name: String,
         count: u16,
     },
+    GameMode {
+        player_name: String,
+        mode: ServerPlayerMode,
+    },
+    Time {
+        ticks: u64,
+    },
+    Weather {
+        weather: ServerWeatherKind,
+    },
     Backup,
     WhitelistAdd {
         identity_code: IdentityCode,
@@ -364,6 +378,86 @@ pub enum ServerRuntimeError {
     Protocol(#[from] cosmos_net::ProtocolError),
     #[error("server event channel closed")]
     ChannelClosed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ServerPlayerMode {
+    Survival,
+    Creative,
+    Educational,
+    Adventure,
+}
+
+impl Default for ServerPlayerMode {
+    fn default() -> Self {
+        Self::Survival
+    }
+}
+
+impl ServerPlayerMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Survival => "survival",
+            Self::Creative => "creative",
+            Self::Educational => "educational",
+            Self::Adventure => "adventure",
+        }
+    }
+}
+
+impl FromStr for ServerPlayerMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "survival" => Ok(Self::Survival),
+            "creative" => Ok(Self::Creative),
+            "educational" => Ok(Self::Educational),
+            "adventure" => Ok(Self::Adventure),
+            _ => Err(format!("unknown game mode {value}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ServerWeatherKind {
+    Clear,
+    Rain,
+    Storm,
+    Snow,
+}
+
+impl Default for ServerWeatherKind {
+    fn default() -> Self {
+        Self::Clear
+    }
+}
+
+impl ServerWeatherKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clear => "clear",
+            Self::Rain => "rain",
+            Self::Storm => "storm",
+            Self::Snow => "snow",
+        }
+    }
+}
+
+impl FromStr for ServerWeatherKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "clear" => Ok(Self::Clear),
+            "rain" => Ok(Self::Rain),
+            "storm" => Ok(Self::Storm),
+            "snow" => Ok(Self::Snow),
+            _ => Err(format!("unknown weather type {value}")),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -438,6 +532,19 @@ impl AdminCommand {
                 count: parts[3]
                     .parse()
                     .map_err(|_| "invalid /give count".to_owned())?,
+            }),
+            "gamemode" => Ok(Self::GameMode {
+                player_name: parse_exact_args(&parts, 3, "/gamemode <player> <mode>")?[1]
+                    .to_owned(),
+                mode: ServerPlayerMode::from_str(parts[2])?,
+            }),
+            "time" => Ok(Self::Time {
+                ticks: parse_single_arg(&parts, "/time <ticks>")?
+                    .parse()
+                    .map_err(|_| "invalid /time ticks".to_owned())?,
+            }),
+            "weather" => Ok(Self::Weather {
+                weather: ServerWeatherKind::from_str(parse_single_arg(&parts, "/weather <type>")?)?,
             }),
             "backup" => {
                 parse_exact_args(&parts, 1, "/backup")?;
@@ -514,6 +621,7 @@ impl WorldActor for ServerRobotState {
 pub struct Server {
     config: ServerConfig,
     tick: Tick,
+    weather: ServerWeatherKind,
     storage_path: PathBuf,
     config_path: PathBuf,
     file_config: ServerFileConfig,
@@ -581,6 +689,7 @@ impl Server {
         let mut server = Self {
             config: ServerConfig::from_file(&file_config),
             tick: Tick(0),
+            weather: ServerWeatherKind::Clear,
             storage_path: storage.path().to_path_buf(),
             config_path,
             file_config,
@@ -630,6 +739,7 @@ impl Server {
         server.config = config;
         server.file_config.access = server.config.access.clone();
         server.file_config.world = server.config.world.clone();
+        server.file_config.server.game_mode = server.config.default_player_mode;
         server.file_config.server.view_distance =
             u32::try_from(server.config.prewarm_radius).expect("prewarm radius overflowed u32");
         server.world = GameWorld::new(
@@ -757,6 +867,7 @@ impl Server {
             session,
             identity_code,
             display_name,
+            mode: self.config.default_player_mode,
             position,
             connected: true,
             inventory,
@@ -1276,6 +1387,11 @@ impl Server {
                 item_name,
                 count,
             } => self.command_give(&player_name, &item_name, count),
+            AdminCommand::GameMode { player_name, mode } => {
+                self.command_game_mode(&player_name, mode)
+            }
+            AdminCommand::Time { ticks } => self.command_time(ticks),
+            AdminCommand::Weather { weather } => self.command_weather(weather),
             AdminCommand::Backup => self.command_backup(),
             AdminCommand::WhitelistAdd { identity_code } => {
                 self.command_whitelist_add(identity_code)
@@ -1418,6 +1534,39 @@ impl Server {
                 "gave {}x {} to {}",
                 count, item_name, display_name
             )),
+        ]))
+    }
+
+    fn command_game_mode(
+        &mut self,
+        player_name: &str,
+        mode: ServerPlayerMode,
+    ) -> Result<PacketOutcome, String> {
+        let display_name = {
+            let player = self.find_player_by_name_mut(player_name)?;
+            player.mode = mode;
+            player.display_name.clone()
+        };
+        Ok(PacketOutcome::from_direct(vec![
+            Self::player_summary_packet(format!(
+                "set {} game mode to {}",
+                display_name,
+                mode.as_str()
+            )),
+        ]))
+    }
+
+    fn command_time(&mut self, ticks: u64) -> Result<PacketOutcome, String> {
+        self.tick = Tick(ticks);
+        Ok(PacketOutcome::from_direct(vec![
+            Self::player_summary_packet(format!("set world time to {ticks}")),
+        ]))
+    }
+
+    fn command_weather(&mut self, weather: ServerWeatherKind) -> Result<PacketOutcome, String> {
+        self.weather = weather;
+        Ok(PacketOutcome::from_direct(vec![
+            Self::player_summary_packet(format!("set weather to {}", weather.as_str())),
         ]))
     }
 
@@ -3664,8 +3813,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        CREATURE_RESPAWN_INTERVAL_TICKS, DisconnectRequest, Server, ServerConfig,
-        read_message_bytes, write_message_bytes,
+        CREATURE_RESPAWN_INTERVAL_TICKS, DisconnectRequest, Server, ServerConfig, ServerPlayerMode,
+        ServerWeatherKind, read_message_bytes, write_message_bytes,
     };
     use cosmos_audio::VoiceRouting;
     use cosmos_core::coord::{ChunkCoord, WorldPos};
@@ -3681,7 +3830,7 @@ mod tests {
     use cosmos_net::{
         AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ChunkSnapshotField, ClientEndpoint,
         ClientPacket, PacketKind, PlayerId, ProtocolError, ScriptId, ServerFrame, ServerPacket,
-        SessionId, StreamChannel,
+        SessionId, StreamChannel, Tick,
     };
     use cosmos_physics::KeplerOrbit;
     use cosmos_script::runtime::{OrbitContextSample, ThrusterSample};
@@ -3983,6 +4132,50 @@ mod tests {
     }
 
     #[test]
+    fn admin_gamemode_time_and_weather_commands_update_server_state() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = ServerConfig::new(1);
+        let admin_code = test_auth(SessionId(47), [0; AUTH_CHALLENGE_BYTES])
+            .identity
+            .into_signed()
+            .expect("signed admin identity")
+            .code();
+        config.access.admins.insert(admin_code);
+        let mut server = Server::with_config(dir.path().join("server.redb"), config);
+        let _ = server.handle_client_packet(SessionId(47), test_hello(SessionId(47)));
+        let _ = server.handle_client_packet(SessionId(48), test_hello(SessionId(48)));
+
+        let gamemode = server.handle_client_packet_outcome(
+            SessionId(47),
+            ClientPacket::chat("/gamemode player-48 creative"),
+        );
+        assert_eq!(
+            server.player_for_session(SessionId(48)).mode,
+            ServerPlayerMode::Creative
+        );
+        assert!(matches!(
+            &gamemode.direct[0].packet,
+            ServerPacket::ChatBroadcast { content, .. } if content.contains("creative")
+        ));
+
+        let time =
+            server.handle_client_packet_outcome(SessionId(47), ClientPacket::chat("/time 1440"));
+        assert_eq!(server.tick, Tick(1440));
+        assert!(matches!(
+            &time.direct[0].packet,
+            ServerPacket::ChatBroadcast { content, .. } if content.contains("1440")
+        ));
+
+        let weather = server
+            .handle_client_packet_outcome(SessionId(47), ClientPacket::chat("/weather storm"));
+        assert_eq!(server.weather, ServerWeatherKind::Storm);
+        assert!(matches!(
+            &weather.direct[0].packet,
+            ServerPacket::ChatBroadcast { content, .. } if content.contains("storm")
+        ));
+    }
+
+    #[test]
     fn server_loads_access_and_world_from_server_toml() {
         let dir = tempdir().expect("tempdir");
         let storage_path = dir.path().join("server.redb");
@@ -3994,7 +4187,7 @@ mod tests {
         fs::write(
             dir.path().join("server.toml"),
             format!(
-                "[server]\nview_distance = 6\n\n[access]\nwhitelist_enabled = true\nadmins = [\"{admin_code}\"]\n\n[world]\nbackup_count = 2\n"
+                "[server]\nview_distance = 6\ngame_mode = \"creative\"\n\n[access]\nwhitelist_enabled = true\nadmins = [\"{admin_code}\"]\n\n[world]\nbackup_count = 2\n"
             ),
         )
         .expect("write server config");
@@ -4002,6 +4195,10 @@ mod tests {
         let server = Server::new(storage_path);
 
         assert_eq!(server.config.prewarm_radius, 6);
+        assert_eq!(
+            server.config.default_player_mode,
+            ServerPlayerMode::Creative
+        );
         assert!(server.config.access.whitelist_enabled);
         assert!(server.config.access.admins.contains(&admin_code));
         assert_eq!(server.config.world.backup_count, 2);

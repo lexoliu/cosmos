@@ -3966,6 +3966,134 @@ mod tests {
     }
 
     #[test]
+    fn wasm_script_reads_agriculture_sensors_through_singleplayer_tick() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let crop_pos = offset(processor_pos, 1, 0, 0);
+        let _ = session.world_mut().set_voxel_lazy(
+            crop_pos,
+            cosmos_core::voxel::Voxel {
+                material: 3,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let (coord, local) = crop_pos.to_chunk_and_local();
+        session.agriculture.insert(
+            coord,
+            ChunkAgriData {
+                crops: FxHashMap::from_iter([(
+                    local,
+                    CropState {
+                        crop_id: 0,
+                        stage: 1,
+                        progress: 0,
+                        water_deficit: 0.0,
+                        nutrient_deficit: 0.0,
+                        harvestable: true,
+                    },
+                )]),
+                soils: FxHashMap::from_iter([(
+                    local,
+                    SoilState {
+                        moisture: 0.4,
+                        nutrient: 0.7,
+                    },
+                )]),
+            },
+        );
+
+        assert!(session.open_processor_editor(processor_pos));
+        session.set_script_editor_language(ScriptLanguage::Wasm);
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.editor_buffer = concat!(
+            "(module\n",
+            "  (import \"cosmos:processor/agriculture\" \"soil-moisture\" (func $soil_moisture (param i32 i32 i32) (result f32)))\n",
+            "  (import \"cosmos:processor/agriculture\" \"soil-nutrient\" (func $soil_nutrient (param i32 i32 i32) (result f32)))\n",
+            "  (import \"cosmos:processor/agriculture\" \"crop-stage\" (func $crop_stage (param i32 i32 i32) (result i32)))\n",
+            "  (import \"cosmos:processor/agriculture\" \"crop-harvestable\" (func $crop_harvestable (param i32 i32 i32) (result i32)))\n",
+            "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "  (memory (export \"memory\") 1)\n",
+            "  (data (i32.const 0) \"agri-ok\")\n",
+            "  (func (export \"cosmos:processor/guest#tick\")\n",
+            "    i32.const 1\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    call $soil_moisture\n",
+            "    f32.const 0.4\n",
+            "    f32.ne\n",
+            "    if\n",
+            "      unreachable\n",
+            "    end\n",
+            "    i32.const 1\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    call $soil_nutrient\n",
+            "    f32.const 0.7\n",
+            "    f32.ne\n",
+            "    if\n",
+            "      unreachable\n",
+            "    end\n",
+            "    i32.const 1\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    call $crop_stage\n",
+            "    i32.const 1\n",
+            "    i32.ne\n",
+            "    if\n",
+            "      unreachable\n",
+            "    end\n",
+            "    i32.const 1\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    call $crop_harvestable\n",
+            "    i32.eqz\n",
+            "    if\n",
+            "      unreachable\n",
+            "    end\n",
+            "    i32.const 0\n",
+            "    i32.const 7\n",
+            "    call $display_print)\n",
+            ")\n",
+        )
+        .to_owned();
+
+        assert!(session.save_script_editor());
+        assert!(session.start_script_editor());
+        let _ = session.tick_world();
+
+        let editor = session
+            .script_editor()
+            .expect("processor editor should remain open");
+        assert!(editor.running);
+        assert!(editor.terminal.iter().any(|entry| entry.text == "agri-ok"));
+    }
+
+    #[test]
     fn python_script_targets_nearest_creature_through_singleplayer_tick() {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();

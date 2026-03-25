@@ -2981,6 +2981,128 @@ mod tests {
     }
 
     #[test]
+    fn wasm_script_reads_agriculture_sensors_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(20), ClientPacket::hello(SessionId(20), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x + 2,
+            y: spawn.y - 1,
+            z: spawn.z + 3,
+        };
+        let crop_pos = WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let _ = server.world.set_voxel_lazy(
+            crop_pos,
+            Voxel {
+                material: 3,
+                temperature: 293,
+                ..Voxel::VACUUM
+            },
+        );
+        let (coord, local) = crop_pos.to_chunk_and_local();
+        server.agriculture.insert(
+            coord,
+            ChunkAgriData {
+                crops: FxHashMap::from_iter([(
+                    local,
+                    CropState {
+                        crop_id: 0,
+                        stage: 1,
+                        progress: 0,
+                        water_deficit: 0.0,
+                        nutrient_deficit: 0.0,
+                        harvestable: true,
+                    },
+                )]),
+                soils: FxHashMap::from_iter([(
+                    local,
+                    SoilState {
+                        moisture: 0.4,
+                        nutrient: 0.7,
+                    },
+                )]),
+            },
+        );
+        let module_body = concat!(
+            "(import \"cosmos:processor/agriculture\" \"soil-moisture\" (func $soil_moisture (param i32 i32 i32) (result f32)))\n",
+            "(import \"cosmos:processor/agriculture\" \"soil-nutrient\" (func $soil_nutrient (param i32 i32 i32) (result f32)))\n",
+            "(import \"cosmos:processor/agriculture\" \"crop-stage\" (func $crop_stage (param i32 i32 i32) (result i32)))\n",
+            "(import \"cosmos:processor/agriculture\" \"crop-harvestable\" (func $crop_harvestable (param i32 i32 i32) (result i32)))\n",
+            "(import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "(memory (export \"memory\") 1)\n",
+            "(data (i32.const 0) \"agri-ok\")\n",
+            "(func (export \"cosmos:processor/guest#tick\")\n",
+            "    i32.const 1\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    call $soil_moisture\n",
+            "    f32.const 0.4\n",
+            "    f32.ne\n",
+            "    if\n",
+            "      unreachable\n",
+            "    end\n",
+            "    i32.const 1\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    call $soil_nutrient\n",
+            "    f32.const 0.7\n",
+            "    f32.ne\n",
+            "    if\n",
+            "      unreachable\n",
+            "    end\n",
+            "    i32.const 1\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    call $crop_stage\n",
+            "    i32.const 1\n",
+            "    i32.ne\n",
+            "    if\n",
+            "      unreachable\n",
+            "    end\n",
+            "    i32.const 1\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    call $crop_harvestable\n",
+            "    i32.eqz\n",
+            "    if\n",
+            "      unreachable\n",
+            "    end\n",
+            "    i32.const 0\n",
+            "    i32.const 7\n",
+            "    call $display_print)\n",
+        );
+        let _ = server.handle_client_packet(
+            SessionId(20),
+            ClientPacket::ScriptSave {
+                id: ScriptId(57),
+                pos: processor_pos,
+                editor_buffer: "agri wasm".into(),
+                program: ScriptProgram::Wasm(WasmComponent {
+                    component_bytes: tick_wasm(module_body),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(20),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "agri-ok"
+            )
+        }));
+    }
+
+    #[test]
     fn python_script_reads_creature_type_and_health_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));

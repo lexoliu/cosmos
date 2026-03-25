@@ -1,6 +1,7 @@
 use egui::{Align2, Color32, FontData, FontDefinitions, FontFamily, RichText};
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
+use image::codecs::jpeg::JpegEncoder;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -184,6 +185,46 @@ impl ClientRuntime {
             self.camera = Some(CameraState::from_spawn(session.player_position()));
             self.scene_uploaded = true;
         }
+    }
+
+    fn capture_save_thumbnail(&mut self) -> Option<Vec<u8>> {
+        let AppScreen::InGame(session) = &self.app.screen else {
+            return None;
+        };
+        let gpu = self
+            .gpu
+            .as_ref()
+            .expect("in-game thumbnail capture requires an initialized GPU");
+        let camera = self
+            .camera
+            .unwrap_or_else(|| CameraState::from_spawn(session.player_position()));
+        let mut presenter = cosmos_render::ComputePresenter::new(
+            &gpu.device,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            320,
+            180,
+        );
+        presenter.set_overlay_state(self.frame_index, 0, 1);
+        presenter.set_camera_origin(
+            i32::try_from(camera.position.x).expect("camera x overflowed i32"),
+            i32::try_from(camera.position.y).expect("camera y overflowed i32"),
+            i32::try_from(camera.position.z).expect("camera z overflowed i32"),
+        );
+        presenter.set_camera_angles(camera.yaw_radians, camera.pitch_radians);
+        presenter.upload_scene_words(&gpu.device, &gpu.queue, self.render_bridge.payload_words());
+        let preset =
+            if self.render_bridge.uploaded_chunk_count() > 0 && self.render_bridge.uploaded_word_count() > 0 {
+                1
+            } else {
+                0
+            };
+        let frame = presenter.render_to_rgb(&gpu.device, &gpu.queue, preset);
+        let mut jpeg = Vec::new();
+        let mut encoder = JpegEncoder::new(&mut jpeg);
+        encoder
+            .encode(&frame.rgb, frame.width, frame.height, image::ColorType::Rgb8.into())
+            .expect("encode save thumbnail");
+        Some(jpeg)
     }
 
     fn handle_pressed_key(&mut self, event_loop: &ActiveEventLoop, key: &Key) {
@@ -398,11 +439,14 @@ impl ClientRuntime {
                 }
             }
             InputAction::ReturnToMenu => {
-                self.app.return_to_start_menu();
+                let thumbnail = self.capture_save_thumbnail();
+                self.app
+                    .return_to_start_menu_with_thumbnail(thumbnail.as_deref());
                 self.reset_scene_upload();
             }
             InputAction::Exit => {
-                self.app.prepare_exit();
+                let thumbnail = self.capture_save_thumbnail();
+                self.app.prepare_exit_with_thumbnail(thumbnail.as_deref());
                 event_loop.exit();
             }
         }
@@ -1220,7 +1264,8 @@ impl ApplicationHandler for ClientRuntime {
 
         match event {
             WindowEvent::CloseRequested => {
-                self.app.prepare_exit();
+                let thumbnail = self.capture_save_thumbnail();
+                self.app.prepare_exit_with_thumbnail(thumbnail.as_deref());
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {

@@ -38,6 +38,13 @@ pub struct InteractionProbe {
     pub _padding: [u32; 3],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentedRgbFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FormatKind {
     Bgra8Srgb = 0,
@@ -427,6 +434,65 @@ impl ComputePresenter {
 }
 
 impl ComputePresenter {
+    pub fn render_to_rgb(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        preset: u32,
+    ) -> PresentedRgbFrame {
+        assert!(
+            matches!(self.format_kind, FormatKind::Bgra8Srgb),
+            "rgb capture requires a BGRA8 presenter"
+        );
+        let out_size = u64::from(self.bytes_per_row) * u64::from(self.height);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("present rgb readback"),
+            size: out_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("present rgb encoder"),
+        });
+        self.encode_compute_only(device, queue, &mut encoder, preset);
+        encoder.copy_buffer_to_buffer(&self.out, 0, &readback, 0, out_size);
+        queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mapped_clone = mapped.clone();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            *mapped_clone
+                .lock()
+                .expect("present rgb callback lock poisoned") = Some(result);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let result = mapped
+            .lock()
+            .expect("present rgb result lock poisoned")
+            .take()
+            .expect("present rgb callback did not run");
+        result.expect("present rgb readback failed");
+
+        let bytes = slice.get_mapped_range();
+        let mut rgb = Vec::with_capacity((self.width * self.height * 3) as usize);
+        for y in 0..self.height {
+            let row_start = (y * self.bytes_per_row) as usize;
+            let row = &bytes[row_start..row_start + (self.width * 4) as usize];
+            for px in row.chunks_exact(4) {
+                rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+            }
+        }
+        drop(bytes);
+        readback.unmap();
+
+        PresentedRgbFrame {
+            width: self.width,
+            height: self.height,
+            rgb,
+        }
+    }
+
     pub fn read_interaction_probe(&self, device: &wgpu::Device) -> Option<InteractionProbe> {
         let slice = self.probe_readback.slice(..);
         let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));

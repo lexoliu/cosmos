@@ -415,6 +415,14 @@ pub fn save_save_meta(save_dir: &Path, meta: &SaveMeta) -> anyhow::Result<()> {
     std::fs::write(&path, source).with_context(|| format!("write save metadata {}", path.display()))
 }
 
+pub fn save_thumbnail_jpeg(save_dir: &Path, jpeg_bytes: &[u8]) -> anyhow::Result<()> {
+    std::fs::create_dir_all(save_dir)
+        .with_context(|| format!("create save directory {}", save_dir.display()))?;
+    let path = save_thumbnail_path(save_dir);
+    std::fs::write(&path, jpeg_bytes)
+        .with_context(|| format!("write save thumbnail {}", path.display()))
+}
+
 fn write_archive_entry(
     archive: &mut ZipWriter<File>,
     file_name: &str,

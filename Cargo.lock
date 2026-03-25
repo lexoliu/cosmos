@@ -1006,6 +1006,7 @@ dependencies = [
  "egui-winit",
  "fontdb",
  "gltf",
+ "image",
  "rfd",
  "rustc-hash 2.1.1",
  "serde",

@@ -113,6 +113,7 @@ time.workspace = true
 wat.workspace = true
 rfd = "0.15"
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [dev-dependencies]
 cosmos-test-harness = { path = "test-harness" }

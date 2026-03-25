@@ -323,10 +323,18 @@ impl CosmosApp {
     }
 
     pub fn return_to_start_menu(&mut self) {
+        self.return_to_start_menu_with_thumbnail(None);
+    }
+
+    pub fn return_to_start_menu_with_thumbnail(&mut self, thumbnail_jpeg: Option<&[u8]>) {
         let elapsed = self.elapsed_session_time();
         let saved = if let AppScreen::InGame(session) = &self.screen {
             save::save_singleplayer_session(&self.save_dir, session, elapsed)
                 .expect("save singleplayer session");
+            if let Some(thumbnail_jpeg) = thumbnail_jpeg {
+                save::save_thumbnail_jpeg(&self.save_dir, thumbnail_jpeg)
+                    .expect("save singleplayer thumbnail");
+            }
             true
         } else {
             false
@@ -340,10 +348,18 @@ impl CosmosApp {
     }
 
     pub fn prepare_exit(&mut self) {
+        self.prepare_exit_with_thumbnail(None);
+    }
+
+    pub fn prepare_exit_with_thumbnail(&mut self, thumbnail_jpeg: Option<&[u8]>) {
         let elapsed = self.elapsed_session_time();
         if let AppScreen::InGame(session) = &self.screen {
             save::save_singleplayer_session(&self.save_dir, session, elapsed)
                 .expect("save singleplayer session");
+            if let Some(thumbnail_jpeg) = thumbnail_jpeg {
+                save::save_thumbnail_jpeg(&self.save_dir, thumbnail_jpeg)
+                    .expect("save singleplayer thumbnail");
+            }
             self.session_started_at = None;
         }
         self.screen = AppScreen::Exiting;

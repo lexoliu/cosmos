@@ -1,16 +1,24 @@
 use cosmos::i18n::{Language, Localizer};
 
 #[test]
-fn english_and_japanese_bundles_load() {
+fn language_bundles_load() {
     let en = Localizer::load(Language::English);
     let ja = Localizer::load(Language::Japanese);
+    let zh = Localizer::load(Language::SimplifiedChinese);
+    let ko = Localizer::load(Language::Korean);
 
     assert_eq!(en.strings().menu.title, "Cosmos");
     assert_eq!(ja.strings().menu.title, "Cosmos");
+    assert_eq!(zh.strings().menu.title, "Cosmos");
+    assert_eq!(ko.strings().menu.title, "Cosmos");
     assert_eq!(en.strings().menu.new_game, "New Game");
     assert_eq!(ja.strings().menu.new_game, "新しいゲーム");
+    assert_eq!(zh.strings().menu.new_game, "新游戏");
+    assert_eq!(ko.strings().menu.new_game, "새 게임");
     assert_eq!(en.strings().game_mode.survival, "Survival");
     assert_eq!(ja.strings().hud.body_temperature, "体温");
+    assert_eq!(zh.strings().settings.simplified_chinese, "简体中文");
+    assert_eq!(ko.strings().settings.korean, "한국어");
     assert_eq!(en.strings().loading.title, "Launching Cosmos");
     assert_eq!(ja.strings().loading.generate_world, "ワールドを生成中");
     assert_eq!(en.strings().settings.language, "Language");
@@ -20,5 +28,17 @@ fn english_and_japanese_bundles_load() {
 #[test]
 fn language_cycle_round_trips() {
     assert_eq!(Language::English.next(), Language::Japanese);
-    assert_eq!(Language::Japanese.next(), Language::English);
+    assert_eq!(Language::Japanese.next(), Language::SimplifiedChinese);
+    assert_eq!(Language::SimplifiedChinese.next(), Language::Korean);
+    assert_eq!(Language::Korean.next(), Language::English);
+}
+
+#[test]
+fn localizer_exposes_language_labels() {
+    let zh = Localizer::load(Language::SimplifiedChinese);
+
+    assert_eq!(zh.language_label(Language::English), "English");
+    assert_eq!(zh.language_label(Language::Japanese), "日本語");
+    assert_eq!(zh.language_label(Language::SimplifiedChinese), "简体中文");
+    assert_eq!(zh.language_label(Language::Korean), "한국어");
 }

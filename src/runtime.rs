@@ -134,11 +134,9 @@ impl ClientRuntime {
     }
 
     fn current_language_label(&self) -> &str {
-        let settings = &self.app.localizer.strings().settings;
-        match self.app.localizer.language() {
-            Language::English => &settings.english,
-            Language::Japanese => &settings.japanese,
-        }
+        self.app
+            .localizer
+            .language_label(self.app.localizer.language())
     }
 
     fn reset_scene_upload(&mut self) {
@@ -361,8 +359,10 @@ impl ClientRuntime {
                 (state.completed_steps() as u32, state.total_steps() as u32)
             }
             AppScreen::Settings => match self.app.localizer.language() {
-                Language::English => (0, 2),
-                Language::Japanese => (1, 2),
+                Language::English => (0, 4),
+                Language::Japanese => (1, 4),
+                Language::SimplifiedChinese => (2, 4),
+                Language::Korean => (3, 4),
             },
             AppScreen::InGame(_) | AppScreen::Exiting => (0, 1),
         }
@@ -627,18 +627,13 @@ fn draw_screen_ui(
                     ui.heading(&settings.title);
                     ui.add_space(12.0);
                     ui.label(&settings.language);
-                    ui.horizontal(|ui| {
+                    for language in Language::all() {
                         ui.radio_value(
                             &mut selected_language,
-                            Language::English,
-                            &settings.english,
+                            language,
+                            app.localizer.language_label(language),
                         );
-                        ui.radio_value(
-                            &mut selected_language,
-                            Language::Japanese,
-                            &settings.japanese,
-                        );
-                    });
+                    }
                     ui.add_space(12.0);
                     if ui.button(&settings.back).clicked() {
                         go_back = true;

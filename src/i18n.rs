@@ -4,14 +4,28 @@ use serde::Deserialize;
 pub enum Language {
     English,
     Japanese,
+    SimplifiedChinese,
+    Korean,
 }
 
 impl Language {
     #[must_use]
+    pub const fn all() -> [Self; 4] {
+        [
+            Self::English,
+            Self::Japanese,
+            Self::SimplifiedChinese,
+            Self::Korean,
+        ]
+    }
+
+    #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::English => Self::Japanese,
-            Self::Japanese => Self::English,
+            Self::Japanese => Self::SimplifiedChinese,
+            Self::SimplifiedChinese => Self::Korean,
+            Self::Korean => Self::English,
         }
     }
 }
@@ -47,6 +61,8 @@ pub struct SettingsStrings {
     pub language: String,
     pub english: String,
     pub japanese: String,
+    pub simplified_chinese: String,
+    pub korean: String,
     pub back: String,
 }
 
@@ -101,6 +117,12 @@ impl Localizer {
             Language::Japanese => {
                 include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/i18n/ja.toml"))
             }
+            Language::SimplifiedChinese => {
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/i18n/zh-CN.toml"))
+            }
+            Language::Korean => {
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/i18n/ko.toml"))
+            }
         };
         let strings: Strings = toml::from_str(source).expect("failed to parse localization file");
         Self { language, strings }
@@ -114,5 +136,16 @@ impl Localizer {
     #[must_use]
     pub fn strings(&self) -> &Strings {
         &self.strings
+    }
+
+    #[must_use]
+    pub fn language_label(&self, language: Language) -> &str {
+        let settings = &self.strings.settings;
+        match language {
+            Language::English => &settings.english,
+            Language::Japanese => &settings.japanese,
+            Language::SimplifiedChinese => &settings.simplified_chinese,
+            Language::Korean => &settings.korean,
+        }
     }
 }

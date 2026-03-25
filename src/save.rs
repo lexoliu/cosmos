@@ -86,6 +86,10 @@ pub fn has_singleplayer_save(save_dir: &Path) -> bool {
 
 pub fn list_save_slots() -> anyhow::Result<Vec<SaveSlotSummary>> {
     let root = save_root_dir();
+    list_save_slots_in(&root)
+}
+
+fn list_save_slots_in(root: &Path) -> anyhow::Result<Vec<SaveSlotSummary>> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("create save root directory {}", root.display()))?;
     let mut saves = std::fs::read_dir(&root)
@@ -125,6 +129,15 @@ pub fn create_save_slot(
     game_mode: GameMode,
 ) -> anyhow::Result<PathBuf> {
     let root = save_root_dir();
+    create_save_slot_in(&root, requested_name, world_seed, game_mode)
+}
+
+fn create_save_slot_in(
+    root: &Path,
+    requested_name: &str,
+    world_seed: u64,
+    game_mode: GameMode,
+) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("create save root directory {}", root.display()))?;
     let directory_name = allocate_directory_name(&root, requested_name);
@@ -136,6 +149,10 @@ pub fn create_save_slot(
 
 pub fn rename_save_slot(save_dir: &Path, requested_name: &str) -> anyhow::Result<PathBuf> {
     let root = save_root_dir();
+    rename_save_slot_in(&root, save_dir, requested_name)
+}
+
+fn rename_save_slot_in(root: &Path, save_dir: &Path, requested_name: &str) -> anyhow::Result<PathBuf> {
     let current = save_dir
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
@@ -159,8 +176,11 @@ pub fn rename_save_slot(save_dir: &Path, requested_name: &str) -> anyhow::Result
 }
 
 pub fn delete_save_slot(save_dir: &Path) -> anyhow::Result<()> {
-    std::fs::remove_dir_all(save_dir)
-        .with_context(|| format!("delete save slot {}", save_dir.display()))
+    delete_save_slot_in(save_dir)
+}
+
+fn delete_save_slot_in(save_dir: &Path) -> anyhow::Result<()> {
+    std::fs::remove_dir_all(save_dir).with_context(|| format!("delete save slot {}", save_dir.display()))
 }
 
 #[must_use]
@@ -574,8 +594,9 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        DEFAULT_SAVE_NAME, export_save_slot, import_save_slot_into, load_save_meta,
-        load_singleplayer_snapshot, save_meta_path, save_singleplayer_session,
+        DEFAULT_SAVE_NAME, create_save_slot_in, delete_save_slot_in, export_save_slot,
+        import_save_slot_into, list_save_slots_in, load_save_meta, load_singleplayer_snapshot,
+        rename_save_slot_in, save_meta_path, save_singleplayer_session, save_thumbnail_jpeg,
         save_thumbnail_path, save_save_meta, world_database_path,
     };
     use crate::game_mode::GameMode;
@@ -1269,5 +1290,85 @@ mod tests {
             import_save_slot_into(dir.path(), &archive_path).expect("archive should fail");
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn create_rename_delete_save_slot_round_trips_metadata() {
+        let dir = tempdir().expect("tempdir");
+        let save_dir = create_save_slot_in(dir.path(), "Alpha Save", 17, GameMode::Creative)
+            .expect("create save slot");
+        assert_eq!(save_dir.file_name().and_then(std::ffi::OsStr::to_str), Some("alpha-save"));
+
+        let meta = load_save_meta(&save_dir)
+            .expect("load created meta")
+            .expect("created meta exists");
+        assert_eq!(meta.name, "Alpha Save");
+        assert_eq!(meta.world_seed, 17);
+        assert_eq!(meta.game_mode, GameMode::Creative);
+
+        std::fs::write(world_database_path(&save_dir), b"world").expect("write world");
+        save_thumbnail_jpeg(&save_dir, b"jpeg").expect("write thumbnail");
+        let renamed_dir =
+            rename_save_slot_in(dir.path(), &save_dir, "Beta Save").expect("rename save slot");
+        assert_eq!(renamed_dir.file_name().and_then(std::ffi::OsStr::to_str), Some("beta-save"));
+        assert_eq!(
+            load_save_meta(&renamed_dir)
+                .expect("load renamed meta")
+                .expect("renamed meta exists")
+                .name,
+            "Beta Save"
+        );
+        assert_eq!(
+            std::fs::read(world_database_path(&renamed_dir)).expect("read renamed world"),
+            b"world"
+        );
+        assert_eq!(
+            std::fs::read(save_thumbnail_path(&renamed_dir)).expect("read renamed thumbnail"),
+            b"jpeg"
+        );
+
+        delete_save_slot_in(&renamed_dir).expect("delete save slot");
+        assert!(!renamed_dir.exists());
+    }
+
+    #[test]
+    fn list_save_slots_sorts_last_played_and_ignores_non_save_dirs() {
+        let dir = tempdir().expect("tempdir");
+        let older_dir =
+            create_save_slot_in(dir.path(), "Older Save", 1, GameMode::Survival).expect("older");
+        let newer_dir =
+            create_save_slot_in(dir.path(), "Newer Save", 2, GameMode::Adventure).expect("newer");
+        std::fs::write(world_database_path(&older_dir), b"older").expect("write older world");
+        std::fs::write(world_database_path(&newer_dir), b"newer").expect("write newer world");
+        std::fs::create_dir_all(dir.path().join("notes")).expect("create noise dir");
+        save_save_meta(
+            &older_dir,
+            &super::SaveMeta {
+                name: "Older Save".into(),
+                created: 1,
+                last_played: 10,
+                play_time_seconds: 5,
+                world_seed: 1,
+                game_mode: GameMode::Survival,
+            },
+        )
+        .expect("rewrite older meta");
+        save_save_meta(
+            &newer_dir,
+            &super::SaveMeta {
+                name: "Newer Save".into(),
+                created: 2,
+                last_played: 20,
+                play_time_seconds: 6,
+                world_seed: 2,
+                game_mode: GameMode::Adventure,
+            },
+        )
+        .expect("rewrite newer meta");
+
+        let saves = list_save_slots_in(dir.path()).expect("list save slots");
+        assert_eq!(saves.len(), 2);
+        assert_eq!(saves[0].meta.name, "Newer Save");
+        assert_eq!(saves[1].meta.name, "Older Save");
     }
 }

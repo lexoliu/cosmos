@@ -3,6 +3,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Parser;
+use cosmos_audio::{
+    AcousticMedium, AudioListenerState, STANDARD_AIR_SOUND_SPEED_MPS, VoiceListenerTarget,
+    VoiceRouting, VoiceSenderState,
+};
 use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
 use cosmos_core::actor::{
@@ -61,6 +65,8 @@ use tracing::{info, warn};
 pub const SERVER_TICK_MILLIS: u64 = 50;
 pub const CREATURE_RESPAWN_INTERVAL_TICKS: u64 = 180;
 pub const DIRTY_FLUSH_INTERVAL_TICKS: u64 = 100;
+const STANDARD_ATMOSPHERE_PRESSURE_KPA: f32 = 101.3;
+const THIN_ATMOSPHERE_DENSITY_CUTOFF: f32 = 0.75;
 
 #[derive(Debug, Parser)]
 struct ServerArgs {
@@ -72,23 +78,25 @@ struct ServerArgs {
     max_ticks: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ServerConfig {
     protocol: u32,
     prewarm_radius: i32,
     script_budget: GlobalScriptBudget,
+    voice_routing: VoiceRouting,
 }
 
 impl ServerConfig {
     pub const CURRENT_PROTOCOL: u32 = 1;
 
-    pub const fn new(prewarm_radius: i32) -> Self {
+    pub fn new(prewarm_radius: i32) -> Self {
         Self {
             protocol: Self::CURRENT_PROTOCOL,
             prewarm_radius,
             script_budget: GlobalScriptBudget {
                 fuel_ceiling_per_tick: 1_000_000,
             },
+            voice_routing: VoiceRouting::default(),
         }
     }
 }
@@ -116,6 +124,12 @@ struct ScriptSaveRequest {
     pos: WorldPos,
     editor_buffer: String,
     program: ScriptProgram,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SessionPacket {
+    session: SessionId,
+    packet: RoutedPacket<ServerPacket>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -350,7 +364,16 @@ impl Server {
 
     #[must_use]
     pub fn handle_local_packet(&mut self, session: SessionId, packet: ClientPacket) -> ServerFrame {
-        ServerFrame::from_routed_packets(self.tick, self.handle_client_packet(session, packet))
+        match packet {
+            ClientPacket::VoiceFrame { opus_data } => ServerFrame::from_routed_packets(
+                self.tick,
+                self.route_voice_packets(session, opus_data)
+                    .into_iter()
+                    .filter_map(|packet| (packet.session == session).then_some(packet.packet))
+                    .collect::<Vec<_>>(),
+            ),
+            packet => ServerFrame::from_routed_packets(self.tick, self.handle_client_packet(session, packet)),
+        }
     }
 
     #[must_use]
@@ -482,19 +505,51 @@ impl Server {
             ),
             ClientPacket::ScriptRun { pos } => self.handle_script_run(session, pos),
             ClientPacket::ScriptStop { pos } => self.handle_script_stop(session, pos),
-            ClientPacket::VoiceFrame { opus_data } => {
-                let player = self.player_for_session(session).player;
-                let position = player_position_wire(self.player_for_session(session).position);
-                vec![
-                    ServerPacket::VoiceFrame {
-                        sender: player,
-                        opus_data,
-                        position,
-                    }
-                    .into_routed(),
-                ]
-            }
+            ClientPacket::VoiceFrame { .. } => Vec::new(),
         }
+    }
+
+    fn route_voice_packets(&mut self, session: SessionId, opus_data: Vec<u8>) -> Vec<SessionPacket> {
+        let sender = self.player_for_session(session).clone();
+        let sender_state = VoiceSenderState {
+            sender_id: sender.player.0,
+            position: sender.position,
+            medium: self.voice_medium_at(sender.position),
+            emission_gain: 1.0,
+        };
+        let position = player_position_wire(sender.position);
+        let mut packets = Vec::new();
+        for client in self.clients.clone() {
+            if client.session == session {
+                continue;
+            }
+            let listener = self
+                .players
+                .iter()
+                .find(|state| state.player == client.player)
+                .expect("connected client missing player state")
+                .clone();
+            let target = VoiceListenerTarget::new(
+                listener.player.0,
+                AudioListenerState {
+                    position: listener.position,
+                    medium: self.voice_medium_at(listener.position),
+                },
+            );
+            if self.config.voice_routing.delivery(sender_state, target).is_none() {
+                continue;
+            }
+            packets.push(SessionPacket {
+                session: client.session,
+                packet: ServerPacket::VoiceFrame {
+                    sender: sender.player,
+                    opus_data: opus_data.clone(),
+                    position: position.clone(),
+                }
+                .into_routed(),
+            });
+        }
+        packets
     }
 
     fn handle_subscribe(
@@ -1050,6 +1105,32 @@ impl Server {
             .iter_mut()
             .find(|state| state.player == player)
             .expect("player state missing")
+    }
+
+    fn voice_medium_at(&mut self, position: WorldPos) -> AcousticMedium {
+        let water = self
+            .materials
+            .id_of("water")
+            .expect("materials.toml must define water");
+        let voxel = self.world.get_voxel_lazy(position);
+        if voxel.material == water {
+            return AcousticMedium::Underwater;
+        }
+        if voxel.pressure == 0 {
+            return AcousticMedium::Vacuum;
+        }
+
+        let density = (f32::from(voxel.pressure) / STANDARD_ATMOSPHERE_PRESSURE_KPA).clamp(0.0, 1.0);
+        if density < THIN_ATMOSPHERE_DENSITY_CUTOFF {
+            AcousticMedium::ThinAtmosphere {
+                density,
+                sound_speed: STANDARD_AIR_SOUND_SPEED_MPS,
+            }
+        } else {
+            AcousticMedium::Atmosphere {
+                sound_speed: STANDARD_AIR_SOUND_SPEED_MPS,
+            }
+        }
     }
 
     fn robot_material(&self) -> MaterialId {
@@ -2461,13 +2542,24 @@ impl Server {
                             );
                         }
                         ServerEvent::Packet { session, packet } => {
-                            let responses = self.handle_client_packet(session, packet);
-                            dispatch_session_packets(
-                                &mut connections,
-                                session,
-                                self.tick,
-                                responses,
-                            );
+                            match packet {
+                                ClientPacket::VoiceFrame { opus_data } => {
+                                    dispatch_targeted_packets(
+                                        &mut connections,
+                                        self.tick,
+                                        self.route_voice_packets(session, opus_data),
+                                    );
+                                }
+                                packet => {
+                                    let responses = self.handle_client_packet(session, packet);
+                                    dispatch_session_packets(
+                                        &mut connections,
+                                        session,
+                                        self.tick,
+                                        responses,
+                                    );
+                                }
+                            }
                         }
                         ServerEvent::Disconnected { session } => {
                             let responses = self.disconnect(session);
@@ -2770,6 +2862,23 @@ fn dispatch_disconnect_packets(
     broadcast_frame(connections, frame);
 }
 
+fn dispatch_targeted_packets(
+    connections: &mut FxHashMap<SessionId, mpsc::UnboundedSender<ServerFrame>>,
+    tick: Tick,
+    packets: Vec<SessionPacket>,
+) {
+    if packets.is_empty() {
+        return;
+    }
+    let mut grouped: FxHashMap<SessionId, Vec<RoutedPacket<ServerPacket>>> = FxHashMap::default();
+    for packet in packets {
+        grouped.entry(packet.session).or_default().push(packet.packet);
+    }
+    for (session, packets) in grouped {
+        send_direct_packets(connections, session, tick, packets);
+    }
+}
+
 fn packet_is_broadcast(packet: &ServerPacket) -> bool {
     match packet {
         ServerPacket::Welcome { .. }
@@ -2789,8 +2898,8 @@ fn packet_is_broadcast(packet: &ServerPacket) -> bool {
         | ServerPacket::VoxelChange(_)
         | ServerPacket::PlayerJoined { .. }
         | ServerPacket::PlayerLeft { .. }
-        | ServerPacket::ChatBroadcast { .. }
-        | ServerPacket::VoiceFrame { .. } => true,
+        | ServerPacket::ChatBroadcast { .. } => true,
+        ServerPacket::VoiceFrame { .. } => false,
     }
 }
 
@@ -2817,6 +2926,7 @@ mod tests {
         CREATURE_RESPAWN_INTERVAL_TICKS, Server, ServerConfig, read_message_bytes,
         write_message_bytes,
     };
+    use cosmos_audio::VoiceRouting;
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::direction::Direction;
     use cosmos_core::item::ItemStack;
@@ -5407,6 +5517,72 @@ mod tests {
                     && position.y == moved.y as f32
                     && position.z == moved.z as f32
         )));
+    }
+
+    #[test]
+    fn voice_packets_only_route_to_players_within_range() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = ServerConfig::new(1);
+        config.voice_routing = VoiceRouting {
+            max_distance_voxels: 8,
+            server_gain_limit: 1.0,
+        };
+        let mut server = Server::with_config(dir.path().join("server.redb"), config);
+        let _ = server.handle_client_packet(SessionId(41), ClientPacket::hello(SessionId(41), 1));
+        let _ = server.handle_client_packet(SessionId(42), ClientPacket::hello(SessionId(42), 1));
+        let _ = server.handle_client_packet(SessionId(43), ClientPacket::hello(SessionId(43), 1));
+
+        server.players[0].position = WorldPos { x: 0, y: 0, z: 0 };
+        server.players[1].position = WorldPos { x: 3, y: 0, z: 0 };
+        server.players[2].position = WorldPos { x: 20, y: 0, z: 0 };
+
+        let air = Voxel {
+            pressure: 101,
+            temperature: 293,
+            ..Voxel::VACUUM
+        };
+        let _ = server.world.set_voxel_lazy(server.players[0].position, air);
+        let _ = server.world.set_voxel_lazy(server.players[1].position, air);
+        let _ = server.world.set_voxel_lazy(server.players[2].position, air);
+
+        let routed = server.route_voice_packets(SessionId(41), vec![1, 2, 3]);
+
+        assert_eq!(routed.len(), 1);
+        assert_eq!(routed[0].session, SessionId(42));
+        assert!(matches!(
+            &routed[0].packet.packet,
+            ServerPacket::VoiceFrame { sender, opus_data, .. }
+                if sender.0 == 1 && opus_data == &vec![1, 2, 3]
+        ));
+    }
+
+    #[test]
+    fn voice_packets_do_not_cross_vacuum() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = ServerConfig::new(1);
+        config.voice_routing = VoiceRouting {
+            max_distance_voxels: 8,
+            server_gain_limit: 1.0,
+        };
+        let mut server = Server::with_config(dir.path().join("server.redb"), config);
+        let _ = server.handle_client_packet(SessionId(51), ClientPacket::hello(SessionId(51), 1));
+        let _ = server.handle_client_packet(SessionId(52), ClientPacket::hello(SessionId(52), 1));
+
+        server.players[0].position = WorldPos { x: 0, y: 0, z: 0 };
+        server.players[1].position = WorldPos { x: 2, y: 0, z: 0 };
+        let air = Voxel {
+            pressure: 101,
+            temperature: 293,
+            ..Voxel::VACUUM
+        };
+        let _ = server.world.set_voxel_lazy(server.players[0].position, air);
+        let _ = server
+            .world
+            .set_voxel_lazy(server.players[1].position, Voxel::VACUUM);
+
+        let routed = server.route_voice_packets(SessionId(51), vec![9, 9, 9]);
+
+        assert!(routed.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]

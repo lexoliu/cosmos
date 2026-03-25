@@ -7,5 +7,6 @@ pub use system::{
     ReverbModelConfig, STANDARD_AIR_SOUND_SPEED_MPS, SpatialAudioSource, UNDERWATER_LOW_PASS_HZ,
 };
 pub use voice::{
-    VoiceCaptureConfig, VoiceCodecConfig, VoiceFrame, VoicePipelineConfig, VoiceRouting,
+    VoiceCaptureConfig, VoiceCodecConfig, VoiceDelivery, VoiceFrame, VoiceListenerTarget,
+    VoiceParticipantMix, VoicePipelineConfig, VoiceRouting, VoiceSenderState,
 };

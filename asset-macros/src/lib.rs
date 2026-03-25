@@ -5,6 +5,7 @@ use cosmos_core::achievement::{AchievementRegistry, StaticAchievementCriteria};
 use cosmos_core::behavior::{BehaviorNode, BehaviorTreeRegistry};
 use cosmos_core::biome::{BiomeDef, BiomeOreWeight, BiomeRegistry};
 use cosmos_core::creature::{CreatureDef, CreatureRegistry};
+use cosmos_core::crop::CropRegistry;
 use cosmos_core::item::{ConsumableEffect, EquipSlot, ItemKind, ItemRegistry, ToolType};
 use cosmos_core::material::{MaterialDef, MaterialRegistry, OpticalProps, Phase};
 use cosmos_core::poi::{AnomalyEffect, PoiRegistry, PoiStructure};
@@ -58,6 +59,7 @@ fn expand_asset(spec: &AssetSpec) -> Result<proc_macro2::TokenStream, String> {
         "items" => expand_items(&source),
         "machines" => expand_machines(&source),
         "recipes" => expand_recipes(&source),
+        "crops" => expand_crops(&source),
         "achievements" => expand_achievements(&source),
         "biomes" => expand_biomes(&source),
         "planets" => expand_planets(&source),
@@ -216,6 +218,49 @@ fn expand_recipes(source: &str) -> Result<proc_macro2::TokenStream, String> {
                 duration_ticks: #duration_ticks,
                 energy_per_tick: #energy_per_tick,
                 min_temperature: #min_temperature,
+            }
+        });
+    }
+    Ok(quote! { &[#(#entries),*] })
+}
+
+fn expand_crops(source: &str) -> Result<proc_macro2::TokenStream, String> {
+    let registry = CropRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
+    let mut entries = Vec::new();
+    for (_, crop) in registry.iter() {
+        let name = syn::LitStr::new(&crop.name, Span::call_site());
+        let stages = crop.stages.iter().map(|stage| {
+            let duration_ticks = stage.duration_ticks;
+            let model_material = stage.model_material;
+            let min_light = stage.min_light;
+            let min_temperature = stage.min_temperature;
+            let max_temperature = stage.max_temperature;
+            let water_per_tick = stage.water_per_tick;
+            let nutrient_per_tick = stage.nutrient_per_tick;
+            quote! {
+                cosmos_core::crop::StaticCropStageDef {
+                    duration_ticks: #duration_ticks,
+                    model_material: #model_material,
+                    min_light: #min_light,
+                    min_temperature: #min_temperature,
+                    max_temperature: #max_temperature,
+                    water_per_tick: #water_per_tick,
+                    nutrient_per_tick: #nutrient_per_tick,
+                }
+            }
+        });
+        let yield_material = crop.yield_material;
+        let yield_count = crop.yield_count;
+        let seed_material = crop.seed_material;
+        let can_ratoon = crop.can_ratoon;
+        entries.push(quote! {
+            cosmos_core::crop::StaticCropDef {
+                name: #name,
+                stages: &[#(#stages),*],
+                yield_material: #yield_material,
+                yield_count: #yield_count,
+                seed_material: #seed_material,
+                can_ratoon: #can_ratoon,
             }
         });
     }

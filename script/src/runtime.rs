@@ -150,10 +150,14 @@ pub struct CreatureSensorSample {
     pub hostile: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScriptTickContext {
     pub tick: u64,
     pub sensor_distance: i32,
+    pub soil_moisture: FxHashMap<CellOffset, f32>,
+    pub soil_nutrient: FxHashMap<CellOffset, f32>,
+    pub crop_stage: FxHashMap<CellOffset, u8>,
+    pub crop_harvestable: FxHashMap<CellOffset, bool>,
     pub processor_temperature_kelvin: i32,
     pub creature_samples: Vec<CreatureSensorSample>,
     pub sensed_voxels: FxHashMap<CellOffset, MaterialId>,
@@ -192,6 +196,10 @@ struct HostBridgeState {
     processor_pos: Option<WorldPos>,
     tick: u64,
     sensor_distance: i32,
+    soil_moisture: FxHashMap<CellOffset, f32>,
+    soil_nutrient: FxHashMap<CellOffset, f32>,
+    crop_stage: FxHashMap<CellOffset, u8>,
+    crop_harvestable: FxHashMap<CellOffset, bool>,
     processor_temperature_kelvin: i32,
     creature_samples: Vec<CreatureSensorSample>,
     sensed_voxels: FxHashMap<CellOffset, MaterialId>,
@@ -213,6 +221,10 @@ impl HostBridgeState {
             processor_pos: Some(instance.pos),
             tick: 0,
             sensor_distance: -1,
+            soil_moisture: FxHashMap::default(),
+            soil_nutrient: FxHashMap::default(),
+            crop_stage: FxHashMap::default(),
+            crop_harvestable: FxHashMap::default(),
             processor_temperature_kelvin: 293,
             creature_samples: Vec::new(),
             sensed_voxels: FxHashMap::default(),
@@ -230,6 +242,10 @@ impl HostBridgeState {
     fn prepare_tick(&mut self, context: &ScriptTickContext) {
         self.tick = context.tick;
         self.sensor_distance = context.sensor_distance;
+        self.soil_moisture = context.soil_moisture.clone();
+        self.soil_nutrient = context.soil_nutrient.clone();
+        self.crop_stage = context.crop_stage.clone();
+        self.crop_harvestable = context.crop_harvestable.clone();
         self.processor_temperature_kelvin = context.processor_temperature_kelvin;
         self.creature_samples = context.creature_samples.clone();
         self.sensed_voxels = context.sensed_voxels.clone();
@@ -295,6 +311,39 @@ impl HostBridgeState {
 
     fn sensor_temperature(&self) -> anyhow::Result<i32> {
         Ok(self.processor_temperature_kelvin)
+    }
+
+    fn agriculture_soil_moisture(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<f32> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "agri.soil_moisture")?;
+        self.soil_moisture
+            .get(&offset)
+            .copied()
+            .ok_or_else(|| anyhow!("agri.soil_moisture missing sampled offset {offset:?}"))
+    }
+
+    fn agriculture_soil_nutrient(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<f32> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "agri.soil_nutrient")?;
+        self.soil_nutrient
+            .get(&offset)
+            .copied()
+            .ok_or_else(|| anyhow!("agri.soil_nutrient missing sampled offset {offset:?}"))
+    }
+
+    fn agriculture_crop_stage(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<i32> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "agri.crop_stage")?;
+        self.crop_stage
+            .get(&offset)
+            .copied()
+            .map(i32::from)
+            .ok_or_else(|| anyhow!("agri.crop_stage missing sampled offset {offset:?}"))
+    }
+
+    fn agriculture_crop_harvestable(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<bool> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "agri.crop_harvestable")?;
+        self.crop_harvestable
+            .get(&offset)
+            .copied()
+            .ok_or_else(|| anyhow!("agri.crop_harvestable missing sampled offset {offset:?}"))
     }
 
     fn sensor_creature_type(&self, id: i64) -> anyhow::Result<String> {
@@ -585,6 +634,32 @@ impl processor_component::cosmos::processor::sensor::Host for WasmStoreData {
     fn voxel(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<u16> {
         self.host
             .sensor_voxel(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+}
+
+impl processor_component::cosmos::processor::agriculture::Host for WasmStoreData {
+    fn soil_moisture(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<f32> {
+        self.host
+            .agriculture_soil_moisture(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn soil_nutrient(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<f32> {
+        self.host
+            .agriculture_soil_nutrient(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn crop_stage(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<i32> {
+        self.host
+            .agriculture_crop_stage(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn crop_harvestable(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<bool> {
+        self.host
+            .agriculture_crop_harvestable(i32::from(dx), i32::from(dy), i32::from(dz))
             .map_err(|error| wasmtime::Error::msg(error.to_string()))
     }
 }
@@ -1431,6 +1506,77 @@ fn install_python_host_api(
     install_python_module(
         vm,
         scope,
+        "agri",
+        [
+            (
+                "soil_moisture",
+                vm.new_function("soil_moisture", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<f32> {
+                        host.borrow()
+                            .agriculture_soil_moisture(dx, dy, dz)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "soil_nutrient",
+                vm.new_function("soil_nutrient", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<f32> {
+                        host.borrow()
+                            .agriculture_soil_nutrient(dx, dy, dz)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "crop_stage",
+                vm.new_function("crop_stage", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<i32> {
+                        host.borrow()
+                            .agriculture_crop_stage(dx, dy, dz)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "crop_harvestable",
+                vm.new_function("crop_harvestable", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<bool> {
+                        host.borrow()
+                            .agriculture_crop_harvestable(dx, dy, dz)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+        ],
+    )?;
+    install_python_module(
+        vm,
+        scope,
         "builder",
         [
             (
@@ -1877,6 +2023,10 @@ mod tests {
         ScriptTickContext {
             tick: 44,
             sensor_distance: 5,
+            soil_moisture: FxHashMap::from_iter([(CellOffset::new(5, 0, 0), 0.4)]),
+            soil_nutrient: FxHashMap::from_iter([(CellOffset::new(5, 0, 0), 0.7)]),
+            crop_stage: FxHashMap::from_iter([(CellOffset::new(5, 0, 0), 1)]),
+            crop_harvestable: FxHashMap::from_iter([(CellOffset::new(5, 0, 0), true)]),
             processor_temperature_kelvin: 293,
             creature_samples: vec![CreatureSensorSample {
                 id: 77,
@@ -2477,6 +2627,60 @@ mod tests {
     }
 
     #[test]
+    fn python_runtime_exposes_agriculture_sensors() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 2, y: 1, z: -3 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(57),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    display.print(f'{agri.soil_moisture(1, 0, 0):.2f}')\n    display.print(f'{agri.soil_nutrient(1, 0, 0):.2f}')\n    display.print(str(agri.crop_stage(1, 0, 0)))\n    display.print(str(agri.crop_harvestable(1, 0, 0)))\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(57)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(57),
+                ScriptTickContext {
+                    soil_moisture: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), 0.4)]),
+                    soil_nutrient: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), 0.7)]),
+                    crop_stage: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), 1)]),
+                    crop_harvestable: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), true)]),
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "python processor agriculture sensors should succeed: {:?}",
+                results[0]
+            );
+        };
+        assert_eq!(
+            output.effects,
+            vec![
+                ScriptEffect::Print("0.40".to_owned()),
+                ScriptEffect::Print("0.70".to_owned()),
+                ScriptEffect::Print("1".to_owned()),
+                ScriptEffect::Print("True".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
     fn wasm_runtime_exposes_sensor_gps() {
         let validator = ScriptValidator::new().expect("validator");
         let mut runtime = ScriptRuntime::new(validator.engine().clone());
@@ -2607,6 +2811,72 @@ mod tests {
             panic!("wasm processor distance should succeed: {:?}", results[0]);
         };
         assert_eq!(output.effects, vec![ScriptEffect::Print("5".to_owned())]);
+    }
+
+    #[test]
+    fn wasm_runtime_exposes_agriculture_stage_and_harvestable() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 2, y: 1, z: -3 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(58),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(pos, ScriptLanguage::Wasm, "agri.crop_stage"),
+                    script_module_wasm(
+                        pos,
+                        concat!(
+                            "(module\n",
+                            "  (import \"cosmos:processor/agriculture\" \"crop-stage\" (func $crop_stage (param i32 i32 i32) (result i32)))\n",
+                            "  (import \"cosmos:processor/agriculture\" \"crop-harvestable\" (func $crop_harvestable (param i32 i32 i32) (result i32)))\n",
+                            "  (func (export \"cosmos:processor/guest#tick\")\n",
+                            "    i32.const 1\n",
+                            "    i32.const 0\n",
+                            "    i32.const 0\n",
+                            "    call $crop_stage\n",
+                            "    i32.const 1\n",
+                            "    i32.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    i32.const 1\n",
+                            "    i32.const 0\n",
+                            "    i32.const 0\n",
+                            "    call $crop_harvestable\n",
+                            "    i32.eqz\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end)\n",
+                            ")",
+                        ),
+                    ),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(58)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(58),
+                ScriptTickContext {
+                    crop_stage: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), 1)]),
+                    crop_harvestable: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), true)]),
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "wasm processor agriculture sensors should succeed: {:?}",
+                results[0]
+            );
+        };
+        assert!(output.effects.is_empty());
     }
 
     #[test]

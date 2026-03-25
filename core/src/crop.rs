@@ -28,7 +28,57 @@ pub struct CropRegistry {
     crops: Vec<CropDef>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticCropStageDef {
+    pub duration_ticks: u32,
+    pub model_material: crate::voxel::MaterialId,
+    pub min_light: f32,
+    pub min_temperature: u16,
+    pub max_temperature: u16,
+    pub water_per_tick: f32,
+    pub nutrient_per_tick: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticCropDef {
+    pub name: &'static str,
+    pub stages: &'static [StaticCropStageDef],
+    pub yield_material: crate::voxel::MaterialId,
+    pub yield_count: u8,
+    pub seed_material: crate::voxel::MaterialId,
+    pub can_ratoon: bool,
+}
+
 impl CropRegistry {
+    #[must_use]
+    pub fn from_static_crops(crops: &'static [StaticCropDef]) -> Self {
+        Self::new(
+            crops
+                .iter()
+                .map(|crop| CropDef {
+                    name: crop.name.to_owned(),
+                    stages: crop
+                        .stages
+                        .iter()
+                        .map(|stage| CropStageDef {
+                            duration_ticks: stage.duration_ticks,
+                            model_material: stage.model_material,
+                            min_light: stage.min_light,
+                            min_temperature: stage.min_temperature,
+                            max_temperature: stage.max_temperature,
+                            water_per_tick: stage.water_per_tick,
+                            nutrient_per_tick: stage.nutrient_per_tick,
+                        })
+                        .collect(),
+                    yield_material: crop.yield_material,
+                    yield_count: crop.yield_count,
+                    seed_material: crop.seed_material,
+                    can_ratoon: crop.can_ratoon,
+                })
+                .collect(),
+        )
+    }
+
     #[must_use]
     pub fn new(crops: Vec<CropDef>) -> Self {
         for crop in &crops {

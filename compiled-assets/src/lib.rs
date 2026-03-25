@@ -5,6 +5,7 @@ use cosmos_core::achievement::AchievementRegistry;
 use cosmos_core::behavior::BehaviorTreeRegistry;
 use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::creature::CreatureRegistry;
+use cosmos_core::crop::CropRegistry;
 use cosmos_core::item::ItemRegistry;
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::poi::PoiRegistry;
@@ -38,6 +39,13 @@ pub fn machines() -> MachineRegistry {
 /// Returns the default recipe registry expanded from `assets/recipes.toml` at compile time.
 pub fn recipes() -> RecipeRegistry {
     RecipeRegistry::from_static_recipes(cosmos_asset!("recipes", "../assets/recipes.toml"))
+}
+
+#[inline(always)]
+#[must_use]
+/// Returns the default crop registry expanded from `assets/crops.toml` at compile time.
+pub fn crops() -> CropRegistry {
+    CropRegistry::from_static_crops(cosmos_asset!("crops", "../assets/crops.toml"))
 }
 
 #[inline(always)]

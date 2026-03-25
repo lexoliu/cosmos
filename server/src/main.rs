@@ -13,6 +13,7 @@ use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::creature::{
     BodyVariation, CreatureDef, creature_display_material_runtime, spawn_allows_planet_type_runtime,
 };
+use cosmos_core::crop::CropRegistry;
 use cosmos_core::direction::Direction;
 use cosmos_core::item::{Inventory, ItemRegistry, ItemStack};
 use cosmos_core::material::MaterialRegistry;
@@ -20,8 +21,8 @@ use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
 use cosmos_core::voxel::{MaterialId, Voxel};
 use cosmos_industry::{
-    MachineRegistry, MachineState, SignalNetworkState, SignalVoxelState,
-    machine_power_demand_milliwatts, power_satisfaction_milli,
+    AgricultureConfig, ChunkAgriData, MachineRegistry, MachineState, SignalNetworkState,
+    SignalVoxelState, machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
 };
 use cosmos_net::{
     ChunkDataPacket, ClientPacket, PlayerId, PredictedInput, PredictedState, PredictionHistory,
@@ -206,6 +207,7 @@ pub struct Server {
     materials: MaterialRegistry,
     machines: MachineRegistry,
     recipes: RecipeRegistry,
+    crops: CropRegistry,
     achievements: AchievementRegistry,
     clients: Vec<ConnectedClient>,
     players: Vec<PlayerState>,
@@ -215,6 +217,7 @@ pub struct Server {
     script_owners: FxHashMap<ProcessorId, PlayerId>,
     processor_targets: FxHashMap<ProcessorId, u64>,
     signal_state: SignalNetworkState,
+    agriculture: FxHashMap<ChunkCoord, ChunkAgriData>,
     storage: StorageDatabase,
     next_player_id: u64,
     machine_blocks: FxHashMap<WorldPos, ServerMachineState>,
@@ -232,6 +235,7 @@ impl Server {
         let items = compiled_assets::items();
         let machines = compiled_assets::machines();
         let recipes = compiled_assets::recipes();
+        let crops = compiled_assets::crops();
         let biomes = compiled_assets::biomes();
         let vegetation = compiled_assets::vegetation();
         let achievements = compiled_assets::achievements();
@@ -256,6 +260,7 @@ impl Server {
             materials,
             machines,
             recipes,
+            crops,
             achievements,
             clients: Vec::new(),
             players: Vec::new(),
@@ -265,6 +270,7 @@ impl Server {
             script_owners: FxHashMap::default(),
             processor_targets: FxHashMap::default(),
             signal_state: SignalNetworkState::default(),
+            agriculture: FxHashMap::default(),
             storage,
             next_player_id: 1,
             machine_blocks: FxHashMap::default(),
@@ -1537,11 +1543,16 @@ impl Server {
         let mut power_supply_milliwatts = FxHashMap::default();
         let mut power_demand_milliwatts = FxHashMap::default();
         let mut power_satisfaction_levels_milli = FxHashMap::default();
+        let mut soil_moisture = FxHashMap::default();
+        let mut soil_nutrient = FxHashMap::default();
+        let mut crop_stage = FxHashMap::default();
+        let mut crop_harvestable = FxHashMap::default();
         for dz in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
             for dy in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
                 for dx in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
                     let offset = CellOffset::new(dx, dy, dz);
                     let absolute = offset_world_pos(pos, offset);
+                    let (coord, local) = absolute.to_chunk_and_local();
                     sensed_voxels.insert(offset, self.world.get_voxel_lazy(absolute).material);
                     if let Some(signal) = self.signal_state.voxels.get(&absolute) {
                         signal_values.insert(
@@ -1577,6 +1588,16 @@ impl Server {
                         power_demand_milliwatts.insert(offset, demand_milli);
                         power_satisfaction_levels_milli.insert(offset, satisfaction_milli);
                     }
+                    if let Some(chunk_agri) = self.agriculture.get(&coord) {
+                        if let Some(soil) = chunk_agri.soils.get(&local) {
+                            soil_moisture.insert(offset, soil.moisture);
+                            soil_nutrient.insert(offset, soil.nutrient);
+                        }
+                        if let Some(crop) = chunk_agri.crops.get(&local) {
+                            crop_stage.insert(offset, crop.stage);
+                            crop_harvestable.insert(offset, crop.harvestable);
+                        }
+                    }
                 }
             }
         }
@@ -1588,6 +1609,10 @@ impl Server {
                 cosmos_script::SCRIPT_SENSOR_RANGE,
                 |target| self.world.get_voxel_lazy(target).material,
             ),
+            soil_moisture,
+            soil_nutrient,
+            crop_stage,
+            crop_harvestable,
             processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
             creature_samples,
             sensed_voxels,
@@ -1904,6 +1929,7 @@ impl Server {
         let mut outgoing = self.maintain_creature_population();
         outgoing.extend(self.tick_creatures());
         outgoing.extend(self.tick_scripts());
+        self.tick_agriculture();
         for machine in self.machine_blocks.values_mut() {
             let _ = machine.state.tick(&self.recipes, &self.items);
         }
@@ -1914,6 +1940,21 @@ impl Server {
             self.persist_players();
         }
         outgoing
+    }
+
+    fn tick_agriculture(&mut self) {
+        let active = self.agriculture.keys().copied().collect::<Vec<_>>();
+        if active.is_empty() {
+            return;
+        }
+        let _ = step_agriculture(
+            self.world.voxels_mut(),
+            &mut self.agriculture,
+            &active,
+            &self.crops,
+            &self.materials,
+            AgricultureConfig::default(),
+        );
     }
 
     fn maintain_creature_population(&mut self) -> Vec<RoutedPacket<ServerPacket>> {
@@ -2458,11 +2499,13 @@ mod tests {
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
     use cosmos_core::voxel::Voxel;
+    use cosmos_industry::{ChunkAgriData, CropState, SoilState};
     use cosmos_net::{
         ChunkDataPacket, ChunkSnapshotField, ClientEndpoint, ClientPacket, PacketKind,
         ProtocolError, ScriptId, ServerFrame, ServerPacket, SessionId, StreamChannel,
     };
     use cosmos_script::{ProcessorId, SCRIPT_ACTION_RANGE, compile_wasm_component};
+    use rustc_hash::FxHashMap;
 
     fn tick_wasm(body: &str) -> Vec<u8> {
         compile_wasm_component(&format!("(module {body})")).expect("compile test wasm component")
@@ -2837,6 +2880,102 @@ mod tests {
                 &packet.packet,
                 ServerPacket::ScriptOutput { pos, text }
                     if *pos == processor_pos && text == "2"
+            )
+        }));
+    }
+
+    #[test]
+    fn python_script_reads_agriculture_sensors_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(19), ClientPacket::hello(SessionId(19), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x + 2,
+            y: spawn.y - 1,
+            z: spawn.z + 3,
+        };
+        let crop_pos = WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let _ = server.world.set_voxel_lazy(
+            crop_pos,
+            Voxel {
+                material: 3,
+                temperature: 293,
+                ..Voxel::VACUUM
+            },
+        );
+        let (coord, local) = crop_pos.to_chunk_and_local();
+        server.agriculture.insert(
+            coord,
+            ChunkAgriData {
+                crops: FxHashMap::from_iter([(
+                    local,
+                    CropState {
+                        crop_id: 0,
+                        stage: 1,
+                        progress: 0,
+                        water_deficit: 0.0,
+                        nutrient_deficit: 0.0,
+                        harvestable: true,
+                    },
+                )]),
+                soils: FxHashMap::from_iter([(
+                    local,
+                    SoilState {
+                        moisture: 0.4,
+                        nutrient: 0.7,
+                    },
+                )]),
+            },
+        );
+        let source = "def tick():\n    display.print(f'{agri.soil_moisture(1, 0, 0):.2f}')\n    display.print(f'{agri.soil_nutrient(1, 0, 0):.2f}')\n    display.print(str(agri.crop_stage(1, 0, 0)))\n    display.print(str(agri.crop_harvestable(1, 0, 0)))\n";
+        let _ = server.handle_client_packet(
+            SessionId(19),
+            ClientPacket::ScriptSave {
+                id: ScriptId(56),
+                pos: processor_pos,
+                editor_buffer: source.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source.into(),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(19),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "0.40"
+            )
+        }));
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "0.70"
+            )
+        }));
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "1"
+            )
+        }));
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "True"
             )
         }));
     }

@@ -22,6 +22,13 @@ interface sensor {
     voxel: func(dx: s16, dy: s16, dz: s16) -> u16;
 }
 
+interface agriculture {
+    soil-moisture: func(dx: s16, dy: s16, dz: s16) -> f32;
+    soil-nutrient: func(dx: s16, dy: s16, dz: s16) -> f32;
+    crop-stage: func(dx: s16, dy: s16, dz: s16) -> s32;
+    crop-harvestable: func(dx: s16, dy: s16, dz: s16) -> bool;
+}
+
 interface builder {
     place: func(dx: s16, dy: s16, dz: s16, material: u16);
     remove: func(dx: s16, dy: s16, dz: s16);
@@ -66,6 +73,7 @@ interface guest {
 world processor {
     import system;
     import sensor;
+    import agriculture;
     import builder;
     import robot;
     import weapon;

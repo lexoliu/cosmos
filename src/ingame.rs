@@ -5,11 +5,12 @@ use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
 use cosmos_core::actor::{ActorPose, MoveOutcome, WorldActor, can_interact_with, can_see_target};
 use cosmos_core::behavior::BehaviorNode;
 use cosmos_core::behavior::behavior_tree_can_attack;
-use cosmos_core::coord::WorldPos;
+use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::creature::{
     CreatureDef, LocomotionType, creature_display_material_runtime,
     spawn_allows_planet_type_runtime,
 };
+use cosmos_core::crop::CropRegistry;
 use cosmos_core::direction::Direction;
 use cosmos_core::item::{HOTBAR_SIZE, Inventory, ItemRegistry, ItemStack};
 use cosmos_core::material::MaterialRegistry;
@@ -17,8 +18,8 @@ use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_core::voxel::MaterialId;
 use cosmos_industry::{
-    MachineRegistry, MachineState, SignalNetworkState, SignalVoxelState,
-    machine_power_demand_milliwatts, power_satisfaction_milli,
+    AgricultureConfig, ChunkAgriData, MachineRegistry, MachineState, SignalNetworkState,
+    SignalVoxelState, machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
 };
 use cosmos_net::{ScriptId, ServerPacket};
 use cosmos_planet::{
@@ -200,11 +201,13 @@ pub struct InGameSession {
     materials: MaterialRegistry,
     machines: MachineRegistry,
     recipes: RecipeRegistry,
+    crops: CropRegistry,
     player: PlayerActorState,
     next_actor_id: ActorId,
     machine_blocks: FxHashMap<WorldPos, MachineBlockState>,
     processor_blocks: FxHashMap<WorldPos, ProcessorBlockState>,
     signal_state: SignalNetworkState,
+    agriculture: FxHashMap<ChunkCoord, ChunkAgriData>,
     creatures: FxHashMap<ActorId, CreatureState>,
     robots: FxHashMap<ActorId, RobotActorState>,
     script_runtime: ScriptRuntime,
@@ -258,6 +261,7 @@ impl InGameSession {
         let spawn = active_planet
             .spawn_point
             .expect("in-game sessions require a planet spawn point");
+        let crops = cosmos_compiled_assets::crops();
         let script_validator = ScriptValidator::new().expect("create local script validator");
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
         let mut session = Self {
@@ -268,11 +272,13 @@ impl InGameSession {
             materials,
             machines,
             recipes,
+            crops,
             player: PlayerActorState::new(spawn),
             next_actor_id: 1,
             machine_blocks: FxHashMap::default(),
             processor_blocks: FxHashMap::default(),
             signal_state: SignalNetworkState::default(),
+            agriculture: FxHashMap::default(),
             creatures: FxHashMap::default(),
             robots: FxHashMap::default(),
             script_runtime,
@@ -924,6 +930,7 @@ impl InGameSession {
         let creature_changed = self.tick_creatures();
         self.tick_robots();
         self.tick_scripts();
+        self.tick_agriculture();
         let positions = self.machine_blocks.keys().copied().collect::<Vec<_>>();
         let mut smelted_iron = 0u64;
         for pos in positions {
@@ -1472,11 +1479,16 @@ impl InGameSession {
         let mut power_supply_milliwatts = FxHashMap::default();
         let mut power_demand_milliwatts = FxHashMap::default();
         let mut power_satisfaction_levels_milli = FxHashMap::default();
+        let mut soil_moisture = FxHashMap::default();
+        let mut soil_nutrient = FxHashMap::default();
+        let mut crop_stage = FxHashMap::default();
+        let mut crop_harvestable = FxHashMap::default();
         for dz in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
             for dy in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
                 for dx in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
                     let offset = CellOffset::new(dx, dy, dz);
                     let target = Self::offset_world_pos(pos, offset);
+                    let (coord, local) = target.to_chunk_and_local();
                     sensed_voxels.insert(offset, self.world.get_voxel_lazy(target).material);
                     if let Some(signal) = self.signal_state.voxels.get(&target) {
                         signal_values.insert(
@@ -1512,6 +1524,16 @@ impl InGameSession {
                         power_demand_milliwatts.insert(offset, demand_milli);
                         power_satisfaction_levels_milli.insert(offset, satisfaction_milli);
                     }
+                    if let Some(chunk_agri) = self.agriculture.get(&coord) {
+                        if let Some(soil) = chunk_agri.soils.get(&local) {
+                            soil_moisture.insert(offset, soil.moisture);
+                            soil_nutrient.insert(offset, soil.nutrient);
+                        }
+                        if let Some(crop) = chunk_agri.crops.get(&local) {
+                            crop_stage.insert(offset, crop.stage);
+                            crop_harvestable.insert(offset, crop.harvestable);
+                        }
+                    }
                 }
             }
         }
@@ -1520,6 +1542,10 @@ impl InGameSession {
             sensor_distance: sensor_distance_ahead(pos, facing, SCRIPT_SENSOR_RANGE, |target| {
                 self.world.get_voxel_lazy(target).material
             }),
+            soil_moisture,
+            soil_nutrient,
+            crop_stage,
+            crop_harvestable,
             processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
             creature_samples,
             sensed_voxels,
@@ -1764,6 +1790,21 @@ impl InGameSession {
                 }
             }
         }
+    }
+
+    fn tick_agriculture(&mut self) {
+        let active = self.agriculture.keys().copied().collect::<Vec<_>>();
+        if active.is_empty() {
+            return;
+        }
+        let _ = step_agriculture(
+            self.world.voxels_mut(),
+            &mut self.agriculture,
+            &active,
+            &self.crops,
+            &self.materials,
+            AgricultureConfig::default(),
+        );
     }
 
     fn record_player_scent(&mut self, pos: WorldPos) {
@@ -2960,10 +3001,11 @@ mod tests {
     use cosmos_core::poi::PoiRegistry;
     use cosmos_core::recipe::RecipeRegistry;
     use cosmos_core::script::{ComputeChip, ScriptLanguage};
-    use cosmos_industry::MachineRegistry;
+    use cosmos_industry::{ChunkAgriData, CropState, MachineRegistry, SoilState};
     use cosmos_net::ServerPacket;
     use cosmos_planet::{GameWorld, PlanetRegistry, VegetationRegistry};
     use cosmos_script::SCRIPT_ACTION_RANGE;
+    use rustc_hash::FxHashMap;
 
     use super::{
         DEFAULT_SURVIVAL_VALUE, InGameSession, InteractionProbeResult, InteractionTarget,
@@ -3841,6 +3883,86 @@ mod tests {
             .expect("processor editor should remain open")
             .terminal;
         assert!(terminal.iter().any(|entry| entry.text == "2"));
+    }
+
+    #[test]
+    fn python_script_reads_agriculture_sensors_through_singleplayer_tick() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let crop_pos = offset(processor_pos, 1, 0, 0);
+        let _ = session.world_mut().set_voxel_lazy(
+            crop_pos,
+            cosmos_core::voxel::Voxel {
+                material: 3,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let (coord, local) = crop_pos.to_chunk_and_local();
+        session.agriculture.insert(
+            coord,
+            ChunkAgriData {
+                crops: FxHashMap::from_iter([(
+                    local,
+                    CropState {
+                        crop_id: 0,
+                        stage: 1,
+                        progress: 0,
+                        water_deficit: 0.0,
+                        nutrient_deficit: 0.0,
+                        harvestable: true,
+                    },
+                )]),
+                soils: FxHashMap::from_iter([(
+                    local,
+                    SoilState {
+                        moisture: 0.4,
+                        nutrient: 0.7,
+                    },
+                )]),
+            },
+        );
+
+        assert!(session.open_processor_editor(processor_pos));
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.editor_buffer = "def tick():\n    display.print(f'{agri.soil_moisture(1, 0, 0):.2f}')\n    display.print(f'{agri.soil_nutrient(1, 0, 0):.2f}')\n    display.print(str(agri.crop_stage(1, 0, 0)))\n    display.print(str(agri.crop_harvestable(1, 0, 0)))\n".to_owned();
+
+        assert!(session.save_script_editor());
+        assert!(session.start_script_editor());
+        let _ = session.tick_world();
+
+        let terminal = &session
+            .script_editor()
+            .expect("processor editor should remain open")
+            .terminal;
+        assert!(terminal.iter().any(|entry| entry.text == "0.40"));
+        assert!(terminal.iter().any(|entry| entry.text == "0.70"));
+        assert!(terminal.iter().any(|entry| entry.text == "1"));
+        assert!(terminal.iter().any(|entry| entry.text == "True"));
     }
 
     #[test]

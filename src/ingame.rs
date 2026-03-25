@@ -20,8 +20,7 @@ use cosmos_core::voxel::MaterialId;
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
 use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
 use cosmos_industry::{
-    AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState,
-    MachineStatus,
+    AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState, MachineStatus,
     MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
     machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
 };
@@ -469,6 +468,19 @@ impl InGameSession {
     #[must_use]
     pub fn script_editor_mut(&mut self) -> Option<&mut ScriptEditorState> {
         self.script_editor.as_mut()
+    }
+
+    #[must_use]
+    pub fn script_editor_powered(&self) -> Option<bool> {
+        let editor = self.script_editor.as_ref()?;
+        Some(
+            self.processor_blocks
+                .get(&editor.pos)
+                .unwrap_or_else(|| panic!("missing processor block state at {:?}", editor.pos))
+                .machine
+                .state
+                .powered,
+        )
     }
 
     #[must_use]
@@ -1408,6 +1420,28 @@ impl InGameSession {
         true
     }
 
+    pub fn reset_script_editor(&mut self) -> bool {
+        let Some(editor) = self.script_editor.clone() else {
+            return false;
+        };
+        if let Some(processor) = self.processor_blocks.get_mut(&editor.pos)
+            && processor.processor.running
+        {
+            self.script_runtime
+                .stop(processor.processor.runtime_id())
+                .expect("stop local processor runtime before reset");
+            processor.processor.running = false;
+        }
+        let editor_state = self
+            .script_editor
+            .as_mut()
+            .expect("script editor should still be open");
+        editor_state.editor_buffer = Self::default_processor_source(editor.language).to_owned();
+        editor_state.running = false;
+        editor_state.push_terminal(ScriptMessageKind::Info, "reset editor buffer");
+        true
+    }
+
     fn apply_material_event(&mut self, material: MaterialId, amount: u64) {
         if let Some(event) = gather_event_for_material(&self.materials, material) {
             self.apply_event(event, amount);
@@ -1433,7 +1467,9 @@ impl InGameSession {
         let durability_percent = stack.durability.map(|durability| {
             let max_durability = self.items[stack.item]
                 .default_durability()
-                .unwrap_or_else(|| panic!("durable machine item {} is missing a max value", stack.item));
+                .unwrap_or_else(|| {
+                    panic!("durable machine item {} is missing a max value", stack.item)
+                });
             ((durability.min(max_durability) * 100) / max_durability.max(1)) as u8
         });
         let name = self
@@ -4007,7 +4043,10 @@ mod tests {
         session.select_slot(pickaxe_slot);
 
         assert_eq!(
-            session.selected_item().expect("selected pickaxe").durability,
+            session
+                .selected_item()
+                .expect("selected pickaxe")
+                .durability,
             Some(96)
         );
         let target_pos = offset(session.player_position(), 0, 1, 0);
@@ -4029,7 +4068,10 @@ mod tests {
 
         assert!(session.break_target());
         assert_eq!(
-            session.selected_item().expect("pickaxe after break").durability,
+            session
+                .selected_item()
+                .expect("pickaxe after break")
+                .durability,
             Some(95)
         );
     }
@@ -4392,7 +4434,7 @@ mod tests {
         assert!(session.available_count(iron_material) > 0);
         assert!(
             session
-            .progress()
+                .progress()
                 .is_unlocked(&cosmos_core::achievement::AchievementId::new("alchemist"))
         );
     }
@@ -4466,6 +4508,57 @@ mod tests {
             .expect("processor editor should open");
         assert_eq!(editor.pos, processor_pos);
         assert_eq!(editor.chip, ComputeChip::SiliconControl);
+    }
+
+    #[test]
+    fn reset_script_editor_restores_default_source() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        assert!(session.open_processor_editor(processor_pos));
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.editor_buffer = "def tick():\n    display.print('mutated')\n".to_owned();
+        editor.running = true;
+
+        assert!(session.reset_script_editor());
+
+        let editor = session
+            .script_editor()
+            .expect("processor editor should remain open");
+        assert_eq!(
+            editor.editor_buffer,
+            InGameSession::default_processor_source(ScriptLanguage::Python)
+        );
+        assert!(!editor.running);
+        assert!(
+            editor
+                .terminal
+                .iter()
+                .any(|entry| entry.text == "reset editor buffer")
+        );
     }
 
     #[test]

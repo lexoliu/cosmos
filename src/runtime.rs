@@ -1165,11 +1165,7 @@ fn draw_machine_panel(
             egui::ComboBox::from_label(&machine_panel.recipe_label)
                 .selected_text(&machine_panel.selected_recipe_name)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut next_recipe,
-                        None,
-                        &machine_panel.no_recipe_label,
-                    );
+                    ui.selectable_value(&mut next_recipe, None, &machine_panel.no_recipe_label);
                     for recipe in &machine_panel.recipes {
                         ui.selectable_value(&mut next_recipe, Some(recipe.id), &recipe.name);
                     }
@@ -1229,10 +1225,9 @@ fn draw_machine_buffer_entry(
     entry: &crate::interaction::MachineBufferEntryViewModel,
 ) {
     let label = match entry.durability_percent {
-        Some(durability_percent) => format!(
-            "{} x{} ({}%)",
-            entry.name, entry.count, durability_percent
-        ),
+        Some(durability_percent) => {
+            format!("{} x{} ({}%)", entry.name, entry.count, durability_percent)
+        }
         None => format!("{} x{}", entry.name, entry.count),
     };
     ui.small(label);
@@ -1480,10 +1475,14 @@ fn draw_screen_ui(
                     .default_width(520.0)
                     .default_height(420.0)
                     .show(ctx, |ui| {
+                        let powered = session
+                            .script_editor_powered()
+                            .expect("processor editor window requires live power state");
                         ui.label(format!(
-                            "runtime: {} | chip: {} | running: {} | fuel/tick: {} | memory: {} KB",
+                            "runtime: {} | chip: {} | power: {} | running: {} | fuel/tick: {} | memory: {} KB",
                             editor.language.as_str(),
                             editor.chip.as_str(),
+                            if powered { "on" } else { "off" },
                             editor.running,
                             editor.chip.quota().fuel_per_tick,
                             editor.chip.quota().max_memory_bytes / 1024,
@@ -1512,6 +1511,9 @@ fn draw_screen_ui(
                             }
                             if ui.button("Stop").clicked() {
                                 let _ = session.stop_script_editor();
+                            }
+                            if ui.button("Reset").clicked() {
+                                let _ = session.reset_script_editor();
                             }
                             if ui.button("Close").clicked() {
                                 session.close_script_editor();

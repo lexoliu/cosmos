@@ -21,8 +21,8 @@ use crate::render_bridge::RenderBridge;
 use crate::save;
 use crate::scripting::ScriptMessageKind;
 use crate::settings::{
-    BindingAction, CharacterBinding, GamepadBindingAction, GamepadButtonBinding, GraphicsQuality,
-    PendingBinding,
+    BindingAction, CharacterBinding, CrosshairStyle, GamepadBindingAction, GamepadButtonBinding,
+    GraphicsQuality, PendingBinding,
 };
 use cosmos_core::script::ScriptLanguage;
 use cosmos_render::GpuContext;
@@ -995,7 +995,12 @@ fn draw_screen_ui(
             egui::Area::new("crosshair".into())
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("+").size(24.0).strong());
+                    let crosshair = match app.settings.gameplay.crosshair_style {
+                        CrosshairStyle::Plus => RichText::new("+").size(24.0).strong(),
+                        CrosshairStyle::Dot => RichText::new("•").size(28.0).strong(),
+                        CrosshairStyle::Ring => RichText::new("◦").size(28.0).strong(),
+                    };
+                    ui.label(crosshair);
                 });
 
             egui::TopBottomPanel::top("hud_top")
@@ -1424,6 +1429,12 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
             );
             ui.add_space(12.0);
             ui.heading(&settings.controls);
+            ui.add(
+                egui::Slider::new(&mut draft.look.mouse_sensitivity, 0.1..=4.0)
+                    .text(&settings.mouse_sensitivity),
+            );
+            ui.checkbox(&mut draft.look.invert_y, &settings.invert_y);
+            ui.add_space(8.0);
             for action in BindingAction::all() {
                 let action_label = match action {
                     BindingAction::MoveForward => &settings.move_forward,
@@ -1477,6 +1488,15 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
                 &mut draft.gameplay.coordinates_visible,
                 &settings.coordinates_visible,
             );
+            ui.label(&settings.crosshair_style);
+            for style in CrosshairStyle::all() {
+                let label = match style {
+                    CrosshairStyle::Plus => &settings.crosshair_plus,
+                    CrosshairStyle::Dot => &settings.crosshair_dot,
+                    CrosshairStyle::Ring => &settings.crosshair_ring,
+                };
+                ui.radio_value(&mut draft.gameplay.crosshair_style, style, label);
+            }
             ui.add_space(12.0);
             if ui.button(&settings.back).clicked() {
                 go_back = true;
@@ -1512,7 +1532,12 @@ impl ApplicationHandler for ClientRuntime {
         if session.chat().is_open() {
             return;
         }
-        camera.turn(delta.0, delta.1);
+        camera.turn_with_profile(
+            delta.0,
+            delta.1,
+            self.app.settings.look.mouse_sensitivity,
+            self.app.settings.look.invert_y,
+        );
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {

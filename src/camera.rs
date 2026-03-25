@@ -17,6 +17,9 @@ pub struct CameraState {
 }
 
 impl CameraState {
+    const BASE_LOOK_SENSITIVITY: f32 = 0.0035;
+    const MAX_PITCH: f32 = 1.45;
+
     #[must_use]
     pub const fn from_spawn(position: WorldPos) -> Self {
         Self {
@@ -42,12 +45,25 @@ impl CameraState {
     }
 
     pub fn turn(&mut self, delta_x: f64, delta_y: f64) {
-        const LOOK_SENSITIVITY: f32 = 0.0035;
-        const MAX_PITCH: f32 = 1.45;
+        self.turn_with_profile(delta_x, delta_y, 1.0, false);
+    }
 
-        self.yaw_radians += delta_x as f32 * LOOK_SENSITIVITY;
-        self.pitch_radians =
-            (self.pitch_radians - delta_y as f32 * LOOK_SENSITIVITY).clamp(-MAX_PITCH, MAX_PITCH);
+    pub fn turn_with_profile(
+        &mut self,
+        delta_x: f64,
+        delta_y: f64,
+        sensitivity: f32,
+        invert_y: bool,
+    ) {
+        let pitch_delta = if invert_y {
+            delta_y as f32
+        } else {
+            -(delta_y as f32)
+        };
+        let look_sensitivity = Self::BASE_LOOK_SENSITIVITY * sensitivity;
+        self.yaw_radians += delta_x as f32 * look_sensitivity;
+        self.pitch_radians = (self.pitch_radians + pitch_delta * look_sensitivity)
+            .clamp(-Self::MAX_PITCH, Self::MAX_PITCH);
     }
 
     #[must_use]
@@ -90,5 +106,15 @@ mod tests {
         assert!(camera.pitch_radians <= 1.45);
         camera.turn(0.0, 10_000.0);
         assert!(camera.pitch_radians >= -1.45);
+    }
+
+    #[test]
+    fn invert_y_changes_pitch_direction() {
+        let mut normal = CameraState::from_spawn(WorldPos { x: 0, y: 0, z: 0 });
+        let mut inverted = CameraState::from_spawn(WorldPos { x: 0, y: 0, z: 0 });
+        normal.turn_with_profile(0.0, 100.0, 1.0, false);
+        inverted.turn_with_profile(0.0, 100.0, 1.0, true);
+        assert!(normal.pitch_radians < -0.2);
+        assert!(inverted.pitch_radians > -0.2);
     }
 }

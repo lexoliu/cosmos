@@ -89,6 +89,7 @@ fn hud_view_model_respects_gameplay_settings() {
         GameplaySettings {
             hints_enabled: true,
             coordinates_visible: true,
+            ..GameplaySettings::default()
         },
     );
     assert!(visible.next_hint.is_some());
@@ -101,6 +102,7 @@ fn hud_view_model_respects_gameplay_settings() {
         GameplaySettings {
             hints_enabled: false,
             coordinates_visible: false,
+            ..GameplaySettings::default()
         },
     );
     assert!(hidden.next_hint.is_none());

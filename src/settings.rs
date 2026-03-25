@@ -60,6 +60,7 @@ impl AudioLevels {
 pub struct GameplaySettings {
     pub hints_enabled: bool,
     pub coordinates_visible: bool,
+    pub crosshair_style: CrosshairStyle,
 }
 
 impl Default for GameplaySettings {
@@ -67,7 +68,47 @@ impl Default for GameplaySettings {
         Self {
             hints_enabled: true,
             coordinates_visible: false,
+            crosshair_style: CrosshairStyle::Plus,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CrosshairStyle {
+    Plus,
+    Dot,
+    Ring,
+}
+
+impl CrosshairStyle {
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [Self::Plus, Self::Dot, Self::Ring]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LookSettings {
+    pub mouse_sensitivity: f32,
+    pub invert_y: bool,
+}
+
+impl Default for LookSettings {
+    fn default() -> Self {
+        Self {
+            mouse_sensitivity: 1.0,
+            invert_y: false,
+        }
+    }
+}
+
+impl LookSettings {
+    pub fn validate(self) {
+        assert!(
+            (0.1..=4.0).contains(&self.mouse_sensitivity),
+            "mouse sensitivity {} is outside 0.1..=4.0",
+            self.mouse_sensitivity
+        );
     }
 }
 
@@ -314,6 +355,7 @@ pub struct AppSettings {
     pub audio: AudioLevels,
     pub controls: InputBindings,
     pub gamepad: GamepadBindings,
+    pub look: LookSettings,
     pub gameplay: GameplaySettings,
 }
 
@@ -325,6 +367,7 @@ impl Default for AppSettings {
             audio: AudioLevels::default(),
             controls: InputBindings::default(),
             gamepad: GamepadBindings::default(),
+            look: LookSettings::default(),
             gameplay: GameplaySettings::default(),
         }
     }
@@ -357,6 +400,7 @@ impl AppSettings {
 
     pub fn validate(&self) {
         self.audio.validate();
+        self.look.validate();
     }
 }
 
@@ -386,9 +430,9 @@ mod tests {
     use winit::keyboard::Key;
 
     use super::{
-        AppSettings, BindingAction, CharacterBinding, GamepadBindingAction, GamepadBindings,
-        GamepadButtonBinding, GameplaySettings, GraphicsQuality, InputBindings,
-        default_settings_path,
+        AppSettings, BindingAction, CharacterBinding, CrosshairStyle, GamepadBindingAction,
+        GamepadBindings, GamepadButtonBinding, GameplaySettings, GraphicsQuality, InputBindings,
+        LookSettings, default_settings_path,
     };
     use crate::i18n::Language;
 
@@ -432,9 +476,14 @@ mod tests {
         let mut settings = AppSettings {
             language: Language::Japanese,
             graphics_quality: GraphicsQuality::High,
+            look: LookSettings {
+                mouse_sensitivity: 1.75,
+                invert_y: true,
+            },
             gameplay: GameplaySettings {
                 hints_enabled: false,
                 coordinates_visible: true,
+                crosshair_style: CrosshairStyle::Ring,
             },
             ..AppSettings::default()
         };
@@ -448,6 +497,19 @@ mod tests {
 
         let loaded = AppSettings::load_or_default(&path).expect("load settings");
         assert_eq!(loaded, settings);
+    }
+
+    #[test]
+    fn look_settings_reject_out_of_range_sensitivity() {
+        let settings = AppSettings {
+            look: LookSettings {
+                mouse_sensitivity: 5.0,
+                invert_y: false,
+            },
+            ..AppSettings::default()
+        };
+        let result = std::panic::catch_unwind(|| settings.validate());
+        assert!(result.is_err());
     }
 
     #[test]

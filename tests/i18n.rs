@@ -33,6 +33,10 @@ fn language_bundles_load() {
     assert_eq!(ja.strings().hud.torso, "胴体");
     assert_eq!(zh.strings().hud.left_arm, "左臂");
     assert_eq!(ko.strings().hud.right_leg, "오른다리");
+    assert_eq!(en.strings().hud.machine_recipe, "Recipe");
+    assert_eq!(ja.strings().hud.machine_status_working, "稼働中");
+    assert_eq!(zh.strings().hud.machine_insert_selected, "放入当前选中物品");
+    assert_eq!(ko.strings().hud.machine_extract_output, "출력 회수");
     assert_eq!(zh.strings().settings.simplified_chinese, "简体中文");
     assert_eq!(ko.strings().settings.korean, "한국어");
     assert_eq!(en.strings().loading.title, "Launching Cosmos");

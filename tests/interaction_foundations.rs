@@ -5,7 +5,8 @@ use cosmos::i18n::{Language, Localizer};
 use cosmos::ingame::{InGameSession, SurvivalMeter, SurvivalStats};
 use cosmos::interaction::{
     AchievementMenuViewModel, Blueprint, BlueprintVoxel, BodySilhouetteViewModel, BuildBrush,
-    ChatCommand, ChatState, DebugOverlayViewModel, MirrorPlane, SurvivalHudViewModel,
+    ChatCommand, ChatState, DebugOverlayViewModel, MachinePanelViewModel, MirrorPlane,
+    SurvivalHudViewModel,
     WarningOverlayKind, WarningOverlayViewModel,
 };
 use cosmos::settings::GameplaySettings;
@@ -232,6 +233,43 @@ fn body_silhouette_reports_part_health() {
     assert_eq!(silhouette.head.label, "Head");
     assert_eq!(silhouette.left_arm.health_value, 54);
     assert_eq!(silhouette.right_leg.health_value, 0);
+}
+
+#[test]
+fn machine_panel_view_model_reports_live_machine_state() {
+    let mut session = session_for_hud();
+    let localizer = Localizer::load(Language::English);
+    let furnace_material = session
+        .materials()
+        .id_of("furnace")
+        .expect("furnace material");
+    let machine_pos = WorldPos {
+        x: session.player_position().x,
+        y: session.player_position().y + 2,
+        z: session.player_position().z,
+    };
+    let _ = session.world_mut().set_voxel_lazy(
+        machine_pos,
+        cosmos_core::voxel::Voxel {
+            material: furnace_material,
+            temperature: 293,
+            ..cosmos_core::voxel::Voxel::VACUUM
+        },
+    );
+
+    assert!(session.open_machine_panel(machine_pos));
+    let machine = session
+        .machine_panel_snapshot()
+        .expect("machine panel snapshot");
+    assert!(!machine.recipes.is_empty());
+    assert_eq!(machine.progress_percent, 0);
+
+    let panel = MachinePanelViewModel::from_session(&mut session, &localizer.strings().hud)
+        .expect("machine panel");
+    assert_eq!(panel.recipe_label, "Recipe");
+    assert_eq!(panel.status_value, "Working");
+    assert_eq!(panel.input_label, "Input");
+    assert_eq!(panel.output_label, "Output");
 }
 
 fn session_for_hud() -> InGameSession {

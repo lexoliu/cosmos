@@ -6,12 +6,14 @@ use cosmos_core::achievement::{
 use cosmos_core::coord::{LocalPos, WorldPos};
 use cosmos_core::direction::Direction;
 use cosmos_core::voxel::MaterialId;
+use cosmos_industry::MachineStatus;
 
 use crate::actors::PlayerBodyParts;
 use crate::camera::CameraState;
 use crate::i18n::{HudStrings, Localizer};
 use crate::ingame::{
-    DebugOverlaySnapshot, InGameSession, InteractionTarget, SurvivalMeter, SurvivalStats,
+    DebugOverlaySnapshot, InGameSession, InteractionTarget, MachinePanelSnapshot, SurvivalMeter,
+    SurvivalStats,
 };
 use crate::settings::GameplaySettings;
 
@@ -450,6 +452,47 @@ pub struct BodySilhouetteViewModel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineRecipeOptionViewModel {
+    pub id: u16,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineBufferEntryViewModel {
+    pub name: String,
+    pub count: u16,
+    pub durability_percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachinePanelViewModel {
+    pub title: String,
+    pub recipe_label: String,
+    pub no_recipe_label: String,
+    pub selected_recipe_id: Option<u16>,
+    pub selected_recipe_name: String,
+    pub recipes: Vec<MachineRecipeOptionViewModel>,
+    pub status_label: String,
+    pub status_value: String,
+    pub progress_label: String,
+    pub progress_percent: u8,
+    pub power_label: String,
+    pub power_percent: u8,
+    pub temperature_label: String,
+    pub temperature_kelvin: u16,
+    pub input_label: String,
+    pub output_label: String,
+    pub empty_label: String,
+    pub input_buffer: Vec<MachineBufferEntryViewModel>,
+    pub output_buffer: Vec<MachineBufferEntryViewModel>,
+    pub insert_selected_label: String,
+    pub extract_output_label: String,
+    pub selected_item_name: String,
+    pub can_insert_selected: bool,
+    pub can_extract_output: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurvivalHudViewModel {
     pub compass: CompassViewModel,
     pub body_silhouette: BodySilhouetteViewModel,
@@ -639,6 +682,73 @@ impl BodySilhouetteViewModel {
     }
 }
 
+impl MachinePanelViewModel {
+    #[must_use]
+    pub fn from_session(session: &mut InGameSession, strings: &HudStrings) -> Option<Self> {
+        let MachinePanelSnapshot {
+            pos,
+            machine_name,
+            status,
+            recipe,
+            recipes,
+            progress_percent,
+            power_percent,
+            temperature_kelvin,
+            input_buffer,
+            output_buffer,
+            selected_item_name,
+            can_insert_selected,
+            can_extract_output,
+        } = session.machine_panel_snapshot()?;
+        let selected_recipe_name = recipe
+            .and_then(|selected_id| {
+                recipes
+                    .iter()
+                    .find(|entry| entry.id == selected_id)
+                    .map(|entry| entry.name.clone())
+            })
+            .unwrap_or_else(|| strings.machine_no_recipe.clone());
+        Some(Self {
+            title: format!("{} ({}, {}, {})", machine_name, pos.x, pos.y, pos.z),
+            recipe_label: strings.machine_recipe.clone(),
+            no_recipe_label: strings.machine_no_recipe.clone(),
+            selected_recipe_id: recipe,
+            selected_recipe_name,
+            recipes: recipes
+                .into_iter()
+                .map(|entry| MachineRecipeOptionViewModel {
+                    id: entry.id,
+                    name: entry.name,
+                })
+                .collect(),
+            status_label: strings.machine_status.clone(),
+            status_value: machine_status_label(status, strings).to_owned(),
+            progress_label: strings.machine_progress.clone(),
+            progress_percent,
+            power_label: strings.machine_power.clone(),
+            power_percent,
+            temperature_label: strings.machine_temperature.clone(),
+            temperature_kelvin,
+            input_label: strings.machine_input.clone(),
+            output_label: strings.machine_output.clone(),
+            empty_label: strings.machine_empty.clone(),
+            input_buffer: input_buffer
+                .into_iter()
+                .map(machine_buffer_entry_view_model)
+                .collect(),
+            output_buffer: output_buffer
+                .into_iter()
+                .map(machine_buffer_entry_view_model)
+                .collect(),
+            insert_selected_label: strings.machine_insert_selected.clone(),
+            extract_output_label: strings.machine_extract_output.clone(),
+            selected_item_name,
+            can_insert_selected,
+            can_extract_output,
+        })
+    }
+}
+
 impl SurvivalHudViewModel {
     #[must_use]
     pub fn from_session(
@@ -750,6 +860,25 @@ fn body_part_view_model(health_value: u16, label: &str) -> BodyPartViewModel {
     BodyPartViewModel {
         label: label.to_owned(),
         health_value,
+    }
+}
+
+fn machine_status_label<'a>(status: MachineStatus, strings: &'a HudStrings) -> &'a str {
+    match status {
+        MachineStatus::Idle => &strings.machine_status_idle,
+        MachineStatus::Working => &strings.machine_status_working,
+        MachineStatus::Blocked => &strings.machine_status_blocked,
+        MachineStatus::Unpowered => &strings.machine_status_unpowered,
+    }
+}
+
+fn machine_buffer_entry_view_model(
+    entry: crate::ingame::MachinePanelBufferEntrySnapshot,
+) -> MachineBufferEntryViewModel {
+    MachineBufferEntryViewModel {
+        name: entry.name,
+        count: entry.count,
+        durability_percent: entry.durability_percent,
     }
 }
 

@@ -15,8 +15,8 @@ use crate::camera::{CameraMove, CameraState};
 use crate::game_mode::GameMode;
 use crate::i18n::Language;
 use crate::interaction::{
-    AchievementMenuViewModel, AchievementToastViewModel, ChatMessageKind, SurvivalHudViewModel,
-    WarningOverlayKind, WarningOverlayViewModel,
+    AchievementMenuViewModel, AchievementToastViewModel, ChatMessageKind, MachinePanelViewModel,
+    SurvivalHudViewModel, WarningOverlayKind, WarningOverlayViewModel,
 };
 use crate::menu_view::{LoadingViewModel, StartMenuItemViewModel, StartMenuViewModel};
 use crate::render_bridge::RenderBridge;
@@ -1129,6 +1129,115 @@ fn draw_body_part_label(ui: &mut egui::Ui, part: &crate::interaction::BodyPartVi
     );
 }
 
+fn draw_machine_panel(
+    ctx: &egui::Context,
+    session: &mut crate::ingame::InGameSession,
+    machine_panel: &MachinePanelViewModel,
+) {
+    let mut open = true;
+    let mut next_recipe = machine_panel.selected_recipe_id;
+    egui::Window::new(machine_panel.title.clone())
+        .default_width(360.0)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{}: {}",
+                    machine_panel.status_label, machine_panel.status_value
+                ));
+                ui.separator();
+                ui.label(format!(
+                    "{}: {}%",
+                    machine_panel.progress_label, machine_panel.progress_percent
+                ));
+            });
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{}: {}%",
+                    machine_panel.power_label, machine_panel.power_percent
+                ));
+                ui.separator();
+                ui.label(format!(
+                    "{}: {}K",
+                    machine_panel.temperature_label, machine_panel.temperature_kelvin
+                ));
+            });
+            egui::ComboBox::from_label(&machine_panel.recipe_label)
+                .selected_text(&machine_panel.selected_recipe_name)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut next_recipe,
+                        None,
+                        &machine_panel.no_recipe_label,
+                    );
+                    for recipe in &machine_panel.recipes {
+                        ui.selectable_value(&mut next_recipe, Some(recipe.id), &recipe.name);
+                    }
+                });
+            ui.separator();
+            ui.label(RichText::new(&machine_panel.input_label).strong());
+            if machine_panel.input_buffer.is_empty() {
+                ui.small(&machine_panel.empty_label);
+            } else {
+                for entry in &machine_panel.input_buffer {
+                    draw_machine_buffer_entry(ui, entry);
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new(&machine_panel.output_label).strong());
+            if machine_panel.output_buffer.is_empty() {
+                ui.small(&machine_panel.empty_label);
+            } else {
+                for entry in &machine_panel.output_buffer {
+                    draw_machine_buffer_entry(ui, entry);
+                }
+            }
+            ui.separator();
+            ui.small(format!(
+                "{}: {}",
+                machine_panel.insert_selected_label, machine_panel.selected_item_name
+            ));
+            if ui
+                .add_enabled(
+                    machine_panel.can_insert_selected,
+                    egui::Button::new(&machine_panel.insert_selected_label),
+                )
+                .clicked()
+            {
+                let _ = session.insert_selected_into_machine_panel();
+            }
+            if ui
+                .add_enabled(
+                    machine_panel.can_extract_output,
+                    egui::Button::new(&machine_panel.extract_output_label),
+                )
+                .clicked()
+            {
+                let _ = session.extract_from_machine_panel();
+            }
+        });
+    if next_recipe != machine_panel.selected_recipe_id {
+        let _ = session.set_machine_panel_recipe(next_recipe);
+    }
+    if !open {
+        session.close_machine_panel();
+    }
+}
+
+fn draw_machine_buffer_entry(
+    ui: &mut egui::Ui,
+    entry: &crate::interaction::MachineBufferEntryViewModel,
+) {
+    let label = match entry.durability_percent {
+        Some(durability_percent) => format!(
+            "{} x{} ({}%)",
+            entry.name, entry.count, durability_percent
+        ),
+        None => format!("{} x{}", entry.name, entry.count),
+    };
+    ui.small(label);
+}
+
 fn body_part_color(health_value: u16) -> Color32 {
     match health_value {
         76..=u16::MAX => Color32::from_rgb(110, 220, 140),
@@ -1190,6 +1299,8 @@ fn draw_screen_ui(
                     &localizer.strings().hud,
                 )
             });
+            let machine_panel =
+                MachinePanelViewModel::from_session(session, &localizer.strings().hud);
             let achievements =
                 AchievementMenuViewModel::from_progress(session.achievements(), session.progress());
             draw_warning_overlay(ctx, &hud.warning_overlay, frame_index);
@@ -1346,6 +1457,10 @@ fn draw_screen_ui(
                             }
                         });
                     });
+            }
+
+            if let Some(machine_panel) = machine_panel {
+                draw_machine_panel(ctx, session, &machine_panel);
             }
 
             if let Some(editor) = session.script_editor().cloned() {

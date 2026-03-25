@@ -14,13 +14,14 @@ use cosmos_core::crop::CropRegistry;
 use cosmos_core::direction::Direction;
 use cosmos_core::item::{HOTBAR_SIZE, Inventory, ItemRegistry, ItemStack};
 use cosmos_core::material::MaterialRegistry;
-use cosmos_core::recipe::RecipeRegistry;
+use cosmos_core::recipe::{RecipeId, RecipeRegistry};
 use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_core::voxel::MaterialId;
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
 use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
 use cosmos_industry::{
     AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState,
+    MachineStatus,
     MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
     machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
 };
@@ -238,12 +239,48 @@ pub struct InGameSession {
     pending_packets: Vec<ServerPacket>,
     stats: SurvivalStats,
     scent_trail: VecDeque<WorldPos>,
+    machine_panel: Option<MachinePanelState>,
     world_tick: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InteractionProbeResult {
     pub hit: Option<InteractionTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MachinePanelState {
+    pub pos: WorldPos,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachinePanelRecipeSnapshot {
+    pub id: RecipeId,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachinePanelBufferEntrySnapshot {
+    pub name: String,
+    pub count: u16,
+    pub durability_percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachinePanelSnapshot {
+    pub pos: WorldPos,
+    pub machine_name: String,
+    pub status: MachineStatus,
+    pub recipe: Option<RecipeId>,
+    pub recipes: Vec<MachinePanelRecipeSnapshot>,
+    pub progress_percent: u8,
+    pub power_percent: u8,
+    pub temperature_kelvin: u16,
+    pub input_buffer: Vec<MachinePanelBufferEntrySnapshot>,
+    pub output_buffer: Vec<MachinePanelBufferEntrySnapshot>,
+    pub selected_item_name: String,
+    pub can_insert_selected: bool,
+    pub can_extract_output: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -324,6 +361,7 @@ impl InGameSession {
             pending_packets: Vec::new(),
             stats: Self::initial_stats(game_mode),
             scent_trail: VecDeque::new(),
+            machine_panel: None,
             world_tick: 0,
         };
         session.record_player_scent(spawn);
@@ -436,6 +474,129 @@ impl InGameSession {
     #[must_use]
     pub fn inventory(&self) -> &Inventory {
         &self.inventory
+    }
+
+    #[must_use]
+    pub fn machine_panel(&self) -> Option<MachinePanelState> {
+        self.machine_panel
+    }
+
+    pub fn close_machine_panel(&mut self) {
+        self.machine_panel = None;
+    }
+
+    pub fn open_machine_panel(&mut self, pos: WorldPos) -> bool {
+        let world_material = self.world.get_voxel_lazy(pos).material;
+        if self.machines.get_by_material(world_material).is_none() {
+            return false;
+        }
+        if !self.machine_blocks.contains_key(&pos) {
+            let state = self.default_machine_state(pos, world_material);
+            self.machine_blocks.insert(pos, state);
+        }
+        self.machine_panel = Some(MachinePanelState { pos });
+        true
+    }
+
+    #[must_use]
+    pub fn machine_panel_snapshot(&mut self) -> Option<MachinePanelSnapshot> {
+        let panel = self.machine_panel?;
+        if !self.machine_blocks.contains_key(&panel.pos) {
+            self.machine_panel = None;
+            return None;
+        }
+        let machine = self
+            .machine_blocks
+            .get(&panel.pos)
+            .expect("open machine panel must point to a stored machine");
+        let machine_def = self
+            .machines
+            .get_by_material(machine.actor.material)
+            .expect("open machine panel must point to a known machine material");
+        let machine_name = self
+            .materials
+            .name_of(machine.actor.material)
+            .unwrap_or_else(|| panic!("missing machine material name {}", machine.actor.material))
+            .to_owned();
+        let recipes = self
+            .recipes
+            .for_machine_material(machine.actor.material)
+            .map(|(id, recipe)| MachinePanelRecipeSnapshot {
+                id,
+                name: recipe.name.as_ref().to_owned(),
+            })
+            .collect();
+        let input_buffer = machine
+            .state
+            .input_buffer
+            .iter()
+            .map(|stack| self.machine_panel_buffer_entry(*stack))
+            .collect();
+        let output_buffer = machine
+            .state
+            .output_buffer
+            .iter()
+            .map(|stack| self.machine_panel_buffer_entry(*stack))
+            .collect();
+        Some(MachinePanelSnapshot {
+            pos: panel.pos,
+            machine_name,
+            status: machine.state.status(),
+            recipe: machine.state.recipe,
+            recipes,
+            progress_percent: (machine.state.progress_fraction(&self.recipes) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8,
+            power_percent: (power_satisfaction_milli(machine.state.powered) / 10) as u8,
+            temperature_kelvin: machine.state.temperature,
+            input_buffer,
+            output_buffer,
+            selected_item_name: self.selected_item_name().to_owned(),
+            can_insert_selected: self.selected_item().is_some_and(|selected| {
+                matches!(
+                    self.items[selected.item].kind,
+                    cosmos_core::item::ItemKind::Fuel { .. }
+                ) || machine.state.input_buffer.len() < usize::from(machine_def.max_input_slots)
+            }),
+            can_extract_output: !machine.state.output_buffer.is_empty(),
+        })
+    }
+
+    pub fn set_machine_panel_recipe(&mut self, recipe: Option<RecipeId>) -> bool {
+        let Some(panel) = self.machine_panel else {
+            return false;
+        };
+        let machine = self
+            .machine_blocks
+            .get_mut(&panel.pos)
+            .expect("open machine panel must point to a stored machine");
+        if let Some(recipe_id) = recipe {
+            let recipe = self
+                .recipes
+                .get(recipe_id)
+                .unwrap_or_else(|| panic!("machine panel recipe {recipe_id} is missing"));
+            assert_eq!(
+                recipe.machine_material, machine.actor.material,
+                "machine panel recipe {} does not belong to material {}",
+                recipe.name, machine.actor.material
+            );
+        }
+        machine.state.set_recipe(recipe);
+        true
+    }
+
+    pub fn insert_selected_into_machine_panel(&mut self) -> bool {
+        let Some(panel) = self.machine_panel else {
+            return false;
+        };
+        self.insert_selected_into_machine(panel.pos)
+    }
+
+    pub fn extract_from_machine_panel(&mut self) -> bool {
+        let Some(panel) = self.machine_panel else {
+            return false;
+        };
+        self.extract_from_machine(panel.pos)
     }
 
     #[must_use]
@@ -942,6 +1103,7 @@ impl InGameSession {
         let Some(material) = self.remove_world_actor_or_voxel(target.hit) else {
             return false;
         };
+        self.close_machine_panel_at(target.hit);
         self.machine_blocks.remove(&target.hit);
         self.mechanical_blocks.remove(&target.hit);
         let item = self
@@ -1039,10 +1201,7 @@ impl InGameSession {
             return self.open_processor_editor(target.hit);
         }
         if self.machines.get_by_material(target.material).is_some() {
-            if self.selected_item().is_some() {
-                return self.insert_selected_into_machine(target.hit);
-            }
-            return self.extract_from_machine(target.hit);
+            return self.open_machine_panel(target.hit);
         }
         self.place_selected()
     }
@@ -1251,6 +1410,25 @@ impl InGameSession {
     fn apply_material_event(&mut self, material: MaterialId, amount: u64) {
         if let Some(event) = gather_event_for_material(&self.materials, material) {
             self.apply_event(event, amount);
+        }
+    }
+
+    fn machine_panel_buffer_entry(&self, stack: ItemStack) -> MachinePanelBufferEntrySnapshot {
+        let durability_percent = stack.durability.map(|durability| {
+            let max_durability = self.items[stack.item]
+                .default_durability()
+                .unwrap_or_else(|| panic!("durable machine item {} is missing a max value", stack.item));
+            ((durability.min(max_durability) * 100) / max_durability.max(1)) as u8
+        });
+        let name = self
+            .items
+            .name_of(stack.item)
+            .unwrap_or_else(|| panic!("missing item name for {}", stack.item))
+            .to_owned();
+        MachinePanelBufferEntrySnapshot {
+            name,
+            count: stack.count,
+            durability_percent,
         }
     }
 
@@ -1534,9 +1712,16 @@ impl InGameSession {
                 self.script_editor = None;
             }
         }
+        self.close_machine_panel_at(pos);
         self.machine_blocks.remove(&pos);
         self.processor_radios.remove(&pos);
         self.processor_disks.remove(&pos);
+    }
+
+    fn close_machine_panel_at(&mut self, pos: WorldPos) {
+        if self.machine_panel.is_some_and(|panel| panel.pos == pos) {
+            self.machine_panel = None;
+        }
     }
 
     fn toggle_robot_mode(&mut self, pos: WorldPos) -> bool {
@@ -3461,7 +3646,7 @@ mod tests {
 
     use super::{
         ChatMessageKind, DEFAULT_SURVIVAL_VALUE, InGameSession, InteractionProbeResult,
-        InteractionTarget, QUICKBAR_SIZE,
+        InteractionTarget, MachinePanelState, QUICKBAR_SIZE,
     };
 
     fn registry() -> PlanetRegistry {
@@ -4119,19 +4304,24 @@ mod tests {
         });
         session.select_slot(6);
         assert!(session.interact_target());
+        assert_eq!(
+            session.machine_panel(),
+            Some(MachinePanelState { pos: furnace_pos })
+        );
+        assert!(session.insert_selected_into_machine_panel());
         session.select_slot(7);
-        assert!(session.interact_target());
+        assert!(session.insert_selected_into_machine_panel());
 
         for _ in 0..220 {
             let _ = session.tick_world();
         }
 
         session.select_slot(8);
-        assert!(session.interact_target());
+        assert!(session.extract_from_machine_panel());
         assert!(session.available_count(iron_material) > 0);
         assert!(
             session
-                .progress()
+            .progress()
                 .is_unlocked(&cosmos_core::achievement::AchievementId::new("alchemist"))
         );
     }

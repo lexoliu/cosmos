@@ -104,6 +104,19 @@ impl RecipeRegistry {
     }
 
     #[must_use]
+    pub fn for_machine_material(
+        &self,
+        machine_material: MaterialId,
+    ) -> impl Iterator<Item = (RecipeId, &RecipeDef)> {
+        self.recipes.iter().enumerate().filter_map(move |(index, recipe)| {
+            (recipe.machine_material == machine_material).then_some((
+                u16::try_from(index).expect("recipe registry index must fit within RecipeId"),
+                recipe,
+            ))
+        })
+    }
+
+    #[must_use]
     pub fn iter(&self) -> impl Iterator<Item = &RecipeDef> {
         self.recipes.iter()
     }

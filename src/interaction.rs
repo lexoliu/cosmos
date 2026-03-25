@@ -9,7 +9,9 @@ use cosmos_core::voxel::MaterialId;
 
 use crate::camera::CameraState;
 use crate::i18n::{HudStrings, Localizer};
-use crate::ingame::{DebugOverlaySnapshot, InGameSession, InteractionTarget, SurvivalStats};
+use crate::ingame::{
+    DebugOverlaySnapshot, InGameSession, InteractionTarget, SurvivalMeter, SurvivalStats,
+};
 use crate::settings::GameplaySettings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,6 +411,27 @@ pub struct DebugOverlayViewModel {
     pub lines: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarningOverlayKind {
+    LowHealth,
+    Freezing,
+    Overheating,
+    LowOxygen,
+    Radiation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarningOverlayEntryViewModel {
+    pub kind: WarningOverlayKind,
+    pub label: String,
+    pub strength_percent: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WarningOverlayViewModel {
+    pub entries: Vec<WarningOverlayEntryViewModel>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurvivalHudViewModel {
     pub compass: CompassViewModel,
@@ -433,6 +456,7 @@ pub struct SurvivalHudViewModel {
     pub chat_hint: String,
     pub achievement_title: String,
     pub toasts: Vec<AchievementToastViewModel>,
+    pub warning_overlay: WarningOverlayViewModel,
 }
 
 impl AchievementToastViewModel {
@@ -541,10 +565,52 @@ impl DebugOverlayViewModel {
     }
 }
 
+impl WarningOverlayViewModel {
+    #[must_use]
+    pub fn from_state(
+        stats: SurvivalStats,
+        environment_temperature_kelvin: f32,
+        strings: &HudStrings,
+    ) -> Self {
+        let mut entries = Vec::new();
+        push_warning(
+            &mut entries,
+            WarningOverlayKind::LowHealth,
+            strings.warning_low_health.clone(),
+            remaining_meter_strength(stats.health.value(), 25),
+        );
+        push_warning(
+            &mut entries,
+            WarningOverlayKind::LowOxygen,
+            strings.warning_low_oxygen.clone(),
+            remaining_meter_strength(stats.oxygen.value(), 25),
+        );
+        push_warning(
+            &mut entries,
+            WarningOverlayKind::Radiation,
+            strings.warning_radiation.clone(),
+            accumulated_meter_strength(stats.radiation.value(), 50),
+        );
+        push_warning(
+            &mut entries,
+            WarningOverlayKind::Freezing,
+            strings.warning_freezing.clone(),
+            cold_warning_strength(environment_temperature_kelvin),
+        );
+        push_warning(
+            &mut entries,
+            WarningOverlayKind::Overheating,
+            strings.warning_overheating.clone(),
+            heat_warning_strength(environment_temperature_kelvin),
+        );
+        Self { entries }
+    }
+}
+
 impl SurvivalHudViewModel {
     #[must_use]
     pub fn from_session(
-        session: &InGameSession,
+        session: &mut InGameSession,
         camera: Option<CameraState>,
         toasts: Vec<AchievementToastViewModel>,
         localizer: &Localizer,
@@ -552,6 +618,7 @@ impl SurvivalHudViewModel {
     ) -> Self {
         let hud = &localizer.strings().hud;
         let camera = camera.unwrap_or_else(|| CameraState::from_spawn(session.player_position()));
+        let environment_temperature_kelvin = session.environment_temperature_kelvin();
         let SurvivalStats {
             health,
             hunger,
@@ -608,6 +675,17 @@ impl SurvivalHudViewModel {
             chat_hint: hud.chat_hint.clone(),
             achievement_title: hud.achievements.clone(),
             toasts,
+            warning_overlay: WarningOverlayViewModel::from_state(
+                SurvivalStats {
+                    health,
+                    hunger,
+                    oxygen,
+                    body_temperature,
+                    radiation,
+                },
+                environment_temperature_kelvin,
+                hud,
+            ),
         }
     }
 }
@@ -617,6 +695,61 @@ fn distance_between(a: WorldPos, b: WorldPos) -> u32 {
     let dy = (a.y - b.y) as f64;
     let dz = (a.z - b.z) as f64;
     (dx.mul_add(dx, dy.mul_add(dy, dz * dz)).sqrt().round()) as u32
+}
+
+fn push_warning(
+    entries: &mut Vec<WarningOverlayEntryViewModel>,
+    kind: WarningOverlayKind,
+    label: String,
+    strength_percent: u8,
+) {
+    if strength_percent == 0 {
+        return;
+    }
+    entries.push(WarningOverlayEntryViewModel {
+        kind,
+        label,
+        strength_percent,
+    });
+}
+
+fn remaining_meter_strength(value: u16, threshold: u16) -> u8 {
+    if value >= threshold {
+        return 0;
+    }
+    (((threshold - value) * 100).div_ceil(threshold)) as u8
+}
+
+fn accumulated_meter_strength(value: u16, threshold: u16) -> u8 {
+    if value < threshold {
+        return 0;
+    }
+    (((value - threshold) * 100) / (SurvivalMeter::MAX - threshold).max(1)) as u8
+}
+
+fn cold_warning_strength(environment_temperature_kelvin: f32) -> u8 {
+    const FREEZING_POINT_KELVIN: f32 = 273.15;
+    const MAX_COLD_DELTA: f32 = 60.0;
+    proportional_temperature_strength(
+        FREEZING_POINT_KELVIN - environment_temperature_kelvin,
+        MAX_COLD_DELTA,
+    )
+}
+
+fn heat_warning_strength(environment_temperature_kelvin: f32) -> u8 {
+    const HEAT_WARNING_KELVIN: f32 = 320.0;
+    const MAX_HEAT_DELTA: f32 = 80.0;
+    proportional_temperature_strength(
+        environment_temperature_kelvin - HEAT_WARNING_KELVIN,
+        MAX_HEAT_DELTA,
+    )
+}
+
+fn proportional_temperature_strength(delta_kelvin: f32, max_delta: f32) -> u8 {
+    if delta_kelvin <= 0.0 {
+        return 0;
+    }
+    ((delta_kelvin.min(max_delta) / max_delta) * 100.0).ceil() as u8
 }
 
 fn next_hint_for_session(

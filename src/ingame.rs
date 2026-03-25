@@ -826,6 +826,10 @@ impl InGameSession {
         self.stats
     }
 
+    pub fn environment_temperature_kelvin(&mut self) -> f32 {
+        self.approximate_temperature(self.player_position())
+    }
+
     #[must_use]
     pub fn next_hint(&self) -> Option<AchievementId> {
         for id in [

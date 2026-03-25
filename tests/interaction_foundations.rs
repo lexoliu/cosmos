@@ -1,10 +1,11 @@
 use cosmos::camera::CameraState;
 use cosmos::game_mode::GameMode;
 use cosmos::i18n::{Language, Localizer};
-use cosmos::ingame::InGameSession;
+use cosmos::ingame::{InGameSession, SurvivalMeter, SurvivalStats};
 use cosmos::interaction::{
     AchievementMenuViewModel, Blueprint, BlueprintVoxel, BuildBrush, ChatCommand, ChatState,
-    DebugOverlayViewModel, MirrorPlane, SurvivalHudViewModel,
+    DebugOverlayViewModel, MirrorPlane, SurvivalHudViewModel, WarningOverlayKind,
+    WarningOverlayViewModel,
 };
 use cosmos::settings::GameplaySettings;
 use cosmos_compiled_assets as compiled_assets;
@@ -81,11 +82,12 @@ fn achievement_menu_view_reports_progress() {
 
 #[test]
 fn hud_view_model_respects_gameplay_settings() {
-    let session = session_for_hud();
+    let mut session = session_for_hud();
     let localizer = Localizer::load(Language::English);
+    let camera = CameraState::from_spawn(session.player_position());
     let visible = SurvivalHudViewModel::from_session(
-        &session,
-        Some(CameraState::from_spawn(session.player_position())),
+        &mut session,
+        Some(camera),
         Vec::new(),
         &localizer,
         GameplaySettings {
@@ -98,10 +100,11 @@ fn hud_view_model_respects_gameplay_settings() {
     assert!(visible.coordinates.is_some());
     assert_eq!(visible.compass.cardinal, "N");
     assert_eq!(visible.compass.markers.len(), 1);
+    assert!(visible.warning_overlay.entries.is_empty());
 
     let hidden = SurvivalHudViewModel::from_session(
-        &session,
-        Some(CameraState::from_spawn(session.player_position())),
+        &mut session,
+        Some(camera),
         Vec::new(),
         &localizer,
         GameplaySettings {
@@ -129,6 +132,65 @@ fn debug_overlay_reports_world_snapshot() {
             .any(|line| line.contains("Planet: start"))
     );
     assert!(debug.lines.iter().any(|line| line.contains("FPS: 120")));
+}
+
+#[test]
+fn warning_overlay_reports_critical_states() {
+    let localizer = Localizer::load(Language::English);
+    let warnings = WarningOverlayViewModel::from_state(
+        SurvivalStats {
+            health: SurvivalMeter::new(10),
+            hunger: SurvivalMeter::new(100),
+            oxygen: SurvivalMeter::new(12),
+            body_temperature: SurvivalMeter::new(100),
+            radiation: SurvivalMeter::new(75),
+        },
+        240.0,
+        &localizer.strings().hud,
+    );
+
+    assert!(warnings.entries.iter().any(|entry| {
+        entry.kind == WarningOverlayKind::LowHealth
+            && entry.label == "Low Health"
+            && entry.strength_percent > 0
+    }));
+    assert!(warnings.entries.iter().any(|entry| {
+        entry.kind == WarningOverlayKind::LowOxygen
+            && entry.label == "Low Oxygen"
+            && entry.strength_percent > 0
+    }));
+    assert!(warnings.entries.iter().any(|entry| {
+        entry.kind == WarningOverlayKind::Radiation
+            && entry.label == "Radiation Alert"
+            && entry.strength_percent > 0
+    }));
+    assert!(warnings.entries.iter().any(|entry| {
+        entry.kind == WarningOverlayKind::Freezing
+            && entry.label == "Freezing"
+            && entry.strength_percent > 0
+    }));
+    assert!(
+        !warnings
+            .entries
+            .iter()
+            .any(|entry| entry.kind == WarningOverlayKind::Overheating)
+    );
+}
+
+#[test]
+fn warning_overlay_detects_overheating() {
+    let localizer = Localizer::load(Language::English);
+    let warnings = WarningOverlayViewModel::from_state(
+        SurvivalStats::default(),
+        360.0,
+        &localizer.strings().hud,
+    );
+
+    assert!(warnings.entries.iter().any(|entry| {
+        entry.kind == WarningOverlayKind::Overheating
+            && entry.label == "Overheating"
+            && entry.strength_percent > 0
+    }));
 }
 
 fn session_for_hud() -> InGameSession {

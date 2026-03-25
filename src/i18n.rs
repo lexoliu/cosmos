@@ -71,6 +71,7 @@ pub struct SettingsStrings {
     pub title: String,
     pub language: String,
     pub quality: String,
+    pub vsync: String,
     pub quality_standard: String,
     pub quality_high: String,
     pub audio: String,

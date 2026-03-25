@@ -2,7 +2,7 @@ use wgpu::{
     Backends, DeviceDescriptor, InstanceDescriptor, Limits, PowerPreference, RequestAdapterOptions,
 };
 
-use crate::context::{RenderContext, SurfaceConfig};
+use crate::context::{RenderContext, SurfaceConfig, select_present_mode};
 use crate::error::RenderError;
 use crate::platform::PlatformCapabilities;
 use crate::present::ComputePresenter;
@@ -95,6 +95,26 @@ impl GpuContext {
             capabilities: detected_capabilities,
             presenter,
         })
+    }
+
+    pub fn set_vsync_enabled(&mut self, vsync_enabled: bool) -> Result<(), RenderError> {
+        let capabilities = self.surface.get_capabilities(&self.adapter);
+        let present_mode = select_present_mode(&capabilities.present_modes, vsync_enabled)?;
+        if self.surface_config.present_mode == present_mode {
+            return Ok(());
+        }
+        self.surface_config.present_mode = present_mode;
+        self.surface.configure(&self.device, &self.surface_config);
+        self.render_ctx = RenderContext {
+            surface: SurfaceConfig {
+                width: self.surface_config.width,
+                height: self.surface_config.height,
+                present_mode,
+                format: self.surface_config.format,
+                alpha_mode: self.surface_config.alpha_mode,
+            },
+        };
+        Ok(())
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {

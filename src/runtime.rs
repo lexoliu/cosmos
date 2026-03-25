@@ -808,6 +808,8 @@ impl ClientRuntime {
         let Some(gpu) = &mut self.gpu else {
             return;
         };
+        gpu.set_vsync_enabled(self.app.settings.vsync_enabled)
+            .expect("reconfigure present mode from app settings");
         gpu.presenter
             .set_overlay_state(self.frame_index, value, value_max);
         if let (Some(camera), AppScreen::InGame(session)) = (&mut self.camera, &self.app.screen) {
@@ -1412,6 +1414,7 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
                 };
                 ui.radio_value(&mut draft.graphics_quality, quality, label);
             }
+            ui.checkbox(&mut draft.vsync_enabled, &settings.vsync);
             ui.add_space(12.0);
             ui.heading(&settings.audio);
             ui.add(

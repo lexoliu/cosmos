@@ -11,6 +11,7 @@ fn settings_persist_language_quality_audio_and_bindings() {
     let mut settings = AppSettings {
         language: Language::SimplifiedChinese,
         graphics_quality: GraphicsQuality::High,
+        vsync_enabled: false,
         ..AppSettings::default()
     };
     settings.audio.master = 0.55;
@@ -36,5 +37,6 @@ fn settings_persist_language_quality_audio_and_bindings() {
     let source = fs::read_to_string(&path).expect("read settings source");
     assert!(source.contains("language = \"SimplifiedChinese\""));
     assert!(source.contains("graphics_quality = \"High\""));
+    assert!(source.contains("vsync_enabled = false"));
     assert!(source.contains("camera_fov_degrees = 72.0"));
 }

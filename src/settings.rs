@@ -391,6 +391,7 @@ impl InputBindings {
 pub struct AppSettings {
     pub language: Language,
     pub graphics_quality: GraphicsQuality,
+    pub vsync_enabled: bool,
     pub audio: AudioLevels,
     pub controls: InputBindings,
     pub gamepad: GamepadBindings,
@@ -404,6 +405,7 @@ impl Default for AppSettings {
         Self {
             language: Language::English,
             graphics_quality: GraphicsQuality::default(),
+            vsync_enabled: true,
             audio: AudioLevels::default(),
             controls: InputBindings::default(),
             gamepad: GamepadBindings::default(),
@@ -519,6 +521,7 @@ mod tests {
         let mut settings = AppSettings {
             language: Language::Japanese,
             graphics_quality: GraphicsQuality::High,
+            vsync_enabled: false,
             look: LookSettings {
                 mouse_sensitivity: 1.75,
                 invert_y: true,

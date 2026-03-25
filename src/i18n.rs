@@ -101,6 +101,8 @@ pub struct SettingsStrings {
     pub crosshair_plus: String,
     pub crosshair_dot: String,
     pub crosshair_ring: String,
+    pub accessibility: String,
+    pub ui_scale: String,
     pub press_key: String,
     pub english: String,
     pub japanese: String,

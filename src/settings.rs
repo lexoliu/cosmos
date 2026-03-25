@@ -112,6 +112,27 @@ impl LookSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AccessibilitySettings {
+    pub ui_scale: f32,
+}
+
+impl Default for AccessibilitySettings {
+    fn default() -> Self {
+        Self { ui_scale: 1.0 }
+    }
+}
+
+impl AccessibilitySettings {
+    pub fn validate(self) {
+        assert!(
+            (0.75..=1.75).contains(&self.ui_scale),
+            "ui scale {} is outside 0.75..=1.75",
+            self.ui_scale
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharacterBinding {
     key: char,
@@ -357,6 +378,7 @@ pub struct AppSettings {
     pub gamepad: GamepadBindings,
     pub look: LookSettings,
     pub gameplay: GameplaySettings,
+    pub accessibility: AccessibilitySettings,
 }
 
 impl Default for AppSettings {
@@ -369,6 +391,7 @@ impl Default for AppSettings {
             gamepad: GamepadBindings::default(),
             look: LookSettings::default(),
             gameplay: GameplaySettings::default(),
+            accessibility: AccessibilitySettings::default(),
         }
     }
 }
@@ -401,6 +424,7 @@ impl AppSettings {
     pub fn validate(&self) {
         self.audio.validate();
         self.look.validate();
+        self.accessibility.validate();
     }
 }
 
@@ -430,9 +454,9 @@ mod tests {
     use winit::keyboard::Key;
 
     use super::{
-        AppSettings, BindingAction, CharacterBinding, CrosshairStyle, GamepadBindingAction,
-        GamepadBindings, GamepadButtonBinding, GameplaySettings, GraphicsQuality, InputBindings,
-        LookSettings, default_settings_path,
+        AccessibilitySettings, AppSettings, BindingAction, CharacterBinding, CrosshairStyle,
+        GamepadBindingAction, GamepadBindings, GamepadButtonBinding, GameplaySettings,
+        GraphicsQuality, InputBindings, LookSettings, default_settings_path,
     };
     use crate::i18n::Language;
 
@@ -485,6 +509,7 @@ mod tests {
                 coordinates_visible: true,
                 crosshair_style: CrosshairStyle::Ring,
             },
+            accessibility: AccessibilitySettings { ui_scale: 1.25 },
             ..AppSettings::default()
         };
         settings.controls.set_binding(
@@ -506,6 +531,16 @@ mod tests {
                 mouse_sensitivity: 5.0,
                 invert_y: false,
             },
+            ..AppSettings::default()
+        };
+        let result = std::panic::catch_unwind(|| settings.validate());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn accessibility_settings_reject_out_of_range_scale() {
+        let settings = AppSettings {
+            accessibility: AccessibilitySettings { ui_scale: 2.0 },
             ..AppSettings::default()
         };
         let result = std::panic::catch_unwind(|| settings.validate());

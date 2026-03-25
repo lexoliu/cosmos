@@ -957,6 +957,7 @@ fn draw_screen_ui(
     save_thumbnail: Option<&TextureHandle>,
 ) {
     let localizer = app.localizer.clone();
+    ctx.set_zoom_factor(app.settings.accessibility.ui_scale);
     if matches!(app.screen, AppScreen::StartMenu(_)) {
         draw_start_menu_ui(ctx, app, &localizer, save_thumbnail);
         return;
@@ -1497,6 +1498,12 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
                 };
                 ui.radio_value(&mut draft.gameplay.crosshair_style, style, label);
             }
+            ui.add_space(12.0);
+            ui.heading(&settings.accessibility);
+            ui.add(
+                egui::Slider::new(&mut draft.accessibility.ui_scale, 0.75..=1.75)
+                    .text(&settings.ui_scale),
+            );
             ui.add_space(12.0);
             if ui.button(&settings.back).clicked() {
                 go_back = true;

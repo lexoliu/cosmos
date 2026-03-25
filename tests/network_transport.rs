@@ -2,11 +2,24 @@ use cosmos_core::actor::ActorPose;
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::creature::{BodyVariation, DropEntry};
 use cosmos_core::direction::Direction;
+use cosmos_core::identity::DisplayName;
 use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram, WasmComponent};
 use cosmos_net::{
-    ChunkDataPacket, ClientPacket, CreatureDeath, CreatureSpawn, CreatureUpdate, ScriptData,
-    ServerFrame, ServerPacket, SessionId, StreamChannel, StreamRoute, Tick,
+    AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ClientPacket, CreatureDeath, CreatureSpawn,
+    CreatureUpdate, ScriptData, ServerFrame, ServerPacket, SessionId, StreamChannel, StreamRoute,
+    Tick,
 };
+use ed25519_dalek::SigningKey;
+
+fn sample_auth(seed: u8) -> AuthRequest {
+    AuthRequest::signed(
+        &SigningKey::from_bytes(&[seed; 32]),
+        DisplayName::new(format!("player-{seed}")).expect("display name"),
+        [0; AUTH_CHALLENGE_BYTES],
+        u64::from(seed),
+        None,
+    )
+}
 
 #[test]
 fn chunk_packet_round_trips_through_lz4_helper() {
@@ -19,7 +32,7 @@ fn chunk_packet_round_trips_through_lz4_helper() {
 #[test]
 fn packet_constructor_helpers_match_expected_variants() {
     assert!(matches!(
-        ClientPacket::hello(SessionId(7), 1),
+        ClientPacket::hello(SessionId(7), 1, sample_auth(7)),
         ClientPacket::Hello { .. }
     ));
     assert!(matches!(
@@ -29,6 +42,10 @@ fn packet_constructor_helpers_match_expected_variants() {
     assert!(matches!(
         ServerPacket::welcome(1),
         ServerPacket::Welcome { .. }
+    ));
+    assert!(matches!(
+        ServerPacket::auth_challenge([0; AUTH_CHALLENGE_BYTES]),
+        ServerPacket::AuthChallenge { .. }
     ));
     assert!(matches!(
         ServerPacket::pong(Tick(4)),

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -20,6 +20,7 @@ use cosmos_core::creature::{
 };
 use cosmos_core::crop::CropRegistry;
 use cosmos_core::direction::Direction;
+use cosmos_core::identity::{IdentityCode, SignedPlayerIdentity};
 use cosmos_core::item::{Inventory, ItemRegistry, ItemStack};
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::recipe::RecipeRegistry;
@@ -33,8 +34,9 @@ use cosmos_industry::{
     machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
 };
 use cosmos_net::{
-    ChunkDataPacket, ClientPacket, PlayerId, PredictedInput, PredictedState, PredictionHistory,
-    RoutedPacket, ScriptId, ServerFrame, ServerPacket, SessionId, Tick,
+    AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ClientPacket, PlayerId, PredictedInput,
+    PredictedState, PredictionHistory, RoutedPacket, ScriptId, ServerFrame, ServerPacket,
+    SessionId, Tick,
 };
 use cosmos_planet::{
     GameWorld, PlanetDef, gather_event_for_material, insert_stack, place_voxel_for_player,
@@ -55,8 +57,9 @@ use cosmos_storage::{
     world_pos_key,
 };
 use quinn::{RecvStream, SendStream};
+use rand_core::RngCore;
 use rustc_hash::FxHashMap;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, MissedTickBehavior};
 use tracing::{info, warn};
 
@@ -76,12 +79,68 @@ struct ServerArgs {
     max_ticks: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerAccessConfig {
+    whitelist_enabled: bool,
+    invite_only: bool,
+    admins: BTreeSet<IdentityCode>,
+    banned: BTreeSet<IdentityCode>,
+    allowed: BTreeSet<IdentityCode>,
+}
+
+impl Default for ServerAccessConfig {
+    fn default() -> Self {
+        Self {
+            whitelist_enabled: false,
+            invite_only: false,
+            admins: BTreeSet::new(),
+            banned: BTreeSet::new(),
+            allowed: BTreeSet::new(),
+        }
+    }
+}
+
+impl ServerAccessConfig {
+    fn authorize(&self, identity_code: IdentityCode) -> Result<(), String> {
+        if self.banned.contains(&identity_code) {
+            return Err(format!("identity {identity_code} is banned"));
+        }
+        if self.admins.contains(&identity_code) {
+            return Ok(());
+        }
+        if self.invite_only && !self.allowed.contains(&identity_code) {
+            return Err(format!("identity {identity_code} is not invited"));
+        }
+        if self.whitelist_enabled && !self.allowed.contains(&identity_code) {
+            return Err(format!("identity {identity_code} is not whitelisted"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerWorldConfig {
+    auto_save_interval_seconds: u64,
+    backup_count: usize,
+}
+
+impl Default for ServerWorldConfig {
+    fn default() -> Self {
+        Self {
+            auto_save_interval_seconds: 300,
+            backup_count: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
     protocol: u32,
     prewarm_radius: i32,
     script_budget: GlobalScriptBudget,
     voice_routing: VoiceRouting,
+    access: ServerAccessConfig,
+    world: ServerWorldConfig,
 }
 
 impl ServerConfig {
@@ -95,6 +154,8 @@ impl ServerConfig {
                 fuel_ceiling_per_tick: 1_000_000,
             },
             voice_routing: VoiceRouting::default(),
+            access: ServerAccessConfig::default(),
+            world: ServerWorldConfig::default(),
         }
     }
 }
@@ -110,6 +171,8 @@ struct ConnectedClient {
 struct PlayerState {
     player: PlayerId,
     session: SessionId,
+    identity_code: IdentityCode,
+    display_name: String,
     position: WorldPos,
     connected: bool,
     inventory: Inventory,
@@ -179,7 +242,7 @@ pub enum ServerRuntimeError {
 enum ServerEvent {
     Connected {
         session: SessionId,
-        protocol: u32,
+        identity: SignedPlayerIdentity,
         outbound: mpsc::UnboundedSender<ServerFrame>,
     },
     Packet {
@@ -336,7 +399,7 @@ impl Server {
         );
         server
             .world
-            .prewarm_spawn_area(&server.active_planet, config.prewarm_radius);
+            .prewarm_spawn_area(&server.active_planet, server.config.prewarm_radius);
         server.restore_chunks();
         server.machine_blocks.clear();
         server.restore_machine_blocks();
@@ -356,8 +419,17 @@ impl Server {
     }
 
     #[must_use]
-    pub fn connect_local(&mut self, session: SessionId, protocol: u32) -> ServerFrame {
-        ServerFrame::from_routed_packets(self.tick, self.connect(session, protocol))
+    pub fn connect_local(&mut self, session: SessionId, auth: AuthRequest) -> ServerFrame {
+        let packets = match authenticate_connection(
+            &self.config,
+            self.config.protocol,
+            auth,
+            [0; AUTH_CHALLENGE_BYTES],
+        ) {
+            Ok(identity) => self.connect(session, identity),
+            Err(message) => vec![ServerPacket::error(message).into_routed()],
+        };
+        ServerFrame::from_routed_packets(self.tick, packets)
     }
 
     #[must_use]
@@ -387,9 +459,15 @@ impl Server {
         ServerFrame::from_routed_packets(self.tick, self.tick_once())
     }
 
-    fn connect(&mut self, session: SessionId, protocol: u32) -> Vec<RoutedPacket<ServerPacket>> {
+    fn connect(
+        &mut self,
+        session: SessionId,
+        identity: SignedPlayerIdentity,
+    ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = PlayerId(self.next_player_id);
         self.next_player_id += 1;
+        let identity_code = identity.code();
+        let display_name = identity.display_name().as_str().to_owned();
         let spawn = self
             .active_planet
             .spawn_point
@@ -422,21 +500,14 @@ impl Server {
         self.players.push(PlayerState {
             player,
             session,
+            identity_code,
+            display_name,
             position,
             connected: true,
             inventory,
             achievements,
         });
         let mut outgoing = vec![ServerPacket::welcome(self.config.protocol).into_routed()];
-        if protocol != self.config.protocol {
-            outgoing.push(
-                ServerPacket::error(format!(
-                    "client protocol {} does not match server protocol {}",
-                    protocol, self.config.protocol
-                ))
-                .into_routed(),
-            );
-        }
         outgoing.extend(
             self.storage
                 .load_chat_history(32)
@@ -481,7 +552,19 @@ impl Server {
         packet: ClientPacket,
     ) -> Vec<RoutedPacket<ServerPacket>> {
         match packet {
-            ClientPacket::Hello { session, protocol } => self.connect(session, protocol),
+            ClientPacket::Hello {
+                session,
+                protocol,
+                auth,
+            } => match authenticate_connection(
+                &self.config,
+                protocol,
+                auth,
+                [0; AUTH_CHALLENGE_BYTES],
+            ) {
+                Ok(identity) => self.connect(session, identity),
+                Err(message) => vec![ServerPacket::error(message).into_routed()],
+            },
             ClientPacket::Ping { at } => vec![ServerPacket::pong(at).into_routed()],
             ClientPacket::Subscribe { region } => self.handle_subscribe(session, region),
             ClientPacket::Input { tick } => self.handle_input(session, tick),
@@ -865,7 +948,7 @@ impl Server {
         session: SessionId,
         content: String,
     ) -> Vec<RoutedPacket<ServerPacket>> {
-        let sender = player_name(session);
+        let sender = self.player_for_session(session).display_name.clone();
         self.storage
             .append_chat(
                 self.tick.0 * SERVER_TICK_MILLIS,
@@ -2517,87 +2600,77 @@ impl Server {
         &mut self,
         endpoint: cosmos_net::ServerEndpoint,
         max_ticks: Option<u64>,
+        mut shutdown: Option<oneshot::Receiver<()>>,
     ) -> Result<(), ServerRuntimeError> {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let accept_endpoint = endpoint.endpoint.clone();
+        let connection_config = self.config.clone();
         let accept_task = tokio::spawn(async move {
-            accept_connections(accept_endpoint, event_tx).await;
+            accept_connections(accept_endpoint, event_tx, connection_config).await;
         });
         let mut connections = FxHashMap::default();
         let mut interval = tokio::time::interval(Duration::from_millis(SERVER_TICK_MILLIS));
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    let frame = ServerFrame::from_routed_packets(self.tick, self.tick_once());
-                    if !frame.is_empty() {
-                        info!(
-                            tick = self.tick.0,
-                            routed_packets = frame.packet_count(),
-                            chat_packets = frame.chat.len(),
-                            entity_packets = frame.entity_state.len(),
-                            chunk_packets = frame.chunk_data.len(),
-                            voxel_packets = frame.voxel_ops.len(),
-                            "authoritative server tick produced updates"
-                        );
-                        broadcast_frame(&mut connections, frame);
+            if let Some(shutdown_rx) = shutdown.as_mut() {
+                tokio::select! {
+                    _ = shutdown_rx => break,
+                    _ = interval.tick() => {
+                        let frame = ServerFrame::from_routed_packets(self.tick, self.tick_once());
+                        if !frame.is_empty() {
+                            info!(
+                                tick = self.tick.0,
+                                routed_packets = frame.packet_count(),
+                                chat_packets = frame.chat.len(),
+                                entity_packets = frame.entity_state.len(),
+                                chunk_packets = frame.chunk_data.len(),
+                                voxel_packets = frame.voxel_ops.len(),
+                                "authoritative server tick produced updates"
+                            );
+                            broadcast_frame(&mut connections, frame);
+                        }
+                        if max_ticks.is_some_and(|limit| self.tick.0 >= limit) {
+                            break;
+                        }
                     }
-                    if max_ticks.is_some_and(|limit| self.tick.0 >= limit) {
-                        break;
+                    maybe_event = event_rx.recv() => {
+                        let Some(event) = maybe_event else {
+                            break;
+                        };
+                        self.handle_runtime_event(event, &mut connections);
                     }
                 }
-                maybe_event = event_rx.recv() => {
-                    let Some(event) = maybe_event else {
-                        break;
-                    };
-                    match event {
-                        ServerEvent::Connected {
-                            session,
-                            protocol,
-                            outbound,
-                        } => {
-                            assert!(
-                                connections.insert(session, outbound).is_none(),
-                                "duplicate active session {session:?}"
+            } else {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let frame = ServerFrame::from_routed_packets(self.tick, self.tick_once());
+                        if !frame.is_empty() {
+                            info!(
+                                tick = self.tick.0,
+                                routed_packets = frame.packet_count(),
+                                chat_packets = frame.chat.len(),
+                                entity_packets = frame.entity_state.len(),
+                                chunk_packets = frame.chunk_data.len(),
+                                voxel_packets = frame.voxel_ops.len(),
+                                "authoritative server tick produced updates"
                             );
-                            send_direct_packets(
-                                &mut connections,
-                                session,
-                                self.tick,
-                                self.connect(session, protocol),
-                            );
+                            broadcast_frame(&mut connections, frame);
                         }
-                        ServerEvent::Packet { session, packet } => {
-                            match packet {
-                                ClientPacket::VoiceFrame { opus_data } => {
-                                    dispatch_targeted_packets(
-                                        &mut connections,
-                                        self.tick,
-                                        self.route_voice_packets(session, opus_data),
-                                    );
-                                }
-                                packet => {
-                                    let responses = self.handle_client_packet(session, packet);
-                                    dispatch_session_packets(
-                                        &mut connections,
-                                        session,
-                                        self.tick,
-                                        responses,
-                                    );
-                                }
-                            }
+                        if max_ticks.is_some_and(|limit| self.tick.0 >= limit) {
+                            break;
                         }
-                        ServerEvent::Disconnected { session } => {
-                            let responses = self.disconnect(session);
-                            dispatch_disconnect_packets(&mut connections, session, self.tick, responses);
-                        }
+                    }
+                    maybe_event = event_rx.recv() => {
+                        let Some(event) = maybe_event else {
+                            break;
+                        };
+                        self.handle_runtime_event(event, &mut connections);
                     }
                 }
             }
         }
         endpoint.endpoint.close(0u32.into(), b"server shutdown");
         accept_task.abort();
-        endpoint.endpoint.wait_idle().await;
         Ok(())
     }
 
@@ -2620,6 +2693,48 @@ impl Server {
             }
             if max_ticks.is_some_and(|limit| self.tick.0 >= limit) {
                 break;
+            }
+        }
+    }
+
+    fn handle_runtime_event(
+        &mut self,
+        event: ServerEvent,
+        connections: &mut FxHashMap<SessionId, mpsc::UnboundedSender<ServerFrame>>,
+    ) {
+        match event {
+            ServerEvent::Connected {
+                session,
+                identity,
+                outbound,
+            } => {
+                assert!(
+                    connections.insert(session, outbound).is_none(),
+                    "duplicate active session {session:?}"
+                );
+                send_direct_packets(
+                    connections,
+                    session,
+                    self.tick,
+                    self.connect(session, identity),
+                );
+            }
+            ServerEvent::Packet { session, packet } => match packet {
+                ClientPacket::VoiceFrame { opus_data } => {
+                    dispatch_targeted_packets(
+                        connections,
+                        self.tick,
+                        self.route_voice_packets(session, opus_data),
+                    );
+                }
+                packet => {
+                    let responses = self.handle_client_packet(session, packet);
+                    dispatch_session_packets(connections, session, self.tick, responses);
+                }
+            },
+            ServerEvent::Disconnected { session } => {
+                let responses = self.disconnect(session);
+                dispatch_disconnect_packets(connections, session, self.tick, responses);
             }
         }
     }
@@ -2679,8 +2794,22 @@ fn candidate_directions(origin: WorldPos, target: WorldPos) -> Vec<Direction> {
     directions
 }
 
-fn player_name(session: SessionId) -> String {
-    format!("player-{}", session.0)
+fn authenticate_connection(
+    config: &ServerConfig,
+    protocol: u32,
+    auth: AuthRequest,
+    challenge_nonce: [u8; AUTH_CHALLENGE_BYTES],
+) -> Result<SignedPlayerIdentity, String> {
+    if protocol != config.protocol {
+        return Err(format!(
+            "client protocol {} does not match server protocol {}",
+            protocol, config.protocol
+        ));
+    }
+    let identity = auth
+        .verify(challenge_nonce)
+        .map_err(|error| format!("identity verification failed: {error}"))?;
+    config.access.authorize(identity.code()).map(|()| identity)
 }
 
 fn player_position_wire(pos: WorldPos) -> cosmos_net::Vec3Wire {
@@ -2711,16 +2840,18 @@ fn chunk_coords_in_radius(center: ChunkCoord, radius: u32) -> Vec<ChunkCoord> {
 async fn accept_connections(
     endpoint: quinn::Endpoint,
     event_tx: mpsc::UnboundedSender<ServerEvent>,
+    config: ServerConfig,
 ) {
     loop {
         let Some(incoming) = endpoint.accept().await else {
             break;
         };
         let event_tx = event_tx.clone();
+        let config = config.clone();
         tokio::spawn(async move {
             match incoming.await {
                 Ok(connection) => {
-                    if let Err(error) = handle_connection(connection, event_tx).await {
+                    if let Err(error) = handle_connection(connection, event_tx, &config).await {
                         warn!(?error, "connection task exited with error");
                     }
                 }
@@ -2735,8 +2866,42 @@ async fn accept_connections(
 async fn handle_connection(
     connection: quinn::Connection,
     event_tx: mpsc::UnboundedSender<ServerEvent>,
+    config: &ServerConfig,
 ) -> Result<(), ServerRuntimeError> {
-    let (mut send, mut recv) = connection.accept_bi().await?;
+    let (mut send, mut recv) = connection.open_bi().await?;
+    let mut challenge_nonce = [0_u8; AUTH_CHALLENGE_BYTES];
+    rand_core::OsRng.fill_bytes(&mut challenge_nonce);
+    write_server_frame(
+        &mut send,
+        &ServerFrame::from_routed_packets(
+            Tick(0),
+            vec![ServerPacket::auth_challenge(challenge_nonce).into_routed()],
+        ),
+    )
+    .await?;
+    let (session, identity) = match read_client_packet(&mut recv).await? {
+        Some(ClientPacket::Hello {
+            session,
+            protocol,
+            auth,
+        }) => match authenticate_connection(config, protocol, auth, challenge_nonce) {
+            Ok(identity) => (session, identity),
+            Err(message) => {
+                write_server_frame(
+                    &mut send,
+                    &ServerFrame::from_routed_packets(
+                        Tick(0),
+                        vec![ServerPacket::error(message).into_routed()],
+                    ),
+                )
+                .await?;
+                let _ = send.finish();
+                return Ok(());
+            }
+        },
+        Some(packet) => panic!("client must respond to auth challenge with hello, got {packet:?}"),
+        None => return Ok(()),
+    };
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
     let writer = tokio::spawn(async move {
         while let Some(frame) = outbound_rx.recv().await {
@@ -2745,22 +2910,18 @@ async fn handle_connection(
         let _ = send.finish();
         Ok::<(), ServerRuntimeError>(())
     });
-    let mut active_session = None;
+    let active_session = Some(session);
+    event_tx
+        .send(ServerEvent::Connected {
+            session,
+            identity,
+            outbound: outbound_tx.clone(),
+        })
+        .map_err(|_| ServerRuntimeError::ChannelClosed)?;
     while let Some(packet) = read_client_packet(&mut recv).await? {
         match packet {
-            ClientPacket::Hello { session, protocol } => {
-                assert!(
-                    active_session.is_none(),
-                    "client sent duplicate hello for {session:?}"
-                );
-                active_session = Some(session);
-                event_tx
-                    .send(ServerEvent::Connected {
-                        session,
-                        protocol,
-                        outbound: outbound_tx.clone(),
-                    })
-                    .map_err(|_| ServerRuntimeError::ChannelClosed)?;
+            ClientPacket::Hello { session, .. } => {
+                panic!("client sent duplicate hello for {session:?}");
             }
             packet => {
                 let session =
@@ -2911,6 +3072,7 @@ fn dispatch_targeted_packets(
 fn packet_is_broadcast(packet: &ServerPacket) -> bool {
     match packet {
         ServerPacket::Welcome { .. }
+        | ServerPacket::AuthChallenge { .. }
         | ServerPacket::Pong { .. }
         | ServerPacket::Ack { .. }
         | ServerPacket::ChunkData(_)
@@ -2958,6 +3120,7 @@ mod tests {
     use cosmos_audio::VoiceRouting;
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::direction::Direction;
+    use cosmos_core::identity::DisplayName;
     use cosmos_core::item::ItemStack;
     use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
     use cosmos_core::voxel::Voxel;
@@ -2966,16 +3129,59 @@ mod tests {
         SoilState,
     };
     use cosmos_net::{
-        ChunkDataPacket, ChunkSnapshotField, ClientEndpoint, ClientPacket, PacketKind,
-        ProtocolError, ScriptId, ServerFrame, ServerPacket, SessionId, StreamChannel,
+        AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ChunkSnapshotField, ClientEndpoint,
+        ClientPacket, PacketKind, ProtocolError, ScriptId, ServerFrame, ServerPacket, SessionId,
+        StreamChannel,
     };
     use cosmos_physics::KeplerOrbit;
     use cosmos_script::runtime::{OrbitContextSample, ThrusterSample};
     use cosmos_script::{ProcessorId, SCRIPT_ACTION_RANGE, compile_wasm_component};
     use cosmos_storage::ScriptDiskPageRecord;
+    use ed25519_dalek::SigningKey;
+    use quinn::RecvStream;
     use rustc_hash::FxHashMap;
+    use tokio::sync::oneshot;
+    use tokio::time::{Duration, Instant, timeout};
+
+    fn test_auth(session: SessionId, challenge_nonce: [u8; AUTH_CHALLENGE_BYTES]) -> AuthRequest {
+        let seed = u8::try_from(session.0).expect("test session id must fit in u8");
+        AuthRequest::signed(
+            &SigningKey::from_bytes(&[seed; 32]),
+            DisplayName::new(format!("player-{}", session.0)).expect("display name"),
+            challenge_nonce,
+            session.0,
+            None,
+        )
+    }
+
+    fn test_hello(session: SessionId) -> ClientPacket {
+        ClientPacket::hello(session, 1, test_auth(session, [0; AUTH_CHALLENGE_BYTES]))
+    }
+
     fn tick_wasm(body: &str) -> Vec<u8> {
         compile_wasm_component(&format!("(module {body})")).expect("compile test wasm component")
+    }
+
+    async fn read_frame_until(
+        recv: &mut RecvStream,
+        timeout_duration: Duration,
+        predicate: impl Fn(&ServerFrame) -> bool,
+    ) -> ServerFrame {
+        let deadline = Instant::now() + timeout_duration;
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .expect("frame predicate timed out");
+            let frame_bytes = timeout(remaining, read_message_bytes(recv))
+                .await
+                .expect("read server frame timed out")
+                .expect("read server frame")
+                .expect("server frame bytes");
+            let frame = ServerFrame::decode(&frame_bytes).expect("decode server frame");
+            if predicate(&frame) {
+                return frame;
+            }
+        }
     }
 
     #[test]
@@ -2983,7 +3189,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
 
-        let hello = server.handle_client_packet(SessionId(7), ClientPacket::hello(SessionId(7), 1));
+        let hello = server.handle_client_packet(SessionId(7), test_hello(SessionId(7)));
         assert!(matches!(hello[0].packet, ServerPacket::Welcome { .. }));
         assert_eq!(hello[0].route.channel, StreamChannel::Chat);
         assert!(
@@ -3020,10 +3226,58 @@ mod tests {
     }
 
     #[test]
+    fn banned_identity_is_rejected_before_join() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = ServerConfig::new(1);
+        let banned = test_auth(SessionId(9), [0; AUTH_CHALLENGE_BYTES])
+            .identity
+            .into_signed()
+            .expect("signed identity")
+            .code();
+        config.access.banned.insert(banned);
+        let mut server = Server::with_config(dir.path().join("server.redb"), config);
+
+        let packets = server.handle_client_packet(SessionId(9), test_hello(SessionId(9)));
+
+        assert!(matches!(
+            &packets[0].packet,
+            ServerPacket::Error { message } if message.contains("banned")
+        ));
+        assert!(server.clients.is_empty());
+    }
+
+    #[test]
+    fn whitelist_blocks_unknown_identity_until_allowed() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = ServerConfig::new(1);
+        config.access.whitelist_enabled = true;
+        let allowed = test_auth(SessionId(10), [0; AUTH_CHALLENGE_BYTES])
+            .identity
+            .into_signed()
+            .expect("signed identity")
+            .code();
+        config.access.allowed.insert(allowed);
+        let mut server = Server::with_config(dir.path().join("server.redb"), config);
+
+        let blocked = server.handle_client_packet(SessionId(11), test_hello(SessionId(11)));
+        assert!(matches!(
+            &blocked[0].packet,
+            ServerPacket::Error { message } if message.contains("whitelisted")
+        ));
+
+        let allowed_packets = server.handle_client_packet(SessionId(10), test_hello(SessionId(10)));
+        assert!(matches!(
+            allowed_packets[0].packet,
+            ServerPacket::Welcome { .. }
+        ));
+        assert_eq!(server.clients.len(), 1);
+    }
+
+    #[test]
     fn input_and_voxel_ops_emit_ack_and_authoritative_updates() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(1), ClientPacket::hello(SessionId(1), 1));
+        let _ = server.handle_client_packet(SessionId(1), test_hello(SessionId(1)));
 
         let input = server.handle_client_packet(
             SessionId(1),
@@ -3068,7 +3322,7 @@ mod tests {
     fn script_save_validates_and_returns_script_packets() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(2), ClientPacket::hello(SessionId(2), 1));
+        let _ = server.handle_client_packet(SessionId(2), test_hello(SessionId(2)));
 
         let packets = server.handle_client_packet(
             SessionId(2),
@@ -3094,7 +3348,7 @@ mod tests {
     fn python_script_runs_end_to_end_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(12), ClientPacket::hello(SessionId(12), 1));
+        let _ = server.handle_client_packet(SessionId(12), test_hello(SessionId(12)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x,
@@ -3177,7 +3431,7 @@ mod tests {
     fn python_script_reads_processor_temperature_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(16), ClientPacket::hello(SessionId(16), 1));
+        let _ = server.handle_client_packet(SessionId(16), test_hello(SessionId(16)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x,
@@ -3224,7 +3478,7 @@ mod tests {
     fn python_script_reads_processor_self_id_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(17), ClientPacket::hello(SessionId(17), 1));
+        let _ = server.handle_client_packet(SessionId(17), test_hello(SessionId(17)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x,
@@ -3262,7 +3516,7 @@ mod tests {
     fn python_script_reads_processor_gps_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(18), ClientPacket::hello(SessionId(18), 1));
+        let _ = server.handle_client_packet(SessionId(18), test_hello(SessionId(18)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x + 2,
@@ -3304,7 +3558,7 @@ mod tests {
     fn python_script_reads_distance_ahead_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(18), ClientPacket::hello(SessionId(18), 1));
+        let _ = server.handle_client_packet(SessionId(18), test_hello(SessionId(18)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x + 2,
@@ -3355,7 +3609,7 @@ mod tests {
     fn python_script_reads_agriculture_sensors_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(19), ClientPacket::hello(SessionId(19), 1));
+        let _ = server.handle_client_packet(SessionId(19), test_hello(SessionId(19)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x + 2,
@@ -3452,7 +3706,7 @@ mod tests {
     fn wasm_script_reads_agriculture_sensors_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(20), ClientPacket::hello(SessionId(20), 1));
+        let _ = server.handle_client_packet(SessionId(20), test_hello(SessionId(20)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x + 2,
@@ -3575,7 +3829,7 @@ mod tests {
     fn python_script_controls_agriculture_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(23), ClientPacket::hello(SessionId(23), 1));
+        let _ = server.handle_client_packet(SessionId(23), test_hello(SessionId(23)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x + 2,
@@ -3696,7 +3950,7 @@ mod tests {
     fn wasm_script_controls_agriculture_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(24), ClientPacket::hello(SessionId(24), 1));
+        let _ = server.handle_client_packet(SessionId(24), test_hello(SessionId(24)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x + 2,
@@ -3841,7 +4095,7 @@ mod tests {
     fn python_script_controls_mechanical_blocks_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(25), ClientPacket::hello(SessionId(25), 1));
+        let _ = server.handle_client_packet(SessionId(25), test_hello(SessionId(25)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x + 2,
@@ -3923,7 +4177,7 @@ mod tests {
     fn wasm_script_controls_mechanical_blocks_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(26), ClientPacket::hello(SessionId(26), 1));
+        let _ = server.handle_client_packet(SessionId(26), test_hello(SessionId(26)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x + 2,
@@ -4025,7 +4279,7 @@ mod tests {
     fn python_script_controls_thruster_and_reads_orbit_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(27), ClientPacket::hello(SessionId(27), 1));
+        let _ = server.handle_client_packet(SessionId(27), test_hello(SessionId(27)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x + 2,
@@ -4100,7 +4354,7 @@ mod tests {
     fn wasm_script_controls_thruster_and_reads_orbit_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(28), ClientPacket::hello(SessionId(28), 1));
+        let _ = server.handle_client_packet(SessionId(28), test_hello(SessionId(28)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x + 2,
@@ -4193,7 +4447,7 @@ mod tests {
     fn python_script_controls_logistics_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(21), ClientPacket::hello(SessionId(21), 1));
+        let _ = server.handle_client_packet(SessionId(21), test_hello(SessionId(21)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x + 2,
@@ -4317,7 +4571,7 @@ mod tests {
     fn wasm_script_controls_logistics_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(22), ClientPacket::hello(SessionId(22), 1));
+        let _ = server.handle_client_packet(SessionId(22), test_hello(SessionId(22)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x + 2,
@@ -4531,7 +4785,7 @@ mod tests {
     fn python_script_reads_creature_type_and_health_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(19), ClientPacket::hello(SessionId(19), 1));
+        let _ = server.handle_client_packet(SessionId(19), test_hello(SessionId(19)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x,
@@ -4582,7 +4836,7 @@ mod tests {
     fn python_script_lists_creatures_in_sensor_range_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(20), ClientPacket::hello(SessionId(20), 1));
+        let _ = server.handle_client_packet(SessionId(20), test_hello(SessionId(20)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x,
@@ -4648,7 +4902,7 @@ mod tests {
     fn python_script_targets_specific_creature_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(21), ClientPacket::hello(SessionId(21), 1));
+        let _ = server.handle_client_packet(SessionId(21), test_hello(SessionId(21)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x,
@@ -4689,7 +4943,7 @@ mod tests {
     fn python_script_targets_nearest_hostile_creature_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(22), ClientPacket::hello(SessionId(22), 1));
+        let _ = server.handle_client_packet(SessionId(22), test_hello(SessionId(22)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x,
@@ -4746,7 +5000,7 @@ mod tests {
     fn python_script_fires_weapon_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(23), ClientPacket::hello(SessionId(23), 1));
+        let _ = server.handle_client_packet(SessionId(23), test_hello(SessionId(23)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x,
@@ -4806,7 +5060,7 @@ mod tests {
     fn python_script_sets_machine_recipe_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(24), ClientPacket::hello(SessionId(24), 1));
+        let _ = server.handle_client_packet(SessionId(24), test_hello(SessionId(24)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x,
@@ -4870,7 +5124,7 @@ mod tests {
     fn python_scripts_exchange_radio_messages_across_server_ticks() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(26), ClientPacket::hello(SessionId(26), 1));
+        let _ = server.handle_client_packet(SessionId(26), test_hello(SessionId(26)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let sender_pos = WorldPos {
             x: spawn.x,
@@ -4933,7 +5187,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("server.redb");
         let mut server = Server::with_config(&path, ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(27), ClientPacket::hello(SessionId(27), 1));
+        let _ = server.handle_client_packet(SessionId(27), test_hello(SessionId(27)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x,
@@ -4994,7 +5248,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("server.redb");
         let mut server = Server::with_config(&path, ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(25), ClientPacket::hello(SessionId(25), 1));
+        let _ = server.handle_client_packet(SessionId(25), test_hello(SessionId(25)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x,
@@ -5054,7 +5308,7 @@ mod tests {
     fn running_script_moves_robot_and_tracks_progress() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(3), ClientPacket::hello(SessionId(3), 1));
+        let _ = server.handle_client_packet(SessionId(3), test_hello(SessionId(3)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x,
@@ -5136,7 +5390,7 @@ mod tests {
     fn running_python_script_moves_robot_and_tracks_progress() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(14), ClientPacket::hello(SessionId(14), 1));
+        let _ = server.handle_client_packet(SessionId(14), test_hello(SessionId(14)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x,
@@ -5226,7 +5480,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("server.redb");
         let mut server = Server::with_config(&path, ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(4), ClientPacket::hello(SessionId(4), 1));
+        let _ = server.handle_client_packet(SessionId(4), test_hello(SessionId(4)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x,
@@ -5371,7 +5625,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("server.redb");
         let mut server = Server::with_config(&path, ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(13), ClientPacket::hello(SessionId(13), 1));
+        let _ = server.handle_client_packet(SessionId(13), test_hello(SessionId(13)));
         let _ = server.tick_n(8);
         let before = server
             .creatures
@@ -5407,7 +5661,7 @@ mod tests {
     fn autonomous_ticks_advance_creatures_without_player_input() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(11), ClientPacket::hello(SessionId(11), 1));
+        let _ = server.handle_client_packet(SessionId(11), test_hello(SessionId(11)));
         let before = server
             .creatures
             .iter()
@@ -5432,7 +5686,7 @@ mod tests {
     fn maintenance_ticks_respawn_missing_species() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(12), ClientPacket::hello(SessionId(12), 1));
+        let _ = server.handle_client_packet(SessionId(12), test_hello(SessionId(12)));
         let removed = server.creatures.pop().expect("bootstrapped creature");
         let _ = server
             .world
@@ -5478,7 +5732,7 @@ mod tests {
     fn disconnect_marks_player_offline_and_emits_leave_packet() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(3), ClientPacket::hello(SessionId(3), 1));
+        let _ = server.handle_client_packet(SessionId(3), test_hello(SessionId(3)));
         assert_eq!(
             server.player_position(0),
             server.active_planet.spawn_point.expect("spawn point")
@@ -5494,7 +5748,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("server.redb");
         let mut server = Server::with_config(&path, ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(21), ClientPacket::hello(SessionId(21), 1));
+        let _ = server.handle_client_packet(SessionId(21), test_hello(SessionId(21)));
         let sent = server.handle_client_packet(
             SessionId(21),
             ClientPacket::ChatSend {
@@ -5505,8 +5759,7 @@ mod tests {
         drop(server);
 
         let mut server2 = Server::with_config(&path, ServerConfig::new(1));
-        let hello =
-            server2.handle_client_packet(SessionId(22), ClientPacket::hello(SessionId(22), 1));
+        let hello = server2.handle_client_packet(SessionId(22), test_hello(SessionId(22)));
 
         assert!(hello.iter().any(|packet| matches!(
             &packet.packet,
@@ -5520,7 +5773,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("server.redb");
         let mut server = Server::with_config(&path, ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(31), ClientPacket::hello(SessionId(31), 1));
+        let _ = server.handle_client_packet(SessionId(31), test_hello(SessionId(31)));
         let _ = server.handle_client_packet(
             SessionId(31),
             ClientPacket::Input {
@@ -5532,8 +5785,7 @@ mod tests {
         drop(server);
 
         let mut server2 = Server::with_config(&path, ServerConfig::new(1));
-        let hello =
-            server2.handle_client_packet(SessionId(31), ClientPacket::hello(SessionId(31), 1));
+        let hello = server2.handle_client_packet(SessionId(31), test_hello(SessionId(31)));
         let restored = server2.player_for_session(SessionId(31)).position;
 
         assert_eq!(restored, moved);
@@ -5555,9 +5807,9 @@ mod tests {
             server_gain_limit: 1.0,
         };
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
-        let _ = server.handle_client_packet(SessionId(41), ClientPacket::hello(SessionId(41), 1));
-        let _ = server.handle_client_packet(SessionId(42), ClientPacket::hello(SessionId(42), 1));
-        let _ = server.handle_client_packet(SessionId(43), ClientPacket::hello(SessionId(43), 1));
+        let _ = server.handle_client_packet(SessionId(41), test_hello(SessionId(41)));
+        let _ = server.handle_client_packet(SessionId(42), test_hello(SessionId(42)));
+        let _ = server.handle_client_packet(SessionId(43), test_hello(SessionId(43)));
 
         server.players[0].position = WorldPos { x: 0, y: 0, z: 0 };
         server.players[1].position = WorldPos { x: 3, y: 0, z: 0 };
@@ -5592,8 +5844,8 @@ mod tests {
             server_gain_limit: 1.0,
         };
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
-        let _ = server.handle_client_packet(SessionId(51), ClientPacket::hello(SessionId(51), 1));
-        let _ = server.handle_client_packet(SessionId(52), ClientPacket::hello(SessionId(52), 1));
+        let _ = server.handle_client_packet(SessionId(51), test_hello(SessionId(51)));
+        let _ = server.handle_client_packet(SessionId(52), test_hello(SessionId(52)));
 
         server.players[0].position = WorldPos { x: 0, y: 0, z: 0 };
         server.players[1].position = WorldPos { x: 2, y: 0, z: 0 };
@@ -5619,6 +5871,8 @@ mod tests {
         let endpoint = Server::bind_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .expect("bind server endpoint");
         let server_addr = endpoint.bind_addr;
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let server_thread = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -5626,46 +5880,93 @@ mod tests {
                 .expect("build test runtime")
                 .block_on(async move {
                     let mut server = Server::with_config(path, ServerConfig::new(1));
+                    ready_tx.send(()).expect("signal server ready");
                     server
-                        .run_with_endpoint(endpoint, Some(8))
+                        .run_with_endpoint(endpoint, None, Some(shutdown_rx))
                         .await
                         .expect("run networked server");
                 });
         });
+        timeout(Duration::from_secs(30), ready_rx)
+            .await
+            .expect("server ready timed out")
+            .expect("server ready channel closed");
 
         let client =
             ClientEndpoint::bind_insecure(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
                 .expect("bind insecure client");
-        let connection = client
-            .endpoint
-            .connect(server_addr, "localhost")
-            .expect("start connect")
+        let connection = timeout(
+            Duration::from_secs(10),
+            client
+                .endpoint
+                .connect(server_addr, "localhost")
+                .expect("start connect"),
+        )
+        .await
+        .expect("connect timed out")
+        .expect("connect");
+        let (mut send, mut recv) = timeout(Duration::from_secs(5), connection.accept_bi())
             .await
-            .expect("connect");
-        let (mut send, mut recv) = connection.open_bi().await.expect("open bi stream");
+            .expect("accept bi stream timed out")
+            .expect("accept bi stream");
 
-        write_message_bytes(&mut send, &ClientPacket::hello(SessionId(44), 1).encode())
+        let challenge_bytes = timeout(Duration::from_secs(5), read_message_bytes(&mut recv))
             .await
-            .expect("write hello");
-        let hello_bytes = read_message_bytes(&mut recv)
-            .await
-            .expect("read hello frame")
-            .expect("hello frame bytes");
-        let hello = ServerFrame::decode(&hello_bytes).expect("decode hello frame");
+            .expect("read auth challenge frame timed out")
+            .expect("read auth challenge frame")
+            .expect("auth challenge frame bytes");
+        let challenge = ServerFrame::decode(&challenge_bytes).expect("decode auth challenge frame");
+        let nonce = challenge
+            .chat
+            .iter()
+            .find_map(|packet| match packet {
+                ServerPacket::AuthChallenge { nonce } => Some(*nonce),
+                _ => None,
+            })
+            .expect("auth challenge packet");
+
+        timeout(
+            Duration::from_secs(5),
+            write_message_bytes(
+                &mut send,
+                &ClientPacket::hello(SessionId(44), 1, test_auth(SessionId(44), nonce)).encode(),
+            ),
+        )
+        .await
+        .expect("write hello timed out")
+        .expect("write hello");
+        let hello = read_frame_until(&mut recv, Duration::from_secs(5), |frame| {
+            frame.chat.iter().any(|packet| {
+                matches!(
+                    packet,
+                    ServerPacket::Welcome { protocol } if *protocol == 1
+                )
+            }) && !frame.entity_state.is_empty()
+        })
+        .await;
         assert!(hello.chat.iter().any(|packet| matches!(
             packet,
             ServerPacket::Welcome { protocol } if *protocol == 1
         )));
         assert!(!hello.entity_state.is_empty());
 
-        write_message_bytes(&mut send, &ClientPacket::chat("network hello").encode())
-            .await
-            .expect("write chat");
-        let chat_bytes = read_message_bytes(&mut recv)
-            .await
-            .expect("read chat frame")
-            .expect("chat frame bytes");
-        let chat = ServerFrame::decode(&chat_bytes).expect("decode chat frame");
+        timeout(
+            Duration::from_secs(5),
+            write_message_bytes(&mut send, &ClientPacket::chat("network hello").encode()),
+        )
+        .await
+        .expect("write chat timed out")
+        .expect("write chat");
+        let chat = read_frame_until(&mut recv, Duration::from_secs(5), |frame| {
+            frame.chat.iter().any(|packet| {
+                matches!(
+                    packet,
+                    ServerPacket::ChatBroadcast { sender_name, content }
+                        if sender_name == "player-44" && content == "network hello"
+                )
+            })
+        })
+        .await;
         assert!(chat.chat.iter().any(|packet| matches!(
             packet,
             ServerPacket::ChatBroadcast { sender_name, content }
@@ -5673,7 +5974,7 @@ mod tests {
         )));
 
         connection.close(0u32.into(), b"done");
-        client.endpoint.wait_idle().await;
+        shutdown_tx.send(()).expect("signal server shutdown");
         server_thread.join().expect("server thread joined");
     }
 }

@@ -9,6 +9,8 @@ use thiserror::Error;
 const IDENTITY_CODE_PREFIX: &str = "COSMOS";
 const IDENTITY_CODE_BYTES: usize = 8;
 const IDENTITY_CODE_ENCODED_LEN: usize = 13;
+pub const PUBLIC_KEY_BYTES: usize = 32;
+pub const SIGNATURE_BYTES: usize = 64;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum IdentityError {
@@ -22,6 +24,10 @@ pub enum IdentityError {
     InvalidIdentityCodeLength { actual: usize },
     #[error("identity code contains invalid base32 data")]
     InvalidIdentityCodeEncoding,
+    #[error("identity public key bytes are invalid")]
+    InvalidPublicKeyBytes,
+    #[error("identity signature bytes are invalid")]
+    InvalidSignatureBytes,
     #[error("identity signature verification failed")]
     InvalidSignature,
 }
@@ -169,8 +175,34 @@ impl SignedPlayerIdentity {
     }
 
     #[must_use]
+    pub fn public_key_bytes(&self) -> [u8; PUBLIC_KEY_BYTES] {
+        self.public_key.to_bytes()
+    }
+
+    #[must_use]
+    pub fn signature_bytes(&self) -> [u8; SIGNATURE_BYTES] {
+        self.signature.to_bytes()
+    }
+
+    #[must_use]
     pub fn code(&self) -> IdentityCode {
         IdentityCode::from_public_key(&self.public_key)
+    }
+
+    pub fn from_bytes(
+        public_key: [u8; PUBLIC_KEY_BYTES],
+        display_name: impl Into<String>,
+        signature: [u8; SIGNATURE_BYTES],
+    ) -> Result<Self, IdentityError> {
+        let public_key = VerifyingKey::from_bytes(&public_key)
+            .map_err(|_| IdentityError::InvalidPublicKeyBytes)?;
+        let display_name = DisplayName::new(display_name)?;
+        let signature = Signature::from_bytes(&signature);
+        Ok(Self {
+            public_key,
+            display_name,
+            signature,
+        })
     }
 
     pub fn verify(&self) -> Result<(), IdentityError> {
@@ -229,6 +261,24 @@ mod tests {
             signed.code(),
             IdentityCode::from_public_key(&signed.public_key())
         );
+    }
+
+    #[test]
+    fn signed_identity_round_trips_through_raw_bytes() {
+        let signed = SignedPlayerIdentity::sign(
+            &signing_key(19),
+            DisplayName::new("player-19").expect("display name"),
+        );
+
+        let restored = SignedPlayerIdentity::from_bytes(
+            signed.public_key_bytes(),
+            signed.display_name().as_str(),
+            signed.signature_bytes(),
+        )
+        .expect("restore signed identity");
+
+        restored.verify().expect("restored signature must verify");
+        assert_eq!(restored, signed);
     }
 
     #[test]

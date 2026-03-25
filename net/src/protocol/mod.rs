@@ -59,6 +59,7 @@ impl ProtocolError {
 pub use frame::ServerFrame;
 pub use packet::{ClientPacket, RoutedPacket, ServerPacket};
 pub use types::{
-    ChunkDataPacket, CreatureDeath, CreatureSpawn, CreatureUpdate, PlayerId, ScriptData, ScriptId,
-    SessionId, SubscribeRegion, Tick, Vec3Wire, VoxelChange,
+    AUTH_CHALLENGE_BYTES, AuthIdentity, AuthRequest, ChunkDataPacket, CreatureDeath, CreatureSpawn,
+    CreatureUpdate, PlayerId, ScriptData, ScriptId, SessionId, SubscribeRegion, Tick, Vec3Wire,
+    VoxelChange,
 };

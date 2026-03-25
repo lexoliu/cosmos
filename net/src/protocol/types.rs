@@ -2,12 +2,59 @@ use bitcode::{Decode, Encode};
 use cosmos_core::actor::ActorPose;
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, WorldPos};
 use cosmos_core::creature::{BodyVariation, DropEntry};
+use cosmos_core::identity::{
+    DisplayName, IdentityError, PUBLIC_KEY_BYTES, SIGNATURE_BYTES, SignedPlayerIdentity,
+};
 use cosmos_core::script::{ComputeChip, ScriptProgram};
 use cosmos_core::voxel::MaterialId;
 use cosmos_voxel::{ChunkData, ChunkExtData};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{ChunkSnapshotField, ProtocolError};
+
+pub const AUTH_CHALLENGE_BYTES: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+pub struct SignatureBytes([u8; SIGNATURE_BYTES]);
+
+impl SignatureBytes {
+    #[must_use]
+    pub const fn new(bytes: [u8; SIGNATURE_BYTES]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    pub const fn into_array(self) -> [u8; SIGNATURE_BYTES] {
+        self.0
+    }
+}
+
+impl Serialize for SignatureBytes {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for SignatureBytes {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        let bytes: [u8; SIGNATURE_BYTES] = bytes.try_into().map_err(|bytes: Vec<u8>| {
+            D::Error::custom(format!(
+                "signature must be exactly {SIGNATURE_BYTES} bytes, got {}",
+                bytes.len()
+            ))
+        })?;
+        Ok(Self(bytes))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
 pub struct SessionId(pub u64);
@@ -30,6 +77,91 @@ pub struct ScriptData {
     pub running: bool,
     pub editor_buffer: String,
     pub program: ScriptProgram,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub struct AuthIdentity {
+    pub public_key: [u8; PUBLIC_KEY_BYTES],
+    pub display_name: String,
+    pub signature: SignatureBytes,
+}
+
+impl AuthIdentity {
+    #[must_use]
+    pub fn from_signed(identity: &SignedPlayerIdentity) -> Self {
+        Self {
+            public_key: identity.public_key_bytes(),
+            display_name: identity.display_name().as_str().to_owned(),
+            signature: SignatureBytes::new(identity.signature_bytes()),
+        }
+    }
+
+    pub fn into_signed(self) -> Result<SignedPlayerIdentity, IdentityError> {
+        SignedPlayerIdentity::from_bytes(
+            self.public_key,
+            self.display_name,
+            self.signature.into_array(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub struct AuthRequest {
+    pub identity: AuthIdentity,
+    pub timestamp_millis: u64,
+    pub challenge_signature: SignatureBytes,
+    pub invitation_code: Option<String>,
+}
+
+impl AuthRequest {
+    #[must_use]
+    pub fn signed(
+        signing_key: &SigningKey,
+        display_name: DisplayName,
+        challenge_nonce: [u8; AUTH_CHALLENGE_BYTES],
+        timestamp_millis: u64,
+        invitation_code: Option<String>,
+    ) -> Self {
+        let signed_identity = SignedPlayerIdentity::sign(signing_key, display_name);
+        let challenge_signature = SignatureBytes::new(
+            signing_key
+                .sign(&challenge_message(challenge_nonce, timestamp_millis))
+                .to_bytes(),
+        );
+        Self {
+            identity: AuthIdentity::from_signed(&signed_identity),
+            timestamp_millis,
+            challenge_signature,
+            invitation_code,
+        }
+    }
+
+    pub fn verify(
+        &self,
+        challenge_nonce: [u8; AUTH_CHALLENGE_BYTES],
+    ) -> Result<SignedPlayerIdentity, IdentityError> {
+        let signed_identity = self.identity.clone().into_signed()?;
+        signed_identity.verify()?;
+        let challenge_signature = Signature::from_bytes(&self.challenge_signature.into_array());
+        signed_identity
+            .public_key()
+            .verify(
+                &challenge_message(challenge_nonce, self.timestamp_millis),
+                &challenge_signature,
+            )
+            .map_err(|_| IdentityError::InvalidSignature)?;
+        Ok(signed_identity)
+    }
+}
+
+fn challenge_message(
+    challenge_nonce: [u8; AUTH_CHALLENGE_BYTES],
+    timestamp_millis: u64,
+) -> [u8; AUTH_CHALLENGE_BYTES + 8] {
+    let mut bytes = [0_u8; AUTH_CHALLENGE_BYTES + 8];
+    bytes[..AUTH_CHALLENGE_BYTES].copy_from_slice(&challenge_nonce);
+    bytes[AUTH_CHALLENGE_BYTES..].copy_from_slice(&timestamp_millis.to_le_bytes());
+    bytes
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
@@ -185,5 +317,31 @@ impl ChunkSnapshot {
             }))
         };
         Ok(ChunkData::from_parts(coord, material, ext))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AUTH_CHALLENGE_BYTES, AuthRequest};
+    use cosmos_core::identity::DisplayName;
+    use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn auth_request_round_trips_signed_identity_and_nonce_proof() {
+        let request = AuthRequest::signed(
+            &SigningKey::from_bytes(&[7; 32]),
+            DisplayName::new("player-7").expect("display name"),
+            [9; AUTH_CHALLENGE_BYTES],
+            123,
+            Some("INV-1234".into()),
+        );
+
+        let verified = request
+            .verify([9; AUTH_CHALLENGE_BYTES])
+            .expect("verify request");
+
+        assert_eq!(verified.display_name().as_str(), "player-7");
+        assert_eq!(verified.public_key_bytes(), request.identity.public_key);
+        assert_eq!(request.invitation_code.as_deref(), Some("INV-1234"));
     }
 }

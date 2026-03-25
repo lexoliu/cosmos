@@ -17,6 +17,7 @@ smallvec.workspace = true
 flume.workspace = true
 petgraph.workspace = true
 rayon.workspace = true
+ed25519-dalek.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
 cosmos-physics = { path = "../physics" }

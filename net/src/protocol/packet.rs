@@ -1,8 +1,9 @@
 use crate::protocol::{
     PacketKind, ProtocolError,
     types::{
-        ChunkDataPacket, CreatureDeath, CreatureSpawn, CreatureUpdate, PlayerId, ScriptData,
-        ScriptId, SessionId, SubscribeRegion, Tick, Vec3Wire, VoxelChange,
+        AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, CreatureDeath, CreatureSpawn,
+        CreatureUpdate, PlayerId, ScriptData, ScriptId, SessionId, SubscribeRegion, Tick, Vec3Wire,
+        VoxelChange,
     },
 };
 use crate::transport::{StreamChannel, StreamRoute};
@@ -16,6 +17,7 @@ pub enum ClientPacket {
     Hello {
         session: SessionId,
         protocol: u32,
+        auth: AuthRequest,
     },
     Ping {
         at: Tick,
@@ -55,8 +57,12 @@ pub enum ClientPacket {
 
 impl ClientPacket {
     #[must_use]
-    pub const fn hello(session: SessionId, protocol: u32) -> Self {
-        Self::Hello { session, protocol }
+    pub fn hello(session: SessionId, protocol: u32, auth: AuthRequest) -> Self {
+        Self::Hello {
+            session,
+            protocol,
+            auth,
+        }
     }
 
     #[must_use]
@@ -76,6 +82,9 @@ impl ClientPacket {
 pub enum ServerPacket {
     Welcome {
         protocol: u32,
+    },
+    AuthChallenge {
+        nonce: [u8; AUTH_CHALLENGE_BYTES],
     },
     Pong {
         at: Tick,
@@ -134,6 +143,11 @@ impl ServerPacket {
     #[must_use]
     pub const fn welcome(protocol: u32) -> Self {
         Self::Welcome { protocol }
+    }
+
+    #[must_use]
+    pub const fn auth_challenge(nonce: [u8; AUTH_CHALLENGE_BYTES]) -> Self {
+        Self::AuthChallenge { nonce }
     }
 
     #[must_use]
@@ -204,6 +218,7 @@ impl ServerPacket {
     pub const fn route(&self) -> StreamRoute {
         match self {
             Self::Welcome { .. }
+            | Self::AuthChallenge { .. }
             | Self::Pong { .. }
             | Self::Ack { .. }
             | Self::PlayerJoined { .. }
@@ -245,12 +260,21 @@ impl ServerPacket {
 
 #[cfg(test)]
 mod tests {
-    use crate::{ClientPacket, ServerPacket, SessionId, Tick};
+    use crate::{AUTH_CHALLENGE_BYTES, AuthRequest, ClientPacket, ServerPacket, SessionId, Tick};
+    use cosmos_core::identity::DisplayName;
+    use ed25519_dalek::SigningKey;
 
     #[test]
     fn packet_constructors_build_expected_variants() {
+        let auth = AuthRequest::signed(
+            &SigningKey::from_bytes(&[1; 32]),
+            DisplayName::new("player-1").expect("display name"),
+            [0; AUTH_CHALLENGE_BYTES],
+            7,
+            None,
+        );
         assert!(matches!(
-            ClientPacket::hello(SessionId(1), 2),
+            ClientPacket::hello(SessionId(1), 2, auth),
             ClientPacket::Hello { .. }
         ));
         assert!(matches!(
@@ -260,6 +284,10 @@ mod tests {
         assert!(matches!(
             ServerPacket::welcome(7),
             ServerPacket::Welcome { .. }
+        ));
+        assert!(matches!(
+            ServerPacket::auth_challenge([0; AUTH_CHALLENGE_BYTES]),
+            ServerPacket::AuthChallenge { .. }
         ));
         assert!(matches!(
             ServerPacket::pong(Tick(8)),

@@ -24,6 +24,8 @@ tokio.workspace = true
 quinn.workspace = true
 thiserror.workspace = true
 rustc-hash.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

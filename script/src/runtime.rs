@@ -3195,7 +3195,7 @@ fn format_python_exception_inner(
 }
 
 fn python_budget_timeout(budget: ScriptRuntimeBudget) -> Duration {
-    let millis = (budget.granted_fuel_per_tick / 500).clamp(2, 50);
+    let millis = (budget.granted_fuel_per_tick / 100).clamp(10, 200);
     Duration::from_millis(millis)
 }
 
@@ -3279,6 +3279,7 @@ pub fn sensor_distance_ahead(
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::time::Duration;
 
     use rustc_hash::FxHashMap;
 
@@ -3294,7 +3295,7 @@ mod tests {
         ContainerItemSample, CreatureSensorSample, MechanicalSample, MechanicalSampleKind,
         OrbitContextSample, ProcessorId, ProcessorInstance, SCRIPT_SENSOR_RANGE, ScriptEffect,
         ScriptRuntime, ScriptTickContext, ScriptTickResult, SignalSampleKey, ThrusterSample,
-        sensor_distance_ahead,
+        python_budget_timeout, sensor_distance_ahead,
     };
     use crate::script::{ScriptModule, ScriptSource};
     use crate::validate::ScriptValidator;
@@ -6150,6 +6151,16 @@ mod tests {
         );
         assert!(matches!(results[0], ScriptTickResult::Trap(_)));
         assert!(!runtime.is_running(ProcessorId(21)));
+    }
+
+    #[test]
+    fn python_budget_timeout_gives_interactive_scripts_headroom() {
+        let timeout = python_budget_timeout(ScriptRuntimeBudget {
+            granted_fuel_per_tick: ComputeChip::SiliconControl.quota().fuel_per_tick,
+            throttled: false,
+        });
+
+        assert!(timeout >= Duration::from_millis(50));
     }
 
     #[test]

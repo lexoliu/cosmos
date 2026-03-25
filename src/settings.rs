@@ -57,6 +57,21 @@ impl AudioLevels {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameplaySettings {
+    pub hints_enabled: bool,
+    pub coordinates_visible: bool,
+}
+
+impl Default for GameplaySettings {
+    fn default() -> Self {
+        Self {
+            hints_enabled: true,
+            coordinates_visible: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharacterBinding {
     key: char,
 }
@@ -180,6 +195,7 @@ pub struct AppSettings {
     pub graphics_quality: GraphicsQuality,
     pub audio: AudioLevels,
     pub controls: InputBindings,
+    pub gameplay: GameplaySettings,
 }
 
 impl Default for AppSettings {
@@ -189,6 +205,7 @@ impl Default for AppSettings {
             graphics_quality: GraphicsQuality::default(),
             audio: AudioLevels::default(),
             controls: InputBindings::default(),
+            gameplay: GameplaySettings::default(),
         }
     }
 }
@@ -249,8 +266,8 @@ mod tests {
     use winit::keyboard::Key;
 
     use super::{
-        AppSettings, BindingAction, CharacterBinding, GraphicsQuality, InputBindings,
-        default_settings_path,
+        AppSettings, BindingAction, CharacterBinding, GameplaySettings, GraphicsQuality,
+        InputBindings, default_settings_path,
     };
     use crate::i18n::Language;
 
@@ -277,6 +294,10 @@ mod tests {
         let mut settings = AppSettings {
             language: Language::Japanese,
             graphics_quality: GraphicsQuality::High,
+            gameplay: GameplaySettings {
+                hints_enabled: false,
+                coordinates_visible: true,
+            },
             ..AppSettings::default()
         };
         settings.controls.set_binding(

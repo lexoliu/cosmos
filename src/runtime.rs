@@ -681,8 +681,12 @@ fn draw_screen_ui(
             });
         }
         AppScreen::InGame(session) => {
-            let hud =
-                SurvivalHudViewModel::from_session(session, visible_toasts.to_vec(), &localizer);
+            let hud = SurvivalHudViewModel::from_session(
+                session,
+                visible_toasts.to_vec(),
+                &localizer,
+                app.settings.gameplay,
+            );
             let achievements =
                 AchievementMenuViewModel::from_progress(session.achievements(), session.progress());
 
@@ -712,6 +716,9 @@ fn draw_screen_ui(
                     ui.small(format!("{}: {}", hud.target.title, hud.target.description));
                     if let Some(next_hint) = &hud.next_hint {
                         ui.small(format!("{}: {}", hud.next_hint_label, next_hint));
+                    }
+                    if let Some(coordinates) = &hud.coordinates {
+                        ui.small(coordinates);
                     }
                 });
 
@@ -965,6 +972,13 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
                     }
                 });
             }
+            ui.add_space(12.0);
+            ui.heading(&settings.gameplay);
+            ui.checkbox(&mut draft.gameplay.hints_enabled, &settings.hints_enabled);
+            ui.checkbox(
+                &mut draft.gameplay.coordinates_visible,
+                &settings.coordinates_visible,
+            );
             ui.add_space(12.0);
             if ui.button(&settings.back).clicked() {
                 go_back = true;

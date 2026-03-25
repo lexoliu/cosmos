@@ -18,6 +18,8 @@ fn settings_persist_language_quality_audio_and_bindings() {
     settings.audio.effects = 0.9;
     settings.audio.voice = 0.45;
     settings.audio.ambient = 0.35;
+    settings.gameplay.hints_enabled = false;
+    settings.gameplay.coordinates_visible = true;
     settings
         .controls
         .set_binding(BindingAction::OpenChat, CharacterBinding::new('y'));

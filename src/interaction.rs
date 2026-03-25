@@ -9,6 +9,7 @@ use cosmos_core::voxel::MaterialId;
 
 use crate::i18n::{HudStrings, Localizer};
 use crate::ingame::{InGameSession, InteractionTarget, SurvivalStats};
+use crate::settings::GameplaySettings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrushShape {
@@ -406,6 +407,7 @@ pub struct SurvivalHudViewModel {
     pub target: TargetViewModel,
     pub next_hint_label: String,
     pub next_hint: Option<String>,
+    pub coordinates: Option<String>,
     pub chat_hint: String,
     pub achievement_title: String,
     pub toasts: Vec<AchievementToastViewModel>,
@@ -454,6 +456,7 @@ impl SurvivalHudViewModel {
         session: &InGameSession,
         toasts: Vec<AchievementToastViewModel>,
         localizer: &Localizer,
+        gameplay: GameplaySettings,
     ) -> Self {
         let hud = &localizer.strings().hud;
         let SurvivalStats {
@@ -486,6 +489,9 @@ impl SurvivalHudViewModel {
             })
             .collect();
         let selected_item_name = session.selected_item_name().to_owned();
+        let coordinates = gameplay
+            .coordinates_visible
+            .then(|| format_coordinates(session.player_position()));
         Self {
             health_label: hud.health.clone(),
             health_value: health.value(),
@@ -503,7 +509,8 @@ impl SurvivalHudViewModel {
             quickbar,
             target: TargetViewModel::from_target(session.target(), session, hud),
             next_hint_label: hud.next_hint.clone(),
-            next_hint: next_hint_for_session(session, localizer),
+            next_hint: next_hint_for_session(session, localizer, gameplay),
+            coordinates,
             chat_hint: hud.chat_hint.clone(),
             achievement_title: hud.achievements.clone(),
             toasts,
@@ -511,7 +518,14 @@ impl SurvivalHudViewModel {
     }
 }
 
-fn next_hint_for_session(session: &InGameSession, localizer: &Localizer) -> Option<String> {
+fn next_hint_for_session(
+    session: &InGameSession,
+    localizer: &Localizer,
+    gameplay: GameplaySettings,
+) -> Option<String> {
+    if !gameplay.hints_enabled {
+        return None;
+    }
     let hints = &localizer.strings().hints;
     match session.next_hint()?.as_str() {
         "lumberjack" => Some(hints.find_trees.clone()),
@@ -521,6 +535,14 @@ fn next_hint_for_session(session: &InGameSession, localizer: &Localizer) -> Opti
         "liftoff" => Some(hints.launch_ship.clone()),
         unexpected => panic!("missing hint mapping for achievement {unexpected}"),
     }
+}
+
+fn format_coordinates(position: WorldPos) -> String {
+    let (chunk, local) = position.to_chunk_and_local();
+    format!(
+        "World ({}, {}, {})  Chunk ({}, {}, {})  Local ({}, {}, {})",
+        position.x, position.y, position.z, chunk.x, chunk.y, chunk.z, local.x, local.y, local.z
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -28,6 +28,8 @@ fn language_bundles_load() {
         ja.strings().settings.toggle_script_editor,
         "スクリプトエディタ切替"
     );
+    assert_eq!(en.strings().settings.hints_enabled, "Show task hints");
+    assert_eq!(zh.strings().settings.coordinates_visible, "显示坐标");
     assert_eq!(ja.strings().settings.back, "戻る");
 }
 

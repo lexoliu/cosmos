@@ -42,7 +42,10 @@ use cosmos_script::{
     ScriptRuntime, ScriptSource, ScriptTickContext, ScriptTickResult, ScriptValidator,
     SignalSampleKey, sensor_distance_ahead,
 };
-use cosmos_script::runtime::{ContainerItemSample, MechanicalSample, MechanicalSampleKind};
+use cosmos_script::runtime::{
+    ContainerItemSample, MechanicalSample, MechanicalSampleKind, OrbitContextSample,
+    ThrusterSample,
+};
 use cosmos_storage::{
     ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerRecord,
     PlayerStatsRecord, ScriptRecord, StorageDatabase, chunk_coord_key, world_pos_key,
@@ -227,6 +230,8 @@ pub struct Server {
     next_player_id: u64,
     machine_blocks: FxHashMap<WorldPos, ServerMachineState>,
     mechanical_blocks: FxHashMap<WorldPos, MechanicalState>,
+    processor_thrusters: FxHashMap<WorldPos, ThrusterSample>,
+    processor_orbits: FxHashMap<WorldPos, OrbitContextSample>,
     logistics_blocks: FxHashMap<WorldPos, LogisticsState>,
     creatures: Vec<ServerCreatureState>,
     next_creature_id: u64,
@@ -282,6 +287,8 @@ impl Server {
             next_player_id: 1,
             machine_blocks: FxHashMap::default(),
             mechanical_blocks: FxHashMap::default(),
+            processor_thrusters: FxHashMap::default(),
+            processor_orbits: FxHashMap::default(),
             logistics_blocks: FxHashMap::default(),
             creatures: Vec::new(),
             next_creature_id: 1,
@@ -1667,6 +1674,8 @@ impl Server {
             container_capacities,
             belt_speeds,
             mechanical_samples,
+            thruster_sample: self.processor_thrusters.get(&pos).copied(),
+            orbit_sample: self.processor_orbits.get(&pos).copied(),
             processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
             creature_samples,
             sensed_voxels,
@@ -1962,6 +1971,18 @@ impl Server {
                             )
                         },
                     )?;
+                }
+                ScriptEffect::SetThrusterPower { power } => {
+                    let Some(thruster) = self.processor_thrusters.get_mut(&output.pos) else {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script thruster.set_power processor {:?} is missing thruster state",
+                                output.pos
+                            ),
+                        ));
+                    };
+                    thruster.target_power = power;
                 }
                 ScriptEffect::ContainerInsert {
                     offset,
@@ -2695,6 +2716,7 @@ mod tests {
     use cosmos_core::item::ItemStack;
     use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
     use cosmos_core::voxel::Voxel;
+    use cosmos_physics::KeplerOrbit;
     use cosmos_industry::{
         ChunkAgriData, CropState, LogisticsKind, LogisticsState, MechanicalKind,
         MechanicalState, SoilState,
@@ -2703,6 +2725,7 @@ mod tests {
         ChunkDataPacket, ChunkSnapshotField, ClientEndpoint, ClientPacket, PacketKind,
         ProtocolError, ScriptId, ServerFrame, ServerPacket, SessionId, StreamChannel,
     };
+    use cosmos_script::runtime::{OrbitContextSample, ThrusterSample};
     use cosmos_script::{ProcessorId, SCRIPT_ACTION_RANGE, compile_wasm_component};
     use rustc_hash::FxHashMap;
     fn tick_wasm(body: &str) -> Vec<u8> {
@@ -3749,6 +3772,174 @@ mod tests {
                 .expect("piston state should exist")
                 .target_value,
             3.0
+        );
+    }
+
+    #[test]
+    fn python_script_controls_thruster_and_reads_orbit_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(27), ClientPacket::hello(SessionId(27), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x + 2,
+            y: spawn.y - 1,
+            z: spawn.z + 3,
+        };
+        server.processor_thrusters.insert(
+            processor_pos,
+            ThrusterSample {
+                current_power: 0.0,
+                target_power: 0.0,
+            },
+        );
+        server.processor_orbits.insert(
+            processor_pos,
+            OrbitContextSample {
+                orbit: KeplerOrbit {
+                    semi_major_axis: 7000.0,
+                    eccentricity: 0.1,
+                    inclination: 0.2,
+                    longitude_ascending: 0.3,
+                    argument_periapsis: 0.4,
+                    mean_anomaly_epoch: 0.5,
+                },
+                current_radius: 6800.0,
+                mu: 398600.4418,
+            },
+        );
+        let source = "def tick():\n    current = orbit.current()\n    transfer = orbit.hohmann(12000.0)\n    display.print(f'{current[\"semi_major_axis\"]:.1f}')\n    display.print(str(transfer['burn1_dv'] > 0.0))\n    display.print(f'{orbit.circularize():.3f}')\n    thruster.set_power(0.75)\n";
+        let _ = server.handle_client_packet(
+            SessionId(27),
+            ClientPacket::ScriptSave {
+                id: ScriptId(64),
+                pos: processor_pos,
+                editor_buffer: source.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source.into(),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(27),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "7000.0"
+            )
+        }));
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "True"
+            )
+        }));
+        assert_eq!(
+            server
+                .processor_thrusters
+                .get(&processor_pos)
+                .expect("thruster state should exist")
+                .target_power,
+            0.75
+        );
+    }
+
+    #[test]
+    fn wasm_script_controls_thruster_and_reads_orbit_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(28), ClientPacket::hello(SessionId(28), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x + 2,
+            y: spawn.y - 1,
+            z: spawn.z + 3,
+        };
+        server.processor_thrusters.insert(
+            processor_pos,
+            ThrusterSample {
+                current_power: 0.0,
+                target_power: 0.0,
+            },
+        );
+        server.processor_orbits.insert(
+            processor_pos,
+            OrbitContextSample {
+                orbit: KeplerOrbit {
+                    semi_major_axis: 7000.0,
+                    eccentricity: 0.1,
+                    inclination: 0.2,
+                    longitude_ascending: 0.3,
+                    argument_periapsis: 0.4,
+                    mean_anomaly_epoch: 0.5,
+                },
+                current_radius: 6800.0,
+                mu: 398600.4418,
+            },
+        );
+        let module_body = concat!(
+            "(import \"cosmos:processor/thruster\" \"set-power\" (func $thruster_set_power (param f32)))\n",
+            "(import \"cosmos:processor/orbit\" \"current\" (func $orbit_current (param i32)))\n",
+            "(import \"cosmos:processor/orbit\" \"hohmann\" (func $orbit_hohmann (param f64 i32)))\n",
+            "(import \"cosmos:processor/orbit\" \"circularize\" (func $orbit_circularize (result f64)))\n",
+            "(import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "(memory (export \"memory\") 1)\n",
+            "(data (i32.const 0) \"orbit-ok\")\n",
+            "(func (export \"cosmos:processor/guest#tick\")\n",
+            "    f32.const 0.75\n",
+            "    call $thruster_set_power\n",
+            "    i32.const 16\n",
+            "    call $orbit_current\n",
+            "    f64.const 12000\n",
+            "    i32.const 64\n",
+            "    call $orbit_hohmann\n",
+            "    call $orbit_circularize\n",
+            "    f64.const 0\n",
+            "    f64.eq\n",
+            "    if\n",
+            "      unreachable\n",
+            "    end\n",
+            "    i32.const 0\n",
+            "    i32.const 8\n",
+            "    call $display_print)\n",
+        );
+        let _ = server.handle_client_packet(
+            SessionId(28),
+            ClientPacket::ScriptSave {
+                id: ScriptId(65),
+                pos: processor_pos,
+                editor_buffer: "thruster orbit wasm".into(),
+                program: ScriptProgram::Wasm(WasmComponent {
+                    component_bytes: tick_wasm(module_body),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(28),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "orbit-ok"
+            )
+        }));
+        assert_eq!(
+            server
+                .processor_thrusters
+                .get(&processor_pos)
+                .expect("thruster state should exist")
+                .target_power,
+            0.75
         );
     }
 

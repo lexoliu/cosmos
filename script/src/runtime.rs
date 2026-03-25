@@ -23,6 +23,7 @@ use cosmos_core::direction::Direction;
 use cosmos_core::script::ScriptLanguage;
 use cosmos_core::signal::{SignalChannel, SignalStrength};
 use cosmos_core::voxel::MaterialId;
+use cosmos_physics::KeplerOrbit;
 
 use crate::api::CellOffset;
 use crate::quota::{
@@ -146,6 +147,9 @@ pub enum ScriptEffect {
         offset: CellOffset,
         position: f32,
     },
+    SetThrusterPower {
+        power: f32,
+    },
     ContainerInsert {
         offset: CellOffset,
         material: MaterialId,
@@ -203,6 +207,26 @@ pub struct MechanicalSample {
     pub target_value: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThrusterSample {
+    pub current_power: f32,
+    pub target_power: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrbitContextSample {
+    pub orbit: KeplerOrbit,
+    pub current_radius: f64,
+    pub mu: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrbitTransferSample {
+    pub burn1_dv: f64,
+    pub burn2_dv: f64,
+    pub transfer_time_seconds: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScriptTickContext {
     pub tick: u64,
@@ -215,6 +239,8 @@ pub struct ScriptTickContext {
     pub container_capacities: FxHashMap<CellOffset, u16>,
     pub belt_speeds: FxHashMap<CellOffset, f32>,
     pub mechanical_samples: FxHashMap<CellOffset, MechanicalSample>,
+    pub thruster_sample: Option<ThrusterSample>,
+    pub orbit_sample: Option<OrbitContextSample>,
     pub processor_temperature_kelvin: i32,
     pub creature_samples: Vec<CreatureSensorSample>,
     pub sensed_voxels: FxHashMap<CellOffset, MaterialId>,
@@ -261,6 +287,8 @@ struct HostBridgeState {
     container_capacities: FxHashMap<CellOffset, u16>,
     belt_speeds: FxHashMap<CellOffset, f32>,
     mechanical_samples: FxHashMap<CellOffset, MechanicalSample>,
+    thruster_sample: Option<ThrusterSample>,
+    orbit_sample: Option<OrbitContextSample>,
     processor_temperature_kelvin: i32,
     creature_samples: Vec<CreatureSensorSample>,
     sensed_voxels: FxHashMap<CellOffset, MaterialId>,
@@ -290,6 +318,8 @@ impl HostBridgeState {
             container_capacities: FxHashMap::default(),
             belt_speeds: FxHashMap::default(),
             mechanical_samples: FxHashMap::default(),
+            thruster_sample: None,
+            orbit_sample: None,
             processor_temperature_kelvin: 293,
             creature_samples: Vec::new(),
             sensed_voxels: FxHashMap::default(),
@@ -315,6 +345,8 @@ impl HostBridgeState {
         self.container_capacities = context.container_capacities.clone();
         self.belt_speeds = context.belt_speeds.clone();
         self.mechanical_samples = context.mechanical_samples.clone();
+        self.thruster_sample = context.thruster_sample;
+        self.orbit_sample = context.orbit_sample;
         self.processor_temperature_kelvin = context.processor_temperature_kelvin;
         self.creature_samples = context.creature_samples.clone();
         self.sensed_voxels = context.sensed_voxels.clone();
@@ -488,6 +520,43 @@ impl HostBridgeState {
         self.effects
             .push(ScriptEffect::SetPistonTarget { offset, position });
         Ok(())
+    }
+
+    fn thruster_set_power(&mut self, power: f32) -> anyhow::Result<()> {
+        let Some(_) = self.thruster_sample else {
+            bail!("thruster.set_power requires sampled thruster state");
+        };
+        if !(0.0..=1.0).contains(&power) {
+            bail!("thruster.set_power value {power} is outside supported range [0.0, 1.0]");
+        }
+        self.effects.push(ScriptEffect::SetThrusterPower { power });
+        Ok(())
+    }
+
+    fn orbit_current(&self) -> anyhow::Result<OrbitContextSample> {
+        self.orbit_sample
+            .ok_or_else(|| anyhow!("orbit.current requires sampled orbit state"))
+    }
+
+    fn orbit_hohmann(&self, target_alt: f64) -> anyhow::Result<OrbitTransferSample> {
+        let sample = self
+            .orbit_sample
+            .ok_or_else(|| anyhow!("orbit.hohmann requires sampled orbit state"))?;
+        let transfer = sample.orbit.hohmann_to_radius(sample.mu, target_alt);
+        Ok(OrbitTransferSample {
+            burn1_dv: transfer.burn1_dv,
+            burn2_dv: transfer.burn2_dv,
+            transfer_time_seconds: transfer.transfer_time_seconds,
+        })
+    }
+
+    fn orbit_circularize(&self) -> anyhow::Result<f64> {
+        let sample = self
+            .orbit_sample
+            .ok_or_else(|| anyhow!("orbit.circularize requires sampled orbit state"))?;
+        Ok(sample
+            .orbit
+            .circularize_delta_v(sample.mu, sample.current_radius))
     }
 
     fn container_list(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<Vec<ContainerItemSample>> {
@@ -1016,6 +1085,54 @@ impl processor_component::cosmos::processor::piston::Host for WasmStoreData {
     ) -> wasmtime::Result<()> {
         self.host
             .piston_set_target(i32::from(dx), i32::from(dy), i32::from(dz), position)
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+}
+
+impl processor_component::cosmos::processor::thruster::Host for WasmStoreData {
+    fn set_power(&mut self, power: f32) -> wasmtime::Result<()> {
+        self.host
+            .thruster_set_power(power)
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+}
+
+impl processor_component::cosmos::processor::orbit::Host for WasmStoreData {
+    fn current(
+        &mut self,
+    ) -> wasmtime::Result<processor_component::cosmos::processor::orbit::State> {
+        let sample = self
+            .host
+            .orbit_current()
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
+        Ok(processor_component::cosmos::processor::orbit::State {
+            semi_major_axis: sample.orbit.semi_major_axis,
+            eccentricity: sample.orbit.eccentricity,
+            inclination: sample.orbit.inclination,
+            longitude_ascending: sample.orbit.longitude_ascending,
+            argument_periapsis: sample.orbit.argument_periapsis,
+            mean_anomaly_epoch: sample.orbit.mean_anomaly_epoch,
+        })
+    }
+
+    fn hohmann(
+        &mut self,
+        target_alt: f64,
+    ) -> wasmtime::Result<processor_component::cosmos::processor::orbit::Transfer> {
+        let transfer = self
+            .host
+            .orbit_hohmann(target_alt)
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
+        Ok(processor_component::cosmos::processor::orbit::Transfer {
+            burn1_dv: transfer.burn1_dv,
+            burn2_dv: transfer.burn2_dv,
+            transfer_time_seconds: transfer.transfer_time_seconds,
+        })
+    }
+
+    fn circularize(&mut self) -> wasmtime::Result<f64> {
+        self.host
+            .orbit_circularize()
             .map_err(|error| wasmtime::Error::msg(error.to_string()))
     }
 }
@@ -2113,6 +2230,99 @@ fn install_python_host_api(
     install_python_module(
         vm,
         scope,
+        "thruster",
+        [(
+            "set_power",
+            vm.new_function("set_power", {
+                let host = Rc::clone(&host);
+                move |power: f32, vm: &PythonVm| -> rustpython_vm::PyResult<()> {
+                    host.borrow_mut()
+                        .thruster_set_power(power)
+                        .map_err(|error| vm.new_runtime_error(error.to_string()))
+                }
+            })
+            .into(),
+        )],
+    )?;
+    install_python_module(
+        vm,
+        scope,
+        "orbit",
+        [
+            (
+                "current",
+                vm.new_function("current", {
+                    let host = Rc::clone(&host);
+                    move |vm: &PythonVm| -> rustpython_vm::PyResult<PyObjectRef> {
+                        let sample = host
+                            .borrow()
+                            .orbit_current()
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))?;
+                        python_map(
+                            vm,
+                            [
+                                ("semi_major_axis", vm.ctx.new_float(sample.orbit.semi_major_axis).into()),
+                                ("eccentricity", vm.ctx.new_float(sample.orbit.eccentricity).into()),
+                                ("inclination", vm.ctx.new_float(sample.orbit.inclination).into()),
+                                (
+                                    "longitude_ascending",
+                                    vm.ctx.new_float(sample.orbit.longitude_ascending).into(),
+                                ),
+                                (
+                                    "argument_periapsis",
+                                    vm.ctx.new_float(sample.orbit.argument_periapsis).into(),
+                                ),
+                                (
+                                    "mean_anomaly_epoch",
+                                    vm.ctx.new_float(sample.orbit.mean_anomaly_epoch).into(),
+                                ),
+                            ],
+                        )
+                    }
+                })
+                .into(),
+            ),
+            (
+                "hohmann",
+                vm.new_function("hohmann", {
+                    let host = Rc::clone(&host);
+                    move |target_alt: f64, vm: &PythonVm| -> rustpython_vm::PyResult<PyObjectRef> {
+                        let transfer = host
+                            .borrow()
+                            .orbit_hohmann(target_alt)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))?;
+                        python_map(
+                            vm,
+                            [
+                                ("burn1_dv", vm.ctx.new_float(transfer.burn1_dv).into()),
+                                ("burn2_dv", vm.ctx.new_float(transfer.burn2_dv).into()),
+                                (
+                                    "transfer_time_seconds",
+                                    vm.ctx.new_float(transfer.transfer_time_seconds).into(),
+                                ),
+                            ],
+                        )
+                    }
+                })
+                .into(),
+            ),
+            (
+                "circularize",
+                vm.new_function("circularize", {
+                    let host = Rc::clone(&host);
+                    move |vm: &PythonVm| -> rustpython_vm::PyResult<f64> {
+                        host.borrow()
+                            .orbit_circularize()
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+        ],
+    )?;
+    install_python_module(
+        vm,
+        scope,
         "sorter",
         [(
             "set_filter",
@@ -2460,6 +2670,17 @@ fn python_container_item_sample(
     Ok(dict.into())
 }
 
+fn python_map<const N: usize>(
+    vm: &PythonVm,
+    entries: [(&str, PyObjectRef); N],
+) -> rustpython_vm::PyResult<PyObjectRef> {
+    let dict = vm.ctx.new_dict();
+    for (key, value) in entries {
+        dict.set_item(key, value, vm)?;
+    }
+    Ok(dict.into())
+}
+
 fn format_python_exception(vm: &PythonVm, error: &PyBaseExceptionRef) -> String {
     let mut text = String::new();
     vm.write_exception(&mut text, error)
@@ -2563,14 +2784,16 @@ mod tests {
     use cosmos_core::coord::WorldPos;
     use cosmos_core::direction::Direction;
     use cosmos_core::script::ScriptLanguage;
+    use cosmos_physics::KeplerOrbit;
 
     use crate::api::CellOffset;
     use crate::compile_wasm_component;
     use crate::quota::{ComputeChip, GlobalScriptBudget, ScriptRuntimeBudget};
     use crate::runtime::{
         ContainerItemSample, CreatureSensorSample, MechanicalSample, MechanicalSampleKind,
-        ProcessorId, ProcessorInstance, SCRIPT_SENSOR_RANGE, ScriptEffect, ScriptRuntime,
-        ScriptTickContext, ScriptTickResult, SignalSampleKey, sensor_distance_ahead,
+        OrbitContextSample, ProcessorId, ProcessorInstance, SCRIPT_SENSOR_RANGE, ScriptEffect,
+        ScriptRuntime, ScriptTickContext, ScriptTickResult, SignalSampleKey, ThrusterSample,
+        sensor_distance_ahead,
     };
     use crate::script::{ScriptModule, ScriptSource};
     use crate::validate::ScriptValidator;
@@ -2619,6 +2842,8 @@ mod tests {
             container_capacities: FxHashMap::from_iter([(CellOffset::new(6, 0, 0), 10)]),
             belt_speeds: FxHashMap::from_iter([(CellOffset::new(7, 0, 0), 1.5)]),
             mechanical_samples: FxHashMap::default(),
+            thruster_sample: None,
+            orbit_sample: None,
             processor_temperature_kelvin: 293,
             creature_samples: vec![CreatureSensorSample {
                 id: 77,
@@ -3411,6 +3636,73 @@ mod tests {
     }
 
     #[test]
+    fn python_runtime_exposes_thruster_and_orbit_capabilities() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 2, y: 1, z: -3 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(65),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    current = orbit.current()\n    transfer = orbit.hohmann(12000.0)\n    display.print(f'{current[\"semi_major_axis\"]:.1f}')\n    display.print(str(transfer['burn1_dv'] > 0.0))\n    display.print(f'{orbit.circularize():.3f}')\n    thruster.set_power(0.75)\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(65)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(65),
+                ScriptTickContext {
+                    thruster_sample: Some(ThrusterSample {
+                        current_power: 0.0,
+                        target_power: 0.0,
+                    }),
+                    orbit_sample: Some(OrbitContextSample {
+                        orbit: KeplerOrbit {
+                            semi_major_axis: 7000.0,
+                            eccentricity: 0.1,
+                            inclination: 0.2,
+                            longitude_ascending: 0.3,
+                            argument_periapsis: 0.4,
+                            mean_anomaly_epoch: 0.5,
+                        },
+                        current_radius: 6800.0,
+                        mu: 398600.4418,
+                    }),
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "python processor thruster and orbit should succeed: {:?}",
+                results[0]
+            );
+        };
+        assert!(matches!(
+            output.effects.last(),
+            Some(ScriptEffect::SetThrusterPower { power }) if (*power - 0.75).abs() < f32::EPSILON
+        ));
+        assert_eq!(output.effects[0], ScriptEffect::Print("7000.0".to_owned()));
+        assert_eq!(output.effects[1], ScriptEffect::Print("True".to_owned()));
+        let ScriptEffect::Print(circularize) = &output.effects[2] else {
+            panic!("orbit.circularize should print");
+        };
+        assert_ne!(circularize, "0.000");
+    }
+
+    #[test]
     fn python_runtime_exposes_logistics_capabilities() {
         let validator = ScriptValidator::new().expect("validator");
         let mut runtime = ScriptRuntime::new(validator.engine().clone());
@@ -4009,6 +4301,88 @@ mod tests {
                     position: 3.0,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn wasm_runtime_exposes_thruster_and_orbit_capabilities() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 2, y: 1, z: -3 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(66),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(pos, ScriptLanguage::Wasm, "thruster.set_power"),
+                    script_module_wasm(
+                        pos,
+                        concat!(
+                            "(module\n",
+                            "  (import \"cosmos:processor/thruster\" \"set-power\" (func $thruster_set_power (param f32)))\n",
+                            "  (import \"cosmos:processor/orbit\" \"current\" (func $orbit_current (param i32)))\n",
+                            "  (import \"cosmos:processor/orbit\" \"hohmann\" (func $orbit_hohmann (param f64 i32)))\n",
+                            "  (import \"cosmos:processor/orbit\" \"circularize\" (func $orbit_circularize (result f64)))\n",
+                            "  (memory (export \"memory\") 1)\n",
+                            "  (func (export \"cosmos:processor/guest#tick\")\n",
+                            "    f32.const 0.75\n",
+                            "    call $thruster_set_power\n",
+                            "    i32.const 0\n",
+                            "    call $orbit_current\n",
+                            "    f64.const 12000\n",
+                            "    i32.const 64\n",
+                            "    call $orbit_hohmann\n",
+                            "    call $orbit_circularize\n",
+                            "    f64.const 0\n",
+                            "    f64.eq\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end)\n",
+                            ")",
+                        ),
+                    ),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(66)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(66),
+                ScriptTickContext {
+                    thruster_sample: Some(ThrusterSample {
+                        current_power: 0.0,
+                        target_power: 0.0,
+                    }),
+                    orbit_sample: Some(OrbitContextSample {
+                        orbit: KeplerOrbit {
+                            semi_major_axis: 7000.0,
+                            eccentricity: 0.1,
+                            inclination: 0.2,
+                            longitude_ascending: 0.3,
+                            argument_periapsis: 0.4,
+                            mean_anomaly_epoch: 0.5,
+                        },
+                        current_radius: 6800.0,
+                        mu: 398600.4418,
+                    }),
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "wasm processor thruster and orbit should succeed: {:?}",
+                results[0]
+            );
+        };
+        assert_eq!(
+            output.effects,
+            vec![ScriptEffect::SetThrusterPower { power: 0.75 }]
         );
     }
 

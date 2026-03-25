@@ -55,6 +55,31 @@ interface piston {
     set-target: func(dx: s16, dy: s16, dz: s16, position: f32);
 }
 
+interface thruster {
+    set-power: func(power: f32);
+}
+
+interface orbit {
+    record state {
+        semi-major-axis: f64,
+        eccentricity: f64,
+        inclination: f64,
+        longitude-ascending: f64,
+        argument-periapsis: f64,
+        mean-anomaly-epoch: f64,
+    }
+
+    record transfer {
+        burn1-dv: f64,
+        burn2-dv: f64,
+        transfer-time-seconds: f64,
+    }
+
+    current: func() -> state;
+    hohmann: func(target-alt: f64) -> transfer;
+    circularize: func() -> f64;
+}
+
 interface sorter {
     set-filter: func(dx: s16, dy: s16, dz: s16, material: u16);
 }
@@ -108,6 +133,8 @@ world processor {
     import belt;
     import motor;
     import piston;
+    import thruster;
+    import orbit;
     import sorter;
     import builder;
     import robot;

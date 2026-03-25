@@ -81,6 +81,7 @@ proptest = "1"
 cosmos-core = { path = "core" }
 cosmos-voxel = { path = "voxel" }
 cosmos-simulate = { path = "simulate" }
+cosmos-physics = { path = "physics" }
 cosmos-render = { path = "render" }
 cosmos-audio = { path = "audio" }
 cosmos-net = { path = "net" }

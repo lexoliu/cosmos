@@ -18,4 +18,5 @@ rustc-hash.workspace = true
 blake3.workspace = true
 rustpython-vm.workspace = true
 cosmos-core = { path = "../core" }
+cosmos-physics = { path = "../physics" }
 cosmos-voxel = { path = "../voxel" }

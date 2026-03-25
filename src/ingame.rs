@@ -35,7 +35,10 @@ use cosmos_script::{
     SCRIPT_SENSOR_RANGE, ScriptEffect, ScriptRuntime, ScriptTickContext, ScriptTickResult,
     ScriptValidator, SignalSampleKey, sensor_distance_ahead,
 };
-use cosmos_script::runtime::{ContainerItemSample, MechanicalSample, MechanicalSampleKind};
+use cosmos_script::runtime::{
+    ContainerItemSample, MechanicalSample, MechanicalSampleKind, OrbitContextSample,
+    ThrusterSample,
+};
 use cosmos_storage::{
     ChatRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerAchievementRecord,
     PlayerRecord, PlayerStatsRecord, ScriptRecord,
@@ -211,6 +214,8 @@ pub struct InGameSession {
     next_actor_id: ActorId,
     machine_blocks: FxHashMap<WorldPos, MachineBlockState>,
     mechanical_blocks: FxHashMap<WorldPos, MechanicalState>,
+    processor_thrusters: FxHashMap<WorldPos, ThrusterSample>,
+    processor_orbits: FxHashMap<WorldPos, OrbitContextSample>,
     logistics_blocks: FxHashMap<WorldPos, LogisticsState>,
     processor_blocks: FxHashMap<WorldPos, ProcessorBlockState>,
     signal_state: SignalNetworkState,
@@ -284,6 +289,8 @@ impl InGameSession {
             next_actor_id: 1,
             machine_blocks: FxHashMap::default(),
             mechanical_blocks: FxHashMap::default(),
+            processor_thrusters: FxHashMap::default(),
+            processor_orbits: FxHashMap::default(),
             logistics_blocks: FxHashMap::default(),
             processor_blocks: FxHashMap::default(),
             signal_state: SignalNetworkState::default(),
@@ -1600,6 +1607,8 @@ impl InGameSession {
             container_capacities,
             belt_speeds,
             mechanical_samples,
+            thruster_sample: self.processor_thrusters.get(&pos).copied(),
+            orbit_sample: self.processor_orbits.get(&pos).copied(),
             processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
             creature_samples,
             sensed_voxels,
@@ -1801,6 +1810,16 @@ impl InGameSession {
                 set_piston_target(&mut self.mechanical_blocks, target, position).map_err(
                     |error| format!("script piston.set_target target {:?} failed: {}", target, error),
                 )
+            }
+            ScriptEffect::SetThrusterPower { power } => {
+                let Some(thruster) = self.processor_thrusters.get_mut(&processor_pos) else {
+                    return Err(format!(
+                        "script thruster.set_power processor {:?} is missing thruster state",
+                        processor_pos
+                    ));
+                };
+                thruster.target_power = power;
+                Ok(())
             }
             ScriptEffect::ContainerInsert {
                 offset,
@@ -3155,12 +3174,14 @@ mod tests {
     use cosmos_core::poi::PoiRegistry;
     use cosmos_core::recipe::RecipeRegistry;
     use cosmos_core::script::{ComputeChip, ScriptLanguage};
+    use cosmos_physics::KeplerOrbit;
     use cosmos_industry::{
         ChunkAgriData, CropState, LogisticsKind, LogisticsState, MachineRegistry,
         MechanicalKind, MechanicalState, SoilState,
     };
     use cosmos_net::ServerPacket;
     use cosmos_planet::{GameWorld, PlanetRegistry, VegetationRegistry};
+    use cosmos_script::runtime::{OrbitContextSample, ThrusterSample};
     use cosmos_script::SCRIPT_ACTION_RANGE;
     use rustc_hash::FxHashMap;
     use smallvec::smallvec;
@@ -4706,6 +4727,185 @@ mod tests {
                 .expect("piston state should exist")
                 .target_value,
             3.0
+        );
+    }
+
+    #[test]
+    fn python_script_controls_thruster_and_reads_orbit_through_singleplayer_tick() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        session.processor_thrusters.insert(
+            processor_pos,
+            ThrusterSample {
+                current_power: 0.0,
+                target_power: 0.0,
+            },
+        );
+        session.processor_orbits.insert(
+            processor_pos,
+            OrbitContextSample {
+                orbit: KeplerOrbit {
+                    semi_major_axis: 7000.0,
+                    eccentricity: 0.1,
+                    inclination: 0.2,
+                    longitude_ascending: 0.3,
+                    argument_periapsis: 0.4,
+                    mean_anomaly_epoch: 0.5,
+                },
+                current_radius: 6800.0,
+                mu: 398600.4418,
+            },
+        );
+
+        assert!(session.open_processor_editor(processor_pos));
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.editor_buffer = "def tick():\n    current = orbit.current()\n    transfer = orbit.hohmann(12000.0)\n    display.print(f'{current[\"semi_major_axis\"]:.1f}')\n    display.print(str(transfer['burn1_dv'] > 0.0))\n    display.print(f'{orbit.circularize():.3f}')\n    thruster.set_power(0.75)\n".to_owned();
+
+        assert!(session.save_script_editor());
+        assert!(session.start_script_editor());
+        let _ = session.tick_world();
+
+        let terminal = &session
+            .script_editor()
+            .expect("processor editor should remain open")
+            .terminal;
+        assert!(terminal.iter().any(|entry| entry.text == "7000.0"));
+        assert!(terminal.iter().any(|entry| entry.text == "True"));
+        assert!(terminal.iter().any(|entry| entry.text != "0.000"));
+        assert_eq!(
+            session
+                .processor_thrusters
+                .get(&processor_pos)
+                .expect("thruster state should exist")
+                .target_power,
+            0.75
+        );
+    }
+
+    #[test]
+    fn wasm_script_controls_thruster_and_reads_orbit_through_singleplayer_tick() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        session.processor_thrusters.insert(
+            processor_pos,
+            ThrusterSample {
+                current_power: 0.0,
+                target_power: 0.0,
+            },
+        );
+        session.processor_orbits.insert(
+            processor_pos,
+            OrbitContextSample {
+                orbit: KeplerOrbit {
+                    semi_major_axis: 7000.0,
+                    eccentricity: 0.1,
+                    inclination: 0.2,
+                    longitude_ascending: 0.3,
+                    argument_periapsis: 0.4,
+                    mean_anomaly_epoch: 0.5,
+                },
+                current_radius: 6800.0,
+                mu: 398600.4418,
+            },
+        );
+
+        assert!(session.open_processor_editor(processor_pos));
+        session.set_script_editor_language(ScriptLanguage::Wasm);
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.editor_buffer = concat!(
+            "(module\n",
+            "  (import \"cosmos:processor/thruster\" \"set-power\" (func $thruster_set_power (param f32)))\n",
+            "  (import \"cosmos:processor/orbit\" \"current\" (func $orbit_current (param i32)))\n",
+            "  (import \"cosmos:processor/orbit\" \"hohmann\" (func $orbit_hohmann (param f64 i32)))\n",
+            "  (import \"cosmos:processor/orbit\" \"circularize\" (func $orbit_circularize (result f64)))\n",
+            "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "  (memory (export \"memory\") 1)\n",
+            "  (data (i32.const 0) \"orbit-ok\")\n",
+            "  (func (export \"cosmos:processor/guest#tick\")\n",
+            "    f32.const 0.75\n",
+            "    call $thruster_set_power\n",
+            "    i32.const 16\n",
+            "    call $orbit_current\n",
+            "    f64.const 12000\n",
+            "    i32.const 64\n",
+            "    call $orbit_hohmann\n",
+            "    call $orbit_circularize\n",
+            "    f64.const 0\n",
+            "    f64.eq\n",
+            "    if\n",
+            "      unreachable\n",
+            "    end\n",
+            "    i32.const 0\n",
+            "    i32.const 8\n",
+            "    call $display_print)\n",
+            ")\n",
+        )
+        .to_owned();
+
+        assert!(session.save_script_editor());
+        assert!(session.start_script_editor());
+        let _ = session.tick_world();
+
+        let terminal = &session
+            .script_editor()
+            .expect("processor editor should remain open")
+            .terminal;
+        assert!(terminal.iter().any(|entry| entry.text == "orbit-ok"));
+        assert_eq!(
+            session
+                .processor_thrusters
+                .get(&processor_pos)
+                .expect("thruster state should exist")
+                .target_power,
+            0.75
         );
     }
 

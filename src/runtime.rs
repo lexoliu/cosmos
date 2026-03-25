@@ -1838,6 +1838,61 @@ fn draw_screen_ui(
                             }
                             if ui
                                 .add_enabled(
+                                    has_blueprint && !blueprint_name.is_empty(),
+                                    egui::Button::new(&hud_strings.blueprint_export),
+                                )
+                                .clicked()
+                            {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("Cosmos Blueprint", &["toml"])
+                                    .set_file_name(&save::blueprint_file_name(&blueprint_name))
+                                    .save_file()
+                                {
+                                    let blueprint = active_blueprint
+                                        .clone()
+                                        .expect("export button requires an active blueprint");
+                                    match save::export_blueprint(&path, &blueprint_name, &blueprint)
+                                    {
+                                        Ok(exported_path) => {
+                                            session.push_system_message(format!(
+                                                "Exported blueprint to {}",
+                                                exported_path.display()
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            session.push_system_message(format!(
+                                                "Failed to export blueprint {}: {error}",
+                                                blueprint_name
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            if ui.button(&hud_strings.blueprint_import).clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("Cosmos Blueprint", &["toml"])
+                                    .pick_file()
+                                {
+                                    match save::import_blueprint(&path) {
+                                        Ok(imported) => {
+                                            *session.blueprint_name_mut() = imported.name;
+                                            session.set_active_blueprint(imported.blueprint);
+                                            session.push_system_message(format!(
+                                                "Imported blueprint from {}",
+                                                path.display()
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            session.push_system_message(format!(
+                                                "Failed to import blueprint {}: {error}",
+                                                path.display()
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            if ui
+                                .add_enabled(
                                     has_blueprint,
                                     egui::Button::new(&hud_strings.blueprint_stamp),
                                 )

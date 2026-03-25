@@ -44,9 +44,9 @@ pub struct SaveSlotSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlueprintSummary {
+pub struct ImportedBlueprint {
     pub name: String,
-    pub path: PathBuf,
+    pub blueprint: Blueprint,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,37 +99,12 @@ pub fn blueprint_path(name: &str) -> PathBuf {
     blueprint_root_dir().join(blueprint_file_name(name))
 }
 
-pub fn list_blueprints() -> anyhow::Result<Vec<BlueprintSummary>> {
-    let root = blueprint_root_dir();
-    list_blueprints_in(&root)
-}
-
-fn list_blueprints_in(root: &Path) -> anyhow::Result<Vec<BlueprintSummary>> {
-    std::fs::create_dir_all(&root)
-        .with_context(|| format!("create blueprint root directory {}", root.display()))?;
-    let mut entries = std::fs::read_dir(&root)
-        .with_context(|| format!("read blueprint root directory {}", root.display()))?
-        .map(|entry| {
-            let entry = entry.with_context(|| format!("read entry under {}", root.display()))?;
-            let path = entry.path();
-            if path.extension().and_then(std::ffi::OsStr::to_str) != Some(BLUEPRINT_EXTENSION) {
-                return Ok(None);
-            }
-            let source = std::fs::read_to_string(&path)
-                .with_context(|| format!("read blueprint file {}", path.display()))?;
-            let stored: StoredBlueprint = toml::from_str(&source)
-                .with_context(|| format!("parse blueprint file {}", path.display()))?;
-            Ok(Some(BlueprintSummary {
-                name: stored.name,
-                path,
-            }))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    entries.sort_by(|left, right| left.name.cmp(&right.name));
-    Ok(entries)
+#[must_use]
+pub fn normalize_blueprint_path(mut path: PathBuf) -> PathBuf {
+    if path.extension().and_then(std::ffi::OsStr::to_str) != Some(BLUEPRINT_EXTENSION) {
+        path.set_extension(BLUEPRINT_EXTENSION);
+    }
+    path
 }
 
 pub fn save_blueprint(name: &str, blueprint: &Blueprint) -> anyhow::Result<PathBuf> {
@@ -153,6 +128,33 @@ fn save_blueprint_in(root: &Path, name: &str, blueprint: &Blueprint) -> anyhow::
 pub fn load_blueprint(name: &str) -> anyhow::Result<Blueprint> {
     let path = blueprint_path(name);
     load_blueprint_from_path(&path)
+}
+
+pub fn export_blueprint(path: &Path, name: &str, blueprint: &Blueprint) -> anyhow::Result<PathBuf> {
+    let path = normalize_blueprint_path(path.to_path_buf());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create blueprint export directory {}", parent.display()))?;
+    }
+    let source = toml::to_string_pretty(&StoredBlueprint {
+        name: name.trim().to_owned(),
+        blueprint: blueprint.clone(),
+    })
+    .context("serialize blueprint")?;
+    std::fs::write(&path, source)
+        .with_context(|| format!("write exported blueprint {}", path.display()))?;
+    Ok(path)
+}
+
+pub fn import_blueprint(path: &Path) -> anyhow::Result<ImportedBlueprint> {
+    let source = std::fs::read_to_string(path)
+        .with_context(|| format!("read blueprint import {}", path.display()))?;
+    let stored: StoredBlueprint = toml::from_str(&source)
+        .with_context(|| format!("parse blueprint import {}", path.display()))?;
+    Ok(ImportedBlueprint {
+        name: stored.name,
+        blueprint: stored.blueprint,
+    })
 }
 
 fn load_blueprint_from_path(path: &Path) -> anyhow::Result<Blueprint> {
@@ -1509,11 +1511,18 @@ mod tests {
             Some("assembler-wing.toml")
         );
 
-        let summaries = super::list_blueprints_in(dir.path()).expect("list blueprints");
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].name, "Assembler Wing");
-
         let loaded = super::load_blueprint_from_path(&path).expect("load blueprint");
         assert_eq!(loaded, blueprint);
+
+        let exported =
+            super::export_blueprint(&dir.path().join("shared"), "Assembler Wing", &blueprint)
+                .expect("export blueprint");
+        assert_eq!(
+            exported.file_name().and_then(std::ffi::OsStr::to_str),
+            Some("shared.toml")
+        );
+        let imported = super::import_blueprint(&exported).expect("import blueprint");
+        assert_eq!(imported.name, "Assembler Wing");
+        assert_eq!(imported.blueprint, blueprint);
     }
 }

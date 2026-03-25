@@ -172,6 +172,8 @@ pub struct HudStrings {
     pub blueprint_save: String,
     pub blueprint_load: String,
     pub blueprint_stamp: String,
+    pub blueprint_export: String,
+    pub blueprint_import: String,
     pub machine_recipe: String,
     pub machine_no_recipe: String,
     pub machine_status: String,

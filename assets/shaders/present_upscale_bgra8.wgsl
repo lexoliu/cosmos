@@ -1,0 +1,57 @@
+struct Params {
+    render_width: u32,
+    render_height: u32,
+    output_width: u32,
+    output_height: u32,
+    output_bytes_per_row: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+@group(0) @binding(0)
+var input_image: texture_2d<f32>;
+
+@group(0) @binding(1)
+var<uniform> params: Params;
+
+@group(0) @binding(2)
+var<storage, read_write> out_words: array<u32>;
+
+fn clamp_coord(coord: vec2<i32>) -> vec2<i32> {
+    return vec2<i32>(
+        clamp(coord.x, 0, i32(params.render_width) - 1),
+        clamp(coord.y, 0, i32(params.render_height) - 1),
+    );
+}
+
+fn sample_color(coord: vec2<i32>) -> vec4<f32> {
+    return textureLoad(input_image, clamp_coord(coord), 0);
+}
+
+fn bilinear_color(output_coord: vec2<u32>) -> vec4<f32> {
+    let render_size = vec2<f32>(f32(params.render_width), f32(params.render_height));
+    let output_size = vec2<f32>(f32(params.output_width), f32(params.output_height));
+    let sample_pos = (vec2<f32>(output_coord) + vec2<f32>(0.5, 0.5)) / output_size * render_size - vec2<f32>(0.5, 0.5);
+    let base = vec2<i32>(floor(sample_pos));
+    let frac = fract(sample_pos);
+    let c00 = sample_color(base);
+    let c10 = sample_color(base + vec2<i32>(1, 0));
+    let c01 = sample_color(base + vec2<i32>(0, 1));
+    let c11 = sample_color(base + vec2<i32>(1, 1));
+    let top = mix(c00, c10, frac.x);
+    let bottom = mix(c01, c11, frac.x);
+    return mix(top, bottom, frac.y);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.output_width || gid.y >= params.output_height) {
+        return;
+    }
+
+    let color = bilinear_color(gid.xy);
+    let packed = pack4x8unorm(color);
+    let y_base_words = (gid.y * params.output_bytes_per_row) / 4u;
+    out_words[y_base_words + gid.x] = packed;
+}

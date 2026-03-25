@@ -2,6 +2,7 @@ use std::fs;
 
 use cosmos::i18n::Language;
 use cosmos::settings::{AppSettings, BindingAction, CharacterBinding, GraphicsQuality};
+use cosmos_render::RenderScale;
 use tempfile::tempdir;
 
 #[test]
@@ -11,6 +12,7 @@ fn settings_persist_language_quality_audio_and_bindings() {
     let mut settings = AppSettings {
         language: Language::SimplifiedChinese,
         graphics_quality: GraphicsQuality::High,
+        render_scale: RenderScale::new(0.75),
         vsync_enabled: false,
         ..AppSettings::default()
     };
@@ -37,6 +39,7 @@ fn settings_persist_language_quality_audio_and_bindings() {
     let source = fs::read_to_string(&path).expect("read settings source");
     assert!(source.contains("language = \"SimplifiedChinese\""));
     assert!(source.contains("graphics_quality = \"High\""));
+    assert!(source.contains("render_scale = 0.75"));
     assert!(source.contains("vsync_enabled = false"));
     assert!(source.contains("camera_fov_degrees = 72.0"));
 }

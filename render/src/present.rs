@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
 
-use crate::GpuContext;
+use crate::{GpuContext, RenderScale};
 
 pub const MIN_CAMERA_FOV_DEGREES: f32 = 60.0;
 pub const MAX_CAMERA_FOV_DEGREES: f32 = 120.0;
@@ -13,8 +13,6 @@ pub const DEFAULT_CAMERA_FOV_DEGREES: f32 = 2.0 * 0.95 * 180.0 / std::f32::const
 struct Params {
     width: u32,
     height: u32,
-    bytes_per_row: u32,
-    format_kind: u32,
     preset: u32,
     frame_index: u32,
     overlay_value: u32,
@@ -26,6 +24,17 @@ struct Params {
     camera_pitch: f32,
     camera_fov_degrees: f32,
     _padding: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct UpscaleParams {
+    render_width: u32,
+    render_height: u32,
+    output_width: u32,
+    output_height: u32,
+    output_bytes_per_row: u32,
+    _padding: [u32; 3],
 }
 
 #[repr(C)]
@@ -73,24 +82,35 @@ impl FormatKind {
         }
     }
 
-    const fn as_u32(self) -> u32 {
-        self as u32
+    const fn render_texture_format(self) -> wgpu::TextureFormat {
+        match self {
+            Self::Bgra8Srgb => wgpu::TextureFormat::Rgba8Unorm,
+            Self::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+        }
     }
 }
 
 #[derive(Debug)]
 pub struct ComputePresenter {
     format_kind: FormatKind,
-    pipeline: wgpu::ComputePipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
-    params: wgpu::Buffer,
+    scene_pipeline: wgpu::ComputePipeline,
+    scene_bind_group_layout: wgpu::BindGroupLayout,
+    scene_params: wgpu::Buffer,
+    upscale_pipeline: wgpu::ComputePipeline,
+    upscale_bind_group_layout: wgpu::BindGroupLayout,
+    upscale_params: wgpu::Buffer,
     scene_words: wgpu::Buffer,
     probe: wgpu::Buffer,
     probe_readback: wgpu::Buffer,
+    render_target: wgpu::Texture,
+    render_target_view: wgpu::TextureView,
     pub out: wgpu::Buffer,
-    bytes_per_row: u32,
-    width: u32,
-    height: u32,
+    output_bytes_per_row: u32,
+    output_width: u32,
+    output_height: u32,
+    render_width: u32,
+    render_height: u32,
+    render_scale: RenderScale,
     preset: u32,
     frame_index: u32,
     overlay_value: u32,
@@ -109,6 +129,54 @@ fn align_to(value: u32, alignment: u32) -> u32 {
     }
 }
 
+fn scaled_dimension(dimension: u32, render_scale: RenderScale) -> u32 {
+    ((dimension as f32 * render_scale.get()).round() as u32).max(1)
+}
+
+fn create_output_buffer(
+    device: &wgpu::Device,
+    format_kind: FormatKind,
+    width: u32,
+    height: u32,
+) -> (wgpu::Buffer, u32) {
+    let bytes_per_row = align_to(
+        width * format_kind.bytes_per_pixel(),
+        wgpu::COPY_BYTES_PER_ROW_ALIGNMENT,
+    );
+    let out_size = u64::from(bytes_per_row) * u64::from(height);
+    let out = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("present out"),
+        size: out_size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    (out, bytes_per_row)
+}
+
+fn create_render_target(
+    device: &wgpu::Device,
+    format_kind: FormatKind,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let render_target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("present render target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: format_kind.render_texture_format(),
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let render_target_view = render_target.create_view(&wgpu::TextureViewDescriptor::default());
+    (render_target, render_target_view)
+}
+
 impl ComputePresenter {
     pub fn new(
         device: &wgpu::Device,
@@ -117,8 +185,11 @@ impl ComputePresenter {
         height: u32,
     ) -> Self {
         let format_kind = FormatKind::from_surface_format(format);
+        let render_scale = RenderScale::full();
+        let render_width = scaled_dimension(width, render_scale);
+        let render_height = scaled_dimension(height, render_scale);
 
-        let (shader_label, shader_src) = match format_kind {
+        let (scene_shader_label, scene_shader_src) = match format_kind {
             FormatKind::Bgra8Srgb => (
                 "present_bgra8.wgsl",
                 include_str!(concat!(
@@ -134,88 +205,159 @@ impl ComputePresenter {
                 )),
             ),
         };
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(shader_label),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader_src)),
+        let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(scene_shader_label),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(scene_shader_src)),
         });
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("present bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+        let scene_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("present scene bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: format_kind.render_texture_format(),
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-            ],
-        });
+                ],
+            });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("present pipeline layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("present pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
+        let scene_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("present scene pipeline layout"),
+                bind_group_layouts: &[&scene_bind_group_layout],
+                push_constant_ranges: &[],
+            });
+        let scene_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("present scene pipeline"),
+            layout: Some(&scene_pipeline_layout),
+            module: &scene_shader,
             entry_point: Some("main"),
             compilation_options: Default::default(),
             cache: None,
         });
 
-        let bytes_per_row = align_to(
-            width * format_kind.bytes_per_pixel(),
-            wgpu::COPY_BYTES_PER_ROW_ALIGNMENT,
-        );
-        let out_size = u64::from(bytes_per_row) * u64::from(height);
-
-        let out = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("present out"),
-            size: out_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
+        let (upscale_shader_label, upscale_shader_src) = match format_kind {
+            FormatKind::Bgra8Srgb => (
+                "present_upscale_bgra8.wgsl",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../assets/shaders/present_upscale_bgra8.wgsl"
+                )),
+            ),
+            FormatKind::Rgba16Float => (
+                "present_upscale_rgba16f.wgsl",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../assets/shaders/present_upscale_rgba16f.wgsl"
+                )),
+            ),
+        };
+        let upscale_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(upscale_shader_label),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(upscale_shader_src)),
         });
 
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("present params"),
+        let upscale_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("present upscale bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+
+        let upscale_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("present upscale pipeline layout"),
+                bind_group_layouts: &[&upscale_bind_group_layout],
+                push_constant_ranges: &[],
+            });
+        let upscale_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("present upscale pipeline"),
+            layout: Some(&upscale_pipeline_layout),
+            module: &upscale_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let (out, output_bytes_per_row) = create_output_buffer(device, format_kind, width, height);
+        let (render_target, render_target_view) =
+            create_render_target(device, format_kind, render_width, render_height);
+
+        let scene_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("present scene params"),
             size: std::mem::size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let upscale_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("present upscale params"),
+            size: std::mem::size_of::<UpscaleParams>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -245,16 +387,24 @@ impl ComputePresenter {
 
         let mut presenter = Self {
             format_kind,
-            pipeline,
-            bind_group_layout,
-            params,
+            scene_pipeline,
+            scene_bind_group_layout,
+            scene_params,
+            upscale_pipeline,
+            upscale_bind_group_layout,
+            upscale_params,
             scene_words,
             probe,
             probe_readback,
+            render_target,
+            render_target_view,
             out,
-            bytes_per_row,
-            width,
-            height,
+            output_bytes_per_row,
+            output_width: width,
+            output_height: height,
+            render_width,
+            render_height,
+            render_scale,
             preset: 0,
             frame_index: 0,
             overlay_value: 0,
@@ -263,17 +413,15 @@ impl ComputePresenter {
             camera_angles: [0.0, 0.0],
             camera_fov_degrees: DEFAULT_CAMERA_FOV_DEGREES,
         };
-
-        presenter.write_params(None);
+        presenter.write_scene_params(None);
+        presenter.write_upscale_params(None);
         presenter
     }
 
-    fn write_params(&mut self, queue: Option<&wgpu::Queue>) {
+    fn write_scene_params(&mut self, queue: Option<&wgpu::Queue>) {
         let params = Params {
-            width: self.width,
-            height: self.height,
-            bytes_per_row: self.bytes_per_row,
-            format_kind: self.format_kind.as_u32(),
+            width: self.render_width,
+            height: self.render_height,
             preset: self.preset,
             frame_index: self.frame_index,
             overlay_value: self.overlay_value,
@@ -287,27 +435,61 @@ impl ComputePresenter {
             _padding: [0, 0],
         };
         if let Some(queue) = queue {
-            queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+            queue.write_buffer(&self.scene_params, 0, bytemuck::bytes_of(&params));
+        }
+    }
+
+    fn write_upscale_params(&mut self, queue: Option<&wgpu::Queue>) {
+        let params = UpscaleParams {
+            render_width: self.render_width,
+            render_height: self.render_height,
+            output_width: self.output_width,
+            output_height: self.output_height,
+            output_bytes_per_row: self.output_bytes_per_row,
+            _padding: [0; 3],
+        };
+        if let Some(queue) = queue {
+            queue.write_buffer(&self.upscale_params, 0, bytemuck::bytes_of(&params));
         }
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) {
-        self.width = width;
-        self.height = height;
-        self.bytes_per_row = align_to(
-            width * self.format_kind.bytes_per_pixel(),
-            wgpu::COPY_BYTES_PER_ROW_ALIGNMENT,
+        self.output_width = width;
+        self.output_height = height;
+        self.render_width = scaled_dimension(width, self.render_scale);
+        self.render_height = scaled_dimension(height, self.render_scale);
+        (self.out, self.output_bytes_per_row) =
+            create_output_buffer(device, self.format_kind, width, height);
+        (self.render_target, self.render_target_view) = create_render_target(
+            device,
+            self.format_kind,
+            self.render_width,
+            self.render_height,
         );
+        self.write_scene_params(Some(queue));
+        self.write_upscale_params(Some(queue));
+    }
 
-        let out_size = u64::from(self.bytes_per_row) * u64::from(height);
-        self.out = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("present out"),
-            size: out_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
-        self.write_params(Some(queue));
+    pub fn set_render_scale(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        render_scale: RenderScale,
+    ) {
+        if self.render_scale == render_scale {
+            return;
+        }
+        self.render_scale = render_scale;
+        self.render_width = scaled_dimension(self.output_width, render_scale);
+        self.render_height = scaled_dimension(self.output_height, render_scale);
+        (self.render_target, self.render_target_view) = create_render_target(
+            device,
+            self.format_kind,
+            self.render_width,
+            self.render_height,
+        );
+        self.write_scene_params(Some(queue));
+        self.write_upscale_params(Some(queue));
     }
 
     pub fn set_overlay_state(&mut self, frame_index: u32, overlay_value: u32, overlay_max: u32) {
@@ -368,18 +550,20 @@ impl ComputePresenter {
         preset: u32,
     ) {
         self.preset = preset;
-        self.write_params(Some(queue));
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("present bg"),
-            layout: &self.bind_group_layout,
+        self.write_scene_params(Some(queue));
+        self.write_upscale_params(Some(queue));
+
+        let scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("present scene bg"),
+            layout: &self.scene_bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.out.as_entire_binding(),
+                    resource: wgpu::BindingResource::TextureView(&self.render_target_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: self.params.as_entire_binding(),
+                    resource: self.scene_params.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -394,14 +578,49 @@ impl ComputePresenter {
 
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("present compute"),
+                label: Some("present scene compute"),
                 timestamp_writes: None,
             });
-            cpass.set_pipeline(&self.pipeline);
-            cpass.set_bind_group(0, &bind_group, &[]);
-            let gx = self.width.div_ceil(8);
-            let gy = self.height.div_ceil(8);
-            cpass.dispatch_workgroups(gx, gy, 1);
+            cpass.set_pipeline(&self.scene_pipeline);
+            cpass.set_bind_group(0, &scene_bind_group, &[]);
+            cpass.dispatch_workgroups(
+                self.render_width.div_ceil(8),
+                self.render_height.div_ceil(8),
+                1,
+            );
+        }
+
+        let upscale_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("present upscale bg"),
+            layout: &self.upscale_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.render_target_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.upscale_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.out.as_entire_binding(),
+                },
+            ],
+        });
+
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("present upscale compute"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.upscale_pipeline);
+            cpass.set_bind_group(0, &upscale_bind_group, &[]);
+            cpass.dispatch_workgroups(
+                self.output_width.div_ceil(8),
+                self.output_height.div_ceil(8),
+                1,
+            );
         }
     }
 
@@ -421,8 +640,8 @@ impl ComputePresenter {
                 buffer: &self.out,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(self.bytes_per_row),
-                    rows_per_image: Some(self.height),
+                    bytes_per_row: Some(self.output_bytes_per_row),
+                    rows_per_image: Some(self.output_height),
                 },
             },
             wgpu::TexelCopyTextureInfo {
@@ -432,8 +651,8 @@ impl ComputePresenter {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
+                width: self.output_width,
+                height: self.output_height,
                 depth_or_array_layers: 1,
             },
         );
@@ -460,7 +679,7 @@ impl ComputePresenter {
             matches!(self.format_kind, FormatKind::Bgra8Srgb),
             "rgb capture requires a BGRA8 presenter"
         );
-        let out_size = u64::from(self.bytes_per_row) * u64::from(self.height);
+        let out_size = u64::from(self.output_bytes_per_row) * u64::from(self.output_height);
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("present rgb readback"),
             size: out_size,
@@ -491,10 +710,10 @@ impl ComputePresenter {
         result.expect("present rgb readback failed");
 
         let bytes = slice.get_mapped_range();
-        let mut rgb = Vec::with_capacity((self.width * self.height * 3) as usize);
-        for y in 0..self.height {
-            let row_start = (y * self.bytes_per_row) as usize;
-            let row = &bytes[row_start..row_start + (self.width * 4) as usize];
+        let mut rgb = Vec::with_capacity((self.output_width * self.output_height * 3) as usize);
+        for y in 0..self.output_height {
+            let row_start = (y * self.output_bytes_per_row) as usize;
+            let row = &bytes[row_start..row_start + (self.output_width * 4) as usize];
             for px in row.chunks_exact(4) {
                 rgb.extend_from_slice(&[px[2], px[1], px[0]]);
             }
@@ -503,8 +722,8 @@ impl ComputePresenter {
         readback.unmap();
 
         PresentedRgbFrame {
-            width: self.width,
-            height: self.height,
+            width: self.output_width,
+            height: self.output_height,
             rgb,
         }
     }

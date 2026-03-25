@@ -1,3 +1,5 @@
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderScale(f32);
 
@@ -7,12 +9,54 @@ impl RenderScale {
 
     #[must_use]
     pub fn new(value: f32) -> Self {
+        assert!(
+            (Self::MIN..=Self::MAX).contains(&value),
+            "render scale {value} is outside {}..={}",
+            Self::MIN,
+            Self::MAX
+        );
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn full() -> Self {
+        Self(Self::MAX)
+    }
+
+    #[must_use]
+    pub fn clamp(value: f32) -> Self {
         Self(value.clamp(Self::MIN, Self::MAX))
     }
 
     #[must_use]
     pub fn get(self) -> f32 {
         self.0
+    }
+}
+
+impl Serialize for RenderScale {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_f32(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for RenderScale {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = f32::deserialize(deserializer)?;
+        if !(Self::MIN..=Self::MAX).contains(&value) {
+            return Err(D::Error::custom(format!(
+                "render scale {value} is outside {}..={}",
+                Self::MIN,
+                Self::MAX
+            )));
+        }
+        Ok(Self(value))
     }
 }
 
@@ -105,7 +149,7 @@ impl DynamicResolutionController {
         } else {
             self.current.get()
         };
-        self.current = RenderScale::new(next);
+        self.current = RenderScale::clamp(next);
     }
 }
 

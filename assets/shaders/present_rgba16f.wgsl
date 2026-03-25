@@ -3,8 +3,6 @@ enable f16;
 struct Params {
     width: u32,
     height: u32,
-    bytes_per_row: u32,
-    format_kind: u32, // 1=RGBA16_FLOAT
     preset: u32,      // 0=clear, 1=first_voxel, 2=large_voxel, 3=start_menu, 4=loading, 5=settings
     frame_index: u32,
     overlay_value: u32,
@@ -20,7 +18,7 @@ struct Params {
 }
 
 @group(0) @binding(0)
-var<storage, read_write> out_words: array<u32>;
+var out_image: texture_storage_2d<rgba16float, write>;
 
 @group(0) @binding(1)
 var<uniform> params: Params;
@@ -364,7 +362,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let y_base_words: u32 = (gid.y * params.bytes_per_row) / 4u;
     let uv = vec2<f32>(f32(gid.x) / f32(params.width), f32(gid.y) / f32(params.height));
 
     var color: vec4<f32> = background();
@@ -416,7 +413,5 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
     }
 
-    let offset_words: u32 = y_base_words + gid.x * 2u;
-    out_words[offset_words + 0u] = pack2x16float(vec2<f32>(color.x, color.y));
-    out_words[offset_words + 1u] = pack2x16float(vec2<f32>(color.z, color.w));
+    textureStore(out_image, vec2<i32>(i32(gid.x), i32(gid.y)), color);
 }

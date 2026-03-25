@@ -9,6 +9,7 @@ thiserror.workspace = true
 tracing.workspace = true
 bytemuck.workspace = true
 rustc-hash.workspace = true
+serde.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 cosmos-core = { path = "../core" }

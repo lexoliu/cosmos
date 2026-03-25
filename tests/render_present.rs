@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use cosmos_render::{MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES};
+use cosmos_render::{MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, RenderScale};
 
 #[test]
 fn first_voxel_matches_golden() {
@@ -49,6 +49,7 @@ fn first_voxel_changes_when_camera_fov_changes() {
             180,
             cosmos_test_harness::preset::ScenePreset::FirstVoxel,
             MIN_CAMERA_FOV_DEGREES,
+            RenderScale::full(),
         ))
         .expect("render narrow fov");
     let wide = rt
@@ -57,8 +58,34 @@ fn first_voxel_changes_when_camera_fov_changes() {
             180,
             cosmos_test_harness::preset::ScenePreset::FirstVoxel,
             MAX_CAMERA_FOV_DEGREES,
+            RenderScale::full(),
         ))
         .expect("render wide fov");
 
     assert_ne!(narrow.rgb, wide.rgb);
+}
+
+#[test]
+fn first_voxel_changes_when_render_scale_changes() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let low = rt
+        .block_on(cosmos_test_harness::jpeg::render_present_shader_to_frame(
+            320,
+            180,
+            cosmos_test_harness::preset::ScenePreset::FirstVoxel,
+            MIN_CAMERA_FOV_DEGREES,
+            RenderScale::new(0.5),
+        ))
+        .expect("render low scale");
+    let full = rt
+        .block_on(cosmos_test_harness::jpeg::render_present_shader_to_frame(
+            320,
+            180,
+            cosmos_test_harness::preset::ScenePreset::FirstVoxel,
+            MIN_CAMERA_FOV_DEGREES,
+            RenderScale::full(),
+        ))
+        .expect("render full scale");
+
+    assert_ne!(low.rgb, full.rgb);
 }

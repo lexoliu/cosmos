@@ -11,7 +11,7 @@ use cosmos_core::poi::PoiRegistry;
 use cosmos_planet::VegetationRegistry;
 use cosmos_planet::{GameWorld, PlanetRegistry};
 use cosmos_render::{
-    ComputePresenter, DEFAULT_CAMERA_FOV_DEGREES, PresentedRgbFrame, S64Builder,
+    ComputePresenter, DEFAULT_CAMERA_FOV_DEGREES, PresentedRgbFrame, RenderScale, S64Builder,
 };
 
 pub async fn render_present_shader_to_frame(
@@ -19,6 +19,7 @@ pub async fn render_present_shader_to_frame(
     height: u32,
     preset: ScenePreset,
     camera_fov_degrees: f32,
+    render_scale: RenderScale,
 ) -> anyhow::Result<PresentedRgbFrame> {
     let gpu = HeadlessGpu::new().await?;
 
@@ -82,6 +83,7 @@ pub async fn render_present_shader_to_frame(
         width,
         height,
     );
+    presenter.set_render_scale(&gpu.device, &gpu.queue, render_scale);
     presenter.set_overlay_state(0, 0, 1);
     presenter.set_camera_origin(
         i32::try_from(camera_origin.x).expect("camera x overflowed i32"),
@@ -101,8 +103,14 @@ pub async fn render_present_shader_to_jpeg(
     height: u32,
     preset: ScenePreset,
 ) -> anyhow::Result<()> {
-    let frame =
-        render_present_shader_to_frame(width, height, preset, DEFAULT_CAMERA_FOV_DEGREES).await?;
+    let frame = render_present_shader_to_frame(
+        width,
+        height,
+        preset,
+        DEFAULT_CAMERA_FOV_DEGREES,
+        RenderScale::full(),
+    )
+    .await?;
 
     let file = std::fs::File::create(out_path.as_ref()).context("create jpeg file")?;
     let mut encoder = image::codecs::jpeg::JpegEncoder::new(file);

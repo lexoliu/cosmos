@@ -25,7 +25,7 @@ use crate::settings::{
     GraphicsQuality, PendingBinding,
 };
 use cosmos_core::script::ScriptLanguage;
-use cosmos_render::{GpuContext, MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES};
+use cosmos_render::{GpuContext, MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, RenderScale};
 
 struct ActiveToast {
     toast: AchievementToastViewModel,
@@ -810,6 +810,7 @@ impl ClientRuntime {
         };
         gpu.set_vsync_enabled(self.app.settings.vsync_enabled)
             .expect("reconfigure present mode from app settings");
+        gpu.set_render_scale(self.app.settings.render_scale);
         gpu.presenter
             .set_overlay_state(self.frame_index, value, value_max);
         if let (Some(camera), AppScreen::InGame(session)) = (&mut self.camera, &self.app.screen) {
@@ -1413,6 +1414,17 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
                     GraphicsQuality::High => &settings.quality_high,
                 };
                 ui.radio_value(&mut draft.graphics_quality, quality, label);
+            }
+            let mut render_scale = draft.render_scale.get();
+            if ui
+                .add(
+                    egui::Slider::new(&mut render_scale, RenderScale::MIN..=RenderScale::MAX)
+                        .text(&settings.render_scale)
+                        .fixed_decimals(2),
+                )
+                .changed()
+            {
+                draft.render_scale = RenderScale::new(render_scale);
             }
             ui.checkbox(&mut draft.vsync_enabled, &settings.vsync);
             ui.add_space(12.0);

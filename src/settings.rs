@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use cosmos_render::{
-    DEFAULT_CAMERA_FOV_DEGREES, MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES,
+    DEFAULT_CAMERA_FOV_DEGREES, MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, RenderScale,
 };
 use serde::{Deserialize, Serialize};
 use winit::keyboard::Key;
@@ -81,8 +81,7 @@ impl Default for GameplaySettings {
 impl GameplaySettings {
     pub fn validate(self) {
         assert!(
-            (MIN_CAMERA_FOV_DEGREES..=MAX_CAMERA_FOV_DEGREES)
-                .contains(&self.camera_fov_degrees),
+            (MIN_CAMERA_FOV_DEGREES..=MAX_CAMERA_FOV_DEGREES).contains(&self.camera_fov_degrees),
             "camera fov {} is outside {}..={}",
             self.camera_fov_degrees,
             MIN_CAMERA_FOV_DEGREES,
@@ -391,6 +390,7 @@ impl InputBindings {
 pub struct AppSettings {
     pub language: Language,
     pub graphics_quality: GraphicsQuality,
+    pub render_scale: RenderScale,
     pub vsync_enabled: bool,
     pub audio: AudioLevels,
     pub controls: InputBindings,
@@ -405,6 +405,7 @@ impl Default for AppSettings {
         Self {
             language: Language::English,
             graphics_quality: GraphicsQuality::default(),
+            render_scale: RenderScale::full(),
             vsync_enabled: true,
             audio: AudioLevels::default(),
             controls: InputBindings::default(),
@@ -480,6 +481,7 @@ mod tests {
         GraphicsQuality, InputBindings, LookSettings, default_settings_path,
     };
     use crate::i18n::Language;
+    use cosmos_render::RenderScale;
 
     #[test]
     fn character_binding_matches_case_insensitive_key_input() {
@@ -521,6 +523,7 @@ mod tests {
         let mut settings = AppSettings {
             language: Language::Japanese,
             graphics_quality: GraphicsQuality::High,
+            render_scale: RenderScale::new(0.75),
             vsync_enabled: false,
             look: LookSettings {
                 mouse_sensitivity: 1.75,

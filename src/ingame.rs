@@ -18,9 +18,11 @@ use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_core::voxel::MaterialId;
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
+use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
 use cosmos_industry::{
     AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState,
-    SignalNetworkState, SignalVoxelState, machine_power_demand_milliwatts,
+    MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
+    machine_power_demand_milliwatts,
     power_satisfaction_milli, step_agriculture,
 };
 use cosmos_net::{ScriptId, ServerPacket};
@@ -33,7 +35,7 @@ use cosmos_script::{
     SCRIPT_SENSOR_RANGE, ScriptEffect, ScriptRuntime, ScriptTickContext, ScriptTickResult,
     ScriptValidator, SignalSampleKey, sensor_distance_ahead,
 };
-use cosmos_script::runtime::ContainerItemSample;
+use cosmos_script::runtime::{ContainerItemSample, MechanicalSample, MechanicalSampleKind};
 use cosmos_storage::{
     ChatRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerAchievementRecord,
     PlayerRecord, PlayerStatsRecord, ScriptRecord,
@@ -208,6 +210,7 @@ pub struct InGameSession {
     player: PlayerActorState,
     next_actor_id: ActorId,
     machine_blocks: FxHashMap<WorldPos, MachineBlockState>,
+    mechanical_blocks: FxHashMap<WorldPos, MechanicalState>,
     logistics_blocks: FxHashMap<WorldPos, LogisticsState>,
     processor_blocks: FxHashMap<WorldPos, ProcessorBlockState>,
     signal_state: SignalNetworkState,
@@ -280,6 +283,7 @@ impl InGameSession {
             player: PlayerActorState::new(spawn),
             next_actor_id: 1,
             machine_blocks: FxHashMap::default(),
+            mechanical_blocks: FxHashMap::default(),
             logistics_blocks: FxHashMap::default(),
             processor_blocks: FxHashMap::default(),
             signal_state: SignalNetworkState::default(),
@@ -830,6 +834,7 @@ impl InGameSession {
             return false;
         };
         self.machine_blocks.remove(&target.hit);
+        self.mechanical_blocks.remove(&target.hit);
         let item = self
             .items
             .item_for_material(material)
@@ -1491,6 +1496,7 @@ impl InGameSession {
         let mut container_items = FxHashMap::default();
         let mut container_capacities = FxHashMap::default();
         let mut belt_speeds = FxHashMap::default();
+        let mut mechanical_samples = FxHashMap::default();
         for dz in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
             for dy in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
                 for dx in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
@@ -1562,6 +1568,22 @@ impl InGameSession {
                             belt_speeds.insert(offset, speed);
                         }
                     }
+                    if let Some(mechanical) = self.mechanical_blocks.get(&target) {
+                        let kind = match &mechanical.kind {
+                            MechanicalKind::Piston { .. } => MechanicalSampleKind::Piston,
+                            MechanicalKind::Motor { .. } => MechanicalSampleKind::Motor,
+                            MechanicalKind::Hinge { .. } => MechanicalSampleKind::Hinge,
+                            MechanicalKind::Rotator => MechanicalSampleKind::Rotator,
+                        };
+                        mechanical_samples.insert(
+                            offset,
+                            MechanicalSample {
+                                kind,
+                                current_value: mechanical.current_value,
+                                target_value: mechanical.target_value,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -1577,6 +1599,7 @@ impl InGameSession {
             container_items,
             container_capacities,
             belt_speeds,
+            mechanical_samples,
             processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
             creature_samples,
             sensed_voxels,
@@ -1767,6 +1790,17 @@ impl InGameSession {
                 let target = Self::offset_world_pos(processor_pos, offset);
                 fertilize_crop(&mut self.agriculture, target)
                     .map_err(|error| format!("script agri.fertilize target {:?} failed: {}", target, error))
+            }
+            ScriptEffect::SetMotorSpeed { offset, rpm } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                set_motor_speed(&mut self.mechanical_blocks, target, rpm)
+                    .map_err(|error| format!("script motor.set_speed target {:?} failed: {}", target, error))
+            }
+            ScriptEffect::SetPistonTarget { offset, position } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                set_piston_target(&mut self.mechanical_blocks, target, position).map_err(
+                    |error| format!("script piston.set_target target {:?} failed: {}", target, error),
+                )
             }
             ScriptEffect::ContainerInsert {
                 offset,
@@ -3122,7 +3156,8 @@ mod tests {
     use cosmos_core::recipe::RecipeRegistry;
     use cosmos_core::script::{ComputeChip, ScriptLanguage};
     use cosmos_industry::{
-        ChunkAgriData, CropState, LogisticsKind, LogisticsState, MachineRegistry, SoilState,
+        ChunkAgriData, CropState, LogisticsKind, LogisticsState, MachineRegistry,
+        MechanicalKind, MechanicalState, SoilState,
     };
     use cosmos_net::ServerPacket;
     use cosmos_planet::{GameWorld, PlanetRegistry, VegetationRegistry};
@@ -4487,6 +4522,190 @@ mod tests {
                 .expect("plant soil should exist after fertilize")
                 .nutrient,
             0.9
+        );
+    }
+
+    #[test]
+    fn python_script_controls_mechanical_blocks_through_singleplayer_tick() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let motor_pos = offset(processor_pos, 1, 0, 0);
+        let piston_pos = offset(processor_pos, 2, 0, 0);
+        session.mechanical_blocks.insert(
+            motor_pos,
+            MechanicalState {
+                kind: MechanicalKind::Motor { max_rpm: 60.0 },
+                signal_input: 0,
+                current_value: 0.0,
+                target_value: 0.0,
+            },
+        );
+        session.mechanical_blocks.insert(
+            piston_pos,
+            MechanicalState {
+                kind: MechanicalKind::Piston { max_extension: 4 },
+                signal_input: 0,
+                current_value: 0.0,
+                target_value: 0.0,
+            },
+        );
+
+        assert!(session.open_processor_editor(processor_pos));
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.editor_buffer = "def tick():\n    motor.set_speed(1, 0, 0, 32.5)\n    piston.set_target(2, 0, 0, 3.0)\n    display.print('mech-ok')\n".to_owned();
+
+        assert!(session.save_script_editor());
+        assert!(session.start_script_editor());
+        let _ = session.tick_world();
+
+        let editor = session
+            .script_editor()
+            .expect("processor editor should remain open");
+        assert!(editor.running);
+        assert!(editor.terminal.iter().any(|entry| entry.text == "mech-ok"));
+        assert_eq!(
+            session
+                .mechanical_blocks
+                .get(&motor_pos)
+                .expect("motor state should exist")
+                .target_value,
+            32.5
+        );
+        assert_eq!(
+            session
+                .mechanical_blocks
+                .get(&piston_pos)
+                .expect("piston state should exist")
+                .target_value,
+            3.0
+        );
+    }
+
+    #[test]
+    fn wasm_script_controls_mechanical_blocks_through_singleplayer_tick() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let motor_pos = offset(processor_pos, 1, 0, 0);
+        let piston_pos = offset(processor_pos, 2, 0, 0);
+        session.mechanical_blocks.insert(
+            motor_pos,
+            MechanicalState {
+                kind: MechanicalKind::Motor { max_rpm: 60.0 },
+                signal_input: 0,
+                current_value: 0.0,
+                target_value: 0.0,
+            },
+        );
+        session.mechanical_blocks.insert(
+            piston_pos,
+            MechanicalState {
+                kind: MechanicalKind::Piston { max_extension: 4 },
+                signal_input: 0,
+                current_value: 0.0,
+                target_value: 0.0,
+            },
+        );
+
+        assert!(session.open_processor_editor(processor_pos));
+        session.set_script_editor_language(ScriptLanguage::Wasm);
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.editor_buffer = concat!(
+            "(module\n",
+            "  (import \"cosmos:processor/motor\" \"set-speed\" (func $motor_set_speed (param i32 i32 i32 f32)))\n",
+            "  (import \"cosmos:processor/piston\" \"set-target\" (func $piston_set_target (param i32 i32 i32 f32)))\n",
+            "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "  (memory (export \"memory\") 1)\n",
+            "  (data (i32.const 0) \"mech-ok\")\n",
+            "  (func (export \"cosmos:processor/guest#tick\")\n",
+            "    i32.const 1\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    f32.const 32.5\n",
+            "    call $motor_set_speed\n",
+            "    i32.const 2\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    f32.const 3\n",
+            "    call $piston_set_target\n",
+            "    i32.const 0\n",
+            "    i32.const 7\n",
+            "    call $display_print)\n",
+            ")\n",
+        )
+        .to_owned();
+
+        assert!(session.save_script_editor());
+        assert!(session.start_script_editor());
+        let _ = session.tick_world();
+
+        let editor = session
+            .script_editor()
+            .expect("processor editor should remain open");
+        assert!(editor.running);
+        assert!(editor.terminal.iter().any(|entry| entry.text == "mech-ok"));
+        assert_eq!(
+            session
+                .mechanical_blocks
+                .get(&motor_pos)
+                .expect("motor state should exist")
+                .target_value,
+            32.5
+        );
+        assert_eq!(
+            session
+                .mechanical_blocks
+                .get(&piston_pos)
+                .expect("piston state should exist")
+                .target_value,
+            3.0
         );
     }
 

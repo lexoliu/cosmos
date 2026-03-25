@@ -107,7 +107,7 @@ impl ProcessorInstance {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ScriptEffect {
     Print(String),
     PlaceVoxel {
@@ -137,6 +137,14 @@ pub enum ScriptEffect {
     },
     AgricultureFertilize {
         offset: CellOffset,
+    },
+    SetMotorSpeed {
+        offset: CellOffset,
+        rpm: f32,
+    },
+    SetPistonTarget {
+        offset: CellOffset,
+        position: f32,
     },
     ContainerInsert {
         offset: CellOffset,
@@ -180,6 +188,21 @@ pub struct ContainerItemSample {
     pub count: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MechanicalSampleKind {
+    Piston,
+    Motor,
+    Hinge,
+    Rotator,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MechanicalSample {
+    pub kind: MechanicalSampleKind,
+    pub current_value: f32,
+    pub target_value: f32,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScriptTickContext {
     pub tick: u64,
@@ -191,6 +214,7 @@ pub struct ScriptTickContext {
     pub container_items: FxHashMap<CellOffset, Vec<ContainerItemSample>>,
     pub container_capacities: FxHashMap<CellOffset, u16>,
     pub belt_speeds: FxHashMap<CellOffset, f32>,
+    pub mechanical_samples: FxHashMap<CellOffset, MechanicalSample>,
     pub processor_temperature_kelvin: i32,
     pub creature_samples: Vec<CreatureSensorSample>,
     pub sensed_voxels: FxHashMap<CellOffset, MaterialId>,
@@ -203,7 +227,7 @@ pub struct ScriptTickContext {
     pub power_satisfaction_milli: FxHashMap<CellOffset, u16>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScriptTickOutput {
     pub processor: ProcessorId,
     pub pos: WorldPos,
@@ -217,7 +241,7 @@ pub struct ScriptTrap {
     pub error: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ScriptTickResult {
     Output(ScriptTickOutput),
     Trap(ScriptTrap),
@@ -236,6 +260,7 @@ struct HostBridgeState {
     container_items: FxHashMap<CellOffset, Vec<ContainerItemSample>>,
     container_capacities: FxHashMap<CellOffset, u16>,
     belt_speeds: FxHashMap<CellOffset, f32>,
+    mechanical_samples: FxHashMap<CellOffset, MechanicalSample>,
     processor_temperature_kelvin: i32,
     creature_samples: Vec<CreatureSensorSample>,
     sensed_voxels: FxHashMap<CellOffset, MaterialId>,
@@ -264,6 +289,7 @@ impl HostBridgeState {
             container_items: FxHashMap::default(),
             container_capacities: FxHashMap::default(),
             belt_speeds: FxHashMap::default(),
+            mechanical_samples: FxHashMap::default(),
             processor_temperature_kelvin: 293,
             creature_samples: Vec::new(),
             sensed_voxels: FxHashMap::default(),
@@ -288,6 +314,7 @@ impl HostBridgeState {
         self.container_items = context.container_items.clone();
         self.container_capacities = context.container_capacities.clone();
         self.belt_speeds = context.belt_speeds.clone();
+        self.mechanical_samples = context.mechanical_samples.clone();
         self.processor_temperature_kelvin = context.processor_temperature_kelvin;
         self.creature_samples = context.creature_samples.clone();
         self.sensed_voxels = context.sensed_voxels.clone();
@@ -429,6 +456,37 @@ impl HostBridgeState {
         }
         self.effects
             .push(ScriptEffect::AgricultureFertilize { offset });
+        Ok(())
+    }
+
+    fn motor_set_speed(&mut self, dx: i32, dy: i32, dz: i32, rpm: f32) -> anyhow::Result<()> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_ACTION_RANGE, "motor.set_speed")?;
+        let Some(sample) = self.mechanical_samples.get(&offset).copied() else {
+            bail!("motor.set_speed missing sampled offset {offset:?}");
+        };
+        if sample.kind != MechanicalSampleKind::Motor {
+            bail!("motor.set_speed target {offset:?} is not a motor");
+        }
+        self.effects.push(ScriptEffect::SetMotorSpeed { offset, rpm });
+        Ok(())
+    }
+
+    fn piston_set_target(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        dz: i32,
+        position: f32,
+    ) -> anyhow::Result<()> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_ACTION_RANGE, "piston.set_target")?;
+        let Some(sample) = self.mechanical_samples.get(&offset).copied() else {
+            bail!("piston.set_target missing sampled offset {offset:?}");
+        };
+        if sample.kind != MechanicalSampleKind::Piston {
+            bail!("piston.set_target target {offset:?} is not a piston");
+        }
+        self.effects
+            .push(ScriptEffect::SetPistonTarget { offset, position });
         Ok(())
     }
 
@@ -936,6 +994,28 @@ impl processor_component::cosmos::processor::belt::Host for WasmStoreData {
     fn speed(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<f32> {
         self.host
             .belt_speed(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+}
+
+impl processor_component::cosmos::processor::motor::Host for WasmStoreData {
+    fn set_speed(&mut self, dx: i16, dy: i16, dz: i16, rpm: f32) -> wasmtime::Result<()> {
+        self.host
+            .motor_set_speed(i32::from(dx), i32::from(dy), i32::from(dz), rpm)
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+}
+
+impl processor_component::cosmos::processor::piston::Host for WasmStoreData {
+    fn set_target(
+        &mut self,
+        dx: i16,
+        dy: i16,
+        dz: i16,
+        position: f32,
+    ) -> wasmtime::Result<()> {
+        self.host
+            .piston_set_target(i32::from(dx), i32::from(dy), i32::from(dz), position)
             .map_err(|error| wasmtime::Error::msg(error.to_string()))
     }
 }
@@ -1989,6 +2069,50 @@ fn install_python_host_api(
     install_python_module(
         vm,
         scope,
+        "motor",
+        [(
+            "set_speed",
+            vm.new_function("set_speed", {
+                let host = Rc::clone(&host);
+                move |dx: i32,
+                      dy: i32,
+                      dz: i32,
+                      rpm: f32,
+                      vm: &PythonVm|
+                      -> rustpython_vm::PyResult<()> {
+                    host.borrow_mut()
+                        .motor_set_speed(dx, dy, dz, rpm)
+                        .map_err(|error| vm.new_runtime_error(error.to_string()))
+                }
+            })
+            .into(),
+        )],
+    )?;
+    install_python_module(
+        vm,
+        scope,
+        "piston",
+        [(
+            "set_target",
+            vm.new_function("set_target", {
+                let host = Rc::clone(&host);
+                move |dx: i32,
+                      dy: i32,
+                      dz: i32,
+                      position: f32,
+                      vm: &PythonVm|
+                      -> rustpython_vm::PyResult<()> {
+                    host.borrow_mut()
+                        .piston_set_target(dx, dy, dz, position)
+                        .map_err(|error| vm.new_runtime_error(error.to_string()))
+                }
+            })
+            .into(),
+        )],
+    )?;
+    install_python_module(
+        vm,
+        scope,
         "sorter",
         [(
             "set_filter",
@@ -2444,9 +2568,9 @@ mod tests {
     use crate::compile_wasm_component;
     use crate::quota::{ComputeChip, GlobalScriptBudget, ScriptRuntimeBudget};
     use crate::runtime::{
-        ContainerItemSample, CreatureSensorSample, ProcessorId, ProcessorInstance,
-        SCRIPT_SENSOR_RANGE, ScriptEffect, ScriptRuntime, ScriptTickContext, ScriptTickResult,
-        SignalSampleKey, sensor_distance_ahead,
+        ContainerItemSample, CreatureSensorSample, MechanicalSample, MechanicalSampleKind,
+        ProcessorId, ProcessorInstance, SCRIPT_SENSOR_RANGE, ScriptEffect, ScriptRuntime,
+        ScriptTickContext, ScriptTickResult, SignalSampleKey, sensor_distance_ahead,
     };
     use crate::script::{ScriptModule, ScriptSource};
     use crate::validate::ScriptValidator;
@@ -2494,6 +2618,7 @@ mod tests {
             )]),
             container_capacities: FxHashMap::from_iter([(CellOffset::new(6, 0, 0), 10)]),
             belt_speeds: FxHashMap::from_iter([(CellOffset::new(7, 0, 0), 1.5)]),
+            mechanical_samples: FxHashMap::default(),
             processor_temperature_kelvin: 293,
             creature_samples: vec![CreatureSensorSample {
                 id: 77,
@@ -3214,6 +3339,78 @@ mod tests {
     }
 
     #[test]
+    fn python_runtime_exposes_mechanical_actions() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 2, y: 1, z: -3 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(63),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    motor.set_speed(1, 0, 0, 32.5)\n    piston.set_target(2, 0, 0, 3.0)\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(63)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(63),
+                ScriptTickContext {
+                    mechanical_samples: FxHashMap::from_iter([
+                        (
+                            CellOffset::new(1, 0, 0),
+                            MechanicalSample {
+                                kind: MechanicalSampleKind::Motor,
+                                current_value: 0.0,
+                                target_value: 0.0,
+                            },
+                        ),
+                        (
+                            CellOffset::new(2, 0, 0),
+                            MechanicalSample {
+                                kind: MechanicalSampleKind::Piston,
+                                current_value: 0.0,
+                                target_value: 0.0,
+                            },
+                        ),
+                    ]),
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "python processor mechanical actions should succeed: {:?}",
+                results[0]
+            );
+        };
+        assert_eq!(
+            output.effects,
+            vec![
+                ScriptEffect::SetMotorSpeed {
+                    offset: CellOffset::new(1, 0, 0),
+                    rpm: 32.5,
+                },
+                ScriptEffect::SetPistonTarget {
+                    offset: CellOffset::new(2, 0, 0),
+                    position: 3.0,
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn python_runtime_exposes_logistics_capabilities() {
         let validator = ScriptValidator::new().expect("validator");
         let mut runtime = ScriptRuntime::new(validator.engine().clone());
@@ -3723,6 +3920,93 @@ mod tests {
                 },
                 ScriptEffect::AgricultureFertilize {
                     offset: CellOffset::new(2, 0, 0),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn wasm_runtime_exposes_mechanical_actions() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 2, y: 1, z: -3 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(64),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(pos, ScriptLanguage::Wasm, "motor.set_speed"),
+                    script_module_wasm(
+                        pos,
+                        concat!(
+                            "(module\n",
+                            "  (import \"cosmos:processor/motor\" \"set-speed\" (func $motor_set_speed (param i32 i32 i32 f32)))\n",
+                            "  (import \"cosmos:processor/piston\" \"set-target\" (func $piston_set_target (param i32 i32 i32 f32)))\n",
+                            "  (func (export \"cosmos:processor/guest#tick\")\n",
+                            "    i32.const 1\n",
+                            "    i32.const 0\n",
+                            "    i32.const 0\n",
+                            "    f32.const 32.5\n",
+                            "    call $motor_set_speed\n",
+                            "    i32.const 2\n",
+                            "    i32.const 0\n",
+                            "    i32.const 0\n",
+                            "    f32.const 3\n",
+                            "    call $piston_set_target)\n",
+                            ")\n",
+                        ),
+                    ),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(64)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(64),
+                ScriptTickContext {
+                    mechanical_samples: FxHashMap::from_iter([
+                        (
+                            CellOffset::new(1, 0, 0),
+                            MechanicalSample {
+                                kind: MechanicalSampleKind::Motor,
+                                current_value: 0.0,
+                                target_value: 0.0,
+                            },
+                        ),
+                        (
+                            CellOffset::new(2, 0, 0),
+                            MechanicalSample {
+                                kind: MechanicalSampleKind::Piston,
+                                current_value: 0.0,
+                                target_value: 0.0,
+                            },
+                        ),
+                    ]),
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "wasm processor mechanical actions should succeed: {:?}",
+                results[0]
+            );
+        };
+        assert_eq!(
+            output.effects,
+            vec![
+                ScriptEffect::SetMotorSpeed {
+                    offset: CellOffset::new(1, 0, 0),
+                    rpm: 32.5,
+                },
+                ScriptEffect::SetPistonTarget {
+                    offset: CellOffset::new(2, 0, 0),
+                    position: 3.0,
                 },
             ]
         );

@@ -21,9 +21,11 @@ use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
 use cosmos_core::voxel::{MaterialId, Voxel};
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
+use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
 use cosmos_industry::{
     AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState,
-    SignalNetworkState, SignalVoxelState, machine_power_demand_milliwatts,
+    MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
+    machine_power_demand_milliwatts,
     power_satisfaction_milli, step_agriculture,
 };
 use cosmos_net::{
@@ -40,7 +42,7 @@ use cosmos_script::{
     ScriptRuntime, ScriptSource, ScriptTickContext, ScriptTickResult, ScriptValidator,
     SignalSampleKey, sensor_distance_ahead,
 };
-use cosmos_script::runtime::ContainerItemSample;
+use cosmos_script::runtime::{ContainerItemSample, MechanicalSample, MechanicalSampleKind};
 use cosmos_storage::{
     ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerRecord,
     PlayerStatsRecord, ScriptRecord, StorageDatabase, chunk_coord_key, world_pos_key,
@@ -224,6 +226,7 @@ pub struct Server {
     storage: StorageDatabase,
     next_player_id: u64,
     machine_blocks: FxHashMap<WorldPos, ServerMachineState>,
+    mechanical_blocks: FxHashMap<WorldPos, MechanicalState>,
     logistics_blocks: FxHashMap<WorldPos, LogisticsState>,
     creatures: Vec<ServerCreatureState>,
     next_creature_id: u64,
@@ -278,6 +281,7 @@ impl Server {
             storage,
             next_player_id: 1,
             machine_blocks: FxHashMap::default(),
+            mechanical_blocks: FxHashMap::default(),
             logistics_blocks: FxHashMap::default(),
             creatures: Vec::new(),
             next_creature_id: 1,
@@ -1115,6 +1119,7 @@ impl Server {
         let removed = remove_voxel_for_player(&mut self.world, pos);
         if removed.is_some() {
             self.machine_blocks.remove(&pos);
+            self.mechanical_blocks.remove(&pos);
         }
         removed
     }
@@ -1555,6 +1560,7 @@ impl Server {
         let mut container_items = FxHashMap::default();
         let mut container_capacities = FxHashMap::default();
         let mut belt_speeds = FxHashMap::default();
+        let mut mechanical_samples = FxHashMap::default();
         for dz in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
             for dy in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
                 for dx in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
@@ -1626,6 +1632,22 @@ impl Server {
                             belt_speeds.insert(offset, speed);
                         }
                     }
+                    if let Some(mechanical) = self.mechanical_blocks.get(&absolute) {
+                        let kind = match &mechanical.kind {
+                            MechanicalKind::Piston { .. } => MechanicalSampleKind::Piston,
+                            MechanicalKind::Motor { .. } => MechanicalSampleKind::Motor,
+                            MechanicalKind::Hinge { .. } => MechanicalSampleKind::Hinge,
+                            MechanicalKind::Rotator => MechanicalSampleKind::Rotator,
+                        };
+                        mechanical_samples.insert(
+                            offset,
+                            MechanicalSample {
+                                kind,
+                                current_value: mechanical.current_value,
+                                target_value: mechanical.target_value,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -1644,6 +1666,7 @@ impl Server {
             container_items,
             container_capacities,
             belt_speeds,
+            mechanical_samples,
             processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
             creature_samples,
             sensed_voxels,
@@ -1916,6 +1939,29 @@ impl Server {
                             format!("script agri.fertilize target {:?} failed: {}", target, error),
                         )
                     })?;
+                }
+                ScriptEffect::SetMotorSpeed { offset, rpm } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    set_motor_speed(&mut self.mechanical_blocks, target, rpm).map_err(|error| {
+                        (
+                            output.pos,
+                            format!("script motor.set_speed target {:?} failed: {}", target, error),
+                        )
+                    })?;
+                }
+                ScriptEffect::SetPistonTarget { offset, position } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    set_piston_target(&mut self.mechanical_blocks, target, position).map_err(
+                        |error| {
+                            (
+                                output.pos,
+                                format!(
+                                    "script piston.set_target target {:?} failed: {}",
+                                    target, error
+                                ),
+                            )
+                        },
+                    )?;
                 }
                 ScriptEffect::ContainerInsert {
                     offset,
@@ -2650,7 +2696,8 @@ mod tests {
     use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
     use cosmos_core::voxel::Voxel;
     use cosmos_industry::{
-        ChunkAgriData, CropState, LogisticsKind, LogisticsState, SoilState,
+        ChunkAgriData, CropState, LogisticsKind, LogisticsState, MechanicalKind,
+        MechanicalState, SoilState,
     };
     use cosmos_net::{
         ChunkDataPacket, ChunkSnapshotField, ClientEndpoint, ClientPacket, PacketKind,
@@ -3518,6 +3565,190 @@ mod tests {
                 .expect("plant soil should exist after fertilize")
                 .nutrient,
             0.9
+        );
+    }
+
+    #[test]
+    fn python_script_controls_mechanical_blocks_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(25), ClientPacket::hello(SessionId(25), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x + 2,
+            y: spawn.y - 1,
+            z: spawn.z + 3,
+        };
+        let motor_pos = WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let piston_pos = WorldPos {
+            x: processor_pos.x + 2,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        server.mechanical_blocks.insert(
+            motor_pos,
+            MechanicalState {
+                kind: MechanicalKind::Motor { max_rpm: 60.0 },
+                signal_input: 0,
+                current_value: 0.0,
+                target_value: 0.0,
+            },
+        );
+        server.mechanical_blocks.insert(
+            piston_pos,
+            MechanicalState {
+                kind: MechanicalKind::Piston { max_extension: 4 },
+                signal_input: 0,
+                current_value: 0.0,
+                target_value: 0.0,
+            },
+        );
+        let source = "def tick():\n    motor.set_speed(1, 0, 0, 32.5)\n    piston.set_target(2, 0, 0, 3.0)\n    display.print('mech-ok')\n";
+        let _ = server.handle_client_packet(
+            SessionId(25),
+            ClientPacket::ScriptSave {
+                id: ScriptId(62),
+                pos: processor_pos,
+                editor_buffer: source.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source.into(),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(25),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "mech-ok"
+            )
+        }));
+        assert_eq!(
+            server
+                .mechanical_blocks
+                .get(&motor_pos)
+                .expect("motor state should exist")
+                .target_value,
+            32.5
+        );
+        assert_eq!(
+            server
+                .mechanical_blocks
+                .get(&piston_pos)
+                .expect("piston state should exist")
+                .target_value,
+            3.0
+        );
+    }
+
+    #[test]
+    fn wasm_script_controls_mechanical_blocks_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(26), ClientPacket::hello(SessionId(26), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x + 2,
+            y: spawn.y - 1,
+            z: spawn.z + 3,
+        };
+        let motor_pos = WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let piston_pos = WorldPos {
+            x: processor_pos.x + 2,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        server.mechanical_blocks.insert(
+            motor_pos,
+            MechanicalState {
+                kind: MechanicalKind::Motor { max_rpm: 60.0 },
+                signal_input: 0,
+                current_value: 0.0,
+                target_value: 0.0,
+            },
+        );
+        server.mechanical_blocks.insert(
+            piston_pos,
+            MechanicalState {
+                kind: MechanicalKind::Piston { max_extension: 4 },
+                signal_input: 0,
+                current_value: 0.0,
+                target_value: 0.0,
+            },
+        );
+        let module_body = concat!(
+            "(import \"cosmos:processor/motor\" \"set-speed\" (func $motor_set_speed (param i32 i32 i32 f32)))\n",
+            "(import \"cosmos:processor/piston\" \"set-target\" (func $piston_set_target (param i32 i32 i32 f32)))\n",
+            "(import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "(memory (export \"memory\") 1)\n",
+            "(data (i32.const 0) \"mech-ok\")\n",
+            "(func (export \"cosmos:processor/guest#tick\")\n",
+            "    i32.const 1\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    f32.const 32.5\n",
+            "    call $motor_set_speed\n",
+            "    i32.const 2\n",
+            "    i32.const 0\n",
+            "    i32.const 0\n",
+            "    f32.const 3\n",
+            "    call $piston_set_target\n",
+            "    i32.const 0\n",
+            "    i32.const 7\n",
+            "    call $display_print)\n",
+        );
+        let _ = server.handle_client_packet(
+            SessionId(26),
+            ClientPacket::ScriptSave {
+                id: ScriptId(63),
+                pos: processor_pos,
+                editor_buffer: "mechanical wasm actions".into(),
+                program: ScriptProgram::Wasm(WasmComponent {
+                    component_bytes: tick_wasm(module_body),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(26),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "mech-ok"
+            )
+        }));
+        assert_eq!(
+            server
+                .mechanical_blocks
+                .get(&motor_pos)
+                .expect("motor state should exist")
+                .target_value,
+            32.5
+        );
+        assert_eq!(
+            server
+                .mechanical_blocks
+                .get(&piston_pos)
+                .expect("piston state should exist")
+                .target_value,
+            3.0
         );
     }
 

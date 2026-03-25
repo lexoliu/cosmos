@@ -47,6 +47,14 @@ interface belt {
     speed: func(dx: s16, dy: s16, dz: s16) -> f32;
 }
 
+interface motor {
+    set-speed: func(dx: s16, dy: s16, dz: s16, rpm: f32);
+}
+
+interface piston {
+    set-target: func(dx: s16, dy: s16, dz: s16, position: f32);
+}
+
 interface sorter {
     set-filter: func(dx: s16, dy: s16, dz: s16, material: u16);
 }
@@ -98,6 +106,8 @@ world processor {
     import agriculture;
     import container;
     import belt;
+    import motor;
+    import piston;
     import sorter;
     import builder;
     import robot;

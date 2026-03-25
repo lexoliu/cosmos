@@ -1,6 +1,9 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 use cosmos_audio::{
@@ -193,6 +196,54 @@ struct SessionPacket {
     packet: RoutedPacket<ServerPacket>,
 }
 
+#[derive(Debug, Clone)]
+struct RuntimeConnection {
+    outbound: mpsc::UnboundedSender<ServerFrame>,
+    transport: quinn::Connection,
+}
+
+#[derive(Debug, Default)]
+struct PacketOutcome {
+    direct: Vec<RoutedPacket<ServerPacket>>,
+    targeted: Vec<SessionPacket>,
+    disconnects: Vec<DisconnectRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DisconnectRequest {
+    session: SessionId,
+    reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AdminCommand {
+    Kick {
+        player_name: String,
+    },
+    Ban {
+        player_name: String,
+    },
+    Unban {
+        identity_code: IdentityCode,
+    },
+    Teleport {
+        player_name: String,
+        position: WorldPos,
+    },
+    Give {
+        player_name: String,
+        item_name: String,
+        count: u16,
+    },
+    Backup,
+    WhitelistAdd {
+        identity_code: IdentityCode,
+    },
+    WhitelistRemove {
+        identity_code: IdentityCode,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct ServerCreatureState {
     id: u64,
@@ -244,6 +295,7 @@ enum ServerEvent {
         session: SessionId,
         identity: SignedPlayerIdentity,
         outbound: mpsc::UnboundedSender<ServerFrame>,
+        transport: quinn::Connection,
     },
     Packet {
         session: SessionId,
@@ -252,6 +304,96 @@ enum ServerEvent {
     Disconnected {
         session: SessionId,
     },
+}
+
+impl PacketOutcome {
+    fn from_direct(direct: Vec<RoutedPacket<ServerPacket>>) -> Self {
+        Self {
+            direct,
+            targeted: Vec::new(),
+            disconnects: Vec::new(),
+        }
+    }
+}
+
+impl AdminCommand {
+    fn parse(input: &str) -> Result<Self, String> {
+        let trimmed = input.trim();
+        let command = trimmed
+            .strip_prefix('/')
+            .ok_or_else(|| "admin command must start with /".to_owned())?;
+        let parts = command.split_whitespace().collect::<Vec<_>>();
+        let Some(name) = parts.first().copied() else {
+            return Err("admin command must not be blank".to_owned());
+        };
+        match name {
+            "kick" => Ok(Self::Kick {
+                player_name: parse_single_arg(&parts, "/kick <player>")?.to_owned(),
+            }),
+            "ban" => Ok(Self::Ban {
+                player_name: parse_single_arg(&parts, "/ban <player>")?.to_owned(),
+            }),
+            "unban" => Ok(Self::Unban {
+                identity_code: IdentityCode::from_str(parse_single_arg(
+                    &parts,
+                    "/unban <identity-code>",
+                )?)
+                .map_err(|error| error.to_string())?,
+            }),
+            "tp" => Ok(Self::Teleport {
+                player_name: parse_exact_args(&parts, 5, "/tp <player> <x> <y> <z>")?[1].to_owned(),
+                position: WorldPos {
+                    x: parts[2]
+                        .parse()
+                        .map_err(|_| "invalid /tp x coordinate".to_owned())?,
+                    y: parts[3]
+                        .parse()
+                        .map_err(|_| "invalid /tp y coordinate".to_owned())?,
+                    z: parts[4]
+                        .parse()
+                        .map_err(|_| "invalid /tp z coordinate".to_owned())?,
+                },
+            }),
+            "give" => Ok(Self::Give {
+                player_name: parse_exact_args(&parts, 4, "/give <player> <item> <count>")?[1]
+                    .to_owned(),
+                item_name: parts[2].to_owned(),
+                count: parts[3]
+                    .parse()
+                    .map_err(|_| "invalid /give count".to_owned())?,
+            }),
+            "backup" => {
+                parse_exact_args(&parts, 1, "/backup")?;
+                Ok(Self::Backup)
+            }
+            "whitelist" => {
+                parse_exact_args(&parts, 3, "/whitelist add|remove <identity-code>")?;
+                let identity_code =
+                    IdentityCode::from_str(parts[2]).map_err(|error| error.to_string())?;
+                match parts[1] {
+                    "add" => Ok(Self::WhitelistAdd { identity_code }),
+                    "remove" => Ok(Self::WhitelistRemove { identity_code }),
+                    _ => Err("whitelist action must be add or remove".to_owned()),
+                }
+            }
+            other => Err(format!("unknown admin command /{other}")),
+        }
+    }
+}
+
+fn parse_single_arg<'a>(parts: &'a [&str], usage: &str) -> Result<&'a str, String> {
+    Ok(parse_exact_args(parts, 2, usage)?[1])
+}
+
+fn parse_exact_args<'a>(
+    parts: &'a [&str],
+    expected: usize,
+    usage: &str,
+) -> Result<&'a [&'a str], String> {
+    if parts.len() != expected {
+        return Err(format!("usage: {usage}"));
+    }
+    Ok(parts)
 }
 
 impl WorldActor for ServerCreatureState {
@@ -286,6 +428,7 @@ impl WorldActor for ServerRobotState {
 pub struct Server {
     config: ServerConfig,
     tick: Tick,
+    storage_path: PathBuf,
     world: GameWorld,
     active_planet: PlanetDef,
     items: ItemRegistry,
@@ -345,6 +488,7 @@ impl Server {
         let mut server = Self {
             config: ServerConfig::new(1),
             tick: Tick(0),
+            storage_path: storage.path().to_path_buf(),
             world,
             active_planet,
             items,
@@ -442,10 +586,13 @@ impl Server {
                     .filter_map(|packet| (packet.session == session).then_some(packet.packet))
                     .collect::<Vec<_>>(),
             ),
-            packet => ServerFrame::from_routed_packets(
-                self.tick,
-                self.handle_client_packet(session, packet),
-            ),
+            packet => {
+                let outcome = self.handle_client_packet_outcome(session, packet);
+                for disconnect in outcome.disconnects {
+                    let _ = self.disconnect(disconnect.session);
+                }
+                ServerFrame::from_routed_packets(self.tick, outcome.direct)
+            }
         }
     }
 
@@ -551,6 +698,14 @@ impl Server {
         session: SessionId,
         packet: ClientPacket,
     ) -> Vec<RoutedPacket<ServerPacket>> {
+        self.handle_client_packet_outcome(session, packet).direct
+    }
+
+    fn handle_client_packet_outcome(
+        &mut self,
+        session: SessionId,
+        packet: ClientPacket,
+    ) -> PacketOutcome {
         match packet {
             ClientPacket::Hello {
                 session,
@@ -562,23 +717,33 @@ impl Server {
                 auth,
                 [0; AUTH_CHALLENGE_BYTES],
             ) {
-                Ok(identity) => self.connect(session, identity),
-                Err(message) => vec![ServerPacket::error(message).into_routed()],
+                Ok(identity) => PacketOutcome::from_direct(self.connect(session, identity)),
+                Err(message) => {
+                    PacketOutcome::from_direct(vec![ServerPacket::error(message).into_routed()])
+                }
             },
-            ClientPacket::Ping { at } => vec![ServerPacket::pong(at).into_routed()],
-            ClientPacket::Subscribe { region } => self.handle_subscribe(session, region),
-            ClientPacket::Input { tick } => self.handle_input(session, tick),
-            ClientPacket::PlaceVoxel { pos, material } => {
-                self.handle_place_voxel(session, pos, material)
+            ClientPacket::Ping { at } => {
+                PacketOutcome::from_direct(vec![ServerPacket::pong(at).into_routed()])
             }
-            ClientPacket::RemoveVoxel { pos } => self.handle_remove_voxel(session, pos),
+            ClientPacket::Subscribe { region } => {
+                PacketOutcome::from_direct(self.handle_subscribe(session, region))
+            }
+            ClientPacket::Input { tick } => {
+                PacketOutcome::from_direct(self.handle_input(session, tick))
+            }
+            ClientPacket::PlaceVoxel { pos, material } => {
+                PacketOutcome::from_direct(self.handle_place_voxel(session, pos, material))
+            }
+            ClientPacket::RemoveVoxel { pos } => {
+                PacketOutcome::from_direct(self.handle_remove_voxel(session, pos))
+            }
             ClientPacket::ChatSend { content } => self.handle_chat_send(session, content),
             ClientPacket::ScriptSave {
                 id,
                 pos,
                 editor_buffer,
                 program,
-            } => self.handle_script_save(
+            } => PacketOutcome::from_direct(self.handle_script_save(
                 session,
                 ScriptSaveRequest {
                     id,
@@ -586,10 +751,14 @@ impl Server {
                     editor_buffer,
                     program,
                 },
-            ),
-            ClientPacket::ScriptRun { pos } => self.handle_script_run(session, pos),
-            ClientPacket::ScriptStop { pos } => self.handle_script_stop(session, pos),
-            ClientPacket::VoiceFrame { .. } => Vec::new(),
+            )),
+            ClientPacket::ScriptRun { pos } => {
+                PacketOutcome::from_direct(self.handle_script_run(session, pos))
+            }
+            ClientPacket::ScriptStop { pos } => {
+                PacketOutcome::from_direct(self.handle_script_stop(session, pos))
+            }
+            ClientPacket::VoiceFrame { .. } => PacketOutcome::default(),
         }
     }
 
@@ -943,11 +1112,10 @@ impl Server {
         ]
     }
 
-    fn handle_chat_send(
-        &mut self,
-        session: SessionId,
-        content: String,
-    ) -> Vec<RoutedPacket<ServerPacket>> {
+    fn handle_chat_send(&mut self, session: SessionId, content: String) -> PacketOutcome {
+        if content.trim_start().starts_with('/') {
+            return self.handle_admin_chat_command(session, &content);
+        }
         let sender = self.player_for_session(session).display_name.clone();
         self.storage
             .append_chat(
@@ -959,7 +1127,238 @@ impl Server {
                 },
             )
             .expect("persist chat record");
-        vec![ServerPacket::chat_broadcast(sender, content).into_routed()]
+        PacketOutcome::from_direct(vec![
+            ServerPacket::chat_broadcast(sender, content).into_routed(),
+        ])
+    }
+
+    fn handle_admin_chat_command(&mut self, session: SessionId, content: &str) -> PacketOutcome {
+        if !self.player_is_admin(session) {
+            return PacketOutcome::from_direct(vec![
+                ServerPacket::error("admin command unavailable for this identity").into_routed(),
+            ]);
+        }
+        let command = match AdminCommand::parse(content) {
+            Ok(command) => command,
+            Err(message) => {
+                return PacketOutcome::from_direct(vec![
+                    ServerPacket::error(message).into_routed(),
+                ]);
+            }
+        };
+        match self.execute_admin_command(command) {
+            Ok(outcome) => outcome,
+            Err(message) => {
+                PacketOutcome::from_direct(vec![ServerPacket::error(message).into_routed()])
+            }
+        }
+    }
+
+    fn execute_admin_command(&mut self, command: AdminCommand) -> Result<PacketOutcome, String> {
+        match command {
+            AdminCommand::Kick { player_name } => self.command_kick(&player_name),
+            AdminCommand::Ban { player_name } => self.command_ban(&player_name),
+            AdminCommand::Unban { identity_code } => Ok(self.command_unban(identity_code)),
+            AdminCommand::Teleport {
+                player_name,
+                position,
+            } => self.command_teleport(&player_name, position),
+            AdminCommand::Give {
+                player_name,
+                item_name,
+                count,
+            } => self.command_give(&player_name, &item_name, count),
+            AdminCommand::Backup => self.command_backup(),
+            AdminCommand::WhitelistAdd { identity_code } => {
+                Ok(self.command_whitelist_add(identity_code))
+            }
+            AdminCommand::WhitelistRemove { identity_code } => {
+                Ok(self.command_whitelist_remove(identity_code))
+            }
+        }
+    }
+
+    fn player_is_admin(&self, session: SessionId) -> bool {
+        self.config
+            .access
+            .admins
+            .contains(&self.player_for_session(session).identity_code)
+    }
+
+    fn find_player_by_name(&self, player_name: &str) -> Result<&PlayerState, String> {
+        self.players
+            .iter()
+            .find(|player| player.display_name == player_name)
+            .ok_or_else(|| format!("unknown player {player_name}"))
+    }
+
+    fn find_player_by_name_mut(&mut self, player_name: &str) -> Result<&mut PlayerState, String> {
+        self.players
+            .iter_mut()
+            .find(|player| player.display_name == player_name)
+            .ok_or_else(|| format!("unknown player {player_name}"))
+    }
+
+    fn player_summary_packet(message: impl Into<String>) -> RoutedPacket<ServerPacket> {
+        ServerPacket::chat_broadcast("server", message.into()).into_routed()
+    }
+
+    fn command_kick(&mut self, player_name: &str) -> Result<PacketOutcome, String> {
+        let target = self.find_player_by_name(player_name)?;
+        if !target.connected {
+            return Err(format!("player {player_name} is not connected"));
+        }
+        Ok(PacketOutcome {
+            direct: vec![Self::player_summary_packet(format!("kicked {player_name}"))],
+            targeted: vec![SessionPacket {
+                session: target.session,
+                packet: ServerPacket::error(format!("kicked by admin: {player_name}"))
+                    .into_routed(),
+            }],
+            disconnects: vec![DisconnectRequest {
+                session: target.session,
+                reason: format!("kicked player {player_name}"),
+            }],
+        })
+    }
+
+    fn command_ban(&mut self, player_name: &str) -> Result<PacketOutcome, String> {
+        let (display_name, identity_code) = {
+            let target = self.find_player_by_name(player_name)?;
+            (target.display_name.clone(), target.identity_code)
+        };
+        self.config.access.banned.insert(identity_code);
+        let mut outcome = self.command_kick(player_name)?;
+        outcome.direct.insert(
+            0,
+            Self::player_summary_packet(format!("banned {} ({})", display_name, identity_code)),
+        );
+        Ok(outcome)
+    }
+
+    fn command_unban(&mut self, identity_code: IdentityCode) -> PacketOutcome {
+        self.config.access.banned.remove(&identity_code);
+        PacketOutcome::from_direct(vec![Self::player_summary_packet(format!(
+            "unbanned {identity_code}"
+        ))])
+    }
+
+    fn command_teleport(
+        &mut self,
+        player_name: &str,
+        position: WorldPos,
+    ) -> Result<PacketOutcome, String> {
+        let (player_id, display_name) = {
+            let player = self.find_player_by_name_mut(player_name)?;
+            player.position = position;
+            (player.player, player.display_name.clone())
+        };
+        self.persist_player(player_id);
+        Ok(PacketOutcome::from_direct(vec![
+            Self::player_summary_packet(format!(
+                "teleported {} to {},{},{}",
+                display_name, position.x, position.y, position.z
+            )),
+            ServerPacket::EntityUpdate {
+                player: player_id,
+                position: player_position_wire(position),
+            }
+            .into_routed(),
+        ]))
+    }
+
+    fn command_give(
+        &mut self,
+        player_name: &str,
+        item_name: &str,
+        count: u16,
+    ) -> Result<PacketOutcome, String> {
+        if count == 0 {
+            return Err("give count must be positive".to_owned());
+        }
+        let (item_id, item_def) = self
+            .items
+            .get_by_name(item_name)
+            .ok_or_else(|| format!("unknown item {item_name}"))?;
+        let durability = item_def.default_durability();
+        let item_stack = ItemStack {
+            item: item_id,
+            count,
+            durability,
+        };
+        let items = self.items.clone();
+        let (player_id, display_name, leftover) = {
+            let player = self.find_player_by_name_mut(player_name)?;
+            let leftover = player.inventory.insert_stack(&items, item_stack);
+            (player.player, player.display_name.clone(), leftover)
+        };
+        if let Some(overflow) = leftover {
+            return Err(format!(
+                "inventory overflow for {} after giving {}x {} ({} leftover)",
+                display_name, count, item_name, overflow.count
+            ));
+        }
+        self.persist_player(player_id);
+        Ok(PacketOutcome::from_direct(vec![
+            Self::player_summary_packet(format!(
+                "gave {}x {} to {}",
+                count, item_name, display_name
+            )),
+        ]))
+    }
+
+    fn command_backup(&mut self) -> Result<PacketOutcome, String> {
+        self.persist_dirty_chunks();
+        self.persist_machines();
+        self.persist_creatures();
+        self.persist_players();
+        self.persist_all_scripts();
+        let backup_path = self
+            .create_backup_file()
+            .map_err(|error| error.to_string())?;
+        Ok(PacketOutcome::from_direct(vec![
+            Self::player_summary_packet(format!("backup written to {}", backup_path.display())),
+        ]))
+    }
+
+    fn command_whitelist_add(&mut self, identity_code: IdentityCode) -> PacketOutcome {
+        self.config.access.allowed.insert(identity_code);
+        PacketOutcome::from_direct(vec![Self::player_summary_packet(format!(
+            "whitelist added {identity_code}"
+        ))])
+    }
+
+    fn command_whitelist_remove(&mut self, identity_code: IdentityCode) -> PacketOutcome {
+        self.config.access.allowed.remove(&identity_code);
+        PacketOutcome::from_direct(vec![Self::player_summary_packet(format!(
+            "whitelist removed {identity_code}"
+        ))])
+    }
+
+    fn create_backup_file(&self) -> anyhow::Result<PathBuf> {
+        let backup_dir = self
+            .storage_path
+            .parent()
+            .unwrap_or_else(|| panic!("storage path must have parent: {:?}", self.storage_path))
+            .join("backups");
+        fs::create_dir_all(&backup_dir)?;
+        let timestamp_millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time must not precede unix epoch")
+            .as_millis();
+        let backup_path = backup_dir.join(format!("backup-{timestamp_millis}.redb"));
+        let copied = fs::copy(&self.storage_path, &backup_path)?;
+        assert!(copied > 0, "backup copy must write bytes");
+
+        let mut backups = fs::read_dir(&backup_dir)?
+            .map(|entry| entry.map(|dir_entry| dir_entry.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        backups.sort();
+        let stale = backups.len().saturating_sub(self.config.world.backup_count);
+        for old in backups.into_iter().take(stale) {
+            fs::remove_file(old)?;
+        }
+        Ok(backup_path)
     }
 
     fn tick_n(&mut self, ticks: u64) -> Vec<RoutedPacket<ServerPacket>> {
@@ -2608,7 +3007,7 @@ impl Server {
         let accept_task = tokio::spawn(async move {
             accept_connections(accept_endpoint, event_tx, connection_config).await;
         });
-        let mut connections = FxHashMap::default();
+        let mut connections: FxHashMap<SessionId, RuntimeConnection> = FxHashMap::default();
         let mut interval = tokio::time::interval(Duration::from_millis(SERVER_TICK_MILLIS));
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
@@ -2700,16 +3099,25 @@ impl Server {
     fn handle_runtime_event(
         &mut self,
         event: ServerEvent,
-        connections: &mut FxHashMap<SessionId, mpsc::UnboundedSender<ServerFrame>>,
+        connections: &mut FxHashMap<SessionId, RuntimeConnection>,
     ) {
         match event {
             ServerEvent::Connected {
                 session,
                 identity,
                 outbound,
+                transport,
             } => {
                 assert!(
-                    connections.insert(session, outbound).is_none(),
+                    connections
+                        .insert(
+                            session,
+                            RuntimeConnection {
+                                outbound,
+                                transport,
+                            },
+                        )
+                        .is_none(),
                     "duplicate active session {session:?}"
                 );
                 send_direct_packets(
@@ -2728,8 +3136,10 @@ impl Server {
                     );
                 }
                 packet => {
-                    let responses = self.handle_client_packet(session, packet);
-                    dispatch_session_packets(connections, session, self.tick, responses);
+                    let outcome = self.handle_client_packet_outcome(session, packet);
+                    dispatch_targeted_packets(connections, self.tick, outcome.targeted);
+                    dispatch_session_packets(connections, session, self.tick, outcome.direct);
+                    disconnect_sessions(connections, outcome.disconnects);
                 }
             },
             ServerEvent::Disconnected { session } => {
@@ -2916,6 +3326,7 @@ async fn handle_connection(
             session,
             identity,
             outbound: outbound_tx.clone(),
+            transport: connection.clone(),
         })
         .map_err(|_| ServerRuntimeError::ChannelClosed)?;
     while let Some(packet) = read_client_packet(&mut recv).await? {
@@ -2982,15 +3393,12 @@ async fn write_message_bytes(
     Ok(())
 }
 
-fn broadcast_frame(
-    connections: &mut FxHashMap<SessionId, mpsc::UnboundedSender<ServerFrame>>,
-    frame: ServerFrame,
-) {
-    connections.retain(|_, outbound| outbound.send(frame.clone()).is_ok());
+fn broadcast_frame(connections: &mut FxHashMap<SessionId, RuntimeConnection>, frame: ServerFrame) {
+    connections.retain(|_, connection| connection.outbound.send(frame.clone()).is_ok());
 }
 
 fn send_direct_packets(
-    connections: &mut FxHashMap<SessionId, mpsc::UnboundedSender<ServerFrame>>,
+    connections: &mut FxHashMap<SessionId, RuntimeConnection>,
     session: SessionId,
     tick: Tick,
     packets: Vec<RoutedPacket<ServerPacket>>,
@@ -2998,17 +3406,17 @@ fn send_direct_packets(
     if packets.is_empty() {
         return;
     }
-    let Some(outbound) = connections.get(&session) else {
+    let Some(connection) = connections.get(&session) else {
         return;
     };
     let frame = ServerFrame::from_routed_packets(tick, packets);
-    if outbound.send(frame).is_err() {
+    if connection.outbound.send(frame).is_err() {
         let _ = connections.remove(&session);
     }
 }
 
 fn dispatch_session_packets(
-    connections: &mut FxHashMap<SessionId, mpsc::UnboundedSender<ServerFrame>>,
+    connections: &mut FxHashMap<SessionId, RuntimeConnection>,
     session: SessionId,
     tick: Tick,
     packets: Vec<RoutedPacket<ServerPacket>>,
@@ -3026,22 +3434,24 @@ fn dispatch_session_packets(
         return;
     }
     let frame = ServerFrame::from_routed_packets(tick, broadcast);
-    connections.retain(|candidate, outbound| {
+    connections.retain(|candidate, connection| {
         if *candidate == session {
             true
         } else {
-            outbound.send(frame.clone()).is_ok()
+            connection.outbound.send(frame.clone()).is_ok()
         }
     });
 }
 
 fn dispatch_disconnect_packets(
-    connections: &mut FxHashMap<SessionId, mpsc::UnboundedSender<ServerFrame>>,
+    connections: &mut FxHashMap<SessionId, RuntimeConnection>,
     session: SessionId,
     tick: Tick,
     packets: Vec<RoutedPacket<ServerPacket>>,
 ) {
-    let _ = connections.remove(&session);
+    if let Some(connection) = connections.remove(&session) {
+        connection.transport.close(0u32.into(), b"session closed");
+    }
     if packets.is_empty() {
         return;
     }
@@ -3050,7 +3460,7 @@ fn dispatch_disconnect_packets(
 }
 
 fn dispatch_targeted_packets(
-    connections: &mut FxHashMap<SessionId, mpsc::UnboundedSender<ServerFrame>>,
+    connections: &mut FxHashMap<SessionId, RuntimeConnection>,
     tick: Tick,
     packets: Vec<SessionPacket>,
 ) {
@@ -3066,6 +3476,19 @@ fn dispatch_targeted_packets(
     }
     for (session, packets) in grouped {
         send_direct_packets(connections, session, tick, packets);
+    }
+}
+
+fn disconnect_sessions(
+    connections: &mut FxHashMap<SessionId, RuntimeConnection>,
+    disconnects: Vec<DisconnectRequest>,
+) {
+    for disconnect in disconnects {
+        if let Some(connection) = connections.remove(&disconnect.session) {
+            connection
+                .transport
+                .close(0u32.into(), disconnect.reason.as_bytes());
+        }
     }
 }
 
@@ -3109,13 +3532,14 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use tempfile::tempdir;
 
     use super::{
-        CREATURE_RESPAWN_INTERVAL_TICKS, Server, ServerConfig, read_message_bytes,
-        write_message_bytes,
+        CREATURE_RESPAWN_INTERVAL_TICKS, DisconnectRequest, Server, ServerConfig,
+        read_message_bytes, write_message_bytes,
     };
     use cosmos_audio::VoiceRouting;
     use cosmos_core::coord::{ChunkCoord, WorldPos};
@@ -3130,8 +3554,8 @@ mod tests {
     };
     use cosmos_net::{
         AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ChunkSnapshotField, ClientEndpoint,
-        ClientPacket, PacketKind, ProtocolError, ScriptId, ServerFrame, ServerPacket, SessionId,
-        StreamChannel,
+        ClientPacket, PacketKind, PlayerId, ProtocolError, ScriptId, ServerFrame, ServerPacket,
+        SessionId, StreamChannel,
     };
     use cosmos_physics::KeplerOrbit;
     use cosmos_script::runtime::{OrbitContextSample, ThrusterSample};
@@ -3271,6 +3695,159 @@ mod tests {
             ServerPacket::Welcome { .. }
         ));
         assert_eq!(server.clients.len(), 1);
+    }
+
+    #[test]
+    fn admin_ban_command_marks_identity_and_disconnects_player() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = ServerConfig::new(1);
+        let admin_code = test_auth(SessionId(40), [0; AUTH_CHALLENGE_BYTES])
+            .identity
+            .into_signed()
+            .expect("signed admin identity")
+            .code();
+        config.access.admins.insert(admin_code);
+        let mut server = Server::with_config(dir.path().join("server.redb"), config);
+        let _ = server.handle_client_packet(SessionId(40), test_hello(SessionId(40)));
+        let _ = server.handle_client_packet(SessionId(41), test_hello(SessionId(41)));
+
+        let outcome = server
+            .handle_client_packet_outcome(SessionId(40), ClientPacket::chat("/ban player-41"));
+
+        let banned_code = server.player_for_session(SessionId(41)).identity_code;
+        assert!(server.config.access.banned.contains(&banned_code));
+        assert_eq!(
+            outcome.disconnects,
+            vec![DisconnectRequest {
+                session: SessionId(41),
+                reason: "kicked player player-41".to_owned(),
+            }]
+        );
+        assert!(outcome.targeted.iter().any(|packet| {
+            packet.session == SessionId(41)
+                && matches!(
+                    &packet.packet.packet,
+                    ServerPacket::Error { message } if message.contains("kicked by admin")
+                )
+        }));
+    }
+
+    #[test]
+    fn admin_tp_and_give_commands_update_player_state() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = ServerConfig::new(1);
+        let admin_code = test_auth(SessionId(42), [0; AUTH_CHALLENGE_BYTES])
+            .identity
+            .into_signed()
+            .expect("signed admin identity")
+            .code();
+        config.access.admins.insert(admin_code);
+        let mut server = Server::with_config(dir.path().join("server.redb"), config);
+        let _ = server.handle_client_packet(SessionId(42), test_hello(SessionId(42)));
+        let _ = server.handle_client_packet(SessionId(43), test_hello(SessionId(43)));
+
+        let tp = server
+            .handle_client_packet_outcome(SessionId(42), ClientPacket::chat("/tp player-43 9 8 7"));
+        assert_eq!(
+            server.player_for_session(SessionId(43)).position,
+            WorldPos { x: 9, y: 8, z: 7 }
+        );
+        assert!(tp.direct.iter().any(|packet| matches!(
+            packet.packet,
+            ServerPacket::EntityUpdate { player, .. } if player == PlayerId(2)
+        )));
+
+        let item_name = server
+            .items
+            .name_of(
+                server
+                    .items
+                    .item_for_material(1)
+                    .expect("material-backed item for give test"),
+            )
+            .expect("item name")
+            .to_owned();
+        let item_id = server
+            .items
+            .get_by_name(&item_name)
+            .expect("item id by name")
+            .0;
+        let before_count = server
+            .player_for_session(SessionId(43))
+            .inventory
+            .count_item(item_id);
+        let give = server.handle_client_packet_outcome(
+            SessionId(42),
+            ClientPacket::chat(format!("/give player-43 {item_name} 2")),
+        );
+        assert_eq!(
+            server
+                .player_for_session(SessionId(43))
+                .inventory
+                .count_item(item_id),
+            before_count + 2
+        );
+        assert!(give.direct.iter().any(|packet| matches!(
+            &packet.packet,
+            ServerPacket::ChatBroadcast { sender_name, content }
+                if sender_name == "server" && content.contains("gave 2x")
+        )));
+    }
+
+    #[test]
+    fn admin_backup_and_whitelist_commands_update_server_state() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = ServerConfig::new(1);
+        config.world.backup_count = 1;
+        let admin_code = test_auth(SessionId(44), [0; AUTH_CHALLENGE_BYTES])
+            .identity
+            .into_signed()
+            .expect("signed admin identity")
+            .code();
+        let target_code = test_auth(SessionId(45), [0; AUTH_CHALLENGE_BYTES])
+            .identity
+            .into_signed()
+            .expect("signed target identity")
+            .code();
+        config.access.admins.insert(admin_code);
+        let mut server = Server::with_config(dir.path().join("server.redb"), config);
+        let _ = server.handle_client_packet(SessionId(44), test_hello(SessionId(44)));
+
+        let add = server.handle_client_packet_outcome(
+            SessionId(44),
+            ClientPacket::chat(format!("/whitelist add {target_code}")),
+        );
+        assert!(server.config.access.allowed.contains(&target_code));
+        assert!(matches!(
+            add.direct[0].packet,
+            ServerPacket::ChatBroadcast { .. }
+        ));
+
+        let first_backup =
+            server.handle_client_packet_outcome(SessionId(44), ClientPacket::chat("/backup"));
+        assert!(matches!(
+            &first_backup.direct[0].packet,
+            ServerPacket::ChatBroadcast { content, .. } if content.contains("backup written")
+        ));
+        let second_backup =
+            server.handle_client_packet_outcome(SessionId(44), ClientPacket::chat("/backup"));
+        assert!(matches!(
+            &second_backup.direct[0].packet,
+            ServerPacket::ChatBroadcast { content, .. } if content.contains("backup written")
+        ));
+        let backup_dir = dir.path().join("backups");
+        let backups = fs::read_dir(&backup_dir).expect("read backup dir").count();
+        assert_eq!(backups, 1);
+
+        let remove = server.handle_client_packet_outcome(
+            SessionId(44),
+            ClientPacket::chat(format!("/whitelist remove {target_code}")),
+        );
+        assert!(!server.config.access.allowed.contains(&target_code));
+        assert!(matches!(
+            remove.direct[0].packet,
+            ServerPacket::ChatBroadcast { .. }
+        ));
     }
 
     #[test]

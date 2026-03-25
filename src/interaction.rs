@@ -9,7 +9,7 @@ use cosmos_core::voxel::MaterialId;
 
 use crate::camera::CameraState;
 use crate::i18n::{HudStrings, Localizer};
-use crate::ingame::{InGameSession, InteractionTarget, SurvivalStats};
+use crate::ingame::{DebugOverlaySnapshot, InGameSession, InteractionTarget, SurvivalStats};
 use crate::settings::GameplaySettings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -404,6 +404,12 @@ pub struct CompassViewModel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugOverlayViewModel {
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurvivalHudViewModel {
     pub compass: CompassViewModel,
     pub health_label: String,
@@ -494,6 +500,43 @@ impl CompassViewModel {
             cardinal,
             heading_degrees: camera.heading_degrees(),
             markers,
+        }
+    }
+}
+
+impl DebugOverlayViewModel {
+    #[must_use]
+    pub fn from_session(session: &mut InGameSession, fps: u16, strings: &HudStrings) -> Self {
+        let DebugOverlaySnapshot {
+            player_position,
+            biome_name,
+            light_level,
+            temperature_kelvin,
+            entity_count,
+        } = session.debug_overlay_snapshot();
+        let (chunk, local) = player_position.to_chunk_and_local();
+        Self {
+            title: strings.debug.clone(),
+            lines: vec![
+                format!("{}: {}", strings.planet, session.active_planet().name),
+                format!(
+                    "World ({}, {}, {})  Chunk ({}, {}, {})  Local ({}, {}, {})",
+                    player_position.x,
+                    player_position.y,
+                    player_position.z,
+                    chunk.x,
+                    chunk.y,
+                    chunk.z,
+                    local.x,
+                    local.y,
+                    local.z
+                ),
+                format!("{}: {}", strings.biome, biome_name),
+                format!("{}: {:.0}%", strings.light, light_level * 100.0),
+                format!("{}: {:.0}K", strings.temperature, temperature_kelvin),
+                format!("{}: {}", strings.fps, fps),
+                format!("{}: {}", strings.entities, entity_count),
+            ],
         }
     }
 }
@@ -691,7 +734,8 @@ fn achievement_description<'a>(
 mod tests {
     use super::{
         AchievementMenuViewModel, Blueprint, BlueprintVoxel, BrushShape, BuildBrush, ChatCommand,
-        ChatEntry, ChatMessageKind, ChatState, CompassViewModel, MirrorPlane,
+        ChatEntry, ChatMessageKind, ChatState, CompassViewModel, DebugOverlayViewModel,
+        MirrorPlane,
     };
     use cosmos_compiled_assets as compiled_assets;
     use cosmos_core::achievement::{AchievementId, AchievementRegistry, PlayerAchievements};
@@ -870,6 +914,28 @@ mod tests {
         assert_eq!(compass.markers.len(), 1);
         assert_eq!(compass.markers[0].label, "Spawn");
         assert_eq!(compass.markers[0].distance_voxels, 0);
+    }
+
+    #[test]
+    fn debug_overlay_reports_runtime_snapshot() {
+        let mut session = session_for_hud();
+        let localizer = Localizer::load(Language::English);
+
+        let debug =
+            DebugOverlayViewModel::from_session(&mut session, 144, &localizer.strings().hud);
+
+        assert_eq!(debug.title, "Debug");
+        assert!(
+            debug
+                .lines
+                .iter()
+                .any(|line| line.contains("Planet: start"))
+        );
+        assert!(debug.lines.iter().any(|line| line.contains("Biome:")));
+        assert!(debug.lines.iter().any(|line| line.contains("Light:")));
+        assert!(debug.lines.iter().any(|line| line.contains("Temperature:")));
+        assert!(debug.lines.iter().any(|line| line.contains("FPS: 144")));
+        assert!(debug.lines.iter().any(|line| line.contains("Entities:")));
     }
 
     fn session_for_hud() -> InGameSession {

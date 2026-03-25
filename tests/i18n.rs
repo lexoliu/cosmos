@@ -23,6 +23,8 @@ fn language_bundles_load() {
     assert_eq!(en.strings().hud.compass, "Compass");
     assert_eq!(ja.strings().hud.north, "北");
     assert_eq!(zh.strings().hud.spawn, "出生点");
+    assert_eq!(en.strings().hud.debug, "Debug");
+    assert_eq!(ko.strings().hud.entities, "엔티티");
     assert_eq!(zh.strings().settings.simplified_chinese, "简体中文");
     assert_eq!(ko.strings().settings.korean, "한국어");
     assert_eq!(en.strings().loading.title, "Launching Cosmos");

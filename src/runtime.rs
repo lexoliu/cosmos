@@ -64,6 +64,9 @@ pub struct ClientRuntime {
     frame_index: u32,
     scene_uploaded: bool,
     next_redraw_at: Option<Instant>,
+    debug_overlay_visible: bool,
+    last_frame_started_at: Option<Instant>,
+    smoothed_fps: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +108,9 @@ impl ClientRuntime {
             frame_index: 0,
             scene_uploaded: false,
             next_redraw_at: None,
+            debug_overlay_visible: false,
+            last_frame_started_at: None,
+            smoothed_fps: 0.0,
         }
     }
 
@@ -174,7 +180,6 @@ impl ClientRuntime {
         if pending_binding.is_some() {
             return;
         }
-
         let action = match &self.app.screen {
             AppScreen::StartMenu(_) => match binding {
                 GamepadButtonBinding::DPadDown => InputAction::MenuNext,
@@ -654,6 +659,13 @@ impl ClientRuntime {
         if pending_binding.is_some() {
             return;
         }
+        if matches!(self.app.screen, AppScreen::InGame(_)) && *key == Key::Named(NamedKey::F3) {
+            self.debug_overlay_visible = !self.debug_overlay_visible;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return;
+        }
 
         let action = match &self.app.screen {
             AppScreen::StartMenu(_) => match key {
@@ -788,6 +800,21 @@ impl ClientRuntime {
     }
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
+        let frame_started_at = Instant::now();
+        if let Some(last_frame_started_at) = self.last_frame_started_at {
+            let frame_time = frame_started_at
+                .duration_since(last_frame_started_at)
+                .as_secs_f32();
+            if frame_time > 0.0 {
+                let instantaneous_fps = 1.0 / frame_time;
+                self.smoothed_fps = if self.smoothed_fps == 0.0 {
+                    instantaneous_fps
+                } else {
+                    self.smoothed_fps.mul_add(0.9, instantaneous_fps * 0.1)
+                };
+            }
+        }
+        self.last_frame_started_at = Some(frame_started_at);
         self.frame_index = self.frame_index.wrapping_add(1);
         self.poll_gamepad(event_loop);
 
@@ -877,6 +904,8 @@ impl ClientRuntime {
             let full_output = {
                 let app = &mut self.app;
                 let frame_index = self.frame_index;
+                let debug_overlay_visible = self.debug_overlay_visible;
+                let smoothed_fps = self.smoothed_fps;
                 let save_thumbnail = self
                     .save_thumbnail
                     .as_ref()
@@ -886,6 +915,8 @@ impl ClientRuntime {
                         ctx,
                         app,
                         self.camera,
+                        debug_overlay_visible,
+                        smoothed_fps,
                         &visible_toasts,
                         frame_index,
                         save_thumbnail.as_ref(),
@@ -986,6 +1017,8 @@ fn draw_screen_ui(
     ctx: &egui::Context,
     app: &mut CosmosApp,
     camera: Option<CameraState>,
+    debug_overlay_visible: bool,
+    smoothed_fps: f32,
     visible_toasts: &[AchievementToastViewModel],
     frame_index: u32,
     save_thumbnail: Option<&TextureHandle>,
@@ -1025,6 +1058,13 @@ fn draw_screen_ui(
                 &localizer,
                 app.settings.gameplay,
             );
+            let debug_overlay = debug_overlay_visible.then(|| {
+                crate::interaction::DebugOverlayViewModel::from_session(
+                    session,
+                    smoothed_fps.round() as u16,
+                    &localizer.strings().hud,
+                )
+            });
             let achievements =
                 AchievementMenuViewModel::from_progress(session.achievements(), session.progress());
 
@@ -1166,6 +1206,20 @@ fn draw_screen_ui(
                         ui.add_space(8.0);
                     }
                 });
+
+            if let Some(debug_overlay) = debug_overlay {
+                egui::Area::new("debug_overlay".into())
+                    .anchor(Align2::LEFT_TOP, [16.0, 16.0])
+                    .show(ctx, |ui| {
+                        egui::Frame::window(ui.style()).show(ui, |ui| {
+                            ui.set_min_width(320.0);
+                            ui.label(RichText::new(&debug_overlay.title).strong());
+                            for line in &debug_overlay.lines {
+                                ui.small(line);
+                            }
+                        });
+                    });
+            }
 
             if let Some(editor) = session.script_editor().cloned() {
                 let mut selected_language = editor.language;

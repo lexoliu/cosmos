@@ -245,6 +245,15 @@ pub struct InteractionProbeResult {
     pub hit: Option<InteractionTarget>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct DebugOverlaySnapshot {
+    pub player_position: WorldPos,
+    pub biome_name: String,
+    pub light_level: f32,
+    pub temperature_kelvin: f32,
+    pub entity_count: usize,
+}
+
 impl InGameSession {
     #[must_use]
     pub fn new(
@@ -852,6 +861,50 @@ impl InGameSession {
     #[must_use]
     pub fn creature_count(&self) -> usize {
         self.creatures.len()
+    }
+
+    #[must_use]
+    pub fn debug_overlay_snapshot(&mut self) -> DebugOverlaySnapshot {
+        let player_position = self.player_position();
+        let ground = self
+            .world
+            .get_voxel_lazy(WorldPos {
+                x: player_position.x,
+                y: player_position.y - 1,
+                z: player_position.z,
+            })
+            .material;
+        let biome_name = self
+            .active_planet
+            .biome_table
+            .iter()
+            .find_map(|biome_name| {
+                self.world
+                    .biomes()
+                    .get_by_name(biome_name)
+                    .filter(|biome| biome.surface_material == ground)
+                    .map(|_| biome_name.clone())
+            })
+            .unwrap_or_else(|| {
+                self.active_planet
+                    .biome_table
+                    .first()
+                    .unwrap_or_else(|| panic!("active planet must reference at least one biome"))
+                    .clone()
+            });
+        DebugOverlaySnapshot {
+            player_position,
+            biome_name,
+            light_level: self.estimate_light_level(player_position),
+            temperature_kelvin: self.approximate_temperature(player_position),
+            entity_count: 1
+                + self.creatures.len()
+                + self.robots.len()
+                + self.machine_blocks.len()
+                + self.mechanical_blocks.len()
+                + self.logistics_blocks.len()
+                + self.processor_blocks.len(),
+        }
     }
 
     pub fn move_player(&mut self, direction: Direction) -> bool {

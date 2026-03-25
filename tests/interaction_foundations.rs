@@ -4,7 +4,7 @@ use cosmos::i18n::{Language, Localizer};
 use cosmos::ingame::InGameSession;
 use cosmos::interaction::{
     AchievementMenuViewModel, Blueprint, BlueprintVoxel, BuildBrush, ChatCommand, ChatState,
-    MirrorPlane, SurvivalHudViewModel,
+    DebugOverlayViewModel, MirrorPlane, SurvivalHudViewModel,
 };
 use cosmos::settings::GameplaySettings;
 use cosmos_compiled_assets as compiled_assets;
@@ -112,6 +112,23 @@ fn hud_view_model_respects_gameplay_settings() {
     );
     assert!(hidden.next_hint.is_none());
     assert!(hidden.coordinates.is_none());
+}
+
+#[test]
+fn debug_overlay_reports_world_snapshot() {
+    let mut session = session_for_hud();
+    let localizer = Localizer::load(Language::English);
+
+    let debug = DebugOverlayViewModel::from_session(&mut session, 120, &localizer.strings().hud);
+
+    assert_eq!(debug.title, "Debug");
+    assert!(
+        debug
+            .lines
+            .iter()
+            .any(|line| line.contains("Planet: start"))
+    );
+    assert!(debug.lines.iter().any(|line| line.contains("FPS: 120")));
 }
 
 fn session_for_hud() -> InGameSession {

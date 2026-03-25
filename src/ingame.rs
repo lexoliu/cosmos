@@ -51,7 +51,8 @@ use crate::actors::{
 };
 use crate::game_mode::GameMode;
 use crate::interaction::{
-    AchievementToastViewModel, ChatCommand, ChatEntry, ChatMessageKind, ChatState,
+    AchievementToastViewModel, BrushShape, BuildBrush, ChatCommand, ChatEntry, ChatMessageKind,
+    ChatState, MirrorPlane,
 };
 use crate::scripting::{
     ScriptEditorState, ScriptMessageKind, ScriptProcessorState, compile_wasm_program,
@@ -59,6 +60,7 @@ use crate::scripting::{
 
 pub const QUICKBAR_SIZE: usize = HOTBAR_SIZE;
 pub const DEFAULT_SURVIVAL_VALUE: u16 = 100;
+const MAX_BUILD_BRUSH_DIMENSION: u8 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InteractionTarget {
@@ -233,6 +235,7 @@ pub struct InGameSession {
     quickbar_index: usize,
     inventory: Inventory,
     target: Option<InteractionTarget>,
+    build_tool: BuildToolState,
     chat: ChatState,
     toasts: VecDeque<AchievementToastViewModel>,
     pending_packets: Vec<ServerPacket>,
@@ -250,6 +253,52 @@ pub struct InteractionProbeResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MachinePanelState {
     pub pos: WorldPos,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildToolState {
+    pub brush: BuildBrush,
+    pub symmetry: Option<MirrorPlane>,
+}
+
+impl Default for BuildToolState {
+    fn default() -> Self {
+        Self {
+            brush: BuildBrush::point(),
+            symmetry: None,
+        }
+    }
+}
+
+impl BuildToolState {
+    fn validate_brush(brush: BuildBrush) {
+        assert!(
+            (1..=MAX_BUILD_BRUSH_DIMENSION).contains(&brush.primary),
+            "build brush primary dimension {} exceeds supported range 1..={MAX_BUILD_BRUSH_DIMENSION}",
+            brush.primary
+        );
+        assert!(
+            (1..=MAX_BUILD_BRUSH_DIMENSION).contains(&brush.secondary),
+            "build brush secondary dimension {} exceeds supported range 1..={MAX_BUILD_BRUSH_DIMENSION}",
+            brush.secondary
+        );
+    }
+
+    fn set_brush(&mut self, brush: BuildBrush) {
+        Self::validate_brush(brush);
+        self.brush = match brush.shape {
+            BrushShape::Point => BuildBrush::point(),
+            BrushShape::Line => BuildBrush::line(brush.primary),
+            BrushShape::Plane => BuildBrush {
+                shape: BrushShape::Plane,
+                primary: brush.primary,
+                secondary: 1,
+            },
+            BrushShape::Box => BuildBrush::cuboid(brush.primary, brush.secondary),
+            BrushShape::Sphere => BuildBrush::sphere(brush.primary),
+            BrushShape::Cylinder => BuildBrush::cylinder(brush.primary, brush.secondary),
+        };
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -393,6 +442,7 @@ impl InGameSession {
             quickbar_index: 0,
             inventory,
             target: None,
+            build_tool: BuildToolState::default(),
             chat: ChatState::new(),
             toasts: VecDeque::new(),
             pending_packets: Vec::new(),
@@ -1055,6 +1105,11 @@ impl InGameSession {
         self.target
     }
 
+    #[must_use]
+    pub fn build_tool_state(&self) -> BuildToolState {
+        self.build_tool
+    }
+
     pub fn apply_probe(&mut self, probe: InteractionProbeResult) {
         self.target = probe.hit.and_then(|mut target| {
             target.material = self.world.get_voxel_lazy(target.hit).material;
@@ -1176,6 +1231,20 @@ impl InGameSession {
         self.quickbar_index = slot;
     }
 
+    pub fn set_build_brush(&mut self, brush: BuildBrush) {
+        self.build_tool.set_brush(brush);
+    }
+
+    pub fn set_build_brush_shape(&mut self, shape: BrushShape) {
+        let mut brush = self.build_tool.brush;
+        brush.shape = shape;
+        self.build_tool.set_brush(brush);
+    }
+
+    pub fn set_build_symmetry(&mut self, symmetry: Option<MirrorPlane>) {
+        self.build_tool.symmetry = symmetry;
+    }
+
     pub fn cycle_slot(&mut self, delta: i32) {
         let size = i32::try_from(QUICKBAR_SIZE).expect("quickbar size overflowed i32");
         let next = (self.quickbar_index as i32 + delta).rem_euclid(size);
@@ -1250,53 +1319,25 @@ impl InGameSession {
         let Some(target) = self.target else {
             return false;
         };
-        if !can_interact_with(&self.player, target.hit) {
-            return false;
-        }
-        if self.creature_id_at(target.hit).is_some() {
-            return self.harvest_creature(target.hit);
-        }
-        let Some(material) = self.remove_world_actor_or_voxel(target.hit) else {
-            return false;
-        };
-        self.close_machine_panel_at(target.hit);
-        self.machine_blocks.remove(&target.hit);
-        self.mechanical_blocks.remove(&target.hit);
-        let item = self
-            .items
-            .item_for_material(material)
-            .unwrap_or_else(|| panic!("missing item for material {material}"));
-        insert_stack(
-            &mut self.inventory,
-            &self.items,
-            ItemStack {
-                item,
-                count: 1,
-                durability: self.items[item].default_durability(),
-            },
-        );
-        self.pending_packets
-            .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                pos: target.hit,
-                material: 0,
-            }));
-        self.apply_material_event(material, 1);
-        self.spend_selected_tool_durability(1);
-        true
-    }
-
-    pub fn place_selected(&mut self) -> bool {
-        let Some(target) = self.target else {
-            return false;
-        };
-        let material = self.selected_material();
-        if !can_interact_with(&self.player, target.place) {
-            return false;
-        }
-        if material == 0 || extract_stack(&mut self.inventory, &self.items, material, 1) == 0 {
-            return false;
-        }
-        if self.world.get_voxel_lazy(target.place).material != 0 {
+        let mut removed_count = 0u16;
+        let mut changed = false;
+        for pos in self.build_target_positions(target.hit, target.face) {
+            if !can_interact_with(&self.player, pos) {
+                continue;
+            }
+            if pos == target.hit && self.creature_id_at(pos).is_some() {
+                if self.harvest_creature(pos) {
+                    changed = true;
+                    removed_count = removed_count.saturating_add(1);
+                }
+                continue;
+            }
+            let Some(material) = self.remove_world_actor_or_voxel(pos) else {
+                continue;
+            };
+            self.close_machine_panel_at(pos);
+            self.machine_blocks.remove(&pos);
+            self.mechanical_blocks.remove(&pos);
             let item = self
                 .items
                 .item_for_material(material)
@@ -1310,35 +1351,78 @@ impl InGameSession {
                     durability: self.items[item].default_durability(),
                 },
             );
+            self.pending_packets
+                .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                    pos,
+                    material: 0,
+                }));
+            self.apply_material_event(material, 1);
+            removed_count = removed_count.saturating_add(1);
+            changed = true;
+        }
+        if changed {
+            self.spend_selected_tool_durability(u32::from(removed_count.max(1)));
+        }
+        changed
+    }
+
+    pub fn place_selected(&mut self) -> bool {
+        let Some(target) = self.target else {
+            return false;
+        };
+        let material = self.selected_material();
+        if material == 0 {
             return false;
         }
-        if material == self.robot_material() {
-            return self.deploy_robot(target.place);
+        let placements = self
+            .build_target_positions(target.place, target.face)
+            .into_iter()
+            .filter(|&pos| can_interact_with(&self.player, pos))
+            .filter(|&pos| self.world.get_voxel_lazy(pos).material == 0)
+            .collect::<Vec<_>>();
+        if placements.is_empty() {
+            return false;
         }
-        let built_shelter =
-            place_voxel_for_player(&mut self.world, &self.materials, target.place, material);
-        if material == self.processor_material() {
-            let state = self.default_processor_state(target.place, material);
-            self.machine_blocks
-                .insert(target.place, state.machine.clone());
-            self.processor_radios
-                .insert(target.place, FxHashMap::default());
-            self.processor_disks
-                .insert(target.place, FxHashMap::default());
-            self.processor_blocks.insert(target.place, state);
-        } else if self.machines.get_by_material(material).is_some() {
-            let state = self.default_machine_state(target.place, material);
-            self.machine_blocks.entry(target.place).or_insert(state);
+        let placement_count =
+            u16::try_from(placements.len()).expect("build placement count overflowed u16");
+        if self.available_count(material) < placement_count {
+            return false;
         }
-        self.pending_packets
-            .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                pos: target.place,
-                material,
-            }));
+        let extracted = extract_stack(&mut self.inventory, &self.items, material, placement_count);
+        assert_eq!(
+            extracted, placement_count,
+            "inventory extraction must match validated build placement count"
+        );
+        let mut built_any = false;
+        let mut built_shelter = false;
+        for pos in placements {
+            if material == self.robot_material() {
+                built_any |= self.deploy_robot(pos);
+                continue;
+            }
+            built_shelter |=
+                place_voxel_for_player(&mut self.world, &self.materials, pos, material);
+            if material == self.processor_material() {
+                let state = self.default_processor_state(pos, material);
+                self.machine_blocks.insert(pos, state.machine.clone());
+                self.processor_radios.insert(pos, FxHashMap::default());
+                self.processor_disks.insert(pos, FxHashMap::default());
+                self.processor_blocks.insert(pos, state);
+            } else if self.machines.get_by_material(material).is_some() {
+                let state = self.default_machine_state(pos, material);
+                self.machine_blocks.entry(pos).or_insert(state);
+            }
+            self.pending_packets
+                .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                    pos,
+                    material,
+                }));
+            built_any = true;
+        }
         if built_shelter {
             self.apply_event("build_shelter", 1);
         }
-        true
+        built_any
     }
 
     pub fn interact_target(&mut self) -> bool {
@@ -1895,6 +1979,23 @@ impl InGameSession {
             self.remove_processor_block(pos);
         }
         removed
+    }
+
+    fn build_target_positions(&self, origin: WorldPos, facing: Direction) -> Vec<WorldPos> {
+        let mut seen = FxHashSet::default();
+        let mut positions = Vec::new();
+        for pos in self.build_tool.brush.affected_positions(origin, facing) {
+            if seen.insert(pos) {
+                positions.push(pos);
+            }
+            if let Some(symmetry) = self.build_tool.symmetry {
+                let mirrored = symmetry.mirror(pos);
+                if seen.insert(mirrored) {
+                    positions.push(mirrored);
+                }
+            }
+        }
+        positions
     }
 
     fn remove_processor_block(&mut self, pos: WorldPos) {
@@ -3841,8 +3942,8 @@ mod tests {
     use smallvec::smallvec;
 
     use super::{
-        ChatMessageKind, DEFAULT_SURVIVAL_VALUE, InGameSession, InteractionProbeResult,
-        InteractionTarget, MachinePanelState, QUICKBAR_SIZE,
+        BuildBrush, ChatMessageKind, DEFAULT_SURVIVAL_VALUE, InGameSession, InteractionProbeResult,
+        InteractionTarget, MachinePanelState, MirrorPlane, QUICKBAR_SIZE,
     };
 
     fn registry() -> PlanetRegistry {
@@ -4156,6 +4257,111 @@ mod tests {
         assert_eq!(
             session.available_count(session.selected_material()),
             before - 1
+        );
+    }
+
+    #[test]
+    fn line_brush_places_multiple_voxels_and_consumes_matching_inventory() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        session.set_build_brush(BuildBrush::line(3));
+        let origin = session.player_position();
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: offset(origin, 0, 1, 0),
+                place: offset(origin, 1, 1, 0),
+                face: Direction::PosX,
+                material: active_planet.surface_material,
+            }),
+        });
+        let before = session.available_count(session.selected_material());
+        assert!(session.place_selected());
+        assert_eq!(
+            session
+                .world()
+                .voxels()
+                .get_voxel(offset(origin, 1, 1, 0))
+                .material,
+            session.selected_material()
+        );
+        assert_eq!(
+            session
+                .world()
+                .voxels()
+                .get_voxel(offset(origin, 2, 1, 0))
+                .material,
+            session.selected_material()
+        );
+        assert_eq!(
+            session
+                .world()
+                .voxels()
+                .get_voxel(offset(origin, 3, 1, 0))
+                .material,
+            session.selected_material()
+        );
+        assert_eq!(
+            session.available_count(session.selected_material()),
+            before - 3
+        );
+    }
+
+    #[test]
+    fn symmetry_break_removes_mirrored_voxels() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let origin = session.player_position();
+        let left = offset(origin, -1, 1, 0);
+        let right = offset(origin, 1, 1, 0);
+        for pos in [left, right] {
+            let _ = session.world_mut().set_voxel_lazy(
+                pos,
+                cosmos_core::voxel::Voxel {
+                    material: active_planet.surface_material,
+                    ..cosmos_core::voxel::Voxel::VACUUM
+                },
+            );
+        }
+        session.set_build_symmetry(Some(MirrorPlane::X(origin.x)));
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: right,
+                place: offset(right, 1, 0, 0),
+                face: Direction::PosX,
+                material: active_planet.surface_material,
+            }),
+        });
+        let before = session.available_count(active_planet.surface_material);
+        assert!(session.break_target());
+        assert_eq!(session.world().voxels().get_voxel(left).material, 0);
+        assert_eq!(session.world().voxels().get_voxel(right).material, 0);
+        assert_eq!(
+            session.available_count(active_planet.surface_material),
+            before + 2
         );
     }
 

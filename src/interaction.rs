@@ -12,8 +12,8 @@ use crate::actors::PlayerBodyParts;
 use crate::camera::CameraState;
 use crate::i18n::{HudStrings, Localizer};
 use crate::ingame::{
-    DebugOverlaySnapshot, InGameSession, InteractionTarget, MachinePanelSnapshot, SurvivalMeter,
-    SurvivalStats,
+    BuildToolState, DebugOverlaySnapshot, InGameSession, InteractionTarget, MachinePanelSnapshot,
+    SurvivalMeter, SurvivalStats,
 };
 use crate::settings::GameplaySettings;
 
@@ -500,6 +500,26 @@ pub struct TargetDiagnosticsViewModel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildToolViewModel {
+    pub title: String,
+    pub brush_label: String,
+    pub brush_value: String,
+    pub point_label: String,
+    pub line_label: String,
+    pub plane_label: String,
+    pub box_label: String,
+    pub sphere_label: String,
+    pub cylinder_label: String,
+    pub primary_label: String,
+    pub primary_value: u8,
+    pub secondary_label: String,
+    pub secondary_value: Option<u8>,
+    pub symmetry_label: String,
+    pub symmetry_off_label: String,
+    pub symmetry_value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurvivalHudViewModel {
     pub compass: CompassViewModel,
     pub body_silhouette: BodySilhouetteViewModel,
@@ -517,6 +537,7 @@ pub struct SurvivalHudViewModel {
     pub selected_label: String,
     pub selected_item_name: String,
     pub quickbar: Vec<QuickbarSlotViewModel>,
+    pub build_tools: BuildToolViewModel,
     pub target: TargetViewModel,
     pub target_diagnostics: Option<TargetDiagnosticsViewModel>,
     pub next_hint_label: String,
@@ -858,6 +879,30 @@ impl TargetDiagnosticsViewModel {
     }
 }
 
+impl BuildToolViewModel {
+    #[must_use]
+    pub fn from_state(state: BuildToolState, strings: &HudStrings) -> Self {
+        Self {
+            title: strings.build_tools.clone(),
+            brush_label: strings.build_brush.clone(),
+            brush_value: brush_shape_label(state.brush.shape, strings).to_owned(),
+            point_label: strings.build_brush_point.clone(),
+            line_label: strings.build_brush_line.clone(),
+            plane_label: strings.build_brush_plane.clone(),
+            box_label: strings.build_brush_box.clone(),
+            sphere_label: strings.build_brush_sphere.clone(),
+            cylinder_label: strings.build_brush_cylinder.clone(),
+            primary_label: strings.build_size.clone(),
+            primary_value: state.brush.primary,
+            secondary_label: strings.build_secondary.clone(),
+            secondary_value: secondary_build_dimension(state.brush),
+            symmetry_label: strings.build_symmetry.clone(),
+            symmetry_off_label: strings.build_symmetry_off.clone(),
+            symmetry_value: build_symmetry_label(state.symmetry, strings),
+        }
+    }
+}
+
 impl SurvivalHudViewModel {
     #[must_use]
     pub fn from_session(
@@ -933,6 +978,7 @@ impl SurvivalHudViewModel {
             selected_label: hud.selected.clone(),
             selected_item_name,
             quickbar,
+            build_tools: BuildToolViewModel::from_state(session.build_tool_state(), hud),
             target: TargetViewModel::from_target(session.target(), session, hud),
             target_diagnostics: TargetDiagnosticsViewModel::from_session(session, hud),
             next_hint_label: hud.next_hint.clone(),
@@ -983,6 +1029,33 @@ fn body_part_view_model(health_value: u16, label: &str) -> BodyPartViewModel {
     BodyPartViewModel {
         label: label.to_owned(),
         health_value,
+    }
+}
+
+fn brush_shape_label<'a>(shape: BrushShape, strings: &'a HudStrings) -> &'a str {
+    match shape {
+        BrushShape::Point => &strings.build_brush_point,
+        BrushShape::Line => &strings.build_brush_line,
+        BrushShape::Plane => &strings.build_brush_plane,
+        BrushShape::Box => &strings.build_brush_box,
+        BrushShape::Sphere => &strings.build_brush_sphere,
+        BrushShape::Cylinder => &strings.build_brush_cylinder,
+    }
+}
+
+fn secondary_build_dimension(brush: BuildBrush) -> Option<u8> {
+    match brush.shape {
+        BrushShape::Point | BrushShape::Line | BrushShape::Plane | BrushShape::Sphere => None,
+        BrushShape::Box | BrushShape::Cylinder => Some(brush.secondary),
+    }
+}
+
+fn build_symmetry_label(symmetry: Option<MirrorPlane>, strings: &HudStrings) -> String {
+    match symmetry {
+        Some(MirrorPlane::X(axis)) => format!("X={axis}"),
+        Some(MirrorPlane::Y(axis)) => format!("Y={axis}"),
+        Some(MirrorPlane::Z(axis)) => format!("Z={axis}"),
+        None => strings.build_symmetry_off.clone(),
     }
 }
 

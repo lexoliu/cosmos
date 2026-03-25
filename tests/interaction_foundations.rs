@@ -105,6 +105,10 @@ fn hud_view_model_respects_gameplay_settings() {
     assert_eq!(visible.compass.markers.len(), 1);
     assert_eq!(visible.body_silhouette.head.label, "Head");
     assert_eq!(visible.body_silhouette.torso.health_value, 100);
+    assert_eq!(visible.build_tools.brush_value, "Point");
+    assert_eq!(visible.build_tools.primary_value, 1);
+    assert_eq!(visible.build_tools.secondary_value, None);
+    assert_eq!(visible.build_tools.symmetry_value, "Off");
     assert!(
         visible
             .quickbar
@@ -112,6 +116,27 @@ fn hud_view_model_respects_gameplay_settings() {
             .any(|slot| slot.label == "stone_pickaxe" && slot.durability_percent == Some(100))
     );
     assert!(visible.warning_overlay.entries.is_empty());
+
+    session.set_build_brush(BuildBrush::cylinder(2, 3));
+    session.set_build_symmetry(Some(MirrorPlane::X(session.player_position().x)));
+    let configured = SurvivalHudViewModel::from_session(
+        &mut session,
+        Some(camera),
+        Vec::new(),
+        &localizer,
+        GameplaySettings {
+            hints_enabled: true,
+            coordinates_visible: true,
+            ..GameplaySettings::default()
+        },
+    );
+    assert_eq!(configured.build_tools.brush_value, "Cylinder");
+    assert_eq!(configured.build_tools.primary_value, 2);
+    assert_eq!(configured.build_tools.secondary_value, Some(3));
+    assert_eq!(
+        configured.build_tools.symmetry_value,
+        format!("X={}", session.player_position().x)
+    );
 
     let hidden = SurvivalHudViewModel::from_session(
         &mut session,

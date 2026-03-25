@@ -18,8 +18,9 @@ use crate::camera::{CameraMove, CameraState};
 use crate::game_mode::GameMode;
 use crate::i18n::Language;
 use crate::interaction::{
-    AchievementMenuViewModel, AchievementToastViewModel, ChatMessageKind, MachinePanelViewModel,
-    SurvivalHudViewModel, WarningOverlayKind, WarningOverlayViewModel,
+    AchievementMenuViewModel, AchievementToastViewModel, BrushShape, BuildBrush, ChatMessageKind,
+    MachinePanelViewModel, MirrorPlane, SurvivalHudViewModel, WarningOverlayKind,
+    WarningOverlayViewModel,
 };
 use crate::menu_view::{LoadingViewModel, StartMenuItemViewModel, StartMenuViewModel};
 use crate::render_bridge::RenderBridge;
@@ -1622,6 +1623,99 @@ fn draw_screen_ui(
                         hud.selected_label, hud.selected_item_name
                     ));
                     ui.small(&hud.chat_hint);
+                });
+
+            egui::Area::new("build_tools".into())
+                .anchor(
+                    Align2::RIGHT_BOTTOM,
+                    [
+                        -196.0,
+                        if session.chat().is_open() {
+                            -196.0
+                        } else {
+                            -108.0
+                        },
+                    ],
+                )
+                .show(ctx, |ui| {
+                    egui::Frame::window(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(240.0);
+                        ui.label(RichText::new(&hud.build_tools.title).strong());
+                        let current = session.build_tool_state();
+                        let mut shape = current.brush.shape;
+                        let mut primary = current.brush.primary;
+                        let mut secondary = current.brush.secondary;
+                        ui.label(format!(
+                            "{}: {}",
+                            hud.build_tools.brush_label, hud.build_tools.brush_value
+                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.radio_value(
+                                &mut shape,
+                                BrushShape::Point,
+                                &hud.build_tools.point_label,
+                            );
+                            ui.radio_value(
+                                &mut shape,
+                                BrushShape::Line,
+                                &hud.build_tools.line_label,
+                            );
+                            ui.radio_value(
+                                &mut shape,
+                                BrushShape::Plane,
+                                &hud.build_tools.plane_label,
+                            );
+                            ui.radio_value(&mut shape, BrushShape::Box, &hud.build_tools.box_label);
+                            ui.radio_value(
+                                &mut shape,
+                                BrushShape::Sphere,
+                                &hud.build_tools.sphere_label,
+                            );
+                            ui.radio_value(
+                                &mut shape,
+                                BrushShape::Cylinder,
+                                &hud.build_tools.cylinder_label,
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(&hud.build_tools.primary_label);
+                            ui.add(egui::DragValue::new(&mut primary).range(1..=8));
+                            if matches!(shape, BrushShape::Box | BrushShape::Cylinder) {
+                                ui.label(&hud.build_tools.secondary_label);
+                                ui.add(egui::DragValue::new(&mut secondary).range(1..=8));
+                            }
+                        });
+                        ui.label(format!(
+                            "{}: {}",
+                            hud.build_tools.symmetry_label, hud.build_tools.symmetry_value
+                        ));
+                        ui.horizontal(|ui| {
+                            if ui.button(&hud.build_tools.symmetry_off_label).clicked() {
+                                session.set_build_symmetry(None);
+                            }
+                            if let Some(target) = session.target() {
+                                if ui.button("X").clicked() {
+                                    session.set_build_symmetry(Some(MirrorPlane::X(target.hit.x)));
+                                }
+                                if ui.button("Y").clicked() {
+                                    session.set_build_symmetry(Some(MirrorPlane::Y(target.hit.y)));
+                                }
+                                if ui.button("Z").clicked() {
+                                    session.set_build_symmetry(Some(MirrorPlane::Z(target.hit.z)));
+                                }
+                            }
+                        });
+                        if shape != current.brush.shape
+                            || primary != current.brush.primary
+                            || secondary != current.brush.secondary
+                        {
+                            session.set_build_brush(BuildBrush {
+                                shape,
+                                primary,
+                                secondary,
+                            });
+                        }
+                    });
                 });
 
             egui::Area::new("chat_area".into())

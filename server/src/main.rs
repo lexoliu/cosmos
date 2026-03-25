@@ -16,9 +16,13 @@ use cosmos_core::creature::{
 use cosmos_core::direction::Direction;
 use cosmos_core::item::{Inventory, ItemRegistry, ItemStack};
 use cosmos_core::material::MaterialRegistry;
+use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
 use cosmos_core::voxel::{MaterialId, Voxel};
-use cosmos_industry::{SignalNetworkState, SignalVoxelState};
+use cosmos_industry::{
+    MachineRegistry, MachineState, SignalNetworkState, SignalVoxelState,
+    machine_power_demand_milliwatts, power_satisfaction_milli,
+};
 use cosmos_net::{
     ChunkDataPacket, ClientPacket, PlayerId, PredictedInput, PredictedState, PredictionHistory,
     RoutedPacket, ScriptId, ServerFrame, ServerPacket, SessionId, Tick,
@@ -125,6 +129,12 @@ struct ServerRobotState {
     traveled_voxels: u64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct ServerMachineState {
+    material: MaterialId,
+    state: MachineState,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ServerRuntimeError {
     #[error("bind QUIC endpoint: {0}")]
@@ -193,6 +203,8 @@ pub struct Server {
     active_planet: PlanetDef,
     items: ItemRegistry,
     materials: MaterialRegistry,
+    machines: MachineRegistry,
+    recipes: RecipeRegistry,
     achievements: AchievementRegistry,
     clients: Vec<ConnectedClient>,
     players: Vec<PlayerState>,
@@ -204,6 +216,7 @@ pub struct Server {
     signal_state: SignalNetworkState,
     storage: StorageDatabase,
     next_player_id: u64,
+    machine_blocks: FxHashMap<WorldPos, ServerMachineState>,
     creatures: Vec<ServerCreatureState>,
     next_creature_id: u64,
     robots: Vec<ServerRobotState>,
@@ -216,6 +229,8 @@ impl Server {
         let planets = compiled_assets::planets();
         let materials = compiled_assets::materials();
         let items = compiled_assets::items();
+        let machines = compiled_assets::machines();
+        let recipes = compiled_assets::recipes();
         let biomes = compiled_assets::biomes();
         let vegetation = compiled_assets::vegetation();
         let achievements = compiled_assets::achievements();
@@ -238,6 +253,8 @@ impl Server {
             active_planet,
             items,
             materials,
+            machines,
+            recipes,
             achievements,
             clients: Vec::new(),
             players: Vec::new(),
@@ -249,12 +266,14 @@ impl Server {
             signal_state: SignalNetworkState::default(),
             storage,
             next_player_id: 1,
+            machine_blocks: FxHashMap::default(),
             creatures: Vec::new(),
             next_creature_id: 1,
             robots: Vec::new(),
             next_robot_id: 1,
         };
         server.restore_chunks();
+        server.restore_machine_blocks();
         server.restore_robots();
         server.restore_scripts();
         if !server.restore_creatures() {
@@ -278,6 +297,8 @@ impl Server {
             .world
             .prewarm_spawn_area(&server.active_planet, config.prewarm_radius);
         server.restore_chunks();
+        server.machine_blocks.clear();
+        server.restore_machine_blocks();
         server.restore_robots();
         server.restore_scripts();
         server.creatures.clear();
@@ -501,6 +522,10 @@ impl Server {
         } else {
             place_voxel_for_player(&mut self.world, &self.materials, pos, material)
         };
+        if self.machines.get_by_material(material).is_some() {
+            self.machine_blocks
+                .insert(pos, self.default_machine_state(material));
+        }
         let mut outgoing = vec![
             ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material }).into_routed(),
         ];
@@ -980,6 +1005,24 @@ impl Server {
             .expect("materials.toml must define service_robot")
     }
 
+    fn default_machine_state(&self, material: MaterialId) -> ServerMachineState {
+        let machine = self
+            .machines
+            .get_by_material(material)
+            .unwrap_or_else(|| panic!("missing machine definition for material {material}"));
+        ServerMachineState {
+            material,
+            state: MachineState {
+                recipe: self.recipes.first_for_machine_material(material),
+                progress: 0,
+                input_buffer: Default::default(),
+                output_buffer: Default::default(),
+                powered: machine.base_power_watts <= 0.0,
+                temperature: 293,
+            },
+        }
+    }
+
     fn robot_at(&self, pos: WorldPos) -> Option<usize> {
         self.robots
             .iter()
@@ -1034,7 +1077,11 @@ impl Server {
                 .set_voxel_lazy(robot.pose.position, Voxel::VACUUM);
             return Some(robot.material);
         }
-        remove_voxel_for_player(&mut self.world, pos)
+        let removed = remove_voxel_for_player(&mut self.world, pos);
+        if removed.is_some() {
+            self.machine_blocks.remove(&pos);
+        }
+        removed
     }
 
     fn restore_chunks(&mut self) {
@@ -1049,6 +1096,21 @@ impl Server {
             self.world.voxels_mut().insert_chunk(chunk);
         }
         self.world.voxels_mut().clear_dirty();
+    }
+
+    fn restore_machine_blocks(&mut self) {
+        self.machine_blocks.clear();
+        for (coord, chunk) in self.world.voxels().iter_chunks() {
+            for (index, material) in chunk.material.iter().copied().enumerate() {
+                if self.machines.get_by_material(material).is_none() {
+                    continue;
+                }
+                let local = cosmos_core::coord::LocalPos::from_index(index);
+                let pos = coord.to_world_pos(local);
+                self.machine_blocks
+                    .insert(pos, self.default_machine_state(material));
+            }
+        }
     }
 
     fn restore_robots(&mut self) {
@@ -1415,6 +1477,12 @@ impl Server {
             .collect();
         let mut sensed_voxels = FxHashMap::default();
         let mut signal_values = FxHashMap::default();
+        let mut machine_status_codes = FxHashMap::default();
+        let mut machine_recipe_names = FxHashMap::default();
+        let mut machine_progress_milli = FxHashMap::default();
+        let mut power_supply_milliwatts = FxHashMap::default();
+        let mut power_demand_milliwatts = FxHashMap::default();
+        let mut power_satisfaction_levels_milli = FxHashMap::default();
         for dz in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
             for dy in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
                 for dx in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
@@ -1430,6 +1498,31 @@ impl Server {
                             signal.strength,
                         );
                     }
+                    if let Some(machine) = self.machine_blocks.get(&absolute) {
+                        machine_status_codes.insert(offset, machine.state.status().code());
+                        machine_recipe_names.insert(
+                            offset,
+                            machine
+                                .state
+                                .recipe_name(&self.recipes)
+                                .unwrap_or_default()
+                                .to_owned(),
+                        );
+                        machine_progress_milli.insert(
+                            offset,
+                            (machine.state.progress_fraction(&self.recipes) * 1000.0)
+                                .round()
+                                .clamp(0.0, 1000.0) as u16,
+                        );
+                        let demand_milli = machine_power_demand_milliwatts(
+                            self.machines.get_by_material(machine.material),
+                        );
+                        let satisfaction_milli = power_satisfaction_milli(machine.state.powered);
+                        power_supply_milliwatts
+                            .insert(offset, demand_milli * i32::from(satisfaction_milli) / 1000);
+                        power_demand_milliwatts.insert(offset, demand_milli);
+                        power_satisfaction_levels_milli.insert(offset, satisfaction_milli);
+                    }
                 }
             }
         }
@@ -1439,7 +1532,12 @@ impl Server {
             creature_samples,
             sensed_voxels,
             signal_values,
-            ..ScriptTickContext::default()
+            machine_status_codes,
+            machine_recipe_names,
+            machine_progress_milli,
+            power_supply_milliwatts,
+            power_demand_milliwatts,
+            power_satisfaction_milli: power_satisfaction_levels_milli,
         }
     }
 
@@ -1536,6 +1634,10 @@ impl Server {
                             target,
                             material,
                         );
+                        if self.machines.get_by_material(material).is_some() {
+                            self.machine_blocks
+                                .insert(target, self.default_machine_state(material));
+                        }
                     }
                     outgoing.push(
                         ServerPacket::VoxelChange(cosmos_net::VoxelChange {
@@ -1627,14 +1729,34 @@ impl Server {
                             .into_routed(),
                     );
                 }
-                ScriptEffect::SetMachineRecipe { offset, .. } => {
-                    return Err((
-                        output.pos,
-                        format!(
-                            "script machine set_recipe target {:?} is unsupported on server",
-                            offset_world_pos(output.pos, offset)
-                        ),
-                    ));
+                ScriptEffect::SetMachineRecipe {
+                    offset,
+                    recipe_name,
+                } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    let Some(machine) = self.machine_blocks.get_mut(&target) else {
+                        return Err((
+                            output.pos,
+                            format!("script machine set_recipe target {:?} is missing", target),
+                        ));
+                    };
+                    let Some((recipe_id, _)) =
+                        self.recipes.iter().enumerate().find(|(_, recipe)| {
+                            recipe.name.as_ref() == recipe_name
+                                && recipe.machine_material == machine.material
+                        })
+                    else {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script machine set_recipe unknown recipe {} for material {}",
+                                recipe_name, machine.material
+                            ),
+                        ));
+                    };
+                    let recipe_id = u16::try_from(recipe_id)
+                        .expect("recipe registry index must fit within u16");
+                    machine.state.set_recipe(Some(recipe_id));
                 }
                 ScriptEffect::SignalWrite {
                     offset,
@@ -1722,6 +1844,9 @@ impl Server {
         let mut outgoing = self.maintain_creature_population();
         outgoing.extend(self.tick_creatures());
         outgoing.extend(self.tick_scripts());
+        for machine in self.machine_blocks.values_mut() {
+            let _ = machine.state.tick(&self.recipes, &self.items);
+        }
         if self.tick.0 % DIRTY_FLUSH_INTERVAL_TICKS == 0 {
             self.persist_dirty_chunks();
             self.persist_creatures();
@@ -2875,6 +3000,70 @@ mod tests {
             matches!(
                 &packet.packet,
                 ServerPacket::CreatureDeath(death) if death.creature_id == target_id
+            )
+        }));
+    }
+
+    #[test]
+    fn python_script_sets_machine_recipe_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(24), ClientPacket::hello(SessionId(24), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x,
+            y: spawn.y,
+            z: spawn.z + 1,
+        };
+        let furnace_material = server.materials.id_of("furnace").expect("furnace material");
+        let machine_pos = WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let _ = server.world.set_voxel_lazy(
+            machine_pos,
+            Voxel {
+                material: furnace_material,
+                temperature: 293,
+                ..Voxel::VACUUM
+            },
+        );
+        let mut machine = server.default_machine_state(furnace_material);
+        machine.state.set_recipe(None);
+        server.machine_blocks.insert(machine_pos, machine);
+        let source = "def tick():\n    if machine.recipe(1, 0, 0) == '':\n        machine.set_recipe(1, 0, 0, 'iron_ingot')\n    else:\n        display.print(machine.recipe(1, 0, 0))\n";
+        let _ = server.handle_client_packet(
+            SessionId(24),
+            ClientPacket::ScriptSave {
+                id: ScriptId(61),
+                pos: processor_pos,
+                editor_buffer: source.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source.into(),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(24),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let _ = server.tick_n(2);
+        let machine = server
+            .machine_blocks
+            .get(&machine_pos)
+            .expect("machine block state");
+        assert_eq!(
+            machine.state.recipe_name(&server.recipes),
+            Some("iron_ingot")
+        );
+        let tick_packets = server.tick_n(1);
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "iron_ingot"
             )
         }));
     }

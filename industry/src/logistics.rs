@@ -1,7 +1,7 @@
 use smallvec::SmallVec;
 
 use cosmos_core::direction::Direction;
-use cosmos_core::item::{ItemId, ItemStack};
+use cosmos_core::item::{ItemId, ItemRegistry, ItemStack};
 use cosmos_core::voxel::MaterialId;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -22,6 +22,14 @@ pub struct LogisticsState {
 }
 
 impl LogisticsState {
+    #[must_use]
+    pub fn container_capacity(&self) -> Option<u16> {
+        match self.kind {
+            LogisticsKind::Container { capacity } => Some(capacity),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub fn belt_speed(&self) -> Option<f32> {
         match self.kind {
@@ -86,6 +94,23 @@ impl LogisticsState {
             self.items.remove(index);
         }
         extracted
+    }
+
+    #[must_use]
+    pub fn container_material_items(&self, items: &ItemRegistry) -> Option<Vec<(MaterialId, u16)>> {
+        self.container_items().map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    (
+                        items.material_of(entry.item).unwrap_or_else(|| {
+                            panic!("container item {} missing backing material", entry.item)
+                        }),
+                        entry.count,
+                    )
+                })
+                .collect()
+        })
     }
 }
 

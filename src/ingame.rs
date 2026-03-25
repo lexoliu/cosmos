@@ -18,8 +18,9 @@ use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_core::voxel::MaterialId;
 use cosmos_industry::{
-    AgricultureConfig, ChunkAgriData, MachineRegistry, MachineState, SignalNetworkState,
-    SignalVoxelState, machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
+    AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState,
+    SignalNetworkState, SignalVoxelState, machine_power_demand_milliwatts,
+    power_satisfaction_milli, step_agriculture,
 };
 use cosmos_net::{ScriptId, ServerPacket};
 use cosmos_planet::{
@@ -27,10 +28,11 @@ use cosmos_planet::{
     place_voxel_for_player, remove_voxel_for_player, starter_inventory, starter_quickbar,
 };
 use cosmos_script::{
-    CellOffset, CreatureSensorSample, GlobalScriptBudget, SCRIPT_ACTION_RANGE, SCRIPT_SENSOR_RANGE,
-    ScriptEffect, ScriptRuntime, ScriptTickContext, ScriptTickResult, ScriptValidator,
-    SignalSampleKey, sensor_distance_ahead,
+    CellOffset, CreatureSensorSample, GlobalScriptBudget, SCRIPT_ACTION_RANGE,
+    SCRIPT_SENSOR_RANGE, ScriptEffect, ScriptRuntime, ScriptTickContext, ScriptTickResult,
+    ScriptValidator, SignalSampleKey, sensor_distance_ahead,
 };
+use cosmos_script::runtime::ContainerItemSample;
 use cosmos_storage::{
     ChatRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerAchievementRecord,
     PlayerRecord, PlayerStatsRecord, ScriptRecord,
@@ -205,6 +207,7 @@ pub struct InGameSession {
     player: PlayerActorState,
     next_actor_id: ActorId,
     machine_blocks: FxHashMap<WorldPos, MachineBlockState>,
+    logistics_blocks: FxHashMap<WorldPos, LogisticsState>,
     processor_blocks: FxHashMap<WorldPos, ProcessorBlockState>,
     signal_state: SignalNetworkState,
     agriculture: FxHashMap<ChunkCoord, ChunkAgriData>,
@@ -276,6 +279,7 @@ impl InGameSession {
             player: PlayerActorState::new(spawn),
             next_actor_id: 1,
             machine_blocks: FxHashMap::default(),
+            logistics_blocks: FxHashMap::default(),
             processor_blocks: FxHashMap::default(),
             signal_state: SignalNetworkState::default(),
             agriculture: FxHashMap::default(),
@@ -1481,6 +1485,9 @@ impl InGameSession {
         let mut power_satisfaction_levels_milli = FxHashMap::default();
         let mut soil_moisture = FxHashMap::default();
         let mut soil_nutrient = FxHashMap::default();
+        let mut container_items = FxHashMap::default();
+        let mut container_capacities = FxHashMap::default();
+        let mut belt_speeds = FxHashMap::default();
         let mut crop_stage = FxHashMap::default();
         let mut crop_harvestable = FxHashMap::default();
         for dz in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
@@ -1532,6 +1539,26 @@ impl InGameSession {
                         if let Some(crop) = chunk_agri.crops.get(&local) {
                             crop_stage.insert(offset, crop.stage);
                             crop_harvestable.insert(offset, crop.harvestable);
+                    if let Some(logistics) = self.logistics_blocks.get(&target) {
+                        if let Some(items) = logistics.container_material_items(&self.items) {
+                            container_items.insert(
+                                offset,
+                                items
+                                    .into_iter()
+                                    .map(|(material, count)| ContainerItemSample { material, count })
+                                    .collect(),
+                            );
+                            container_capacities.insert(
+                                offset,
+                                logistics
+                                    .container_capacity()
+                                    .expect("container items require container capacity"),
+                            );
+                        }
+                        if let Some(speed) = logistics.belt_speed() {
+                            belt_speeds.insert(offset, speed);
+                        }
+                    }
                         }
                     }
                 }
@@ -1544,6 +1571,9 @@ impl InGameSession {
             }),
             soil_moisture,
             soil_nutrient,
+            container_items,
+            container_capacities,
+            belt_speeds,
             crop_stage,
             crop_harvestable,
             processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
@@ -1704,6 +1734,64 @@ impl InGameSession {
                 let recipe_id = u16::try_from(recipe_id)
                     .expect("recipe registry index must fit within RecipeId");
                 machine.state.set_recipe(Some(recipe_id));
+                Ok(())
+            }
+            ScriptEffect::ContainerInsert {
+                offset,
+                material,
+                count,
+            } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
+                    return Err(format!("script container insert target {:?} is missing", target));
+                };
+                let Some(item) = self.items.item_for_material(material) else {
+                    return Err(format!(
+                        "script container insert material {} has no backing item",
+                        material
+                    ));
+                };
+                if logistics.container_insert(ItemStack {
+                    item,
+                    count,
+                    durability: None,
+                }) {
+                    Ok(())
+                } else {
+                    Err(format!("script container insert target {:?} is full", target))
+                }
+            }
+            ScriptEffect::ContainerExtract {
+                offset,
+                material,
+                count,
+            } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
+                    return Err(format!("script container extract target {:?} is missing", target));
+                };
+                let Some(item) = self.items.item_for_material(material) else {
+                    return Err(format!(
+                        "script container extract material {} has no backing item",
+                        material
+                    ));
+                };
+                let extracted = logistics.container_extract(item, count);
+                if extracted == count {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "script container extract target {:?} expected {} but removed {}",
+                        target, count, extracted
+                    ))
+                }
+            }
+            ScriptEffect::SorterSetFilter { offset, material } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
+                    return Err(format!("script sorter set_filter target {:?} is missing", target));
+                };
+                logistics.set_sorter_filter(Some(material));
                 Ok(())
             }
             ScriptEffect::SignalWrite {
@@ -3001,11 +3089,14 @@ mod tests {
     use cosmos_core::poi::PoiRegistry;
     use cosmos_core::recipe::RecipeRegistry;
     use cosmos_core::script::{ComputeChip, ScriptLanguage};
-    use cosmos_industry::{ChunkAgriData, CropState, MachineRegistry, SoilState};
+    use cosmos_industry::{
+        ChunkAgriData, CropState, LogisticsKind, LogisticsState, MachineRegistry, SoilState,
+    };
     use cosmos_net::ServerPacket;
     use cosmos_planet::{GameWorld, PlanetRegistry, VegetationRegistry};
     use cosmos_script::SCRIPT_ACTION_RANGE;
     use rustc_hash::FxHashMap;
+    use smallvec::smallvec;
 
     use super::{
         DEFAULT_SURVIVAL_VALUE, InGameSession, InteractionProbeResult, InteractionTarget,
@@ -4091,6 +4182,331 @@ mod tests {
             .expect("processor editor should remain open");
         assert!(editor.running);
         assert!(editor.terminal.iter().any(|entry| entry.text == "agri-ok"));
+    }
+
+    #[test]
+    fn python_script_controls_logistics_through_singleplayer_tick() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let ore_material = session.iron_ore_material();
+        let ore_item = session
+            .items
+            .item_for_material(ore_material)
+            .expect("ore material item");
+        let container_pos = offset(processor_pos, 1, 0, 0);
+        let belt_pos = offset(processor_pos, 2, 0, 0);
+        let sorter_pos = offset(processor_pos, 3, 0, 0);
+        session.logistics_blocks.insert(
+            container_pos,
+            LogisticsState {
+                kind: LogisticsKind::Container { capacity: 10 },
+                items: smallvec![ItemStack {
+                    item: ore_item,
+                    count: 5,
+                    durability: None,
+                }],
+                powered: true,
+            },
+        );
+        session.logistics_blocks.insert(
+            belt_pos,
+            LogisticsState {
+                kind: LogisticsKind::Belt {
+                    direction: Direction::PosX,
+                    speed: 1.5,
+                },
+                items: smallvec![],
+                powered: true,
+            },
+        );
+        session.logistics_blocks.insert(
+            sorter_pos,
+            LogisticsState {
+                kind: LogisticsKind::Sorter { filter: None },
+                items: smallvec![],
+                powered: true,
+            },
+        );
+
+        assert!(session.open_processor_editor(processor_pos));
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.editor_buffer = format!(
+            "def tick():\n    items = container.list(1, 0, 0)\n    display.print(str(len(items)))\n    display.print(str(items[0]['material']))\n    display.print(str(items[0]['count']))\n    display.print(f'{{belt.speed(2, 0, 0):.1f}}')\n    display.print(str(container.insert(1, 0, 0, {ore_material}, 2)))\n    display.print(str(container.extract(1, 0, 0, {ore_material}, 3)))\n    sorter.set_filter(3, 0, 0, {ore_material})\n",
+        );
+
+        assert!(session.save_script_editor());
+        assert!(session.start_script_editor());
+        let _ = session.tick_world();
+
+        let terminal = &session
+            .script_editor()
+            .expect("processor editor should remain open")
+            .terminal;
+        assert!(terminal.iter().any(|entry| entry.text == "1"));
+        assert!(
+            terminal
+                .iter()
+                .any(|entry| entry.text == ore_material.to_string())
+        );
+        assert!(terminal.iter().any(|entry| entry.text == "5"));
+        assert!(terminal.iter().any(|entry| entry.text == "1.5"));
+        assert!(terminal.iter().any(|entry| entry.text == "True"));
+        assert!(terminal.iter().any(|entry| entry.text == "3"));
+
+        let container = session
+            .logistics_blocks
+            .get(&container_pos)
+            .expect("container logistics state");
+        assert_eq!(
+            container.container_material_items(&session.items),
+            Some(vec![(ore_material, 4)])
+        );
+        let sorter = session
+            .logistics_blocks
+            .get(&sorter_pos)
+            .expect("sorter logistics state");
+        assert!(matches!(
+            sorter.kind,
+            LogisticsKind::Sorter {
+                filter: Some(filter)
+            } if filter == ore_material
+        ));
+    }
+
+    #[test]
+    fn wasm_script_controls_logistics_through_singleplayer_tick() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let ore_material = session.iron_ore_material();
+        let ore_item = session
+            .items
+            .item_for_material(ore_material)
+            .expect("ore material item");
+        let container_pos = offset(processor_pos, 1, 0, 0);
+        let belt_pos = offset(processor_pos, 2, 0, 0);
+        let sorter_pos = offset(processor_pos, 3, 0, 0);
+        session.logistics_blocks.insert(
+            container_pos,
+            LogisticsState {
+                kind: LogisticsKind::Container { capacity: 10 },
+                items: smallvec![ItemStack {
+                    item: ore_item,
+                    count: 5,
+                    durability: None,
+                }],
+                powered: true,
+            },
+        );
+        session.logistics_blocks.insert(
+            belt_pos,
+            LogisticsState {
+                kind: LogisticsKind::Belt {
+                    direction: Direction::PosX,
+                    speed: 1.5,
+                },
+                items: smallvec![],
+                powered: true,
+            },
+        );
+        session.logistics_blocks.insert(
+            sorter_pos,
+            LogisticsState {
+                kind: LogisticsKind::Sorter { filter: None },
+                items: smallvec![],
+                powered: true,
+            },
+        );
+
+        assert!(session.open_processor_editor(processor_pos));
+        session.set_script_editor_language(ScriptLanguage::Wasm);
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.editor_buffer = format!(
+            concat!(
+                "(module\n",
+                "  (import \"cosmos:processor/container\" \"list\" ",
+                "(func $container_list (param i32 i32 i32 i32)))\n",
+                "  (import \"cosmos:processor/container\" \"insert\" ",
+                "(func $container_insert (param i32 i32 i32 i32 i32) (result i32)))\n",
+                "  (import \"cosmos:processor/container\" \"extract\" ",
+                "(func $container_extract (param i32 i32 i32 i32 i32) (result i32)))\n",
+                "  (import \"cosmos:processor/belt\" \"speed\" ",
+                "(func $belt_speed (param i32 i32 i32) (result f32)))\n",
+                "  (import \"cosmos:processor/sorter\" \"set-filter\" ",
+                "(func $sorter_set_filter (param i32 i32 i32 i32)))\n",
+                "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+                "  (memory (export \"memory\") 1)\n",
+                "  (data (i32.const 0) \"logi-ok\")\n",
+                "  (global $heap (mut i32) (i32.const 32))\n",
+                "  (func (export \"cabi_realloc\") (param i32 i32 i32 i32) (result i32)\n",
+                "    (local $ptr i32)\n",
+                "    global.get $heap\n",
+                "    local.set $ptr\n",
+                "    local.get $ptr\n",
+                "    local.get 3\n",
+                "    i32.add\n",
+                "    global.set $heap\n",
+                "    local.get $ptr)\n",
+                "  (func (export \"cosmos:processor/guest#tick\")\n",
+                "    (local $items_ptr i32)\n",
+                "    (local $items_len i32)\n",
+                "    i32.const 1\n",
+                "    i32.const 0\n",
+                "    i32.const 0\n",
+                "    i32.const 16\n",
+                "    call $container_list\n",
+                "    i32.const 16\n",
+                "    i32.load\n",
+                "    local.set $items_ptr\n",
+                "    i32.const 20\n",
+                "    i32.load\n",
+                "    local.set $items_len\n",
+                "    local.get $items_len\n",
+                "    i32.const 1\n",
+                "    i32.ne\n",
+                "    if\n",
+                "      unreachable\n",
+                "    end\n",
+                "    local.get $items_ptr\n",
+                "    i32.load16_u\n",
+                "    i32.const {ore_material}\n",
+                "    i32.ne\n",
+                "    if\n",
+                  "      unreachable\n",
+                "    end\n",
+                "    local.get $items_ptr\n",
+                "    i32.load16_u offset=2\n",
+                "    i32.const 5\n",
+                "    i32.ne\n",
+                "    if\n",
+                "      unreachable\n",
+                "    end\n",
+                "    i32.const 1\n",
+                "    i32.const 0\n",
+                "    i32.const 0\n",
+                "    i32.const {ore_material}\n",
+                "    i32.const 2\n",
+                "    call $container_insert\n",
+                "    i32.eqz\n",
+                "    if\n",
+                "      unreachable\n",
+                "    end\n",
+                "    i32.const 1\n",
+                "    i32.const 0\n",
+                "    i32.const 0\n",
+                "    i32.const {ore_material}\n",
+                "    i32.const 3\n",
+                "    call $container_extract\n",
+                "    i32.const 3\n",
+                "    i32.ne\n",
+                "    if\n",
+                "      unreachable\n",
+                "    end\n",
+                "    i32.const 2\n",
+                "    i32.const 0\n",
+                "    i32.const 0\n",
+                "    call $belt_speed\n",
+                "    f32.const 1.5\n",
+                "    f32.ne\n",
+                "    if\n",
+                "      unreachable\n",
+                "    end\n",
+                "    i32.const 3\n",
+                "    i32.const 0\n",
+                "    i32.const 0\n",
+                "    i32.const {ore_material}\n",
+                "    call $sorter_set_filter\n",
+                "    i32.const 0\n",
+                "    i32.const 7\n",
+                "    call $display_print)\n",
+                ")\n",
+            ),
+            ore_material = ore_material,
+        );
+
+        assert!(session.save_script_editor());
+        assert!(session.start_script_editor());
+        let _ = session.tick_world();
+
+        let editor = session
+            .script_editor()
+            .expect("processor editor should remain open");
+        assert!(editor.running);
+        let terminal_entries = editor
+            .terminal
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            terminal_entries.iter().any(|entry| *entry == "logi-ok"),
+            "terminal entries: {terminal_entries:?}"
+        );
+
+        let container = session
+            .logistics_blocks
+            .get(&container_pos)
+            .expect("container logistics state");
+        assert_eq!(
+            container.container_material_items(&session.items),
+            Some(vec![(ore_material, 4)])
+        );
+        let sorter = session
+            .logistics_blocks
+            .get(&sorter_pos)
+            .expect("sorter logistics state");
+        assert!(matches!(
+            sorter.kind,
+            LogisticsKind::Sorter {
+                filter: Some(filter)
+            } if filter == ore_material
+        ));
     }
 
     #[test]

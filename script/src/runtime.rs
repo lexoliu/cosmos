@@ -128,6 +128,20 @@ pub enum ScriptEffect {
         offset: CellOffset,
         recipe_name: String,
     },
+    ContainerInsert {
+        offset: CellOffset,
+        material: MaterialId,
+        count: u16,
+    },
+    ContainerExtract {
+        offset: CellOffset,
+        material: MaterialId,
+        count: u16,
+    },
+    SorterSetFilter {
+        offset: CellOffset,
+        material: MaterialId,
+    },
     SignalWrite {
         offset: CellOffset,
         value: SignalStrength,
@@ -150,6 +164,12 @@ pub struct CreatureSensorSample {
     pub hostile: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContainerItemSample {
+    pub material: MaterialId,
+    pub count: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScriptTickContext {
     pub tick: u64,
@@ -158,6 +178,9 @@ pub struct ScriptTickContext {
     pub soil_nutrient: FxHashMap<CellOffset, f32>,
     pub crop_stage: FxHashMap<CellOffset, u8>,
     pub crop_harvestable: FxHashMap<CellOffset, bool>,
+    pub container_items: FxHashMap<CellOffset, Vec<ContainerItemSample>>,
+    pub container_capacities: FxHashMap<CellOffset, u16>,
+    pub belt_speeds: FxHashMap<CellOffset, f32>,
     pub processor_temperature_kelvin: i32,
     pub creature_samples: Vec<CreatureSensorSample>,
     pub sensed_voxels: FxHashMap<CellOffset, MaterialId>,
@@ -200,6 +223,9 @@ struct HostBridgeState {
     soil_nutrient: FxHashMap<CellOffset, f32>,
     crop_stage: FxHashMap<CellOffset, u8>,
     crop_harvestable: FxHashMap<CellOffset, bool>,
+    container_items: FxHashMap<CellOffset, Vec<ContainerItemSample>>,
+    container_capacities: FxHashMap<CellOffset, u16>,
+    belt_speeds: FxHashMap<CellOffset, f32>,
     processor_temperature_kelvin: i32,
     creature_samples: Vec<CreatureSensorSample>,
     sensed_voxels: FxHashMap<CellOffset, MaterialId>,
@@ -225,6 +251,9 @@ impl HostBridgeState {
             soil_nutrient: FxHashMap::default(),
             crop_stage: FxHashMap::default(),
             crop_harvestable: FxHashMap::default(),
+            container_items: FxHashMap::default(),
+            container_capacities: FxHashMap::default(),
+            belt_speeds: FxHashMap::default(),
             processor_temperature_kelvin: 293,
             creature_samples: Vec::new(),
             sensed_voxels: FxHashMap::default(),
@@ -246,6 +275,9 @@ impl HostBridgeState {
         self.soil_nutrient = context.soil_nutrient.clone();
         self.crop_stage = context.crop_stage.clone();
         self.crop_harvestable = context.crop_harvestable.clone();
+        self.container_items = context.container_items.clone();
+        self.container_capacities = context.container_capacities.clone();
+        self.belt_speeds = context.belt_speeds.clone();
         self.processor_temperature_kelvin = context.processor_temperature_kelvin;
         self.creature_samples = context.creature_samples.clone();
         self.sensed_voxels = context.sensed_voxels.clone();
@@ -344,6 +376,100 @@ impl HostBridgeState {
             .get(&offset)
             .copied()
             .ok_or_else(|| anyhow!("agri.crop_harvestable missing sampled offset {offset:?}"))
+    }
+
+    fn container_list(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<Vec<ContainerItemSample>> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "container.list")?;
+        self.container_items
+            .get(&offset)
+            .cloned()
+            .ok_or_else(|| anyhow!("container.list missing sampled offset {offset:?}"))
+    }
+
+    fn container_insert(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        dz: i32,
+        material: i32,
+        count: i32,
+    ) -> anyhow::Result<bool> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_ACTION_RANGE, "container.insert")?;
+        let material = validated_material_id(material, "container.insert")?;
+        let count = validated_stack_count(count, "container.insert")?;
+        let capacity = self
+            .container_capacities
+            .get(&offset)
+            .copied()
+            .ok_or_else(|| anyhow!("container.insert missing sampled offset {offset:?}"))?;
+        let items = self
+            .container_items
+            .get_mut(&offset)
+            .ok_or_else(|| anyhow!("container.insert missing sampled offset {offset:?}"))?;
+        let occupied = items.iter().map(|item| u32::from(item.count)).sum::<u32>();
+        if occupied + u32::from(count) > u32::from(capacity) {
+            return Ok(false);
+        }
+        if let Some(existing) = items.iter_mut().find(|item| item.material == material) {
+            existing.count = existing.count.saturating_add(count);
+        } else {
+            items.push(ContainerItemSample { material, count });
+        }
+        self.effects.push(ScriptEffect::ContainerInsert {
+            offset,
+            material,
+            count,
+        });
+        Ok(true)
+    }
+
+    fn container_extract(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        dz: i32,
+        material: i32,
+        count: i32,
+    ) -> anyhow::Result<i32> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_ACTION_RANGE, "container.extract")?;
+        let material = validated_material_id(material, "container.extract")?;
+        let count = validated_stack_count(count, "container.extract")?;
+        let items = self
+            .container_items
+            .get_mut(&offset)
+            .ok_or_else(|| anyhow!("container.extract missing sampled offset {offset:?}"))?;
+        let Some(index) = items.iter().position(|item| item.material == material) else {
+            return Ok(0);
+        };
+        let extracted = items[index].count.min(count);
+        items[index].count -= extracted;
+        if items[index].count == 0 {
+            items.remove(index);
+        }
+        if extracted > 0 {
+            self.effects.push(ScriptEffect::ContainerExtract {
+                offset,
+                material,
+                count: extracted,
+            });
+        }
+        Ok(i32::from(extracted))
+    }
+
+    fn belt_speed(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<f32> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "belt.speed")?;
+        self.belt_speeds
+            .get(&offset)
+            .copied()
+            .ok_or_else(|| anyhow!("belt.speed missing sampled offset {offset:?}"))
+    }
+
+    fn sorter_set_filter(&mut self, dx: i32, dy: i32, dz: i32, material: i32) -> anyhow::Result<()> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_ACTION_RANGE, "sorter.set_filter")?;
+        let material = validated_material_id(material, "sorter.set_filter")?;
+        self.effects
+            .push(ScriptEffect::SorterSetFilter { offset, material });
+        Ok(())
     }
 
     fn sensor_creature_type(&self, id: i64) -> anyhow::Result<String> {
@@ -660,6 +786,92 @@ impl processor_component::cosmos::processor::agriculture::Host for WasmStoreData
     fn crop_harvestable(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<bool> {
         self.host
             .agriculture_crop_harvestable(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+}
+
+impl processor_component::cosmos::processor::container::Host for WasmStoreData {
+    fn list(
+        &mut self,
+        dx: i16,
+        dy: i16,
+        dz: i16,
+    ) -> wasmtime::Result<Vec<processor_component::cosmos::processor::container::Entry>> {
+        self.host
+            .container_list(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map(|items| {
+                items
+                    .into_iter()
+                    .map(
+                        |item| processor_component::cosmos::processor::container::Entry {
+                            material: item.material,
+                            count: item.count,
+                        },
+                    )
+                    .collect()
+            })
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn insert(
+        &mut self,
+        dx: i16,
+        dy: i16,
+        dz: i16,
+        material: u16,
+        count: u16,
+    ) -> wasmtime::Result<bool> {
+        self.host
+            .container_insert(
+                i32::from(dx),
+                i32::from(dy),
+                i32::from(dz),
+                i32::from(material),
+                i32::from(count),
+            )
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
+    fn extract(
+        &mut self,
+        dx: i16,
+        dy: i16,
+        dz: i16,
+        material: u16,
+        count: u16,
+    ) -> wasmtime::Result<u16> {
+        u16::try_from(
+            self.host
+                .container_extract(
+                    i32::from(dx),
+                    i32::from(dy),
+                    i32::from(dz),
+                    i32::from(material),
+                    i32::from(count),
+                )
+                .map_err(|error| wasmtime::Error::msg(error.to_string()))?,
+        )
+        .map_err(|_| wasmtime::Error::msg("container.extract returned value outside u16 range"))
+    }
+}
+
+impl processor_component::cosmos::processor::belt::Host for WasmStoreData {
+    fn speed(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<f32> {
+        self.host
+            .belt_speed(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+}
+
+impl processor_component::cosmos::processor::sorter::Host for WasmStoreData {
+    fn set_filter(&mut self, dx: i16, dy: i16, dz: i16, material: u16) -> wasmtime::Result<()> {
+        self.host
+            .sorter_set_filter(
+                i32::from(dx),
+                i32::from(dy),
+                i32::from(dz),
+                i32::from(material),
+            )
             .map_err(|error| wasmtime::Error::msg(error.to_string()))
     }
 }
@@ -1577,6 +1789,110 @@ fn install_python_host_api(
     install_python_module(
         vm,
         scope,
+        "container",
+        [
+            (
+                "list",
+                vm.new_function("list", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<PyObjectRef> {
+                        let items = host
+                            .borrow()
+                            .container_list(dx, dy, dz)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))?;
+                        let python_items = items
+                            .iter()
+                            .map(|item| python_container_item_sample(vm, item))
+                            .collect::<rustpython_vm::PyResult<Vec<_>>>()?;
+                        Ok(vm.ctx.new_list(python_items).into())
+                    }
+                })
+                .into(),
+            ),
+            (
+                "insert",
+                vm.new_function("insert", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          material: i32,
+                          count: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<bool> {
+                        host.borrow_mut()
+                            .container_insert(dx, dy, dz, material, count)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "extract",
+                vm.new_function("extract", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          material: i32,
+                          count: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<i32> {
+                        host.borrow_mut()
+                            .container_extract(dx, dy, dz, material, count)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+        ],
+    )?;
+    install_python_module(
+        vm,
+        scope,
+        "belt",
+        [(
+            "speed",
+            vm.new_function("speed", {
+                let host = Rc::clone(&host);
+                move |dx: i32, dy: i32, dz: i32, vm: &PythonVm| -> rustpython_vm::PyResult<f32> {
+                    host.borrow()
+                        .belt_speed(dx, dy, dz)
+                        .map_err(|error| vm.new_runtime_error(error.to_string()))
+                }
+            })
+            .into(),
+        )],
+    )?;
+    install_python_module(
+        vm,
+        scope,
+        "sorter",
+        [(
+            "set_filter",
+            vm.new_function("set_filter", {
+                let host = Rc::clone(&host);
+                move |dx: i32,
+                      dy: i32,
+                      dz: i32,
+                      material: i32,
+                      vm: &PythonVm|
+                      -> rustpython_vm::PyResult<()> {
+                    host.borrow_mut()
+                        .sorter_set_filter(dx, dy, dz, material)
+                        .map_err(|error| vm.new_runtime_error(error.to_string()))
+                }
+            })
+            .into(),
+        )],
+    )?;
+    install_python_module(
+        vm,
+        scope,
         "builder",
         [
             (
@@ -1892,6 +2208,16 @@ fn python_creature_sample(
     Ok(dict.into())
 }
 
+fn python_container_item_sample(
+    vm: &PythonVm,
+    item: &ContainerItemSample,
+) -> rustpython_vm::PyResult<PyObjectRef> {
+    let dict = vm.ctx.new_dict();
+    dict.set_item("material", vm.ctx.new_int(item.material).into(), vm)?;
+    dict.set_item("count", vm.ctx.new_int(item.count).into(), vm)?;
+    Ok(dict.into())
+}
+
 fn format_python_exception(vm: &PythonVm, error: &PyBaseExceptionRef) -> String {
     let mut text = String::new();
     vm.write_exception(&mut text, error)
@@ -1947,6 +2273,19 @@ fn validated_signal_strength(value: i32, api_name: &str) -> anyhow::Result<Signa
     Ok(value)
 }
 
+fn validated_material_id(material: i32, api_name: &str) -> anyhow::Result<MaterialId> {
+    u16::try_from(material).with_context(|| format!("{api_name} material must fit within u16"))
+}
+
+fn validated_stack_count(count: i32, api_name: &str) -> anyhow::Result<u16> {
+    let count =
+        u16::try_from(count).with_context(|| format!("{api_name} count must fit within u16"))?;
+    if count == 0 {
+        bail!("{api_name} count must be positive");
+    }
+    Ok(count)
+}
+
 fn squared_distance(a: WorldPos, b: WorldPos) -> i128 {
     let dx = i128::from(a.x) - i128::from(b.x);
     let dy = i128::from(a.y) - i128::from(b.y);
@@ -1987,8 +2326,9 @@ mod tests {
     use crate::compile_wasm_component;
     use crate::quota::{ComputeChip, GlobalScriptBudget, ScriptRuntimeBudget};
     use crate::runtime::{
-        CreatureSensorSample, ProcessorId, ProcessorInstance, SCRIPT_SENSOR_RANGE, ScriptEffect,
-        ScriptRuntime, ScriptTickContext, ScriptTickResult, SignalSampleKey, sensor_distance_ahead,
+        ContainerItemSample, CreatureSensorSample, ProcessorId, ProcessorInstance,
+        SCRIPT_SENSOR_RANGE, ScriptEffect, ScriptRuntime, ScriptTickContext, ScriptTickResult,
+        SignalSampleKey, sensor_distance_ahead,
     };
     use crate::script::{ScriptModule, ScriptSource};
     use crate::validate::ScriptValidator;
@@ -2027,6 +2367,15 @@ mod tests {
             soil_nutrient: FxHashMap::from_iter([(CellOffset::new(5, 0, 0), 0.7)]),
             crop_stage: FxHashMap::from_iter([(CellOffset::new(5, 0, 0), 1)]),
             crop_harvestable: FxHashMap::from_iter([(CellOffset::new(5, 0, 0), true)]),
+            container_items: FxHashMap::from_iter([(
+                CellOffset::new(6, 0, 0),
+                vec![ContainerItemSample {
+                    material: 7,
+                    count: 3,
+                }],
+            )]),
+            container_capacities: FxHashMap::from_iter([(CellOffset::new(6, 0, 0), 10)]),
+            belt_speeds: FxHashMap::from_iter([(CellOffset::new(7, 0, 0), 1.5)]),
             processor_temperature_kelvin: 293,
             creature_samples: vec![CreatureSensorSample {
                 id: 77,
@@ -2676,6 +3025,237 @@ mod tests {
                 ScriptEffect::Print("0.70".to_owned()),
                 ScriptEffect::Print("1".to_owned()),
                 ScriptEffect::Print("True".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn python_runtime_exposes_logistics_capabilities() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 2, y: 1, z: -3 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(59),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    items = container.list(1, 0, 0)\n    display.print(str(len(items)))\n    display.print(str(items[0]['material']))\n    display.print(str(items[0]['count']))\n    display.print(f'{belt.speed(2, 0, 0):.1f}')\n    display.print(str(container.insert(1, 0, 0, 7, 2)))\n    display.print(str(container.extract(1, 0, 0, 7, 3)))\n    sorter.set_filter(3, 0, 0, 8)\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(59)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(59),
+                ScriptTickContext {
+                    container_items: FxHashMap::from_iter([(
+                        CellOffset::new(1, 0, 0),
+                        vec![ContainerItemSample {
+                            material: 7,
+                            count: 5,
+                        }],
+                    )]),
+                    container_capacities: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), 10)]),
+                    belt_speeds: FxHashMap::from_iter([(CellOffset::new(2, 0, 0), 1.5)]),
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "python processor logistics capabilities should succeed: {:?}",
+                results[0]
+            );
+        };
+        assert_eq!(
+            output.effects,
+            vec![
+                ScriptEffect::Print("1".to_owned()),
+                ScriptEffect::Print("7".to_owned()),
+                ScriptEffect::Print("5".to_owned()),
+                ScriptEffect::Print("1.5".to_owned()),
+                ScriptEffect::ContainerInsert {
+                    offset: CellOffset::new(1, 0, 0),
+                    material: 7,
+                    count: 2,
+                },
+                ScriptEffect::Print("True".to_owned()),
+                ScriptEffect::ContainerExtract {
+                    offset: CellOffset::new(1, 0, 0),
+                    material: 7,
+                    count: 3,
+                },
+                ScriptEffect::Print("3".to_owned()),
+                ScriptEffect::SorterSetFilter {
+                    offset: CellOffset::new(3, 0, 0),
+                    material: 8,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn wasm_runtime_exposes_logistics_capabilities() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 2, y: 1, z: -3 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(60),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(pos, ScriptLanguage::Wasm, "container.list"),
+                    script_module_wasm(
+                        pos,
+                        concat!(
+                            "(module\n",
+                            "  (import \"cosmos:processor/container\" \"list\" (func $container_list (param i32 i32 i32 i32)))\n",
+                            "  (import \"cosmos:processor/container\" \"insert\" (func $container_insert (param i32 i32 i32 i32 i32) (result i32)))\n",
+                            "  (import \"cosmos:processor/container\" \"extract\" (func $container_extract (param i32 i32 i32 i32 i32) (result i32)))\n",
+                            "  (import \"cosmos:processor/belt\" \"speed\" (func $belt_speed (param i32 i32 i32) (result f32)))\n",
+                            "  (import \"cosmos:processor/sorter\" \"set-filter\" (func $sorter_set_filter (param i32 i32 i32 i32)))\n",
+                            "  (memory (export \"memory\") 1)\n",
+                            "  (global $heap (mut i32) (i32.const 32))\n",
+                            "  (func (export \"cabi_realloc\") (param i32 i32 i32 i32) (result i32)\n",
+                            "    (local $ptr i32)\n",
+                            "    global.get $heap\n",
+                            "    local.set $ptr\n",
+                            "    local.get $ptr\n",
+                            "    local.get 3\n",
+                            "    i32.add\n",
+                            "    global.set $heap\n",
+                            "    local.get $ptr)\n",
+                            "  (func (export \"cosmos:processor/guest#tick\")\n",
+                            "    (local $items_ptr i32)\n",
+                            "    (local $items_len i32)\n",
+                            "    i32.const 1\n",
+                            "    i32.const 0\n",
+                            "    i32.const 0\n",
+                            "    i32.const 16\n",
+                            "    call $container_list\n",
+                            "    i32.const 16\n",
+                            "    i32.load\n",
+                            "    local.set $items_ptr\n",
+                            "    i32.const 20\n",
+                            "    i32.load\n",
+                            "    local.set $items_len\n",
+                            "    local.get $items_len\n",
+                            "    i32.const 1\n",
+                            "    i32.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    local.get $items_ptr\n",
+                            "    i32.load16_u\n",
+                            "    i32.const 7\n",
+                            "    i32.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    local.get $items_ptr\n",
+                            "    i32.load16_u offset=2\n",
+                            "    i32.const 5\n",
+                            "    i32.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    i32.const 1\n",
+                            "    i32.const 0\n",
+                            "    i32.const 0\n",
+                            "    i32.const 7\n",
+                            "    i32.const 2\n",
+                            "    call $container_insert\n",
+                            "    i32.eqz\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    i32.const 1\n",
+                            "    i32.const 0\n",
+                            "    i32.const 0\n",
+                            "    i32.const 7\n",
+                            "    i32.const 3\n",
+                            "    call $container_extract\n",
+                            "    i32.const 3\n",
+                            "    i32.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    i32.const 2\n",
+                            "    i32.const 0\n",
+                            "    i32.const 0\n",
+                            "    call $belt_speed\n",
+                            "    f32.const 1.5\n",
+                            "    f32.ne\n",
+                            "    if\n",
+                            "      unreachable\n",
+                            "    end\n",
+                            "    i32.const 3\n",
+                            "    i32.const 0\n",
+                            "    i32.const 0\n",
+                            "    i32.const 8\n",
+                            "    call $sorter_set_filter)\n",
+                            ")",
+                        ),
+                    ),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(60)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(60),
+                ScriptTickContext {
+                    container_items: FxHashMap::from_iter([(
+                        CellOffset::new(1, 0, 0),
+                        vec![ContainerItemSample {
+                            material: 7,
+                            count: 5,
+                        }],
+                    )]),
+                    container_capacities: FxHashMap::from_iter([(CellOffset::new(1, 0, 0), 10)]),
+                    belt_speeds: FxHashMap::from_iter([(CellOffset::new(2, 0, 0), 1.5)]),
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!(
+                "wasm processor logistics capabilities should succeed: {:?}",
+                results[0]
+            );
+        };
+        assert_eq!(
+            output.effects,
+            vec![
+                ScriptEffect::ContainerInsert {
+                    offset: CellOffset::new(1, 0, 0),
+                    material: 7,
+                    count: 2,
+                },
+                ScriptEffect::ContainerExtract {
+                    offset: CellOffset::new(1, 0, 0),
+                    material: 7,
+                    count: 3,
+                },
+                ScriptEffect::SorterSetFilter {
+                    offset: CellOffset::new(3, 0, 0),
+                    material: 8,
+                },
             ]
         );
     }

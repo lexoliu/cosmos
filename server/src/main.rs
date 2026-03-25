@@ -21,8 +21,9 @@ use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
 use cosmos_core::voxel::{MaterialId, Voxel};
 use cosmos_industry::{
-    AgricultureConfig, ChunkAgriData, MachineRegistry, MachineState, SignalNetworkState,
-    SignalVoxelState, machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
+    AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState,
+    SignalNetworkState, SignalVoxelState, machine_power_demand_milliwatts,
+    power_satisfaction_milli, step_agriculture,
 };
 use cosmos_net::{
     ChunkDataPacket, ClientPacket, PlayerId, PredictedInput, PredictedState, PredictionHistory,
@@ -38,6 +39,7 @@ use cosmos_script::{
     ScriptRuntime, ScriptSource, ScriptTickContext, ScriptTickResult, ScriptValidator,
     SignalSampleKey, sensor_distance_ahead,
 };
+use cosmos_script::runtime::ContainerItemSample;
 use cosmos_storage::{
     ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerRecord,
     PlayerStatsRecord, ScriptRecord, StorageDatabase, chunk_coord_key, world_pos_key,
@@ -221,6 +223,7 @@ pub struct Server {
     storage: StorageDatabase,
     next_player_id: u64,
     machine_blocks: FxHashMap<WorldPos, ServerMachineState>,
+    logistics_blocks: FxHashMap<WorldPos, LogisticsState>,
     creatures: Vec<ServerCreatureState>,
     next_creature_id: u64,
     robots: Vec<ServerRobotState>,
@@ -274,6 +277,7 @@ impl Server {
             storage,
             next_player_id: 1,
             machine_blocks: FxHashMap::default(),
+            logistics_blocks: FxHashMap::default(),
             creatures: Vec::new(),
             next_creature_id: 1,
             robots: Vec::new(),
@@ -1547,6 +1551,9 @@ impl Server {
         let mut soil_nutrient = FxHashMap::default();
         let mut crop_stage = FxHashMap::default();
         let mut crop_harvestable = FxHashMap::default();
+        let mut container_items = FxHashMap::default();
+        let mut container_capacities = FxHashMap::default();
+        let mut belt_speeds = FxHashMap::default();
         for dz in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
             for dy in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
                 for dx in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
@@ -1598,6 +1605,26 @@ impl Server {
                             crop_harvestable.insert(offset, crop.harvestable);
                         }
                     }
+                    if let Some(logistics) = self.logistics_blocks.get(&absolute) {
+                        if let Some(items) = logistics.container_material_items(&self.items) {
+                            container_items.insert(
+                                offset,
+                                items
+                                    .into_iter()
+                                    .map(|(material, count)| ContainerItemSample { material, count })
+                                    .collect(),
+                            );
+                            container_capacities.insert(
+                                offset,
+                                logistics
+                                    .container_capacity()
+                                    .expect("container items require container capacity"),
+                            );
+                        }
+                        if let Some(speed) = logistics.belt_speed() {
+                            belt_speeds.insert(offset, speed);
+                        }
+                    }
                 }
             }
         }
@@ -1613,6 +1640,9 @@ impl Server {
             soil_nutrient,
             crop_stage,
             crop_harvestable,
+            container_items,
+            container_capacities,
+            belt_speeds,
             processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
             creature_samples,
             sensed_voxels,
@@ -1842,6 +1872,80 @@ impl Server {
                     let recipe_id = u16::try_from(recipe_id)
                         .expect("recipe registry index must fit within u16");
                     machine.state.set_recipe(Some(recipe_id));
+                }
+                ScriptEffect::ContainerInsert {
+                    offset,
+                    material,
+                    count,
+                } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
+                        return Err((
+                            output.pos,
+                            format!("script container insert target {:?} is missing", target),
+                        ));
+                    };
+                    let Some(item) = self.items.item_for_material(material) else {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script container insert material {} has no backing item",
+                                material
+                            ),
+                        ));
+                    };
+                    if !logistics.container_insert(ItemStack {
+                        item,
+                        count,
+                        durability: None,
+                    }) {
+                        return Err((
+                            output.pos,
+                            format!("script container insert target {:?} is full", target),
+                        ));
+                    }
+                }
+                ScriptEffect::ContainerExtract {
+                    offset,
+                    material,
+                    count,
+                } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
+                        return Err((
+                            output.pos,
+                            format!("script container extract target {:?} is missing", target),
+                        ));
+                    };
+                    let Some(item) = self.items.item_for_material(material) else {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script container extract material {} has no backing item",
+                                material
+                            ),
+                        ));
+                    };
+                    let extracted = logistics.container_extract(item, count);
+                    if extracted != count {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script container extract target {:?} expected {} but removed {}",
+                                target, count, extracted
+                            ),
+                        ));
+                    }
+                }
+                ScriptEffect::SorterSetFilter { offset, material } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
+                        return Err((
+                            output.pos,
+                            format!("script sorter set_filter target {:?} is missing", target),
+                        ));
+                    };
+                    logistics.set_sorter_filter(Some(material));
                 }
                 ScriptEffect::SignalWrite {
                     offset,
@@ -2497,16 +2601,19 @@ mod tests {
         write_message_bytes,
     };
     use cosmos_core::coord::{ChunkCoord, WorldPos};
+    use cosmos_core::direction::Direction;
+    use cosmos_core::item::ItemStack;
     use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
     use cosmos_core::voxel::Voxel;
-    use cosmos_industry::{ChunkAgriData, CropState, SoilState};
+    use cosmos_industry::{
+        ChunkAgriData, CropState, LogisticsKind, LogisticsState, SoilState,
+    };
     use cosmos_net::{
         ChunkDataPacket, ChunkSnapshotField, ClientEndpoint, ClientPacket, PacketKind,
         ProtocolError, ScriptId, ServerFrame, ServerPacket, SessionId, StreamChannel,
     };
     use cosmos_script::{ProcessorId, SCRIPT_ACTION_RANGE, compile_wasm_component};
     use rustc_hash::FxHashMap;
-
     fn tick_wasm(body: &str) -> Vec<u8> {
         compile_wasm_component(&format!("(module {body})")).expect("compile test wasm component")
     }
@@ -3100,6 +3207,344 @@ mod tests {
                     if *pos == processor_pos && text == "agri-ok"
             )
         }));
+    }
+
+    #[test]
+    fn python_script_controls_logistics_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(21), ClientPacket::hello(SessionId(21), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x + 2,
+            y: spawn.y - 1,
+            z: spawn.z + 3,
+        };
+        let ore_material = server
+            .materials
+            .id_of("iron_ore")
+            .expect("iron_ore material");
+        let ore_item = server
+            .items
+            .item_for_material(ore_material)
+            .expect("ore material item");
+        let container_pos = WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let belt_pos = WorldPos {
+            x: processor_pos.x + 2,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let sorter_pos = WorldPos {
+            x: processor_pos.x + 3,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        server.logistics_blocks.insert(
+            container_pos,
+            LogisticsState {
+                kind: LogisticsKind::Container { capacity: 10 },
+                items: std::iter::once(ItemStack {
+                    item: ore_item,
+                    count: 5,
+                    durability: None,
+                })
+                .collect(),
+                powered: true,
+            },
+        );
+        server.logistics_blocks.insert(
+            belt_pos,
+            LogisticsState {
+                kind: LogisticsKind::Belt {
+                    direction: Direction::PosX,
+                    speed: 1.5,
+                },
+                items: std::iter::empty().collect(),
+                powered: true,
+            },
+        );
+        server.logistics_blocks.insert(
+            sorter_pos,
+            LogisticsState {
+                kind: LogisticsKind::Sorter { filter: None },
+                items: std::iter::empty().collect(),
+                powered: true,
+            },
+        );
+        let source = format!(
+            "def tick():\n    items = container.list(1, 0, 0)\n    display.print(str(len(items)))\n    display.print(str(items[0]['material']))\n    display.print(str(items[0]['count']))\n    display.print(f'{{belt.speed(2, 0, 0):.1f}}')\n    display.print(str(container.insert(1, 0, 0, {ore_material}, 2)))\n    display.print(str(container.extract(1, 0, 0, {ore_material}, 3)))\n    sorter.set_filter(3, 0, 0, {ore_material})\n",
+        );
+        let _ = server.handle_client_packet(
+            SessionId(21),
+            ClientPacket::ScriptSave {
+                id: ScriptId(58),
+                pos: processor_pos,
+                editor_buffer: source.clone(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source,
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(21),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        let expected_outputs = [
+            "1".to_owned(),
+            ore_material.to_string(),
+            "5".to_owned(),
+            "1.5".to_owned(),
+            "True".to_owned(),
+            "3".to_owned(),
+        ];
+        for expected in expected_outputs {
+            assert!(tick_packets.iter().any(|packet| {
+                matches!(
+                    &packet.packet,
+                    ServerPacket::ScriptOutput { pos, text }
+                        if *pos == processor_pos && text == &expected
+                )
+            }));
+        }
+
+        let container = server
+            .logistics_blocks
+            .get(&container_pos)
+            .expect("container logistics state");
+        assert_eq!(
+            container.container_material_items(&server.items),
+            Some(vec![(ore_material, 4)])
+        );
+        let sorter = server
+            .logistics_blocks
+            .get(&sorter_pos)
+            .expect("sorter logistics state");
+        assert!(matches!(
+            sorter.kind,
+            LogisticsKind::Sorter {
+                filter: Some(filter)
+            } if filter == ore_material
+        ));
+    }
+
+    #[test]
+    fn wasm_script_controls_logistics_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(22), ClientPacket::hello(SessionId(22), 1));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x + 2,
+            y: spawn.y - 1,
+            z: spawn.z + 3,
+        };
+        let ore_material = server
+            .materials
+            .id_of("iron_ore")
+            .expect("iron_ore material");
+        let ore_item = server
+            .items
+            .item_for_material(ore_material)
+            .expect("ore material item");
+        let container_pos = WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let belt_pos = WorldPos {
+            x: processor_pos.x + 2,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let sorter_pos = WorldPos {
+            x: processor_pos.x + 3,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        server.logistics_blocks.insert(
+            container_pos,
+            LogisticsState {
+                kind: LogisticsKind::Container { capacity: 10 },
+                items: std::iter::once(ItemStack {
+                    item: ore_item,
+                    count: 5,
+                    durability: None,
+                })
+                .collect(),
+                powered: true,
+            },
+        );
+        server.logistics_blocks.insert(
+            belt_pos,
+            LogisticsState {
+                kind: LogisticsKind::Belt {
+                    direction: Direction::PosX,
+                    speed: 1.5,
+                },
+                items: std::iter::empty().collect(),
+                powered: true,
+            },
+        );
+        server.logistics_blocks.insert(
+            sorter_pos,
+            LogisticsState {
+                kind: LogisticsKind::Sorter { filter: None },
+                items: std::iter::empty().collect(),
+                powered: true,
+            },
+        );
+        let module_body = format!(
+            concat!(
+                "(import \"cosmos:processor/container\" \"list\" ",
+                "(func $container_list (param i32 i32 i32 i32)))\n",
+                "(import \"cosmos:processor/container\" \"insert\" ",
+                "(func $container_insert (param i32 i32 i32 i32 i32) (result i32)))\n",
+                "(import \"cosmos:processor/container\" \"extract\" ",
+                "(func $container_extract (param i32 i32 i32 i32 i32) (result i32)))\n",
+                "(import \"cosmos:processor/belt\" \"speed\" ",
+                "(func $belt_speed (param i32 i32 i32) (result f32)))\n",
+                "(import \"cosmos:processor/sorter\" \"set-filter\" ",
+                "(func $sorter_set_filter (param i32 i32 i32 i32)))\n",
+                "(import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+                "(memory (export \"memory\") 1)\n",
+                "(data (i32.const 0) \"logi-ok\")\n",
+                "(global $heap (mut i32) (i32.const 32))\n",
+                "(func (export \"cabi_realloc\") (param i32 i32 i32 i32) (result i32)\n",
+                "  (local $ptr i32)\n",
+                "  global.get $heap\n",
+                "  local.set $ptr\n",
+                "  local.get $ptr\n",
+                "  local.get 3\n",
+                "  i32.add\n",
+                "  global.set $heap\n",
+                "  local.get $ptr)\n",
+                "(func (export \"cosmos:processor/guest#tick\")\n",
+                "  (local $items_ptr i32)\n",
+                "  (local $items_len i32)\n",
+                "  i32.const 1\n",
+                "  i32.const 0\n",
+                "  i32.const 0\n",
+                "  i32.const 16\n",
+                "  call $container_list\n",
+                "  i32.const 16\n",
+                "  i32.load\n",
+                "  local.set $items_ptr\n",
+                "  i32.const 20\n",
+                "  i32.load\n",
+                "  local.set $items_len\n",
+                "  local.get $items_len\n",
+                "  i32.const 1\n",
+                "  i32.ne\n",
+                "  if\n",
+                "    unreachable\n",
+                "  end\n",
+                "  local.get $items_ptr\n",
+                "  i32.load16_u\n",
+                "  i32.const {ore_material}\n",
+                "  i32.ne\n",
+                "  if\n",
+                "    unreachable\n",
+                "  end\n",
+                "  local.get $items_ptr\n",
+                "  i32.load16_u offset=2\n",
+                "  i32.const 5\n",
+                "  i32.ne\n",
+                "  if\n",
+                "    unreachable\n",
+                "  end\n",
+                "  i32.const 1\n",
+                "  i32.const 0\n",
+                "  i32.const 0\n",
+                "  i32.const {ore_material}\n",
+                "  i32.const 2\n",
+                "  call $container_insert\n",
+                "  i32.eqz\n",
+                "  if\n",
+                "    unreachable\n",
+                "  end\n",
+                "  i32.const 1\n",
+                "  i32.const 0\n",
+                "  i32.const 0\n",
+                "  i32.const {ore_material}\n",
+                "  i32.const 3\n",
+                "  call $container_extract\n",
+                "  i32.const 3\n",
+                "  i32.ne\n",
+                "  if\n",
+                "    unreachable\n",
+                "  end\n",
+                "  i32.const 2\n",
+                "  i32.const 0\n",
+                "  i32.const 0\n",
+                "  call $belt_speed\n",
+                "  f32.const 1.5\n",
+                "  f32.ne\n",
+                "  if\n",
+                "    unreachable\n",
+                "  end\n",
+                "  i32.const 3\n",
+                "  i32.const 0\n",
+                "  i32.const 0\n",
+                "  i32.const {ore_material}\n",
+                "  call $sorter_set_filter\n",
+                "  i32.const 0\n",
+                "  i32.const 7\n",
+                "  call $display_print)\n",
+            ),
+            ore_material = ore_material,
+        );
+        let _ = server.handle_client_packet(
+            SessionId(22),
+            ClientPacket::ScriptSave {
+                id: ScriptId(59),
+                pos: processor_pos,
+                editor_buffer: "logistics wasm".into(),
+                program: ScriptProgram::Wasm(WasmComponent {
+                    component_bytes: tick_wasm(&module_body),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(22),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
+        assert!(
+            tick_packets.iter().any(|packet| {
+                matches!(
+                    &packet.packet,
+                    ServerPacket::ScriptOutput { pos, text }
+                        if *pos == processor_pos && text == "logi-ok"
+                )
+            }),
+            "tick packets: {tick_packets:?}"
+        );
+
+        let container = server
+            .logistics_blocks
+            .get(&container_pos)
+            .expect("container logistics state");
+        assert_eq!(
+            container.container_material_items(&server.items),
+            Some(vec![(ore_material, 4)])
+        );
+        let sorter = server
+            .logistics_blocks
+            .get(&sorter_pos)
+            .expect("sorter logistics state");
+        assert!(matches!(
+            sorter.kind,
+            LogisticsKind::Sorter {
+                filter: Some(filter)
+            } if filter == ore_material
+        ));
     }
 
     #[test]

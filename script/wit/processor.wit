@@ -29,6 +29,25 @@ interface agriculture {
     crop-harvestable: func(dx: s16, dy: s16, dz: s16) -> bool;
 }
 
+interface container {
+    record entry {
+        material: u16,
+        count: u16,
+    }
+
+    %list: func(dx: s16, dy: s16, dz: s16) -> list<entry>;
+    insert: func(dx: s16, dy: s16, dz: s16, material: u16, count: u16) -> bool;
+    extract: func(dx: s16, dy: s16, dz: s16, material: u16, count: u16) -> u16;
+}
+
+interface belt {
+    speed: func(dx: s16, dy: s16, dz: s16) -> f32;
+}
+
+interface sorter {
+    set-filter: func(dx: s16, dy: s16, dz: s16, material: u16);
+}
+
 interface builder {
     place: func(dx: s16, dy: s16, dz: s16, material: u16);
     remove: func(dx: s16, dy: s16, dz: s16);
@@ -74,6 +93,9 @@ world processor {
     import system;
     import sensor;
     import agriculture;
+    import container;
+    import belt;
+    import sorter;
     import builder;
     import robot;
     import weapon;

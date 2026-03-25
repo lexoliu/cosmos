@@ -339,7 +339,7 @@ fn signal_probe_hud_surfaces_target_machine_diagnostics() {
         diagnostics
             .lines
             .iter()
-            .any(|line| line.contains("Machine: Working | Progress 0% | Power 100%"))
+            .any(|line| line.contains("Machine: Working | Progress 0% | Power 100% (0 / 0 mW)"))
     );
 }
 

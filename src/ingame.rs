@@ -294,6 +294,8 @@ pub struct TargetMachineDiagnosticsSnapshot {
     pub recipe_name: String,
     pub progress_percent: u8,
     pub power_percent: u8,
+    pub power_supply_milliwatts: u32,
+    pub power_demand_milliwatts: u32,
     pub temperature_kelvin: u16,
 }
 
@@ -636,22 +638,29 @@ impl InGameSession {
                 channel: signal.channel,
                 strength: signal.strength,
             });
-        let machine =
-            self.machine_blocks
-                .get(&target.hit)
-                .map(|machine| TargetMachineDiagnosticsSnapshot {
-                    status: machine.state.status(),
-                    recipe_name: machine
-                        .state
-                        .recipe_name(&self.recipes)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    progress_percent: (machine.state.progress_fraction(&self.recipes) * 100.0)
-                        .round()
-                        .clamp(0.0, 100.0) as u8,
-                    power_percent: (power_satisfaction_milli(machine.state.powered) / 10) as u8,
-                    temperature_kelvin: machine.state.temperature,
-                });
+        let machine = self.machine_blocks.get(&target.hit).map(|machine| {
+            let power_demand_milliwatts = u32::try_from(machine_power_demand_milliwatts(
+                self.machines.get_by_material(machine.actor.material),
+            ))
+            .expect("machine power demand must be non-negative");
+            let power_percent = (power_satisfaction_milli(machine.state.powered) / 10) as u8;
+            let power_supply_milliwatts = power_demand_milliwatts * u32::from(power_percent) / 100;
+            TargetMachineDiagnosticsSnapshot {
+                status: machine.state.status(),
+                recipe_name: machine
+                    .state
+                    .recipe_name(&self.recipes)
+                    .unwrap_or_default()
+                    .to_owned(),
+                progress_percent: (machine.state.progress_fraction(&self.recipes) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8,
+                power_percent,
+                power_supply_milliwatts,
+                power_demand_milliwatts,
+                temperature_kelvin: machine.state.temperature,
+            }
+        });
         let logistics = self.logistics_blocks.get(&target.hit).map(|logistics| {
             TargetLogisticsDiagnosticsSnapshot {
                 kind_name: match &logistics.kind {
@@ -4336,29 +4345,25 @@ mod tests {
             .expect("signal probe slot");
         session.quickbar[8] = probe_slot;
         session.select_slot(8);
-        let furnace_material = session
-            .materials
-            .id_of("furnace")
-            .expect("furnace material");
+        let pump_material = session.materials.id_of("pump").expect("pump material");
         let machine_pos = offset(session.player_position(), 0, 2, 0);
         let _ = session.world_mut().set_voxel_lazy(
             machine_pos,
             cosmos_core::voxel::Voxel {
-                material: furnace_material,
+                material: pump_material,
                 temperature: 293,
                 ..cosmos_core::voxel::Voxel::VACUUM
             },
         );
-        session.machine_blocks.insert(
-            machine_pos,
-            session.default_machine_state(machine_pos, furnace_material),
-        );
+        let mut machine = session.default_machine_state(machine_pos, pump_material);
+        machine.state.powered = true;
+        session.machine_blocks.insert(machine_pos, machine);
         session.apply_probe(InteractionProbeResult {
             hit: Some(InteractionTarget {
                 hit: machine_pos,
                 place: offset(machine_pos, 0, 1, 0),
                 face: Direction::PosY,
-                material: furnace_material,
+                material: pump_material,
             }),
         });
 
@@ -4369,6 +4374,8 @@ mod tests {
         assert_eq!(machine.status, MachineStatus::Working);
         assert_eq!(machine.progress_percent, 0);
         assert_eq!(machine.power_percent, 100);
+        assert_eq!(machine.power_supply_milliwatts, 12_000);
+        assert_eq!(machine.power_demand_milliwatts, 12_000);
     }
 
     #[test]

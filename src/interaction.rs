@@ -774,13 +774,15 @@ impl TargetDiagnosticsViewModel {
         }
         if let Some(machine) = snapshot.machine {
             lines.push(format!(
-                "{}: {} | {} {}% | {} {}%",
+                "{}: {} | {} {}% | {} {}% ({} / {} mW)",
                 strings.probe_machine,
                 machine_status_label(machine.status, strings),
                 strings.machine_progress,
                 machine.progress_percent,
                 strings.machine_power,
                 machine.power_percent,
+                machine.power_supply_milliwatts,
+                machine.power_demand_milliwatts,
             ));
             lines.push(format!(
                 "{}: {} | {}: {}K",

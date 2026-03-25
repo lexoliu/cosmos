@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,12 +11,18 @@ use cosmos_storage::{
 };
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::FormatItem, macros::format_description};
+use zip::ZipArchive;
+use zip::ZipWriter;
+use zip::write::FileOptions;
 
 use crate::game_mode::GameMode;
 use crate::ingame::InGameSession;
 pub const LOCAL_PLAYER_ID: u64 = 1;
 pub const CHAT_HISTORY_LIMIT: usize = 100_000;
 pub const DEFAULT_SAVE_NAME: &str = "singleplayer";
+const WORLD_DATABASE_FILE_NAME: &str = "world.redb";
+const SAVE_META_FILE_NAME: &str = "meta.toml";
+const SAVE_THUMBNAIL_FILE_NAME: &str = "thumbnail.jpg";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveMeta {
@@ -58,12 +66,17 @@ pub fn default_singleplayer_save_dir() -> PathBuf {
 
 #[must_use]
 pub fn world_database_path(save_dir: &Path) -> PathBuf {
-    save_dir.join("world.redb")
+    save_dir.join(WORLD_DATABASE_FILE_NAME)
 }
 
 #[must_use]
 pub fn save_meta_path(save_dir: &Path) -> PathBuf {
-    save_dir.join("meta.toml")
+    save_dir.join(SAVE_META_FILE_NAME)
+}
+
+#[must_use]
+pub fn save_thumbnail_path(save_dir: &Path) -> PathBuf {
+    save_dir.join(SAVE_THUMBNAIL_FILE_NAME)
 }
 
 #[must_use]
@@ -189,6 +202,72 @@ pub fn format_play_time(seconds: u64) -> String {
     } else {
         format!("{remaining_seconds}s")
     }
+}
+
+#[must_use]
+pub fn archive_file_name(name: &str) -> String {
+    format!("{}.zip", sanitize_save_name(name))
+}
+
+#[must_use]
+pub fn normalize_archive_path(mut path: PathBuf) -> PathBuf {
+    if path.extension().and_then(std::ffi::OsStr::to_str) != Some("zip") {
+        path.set_extension("zip");
+    }
+    path
+}
+
+pub fn export_save_slot(save_dir: &Path, archive_path: &Path) -> anyhow::Result<()> {
+    let Some(_meta) = load_save_meta(save_dir)? else {
+        anyhow::bail!("save slot {} is missing metadata", save_dir.display());
+    };
+    let world_path = world_database_path(save_dir);
+    assert!(
+        world_path.exists(),
+        "save slot {} is missing world database",
+        save_dir.display()
+    );
+    if let Some(parent) = archive_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create archive parent directory {}", parent.display()))?;
+    }
+    let file = File::create(archive_path)
+        .with_context(|| format!("create save archive {}", archive_path.display()))?;
+    let mut archive = ZipWriter::new(file);
+    let options = FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    write_archive_entry(
+        &mut archive,
+        SAVE_META_FILE_NAME,
+        &std::fs::read(save_meta_path(save_dir))
+            .with_context(|| format!("read save metadata {}", save_dir.display()))?,
+        options,
+    )?;
+    write_archive_entry(
+        &mut archive,
+        WORLD_DATABASE_FILE_NAME,
+        &std::fs::read(&world_path)
+            .with_context(|| format!("read save database {}", world_path.display()))?,
+        options,
+    )?;
+    let thumbnail_path = save_thumbnail_path(save_dir);
+    if thumbnail_path.exists() {
+        write_archive_entry(
+            &mut archive,
+            SAVE_THUMBNAIL_FILE_NAME,
+            &std::fs::read(&thumbnail_path)
+                .with_context(|| format!("read save thumbnail {}", thumbnail_path.display()))?,
+            options,
+        )?;
+    }
+    archive.finish().context("finish save archive")?;
+    Ok(())
+}
+
+pub fn import_save_slot(archive_path: &Path) -> anyhow::Result<PathBuf> {
+    let root = save_root_dir();
+    std::fs::create_dir_all(&root)
+        .with_context(|| format!("create save root directory {}", root.display()))?;
+    import_save_slot_into(&root, archive_path)
 }
 
 pub fn save_singleplayer_session(
@@ -336,6 +415,85 @@ pub fn save_save_meta(save_dir: &Path, meta: &SaveMeta) -> anyhow::Result<()> {
     std::fs::write(&path, source).with_context(|| format!("write save metadata {}", path.display()))
 }
 
+fn write_archive_entry(
+    archive: &mut ZipWriter<File>,
+    file_name: &str,
+    bytes: &[u8],
+    options: FileOptions,
+) -> anyhow::Result<()> {
+    archive
+        .start_file(file_name, options)
+        .with_context(|| format!("start archive entry {file_name}"))?;
+    archive
+        .write_all(bytes)
+        .with_context(|| format!("write archive entry {file_name}"))
+}
+
+fn import_save_slot_into(root: &Path, archive_path: &Path) -> anyhow::Result<PathBuf> {
+    let file = File::open(archive_path)
+        .with_context(|| format!("open save archive {}", archive_path.display()))?;
+    let mut archive =
+        ZipArchive::new(file).with_context(|| format!("parse {}", archive_path.display()))?;
+    let mut world_bytes = None;
+    let mut meta: Option<SaveMeta> = None;
+    let mut thumbnail_bytes = None;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .with_context(|| format!("read archive entry {index}"))?;
+        assert!(
+            !entry.is_dir(),
+            "save archive {} contains directory entry {}",
+            archive_path.display(),
+            entry.name()
+        );
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)
+            .with_context(|| format!("read archive entry {}", entry.name()))?;
+        match entry.name() {
+            SAVE_META_FILE_NAME => {
+                assert!(meta.is_none(), "save archive contains duplicate metadata");
+                meta = Some(
+                    toml::from_str(
+                        std::str::from_utf8(&bytes)
+                            .with_context(|| format!("decode archive metadata {}", entry.name()))?,
+                    )
+                    .with_context(|| format!("parse archive metadata {}", entry.name()))?,
+                );
+            }
+            WORLD_DATABASE_FILE_NAME => {
+                assert!(
+                    world_bytes.is_none(),
+                    "save archive contains duplicate world database"
+                );
+                world_bytes = Some(bytes);
+            }
+            SAVE_THUMBNAIL_FILE_NAME => {
+                assert!(
+                    thumbnail_bytes.is_none(),
+                    "save archive contains duplicate thumbnail"
+                );
+                thumbnail_bytes = Some(bytes);
+            }
+            name => panic!("save archive contains unsupported entry {name}"),
+        }
+    }
+    let meta = meta.unwrap_or_else(|| panic!("save archive is missing metadata"));
+    let world_bytes = world_bytes.unwrap_or_else(|| panic!("save archive is missing world data"));
+    let directory_name = allocate_directory_name(root, &meta.name);
+    let save_dir = root.join(directory_name);
+    std::fs::create_dir_all(&save_dir)
+        .with_context(|| format!("create imported save directory {}", save_dir.display()))?;
+    save_save_meta(&save_dir, &meta)?;
+    std::fs::write(world_database_path(&save_dir), world_bytes)
+        .with_context(|| format!("write imported save database {}", save_dir.display()))?;
+    if let Some(thumbnail_bytes) = thumbnail_bytes {
+        std::fs::write(save_thumbnail_path(&save_dir), thumbnail_bytes)
+            .with_context(|| format!("write imported save thumbnail {}", save_dir.display()))?;
+    }
+    Ok(save_dir)
+}
+
 fn snapshot_chat_records(session: &InGameSession) -> Vec<ChatRecord> {
     session
         .chat()
@@ -401,11 +559,16 @@ fn sanitize_save_name(requested_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use cosmos_script::compile_wasm_component;
+    use std::fs::File;
+    use std::io::Write;
+    use zip::ZipWriter;
+    use zip::write::FileOptions;
     use tempfile::tempdir;
 
     use super::{
-        DEFAULT_SAVE_NAME, load_save_meta, load_singleplayer_snapshot, save_meta_path,
-        save_singleplayer_session, world_database_path,
+        DEFAULT_SAVE_NAME, export_save_slot, import_save_slot_into, load_save_meta,
+        load_singleplayer_snapshot, save_meta_path, save_singleplayer_session,
+        save_thumbnail_path, save_save_meta, world_database_path,
     };
     use crate::game_mode::GameMode;
     use crate::ingame::InGameSession;
@@ -1043,5 +1206,60 @@ mod tests {
                     if *pos == processor_pos && text == "iron_ingot"
             )
         }));
+    }
+
+    #[test]
+    fn save_slot_export_import_round_trips_world_meta_and_thumbnail() {
+        let dir = tempdir().expect("tempdir");
+        let export_root = dir.path().join("export-root");
+        let import_root = dir.path().join("import-root");
+        let save_dir = export_root.join("alpha-save");
+        std::fs::create_dir_all(&save_dir).expect("create save dir");
+        let meta = super::SaveMeta {
+            name: "Alpha Save".into(),
+            created: 11,
+            last_played: 22,
+            play_time_seconds: 33,
+            world_seed: 44,
+            game_mode: GameMode::Adventure,
+        };
+        save_save_meta(&save_dir, &meta).expect("write meta");
+        std::fs::write(world_database_path(&save_dir), b"world-bytes").expect("write world");
+        std::fs::write(save_thumbnail_path(&save_dir), b"thumbnail-bytes").expect("write thumbnail");
+
+        let archive_path = dir.path().join("alpha-save.zip");
+        export_save_slot(&save_dir, &archive_path).expect("export save");
+        let imported_dir = import_save_slot_into(&import_root, &archive_path).expect("import save");
+
+        let imported_meta = load_save_meta(&imported_dir)
+            .expect("load imported meta")
+            .expect("imported meta exists");
+        assert_eq!(imported_meta, meta);
+        assert_eq!(
+            std::fs::read(world_database_path(&imported_dir)).expect("read imported world"),
+            b"world-bytes"
+        );
+        assert_eq!(
+            std::fs::read(save_thumbnail_path(&imported_dir)).expect("read imported thumbnail"),
+            b"thumbnail-bytes"
+        );
+    }
+
+    #[test]
+    fn import_save_slot_rejects_unknown_archive_entries() {
+        let dir = tempdir().expect("tempdir");
+        let archive_path = dir.path().join("bad-save.zip");
+        let file = File::create(&archive_path).expect("create archive");
+        let mut archive = ZipWriter::new(file);
+        archive
+            .start_file("rogue.bin", FileOptions::default())
+            .expect("start rogue entry");
+        archive.write_all(b"rogue").expect("write rogue entry");
+        archive.finish().expect("finish archive");
+
+        let result = std::panic::catch_unwind(|| {
+            import_save_slot_into(dir.path(), &archive_path).expect("archive should fail");
+        });
+        assert!(result.is_err());
     }
 }

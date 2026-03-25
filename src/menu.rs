@@ -85,7 +85,6 @@ impl StartMenuState {
     pub fn replace_saves(&mut self, save_slots: Vec<SaveSlotSummary>) {
         self.save_slots = save_slots;
         if self.save_slots.is_empty() {
-            self.save_browser_open = false;
             self.selected_save = None;
             self.rename_buffer.clear();
             return;
@@ -104,12 +103,8 @@ impl StartMenuState {
     }
 
     pub fn open_save_browser(&mut self) {
-        assert!(
-            self.continue_available(),
-            "cannot open save browser without saves"
-        );
         self.save_browser_open = true;
-        if self.selected_save.is_none() {
+        if self.selected_save.is_none() && !self.save_slots.is_empty() {
             self.select_save(0);
         }
     }
@@ -175,7 +170,7 @@ impl StartMenuState {
     #[must_use]
     pub fn is_enabled(&self, action: StartMenuAction) -> bool {
         match action {
-            StartMenuAction::Continue => self.continue_available(),
+            StartMenuAction::Continue => true,
             StartMenuAction::NewGame | StartMenuAction::Settings | StartMenuAction::Exit => true,
         }
     }

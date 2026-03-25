@@ -853,6 +853,8 @@ fn draw_start_menu_ui(
 ) {
     let mut activate = None;
     let mut load_selected = false;
+    let mut export_selected = false;
+    let mut import_save = false;
     let mut rename_selected = false;
     let mut delete_selected = false;
 
@@ -916,6 +918,10 @@ fn draw_start_menu_ui(
                     ui.heading(&model.saves_title);
                     if model.save_slots.is_empty() {
                         ui.small(&model.no_saves_label);
+                        ui.add_space(8.0);
+                        if ui.button(&model.import_save_label).clicked() {
+                            import_save = true;
+                        }
                     } else {
                         ui.columns(2, |columns| {
                             columns[0].vertical(|ui| {
@@ -956,6 +962,12 @@ fn draw_start_menu_ui(
                                     if ui.button(&model.load_save_label).clicked() {
                                         load_selected = true;
                                     }
+                                    if ui.button(&model.export_save_label).clicked() {
+                                        export_selected = true;
+                                    }
+                                    if ui.button(&model.import_save_label).clicked() {
+                                        import_save = true;
+                                    }
                                     if ui.button(&model.rename_save_label).clicked() {
                                         rename_selected = true;
                                     }
@@ -982,6 +994,12 @@ fn draw_start_menu_ui(
     }
     if delete_selected {
         app.delete_selected_save();
+    }
+    if export_selected {
+        app.export_selected_save();
+    }
+    if import_save {
+        app.import_save_archive();
     }
     if load_selected {
         app.load_selected_save();

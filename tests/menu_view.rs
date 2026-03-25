@@ -57,3 +57,17 @@ fn start_menu_view_model_surfaces_save_browser_details() {
     assert_eq!(vm.play_time_label, "Play Time");
     assert_eq!(vm.load_save_label, "Load");
 }
+
+#[test]
+fn start_menu_view_model_keeps_empty_save_browser_open_for_import() {
+    let mut state = StartMenuState::default();
+    state.select(StartMenuAction::Continue);
+    state.open_save_browser();
+    let localizer = Localizer::load(Language::English);
+    let vm = StartMenuViewModel::from_state(&state, &localizer);
+
+    assert!(vm.save_browser_open);
+    assert!(vm.save_slots.is_empty());
+    assert_eq!(vm.no_saves_label, "No saves found.");
+    assert_eq!(vm.import_save_label, "Import");
+}

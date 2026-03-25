@@ -17,6 +17,7 @@ fn language_bundles_load() {
     assert_eq!(zh.strings().menu.new_game, "新游戏");
     assert_eq!(ko.strings().menu.new_game, "새 게임");
     assert_eq!(zh.strings().menu.rename_save, "重命名");
+    assert_eq!(en.strings().menu.import_save, "Import");
     assert_eq!(en.strings().game_mode.survival, "Survival");
     assert_eq!(ja.strings().hud.body_temperature, "体温");
     assert_eq!(zh.strings().settings.simplified_chinese, "简体中文");

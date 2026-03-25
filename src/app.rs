@@ -239,21 +239,13 @@ impl CosmosApp {
     }
 
     pub fn activate_menu_selection(&mut self) {
-        let (selected, continue_available, selected_mode) = match &self.screen {
-            AppScreen::StartMenu(menu) => (
-                menu.selected(),
-                menu.continue_available(),
-                menu.selected_mode(),
-            ),
+        let (selected, selected_mode) = match &self.screen {
+            AppScreen::StartMenu(menu) => (menu.selected(), menu.selected_mode()),
             AppScreen::Loading(_)
             | AppScreen::InGame(_)
             | AppScreen::Settings(_)
             | AppScreen::Exiting => return,
         };
-
-        if selected == StartMenuAction::Continue && !continue_available {
-            return;
-        }
 
         self.screen = match selected {
             StartMenuAction::NewGame => {
@@ -289,6 +281,9 @@ impl CosmosApp {
                 let selected_save_dir = match &mut self.screen {
                     AppScreen::StartMenu(menu) if !menu.save_browser_open() => {
                         menu.open_save_browser();
+                        return;
+                    }
+                    AppScreen::StartMenu(menu) if !menu.continue_available() => {
                         return;
                     }
                     AppScreen::StartMenu(menu) => menu
@@ -426,6 +421,54 @@ impl CosmosApp {
         };
         save::delete_save_slot(&save_dir).expect("delete save slot");
         self.refresh_start_menu_saves();
+    }
+
+    pub fn export_selected_save(&mut self) {
+        let (save_dir, default_name) = match &self.screen {
+            AppScreen::StartMenu(menu) => {
+                let save = menu
+                    .selected_save()
+                    .expect("export requested without a selected save");
+                (
+                    save.save_dir.clone(),
+                    save::archive_file_name(&save.directory_name),
+                )
+            }
+            AppScreen::Loading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => unreachable!("export only available from start menu"),
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Cosmos save archive", &["zip"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        let path = save::normalize_archive_path(path);
+        save::export_save_slot(&save_dir, &path).expect("export save slot");
+    }
+
+    pub fn import_save_archive(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Cosmos save archive", &["zip"])
+            .pick_file()
+        else {
+            return;
+        };
+        let imported_dir = save::import_save_slot(&path).expect("import save slot");
+        self.refresh_start_menu_saves();
+        if let AppScreen::StartMenu(menu) = &mut self.screen {
+            menu.select(StartMenuAction::Continue);
+            menu.open_save_browser();
+            let index = menu
+                .save_slots()
+                .iter()
+                .position(|save| save.save_dir == imported_dir)
+                .expect("imported save is missing from refreshed start menu");
+            menu.select_save(index);
+        }
     }
 
     fn refresh_start_menu_saves(&mut self) {

@@ -42,6 +42,8 @@ pub struct MenuStrings {
     pub last_played: String,
     pub play_time: String,
     pub load_save: String,
+    pub export_save: String,
+    pub import_save: String,
     pub rename_save: String,
     pub delete_save: String,
     pub thumbnail_unavailable: String,

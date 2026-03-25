@@ -43,7 +43,9 @@ interface signal {
 
 interface machine {
     status: func(dx: s16, dy: s16, dz: s16) -> s32;
+    recipe: func(dx: s16, dy: s16, dz: s16) -> string;
     progress: func(dx: s16, dy: s16, dz: s16) -> u16;
+    set-recipe: func(dx: s16, dy: s16, dz: s16, recipe-name: string);
 }
 
 interface power {

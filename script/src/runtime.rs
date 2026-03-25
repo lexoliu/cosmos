@@ -123,6 +123,10 @@ pub enum ScriptEffect {
         id: u64,
     },
     FireWeapon,
+    SetMachineRecipe {
+        offset: CellOffset,
+        recipe_name: String,
+    },
     SignalWrite {
         offset: CellOffset,
         value: SignalStrength,
@@ -153,6 +157,7 @@ pub struct ScriptTickContext {
     pub sensed_voxels: FxHashMap<CellOffset, MaterialId>,
     pub signal_values: FxHashMap<SignalSampleKey, SignalStrength>,
     pub machine_status_codes: FxHashMap<CellOffset, i32>,
+    pub machine_recipe_names: FxHashMap<CellOffset, String>,
     pub machine_progress_milli: FxHashMap<CellOffset, u16>,
     pub power_supply_milliwatts: FxHashMap<CellOffset, i32>,
     pub power_demand_milliwatts: FxHashMap<CellOffset, i32>,
@@ -189,6 +194,7 @@ struct HostBridgeState {
     sensed_voxels: FxHashMap<CellOffset, MaterialId>,
     signal_values: FxHashMap<SignalSampleKey, SignalStrength>,
     machine_status_codes: FxHashMap<CellOffset, i32>,
+    machine_recipe_names: FxHashMap<CellOffset, String>,
     machine_progress_milli: FxHashMap<CellOffset, u16>,
     power_supply_milliwatts: FxHashMap<CellOffset, i32>,
     power_demand_milliwatts: FxHashMap<CellOffset, i32>,
@@ -208,6 +214,7 @@ impl HostBridgeState {
             sensed_voxels: FxHashMap::default(),
             signal_values: FxHashMap::default(),
             machine_status_codes: FxHashMap::default(),
+            machine_recipe_names: FxHashMap::default(),
             machine_progress_milli: FxHashMap::default(),
             power_supply_milliwatts: FxHashMap::default(),
             power_demand_milliwatts: FxHashMap::default(),
@@ -223,6 +230,7 @@ impl HostBridgeState {
         self.sensed_voxels = context.sensed_voxels.clone();
         self.signal_values = context.signal_values.clone();
         self.machine_status_codes = context.machine_status_codes.clone();
+        self.machine_recipe_names = context.machine_recipe_names.clone();
         self.machine_progress_milli = context.machine_progress_milli.clone();
         self.power_supply_milliwatts = context.power_supply_milliwatts.clone();
         self.power_demand_milliwatts = context.power_demand_milliwatts.clone();
@@ -412,6 +420,14 @@ impl HostBridgeState {
             .ok_or_else(|| anyhow!("machine.status missing sampled offset {offset:?}"))
     }
 
+    fn machine_recipe(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<String> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "machine.recipe")?;
+        self.machine_recipe_names
+            .get(&offset)
+            .cloned()
+            .ok_or_else(|| anyhow!("machine.recipe missing sampled offset {offset:?}"))
+    }
+
     fn machine_progress(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<i32> {
         let offset = validated_offset(dx, dy, dz, SCRIPT_SENSOR_RANGE, "machine.progress")?;
         self.machine_progress_milli
@@ -419,6 +435,21 @@ impl HostBridgeState {
             .copied()
             .map(i32::from)
             .ok_or_else(|| anyhow!("machine.progress missing sampled offset {offset:?}"))
+    }
+
+    fn machine_set_recipe(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        dz: i32,
+        recipe_name: String,
+    ) -> anyhow::Result<()> {
+        let offset = validated_offset(dx, dy, dz, SCRIPT_ACTION_RANGE, "machine.set_recipe")?;
+        self.effects.push(ScriptEffect::SetMachineRecipe {
+            offset,
+            recipe_name,
+        });
+        Ok(())
     }
 
     fn power_supply(&self, dx: i32, dy: i32, dz: i32) -> anyhow::Result<i32> {
@@ -626,6 +657,12 @@ impl processor_component::cosmos::processor::machine::Host for WasmStoreData {
             .map_err(|error| wasmtime::Error::msg(error.to_string()))
     }
 
+    fn recipe(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<String> {
+        self.host
+            .machine_recipe(i32::from(dx), i32::from(dy), i32::from(dz))
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
+    }
+
     fn progress(&mut self, dx: i16, dy: i16, dz: i16) -> wasmtime::Result<u16> {
         u16::try_from(
             self.host
@@ -633,6 +670,18 @@ impl processor_component::cosmos::processor::machine::Host for WasmStoreData {
                 .map_err(|error| wasmtime::Error::msg(error.to_string()))?,
         )
         .map_err(|_| wasmtime::Error::msg("machine.progress returned value outside u16 range"))
+    }
+
+    fn set_recipe(
+        &mut self,
+        dx: i16,
+        dy: i16,
+        dz: i16,
+        recipe_name: String,
+    ) -> wasmtime::Result<()> {
+        self.host
+            .machine_set_recipe(i32::from(dx), i32::from(dy), i32::from(dz), recipe_name)
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))
     }
 }
 
@@ -1512,6 +1561,22 @@ fn install_python_host_api(
                 .into(),
             ),
             (
+                "recipe",
+                vm.new_function("recipe", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<String> {
+                        host.borrow()
+                            .machine_recipe(dx, dy, dz)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
                 "progress",
                 vm.new_function("progress", {
                     let host = Rc::clone(&host);
@@ -1522,6 +1587,23 @@ fn install_python_host_api(
                           -> rustpython_vm::PyResult<i32> {
                         host.borrow()
                             .machine_progress(dx, dy, dz)
+                            .map_err(|error| vm.new_runtime_error(error.to_string()))
+                    }
+                })
+                .into(),
+            ),
+            (
+                "set_recipe",
+                vm.new_function("set_recipe", {
+                    let host = Rc::clone(&host);
+                    move |dx: i32,
+                          dy: i32,
+                          dz: i32,
+                          recipe_name: String,
+                          vm: &PythonVm|
+                          -> rustpython_vm::PyResult<()> {
+                        host.borrow_mut()
+                            .machine_set_recipe(dx, dy, dz, recipe_name)
                             .map_err(|error| vm.new_runtime_error(error.to_string()))
                     }
                 })
@@ -1762,6 +1844,10 @@ mod tests {
                 9,
             )]),
             machine_status_codes: FxHashMap::from_iter([(CellOffset::new(3, 0, 0), -2)]),
+            machine_recipe_names: FxHashMap::from_iter([(
+                CellOffset::new(3, 0, 0),
+                "iron_ingot".to_owned(),
+            )]),
             machine_progress_milli: FxHashMap::from_iter([(CellOffset::new(3, 0, 0), 123)]),
             power_supply_milliwatts: FxHashMap::from_iter([(CellOffset::new(4, 0, 0), 500)]),
             power_demand_milliwatts: FxHashMap::from_iter([(CellOffset::new(4, 0, 0), 750)]),
@@ -3151,6 +3237,58 @@ mod tests {
                 ),
             ),
         ));
+    }
+
+    #[test]
+    fn python_runtime_reads_and_sets_machine_recipe() {
+        let validator = ScriptValidator::new().expect("validator");
+        let mut runtime = ScriptRuntime::new(validator.engine().clone());
+        let pos = WorldPos { x: 8, y: 4, z: 2 };
+        runtime
+            .validate_and_upsert(
+                &validator,
+                ProcessorInstance::new(
+                    ProcessorId(56),
+                    pos,
+                    ComputeChip::SiliconControl,
+                    script_source(
+                        pos,
+                        ScriptLanguage::Python,
+                        "def tick():\n    display.print(machine.recipe(1, 0, 0))\n    machine.set_recipe(1, 0, 0, 'iron_ingot')\n",
+                    ),
+                    script_module_python(pos),
+                ),
+            )
+            .expect("upsert processor");
+        runtime.start(ProcessorId(56)).expect("start processor");
+        let budgets = runtime.allocated_budgets(GlobalScriptBudget::default());
+        let results = runtime.tick(
+            &budgets,
+            FxHashMap::from_iter([(
+                ProcessorId(56),
+                ScriptTickContext {
+                    machine_recipe_names: FxHashMap::from_iter([(
+                        CellOffset::new(1, 0, 0),
+                        "steam_water".to_owned(),
+                    )]),
+                    ..ScriptTickContext::default()
+                },
+            )]),
+        );
+
+        let ScriptTickResult::Output(output) = &results[0] else {
+            panic!("python machine recipe access should succeed: {:?}", results[0]);
+        };
+        assert_eq!(
+            output.effects,
+            vec![
+                ScriptEffect::Print("steam_water".to_owned()),
+                ScriptEffect::SetMachineRecipe {
+                    offset: CellOffset::new(1, 0, 0),
+                    recipe_name: "iron_ingot".to_owned(),
+                },
+            ]
+        );
     }
 
     #[test]

@@ -86,10 +86,12 @@ pub enum SorterRequest {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub enum MachineRequest {
     Status { offset: CellOffset },
+    Recipe { offset: CellOffset },
     Progress { offset: CellOffset },
+    SetRecipe { offset: CellOffset, recipe_name: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
@@ -99,7 +101,7 @@ pub enum PowerRequest {
     Satisfaction { offset: CellOffset },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub enum ScriptApiRequest {
     AgricultureSensor(AgricultureSensorRequest),
     AgricultureActuator(AgricultureActuator),
@@ -115,7 +117,7 @@ pub enum ScriptApiRequest {
 mod tests {
     use super::{
         AgricultureActuator, AgricultureSensorKind, AgricultureSensorRequest, CellOffset,
-        ScriptApiRequest,
+        MachineRequest, ScriptApiRequest,
     };
 
     #[test]
@@ -146,6 +148,25 @@ mod tests {
                 seed_material: 7,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn machine_requests_preserve_recipe_name_payload() {
+        let request = ScriptApiRequest::Machine(MachineRequest::SetRecipe {
+            offset: CellOffset::new(1, 0, 0),
+            recipe_name: "iron_ingot".to_owned(),
+        });
+        assert!(matches!(
+            request,
+            ScriptApiRequest::Machine(MachineRequest::SetRecipe {
+                offset: CellOffset {
+                    dx: 1,
+                    dy: 0,
+                    dz: 0
+                },
+                recipe_name
+            }) if recipe_name == "iron_ingot"
         ));
     }
 }

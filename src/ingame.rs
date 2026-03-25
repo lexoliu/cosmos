@@ -1416,6 +1416,7 @@ impl InGameSession {
         let mut sensed_voxels = FxHashMap::default();
         let mut signal_values = FxHashMap::default();
         let mut machine_status_codes = FxHashMap::default();
+        let mut machine_recipe_names = FxHashMap::default();
         let mut machine_progress_milli = FxHashMap::default();
         let mut power_supply_milliwatts = FxHashMap::default();
         let mut power_demand_milliwatts = FxHashMap::default();
@@ -1437,6 +1438,14 @@ impl InGameSession {
                     }
                     if let Some(machine) = self.machine_blocks.get(&target) {
                         machine_status_codes.insert(offset, machine.state.status().code());
+                        machine_recipe_names.insert(
+                            offset,
+                            machine
+                                .state
+                                .recipe_name(&self.recipes)
+                                .unwrap_or_default()
+                                .to_owned(),
+                        );
                         machine_progress_milli.insert(
                             offset,
                             (machine.state.progress_fraction(&self.recipes) * 1000.0)
@@ -1462,6 +1471,7 @@ impl InGameSession {
             sensed_voxels,
             signal_values,
             machine_status_codes,
+            machine_recipe_names,
             machine_progress_milli,
             power_supply_milliwatts,
             power_demand_milliwatts,
@@ -1591,6 +1601,29 @@ impl InGameSession {
                 };
                 let def = self.find_creature_def(&creature.species_name).clone();
                 self.queue_creature_death(target_id, &creature, &def);
+                Ok(())
+            }
+            ScriptEffect::SetMachineRecipe {
+                offset,
+                recipe_name,
+            } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                let Some(machine) = self.machine_blocks.get_mut(&target) else {
+                    return Err(format!("script machine set_recipe target {:?} is missing", target));
+                };
+                let Some((recipe_id, _)) = self.recipes.iter().enumerate().find(|(_, recipe)| {
+                        recipe.name.as_ref() == recipe_name
+                            && recipe.machine_material == machine.actor.material
+                    })
+                else {
+                    return Err(format!(
+                        "script machine set_recipe unknown recipe {} for material {}",
+                        recipe_name, machine.actor.material
+                    ));
+                };
+                let recipe_id = u16::try_from(recipe_id)
+                    .expect("recipe registry index must fit within RecipeId");
+                machine.state.set_recipe(Some(recipe_id));
                 Ok(())
             }
             ScriptEffect::SignalWrite {
@@ -3835,6 +3868,72 @@ mod tests {
             packet,
             ServerPacket::CreatureDeath(death) if death.creature_id == target_id
         )));
+    }
+
+    #[test]
+    fn python_script_sets_machine_recipe_through_singleplayer_tick() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let furnace_material = session
+            .materials
+            .id_of("furnace")
+            .expect("furnace material");
+        let machine_pos = offset(processor_pos, 1, 0, 0);
+        let _ = session.world_mut().set_voxel_lazy(
+            machine_pos,
+            cosmos_core::voxel::Voxel {
+                material: furnace_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let mut machine = session.default_machine_state(machine_pos, furnace_material);
+        machine.state.set_recipe(None);
+        session.machine_blocks.insert(machine_pos, machine);
+
+        assert!(session.open_processor_editor(processor_pos));
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.editor_buffer = "def tick():\n    if machine.recipe(1, 0, 0) == '':\n        machine.set_recipe(1, 0, 0, 'iron_ingot')\n    else:\n        display.print(machine.recipe(1, 0, 0))\n".to_owned();
+
+        assert!(session.save_script_editor());
+        assert!(session.start_script_editor());
+        let _ = session.tick_world();
+        let _ = session.tick_world();
+
+        let machine = session
+            .machine_blocks
+            .get(&machine_pos)
+            .expect("machine block state");
+        assert_eq!(machine.state.recipe_name(&session.recipes), Some("iron_ingot"));
+        let terminal = &session
+            .script_editor()
+            .expect("processor editor should remain open")
+            .terminal;
+        assert!(terminal.iter().any(|entry| entry.text == "iron_ingot"));
     }
 
     #[test]

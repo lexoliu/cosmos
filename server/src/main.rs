@@ -1627,6 +1627,15 @@ impl Server {
                             .into_routed(),
                     );
                 }
+                ScriptEffect::SetMachineRecipe { offset, .. } => {
+                    return Err((
+                        output.pos,
+                        format!(
+                            "script machine set_recipe target {:?} is unsupported on server",
+                            offset_world_pos(output.pos, offset)
+                        ),
+                    ));
+                }
                 ScriptEffect::SignalWrite {
                     offset,
                     value,

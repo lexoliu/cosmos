@@ -22,3 +22,6 @@ cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
 cosmos-physics = { path = "../physics" }
 cosmos-simulate = { path = "../simulate" }
+
+[dev-dependencies]
+proptest.workspace = true

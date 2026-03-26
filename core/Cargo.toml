@@ -15,3 +15,6 @@ encase.workspace = true
 rustc-hash.workspace = true
 ed25519-dalek.workspace = true
 data-encoding.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

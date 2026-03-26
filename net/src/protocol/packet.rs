@@ -267,6 +267,7 @@ mod tests {
     use crate::{AUTH_CHALLENGE_BYTES, AuthRequest, ClientPacket, ServerPacket, SessionId, Tick};
     use cosmos_core::identity::DisplayName;
     use ed25519_dalek::SigningKey;
+    use proptest::prelude::*;
 
     #[test]
     fn packet_constructors_build_expected_variants() {
@@ -297,5 +298,30 @@ mod tests {
             ServerPacket::pong(Tick(8)),
             ServerPacket::Pong { .. }
         ));
+    }
+
+    fn text_strategy() -> impl Strategy<Value = String> {
+        proptest::string::string_regex("[ -~]{0,32}").expect("packet text regex must compile")
+    }
+
+    proptest! {
+        #[test]
+        fn client_chat_packet_round_trips(content in text_strategy()) {
+            let packet = ClientPacket::chat(content);
+            let encoded = packet.encode();
+            let decoded = ClientPacket::decode(&encoded).expect("decode client packet");
+            prop_assert_eq!(decoded, packet);
+        }
+
+        #[test]
+        fn server_chat_packet_round_trips(
+            sender_name in text_strategy(),
+            content in text_strategy(),
+        ) {
+            let packet = ServerPacket::chat_broadcast(sender_name, content);
+            let encoded = packet.encode();
+            let decoded = ServerPacket::decode(&encoded).expect("decode server packet");
+            prop_assert_eq!(decoded, packet);
+        }
     }
 }

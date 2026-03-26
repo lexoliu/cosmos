@@ -91,3 +91,31 @@ impl LocalPos {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{CHUNK_SIZE_I64, CHUNK_VOLUME, LocalPos, WorldPos};
+    use proptest::prelude::*;
+
+    const MIN_WORLD_COMPONENT: i64 = i32::MIN as i64 * CHUNK_SIZE_I64;
+    const MAX_WORLD_COMPONENT: i64 = i32::MAX as i64 * CHUNK_SIZE_I64 + (CHUNK_SIZE_I64 - 1);
+
+    proptest! {
+        #[test]
+        fn world_pos_round_trips_through_chunk_and_local(
+            x in MIN_WORLD_COMPONENT..=MAX_WORLD_COMPONENT,
+            y in MIN_WORLD_COMPONENT..=MAX_WORLD_COMPONENT,
+            z in MIN_WORLD_COMPONENT..=MAX_WORLD_COMPONENT,
+        ) {
+            let original = WorldPos { x, y, z };
+            let (chunk, local) = original.to_chunk_and_local();
+            prop_assert_eq!(chunk.to_world_pos(local), original);
+        }
+
+        #[test]
+        fn local_pos_index_round_trips(index in 0usize..CHUNK_VOLUME) {
+            let local = LocalPos::from_index(index);
+            prop_assert_eq!(local.to_index(), index);
+        }
+    }
+}

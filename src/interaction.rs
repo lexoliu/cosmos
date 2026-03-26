@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actors::PlayerBodyParts;
 use crate::camera::CameraState;
+use crate::game_mode::GameMode;
 use crate::i18n::{HudStrings, Localizer};
 use crate::ingame::{
     BuildToolState, DebugOverlaySnapshot, InGameSession, InteractionTarget, MachinePanelSnapshot,
@@ -237,10 +238,38 @@ pub struct ChatEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatCommand {
-    Say { content: String },
-    Whisper { player: String, content: String },
-    Mute { player: String },
-    Unmute { player: String },
+    Say {
+        content: String,
+    },
+    Whisper {
+        player: String,
+        content: String,
+    },
+    Mute {
+        player: String,
+    },
+    Unmute {
+        player: String,
+    },
+    Teleport {
+        player: String,
+        position: WorldPos,
+    },
+    Give {
+        player: String,
+        item_name: String,
+        count: u16,
+    },
+    GameMode {
+        player: String,
+        mode: GameMode,
+    },
+    Time {
+        ticks: u64,
+    },
+    Invalid {
+        message: String,
+    },
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -329,42 +358,90 @@ impl ChatState {
         if trimmed.is_empty() {
             return None;
         }
-        if let Some(rest) = trimmed
-            .strip_prefix("/w ")
-            .or_else(|| trimmed.strip_prefix("/whisper "))
-        {
-            let mut parts = rest.splitn(2, ' ');
-            let player = parts.next()?.trim();
-            let content = parts.next()?.trim();
-            if player.is_empty() || content.is_empty() {
-                return None;
-            }
-            return Some(ChatCommand::Whisper {
-                player: player.to_owned(),
-                content: content.to_owned(),
-            });
-        }
-        if let Some(player) = trimmed.strip_prefix("/mute ") {
-            let player = player.trim();
-            if player.is_empty() {
-                return None;
-            }
-            return Some(ChatCommand::Mute {
-                player: player.to_owned(),
-            });
-        }
-        if let Some(player) = trimmed.strip_prefix("/unmute ") {
-            let player = player.trim();
-            if player.is_empty() {
-                return None;
-            }
-            return Some(ChatCommand::Unmute {
-                player: player.to_owned(),
+        if trimmed.starts_with('/') {
+            return Some(match Self::parse_slash_command(trimmed) {
+                Ok(command) => command,
+                Err(message) => ChatCommand::Invalid { message },
             });
         }
         Some(ChatCommand::Say {
             content: trimmed.to_owned(),
         })
+    }
+
+    fn parse_slash_command(input: &str) -> Result<ChatCommand, String> {
+        if let Some(rest) = input
+            .strip_prefix("/w ")
+            .or_else(|| input.strip_prefix("/whisper "))
+        {
+            let mut parts = rest.splitn(2, ' ');
+            let player = parts
+                .next()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "usage: /whisper <player> <message>".to_owned())?;
+            let content = parts
+                .next()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "usage: /whisper <player> <message>".to_owned())?;
+            return Ok(ChatCommand::Whisper {
+                player: player.to_owned(),
+                content: content.to_owned(),
+            });
+        }
+
+        let command = input
+            .strip_prefix('/')
+            .ok_or_else(|| "command must start with /".to_owned())?;
+        let parts = command.split_whitespace().collect::<Vec<_>>();
+        let Some(name) = parts.first().copied() else {
+            return Err("command must not be blank".to_owned());
+        };
+        match name {
+            "mute" => Ok(ChatCommand::Mute {
+                player: parse_chat_single_arg(&parts, "/mute <player>")?.to_owned(),
+            }),
+            "unmute" => Ok(ChatCommand::Unmute {
+                player: parse_chat_single_arg(&parts, "/unmute <player>")?.to_owned(),
+            }),
+            "tp" => Ok(ChatCommand::Teleport {
+                player: parse_chat_exact_args(&parts, 5, "/tp <player> <x> <y> <z>")?[1].to_owned(),
+                position: WorldPos {
+                    x: parts[2]
+                        .parse()
+                        .map_err(|_| "invalid /tp x coordinate".to_owned())?,
+                    y: parts[3]
+                        .parse()
+                        .map_err(|_| "invalid /tp y coordinate".to_owned())?,
+                    z: parts[4]
+                        .parse()
+                        .map_err(|_| "invalid /tp z coordinate".to_owned())?,
+                },
+            }),
+            "give" => Ok(ChatCommand::Give {
+                player: parse_chat_exact_args(&parts, 4, "/give <player> <item> <count>")?[1]
+                    .to_owned(),
+                item_name: parts[2].to_owned(),
+                count: parts[3]
+                    .parse()
+                    .map_err(|_| "invalid /give count".to_owned())?,
+            }),
+            "gamemode" => Ok(ChatCommand::GameMode {
+                player: parse_chat_exact_args(&parts, 3, "/gamemode <player> <mode>")?[1]
+                    .to_owned(),
+                mode: parts[2].parse()?,
+            }),
+            "time" => Ok(ChatCommand::Time {
+                ticks: parse_chat_single_arg(&parts, "/time <ticks>")?
+                    .parse()
+                    .map_err(|_| "invalid /time ticks".to_owned())?,
+            }),
+            "weather" | "kick" | "ban" | "unban" | "invite" | "backup" | "whitelist" => {
+                Err(format!("singleplayer does not support /{name}"))
+            }
+            other => Err(format!("unknown command /{other}")),
+        }
     }
 
     fn is_message_muted(&self, entry: &ChatEntry) -> bool {
@@ -373,6 +450,21 @@ impl ChatState {
             ChatMessageKind::Player | ChatMessageKind::Whisper { .. }
         ) && self.is_muted(&entry.sender)
     }
+}
+
+fn parse_chat_single_arg<'a>(parts: &'a [&str], usage: &str) -> Result<&'a str, String> {
+    Ok(parse_chat_exact_args(parts, 2, usage)?[1])
+}
+
+fn parse_chat_exact_args<'a>(
+    parts: &'a [&str],
+    expected: usize,
+    usage: &str,
+) -> Result<&'a [&'a str], String> {
+    if parts.len() != expected {
+        return Err(format!("usage: {usage}"));
+    }
+    Ok(parts)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

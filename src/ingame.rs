@@ -343,6 +343,10 @@ fn blueprint_selection_size(selection: BlueprintSelection) -> [u16; 3] {
     ]
 }
 
+fn chat_targets_local_player(requested_player: &str, sender: &str) -> bool {
+    requested_player == sender || requested_player.eq_ignore_ascii_case("self")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachinePanelRecipeSnapshot {
     pub id: RecipeId,
@@ -543,6 +547,11 @@ impl InGameSession {
     #[must_use]
     pub fn game_mode(&self) -> GameMode {
         self.game_mode
+    }
+
+    pub fn set_game_mode(&mut self, game_mode: GameMode) {
+        self.game_mode = game_mode;
+        self.stats = Self::initial_stats(game_mode);
     }
 
     #[must_use]
@@ -855,9 +864,25 @@ impl InGameSession {
         self.player.pose().position
     }
 
+    pub fn teleport_player_to(&mut self, position: WorldPos) {
+        let pose = self.player.pose();
+        self.player.set_pose(ActorPose { position, ..pose });
+        self.target = None;
+        self.record_player_scent(position);
+    }
+
     #[must_use]
     pub fn player_body_parts(&self) -> crate::actors::PlayerBodyParts {
         self.player.body
+    }
+
+    #[must_use]
+    pub fn world_tick(&self) -> u64 {
+        self.world_tick
+    }
+
+    pub fn set_world_tick(&mut self, ticks: u64) {
+        self.world_tick = ticks;
     }
 
     #[must_use]
@@ -1215,6 +1240,30 @@ impl InGameSession {
         self.chat.close();
     }
 
+    pub fn give_item_by_name(&mut self, item_name: &str, count: u16) -> Result<(), String> {
+        if count == 0 {
+            return Err("give count must be positive".to_owned());
+        }
+        let Some((item, def)) = self.items.get_by_name(item_name) else {
+            return Err(format!("unknown item {item_name}"));
+        };
+        let leftover = self.inventory.insert_stack(
+            &self.items,
+            ItemStack {
+                item,
+                count,
+                durability: def.default_durability(),
+            },
+        );
+        if let Some(overflow) = leftover {
+            return Err(format!(
+                "inventory overflow after giving {}x {} ({} leftover)",
+                count, item_name, overflow.count
+            ));
+        }
+        Ok(())
+    }
+
     pub fn submit_chat(&mut self, sender: &str) -> bool {
         let Some(command) = self.chat.take_submission() else {
             return false;
@@ -1260,9 +1309,61 @@ impl InGameSession {
                     kind: ChatMessageKind::System,
                 });
             }
+            ChatCommand::Teleport { player, position } => {
+                let result = if chat_targets_local_player(&player, sender) {
+                    self.teleport_player_to(position);
+                    Ok(format!(
+                        "Teleported {sender} to {},{},{}",
+                        position.x, position.y, position.z
+                    ))
+                } else {
+                    Err(format!("singleplayer only supports targeting {sender}"))
+                };
+                self.push_chat_admin_result(result);
+            }
+            ChatCommand::Give {
+                player,
+                item_name,
+                count,
+            } => {
+                let result = if chat_targets_local_player(&player, sender) {
+                    self.give_item_by_name(&item_name, count)
+                        .map(|()| format!("Gave {count}x {item_name} to {sender}"))
+                } else {
+                    Err(format!("singleplayer only supports targeting {sender}"))
+                };
+                self.push_chat_admin_result(result);
+            }
+            ChatCommand::GameMode { player, mode } => {
+                let result = if chat_targets_local_player(&player, sender) {
+                    self.set_game_mode(mode);
+                    Ok(format!("Set game mode to {}", mode.label_key()))
+                } else {
+                    Err(format!("singleplayer only supports targeting {sender}"))
+                };
+                self.push_chat_admin_result(result);
+            }
+            ChatCommand::Time { ticks } => {
+                self.set_world_tick(ticks);
+                self.push_chat_admin_result(Ok(format!("Set world time to {ticks}")));
+            }
+            ChatCommand::Invalid { message } => {
+                self.push_chat_admin_result(Err(message));
+            }
         }
         self.close_chat();
         true
+    }
+
+    fn push_chat_admin_result(&mut self, result: Result<String, String>) {
+        let content = match result {
+            Ok(message) | Err(message) => message,
+        };
+        self.chat.push(ChatEntry {
+            sender: "system".into(),
+            content,
+            kind: ChatMessageKind::System,
+        });
     }
 
     pub fn push_system_message(&mut self, content: impl Into<String>) {
@@ -7089,6 +7190,78 @@ mod tests {
         session.chat_mut().draft_mut().push_str("/unmute lex");
         assert!(session.submit_chat("player-local"));
         assert!(!session.chat().is_muted("lex"));
+    }
+
+    #[test]
+    fn singleplayer_admin_commands_update_local_session_state() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let wood = item_id(&session.items, "wood_block");
+        let initial_wood = session.inventory().count_item(wood);
+
+        session
+            .chat_mut()
+            .draft_mut()
+            .push_str("/tp player-local 9 8 7");
+        assert!(session.submit_chat("player-local"));
+        assert_eq!(session.player_position(), WorldPos { x: 9, y: 8, z: 7 });
+
+        session
+            .chat_mut()
+            .draft_mut()
+            .push_str("/give player-local wood_block 2");
+        assert!(session.submit_chat("player-local"));
+        assert_eq!(session.inventory().count_item(wood), initial_wood + 2);
+
+        session
+            .chat_mut()
+            .draft_mut()
+            .push_str("/gamemode player-local creative");
+        assert!(session.submit_chat("player-local"));
+        assert_eq!(session.game_mode(), GameMode::Creative);
+
+        session.chat_mut().draft_mut().push_str("/time 345");
+        assert!(session.submit_chat("player-local"));
+        assert_eq!(session.world_tick(), 345);
+    }
+
+    #[test]
+    fn unsupported_singleplayer_admin_command_reports_system_error() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+
+        session.chat_mut().draft_mut().push_str("/weather storm");
+        assert!(session.submit_chat("player-local"));
+        assert!(matches!(
+            session.chat().history().last(),
+            Some(entry)
+                if entry.kind == ChatMessageKind::System
+                    && entry.content == "singleplayer does not support /weather"
+        ));
     }
 
     #[test]

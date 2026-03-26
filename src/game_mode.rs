@@ -1,6 +1,7 @@
 use crate::i18n::GameModeStrings;
 
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum GameMode {
@@ -46,6 +47,30 @@ impl GameMode {
             Self::Creative => &strings.creative,
             Self::Educational => &strings.educational,
             Self::Adventure => &strings.adventure,
+        }
+    }
+
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Survival => "survival",
+            Self::Creative => "creative",
+            Self::Educational => "educational",
+            Self::Adventure => "adventure",
+        }
+    }
+}
+
+impl FromStr for GameMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "survival" => Ok(Self::Survival),
+            "creative" => Ok(Self::Creative),
+            "educational" => Ok(Self::Educational),
+            "adventure" => Ok(Self::Adventure),
+            other => Err(format!("unknown game mode {other}")),
         }
     }
 }

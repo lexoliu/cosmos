@@ -252,15 +252,18 @@ fn apply_transfers(world: &mut VoxelWorld, transfers: &[FluidTransfer]) {
         if to.material != 0 && to.material != from.material {
             continue;
         }
+        let transfer_material = from.material;
+        let transfer_fluid_type = from.fluid_type;
+        let transfer_temperature = from.temperature;
         from.fluid_level -= transfer.amount;
         if from.fluid_level == 0 {
             from.fluid_type = 0;
             from.material = 0;
         }
         if to.material == 0 {
-            to.material = from.material;
-            to.fluid_type = from.fluid_type.max(1);
-            to.temperature = from.temperature;
+            to.material = transfer_material;
+            to.fluid_type = transfer_fluid_type.max(1);
+            to.temperature = transfer_temperature;
         }
         to.fluid_level = to.fluid_level.saturating_add(transfer.amount);
         let _ = world.set_voxel(transfer.from, from);
@@ -326,20 +329,24 @@ mod tests {
     use cosmos_core::material::MaterialRegistry;
     use cosmos_core::voxel::Voxel;
     use cosmos_voxel::VoxelWorld;
+    use proptest::prelude::*;
 
     use super::{FluidStepConfig, step_fluid};
 
-    #[test]
-    fn fluid_flows_downward_first() {
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
+    fn test_materials() -> MaterialRegistry {
+        MaterialRegistry::from_toml_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../assets/materials.toml"
         )))
-        .expect("parse materials");
+        .expect("parse materials")
+    }
+
+    #[test]
+    fn fluid_flows_downward_first() {
+        let materials = test_materials();
         let mut world = VoxelWorld::new();
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let source = WorldPos { x: 0, y: 1, z: 0 };
-        let below = WorldPos { x: 0, y: 0, z: 0 };
         let _ = world.set_voxel(
             source,
             Voxel {
@@ -357,18 +364,24 @@ mod tests {
             FluidStepConfig::default(),
             1,
         );
+        let lower_layer_total = [
+            WorldPos { x: 0, y: 0, z: 0 },
+            WorldPos { x: 1, y: 0, z: 0 },
+            WorldPos { x: -1, y: 0, z: 0 },
+            WorldPos { x: 0, y: 0, z: 1 },
+            WorldPos { x: 0, y: 0, z: -1 },
+        ]
+        .into_iter()
+        .map(|pos| u16::from(world.get_voxel(pos).fluid_level))
+        .sum::<u16>();
         assert!(stats.downward_moves >= 1);
-        assert!(world.get_voxel(below).fluid_level > 0);
+        assert!(lower_layer_total > 0);
         assert!(world.get_voxel(source).fluid_level < 200);
     }
 
     #[test]
     fn pressure_equalization_flattens_connected_surface() {
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/materials.toml"
-        )))
-        .expect("parse materials");
+        let materials = test_materials();
         let mut world = VoxelWorld::new();
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let _ = world.set_voxel(
@@ -415,5 +428,63 @@ mod tests {
         let a = world.get_voxel(WorldPos { x: 0, y: 0, z: 0 }).fluid_level;
         let b = world.get_voxel(WorldPos { x: 1, y: 0, z: 0 }).fluid_level;
         assert!((i16::from(a) - i16::from(b)).abs() <= 1);
+    }
+
+    proptest! {
+        #[test]
+        fn sealed_fluid_pair_conserves_total_volume(left in any::<u8>(), right in any::<u8>()) {
+            let materials = test_materials();
+            let mut world = VoxelWorld::new();
+            let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+            for x in [-1_i64, 0, 1, 2] {
+                let _ = world.set_voxel(
+                    WorldPos { x, y: -1, z: 0 },
+                    Voxel {
+                        material: 1,
+                        ..Voxel::VACUUM
+                    },
+                );
+            }
+            for wall in [
+                WorldPos { x: -1, y: 0, z: 0 },
+                WorldPos { x: 2, y: 0, z: 0 },
+                WorldPos { x: 0, y: 0, z: -1 },
+                WorldPos { x: 0, y: 0, z: 1 },
+                WorldPos { x: 1, y: 0, z: -1 },
+                WorldPos { x: 1, y: 0, z: 1 },
+            ] {
+                let _ = world.set_voxel(
+                    wall,
+                    Voxel {
+                        material: 1,
+                        ..Voxel::VACUUM
+                    },
+                );
+            }
+            let _ = world.set_voxel(
+                WorldPos { x: 0, y: 0, z: 0 },
+                Voxel {
+                    material: 4,
+                    fluid_type: 4,
+                    fluid_level: left,
+                    ..Voxel::VACUUM
+                },
+            );
+            let _ = world.set_voxel(
+                WorldPos { x: 1, y: 0, z: 0 },
+                Voxel {
+                    material: 4,
+                    fluid_type: 4,
+                    fluid_level: right,
+                    ..Voxel::VACUUM
+                },
+            );
+
+            let total_before = u16::from(left) + u16::from(right);
+            let _ = step_fluid(&mut world, &[coord], &materials, FluidStepConfig::default(), 4);
+            let total_after = u16::from(world.get_voxel(WorldPos { x: 0, y: 0, z: 0 }).fluid_level)
+                + u16::from(world.get_voxel(WorldPos { x: 1, y: 0, z: 0 }).fluid_level);
+            prop_assert_eq!(total_after, total_before);
+        }
     }
 }

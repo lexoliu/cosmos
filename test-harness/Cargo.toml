@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+bitcode.workspace = true
 bytemuck.workspace = true
 clap.workspace = true
 tokio.workspace = true

@@ -1,23 +1,57 @@
 use std::collections::hash_map::DefaultHasher;
+use std::fs;
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 
+use anyhow::Context;
+use bitcode::{Decode, Encode};
 use cosmos_core::coord::ChunkCoord;
 use cosmos_voxel::{ChunkData, ChunkExtData, VoxelWorld};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode)]
 pub struct WorldChecksum {
     pub tick: u64,
     pub hash: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub struct ChunkExtSnapshot {
+    pub fluid_type: Box<[u8; cosmos_core::coord::CHUNK_VOLUME]>,
+    pub fluid_level: Box<[u8; cosmos_core::coord::CHUNK_VOLUME]>,
+    pub temperature: Box<[u16; cosmos_core::coord::CHUNK_VOLUME]>,
+    pub pressure: Box<[u16; cosmos_core::coord::CHUNK_VOLUME]>,
+}
+
+impl From<&ChunkExtData> for ChunkExtSnapshot {
+    fn from(value: &ChunkExtData) -> Self {
+        Self {
+            fluid_type: Box::new(value.fluid_type),
+            fluid_level: Box::new(value.fluid_level),
+            temperature: Box::new(value.temperature),
+            pressure: Box::new(value.pressure),
+        }
+    }
+}
+
+impl ChunkExtSnapshot {
+    fn into_chunk_ext(self) -> Box<ChunkExtData> {
+        Box::new(ChunkExtData {
+            fluid_type: *self.fluid_type,
+            fluid_level: *self.fluid_level,
+            temperature: *self.temperature,
+            pressure: *self.pressure,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ChunkSnapshot {
     pub coord: ChunkCoord,
     pub material: Box<[u16; cosmos_core::coord::CHUNK_VOLUME]>,
-    pub ext: Option<Box<ChunkExtData>>,
+    pub ext: Option<Box<ChunkExtSnapshot>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct WorldSnapshot {
     pub chunks: Vec<ChunkSnapshot>,
 }
@@ -30,7 +64,11 @@ impl WorldSnapshot {
             .map(|(_, chunk)| ChunkSnapshot {
                 coord: chunk.coord(),
                 material: chunk.material.clone(),
-                ext: chunk.ext.clone(),
+                ext: chunk
+                    .ext
+                    .as_deref()
+                    .map(ChunkExtSnapshot::from)
+                    .map(Box::new),
             })
             .collect::<Vec<_>>();
         chunks.sort_by_key(|chunk| (chunk.coord.x, chunk.coord.y, chunk.coord.z));
@@ -44,7 +82,7 @@ impl WorldSnapshot {
             let replaced = world.insert_chunk(ChunkData::from_parts(
                 chunk.coord,
                 chunk.material.clone(),
-                chunk.ext.clone(),
+                chunk.ext.clone().map(|ext| ext.into_chunk_ext()),
             ));
             assert!(
                 replaced.is_none(),
@@ -78,7 +116,7 @@ impl WorldSnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct DeterministicReplay<I> {
     pub seed: u64,
     pub initial_world: WorldSnapshot,
@@ -108,6 +146,28 @@ impl<I> DeterministicReplay<I> {
         });
     }
 
+    pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()>
+    where
+        Self: Encode,
+    {
+        let Some(parent) = path.parent() else {
+            panic!("replay path {} has no parent directory", path.display());
+        };
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create replay directory {}", parent.display()))?;
+        fs::write(path, bitcode::encode(self))
+            .with_context(|| format!("write replay file {}", path.display()))
+    }
+
+    pub fn load_from_path(path: &Path) -> anyhow::Result<Self>
+    where
+        for<'a> Self: Decode<'a>,
+    {
+        let bytes =
+            fs::read(path).with_context(|| format!("read replay file {}", path.display()))?;
+        bitcode::decode(&bytes).with_context(|| format!("decode replay file {}", path.display()))
+    }
+
     pub fn assert_replay<F>(&self, mut apply_input: F)
     where
         I: Clone,
@@ -134,8 +194,11 @@ impl<I> DeterministicReplay<I> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use cosmos_core::coord::WorldPos;
     use cosmos_core::voxel::Voxel;
+    use tempfile::tempdir;
 
     use crate::world_builder::TestWorldBuilder;
 
@@ -150,6 +213,23 @@ mod tests {
             WorldSnapshot::from_world(&world),
             WorldSnapshot::from_world(&restored)
         );
+    }
+
+    #[test]
+    fn world_snapshot_round_trips_chunk_ext_data() {
+        let voxel = Voxel {
+            material: 5,
+            fluid_type: 2,
+            fluid_level: 8,
+            temperature: 341,
+            pressure: 13,
+        };
+        let world = TestWorldBuilder::new()
+            .set_voxel(WorldPos { x: 1, y: 2, z: 3 }, voxel)
+            .build();
+        let restored = WorldSnapshot::from_world(&world).to_world();
+
+        assert_eq!(restored.get_voxel(WorldPos { x: 1, y: 2, z: 3 }), voxel);
     }
 
     #[test]
@@ -197,6 +277,53 @@ mod tests {
         replay.record_checkpoint(2, &expected_world);
 
         replay.assert_replay(|world, _tick, (pos, material)| {
+            let _ = world.set_voxel(
+                *pos,
+                Voxel {
+                    material: *material,
+                    ..Voxel::VACUUM
+                },
+            );
+        });
+    }
+
+    #[test]
+    fn replay_round_trips_through_replay_file() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("replays").join("sample.replay");
+        let world = TestWorldBuilder::new()
+            .set_voxel(
+                WorldPos { x: 4, y: 1, z: -2 },
+                Voxel {
+                    material: 9,
+                    fluid_type: 1,
+                    fluid_level: 3,
+                    temperature: 315,
+                    pressure: 2,
+                },
+            )
+            .build();
+        let mut replay = DeterministicReplay::new(23, &world);
+        replay.record_input(3, (WorldPos { x: 1, y: 0, z: 0 }, 12u16));
+
+        let mut expected_world = replay.initial_world.to_world();
+        let _ = expected_world.set_voxel(
+            WorldPos { x: 1, y: 0, z: 0 },
+            Voxel {
+                material: 12,
+                ..Voxel::VACUUM
+            },
+        );
+        replay.record_checkpoint(3, &expected_world);
+        replay.save_to_path(&path).expect("write replay file");
+
+        let stored = fs::read(&path).expect("read replay bytes");
+        assert!(!stored.is_empty(), "replay file should not be empty");
+
+        let restored =
+            DeterministicReplay::<(WorldPos, u16)>::load_from_path(&path).expect("load replay");
+        assert_eq!(restored, replay);
+        restored.assert_replay(|world, _tick, (pos, material)| {
             let _ = world.set_voxel(
                 *pos,
                 Voxel {

@@ -126,6 +126,11 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 cosmos-test-harness = { path = "test-harness" }
 smallvec.workspace = true
 tempfile = "3"
+criterion.workspace = true
+
+[[bench]]
+name = "script_runtime"
+harness = false
 
 [workspace.lints]
 rust.missing_docs = "warn"

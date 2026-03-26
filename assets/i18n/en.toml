@@ -188,6 +188,9 @@ probe_pump = "Pump"
 probe_hopper = "Hopper"
 next_hint = "Hint"
 chat_hint = "Press T to chat"
+chat_action_whisper = "Whisper"
+chat_action_mute = "Mute"
+chat_action_unmute = "Unmute"
 achievements = "Achievements"
 
 [hints]

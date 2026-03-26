@@ -188,6 +188,9 @@ probe_pump = "ポンプ"
 probe_hopper = "ホッパー"
 next_hint = "ヒント"
 chat_hint = "Tキーでチャット"
+chat_action_whisper = "ささやく"
+chat_action_mute = "ミュート"
+chat_action_unmute = "ミュート解除"
 achievements = "実績"
 
 [hints]

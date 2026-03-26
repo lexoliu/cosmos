@@ -320,11 +320,29 @@ impl ChatState {
         self.draft.clear();
     }
 
+    pub fn begin_whisper(&mut self, player: &str) {
+        let player = player.trim();
+        assert!(!player.is_empty(), "whisper target cannot be empty");
+        self.open();
+        self.draft.clear();
+        self.draft.push_str("/w ");
+        self.draft.push_str(player);
+        self.draft.push(' ');
+    }
+
     pub fn push(&mut self, entry: ChatEntry) {
         if self.is_message_muted(&entry) {
             return;
         }
         self.history.push(entry);
+    }
+
+    pub fn push_system_message(&mut self, content: impl Into<String>) {
+        self.push(ChatEntry {
+            sender: "system".to_owned(),
+            content: content.into(),
+            kind: ChatMessageKind::System,
+        });
     }
 
     #[must_use]
@@ -343,6 +361,21 @@ impl ChatState {
 
     pub fn unmute(&mut self, player: &str) -> bool {
         self.muted_players.remove(player)
+    }
+
+    pub fn toggle_mute_with_feedback(&mut self, player: &str) -> bool {
+        let player = player.trim();
+        assert!(!player.is_empty(), "mute target cannot be empty");
+        if self.unmute(player) {
+            self.push_system_message(format!("Unmuted {player}"));
+            return false;
+        }
+        assert!(
+            self.mute(player.to_owned()),
+            "mute toggle should insert player"
+        );
+        self.push_system_message(format!("Muted {player}"));
+        true
     }
 
     pub fn take_submission(&mut self) -> Option<ChatCommand> {
@@ -637,6 +670,9 @@ pub struct SurvivalHudViewModel {
     pub next_hint: Option<String>,
     pub coordinates: Option<String>,
     pub chat_hint: String,
+    pub chat_action_whisper: String,
+    pub chat_action_mute: String,
+    pub chat_action_unmute: String,
     pub achievement_title: String,
     pub toasts: Vec<AchievementToastViewModel>,
     pub warning_overlay: WarningOverlayViewModel,
@@ -1078,6 +1114,9 @@ impl SurvivalHudViewModel {
             next_hint: next_hint_for_session(session, localizer, gameplay),
             coordinates,
             chat_hint: hud.chat_hint.clone(),
+            chat_action_whisper: hud.chat_action_whisper.clone(),
+            chat_action_mute: hud.chat_action_mute.clone(),
+            chat_action_unmute: hud.chat_action_unmute.clone(),
             achievement_title: hud.achievements.clone(),
             toasts,
             warning_overlay: WarningOverlayViewModel::from_state(
@@ -1486,6 +1525,29 @@ mod tests {
             })
         );
         assert!(state.draft().is_empty());
+    }
+
+    #[test]
+    fn chat_shortcuts_prime_whisper_and_toggle_mute_feedback() {
+        let mut state = ChatState::new();
+
+        state.begin_whisper("lex");
+        assert!(state.is_open());
+        assert_eq!(state.draft(), "/w lex ");
+
+        assert!(state.toggle_mute_with_feedback("lex"));
+        assert!(state.is_muted("lex"));
+        assert_eq!(
+            state.history().last().expect("mute feedback").content,
+            "Muted lex"
+        );
+
+        assert!(!state.toggle_mute_with_feedback("lex"));
+        assert!(!state.is_muted("lex"));
+        assert_eq!(
+            state.history().last().expect("unmute feedback").content,
+            "Unmuted lex"
+        );
     }
 
     #[test]

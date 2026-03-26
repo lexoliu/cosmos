@@ -229,6 +229,9 @@ pub struct HudStrings {
     pub probe_hopper: String,
     pub next_hint: String,
     pub chat_hint: String,
+    pub chat_action_whisper: String,
+    pub chat_action_mute: String,
+    pub chat_action_unmute: String,
     pub achievements: String,
 }
 

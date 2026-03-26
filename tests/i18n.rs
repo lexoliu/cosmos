@@ -41,6 +41,9 @@ fn language_bundles_load() {
     assert_eq!(ja.strings().hud.probe_direction, "方向");
     assert_eq!(zh.strings().hud.probe_container, "容器");
     assert_eq!(ko.strings().hud.probe_powered, "전원");
+    assert_eq!(en.strings().hud.chat_action_whisper, "Whisper");
+    assert_eq!(ja.strings().hud.chat_action_mute, "ミュート");
+    assert_eq!(zh.strings().hud.chat_action_unmute, "取消静音");
     assert_eq!(zh.strings().settings.simplified_chinese, "简体中文");
     assert_eq!(ko.strings().settings.korean, "한국어");
     assert_eq!(en.strings().loading.title, "Launching Cosmos");

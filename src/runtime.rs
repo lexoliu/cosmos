@@ -1918,6 +1918,11 @@ fn draw_screen_ui(
             egui::Area::new("chat_area".into())
                 .anchor(Align2::LEFT_BOTTOM, [16.0, -100.0])
                 .show(ctx, |ui| {
+                    enum ChatUiAction {
+                        Whisper(String),
+                        ToggleMute(String),
+                    }
+
                     egui::Frame::window(ui.style()).show(ui, |ui| {
                         ui.set_min_width(360.0);
                         let history = session.chat().history();
@@ -1926,11 +1931,58 @@ fn draw_screen_ui(
                         } else {
                             4
                         });
+                        let mut chat_action = None;
                         for entry in &history[start..] {
-                            ui.colored_label(
-                                chat_color(&entry.kind),
-                                format!("{}: {}", entry.sender, entry.content),
+                            let color = chat_color(&entry.kind);
+                            let sender = entry.sender.clone();
+                            let player_entry = matches!(
+                                entry.kind,
+                                ChatMessageKind::Player | ChatMessageKind::Whisper { .. }
                             );
+                            let sender_muted = player_entry && session.chat().is_muted(&sender);
+                            ui.horizontal_wrapped(|ui| {
+                                if player_entry {
+                                    let response = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("{}:", sender)).color(color),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if response.clicked() {
+                                        chat_action = Some(ChatUiAction::Whisper(sender.clone()));
+                                    }
+                                    response.context_menu(|ui| {
+                                        if ui.button(&hud.chat_action_whisper).clicked() {
+                                            chat_action =
+                                                Some(ChatUiAction::Whisper(sender.clone()));
+                                            ui.close();
+                                        }
+                                        let mute_label = if sender_muted {
+                                            &hud.chat_action_unmute
+                                        } else {
+                                            &hud.chat_action_mute
+                                        };
+                                        if ui.button(mute_label).clicked() {
+                                            chat_action =
+                                                Some(ChatUiAction::ToggleMute(sender.clone()));
+                                            ui.close();
+                                        }
+                                    });
+                                } else {
+                                    ui.colored_label(color, format!("{}:", entry.sender));
+                                }
+                                ui.colored_label(color, &entry.content);
+                            });
+                        }
+                        if let Some(action) = chat_action {
+                            match action {
+                                ChatUiAction::Whisper(player) => {
+                                    session.chat_mut().begin_whisper(&player);
+                                }
+                                ChatUiAction::ToggleMute(player) => {
+                                    let _ = session.chat_mut().toggle_mute_with_feedback(&player);
+                                }
+                            }
                         }
                         if session.chat().is_open() {
                             ui.separator();

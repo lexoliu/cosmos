@@ -5,6 +5,7 @@ use cosmos_core::achievement::{
 };
 use cosmos_core::coord::{LocalPos, WorldPos};
 use cosmos_core::direction::Direction;
+use cosmos_core::identity::IdentityCode;
 use cosmos_core::voxel::MaterialId;
 use cosmos_industry::MachineStatus;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ use crate::actors::PlayerBodyParts;
 use crate::camera::CameraState;
 use crate::game_mode::GameMode;
 use crate::i18n::{HudStrings, Localizer};
+use crate::identity::FriendList;
 use crate::ingame::{
     BuildToolState, DebugOverlaySnapshot, InGameSession, InteractionTarget, MachinePanelSnapshot,
     SurvivalMeter, SurvivalStats,
@@ -669,6 +671,7 @@ pub struct SurvivalHudViewModel {
     pub next_hint_label: String,
     pub next_hint: Option<String>,
     pub coordinates: Option<String>,
+    pub player_roster: PlayerRosterViewModel,
     pub chat_hint: String,
     pub chat_action_whisper: String,
     pub chat_action_mute: String,
@@ -676,6 +679,20 @@ pub struct SurvivalHudViewModel {
     pub achievement_title: String,
     pub toasts: Vec<AchievementToastViewModel>,
     pub warning_overlay: WarningOverlayViewModel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerRosterViewModel {
+    pub title: String,
+    pub players: Vec<PlayerRosterEntryViewModel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerRosterEntryViewModel {
+    pub player_id: u64,
+    pub display_name: String,
+    pub is_self: bool,
+    pub is_friend: bool,
 }
 
 impl AchievementToastViewModel {
@@ -1040,6 +1057,8 @@ impl SurvivalHudViewModel {
         toasts: Vec<AchievementToastViewModel>,
         localizer: &Localizer,
         gameplay: GameplaySettings,
+        local_identity_code: IdentityCode,
+        friends: &FriendList,
     ) -> Self {
         let hud = &localizer.strings().hud;
         let camera = camera.unwrap_or_else(|| CameraState::from_spawn(session.player_position()));
@@ -1113,6 +1132,12 @@ impl SurvivalHudViewModel {
             next_hint_label: hud.next_hint.clone(),
             next_hint: next_hint_for_session(session, localizer, gameplay),
             coordinates,
+            player_roster: PlayerRosterViewModel::from_session(
+                session,
+                hud,
+                local_identity_code,
+                friends,
+            ),
             chat_hint: hud.chat_hint.clone(),
             chat_action_whisper: hud.chat_action_whisper.clone(),
             chat_action_mute: hud.chat_action_mute.clone(),
@@ -1130,6 +1155,35 @@ impl SurvivalHudViewModel {
                 environment_temperature_kelvin,
                 hud,
             ),
+        }
+    }
+}
+
+impl PlayerRosterViewModel {
+    #[must_use]
+    pub fn from_session(
+        session: &InGameSession,
+        hud: &HudStrings,
+        local_identity_code: IdentityCode,
+        friends: &FriendList,
+    ) -> Self {
+        let mut players = session.player_roster();
+        players.sort_by(|left, right| {
+            left.display_name
+                .cmp(&right.display_name)
+                .then_with(|| left.player.0.cmp(&right.player.0))
+        });
+        Self {
+            title: hud.players.clone(),
+            players: players
+                .into_iter()
+                .map(|player| PlayerRosterEntryViewModel {
+                    player_id: player.player.0,
+                    is_self: player.identity_code == local_identity_code,
+                    is_friend: friends.contains(&player.identity_code),
+                    display_name: player.display_name,
+                })
+                .collect(),
         }
     }
 }

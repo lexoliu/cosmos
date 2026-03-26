@@ -1481,6 +1481,8 @@ fn draw_screen_ui(
     save_thumbnail: Option<&TextureHandle>,
 ) {
     let localizer = app.localizer.clone();
+    let local_identity_code = app.local_identity.code();
+    let friends = app.friends.clone();
     ctx.set_zoom_factor(app.settings.accessibility.ui_scale);
     if matches!(app.screen, AppScreen::StartMenu(_)) {
         draw_start_menu_ui(ctx, app, &localizer, save_thumbnail);
@@ -1515,6 +1517,8 @@ fn draw_screen_ui(
                 visible_toasts.to_vec(),
                 &localizer,
                 app.settings.gameplay,
+                local_identity_code,
+                &friends,
             );
             let debug_overlay = debug_overlay_visible.then(|| {
                 crate::interaction::DebugOverlayViewModel::from_session(
@@ -2002,8 +2006,35 @@ fn draw_screen_ui(
                 });
 
             egui::SidePanel::right("achievement_panel")
-                .exact_width(180.0)
+                .exact_width(220.0)
                 .show(ctx, |ui| {
+                    if !hud.player_roster.players.is_empty() {
+                        ui.heading(&hud.player_roster.title);
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .max_height(140.0)
+                            .show(ui, |ui| {
+                                for player in &hud.player_roster.players {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.small(&player.display_name);
+                                        if player.is_self {
+                                            ui.small(
+                                                RichText::new(&hud_strings.player_badge_you)
+                                                    .color(Color32::from_rgb(120, 220, 160)),
+                                            );
+                                        }
+                                        if player.is_friend {
+                                            ui.small(
+                                                RichText::new(&hud_strings.player_badge_friend)
+                                                    .color(Color32::from_rgb(120, 180, 255)),
+                                            );
+                                        }
+                                    });
+                                }
+                            });
+                        ui.add_space(8.0);
+                    }
+
                     ui.heading(&hud.achievement_title);
                     ui.separator();
                     egui::ScrollArea::vertical().show(ui, |ui| {

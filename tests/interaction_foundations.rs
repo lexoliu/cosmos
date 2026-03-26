@@ -2,6 +2,7 @@ use cosmos::actors::{BodyPartState, PlayerBodyParts};
 use cosmos::camera::CameraState;
 use cosmos::game_mode::GameMode;
 use cosmos::i18n::{Language, Localizer};
+use cosmos::identity::FriendList;
 use cosmos::ingame::{
     InGameSession, InteractionProbeResult, InteractionTarget, SurvivalMeter, SurvivalStats,
 };
@@ -15,6 +16,8 @@ use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::achievement::{AchievementId, AchievementRegistry, PlayerAchievements};
 use cosmos_core::coord::{LocalPos, WorldPos};
 use cosmos_core::direction::Direction;
+use cosmos_core::identity::IdentityCode;
+use cosmos_net::{PlayerId, PlayerPresence, ServerPacket};
 use cosmos_planet::GameWorld;
 
 #[test]
@@ -98,6 +101,8 @@ fn hud_view_model_respects_gameplay_settings() {
             coordinates_visible: true,
             ..GameplaySettings::default()
         },
+        IdentityCode::from_bytes([9; 8]),
+        &FriendList::default(),
     );
     assert!(visible.next_hint.is_some());
     assert!(visible.coordinates.is_some());
@@ -129,6 +134,8 @@ fn hud_view_model_respects_gameplay_settings() {
             coordinates_visible: true,
             ..GameplaySettings::default()
         },
+        IdentityCode::from_bytes([9; 8]),
+        &FriendList::default(),
     );
     assert_eq!(configured.build_tools.brush_value, "Cylinder");
     assert_eq!(configured.build_tools.primary_value, 2);
@@ -148,6 +155,8 @@ fn hud_view_model_respects_gameplay_settings() {
             coordinates_visible: false,
             ..GameplaySettings::default()
         },
+        IdentityCode::from_bytes([9; 8]),
+        &FriendList::default(),
     );
     assert!(hidden.next_hint.is_none());
     assert!(hidden.coordinates.is_none());
@@ -348,6 +357,8 @@ fn signal_probe_hud_surfaces_target_machine_diagnostics() {
         Vec::new(),
         &localizer,
         GameplaySettings::default(),
+        IdentityCode::from_bytes([9; 8]),
+        &FriendList::default(),
     );
 
     let diagnostics = hud
@@ -366,6 +377,66 @@ fn signal_probe_hud_surfaces_target_machine_diagnostics() {
             .iter()
             .any(|line| line.contains("Machine: Working | Progress 0% | Power 100% (0 / 0 mW)"))
     );
+}
+
+#[test]
+fn hud_view_model_marks_self_and_friends_in_player_roster() {
+    let mut session = session_for_hud();
+    let localizer = Localizer::load(Language::English);
+    let local_code = IdentityCode::from_bytes([1; 8]);
+    let friend_code = IdentityCode::from_bytes([2; 8]);
+    let stranger_code = IdentityCode::from_bytes([3; 8]);
+    let mut friends = FriendList::default();
+    assert!(friends.insert(friend_code));
+
+    session.apply_server_packet(&ServerPacket::PlayerRoster {
+        players: vec![
+            PlayerPresence {
+                player: PlayerId(2),
+                identity_code: friend_code,
+                display_name: "ally".into(),
+            },
+            PlayerPresence {
+                player: PlayerId(1),
+                identity_code: local_code,
+                display_name: "self".into(),
+            },
+        ],
+    });
+    session.apply_server_packet(&ServerPacket::PlayerJoined {
+        player: PlayerPresence {
+            player: PlayerId(3),
+            identity_code: stranger_code,
+            display_name: "stranger".into(),
+        },
+    });
+    session.apply_server_packet(&ServerPacket::PlayerLeft {
+        player: PlayerPresence {
+            player: PlayerId(3),
+            identity_code: stranger_code,
+            display_name: "stranger".into(),
+        },
+    });
+    let camera = CameraState::from_spawn(session.player_position());
+
+    let hud = SurvivalHudViewModel::from_session(
+        &mut session,
+        Some(camera),
+        Vec::new(),
+        &localizer,
+        GameplaySettings::default(),
+        local_code,
+        &friends,
+    );
+
+    assert_eq!(hud.player_roster.title, "Players");
+    assert_eq!(hud.player_roster.players.len(), 2);
+    assert_eq!(hud.player_roster.players[0].display_name, "ally");
+    assert!(hud.player_roster.players[0].is_friend);
+    assert!(!hud.player_roster.players[0].is_self);
+    assert_eq!(hud.player_roster.players[1].display_name, "self");
+    assert!(hud.player_roster.players[1].is_self);
+    assert!(!hud.player_roster.players[1].is_friend);
 }
 
 fn session_for_hud() -> InGameSession {

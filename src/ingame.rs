@@ -24,7 +24,7 @@ use cosmos_industry::{
     MachineStatus, MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
     machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
 };
-use cosmos_net::{ScriptId, ServerPacket};
+use cosmos_net::{PlayerId, PlayerPresence, ScriptId, ServerPacket};
 use cosmos_planet::{
     GameWorld, PlanetDef, extract_stack, gather_event_for_material, insert_stack,
     place_voxel_for_player, remove_voxel_for_player, starter_inventory, starter_quickbar,
@@ -241,6 +241,7 @@ pub struct InGameSession {
     active_blueprint: Option<Blueprint>,
     blueprint_name: String,
     chat: ChatState,
+    player_roster: FxHashMap<PlayerId, PlayerPresence>,
     toasts: VecDeque<AchievementToastViewModel>,
     pending_packets: Vec<ServerPacket>,
     stats: SurvivalStats,
@@ -493,6 +494,7 @@ impl InGameSession {
             active_blueprint: None,
             blueprint_name: "blueprint".to_owned(),
             chat: ChatState::new(),
+            player_roster: FxHashMap::default(),
             toasts: VecDeque::new(),
             pending_packets: Vec::new(),
             stats: Self::initial_stats(game_mode),
@@ -1679,6 +1681,61 @@ impl InGameSession {
 
     pub fn drain_packets(&mut self) -> Vec<ServerPacket> {
         self.pending_packets.drain(..).collect()
+    }
+
+    pub fn apply_server_packet(&mut self, packet: &ServerPacket) {
+        match packet {
+            ServerPacket::PlayerRoster { players } => {
+                self.player_roster.clear();
+                for player in players {
+                    let replaced = self.player_roster.insert(player.player, player.clone());
+                    assert!(
+                        replaced.is_none(),
+                        "player roster contains duplicate player {:?}",
+                        player.player
+                    );
+                }
+            }
+            ServerPacket::PlayerJoined { player } => {
+                let replaced = self.player_roster.insert(player.player, player.clone());
+                assert!(
+                    replaced.is_none(),
+                    "player join duplicated existing player {:?}",
+                    player.player
+                );
+            }
+            ServerPacket::PlayerLeft { player } => {
+                let removed = self.player_roster.remove(&player.player);
+                assert!(
+                    removed.is_some(),
+                    "player leave referenced unknown player {:?}",
+                    player.player
+                );
+            }
+            ServerPacket::Welcome { .. }
+            | ServerPacket::AuthChallenge { .. }
+            | ServerPacket::Pong { .. }
+            | ServerPacket::Ack { .. }
+            | ServerPacket::ChunkData(_)
+            | ServerPacket::EntityUpdate { .. }
+            | ServerPacket::CreatureSpawn(_)
+            | ServerPacket::CreatureUpdate(_)
+            | ServerPacket::CreatureDeath(_)
+            | ServerPacket::VoxelChange(_)
+            | ServerPacket::ChatBroadcast { .. }
+            | ServerPacket::ScriptSaved { .. }
+            | ServerPacket::ScriptOutput { .. }
+            | ServerPacket::ScriptError { .. }
+            | ServerPacket::VoiceFrame { .. }
+            | ServerPacket::AchievementUnlock { .. }
+            | ServerPacket::ScriptData { .. }
+            | ServerPacket::Error { .. } => {}
+        }
+    }
+
+    #[must_use]
+    pub fn player_roster(&self) -> Vec<PlayerPresence> {
+        self.player_roster.values().cloned().collect()
     }
 
     pub fn close_script_editor(&mut self) {

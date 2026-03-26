@@ -50,6 +50,12 @@ struct SaveThumbnailTexture {
     texture: TextureHandle,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChatUiAction {
+    Whisper(String),
+    ToggleMute(String),
+}
+
 fn fps_cap_interval(fps_cap: Option<u16>) -> Option<Duration> {
     fps_cap.map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps)))
 }
@@ -1018,6 +1024,38 @@ fn chat_color(kind: &ChatMessageKind) -> Color32 {
     }
 }
 
+fn draw_player_chat_action_label(
+    ui: &mut egui::Ui,
+    label: &str,
+    player_name: &str,
+    color: Color32,
+    muted: bool,
+    allow_whisper: bool,
+    hud: &SurvivalHudViewModel,
+    chat_action: &mut Option<ChatUiAction>,
+) {
+    let response =
+        ui.add(egui::Label::new(RichText::new(label).color(color)).sense(egui::Sense::click()));
+    if allow_whisper && response.clicked() {
+        *chat_action = Some(ChatUiAction::Whisper(player_name.to_owned()));
+    }
+    response.context_menu(|ui| {
+        if allow_whisper && ui.button(&hud.chat_action_whisper).clicked() {
+            *chat_action = Some(ChatUiAction::Whisper(player_name.to_owned()));
+            ui.close();
+        }
+        let mute_label = if muted {
+            &hud.chat_action_unmute
+        } else {
+            &hud.chat_action_mute
+        };
+        if ui.button(mute_label).clicked() {
+            *chat_action = Some(ChatUiAction::ToggleMute(player_name.to_owned()));
+            ui.close();
+        }
+    });
+}
+
 fn draw_warning_overlay(
     ctx: &egui::Context,
     warning_overlay: &WarningOverlayViewModel,
@@ -1922,11 +1960,6 @@ fn draw_screen_ui(
             egui::Area::new("chat_area".into())
                 .anchor(Align2::LEFT_BOTTOM, [16.0, -100.0])
                 .show(ctx, |ui| {
-                    enum ChatUiAction {
-                        Whisper(String),
-                        ToggleMute(String),
-                    }
-
                     egui::Frame::window(ui.style()).show(ui, |ui| {
                         ui.set_min_width(360.0);
                         let history = session.chat().history();
@@ -1946,32 +1979,16 @@ fn draw_screen_ui(
                             let sender_muted = player_entry && session.chat().is_muted(&sender);
                             ui.horizontal_wrapped(|ui| {
                                 if player_entry {
-                                    let response = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("{}:", sender)).color(color),
-                                        )
-                                        .sense(egui::Sense::click()),
+                                    draw_player_chat_action_label(
+                                        ui,
+                                        &format!("{sender}:"),
+                                        &sender,
+                                        color,
+                                        sender_muted,
+                                        true,
+                                        &hud,
+                                        &mut chat_action,
                                     );
-                                    if response.clicked() {
-                                        chat_action = Some(ChatUiAction::Whisper(sender.clone()));
-                                    }
-                                    response.context_menu(|ui| {
-                                        if ui.button(&hud.chat_action_whisper).clicked() {
-                                            chat_action =
-                                                Some(ChatUiAction::Whisper(sender.clone()));
-                                            ui.close();
-                                        }
-                                        let mute_label = if sender_muted {
-                                            &hud.chat_action_unmute
-                                        } else {
-                                            &hud.chat_action_mute
-                                        };
-                                        if ui.button(mute_label).clicked() {
-                                            chat_action =
-                                                Some(ChatUiAction::ToggleMute(sender.clone()));
-                                            ui.close();
-                                        }
-                                    });
                                 } else {
                                     ui.colored_label(color, format!("{}:", entry.sender));
                                 }
@@ -2014,9 +2031,27 @@ fn draw_screen_ui(
                         egui::ScrollArea::vertical()
                             .max_height(140.0)
                             .show(ui, |ui| {
+                                let mut chat_action = None;
                                 for player in &hud.player_roster.players {
+                                    let muted = session.chat().is_muted(&player.display_name);
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.small(&player.display_name);
+                                        let color = if player.is_self {
+                                            Color32::from_rgb(120, 220, 160)
+                                        } else if muted {
+                                            Color32::from_rgb(150, 150, 150)
+                                        } else {
+                                            Color32::WHITE
+                                        };
+                                        draw_player_chat_action_label(
+                                            ui,
+                                            &player.display_name,
+                                            &player.display_name,
+                                            color,
+                                            muted,
+                                            !player.is_self,
+                                            &hud,
+                                            &mut chat_action,
+                                        );
                                         if player.is_self {
                                             ui.small(
                                                 RichText::new(&hud_strings.player_badge_you)
@@ -2030,6 +2065,18 @@ fn draw_screen_ui(
                                             );
                                         }
                                     });
+                                }
+                                if let Some(action) = chat_action {
+                                    match action {
+                                        ChatUiAction::Whisper(player) => {
+                                            session.chat_mut().begin_whisper(&player);
+                                        }
+                                        ChatUiAction::ToggleMute(player) => {
+                                            let _ = session
+                                                .chat_mut()
+                                                .toggle_mute_with_feedback(&player);
+                                        }
+                                    }
                                 }
                             });
                         ui.add_space(8.0);

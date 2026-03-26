@@ -1703,6 +1703,11 @@ impl InGameSession {
                     "player join duplicated existing player {:?}",
                     player.player
                 );
+                self.chat.push(ChatEntry {
+                    sender: "system".to_owned(),
+                    content: format!("{} joined", player.display_name),
+                    kind: ChatMessageKind::PlayerJoined,
+                });
             }
             ServerPacket::PlayerLeft { player } => {
                 let removed = self.player_roster.remove(&player.player);
@@ -1711,6 +1716,28 @@ impl InGameSession {
                     "player leave referenced unknown player {:?}",
                     player.player
                 );
+                self.chat.push(ChatEntry {
+                    sender: "system".to_owned(),
+                    content: format!("{} left", player.display_name),
+                    kind: ChatMessageKind::PlayerLeft,
+                });
+            }
+            ServerPacket::ChatBroadcast {
+                sender_name,
+                content,
+            } => {
+                self.chat.push(ChatEntry {
+                    sender: sender_name.clone(),
+                    content: content.clone(),
+                    kind: ChatMessageKind::Player,
+                });
+            }
+            ServerPacket::Error { message } => {
+                self.chat.push(ChatEntry {
+                    sender: "system".to_owned(),
+                    content: message.clone(),
+                    kind: ChatMessageKind::System,
+                });
             }
             ServerPacket::Welcome { .. }
             | ServerPacket::AuthChallenge { .. }
@@ -1722,14 +1749,12 @@ impl InGameSession {
             | ServerPacket::CreatureUpdate(_)
             | ServerPacket::CreatureDeath(_)
             | ServerPacket::VoxelChange(_)
-            | ServerPacket::ChatBroadcast { .. }
             | ServerPacket::ScriptSaved { .. }
             | ServerPacket::ScriptOutput { .. }
             | ServerPacket::ScriptError { .. }
             | ServerPacket::VoiceFrame { .. }
             | ServerPacket::AchievementUnlock { .. }
-            | ServerPacket::ScriptData { .. }
-            | ServerPacket::Error { .. } => {}
+            | ServerPacket::ScriptData { .. } => {}
         }
     }
 
@@ -4293,6 +4318,7 @@ mod tests {
     use cosmos_core::biome::BiomeRegistry;
     use cosmos_core::coord::{LocalPos, WorldPos};
     use cosmos_core::direction::Direction;
+    use cosmos_core::identity::IdentityCode;
     use cosmos_core::item::{ItemRegistry, ItemStack};
     use cosmos_core::material::MaterialRegistry;
     use cosmos_core::poi::PoiRegistry;
@@ -4302,7 +4328,7 @@ mod tests {
         ChunkAgriData, CropState, LogisticsKind, LogisticsState, MachineRegistry, MachineStatus,
         MechanicalKind, MechanicalState, SignalVoxelState, SoilState,
     };
-    use cosmos_net::ServerPacket;
+    use cosmos_net::{PlayerId, PlayerPresence, ServerPacket};
     use cosmos_physics::KeplerOrbit;
     use cosmos_planet::{GameWorld, PlanetRegistry, VegetationRegistry};
     use cosmos_script::SCRIPT_ACTION_RANGE;
@@ -7318,6 +7344,102 @@ mod tests {
             Some(entry)
                 if entry.kind == ChatMessageKind::System
                     && entry.content == "singleplayer does not support /weather"
+        ));
+    }
+
+    #[test]
+    fn applying_social_packets_updates_chat_and_roster() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let lex = PlayerPresence {
+            player: PlayerId(7),
+            identity_code: IdentityCode::from_bytes([7; 8]),
+            display_name: "lex".into(),
+        };
+        let ally = PlayerPresence {
+            player: PlayerId(8),
+            identity_code: IdentityCode::from_bytes([8; 8]),
+            display_name: "ally".into(),
+        };
+
+        session.apply_server_packet(&ServerPacket::PlayerRoster {
+            players: vec![lex.clone()],
+        });
+        assert_eq!(session.player_roster(), vec![lex.clone()]);
+
+        session.apply_server_packet(&ServerPacket::PlayerJoined {
+            player: ally.clone(),
+        });
+        assert!(matches!(
+            session.chat().history().last(),
+            Some(entry)
+                if entry.sender == "system"
+                    && entry.content == "ally joined"
+                    && entry.kind == ChatMessageKind::PlayerJoined
+        ));
+
+        session.apply_server_packet(&ServerPacket::ChatBroadcast {
+            sender_name: "lex".into(),
+            content: "hello".into(),
+        });
+        assert!(matches!(
+            session.chat().history().last(),
+            Some(entry)
+                if entry.sender == "lex"
+                    && entry.content == "hello"
+                    && entry.kind == ChatMessageKind::Player
+        ));
+
+        session.apply_server_packet(&ServerPacket::PlayerLeft {
+            player: ally.clone(),
+        });
+        assert_eq!(session.player_roster(), vec![lex.clone()]);
+        assert!(matches!(
+            session.chat().history().last(),
+            Some(entry)
+                if entry.sender == "system"
+                    && entry.content == "ally left"
+                    && entry.kind == ChatMessageKind::PlayerLeft
+        ));
+    }
+
+    #[test]
+    fn applying_error_packet_surfaces_system_chat_message() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+
+        session.apply_server_packet(&ServerPacket::error("admin command unavailable"));
+
+        assert!(matches!(
+            session.chat().history().last(),
+            Some(entry)
+                if entry.sender == "system"
+                    && entry.content == "admin command unavailable"
+                    && entry.kind == ChatMessageKind::System
         ));
     }
 

@@ -2,6 +2,7 @@ mod actors;
 mod app;
 mod camera;
 mod game_mode;
+mod identity;
 mod i18n;
 mod import;
 mod ingame;

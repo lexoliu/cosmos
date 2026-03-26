@@ -70,6 +70,13 @@ pub struct LoadingStrings {
 pub struct SettingsStrings {
     pub title: String,
     pub language: String,
+    pub identity: String,
+    pub identity_code: String,
+    pub friends: String,
+    pub friend_code: String,
+    pub friend_count: String,
+    pub add_friend: String,
+    pub remove_friend: String,
     pub quality: String,
     pub render_scale: String,
     pub vsync: String,
@@ -114,6 +121,11 @@ pub struct SettingsStrings {
     pub simplified_chinese: String,
     pub korean: String,
     pub back: String,
+    pub friend_added: String,
+    pub friend_removed: String,
+    pub friend_already_added: String,
+    pub friend_missing: String,
+    pub friend_invalid: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

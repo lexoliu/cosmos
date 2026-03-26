@@ -2290,13 +2290,19 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
     let settings = &localizer.strings().settings;
     let mut draft = app.settings.clone();
     let mut go_back = false;
-    let mut awaiting_binding = match &app.screen {
-        AppScreen::Settings(state) => state.awaiting_binding,
+    let (mut awaiting_binding, mut friend_code_buffer, mut friend_status) = match &app.screen {
+        AppScreen::Settings(state) => (
+            state.awaiting_binding,
+            state.friend_code_buffer.clone(),
+            state.friend_status.clone(),
+        ),
         AppScreen::StartMenu(_)
         | AppScreen::Loading(_)
         | AppScreen::InGame(_)
         | AppScreen::Exiting => panic!("settings UI rendered outside settings screen"),
     };
+    let mut add_friend = false;
+    let mut remove_friend = false;
 
     egui::CentralPanel::default().show(ctx, |ui| {
         ui.vertical_centered(|ui| {
@@ -2310,6 +2316,30 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
                     language,
                     app.localizer.language_label(language),
                 );
+            }
+            ui.add_space(12.0);
+            ui.heading(&settings.identity);
+            ui.monospace(format!(
+                "{}: {}",
+                settings.identity_code,
+                app.identity_code_text()
+            ));
+            ui.heading(&settings.friends);
+            ui.label(format!("{}: {}", settings.friend_count, app.friend_count()));
+            ui.horizontal(|ui| {
+                ui.label(&settings.friend_code);
+                ui.add(egui::TextEdit::singleline(&mut friend_code_buffer).desired_width(300.0));
+            });
+            ui.horizontal(|ui| {
+                if ui.button(&settings.add_friend).clicked() {
+                    add_friend = true;
+                }
+                if ui.button(&settings.remove_friend).clicked() {
+                    remove_friend = true;
+                }
+            });
+            if let Some(status) = &friend_status {
+                ui.small(status);
             }
             ui.add_space(12.0);
             ui.label(&settings.quality);
@@ -2462,8 +2492,24 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
     if draft != app.settings {
         app.apply_settings(draft);
     }
+    if add_friend || remove_friend {
+        let result = if add_friend {
+            app.add_friend_code(&friend_code_buffer)
+        } else {
+            app.remove_friend_code(&friend_code_buffer)
+        };
+        friend_status = Some(match result {
+            Ok(()) if add_friend => settings.friend_added.clone(),
+            Ok(()) => settings.friend_removed.clone(),
+            Err(error) if error == "friend-already-added" => settings.friend_already_added.clone(),
+            Err(error) if error == "friend-missing" => settings.friend_missing.clone(),
+            Err(_) => settings.friend_invalid.clone(),
+        });
+    }
     if let AppScreen::Settings(state) = &mut app.screen {
         state.awaiting_binding = awaiting_binding;
+        state.friend_code_buffer = friend_code_buffer;
+        state.friend_status = friend_status;
     }
     if go_back {
         app.return_to_start_menu();

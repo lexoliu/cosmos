@@ -458,9 +458,11 @@ impl AppSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SettingsScreenState {
     pub awaiting_binding: Option<PendingBinding>,
+    pub friend_code_buffer: String,
+    pub friend_status: Option<String>,
 }
 
 #[must_use]

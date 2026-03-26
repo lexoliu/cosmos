@@ -46,6 +46,13 @@ fn language_bundles_load() {
     assert_eq!(en.strings().loading.title, "Launching Cosmos");
     assert_eq!(ja.strings().loading.generate_world, "ワールドを生成中");
     assert_eq!(en.strings().settings.language, "Language");
+    assert_eq!(en.strings().settings.identity, "Identity");
+    assert_eq!(en.strings().settings.identity_code, "Identity Code");
+    assert_eq!(en.strings().settings.friends, "Friends");
+    assert_eq!(en.strings().settings.friend_code, "Friend Code");
+    assert_eq!(en.strings().settings.friend_count, "Friend Count");
+    assert_eq!(en.strings().settings.add_friend, "Add Friend");
+    assert_eq!(en.strings().settings.remove_friend, "Remove Friend");
     assert_eq!(en.strings().settings.quality_standard, "Standard");
     assert_eq!(en.strings().settings.render_scale, "Render Scale");
     assert_eq!(en.strings().settings.vsync, "VSync");
@@ -61,6 +68,16 @@ fn language_bundles_load() {
     assert_eq!(zh.strings().settings.coordinates_visible, "显示坐标");
     assert_eq!(zh.strings().settings.accessibility, "辅助功能");
     assert_eq!(ja.strings().settings.back, "戻る");
+    assert_eq!(en.strings().settings.friend_added, "Friend added");
+    assert_eq!(
+        ja.strings().settings.friend_removed,
+        "フレンドを削除しました"
+    );
+    assert_eq!(zh.strings().settings.friend_already_added, "该好友已存在");
+    assert_eq!(
+        ko.strings().settings.friend_invalid,
+        "친구 코드가 올바르지 않습니다"
+    );
     assert_eq!(en.strings().script_editor.title, "Processor");
     assert_eq!(ja.strings().script_editor.save, "保存");
     assert_eq!(zh.strings().script_editor.terminal, "终端");

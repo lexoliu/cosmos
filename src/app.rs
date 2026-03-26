@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use cosmos_compiled_assets as compiled_assets;
@@ -7,6 +8,7 @@ use cosmos_core::behavior::BehaviorTreeRegistry;
 use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::WorldPos;
 use cosmos_core::creature::CreatureRegistry;
+use cosmos_core::identity::IdentityCode;
 use cosmos_core::item::ItemRegistry;
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::poi::PoiRegistry;
@@ -16,6 +18,7 @@ use cosmos_planet::{GameWorld, PlanetDef, PlanetRegistry, VegetationRegistry, ge
 
 use crate::game_mode::GameMode;
 use crate::i18n::{Language, Localizer};
+use crate::identity::{FriendList, LocalIdentity, default_friends_path, default_identity_path};
 use crate::ingame::InGameSession;
 use crate::loading::{LoadingPhase, LoadingState};
 use crate::menu::{StartMenuAction, StartMenuState};
@@ -139,6 +142,9 @@ pub struct CosmosApp {
     pub save_dir: PathBuf,
     pub settings: AppSettings,
     settings_path: PathBuf,
+    pub local_identity: LocalIdentity,
+    pub friends: FriendList,
+    friends_path: PathBuf,
     session_started_at: Option<Instant>,
 }
 
@@ -159,6 +165,11 @@ impl CosmosApp {
         let save_dir = save::default_singleplayer_save_dir();
         let settings_path = default_settings_path();
         let settings = AppSettings::load_or_default(&settings_path).expect("load app settings");
+        let identity_path = default_identity_path();
+        let local_identity =
+            LocalIdentity::load_or_generate(&identity_path).expect("load local identity");
+        let friends_path = default_friends_path();
+        let friends = FriendList::load_or_default(&friends_path).expect("load friend list");
         let menu = StartMenuState::default();
         let mut app = Self {
             screen: AppScreen::StartMenu(menu),
@@ -177,6 +188,9 @@ impl CosmosApp {
             save_dir,
             settings,
             settings_path,
+            local_identity,
+            friends,
+            friends_path,
             session_started_at: None,
         };
         app.refresh_start_menu_saves();
@@ -402,6 +416,40 @@ impl CosmosApp {
         self.settings
             .save(&self.settings_path)
             .expect("persist app settings");
+    }
+
+    fn persist_friends(&self) {
+        self.friends
+            .save(&self.friends_path)
+            .expect("persist friends");
+    }
+
+    #[must_use]
+    pub fn identity_code_text(&self) -> String {
+        self.local_identity.code().to_string()
+    }
+
+    #[must_use]
+    pub fn friend_count(&self) -> usize {
+        self.friends.len()
+    }
+
+    pub fn add_friend_code(&mut self, code_text: &str) -> Result<(), String> {
+        let code = IdentityCode::from_str(code_text.trim()).map_err(|error| error.to_string())?;
+        if !self.friends.insert(code) {
+            return Err("friend-already-added".to_owned());
+        }
+        self.persist_friends();
+        Ok(())
+    }
+
+    pub fn remove_friend_code(&mut self, code_text: &str) -> Result<(), String> {
+        let code = IdentityCode::from_str(code_text.trim()).map_err(|error| error.to_string())?;
+        if !self.friends.remove(&code) {
+            return Err("friend-missing".to_owned());
+        }
+        self.persist_friends();
+        Ok(())
     }
 
     fn elapsed_session_time(&self) -> Duration {

@@ -3,7 +3,8 @@ use cosmos_core::actor::ActorPose;
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, WorldPos};
 use cosmos_core::creature::{BodyVariation, DropEntry};
 use cosmos_core::identity::{
-    DisplayName, IdentityError, PUBLIC_KEY_BYTES, SIGNATURE_BYTES, SignedPlayerIdentity,
+    DisplayName, IdentityCode, IdentityError, PUBLIC_KEY_BYTES, SIGNATURE_BYTES,
+    SignedPlayerIdentity,
 };
 use cosmos_core::script::{ComputeChip, ScriptProgram};
 use cosmos_core::voxel::MaterialId;
@@ -77,6 +78,13 @@ pub struct ScriptData {
     pub running: bool,
     pub editor_buffer: String,
     pub program: ScriptProgram,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub struct PlayerPresence {
+    pub player: PlayerId,
+    pub identity_code: IdentityCode,
+    pub display_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]

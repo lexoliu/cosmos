@@ -40,9 +40,9 @@ use cosmos_industry::{
     machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
 };
 use cosmos_net::{
-    AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ClientPacket, PlayerId, PredictedInput,
-    PredictedState, PredictionHistory, RoutedPacket, ScriptId, ServerFrame, ServerPacket,
-    SessionId, Tick,
+    AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ClientPacket, PlayerId, PlayerPresence,
+    PredictedInput, PredictedState, PredictionHistory, RoutedPacket, ScriptId, ServerFrame,
+    ServerPacket, SessionId, Tick,
 };
 use cosmos_planet::{
     GameWorld, PlanetDef, gather_event_for_material, insert_stack, place_voxel_for_player,
@@ -424,6 +424,16 @@ struct PlayerState {
     connected: bool,
     inventory: Inventory,
     achievements: PlayerAchievements,
+}
+
+impl PlayerState {
+    fn presence(&self) -> PlayerPresence {
+        PlayerPresence {
+            player: self.player,
+            identity_code: self.identity_code,
+            display_name: self.display_name.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1295,6 +1305,12 @@ impl Server {
         session: SessionId,
         identity: SignedPlayerIdentity,
     ) -> Vec<RoutedPacket<ServerPacket>> {
+        let roster = self
+            .players
+            .iter()
+            .filter(|player| player.connected)
+            .map(PlayerState::presence)
+            .collect::<Vec<_>>();
         let player = PlayerId(self.next_player_id);
         self.next_player_id += 1;
         let identity_code = identity.code();
@@ -1349,7 +1365,16 @@ impl Server {
                     ServerPacket::chat_broadcast(record.sender, record.content).into_routed()
                 }),
         );
-        outgoing.push(ServerPacket::PlayerJoined { player }.into_routed());
+        if !roster.is_empty() {
+            outgoing.push(ServerPacket::PlayerRoster { players: roster }.into_routed());
+        }
+        let joined = self
+            .players
+            .iter()
+            .find(|state| state.player == player)
+            .unwrap_or_else(|| panic!("connected player {:?} missing from player state", player))
+            .presence();
+        outgoing.push(ServerPacket::PlayerJoined { player: joined }.into_routed());
         outgoing.push(
             ServerPacket::EntityUpdate {
                 player,
@@ -1372,10 +1397,21 @@ impl Server {
             return Vec::new();
         };
         let player = self.clients.remove(index).player;
+        let leaving = self
+            .players
+            .iter()
+            .find(|state| state.player == player)
+            .unwrap_or_else(|| {
+                panic!(
+                    "disconnecting player {:?} missing from player state",
+                    player
+                )
+            })
+            .presence();
         let state = self.player_mut(player);
         state.connected = false;
         self.persist_player(player);
-        vec![ServerPacket::PlayerLeft { player }.into_routed()]
+        vec![ServerPacket::PlayerLeft { player: leaving }.into_routed()]
     }
 
     fn handle_client_packet(
@@ -4292,6 +4328,7 @@ fn packet_is_broadcast(packet: &ServerPacket) -> bool {
         | ServerPacket::AuthChallenge { .. }
         | ServerPacket::Pong { .. }
         | ServerPacket::Ack { .. }
+        | ServerPacket::PlayerRoster { .. }
         | ServerPacket::ChunkData(_)
         | ServerPacket::ScriptSaved { .. }
         | ServerPacket::ScriptOutput { .. }
@@ -4349,8 +4386,8 @@ mod tests {
     };
     use cosmos_net::{
         AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ChunkSnapshotField, ClientEndpoint,
-        ClientPacket, PacketKind, PlayerId, ProtocolError, ScriptId, ServerFrame, ServerPacket,
-        SessionId, StreamChannel, Tick,
+        ClientPacket, PacketKind, PlayerId, PlayerPresence, ProtocolError, ScriptId, ServerFrame,
+        ServerPacket, SessionId, StreamChannel, Tick,
     };
     use cosmos_physics::KeplerOrbit;
     use cosmos_script::runtime::{OrbitContextSample, ThrusterSample};
@@ -4383,6 +4420,17 @@ mod tests {
 
     fn test_hello(session: SessionId) -> ClientPacket {
         ClientPacket::hello(session, 1, test_auth(session, [0; AUTH_CHALLENGE_BYTES]))
+    }
+
+    fn test_presence(session: SessionId, player: PlayerId) -> PlayerPresence {
+        PlayerPresence {
+            player,
+            identity_code: test_auth(session, [0; AUTH_CHALLENGE_BYTES])
+                .verify([0; AUTH_CHALLENGE_BYTES])
+                .expect("verified auth")
+                .code(),
+            display_name: format!("player-{}", session.0),
+        }
     }
 
     fn extract_invitation_code(outcome: &PacketOutcome) -> String {
@@ -7374,8 +7422,31 @@ mod tests {
         );
 
         let packets = server.disconnect(SessionId(3));
-        assert!(matches!(packets[0].packet, ServerPacket::PlayerLeft { .. }));
+        assert!(matches!(
+            &packets[0].packet,
+            ServerPacket::PlayerLeft { player } if player == &test_presence(SessionId(3), PlayerId(1))
+        ));
         assert!(!server.players[0].connected);
+    }
+
+    #[test]
+    fn joining_player_receives_existing_roster_with_identity_data() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(11), test_hello(SessionId(11)));
+
+        let packets = server.handle_client_packet(SessionId(12), test_hello(SessionId(12)));
+
+        assert!(packets.iter().any(|packet| matches!(
+            &packet.packet,
+            ServerPacket::PlayerRoster { players }
+                if players == &vec![test_presence(SessionId(11), PlayerId(1))]
+        )));
+        assert!(packets.iter().any(|packet| matches!(
+            &packet.packet,
+            ServerPacket::PlayerJoined { player }
+                if player == &test_presence(SessionId(12), PlayerId(2))
+        )));
     }
 
     #[test]

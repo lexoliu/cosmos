@@ -2,12 +2,12 @@ use cosmos_core::actor::ActorPose;
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::creature::{BodyVariation, DropEntry};
 use cosmos_core::direction::Direction;
-use cosmos_core::identity::DisplayName;
+use cosmos_core::identity::{DisplayName, IdentityCode};
 use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram, WasmComponent};
 use cosmos_net::{
     AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ClientPacket, CreatureDeath, CreatureSpawn,
-    CreatureUpdate, ScriptData, ServerFrame, ServerPacket, SessionId, StreamChannel, StreamRoute,
-    Tick,
+    CreatureUpdate, PlayerId, PlayerPresence, ScriptData, ServerFrame, ServerPacket, SessionId,
+    StreamChannel, StreamRoute, Tick,
 };
 use ed25519_dalek::SigningKey;
 
@@ -146,6 +146,14 @@ fn server_frames_coalesce_packets_by_channel_and_round_trip() {
         Tick(9),
         [
             ServerPacket::welcome(1).into_routed(),
+            ServerPacket::PlayerRoster {
+                players: vec![PlayerPresence {
+                    player: PlayerId(3),
+                    identity_code: IdentityCode::from_bytes([3; 8]),
+                    display_name: "player-3".into(),
+                }],
+            }
+            .into_routed(),
             ServerPacket::CreatureSpawn(CreatureSpawn {
                 creature_id: 3,
                 species_name: "boar".into(),
@@ -171,16 +179,17 @@ fn server_frames_coalesce_packets_by_channel_and_round_trip() {
     );
 
     assert_eq!(frame.tick, Tick(9));
-    assert_eq!(frame.chat.len(), 1);
+    assert_eq!(frame.chat.len(), 2);
     assert_eq!(frame.entity_state.len(), 1);
     assert_eq!(frame.voxel_ops.len(), 1);
 
     let decoded = ServerFrame::decode(&frame.encode()).expect("decode server frame");
     let routed = decoded.into_routed_packets();
-    assert_eq!(routed.len(), 3);
+    assert_eq!(routed.len(), 4);
     assert_eq!(routed[0].route.channel, StreamChannel::Chat);
-    assert_eq!(routed[1].route.channel, StreamChannel::VoxelOps);
-    assert_eq!(routed[2].route.channel, StreamChannel::EntityState);
+    assert_eq!(routed[1].route.channel, StreamChannel::Chat);
+    assert_eq!(routed[2].route.channel, StreamChannel::VoxelOps);
+    assert_eq!(routed[3].route.channel, StreamChannel::EntityState);
 }
 
 #[test]

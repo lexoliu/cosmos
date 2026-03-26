@@ -2,8 +2,8 @@ use crate::protocol::{
     PacketKind, ProtocolError,
     types::{
         AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, CreatureDeath, CreatureSpawn,
-        CreatureUpdate, PlayerId, ScriptData, ScriptId, SessionId, SubscribeRegion, Tick, Vec3Wire,
-        VoxelChange,
+        CreatureUpdate, PlayerId, PlayerPresence, ScriptData, ScriptId, SessionId, SubscribeRegion,
+        Tick, Vec3Wire, VoxelChange,
     },
 };
 use crate::transport::{StreamChannel, StreamRoute};
@@ -102,10 +102,13 @@ pub enum ServerPacket {
     CreatureDeath(CreatureDeath),
     VoxelChange(VoxelChange),
     PlayerJoined {
-        player: PlayerId,
+        player: PlayerPresence,
     },
     PlayerLeft {
-        player: PlayerId,
+        player: PlayerPresence,
+    },
+    PlayerRoster {
+        players: Vec<PlayerPresence>,
     },
     ChatBroadcast {
         sender_name: String,
@@ -221,6 +224,7 @@ impl ServerPacket {
             | Self::AuthChallenge { .. }
             | Self::Pong { .. }
             | Self::Ack { .. }
+            | Self::PlayerRoster { .. }
             | Self::PlayerJoined { .. }
             | Self::PlayerLeft { .. }
             | Self::ChatBroadcast { .. }

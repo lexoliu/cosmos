@@ -60,6 +60,6 @@ pub use frame::ServerFrame;
 pub use packet::{ClientPacket, RoutedPacket, ServerPacket};
 pub use types::{
     AUTH_CHALLENGE_BYTES, AuthIdentity, AuthRequest, ChunkDataPacket, CreatureDeath, CreatureSpawn,
-    CreatureUpdate, PlayerId, ScriptData, ScriptId, SessionId, SubscribeRegion, Tick, Vec3Wire,
-    VoxelChange,
+    CreatureUpdate, PlayerId, PlayerPresence, ScriptData, ScriptId, SessionId, SubscribeRegion,
+    Tick, Vec3Wire, VoxelChange,
 };

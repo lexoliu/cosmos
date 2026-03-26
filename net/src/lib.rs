@@ -11,8 +11,8 @@ pub use prediction::{PredictedInput, PredictedState, PredictionHistory};
 pub use protocol::{
     AUTH_CHALLENGE_BYTES, AuthIdentity, AuthRequest, ChunkDataPacket, ChunkSnapshotField,
     ClientPacket, CreatureDeath, CreatureSpawn, CreatureUpdate, PacketKind, PlayerId,
-    ProtocolError, RoutedPacket, ScriptData, ScriptId, ServerFrame, ServerPacket, SessionId,
-    SubscribeRegion, Tick, Vec3Wire, VoxelChange,
+    PlayerPresence, ProtocolError, RoutedPacket, ScriptData, ScriptId, ServerFrame, ServerPacket,
+    SessionId, SubscribeRegion, Tick, Vec3Wire, VoxelChange,
 };
 pub use scheduler::{
     ActorTask, CheckerboardBatch, ChunkColor, LocalScheduler, SchedulerConfig, TickReport,

@@ -434,6 +434,11 @@ impl CosmosApp {
         self.friends.len()
     }
 
+    #[must_use]
+    pub fn friend_code_texts(&self) -> Vec<String> {
+        self.friends.iter().map(ToString::to_string).collect()
+    }
+
     pub fn add_friend_code(&mut self, code_text: &str) -> Result<(), String> {
         let code = IdentityCode::from_str(code_text.trim()).map_err(|error| error.to_string())?;
         if !self.friends.insert(code) {

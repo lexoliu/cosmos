@@ -2355,6 +2355,7 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
     };
     let mut add_friend = false;
     let mut remove_friend = false;
+    let mut remove_friend_code = None;
 
     egui::CentralPanel::default().show(ctx, |ui| {
         ui.vertical_centered(|ui| {
@@ -2390,6 +2391,21 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
                     remove_friend = true;
                 }
             });
+            let friend_codes = app.friend_code_texts();
+            if !friend_codes.is_empty() {
+                egui::ScrollArea::vertical()
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        for code in &friend_codes {
+                            ui.horizontal(|ui| {
+                                ui.monospace(code);
+                                if ui.small_button(&settings.remove_friend).clicked() {
+                                    remove_friend_code = Some(code.clone());
+                                }
+                            });
+                        }
+                    });
+            }
             if let Some(status) = &friend_status {
                 ui.small(status);
             }
@@ -2544,11 +2560,15 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
     if draft != app.settings {
         app.apply_settings(draft);
     }
-    if add_friend || remove_friend {
+    if add_friend || remove_friend || remove_friend_code.is_some() {
         let result = if add_friend {
             app.add_friend_code(&friend_code_buffer)
         } else {
-            app.remove_friend_code(&friend_code_buffer)
+            app.remove_friend_code(
+                remove_friend_code
+                    .as_deref()
+                    .unwrap_or(friend_code_buffer.as_str()),
+            )
         };
         friend_status = Some(match result {
             Ok(()) if add_friend => settings.friend_added.clone(),

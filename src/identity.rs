@@ -220,4 +220,18 @@ mod tests {
 
         assert!(friends.is_empty());
     }
+
+    #[test]
+    fn friend_list_iteration_is_stable_for_settings_display() {
+        let alpha = IdentityCode::from_bytes([1; 8]);
+        let beta = IdentityCode::from_bytes([2; 8]);
+        let mut friends = FriendList::default();
+
+        assert!(friends.insert(beta));
+        assert!(friends.insert(alpha));
+
+        let displayed = friends.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+        assert_eq!(displayed, vec![alpha.to_string(), beta.to_string()]);
+    }
 }

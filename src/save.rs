@@ -59,6 +59,7 @@ struct StoredBlueprint {
 pub struct ResumeSnapshot {
     pub player: cosmos_storage::PlayerRecord,
     pub chunks: Vec<ChunkRecord>,
+    pub placed_voxels: Vec<cosmos_core::coord::WorldPos>,
     pub creatures: Vec<CreatureRecord>,
     pub machines: Vec<MachineRecord>,
     pub scripts: Vec<ScriptRecord>,
@@ -422,6 +423,7 @@ pub fn save_singleplayer_session(
         .collect::<Vec<_>>();
     storage.write_chunk_batch(&chunks)?;
     storage.write_player(LOCAL_PLAYER_ID, &session.snapshot_player_record())?;
+    storage.replace_placed_voxels(&session.snapshot_placed_voxels())?;
     storage.replace_creatures(&session.snapshot_creature_records())?;
     storage.replace_machines(&session.snapshot_machine_records())?;
     storage.replace_scripts(&session.snapshot_script_records())?;
@@ -461,6 +463,7 @@ pub fn load_singleplayer_snapshot(save_dir: &Path) -> anyhow::Result<Option<Resu
     Ok(Some(ResumeSnapshot {
         player,
         chunks: storage.load_chunks()?,
+        placed_voxels: storage.load_placed_voxels()?,
         creatures: storage.load_creatures()?,
         machines: storage.load_machines()?,
         scripts: storage
@@ -488,6 +491,7 @@ impl ResumeSnapshot {
 
     pub fn restore_session(&self, session: &mut InGameSession) {
         session.restore_player_record(self.player.clone());
+        session.restore_placed_voxels(&self.placed_voxels);
         session.restore_chat_records(&self.chat);
         session.restore_creature_records(&self.creatures);
         session.restore_machine_records(&self.machines);
@@ -810,6 +814,116 @@ mod tests {
         assert_eq!(restored.progress(), session.progress());
         assert_eq!(restored.chat().history(), session.chat().history());
         assert_eq!(restored.creature_count(), session.creature_count());
+    }
+
+    #[test]
+    fn singleplayer_save_round_trips_adventure_placed_voxels() {
+        let dir = tempdir().expect("tempdir");
+        let save_dir = dir.path().join("singleplayer");
+        let planets = compiled_assets::planets();
+        let biomes = compiled_assets::biomes();
+        let vegetation = compiled_assets::vegetation();
+        let pois = compiled_assets::pois();
+        let items = compiled_assets::items();
+        let materials = compiled_assets::materials();
+        let machines = compiled_assets::machines();
+        let recipes = compiled_assets::recipes();
+        let achievements = compiled_assets::achievements();
+        let creatures = compiled_assets::creatures();
+        let behaviors = compiled_assets::behaviors();
+        let active_planet = planets
+            .get_by_name("start")
+            .expect("missing start planet")
+            .clone();
+        let mut world = GameWorld::new(
+            planets.clone(),
+            biomes.clone(),
+            vegetation.clone(),
+            pois.clone(),
+            creatures.clone(),
+            behaviors.clone(),
+        );
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Adventure,
+            items.clone(),
+            materials.clone(),
+            machines.clone(),
+            recipes.clone(),
+            achievements.clone(),
+        );
+        let support_pos = cosmos_core::coord::WorldPos {
+            x: session.player_position().x,
+            y: session.player_position().y + 1,
+            z: session.player_position().z,
+        };
+        let placed_pos = cosmos_core::coord::WorldPos {
+            x: support_pos.x + 1,
+            y: support_pos.y,
+            z: support_pos.z,
+        };
+        let _ = session.world_mut().set_voxel_lazy(
+            support_pos,
+            cosmos_core::voxel::Voxel {
+                material: active_planet.surface_material,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(placed_pos, cosmos_core::voxel::Voxel::VACUUM);
+        session.apply_probe(crate::ingame::InteractionProbeResult {
+            hit: Some(crate::ingame::InteractionTarget {
+                hit: support_pos,
+                place: placed_pos,
+                face: Direction::PosX,
+                material: active_planet.surface_material,
+            }),
+        });
+        assert!(session.place_selected());
+        let _ = session.tick_world();
+
+        save_singleplayer_session(&save_dir, &session, std::time::Duration::from_secs(1))
+            .expect("save session");
+        let snapshot = load_singleplayer_snapshot(&save_dir)
+            .expect("load snapshot")
+            .expect("saved snapshot");
+        assert_eq!(snapshot.placed_voxels, vec![placed_pos]);
+
+        let mut restored_world =
+            GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
+        restored_world.prewarm_spawn_area(&active_planet, 1);
+        snapshot
+            .restore_world(&mut restored_world)
+            .expect("restore world");
+        let mut restored = InGameSession::new(
+            restored_world,
+            active_planet,
+            GameMode::Adventure,
+            items,
+            materials,
+            machines,
+            recipes,
+            achievements,
+        );
+        snapshot.restore_session(&mut restored);
+        restored.apply_probe(crate::ingame::InteractionProbeResult {
+            hit: Some(crate::ingame::InteractionTarget {
+                hit: placed_pos,
+                place: cosmos_core::coord::WorldPos {
+                    x: placed_pos.x + 1,
+                    y: placed_pos.y,
+                    z: placed_pos.z,
+                },
+                face: Direction::PosX,
+                material: restored.world().voxels().get_voxel(placed_pos).material,
+            }),
+        });
+
+        assert!(restored.break_target());
+        assert_eq!(restored.world().voxels().get_voxel(placed_pos).material, 0);
     }
 
     #[test]

@@ -66,7 +66,7 @@ use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
 use quinn::{RecvStream, SendStream};
 use rand_core::RngCore;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, MissedTickBehavior};
@@ -963,6 +963,7 @@ pub struct Server {
     storage: StorageDatabase,
     next_player_id: u64,
     machine_blocks: FxHashMap<WorldPos, ServerMachineState>,
+    placed_voxels: FxHashSet<WorldPos>,
     mechanical_blocks: FxHashMap<WorldPos, MechanicalState>,
     processor_thrusters: FxHashMap<WorldPos, ThrusterSample>,
     processor_orbits: FxHashMap<WorldPos, OrbitContextSample>,
@@ -1033,6 +1034,7 @@ impl Server {
             storage,
             next_player_id: 1,
             machine_blocks: FxHashMap::default(),
+            placed_voxels: FxHashSet::default(),
             mechanical_blocks: FxHashMap::default(),
             processor_thrusters: FxHashMap::default(),
             processor_orbits: FxHashMap::default(),
@@ -1045,6 +1047,7 @@ impl Server {
             next_robot_id: 1,
         };
         server.restore_chunks();
+        server.restore_placed_voxels();
         server.restore_machine_blocks();
         server.restore_robots();
         server.restore_scripts();
@@ -1077,6 +1080,7 @@ impl Server {
             .world
             .prewarm_spawn_area(&server.active_planet, server.config.prewarm_radius);
         server.restore_chunks();
+        server.restore_placed_voxels();
         server.machine_blocks.clear();
         server.restore_machine_blocks();
         server.restore_robots();
@@ -1658,12 +1662,17 @@ impl Server {
         material: u16,
     ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = self.player_for_session(session).player;
-        let placed = if material == self.robot_material() {
+        let built = if material == self.robot_material() {
             self.spawn_robot(pos);
             false
         } else {
-            place_voxel_for_player(&mut self.world, &self.materials, pos, material)
+            let built = place_voxel_for_player(&mut self.world, &self.materials, pos, material);
+            self.placed_voxels.insert(pos);
+            built
         };
+        if material == self.robot_material() {
+            self.placed_voxels.insert(pos);
+        }
         if self.machines.get_by_material(material).is_some() {
             self.machine_blocks
                 .insert(pos, self.default_machine_state(material));
@@ -1671,7 +1680,7 @@ impl Server {
         let mut outgoing = vec![
             ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material }).into_routed(),
         ];
-        if placed {
+        if built {
             let unlocked = {
                 let registry = self.achievements.clone();
                 self.player_mut(player)
@@ -1703,6 +1712,9 @@ impl Server {
         pos: WorldPos,
     ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = self.player_for_session(session).player;
+        if !self.can_player_remove_voxel(player, pos) {
+            return Vec::new();
+        }
         let Some(material) = self.remove_world_actor_or_voxel(pos) else {
             return Vec::new();
         };
@@ -2155,6 +2167,7 @@ impl Server {
         self.persist_machines();
         self.persist_creatures();
         self.persist_players();
+        self.persist_placed_voxels();
         self.persist_all_scripts();
         let backup_path = self
             .create_backup_file()
@@ -2345,6 +2358,18 @@ impl Server {
             .expect("persist machine snapshot");
     }
 
+    fn snapshot_placed_voxels(&self) -> Vec<WorldPos> {
+        let mut positions = self.placed_voxels.iter().copied().collect::<Vec<_>>();
+        positions.sort_unstable_by_key(|pos| (pos.x, pos.y, pos.z));
+        positions
+    }
+
+    fn persist_placed_voxels(&self) {
+        self.storage
+            .replace_placed_voxels(&self.snapshot_placed_voxels())
+            .expect("persist placed voxel snapshot");
+    }
+
     fn persist_player(&self, player: PlayerId) {
         let state = self
             .players
@@ -2377,6 +2402,11 @@ impl Server {
         for state in &self.players {
             self.persist_player(state.player);
         }
+    }
+
+    fn can_player_remove_voxel(&self, player: PlayerId, pos: WorldPos) -> bool {
+        !matches!(self.player(player).mode, ServerPlayerMode::Adventure)
+            || self.placed_voxels.contains(&pos)
     }
 
     fn restore_creatures(&mut self) -> bool {
@@ -2446,6 +2476,13 @@ impl Server {
             .iter()
             .find(|state| state.player == player)
             .expect("connected client missing player state")
+    }
+
+    fn player(&self, player: PlayerId) -> &PlayerState {
+        self.players
+            .iter()
+            .find(|state| state.player == player)
+            .expect("player state missing")
     }
 
     fn player_mut(&mut self, player: PlayerId) -> &mut PlayerState {
@@ -2539,6 +2576,7 @@ impl Server {
             "server robot spawn at {pos:?} replaced non-empty voxel {}",
             replaced.material
         );
+        self.placed_voxels.insert(pos);
         self.robots.push(ServerRobotState {
             id: self.next_robot_id,
             pose: ActorPose {
@@ -2570,10 +2608,12 @@ impl Server {
             let _ = self
                 .world
                 .set_voxel_lazy(robot.pose.position, Voxel::VACUUM);
+            self.placed_voxels.remove(&robot.pose.position);
             return Some(robot.material);
         }
         let removed = remove_voxel_for_player(&mut self.world, pos);
         if removed.is_some() {
+            self.placed_voxels.remove(&pos);
             self.machine_blocks.remove(&pos);
             self.mechanical_blocks.remove(&pos);
             if let Some(processor) = self.script_runtime.get_by_pos(pos).cloned() {
@@ -2600,6 +2640,15 @@ impl Server {
             self.world.voxels_mut().insert_chunk(chunk);
         }
         self.world.voxels_mut().clear_dirty();
+    }
+
+    fn restore_placed_voxels(&mut self) {
+        self.placed_voxels = self
+            .storage
+            .load_placed_voxels()
+            .expect("load placed voxel snapshot")
+            .into_iter()
+            .collect();
     }
 
     fn restore_machine_blocks(&mut self) {
@@ -3338,6 +3387,7 @@ impl Server {
                             target,
                             material,
                         );
+                        self.placed_voxels.insert(target);
                         if self.machines.get_by_material(material).is_some() {
                             self.machine_blocks
                                 .insert(target, self.default_machine_state(material));
@@ -3476,6 +3526,7 @@ impl Server {
                             format!("script agri.harvest target {:?} failed: {}", target, error),
                         )
                     })?;
+                    self.placed_voxels.remove(&target);
                 }
                 ScriptEffect::AgriculturePlant {
                     offset,
@@ -3495,6 +3546,7 @@ impl Server {
                             format!("script agri.plant target {:?} failed: {}", target, error),
                         )
                     })?;
+                    self.placed_voxels.insert(target);
                 }
                 ScriptEffect::AgricultureFertilize { offset } => {
                     let target = offset_world_pos(output.pos, offset);
@@ -3679,6 +3731,8 @@ impl Server {
                 ..Voxel::VACUUM
             },
         );
+        self.placed_voxels.remove(&origin);
+        self.placed_voxels.insert(next);
         robot.traveled_voxels += 1;
         self.robots[index] = robot.clone();
         outgoing.push(
@@ -3715,6 +3769,7 @@ impl Server {
             self.persist_machines();
             self.persist_creatures();
             self.persist_players();
+            self.persist_placed_voxels();
         }
         outgoing
     }
@@ -4563,6 +4618,78 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(distances.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
+    #[test]
+    fn adventure_players_cannot_remove_natural_voxels() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = ServerConfig::new(1);
+        config.default_player_mode = ServerPlayerMode::Adventure;
+        let mut server = Server::with_config(dir.path().join("server.redb"), config);
+        let session = SessionId(7);
+        let _ = server.handle_client_packet(session, test_hello(session));
+        let player_pos = server.player_for_session(session).position;
+        let target = WorldPos {
+            x: player_pos.x,
+            y: player_pos.y + 1,
+            z: player_pos.z,
+        };
+        let material = server.active_planet.surface_material;
+        let _ = server.world.set_voxel_lazy(
+            target,
+            Voxel {
+                material,
+                ..Voxel::VACUUM
+            },
+        );
+
+        assert!(server.handle_remove_voxel(session, target).is_empty());
+        assert_eq!(server.world.get_voxel_lazy(target).material, material);
+    }
+
+    #[test]
+    fn adventure_players_can_remove_player_placed_voxels() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = ServerConfig::new(1);
+        config.default_player_mode = ServerPlayerMode::Adventure;
+        let mut server = Server::with_config(dir.path().join("server.redb"), config);
+        let session = SessionId(8);
+        let _ = server.handle_client_packet(session, test_hello(session));
+        let player_pos = server.player_for_session(session).position;
+        let support = WorldPos {
+            x: player_pos.x,
+            y: player_pos.y + 1,
+            z: player_pos.z,
+        };
+        let placed = WorldPos {
+            x: support.x,
+            y: support.y + 1,
+            z: support.z,
+        };
+        let surface_material = server.active_planet.surface_material;
+        let _ = server.world.set_voxel_lazy(
+            support,
+            Voxel {
+                material: surface_material,
+                ..Voxel::VACUUM
+            },
+        );
+        let _ = server.world.set_voxel_lazy(placed, Voxel::VACUUM);
+
+        let placed_packets = server.handle_place_voxel(session, placed, surface_material);
+        assert!(
+            placed_packets
+                .iter()
+                .any(|packet| matches!(&packet.packet, ServerPacket::VoxelChange(change) if change.pos == placed && change.material == surface_material))
+        );
+
+        let removed_packets = server.handle_remove_voxel(session, placed);
+        assert!(
+            removed_packets
+                .iter()
+                .any(|packet| matches!(&packet.packet, ServerPacket::VoxelChange(change) if change.pos == placed && change.material == 0))
+        );
+        assert_eq!(server.world.get_voxel_lazy(placed).material, 0);
     }
 
     #[test]

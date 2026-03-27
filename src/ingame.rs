@@ -236,6 +236,7 @@ pub struct InGameSession {
     next_script_id: u64,
     achievements: AchievementRegistry,
     progress: PlayerAchievements,
+    placed_voxels: FxHashSet<WorldPos>,
     quickbar: [usize; QUICKBAR_SIZE],
     quickbar_index: usize,
     inventory: Inventory,
@@ -502,6 +503,7 @@ impl InGameSession {
             next_script_id: 1,
             achievements,
             progress: PlayerAchievements::new(),
+            placed_voxels: FxHashSet::default(),
             quickbar,
             quickbar_index: 0,
             inventory,
@@ -981,6 +983,13 @@ impl InGameSession {
         }
     }
 
+    #[must_use]
+    pub fn snapshot_placed_voxels(&self) -> Vec<WorldPos> {
+        let mut positions = self.placed_voxels.iter().copied().collect::<Vec<_>>();
+        positions.sort_unstable_by_key(|pos| (pos.x, pos.y, pos.z));
+        positions
+    }
+
     pub fn restore_player_record(&mut self, record: PlayerRecord) {
         let pose = self.player.pose();
         self.player.set_pose(ActorPose {
@@ -1008,6 +1017,10 @@ impl InGameSession {
             record.achievements.progress,
         );
         self.record_player_scent(record.position);
+    }
+
+    pub fn restore_placed_voxels(&mut self, positions: &[WorldPos]) {
+        self.placed_voxels = positions.iter().copied().collect();
     }
 
     #[must_use]
@@ -1667,6 +1680,9 @@ impl InGameSession {
                     changed = true;
                     removed_count = removed_count.saturating_add(1);
                 }
+                continue;
+            }
+            if !self.can_break_placed_voxel(pos) {
                 continue;
             }
             let Some(material) = self.remove_world_actor_or_voxel(pos) else {
@@ -2727,11 +2743,15 @@ impl InGameSession {
             let _ = self
                 .world
                 .set_voxel_lazy(robot.pose().position, cosmos_core::voxel::Voxel::VACUUM);
+            self.placed_voxels.remove(&robot.pose().position);
             return Some(robot.material);
         }
         let removed = remove_voxel_for_player(&mut self.world, pos);
         if removed == Some(self.processor_material()) {
             self.remove_processor_block(pos);
+        }
+        if removed.is_some() {
+            self.placed_voxels.remove(&pos);
         }
         removed
     }
@@ -2762,6 +2782,10 @@ impl InGameSession {
             .filter(|(pos, _)| can_interact_with(&self.player, *pos))
             .filter(|(pos, _)| self.world.get_voxel_lazy(*pos).material == 0)
             .collect()
+    }
+
+    fn can_break_placed_voxel(&self, pos: WorldPos) -> bool {
+        !matches!(self.game_mode, GameMode::Adventure) || self.placed_voxels.contains(&pos)
     }
 
     fn place_materials(&mut self, placements: &[(WorldPos, MaterialId)]) -> bool {
@@ -2803,9 +2827,14 @@ impl InGameSession {
 
     fn place_material_at(&mut self, pos: WorldPos, material: MaterialId) -> (bool, bool) {
         if material == self.robot_material() {
-            return (self.deploy_robot(pos), false);
+            let placed = self.deploy_robot(pos);
+            if placed {
+                self.placed_voxels.insert(pos);
+            }
+            return (placed, false);
         }
         let built_shelter = place_voxel_for_player(&mut self.world, &self.materials, pos, material);
+        self.placed_voxels.insert(pos);
         if material == self.processor_material() {
             let state = self.default_processor_state(pos, material);
             self.machine_blocks.insert(pos, state.machine.clone());
@@ -3161,6 +3190,7 @@ impl InGameSession {
                         ..cosmos_core::voxel::Voxel::VACUUM
                     },
                 );
+                self.placed_voxels.insert(target);
                 self.pending_packets
                     .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
                         pos: target,
@@ -3176,6 +3206,7 @@ impl InGameSession {
                 let _ = self
                     .world
                     .set_voxel_lazy(target, cosmos_core::voxel::Voxel::VACUUM);
+                self.placed_voxels.remove(&target);
                 self.pending_packets
                     .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
                         pos: target,
@@ -3289,7 +3320,9 @@ impl InGameSession {
                 )
                 .map_err(|error| {
                     format!("script agri.harvest target {:?} failed: {}", target, error)
-                })
+                })?;
+                self.placed_voxels.remove(&target);
+                Ok(())
             }
             ScriptEffect::AgriculturePlant {
                 offset,
@@ -3303,7 +3336,9 @@ impl InGameSession {
                     target,
                     seed_material,
                 )
-                .map_err(|error| format!("script agri.plant target {:?} failed: {}", target, error))
+                .map_err(|error| format!("script agri.plant target {:?} failed: {}", target, error))?;
+                self.placed_voxels.insert(target);
+                Ok(())
             }
             ScriptEffect::AgricultureFertilize { offset } => {
                 let target = Self::offset_world_pos(processor_pos, offset);
@@ -4583,15 +4618,17 @@ impl InGameSession {
             return false;
         };
         let material = robot.material;
-        let moved = if move_materialized_actor(
+        let origin = robot.pose().position;
+        let moved = if let Some(next) = move_materialized_actor(
             &mut robot,
             &mut self.world,
             &mut self.pending_packets,
             material,
             target,
         )
-        .is_some()
         {
+            self.placed_voxels.remove(&origin);
+            self.placed_voxels.insert(next);
             robot.traveled_voxels += 1;
             self.apply_event("robot_move_voxel", 1);
             true
@@ -5083,6 +5120,96 @@ mod tests {
                 .progress()
                 .is_unlocked(&cosmos_core::achievement::AchievementId::new("lumberjack"))
         );
+    }
+
+    #[test]
+    fn adventure_mode_cannot_break_natural_voxels() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Adventure,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let target_pos = offset(session.player_position(), 0, 1, 0);
+        let _ = session.world_mut().set_voxel_lazy(
+            target_pos,
+            cosmos_core::voxel::Voxel {
+                material: active_planet.surface_material,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: target_pos,
+                place: offset(target_pos, 0, 1, 0),
+                face: Direction::PosY,
+                material: active_planet.surface_material,
+            }),
+        });
+
+        assert!(!session.break_target());
+        assert_eq!(
+            session.world().voxels().get_voxel(target_pos).material,
+            active_planet.surface_material
+        );
+    }
+
+    #[test]
+    fn adventure_mode_can_break_player_placed_voxels() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Adventure,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let support_pos = offset(session.player_position(), 0, 1, 0);
+        let placed_pos = offset(session.player_position(), 1, 1, 0);
+        let _ = session.world_mut().set_voxel_lazy(
+            support_pos,
+            cosmos_core::voxel::Voxel {
+                material: active_planet.surface_material,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(placed_pos, cosmos_core::voxel::Voxel::VACUUM);
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: support_pos,
+                place: placed_pos,
+                face: Direction::PosX,
+                material: active_planet.surface_material,
+            }),
+        });
+        assert!(session.place_selected());
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: placed_pos,
+                place: offset(placed_pos, 1, 0, 0),
+                face: Direction::PosX,
+                material: session.selected_material(),
+            }),
+        });
+
+        assert!(session.break_target());
+        assert_eq!(session.world().voxels().get_voxel(placed_pos).material, 0);
     }
 
     #[test]

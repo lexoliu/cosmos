@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use crate::facade::{DirtyChunk, StorageCommand};
 use crate::record::{
     CHUNK_KEY_LEN, ChatRecord, CreatureRecord, MachineRecord, PlayerRecord, ScriptRecord,
-    WORLD_POS_KEY_LEN,
+    WORLD_POS_KEY_LEN, world_pos_from_key, world_pos_key,
 };
 
 const CHUNK_TABLE: TableDefinition<[u8; CHUNK_KEY_LEN], &[u8]> = TableDefinition::new("chunk");
@@ -19,6 +19,8 @@ const MACHINE_TABLE: TableDefinition<[u8; WORLD_POS_KEY_LEN], &[u8]> =
 const CHAT_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("chat");
 const CREATURE_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("creature");
 const PLAYER_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("player");
+const PLACED_VOXEL_TABLE: TableDefinition<[u8; WORLD_POS_KEY_LEN], &[u8]> =
+    TableDefinition::new("placed_voxel");
 const EVENT_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("event");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +73,9 @@ impl StorageDatabase {
             let _ = write
                 .open_table(PLAYER_TABLE)
                 .context("open player table")?;
+            let _ = write
+                .open_table(PLACED_VOXEL_TABLE)
+                .context("open placed voxel table")?;
             let _ = write.open_table(EVENT_TABLE).context("open event table")?;
         }
         write.commit().context("commit redb schema init")?;
@@ -253,6 +258,38 @@ impl StorageDatabase {
         Ok(())
     }
 
+    pub fn replace_placed_voxels(
+        &self,
+        positions: &[cosmos_core::coord::WorldPos],
+    ) -> anyhow::Result<()> {
+        let write = self.db.begin_write().context("begin placed voxel write")?;
+        {
+            let mut table = write
+                .open_table(PLACED_VOXEL_TABLE)
+                .context("open placed voxel table for write")?;
+            let mut existing = Vec::new();
+            for entry in table.iter().context("iterate placed voxel table")? {
+                let (key, _) = entry.context("read placed voxel entry")?;
+                existing.push(key.value());
+            }
+            for key in existing {
+                if positions.iter().any(|&pos| world_pos_key(pos) == key) {
+                    continue;
+                }
+                table
+                    .remove(key)
+                    .context("remove stale placed voxel record")?;
+            }
+            for &pos in positions {
+                table
+                    .insert(world_pos_key(pos), [1u8].as_slice())
+                    .context("insert placed voxel record")?;
+            }
+        }
+        write.commit().context("commit placed voxel write")?;
+        Ok(())
+    }
+
     pub fn load_chunk(
         &self,
         key: [u8; CHUNK_KEY_LEN],
@@ -389,6 +426,19 @@ impl StorageDatabase {
         Ok(Some(
             bitcode::decode::<PlayerRecord>(value.value()).context("decode player record")?,
         ))
+    }
+
+    pub fn load_placed_voxels(&self) -> anyhow::Result<Vec<cosmos_core::coord::WorldPos>> {
+        let read = self.db.begin_read().context("begin placed voxel read")?;
+        let table = read
+            .open_table(PLACED_VOXEL_TABLE)
+            .context("open placed voxel table for read")?;
+        let mut positions = Vec::new();
+        for entry in table.iter().context("iterate placed voxel table")? {
+            let (key, _) = entry.context("read placed voxel entry")?;
+            positions.push(world_pos_from_key(key.value()));
+        }
+        Ok(positions)
     }
 }
 
@@ -717,5 +767,24 @@ mod tests {
         let loaded = db.load_machines().expect("load machines");
 
         assert_eq!(loaded, machines);
+    }
+
+    #[test]
+    fn database_round_trips_placed_voxels() {
+        let dir = tempdir().expect("tempdir");
+        let db = StorageDatabase::open(dir.path().join("storage.redb")).expect("open db");
+        let positions = vec![
+            WorldPos { x: 4, y: 5, z: 6 },
+            WorldPos { x: -3, y: 9, z: 1 },
+        ];
+
+        db.replace_placed_voxels(&positions)
+            .expect("write placed voxels");
+        let mut loaded = db.load_placed_voxels().expect("load placed voxels");
+        loaded.sort_unstable_by_key(|pos| (pos.x, pos.y, pos.z));
+        let mut expected = positions;
+        expected.sort_unstable_by_key(|pos| (pos.x, pos.y, pos.z));
+
+        assert_eq!(loaded, expected);
     }
 }

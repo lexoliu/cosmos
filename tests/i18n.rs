@@ -52,6 +52,14 @@ fn language_bundles_load() {
     assert_eq!(ko.strings().settings.korean, "한국어");
     assert_eq!(en.strings().loading.title, "Launching Cosmos");
     assert_eq!(ja.strings().loading.generate_world, "ワールドを生成中");
+    assert_eq!(en.strings().loading.open_host, "Opening host server");
+    assert_eq!(ja.strings().loading.connect_server, "サーバーに接続中");
+    assert_eq!(zh.strings().loading.sync_world, "正在同步世界");
+    assert_eq!(ko.strings().loading.sync_world, "월드를 동기화하는 중");
+    assert_eq!(en.strings().menu.host_game, "Host Game");
+    assert_eq!(ja.strings().menu.join_server, "サーバー参加");
+    assert_eq!(zh.strings().menu.player_name, "玩家名称");
+    assert_eq!(ko.strings().menu.server_address, "서버 주소");
     assert_eq!(en.strings().settings.language, "Language");
     assert_eq!(en.strings().settings.identity, "Identity");
     assert_eq!(en.strings().settings.identity_code, "Identity Code");

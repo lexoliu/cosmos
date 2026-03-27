@@ -6,6 +6,8 @@ use crate::save::SaveSlotSummary;
 pub enum StartMenuAction {
     NewGame,
     Continue,
+    HostGame,
+    JoinServer,
     Settings,
     Exit,
 }
@@ -18,6 +20,10 @@ pub struct StartMenuState {
     selected_save: Option<usize>,
     rename_buffer: String,
     save_slots: Vec<SaveSlotSummary>,
+    player_name_buffer: String,
+    host_port_buffer: String,
+    server_addr_buffer: String,
+    network_error: Option<String>,
 }
 
 impl Default for StartMenuState {
@@ -29,6 +35,10 @@ impl Default for StartMenuState {
             selected_save: None,
             rename_buffer: String::new(),
             save_slots: Vec::new(),
+            player_name_buffer: String::new(),
+            host_port_buffer: "44777".to_owned(),
+            server_addr_buffer: "127.0.0.1:44777".to_owned(),
+            network_error: None,
         }
     }
 }
@@ -39,6 +49,8 @@ impl StartMenuAction {
         match self {
             Self::NewGame => &strings.new_game,
             Self::Continue => &strings.continue_game,
+            Self::HostGame => &strings.host_game,
+            Self::JoinServer => &strings.join_server,
             Self::Settings => &strings.settings,
             Self::Exit => &strings.exit,
         }
@@ -46,9 +58,11 @@ impl StartMenuAction {
 }
 
 impl StartMenuState {
-    pub const ITEMS: [StartMenuAction; 4] = [
+    pub const ITEMS: [StartMenuAction; 6] = [
         StartMenuAction::NewGame,
         StartMenuAction::Continue,
+        StartMenuAction::HostGame,
+        StartMenuAction::JoinServer,
         StartMenuAction::Settings,
         StartMenuAction::Exit,
     ];
@@ -76,6 +90,7 @@ impl StartMenuState {
         if action != StartMenuAction::Continue {
             self.close_save_browser();
         }
+        self.network_error = None;
     }
 
     pub fn select_mode(&mut self, mode: GameMode) {
@@ -147,6 +162,63 @@ impl StartMenuState {
         &mut self.rename_buffer
     }
 
+    #[must_use]
+    pub fn player_name_buffer(&self) -> &str {
+        &self.player_name_buffer
+    }
+
+    #[must_use]
+    pub fn player_name_buffer_mut(&mut self) -> &mut String {
+        &mut self.player_name_buffer
+    }
+
+    #[must_use]
+    pub fn host_port_buffer(&self) -> &str {
+        &self.host_port_buffer
+    }
+
+    #[must_use]
+    pub fn host_port_buffer_mut(&mut self) -> &mut String {
+        &mut self.host_port_buffer
+    }
+
+    #[must_use]
+    pub fn server_addr_buffer(&self) -> &str {
+        &self.server_addr_buffer
+    }
+
+    #[must_use]
+    pub fn server_addr_buffer_mut(&mut self) -> &mut String {
+        &mut self.server_addr_buffer
+    }
+
+    pub fn set_default_player_name(&mut self, name: String) {
+        assert!(
+            !name.trim().is_empty(),
+            "default player name must not be blank"
+        );
+        if self.player_name_buffer.trim().is_empty() {
+            self.player_name_buffer = name;
+        }
+    }
+
+    #[must_use]
+    pub fn network_error(&self) -> Option<&str> {
+        self.network_error.as_deref()
+    }
+
+    pub fn set_network_error(&mut self, message: String) {
+        assert!(
+            !message.trim().is_empty(),
+            "network error message must not be blank"
+        );
+        self.network_error = Some(message);
+    }
+
+    pub fn clear_network_error(&mut self) {
+        self.network_error = None;
+    }
+
     pub fn move_next(&mut self) {
         self.selected_action = (self.selected_action + 1) % Self::ITEMS.len();
     }
@@ -171,7 +243,11 @@ impl StartMenuState {
     pub fn is_enabled(&self, action: StartMenuAction) -> bool {
         match action {
             StartMenuAction::Continue => true,
-            StartMenuAction::NewGame | StartMenuAction::Settings | StartMenuAction::Exit => true,
+            StartMenuAction::NewGame
+            | StartMenuAction::HostGame
+            | StartMenuAction::JoinServer
+            | StartMenuAction::Settings
+            | StartMenuAction::Exit => true,
         }
     }
 }

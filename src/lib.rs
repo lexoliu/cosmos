@@ -9,6 +9,7 @@ pub mod loading;
 pub mod menu;
 pub mod menu_view;
 pub mod network_client;
+pub mod network_session;
 pub mod save;
 pub mod scripting;
 pub mod settings;

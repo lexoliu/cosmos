@@ -35,6 +35,8 @@ pub struct MenuStrings {
     pub title: String,
     pub new_game: String,
     pub continue_game: String,
+    pub host_game: String,
+    pub join_server: String,
     pub continue_unavailable: String,
     pub saves_title: String,
     pub no_saves: String,
@@ -48,6 +50,12 @@ pub struct MenuStrings {
     pub delete_save: String,
     pub thumbnail_unavailable: String,
     pub game_mode: String,
+    pub player_name: String,
+    pub host_port: String,
+    pub server_address: String,
+    pub start_host: String,
+    pub connect_server: String,
+    pub network_error: String,
     pub settings: String,
     pub exit: String,
 }
@@ -64,6 +72,9 @@ pub struct GameModeStrings {
 pub struct LoadingStrings {
     pub title: String,
     pub generate_world: String,
+    pub open_host: String,
+    pub connect_server: String,
+    pub sync_world: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

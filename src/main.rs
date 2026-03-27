@@ -10,6 +10,8 @@ mod interaction;
 mod loading;
 mod menu;
 mod menu_view;
+mod network_client;
+mod network_session;
 mod render_bridge;
 mod runtime;
 mod save;

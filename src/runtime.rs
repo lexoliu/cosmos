@@ -22,7 +22,9 @@ use crate::interaction::{
     MachinePanelViewModel, MirrorPlane, SurvivalHudViewModel, WarningOverlayKind,
     WarningOverlayViewModel,
 };
+use crate::loading::LoadingPhase;
 use crate::menu_view::{LoadingViewModel, StartMenuItemViewModel, StartMenuViewModel};
+use crate::network_session::{RemoteEvent, RemoteSessionController};
 use crate::render_bridge::RenderBridge;
 use crate::save;
 use crate::scripting::ScriptMessageKind;
@@ -70,6 +72,7 @@ pub struct ClientRuntime {
     gpu: Option<GpuContext>,
     egui: Option<EguiRuntime>,
     render_bridge: RenderBridge,
+    remote_session: Option<RemoteSessionController>,
     camera: Option<CameraState>,
     save_thumbnail: Option<SaveThumbnailTexture>,
     frame_index: u32,
@@ -114,6 +117,7 @@ impl ClientRuntime {
             gpu: None,
             egui: None,
             render_bridge: RenderBridge::new(),
+            remote_session: None,
             camera: None,
             save_thumbnail: None,
             frame_index: 0,
@@ -177,6 +181,7 @@ impl ClientRuntime {
             AppScreen::Settings(state) => state.awaiting_binding,
             AppScreen::StartMenu(_)
             | AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
             | AppScreen::InGame(_)
             | AppScreen::Exiting => None,
         };
@@ -201,7 +206,7 @@ impl ClientRuntime {
                 GamepadButtonBinding::East | GamepadButtonBinding::Start => InputAction::Exit,
                 _ => InputAction::None,
             },
-            AppScreen::Loading(_) => InputAction::None,
+            AppScreen::Loading(_) | AppScreen::RemoteLoading(_) => InputAction::None,
             AppScreen::InGame(session) => {
                 if session.chat().is_open() {
                     match binding {
@@ -277,6 +282,9 @@ impl ClientRuntime {
         let Some(gamepad_id) = self.active_gamepad else {
             return;
         };
+        if self.app.remote_session_active() {
+            return;
+        }
         let Some(camera) = &mut self.camera else {
             return;
         };
@@ -355,6 +363,10 @@ impl ClientRuntime {
                 }
             }
             InputAction::ToggleScriptEditor => {
+                if self.app.remote_session_active() {
+                    self.update_window_title();
+                    return;
+                }
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     if session.script_editor().is_some() {
                         session.close_script_editor();
@@ -369,6 +381,10 @@ impl ClientRuntime {
                 }
             }
             InputAction::Move(movement) => {
+                if self.app.remote_session_active() {
+                    self.update_window_title();
+                    return;
+                }
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     let direction = self
                         .camera
@@ -401,24 +417,34 @@ impl ClientRuntime {
                 }
             }
             InputAction::BreakTarget => {
+                if self.app.remote_session_active() {
+                    self.update_window_title();
+                    return;
+                }
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     let _ = session.break_target();
                     self.render_bridge.sync_world(session.world().voxels());
                 }
             }
             InputAction::InteractTarget => {
+                if self.app.remote_session_active() {
+                    self.update_window_title();
+                    return;
+                }
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     let _ = session.interact_target();
                     self.render_bridge.sync_world(session.world().voxels());
                 }
             }
             InputAction::ReturnToMenu => {
+                self.close_remote_session();
                 let thumbnail = self.capture_save_thumbnail();
                 self.app
                     .return_to_start_menu_with_thumbnail(thumbnail.as_deref());
                 self.reset_scene_upload();
             }
             InputAction::Exit => {
+                self.close_remote_session();
                 let thumbnail = self.capture_save_thumbnail();
                 self.app.prepare_exit_with_thumbnail(thumbnail.as_deref());
                 event_loop.exit();
@@ -458,9 +484,30 @@ impl ClientRuntime {
                 format!(
                     "{} — {} {}/{}",
                     strings.title,
-                    state.label(&strings.generate_world),
+                    state.label(
+                        &strings.generate_world,
+                        &strings.open_host,
+                        &strings.connect_server,
+                        &strings.sync_world,
+                    ),
                     state.completed_steps(),
                     state.total_steps()
+                )
+            }
+            AppScreen::RemoteLoading(state) => {
+                let strings = &self.app.localizer.strings().loading;
+                let loading = state.state();
+                format!(
+                    "{} — {} {}/{}",
+                    strings.title,
+                    loading.label(
+                        &strings.generate_world,
+                        &strings.open_host,
+                        &strings.connect_server,
+                        &strings.sync_world,
+                    ),
+                    loading.completed_steps(),
+                    loading.total_steps()
                 )
             }
             AppScreen::InGame(session) => {
@@ -512,6 +559,97 @@ impl ClientRuntime {
         self.camera = None;
         self.save_thumbnail = None;
         self.scene_uploaded = false;
+    }
+
+    fn close_remote_session(&mut self) {
+        if let Some(remote_session) = self.remote_session.take() {
+            remote_session.close();
+        }
+    }
+
+    fn return_to_menu_with_network_error(&mut self, message: String) {
+        self.close_remote_session();
+        self.app.return_to_start_menu();
+        self.reset_scene_upload();
+        if let AppScreen::StartMenu(menu) = &mut self.app.screen {
+            menu.set_network_error(message);
+        }
+    }
+
+    fn apply_remote_frame(&mut self, frame: cosmos_net::ServerFrame) {
+        if !matches!(self.app.screen, AppScreen::InGame(_)) {
+            self.app.enter_remote_game(GameMode::Survival);
+            self.reset_scene_upload();
+        }
+        let AppScreen::InGame(session) = &mut self.app.screen else {
+            panic!("remote frame requires in-game session");
+        };
+        session.set_world_tick(frame.tick.0);
+        for routed in frame.into_routed_packets() {
+            session.apply_server_packet(&routed.packet);
+        }
+        self.render_bridge.sync_world(session.world().voxels());
+        let position = session.player_position();
+        if let Some(camera) = &mut self.camera {
+            camera.set_position(position);
+        } else {
+            self.camera = Some(CameraState::from_spawn(position));
+        }
+        self.scene_uploaded = true;
+    }
+
+    fn flush_remote_client_packets(&mut self) {
+        let Some(remote_session) = self.remote_session.as_ref() else {
+            return;
+        };
+        let AppScreen::InGame(session) = &mut self.app.screen else {
+            return;
+        };
+        for packet in session.drain_client_packets() {
+            remote_session.send(packet);
+        }
+    }
+
+    fn poll_remote_session(&mut self) {
+        if matches!(self.app.screen, AppScreen::RemoteLoading(_)) && self.remote_session.is_none() {
+            let launch = self
+                .app
+                .remote_loading_launch()
+                .expect("remote loading screen requires launch config");
+            let remote_session =
+                RemoteSessionController::spawn(self.app.local_identity.secret_bytes(), launch)
+                    .unwrap_or_else(|error| panic!("spawn remote session controller: {error}"));
+            self.remote_session = Some(remote_session);
+            self.app.set_remote_loading_phase(LoadingPhase::ConnectServer);
+            self.update_window_title();
+        }
+
+        loop {
+            let event = self.remote_session.as_ref().and_then(RemoteSessionController::try_recv);
+            let Some(event) = event else {
+                break;
+            };
+            match event {
+                RemoteEvent::Connected => {
+                    self.app.set_remote_loading_phase(LoadingPhase::SyncWorld);
+                }
+                RemoteEvent::Frame(frame) => self.apply_remote_frame(frame),
+                RemoteEvent::Failed(message) => {
+                    self.return_to_menu_with_network_error(message);
+                    break;
+                }
+                RemoteEvent::Closed => {
+                    self.return_to_menu_with_network_error("connection closed".to_owned());
+                    break;
+                }
+            }
+        }
+
+        if self.app.remote_session_active() {
+            self.flush_remote_client_packets();
+        } else if !matches!(self.app.screen, AppScreen::RemoteLoading(_)) {
+            self.close_remote_session();
+        }
     }
 
     fn push_session_toasts(&mut self) {
@@ -607,6 +745,7 @@ impl ClientRuntime {
                 .selected_save()
                 .map(|save| save::save_thumbnail_path(&save.save_dir)),
             AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
             | AppScreen::InGame(_)
             | AppScreen::Settings(_)
             | AppScreen::Exiting => None,
@@ -645,6 +784,7 @@ impl ClientRuntime {
             AppScreen::Settings(state) => state.awaiting_binding,
             AppScreen::StartMenu(_)
             | AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
             | AppScreen::InGame(_)
             | AppScreen::Exiting => None,
         };
@@ -688,7 +828,7 @@ impl ClientRuntime {
                 Key::Named(NamedKey::Escape) => InputAction::Exit,
                 _ => InputAction::None,
             },
-            AppScreen::Loading(_) => InputAction::None,
+            AppScreen::Loading(_) | AppScreen::RemoteLoading(_) => InputAction::None,
             AppScreen::InGame(session) => match key {
                 Key::Named(NamedKey::Escape) if session.chat().is_open() => InputAction::Activate,
                 Key::Named(NamedKey::Escape) => InputAction::ReturnToMenu,
@@ -795,10 +935,16 @@ impl ClientRuntime {
 
     fn shell_metrics(&self) -> (u32, u32) {
         match &self.app.screen {
-            AppScreen::StartMenu(menu) => (menu.selected() as u32, 4),
+            AppScreen::StartMenu(menu) => {
+                (menu.selected() as u32, crate::menu::StartMenuState::ITEMS.len() as u32)
+            }
             AppScreen::Loading(session) => {
                 let state = session.state();
                 (state.completed_steps() as u32, state.total_steps() as u32)
+            }
+            AppScreen::RemoteLoading(state) => {
+                let loading = state.state();
+                (loading.completed_steps() as u32, loading.total_steps() as u32)
             }
             AppScreen::Settings(_) => match self.app.localizer.language() {
                 Language::English => (0, 4),
@@ -829,7 +975,12 @@ impl ClientRuntime {
         self.frame_index = self.frame_index.wrapping_add(1);
         self.poll_gamepad(event_loop);
 
-        if matches!(self.app.screen, AppScreen::Loading(_)) {
+        self.poll_remote_session();
+
+        if matches!(
+            self.app.screen,
+            AppScreen::Loading(_) | AppScreen::RemoteLoading(_)
+        ) {
             let _ = self.app.render_preset();
             self.sync_ingame_state();
             self.update_window_title();
@@ -847,7 +998,7 @@ impl ClientRuntime {
 
         let preset = match &mut self.app.screen {
             AppScreen::StartMenu(_) => 3,
-            AppScreen::Loading(_) => 4,
+            AppScreen::Loading(_) | AppScreen::RemoteLoading(_) => 4,
             AppScreen::InGame(_)
                 if self.render_bridge.uploaded_chunk_count() > 0
                     && self.render_bridge.uploaded_word_count() > 0 =>
@@ -1533,6 +1684,22 @@ fn draw_screen_ui(
     match &mut app.screen {
         AppScreen::Loading(session) => {
             let model = LoadingViewModel::from_state(session.state(), &localizer);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(80.0);
+                    ui.heading(model.title);
+                    ui.label(model.label);
+                    ui.label(model.progress_text);
+                    ui.add(
+                        egui::ProgressBar::new(model.progress_fraction)
+                            .text(model.spinner.to_string())
+                            .desired_width(320.0),
+                    );
+                });
+            });
+        }
+        AppScreen::RemoteLoading(state) => {
+            let model = LoadingViewModel::from_state(state.state(), &localizer);
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(80.0);
@@ -2263,6 +2430,7 @@ fn draw_start_menu_ui(
         let menu = match &mut app.screen {
             AppScreen::StartMenu(menu) => menu,
             AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
             | AppScreen::InGame(_)
             | AppScreen::Settings(_)
             | AppScreen::Exiting => panic!("start menu UI rendered outside start menu screen"),
@@ -2310,6 +2478,42 @@ fn draw_start_menu_ui(
                     if response.clicked() {
                         activate = Some(*action);
                     }
+                }
+
+                match model.selected {
+                    crate::menu::StartMenuAction::HostGame => {
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(12.0);
+                        ui.label(&model.player_name_label);
+                        ui.text_edit_singleline(menu.player_name_buffer_mut());
+                        ui.label(&model.host_port_label);
+                        ui.text_edit_singleline(menu.host_port_buffer_mut());
+                        if ui.button(&model.start_host_label).clicked() {
+                            activate = Some(crate::menu::StartMenuAction::HostGame);
+                        }
+                    }
+                    crate::menu::StartMenuAction::JoinServer => {
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(12.0);
+                        ui.label(&model.player_name_label);
+                        ui.text_edit_singleline(menu.player_name_buffer_mut());
+                        ui.label(&model.server_address_label);
+                        ui.text_edit_singleline(menu.server_addr_buffer_mut());
+                        if ui.button(&model.connect_server_label).clicked() {
+                            activate = Some(crate::menu::StartMenuAction::JoinServer);
+                        }
+                    }
+                    _ => {}
+                }
+
+                if let Some(network_error) = &model.network_error {
+                    ui.add_space(12.0);
+                    ui.colored_label(
+                        Color32::from_rgb(255, 120, 120),
+                        format!("{}: {}", model.network_error_label, network_error),
+                    );
                 }
 
                 if model.save_browser_open {
@@ -2428,6 +2632,7 @@ fn draw_settings_ui(ctx: &egui::Context, app: &mut CosmosApp, localizer: &crate:
         ),
         AppScreen::StartMenu(_)
         | AppScreen::Loading(_)
+        | AppScreen::RemoteLoading(_)
         | AppScreen::InGame(_)
         | AppScreen::Exiting => panic!("settings UI rendered outside settings screen"),
     };

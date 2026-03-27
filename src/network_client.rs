@@ -23,8 +23,9 @@ pub struct RemoteClientConfig {
 
 impl RemoteClientConfig {
     #[must_use]
-    pub fn insecure_localhost(
+    pub fn insecure(
         server_addr: SocketAddr,
+        server_name: impl Into<String>,
         session: SessionId,
         protocol: u32,
         display_name: DisplayName,
@@ -32,12 +33,22 @@ impl RemoteClientConfig {
         Self {
             local_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             server_addr,
-            server_name: "localhost".to_owned(),
+            server_name: server_name.into(),
             session,
             protocol,
             display_name,
             invitation_code: None,
         }
+    }
+
+    #[must_use]
+    pub fn insecure_localhost(
+        server_addr: SocketAddr,
+        session: SessionId,
+        protocol: u32,
+        display_name: DisplayName,
+    ) -> Self {
+        Self::insecure(server_addr, "localhost", session, protocol, display_name)
     }
 }
 

@@ -12,6 +12,7 @@ use cosmos_core::creature::{
 };
 use cosmos_core::crop::CropRegistry;
 use cosmos_core::direction::Direction;
+use cosmos_core::identity::IdentityCode;
 use cosmos_core::item::{HOTBAR_SIZE, Inventory, ItemRegistry, ItemStack};
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::recipe::{RecipeId, RecipeRegistry};
@@ -24,7 +25,7 @@ use cosmos_industry::{
     MachineStatus, MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
     machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
 };
-use cosmos_net::{PlayerId, PlayerPresence, ScriptId, ServerPacket};
+use cosmos_net::{ClientPacket, PlayerId, PlayerPresence, ScriptId, ServerPacket};
 use cosmos_planet::{
     GameWorld, PlanetDef, extract_stack, gather_event_for_material, insert_stack,
     place_voxel_for_player, remove_voxel_for_player, starter_inventory, starter_quickbar,
@@ -242,12 +243,22 @@ pub struct InGameSession {
     blueprint_name: String,
     chat: ChatState,
     player_roster: FxHashMap<PlayerId, PlayerPresence>,
+    remote_identity_code: Option<IdentityCode>,
+    remote_player_id: Option<PlayerId>,
     toasts: VecDeque<AchievementToastViewModel>,
     pending_packets: Vec<ServerPacket>,
+    pending_client_packets: Vec<ClientPacket>,
+    session_mode: SessionMode,
     stats: SurvivalStats,
     scent_trail: VecDeque<WorldPos>,
     machine_panel: Option<MachinePanelState>,
     world_tick: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionMode {
+    Local,
+    Remote,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -495,8 +506,12 @@ impl InGameSession {
             blueprint_name: "blueprint".to_owned(),
             chat: ChatState::new(),
             player_roster: FxHashMap::default(),
+            remote_identity_code: None,
+            remote_player_id: None,
             toasts: VecDeque::new(),
             pending_packets: Vec::new(),
+            pending_client_packets: Vec::new(),
+            session_mode: SessionMode::Local,
             stats: Self::initial_stats(game_mode),
             scent_trail: VecDeque::new(),
             machine_panel: None,
@@ -1272,13 +1287,21 @@ impl InGameSession {
         };
         match command {
             ChatCommand::Say { content } => {
-                self.chat.push(ChatEntry {
-                    sender: sender.to_owned(),
-                    content: content.clone(),
-                    kind: ChatMessageKind::Player,
-                });
-                self.pending_packets
-                    .push(ServerPacket::chat_broadcast(sender, content));
+                match self.session_mode {
+                    SessionMode::Local => {
+                        self.chat.push(ChatEntry {
+                            sender: sender.to_owned(),
+                            content: content.clone(),
+                            kind: ChatMessageKind::Player,
+                        });
+                        self.pending_packets
+                            .push(ServerPacket::chat_broadcast(sender, content));
+                    }
+                    SessionMode::Remote => {
+                        self.pending_client_packets
+                            .push(ClientPacket::chat(content));
+                    }
+                }
             }
             ChatCommand::Whisper { player, content } => {
                 self.chat.push(ChatEntry {
@@ -1640,6 +1663,9 @@ impl InGameSession {
     }
 
     pub fn tick_world(&mut self) -> bool {
+        if self.session_mode == SessionMode::Remote {
+            return false;
+        }
         self.world_tick = self.world_tick.wrapping_add(1);
         self.maintain_creature_population();
         let creature_changed = self.tick_creatures();
@@ -1908,6 +1934,9 @@ impl InGameSession {
                         "player roster contains duplicate player {:?}",
                         player.player
                     );
+                    if self.remote_identity_code == Some(player.identity_code) {
+                        self.remote_player_id = Some(player.player);
+                    }
                 }
             }
             ServerPacket::PlayerJoined { player } => {
@@ -1917,6 +1946,9 @@ impl InGameSession {
                     "player join duplicated existing player {:?}",
                     player.player
                 );
+                if self.remote_identity_code == Some(player.identity_code) {
+                    self.remote_player_id = Some(player.player);
+                }
                 self.chat.push(ChatEntry {
                     sender: "system".to_owned(),
                     content: format!("{} joined", player.display_name),
@@ -1983,11 +2015,20 @@ impl InGameSession {
                 self.apply_remote_achievement_unlock(achievement_id);
             }
             ServerPacket::ScriptData { script } => self.apply_remote_script_data(script),
+            ServerPacket::EntityUpdate { player, position } => {
+                if self.session_mode == SessionMode::Remote && self.remote_player_id == Some(*player)
+                {
+                    self.teleport_player_to(WorldPos {
+                        x: position.x.round() as i64,
+                        y: position.y.round() as i64,
+                        z: position.z.round() as i64,
+                    });
+                }
+            }
             ServerPacket::Welcome { .. }
             | ServerPacket::AuthChallenge { .. }
             | ServerPacket::Pong { .. }
             | ServerPacket::Ack { .. }
-            | ServerPacket::EntityUpdate { .. }
             | ServerPacket::VoiceFrame { .. }
             => {}
         }
@@ -2331,6 +2372,34 @@ impl InGameSession {
             );
         }
         true
+    }
+
+    pub fn configure_as_remote_client(&mut self, identity_code: IdentityCode) {
+        self.session_mode = SessionMode::Remote;
+        self.remote_identity_code = Some(identity_code);
+        self.remote_player_id = None;
+        self.creatures.clear();
+        self.robots.clear();
+        self.machine_blocks.clear();
+        self.mechanical_blocks.clear();
+        self.processor_thrusters.clear();
+        self.processor_orbits.clear();
+        self.processor_radios.clear();
+        self.processor_disks.clear();
+        self.logistics_blocks.clear();
+        self.processor_blocks.clear();
+        self.signal_state = SignalNetworkState::default();
+        self.agriculture.clear();
+        self.pending_packets.clear();
+        self.pending_client_packets.clear();
+        self.player_roster.clear();
+        self.machine_panel = None;
+        self.script_editor = None;
+        self.target = None;
+    }
+
+    pub fn drain_client_packets(&mut self) -> Vec<ClientPacket> {
+        self.pending_client_packets.drain(..).collect()
     }
 
     fn insert_selected_into_machine(&mut self, pos: WorldPos) -> bool {
@@ -4550,7 +4619,7 @@ mod tests {
         ChunkAgriData, CropState, LogisticsKind, LogisticsState, MachineRegistry, MachineStatus,
         MechanicalKind, MechanicalState, SignalVoxelState, SoilState,
     };
-    use cosmos_net::{PlayerId, PlayerPresence, ServerPacket};
+    use cosmos_net::{ClientPacket, PlayerId, PlayerPresence, ServerPacket};
     use cosmos_physics::KeplerOrbit;
     use cosmos_planet::{GameWorld, PlanetRegistry, VegetationRegistry};
     use cosmos_script::SCRIPT_ACTION_RANGE;
@@ -7635,6 +7704,70 @@ mod tests {
                     && entry.content == "ally left"
                     && entry.kind == ChatMessageKind::PlayerLeft
         ));
+    }
+
+    #[test]
+    fn remote_chat_submission_queues_client_packet() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+
+        session.configure_as_remote_client(IdentityCode::from_bytes([9; 8]));
+        session.chat_mut().draft_mut().push_str("hello remote");
+
+        assert!(session.submit_chat("player-local"));
+        assert!(session.drain_packets().is_empty());
+        assert_eq!(
+            session.drain_client_packets(),
+            vec![ClientPacket::chat("hello remote")]
+        );
+    }
+
+    #[test]
+    fn remote_entity_updates_follow_local_identity() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let self_code = IdentityCode::from_bytes([7; 8]);
+        let self_presence = PlayerPresence {
+            player: PlayerId(17),
+            identity_code: self_code,
+            display_name: "self".into(),
+        };
+
+        session.configure_as_remote_client(self_code);
+        session.apply_server_packet(&ServerPacket::PlayerRoster {
+            players: vec![self_presence],
+        });
+        session.apply_server_packet(&ServerPacket::EntityUpdate {
+            player: PlayerId(17),
+            position: cosmos_net::Vec3Wire::new(11.0, 12.0, 13.0),
+        });
+
+        assert_eq!(session.player_position(), WorldPos { x: 11, y: 12, z: 13 });
+        assert!(!session.tick_world());
     }
 
     #[test]

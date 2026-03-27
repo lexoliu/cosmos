@@ -24,6 +24,13 @@ impl Debug for LocalIdentity {
 }
 
 impl LocalIdentity {
+    #[must_use]
+    pub fn from_secret_bytes(secret_bytes: [u8; SIGNING_KEY_LEN]) -> Self {
+        Self {
+            signing_key: SigningKey::from_bytes(&secret_bytes),
+        }
+    }
+
     pub fn load_or_generate(path: &Path) -> anyhow::Result<Self> {
         if path.exists() {
             return Self::load(path);

@@ -1,6 +1,9 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadingPhase {
     GenerateWorld,
+    OpenHost,
+    ConnectServer,
+    SyncWorld,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,9 +77,18 @@ impl LoadingState {
     }
 
     #[must_use]
-    pub fn label<'a>(&self, generate_world_text: &'a str) -> &'a str {
+    pub fn label<'a>(
+        &self,
+        generate_world_text: &'a str,
+        open_host_text: &'a str,
+        connect_server_text: &'a str,
+        sync_world_text: &'a str,
+    ) -> &'a str {
         match self.phase {
             LoadingPhase::GenerateWorld => generate_world_text,
+            LoadingPhase::OpenHost => open_host_text,
+            LoadingPhase::ConnectServer => connect_server_text,
+            LoadingPhase::SyncWorld => sync_world_text,
         }
     }
 }

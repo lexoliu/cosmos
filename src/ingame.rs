@@ -1683,8 +1683,222 @@ impl InGameSession {
         self.pending_packets.drain(..).collect()
     }
 
+    fn clear_remote_block_state(&mut self, pos: WorldPos) {
+        self.close_machine_panel_at(pos);
+        self.machine_blocks.remove(&pos);
+        self.mechanical_blocks.remove(&pos);
+        self.logistics_blocks.remove(&pos);
+    }
+
+    fn apply_remote_voxel_change(&mut self, pos: WorldPos, material: MaterialId) {
+        let previous = self.world.get_voxel_lazy(pos);
+        let processor_material = self.processor_material();
+        if previous.material == processor_material && material != processor_material {
+            self.remove_processor_block(pos);
+        } else if previous.material != material {
+            self.clear_remote_block_state(pos);
+        }
+        let voxel = if material == 0 {
+            cosmos_core::voxel::Voxel::VACUUM
+        } else {
+            cosmos_core::voxel::Voxel {
+                material,
+                temperature: previous.temperature.max(293),
+                pressure: previous.pressure,
+                fluid_type: previous.fluid_type,
+                fluid_level: previous.fluid_level,
+            }
+        };
+        let _ = self.world.set_voxel_lazy(pos, voxel);
+        if material == processor_material {
+            self.ensure_processor_block(pos);
+        } else if self.machines.get_by_material(material).is_some() {
+            let state = self.default_machine_state(pos, material);
+            self.machine_blocks.entry(pos).or_insert(state);
+        } else if material == 0 {
+            self.clear_remote_block_state(pos);
+        }
+    }
+
+    fn apply_remote_creature_spawn(&mut self, spawn: &cosmos_net::CreatureSpawn) {
+        let def = self.find_creature_def(&spawn.species_name);
+        let replaced = self.world.set_voxel_lazy(
+            spawn.pose.position,
+            cosmos_core::voxel::Voxel {
+                material: spawn.material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        assert!(
+            replaced.material == 0 || replaced.material == spawn.material,
+            "remote creature spawn at {:?} replaced non-empty voxel {}",
+            spawn.pose.position,
+            replaced.material
+        );
+        let mut actor = CreatureActorState::new(
+            spawn.pose.position,
+            spawn.material,
+            def.stats.speed,
+            def.senses.sight_range,
+        );
+        actor.set_pose(spawn.pose);
+        let previous = self.creatures.insert(
+            spawn.creature_id,
+            CreatureState {
+                actor,
+                species_name: spawn.species_name.clone(),
+                home: spawn.pose.position,
+                health: spawn.health,
+                needs: CreatureNeeds::default(),
+                patrol_index: 0,
+            },
+        );
+        assert!(
+            previous.is_none(),
+            "remote creature spawn duplicated id {}",
+            spawn.creature_id
+        );
+    }
+
+    fn apply_remote_creature_update(&mut self, update: &cosmos_net::CreatureUpdate) {
+        let Some(creature) = self.creatures.get_mut(&update.creature_id) else {
+            panic!("remote creature update referenced unknown id {}", update.creature_id);
+        };
+        let origin = creature.actor.pose().position;
+        if origin != update.pose.position {
+            let _ = self
+                .world
+                .set_voxel_lazy(origin, cosmos_core::voxel::Voxel::VACUUM);
+            let _ = self.world.set_voxel_lazy(
+                update.pose.position,
+                cosmos_core::voxel::Voxel {
+                    material: creature.actor.material,
+                    temperature: 293,
+                    ..cosmos_core::voxel::Voxel::VACUUM
+                },
+            );
+        }
+        creature.actor.set_pose(update.pose);
+        creature.health = update.health;
+        creature.needs.hunger = update.hunger;
+        creature.needs.fear = update.fear;
+        creature.needs.fatigue = update.fatigue;
+    }
+
+    fn apply_remote_creature_death(&mut self, death: &cosmos_net::CreatureDeath) {
+        let Some(creature) = self.creatures.remove(&death.creature_id) else {
+            panic!("remote creature death referenced unknown id {}", death.creature_id);
+        };
+        assert_eq!(
+            creature.actor.pose().position,
+            death.pose.position,
+            "remote creature death position mismatched stored creature position"
+        );
+        let _ = self
+            .world
+            .set_voxel_lazy(death.pose.position, cosmos_core::voxel::Voxel::VACUUM);
+        self.clear_creature_target_references(death.creature_id);
+    }
+
+    fn apply_remote_script_data(&mut self, script: &cosmos_net::ScriptData) {
+        let processor_material = self.processor_material();
+        let replaced = self.world.set_voxel_lazy(
+            script.pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        assert!(
+            replaced.material == 0 || replaced.material == processor_material,
+            "remote script sync at {:?} replaced non-empty voxel {}",
+            script.pos,
+            replaced.material
+        );
+        let mut state = if let Some(existing) = self.processor_blocks.remove(&script.pos) {
+            let _ = self.script_runtime.remove(existing.processor.runtime_id());
+            existing
+        } else {
+            self.default_processor_state(script.pos, processor_material)
+        };
+        state.processor.chip = script.chip;
+        state.processor.language = script.program.language();
+        state.processor.editor_buffer = script.editor_buffer.clone();
+        state.processor.wasm_bytes = match &script.program {
+            cosmos_core::script::ScriptProgram::Python(_) => None,
+            cosmos_core::script::ScriptProgram::Wasm(component) => {
+                Some(component.component_bytes.clone())
+            }
+        };
+        state.processor.compiled_cache = None;
+        state.processor.running = script.running;
+        self.machine_blocks.insert(script.pos, state.machine.clone());
+        let _ = self
+            .processor_radios
+            .entry(script.pos)
+            .or_insert_with(FxHashMap::default);
+        let _ = self
+            .processor_disks
+            .entry(script.pos)
+            .or_insert_with(FxHashMap::default);
+        if let Some(editor) = &mut self.script_editor
+            && editor.pos == script.pos
+        {
+            editor.language = state.processor.language;
+            editor.editor_buffer = state.processor.editor_buffer.clone();
+            editor.chip = state.processor.chip;
+            editor.running = state.processor.running;
+        }
+        self.processor_blocks.insert(script.pos, state);
+    }
+
+    fn push_achievement_feedback(&mut self, achievement: &AchievementId, broadcast: bool) {
+        let def = self
+            .achievements
+            .get(achievement)
+            .expect("unlocked achievement missing definition");
+        self.toasts
+            .push_back(AchievementToastViewModel::from_definition(def));
+        self.chat.push(ChatEntry {
+            sender: "system".into(),
+            content: format!("{} - {}", def.name, def.description),
+            kind: ChatMessageKind::AchievementUnlock,
+        });
+        if broadcast {
+            self.pending_packets.push(ServerPacket::AchievementUnlock {
+                achievement_id: achievement.as_str().to_owned(),
+            });
+        }
+    }
+
+    fn apply_remote_achievement_unlock(&mut self, achievement_id: &str) {
+        let achievement = AchievementId::new(achievement_id);
+        assert!(
+            self.achievements.get(&achievement).is_some(),
+            "remote achievement unlock referenced unknown id {}",
+            achievement.as_str()
+        );
+        if self.progress.is_unlocked(&achievement) {
+            return;
+        }
+        self.progress.unlock(achievement.clone());
+        self.push_achievement_feedback(&achievement, false);
+    }
+
     pub fn apply_server_packet(&mut self, packet: &ServerPacket) {
         match packet {
+            ServerPacket::ChunkData(chunk) => {
+                let chunk = chunk.decode_chunk().expect("decode remote chunk snapshot");
+                self.world.insert_generated_chunk(chunk);
+            }
+            ServerPacket::CreatureSpawn(spawn) => self.apply_remote_creature_spawn(spawn),
+            ServerPacket::CreatureUpdate(update) => self.apply_remote_creature_update(update),
+            ServerPacket::CreatureDeath(death) => self.apply_remote_creature_death(death),
+            ServerPacket::VoxelChange(change) => {
+                self.apply_remote_voxel_change(change.pos, change.material);
+            }
             ServerPacket::PlayerRoster { players } => {
                 self.player_roster.clear();
                 for player in players {
@@ -1739,22 +1953,43 @@ impl InGameSession {
                     kind: ChatMessageKind::System,
                 });
             }
+            ServerPacket::ScriptSaved { tick, .. } => {
+                if let Some(editor) = &mut self.script_editor {
+                    editor.push_terminal(
+                        ScriptMessageKind::Info,
+                        format!("saved processor script at tick {}", tick.0),
+                    );
+                }
+            }
+            ServerPacket::ScriptOutput { pos, text } => {
+                if let Some(editor) = &mut self.script_editor
+                    && editor.pos == *pos
+                {
+                    editor.push_terminal(ScriptMessageKind::Info, text.clone());
+                }
+            }
+            ServerPacket::ScriptError { pos, error } => {
+                if let Some(processor) = self.processor_blocks.get_mut(pos) {
+                    processor.processor.running = false;
+                }
+                if let Some(editor) = &mut self.script_editor
+                    && editor.pos == *pos
+                {
+                    editor.running = false;
+                    editor.push_terminal(ScriptMessageKind::RuntimeError, error.clone());
+                }
+            }
+            ServerPacket::AchievementUnlock { achievement_id } => {
+                self.apply_remote_achievement_unlock(achievement_id);
+            }
+            ServerPacket::ScriptData { script } => self.apply_remote_script_data(script),
             ServerPacket::Welcome { .. }
             | ServerPacket::AuthChallenge { .. }
             | ServerPacket::Pong { .. }
             | ServerPacket::Ack { .. }
-            | ServerPacket::ChunkData(_)
             | ServerPacket::EntityUpdate { .. }
-            | ServerPacket::CreatureSpawn(_)
-            | ServerPacket::CreatureUpdate(_)
-            | ServerPacket::CreatureDeath(_)
-            | ServerPacket::VoxelChange(_)
-            | ServerPacket::ScriptSaved { .. }
-            | ServerPacket::ScriptOutput { .. }
-            | ServerPacket::ScriptError { .. }
             | ServerPacket::VoiceFrame { .. }
-            | ServerPacket::AchievementUnlock { .. }
-            | ServerPacket::ScriptData { .. } => {}
+            => {}
         }
     }
 
@@ -4216,20 +4451,7 @@ impl InGameSession {
     fn apply_event(&mut self, event: &str, amount: u64) {
         let unlocked = self.progress.apply_event(event, amount, &self.achievements);
         for achievement in unlocked {
-            let def = self
-                .achievements
-                .get(&achievement)
-                .expect("unlocked achievement missing definition");
-            self.toasts
-                .push_back(AchievementToastViewModel::from_definition(def));
-            self.chat.push(ChatEntry {
-                sender: "system".into(),
-                content: format!("{} — {}", def.name, def.description),
-                kind: ChatMessageKind::AchievementUnlock,
-            });
-            self.pending_packets.push(ServerPacket::AchievementUnlock {
-                achievement_id: achievement.as_str().to_owned(),
-            });
+            self.push_achievement_feedback(&achievement, true);
         }
     }
 }
@@ -7441,6 +7663,255 @@ mod tests {
                     && entry.content == "admin command unavailable"
                     && entry.kind == ChatMessageKind::System
         ));
+    }
+
+    #[test]
+    fn applying_world_sync_packets_updates_chunk_and_voxel_state() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let (coord, _) = active_planet
+            .spawn_point
+            .expect("spawn point")
+            .to_chunk_and_local();
+        let local = LocalPos::new(2, 3, 4);
+        let target = coord.to_world_pos(local);
+        let mut chunk = cosmos_voxel::ChunkData::new(coord);
+        chunk.set(
+            local,
+            cosmos_core::voxel::Voxel {
+                material: 9,
+                temperature: 333,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+
+        session.apply_server_packet(&ServerPacket::ChunkData(
+            cosmos_net::ChunkDataPacket::encode_chunk(&chunk).expect("encode remote chunk"),
+        ));
+        assert_eq!(session.world().voxels().get_voxel(target).material, 9);
+
+        session.apply_server_packet(&ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+            pos: target,
+            material: 12,
+        }));
+        assert_eq!(session.world().voxels().get_voxel(target).material, 12);
+
+        session.apply_server_packet(&ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+            pos: target,
+            material: 0,
+        }));
+        assert_eq!(session.world().voxels().get_voxel(target).material, 0);
+    }
+
+    #[test]
+    fn applying_creature_sync_packets_updates_world_and_creature_state() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let species_name = session
+            .world()
+            .biomes()
+            .get_by_name(
+                active_planet
+                    .biome_table
+                    .first()
+                    .expect("starter biome entry must exist"),
+            )
+            .and_then(|biome| biome.creature_species.first())
+            .expect("starter biome creature species")
+            .clone();
+        let def = session.find_creature_def(&species_name).clone();
+        let spawn_pos = offset(session.player_position(), 4, 0, 0);
+        let moved_pos = offset(spawn_pos, 1, 0, 0);
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(spawn_pos, cosmos_core::voxel::Voxel::VACUUM);
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(moved_pos, cosmos_core::voxel::Voxel::VACUUM);
+        let material =
+            cosmos_core::creature::creature_display_material_runtime(&def, active_planet.surface_material);
+
+        session.apply_server_packet(&ServerPacket::CreatureSpawn(cosmos_net::CreatureSpawn {
+            creature_id: 88,
+            species_name: species_name.clone(),
+            pose: cosmos_core::actor::ActorPose {
+                position: spawn_pos,
+                facing: Direction::PosX,
+                eye_height: 1.0,
+            },
+            material,
+            variation: def.body_plan.variation,
+            health: 17.0,
+        }));
+        assert_eq!(session.world().voxels().get_voxel(spawn_pos).material, material);
+        assert_eq!(
+            session
+                .creatures
+                .get(&88)
+                .expect("remote creature inserted")
+                .species_name,
+            species_name
+        );
+
+        session.apply_server_packet(&ServerPacket::CreatureUpdate(cosmos_net::CreatureUpdate {
+            creature_id: 88,
+            pose: cosmos_core::actor::ActorPose {
+                position: moved_pos,
+                facing: Direction::NegZ,
+                eye_height: 1.0,
+            },
+            health: 15.0,
+            hunger: 0.4,
+            fear: 0.2,
+            fatigue: 0.1,
+        }));
+        let creature = session
+            .creatures
+            .get(&88)
+            .expect("remote creature updated");
+        assert_eq!(creature.actor.pose.position, moved_pos);
+        assert_eq!(creature.health, 15.0);
+        assert_eq!(session.world().voxels().get_voxel(spawn_pos).material, 0);
+        assert_eq!(session.world().voxels().get_voxel(moved_pos).material, material);
+        let death_pose = creature.actor.pose;
+
+        session.apply_server_packet(&ServerPacket::CreatureDeath(cosmos_net::CreatureDeath {
+            creature_id: 88,
+            pose: death_pose,
+            drops: def.drops.clone(),
+        }));
+        assert!(!session.creatures.contains_key(&88));
+        assert_eq!(session.world().voxels().get_voxel(moved_pos).material, 0);
+    }
+
+    #[test]
+    fn applying_script_sync_packets_updates_processor_state_and_terminal() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let pos = offset(session.player_position(), 0, 2, 0);
+
+        session.apply_server_packet(&ServerPacket::ScriptData {
+            script: cosmos_net::ScriptData {
+                pos,
+                chip: ComputeChip::SiliconControl,
+                running: true,
+                editor_buffer: "def tick():\n    display.print('hi')\n".into(),
+                program: cosmos_core::script::ScriptProgram::Python(
+                    cosmos_core::script::PythonSource {
+                        source_text: "def tick():\n    display.print('hi')\n".into(),
+                    },
+                ),
+            },
+        });
+        let processor = session
+            .processor_blocks
+            .get(&pos)
+            .expect("remote processor inserted");
+        let processor_id = processor.processor.id;
+        assert_eq!(processor.processor.chip, ComputeChip::SiliconControl);
+        assert_eq!(processor.processor.language, ScriptLanguage::Python);
+        assert!(processor.processor.running);
+        assert_eq!(session.world().voxels().get_voxel(pos).material, session.processor_material());
+
+        assert!(session.open_processor_editor(pos));
+        session.apply_server_packet(&ServerPacket::ScriptOutput {
+            pos,
+            text: "hi".into(),
+        });
+        session.apply_server_packet(&ServerPacket::ScriptSaved {
+            id: processor_id,
+            tick: cosmos_net::Tick(42),
+        });
+        session.apply_server_packet(&ServerPacket::ScriptError {
+            pos,
+            error: "boom".into(),
+        });
+        let editor = session.script_editor().expect("processor editor remains open");
+        assert!(!editor.running);
+        assert!(editor.terminal.iter().any(|entry| entry.text == "hi"));
+        assert!(editor
+            .terminal
+            .iter()
+            .any(|entry| entry.text == "saved processor script at tick 42"));
+        assert!(editor.terminal.iter().any(|entry| entry.text == "boom"));
+        assert!(
+            !session
+                .processor_blocks
+                .get(&pos)
+                .expect("processor remains tracked")
+                .processor
+                .running
+        );
+    }
+
+    #[test]
+    fn applying_remote_achievement_unlock_updates_progress_and_feedback() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let _ = session.drain_packets();
+        let _ = session.drain_toasts();
+
+        session.apply_server_packet(&ServerPacket::AchievementUnlock {
+            achievement_id: "lumberjack".into(),
+        });
+
+        assert!(session
+            .progress()
+            .is_unlocked(&cosmos_core::achievement::AchievementId::new("lumberjack")));
+        assert_eq!(session.drain_toasts().len(), 1);
+        assert!(matches!(
+            session.chat().history().last(),
+            Some(entry) if entry.kind == ChatMessageKind::AchievementUnlock
+        ));
+        assert!(session.drain_packets().is_empty());
     }
 
     #[test]

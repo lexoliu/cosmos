@@ -187,6 +187,8 @@ pub struct CosmosApp {
     friends_path: PathBuf,
     session_started_at: Option<Instant>,
     remote_session_active: bool,
+    pending_remote_launch: Option<RemoteSessionLaunch>,
+    in_game_remote_loading_phase: Option<LoadingPhase>,
 }
 
 impl CosmosApp {
@@ -234,6 +236,8 @@ impl CosmosApp {
             friends_path,
             session_started_at: None,
             remote_session_active: false,
+            pending_remote_launch: None,
+            in_game_remote_loading_phase: None,
         };
         if let AppScreen::StartMenu(menu) = &mut app.screen {
             menu.set_default_player_name(app.local_identity.code().to_string());
@@ -503,6 +507,8 @@ impl CosmosApp {
         menu.replace_saves(save::list_save_slots().expect("list save slots"));
         self.screen = AppScreen::StartMenu(menu);
         self.remote_session_active = false;
+        self.pending_remote_launch = None;
+        self.in_game_remote_loading_phase = None;
     }
 
     pub fn prepare_exit(&mut self) {
@@ -524,6 +530,8 @@ impl CosmosApp {
         }
         self.screen = AppScreen::Exiting;
         self.remote_session_active = false;
+        self.pending_remote_launch = None;
+        self.in_game_remote_loading_phase = None;
     }
 
     pub fn set_language(&mut self, language: Language) {
@@ -702,10 +710,10 @@ impl CosmosApp {
     #[must_use]
     pub fn remote_loading_launch(&self) -> Option<RemoteSessionLaunch> {
         match &self.screen {
+            AppScreen::InGame(_) => self.pending_remote_launch.clone(),
             AppScreen::RemoteLoading(state) => Some(state.launch().clone()),
             AppScreen::StartMenu(_)
             | AppScreen::Loading(_)
-            | AppScreen::InGame(_)
             | AppScreen::Settings(_)
             | AppScreen::Exiting => None,
         }
@@ -713,10 +721,15 @@ impl CosmosApp {
 
     pub fn set_remote_loading_phase(&mut self, phase: LoadingPhase) {
         match &mut self.screen {
+            AppScreen::InGame(_) if self.pending_remote_launch.is_some() => {
+                self.in_game_remote_loading_phase = Some(phase);
+            }
+            AppScreen::InGame(_) => {
+                panic!("remote loading phase can only update during remote loading")
+            }
             AppScreen::RemoteLoading(state) => state.set_phase(phase),
             AppScreen::StartMenu(_)
             | AppScreen::Loading(_)
-            | AppScreen::InGame(_)
             | AppScreen::Settings(_)
             | AppScreen::Exiting => {
                 panic!("remote loading phase can only update during remote loading")
@@ -751,6 +764,8 @@ impl CosmosApp {
         session.configure_as_remote_client(self.local_identity.code());
         self.remote_session_active = true;
         self.session_started_at = Some(Instant::now());
+        self.pending_remote_launch = None;
+        self.in_game_remote_loading_phase = None;
         self.screen = AppScreen::InGame(session);
     }
 
@@ -784,12 +799,23 @@ impl CosmosApp {
             save::world_database_path(&self.save_dir),
             subscribe_region_from_center(player_position.to_chunk_and_local().0, 1),
         );
-        self.screen = AppScreen::RemoteLoading(RemoteLoadingState::new(
-            launch,
-            LoadingPhase::OpenHost,
-        ));
-        self.remote_session_active = false;
-        self.session_started_at = Some(Instant::now());
+        let AppScreen::InGame(session) = &mut self.screen else {
+            panic!("host current session requires in-game screen")
+        };
+        session.configure_as_remote_client(self.local_identity.code());
+        self.pending_remote_launch = Some(launch);
+        self.in_game_remote_loading_phase = Some(LoadingPhase::OpenHost);
+        self.remote_session_active = true;
+    }
+
+    pub fn complete_remote_loading(&mut self) {
+        self.pending_remote_launch = None;
+        self.in_game_remote_loading_phase = None;
+    }
+
+    #[must_use]
+    pub fn in_game_remote_loading_phase(&self) -> Option<LoadingPhase> {
+        self.in_game_remote_loading_phase
     }
 
     #[must_use]
@@ -841,6 +867,7 @@ mod tests {
     use crate::identity::{FriendList, LocalIdentity};
     use crate::ingame::InGameSession;
     use crate::i18n::{Language, Localizer};
+    use crate::loading::LoadingPhase;
     use crate::menu::{DEFAULT_HOST_PORT, StartMenuAction, StartMenuState};
     use crate::network_session::RemoteSessionLaunch;
     use crate::save;
@@ -886,6 +913,8 @@ mod tests {
             friends_path: std::path::PathBuf::from("friends.toml"),
             session_started_at: None,
             remote_session_active: false,
+            pending_remote_launch: None,
+            in_game_remote_loading_phase: None,
         }
     }
 
@@ -925,11 +954,9 @@ mod tests {
 
         app.host_current_session();
 
-        let AppScreen::RemoteLoading(state) = &app.screen else {
-            panic!("hosting current session must enter remote loading");
-        };
-        let RemoteSessionLaunch::Host(config) = state.launch() else {
-            panic!("hosting current session must create host launch");
+        assert!(matches!(app.screen, AppScreen::InGame(_)));
+        let Some(RemoteSessionLaunch::Host(config)) = app.remote_loading_launch() else {
+            panic!("hosting current session must queue host launch");
         };
         assert_eq!(config.storage_path, save::world_database_path(&save_dir));
         assert_eq!(
@@ -937,6 +964,10 @@ mod tests {
             std::net::SocketAddr::from(([127, 0, 0, 1], DEFAULT_HOST_PORT))
         );
         assert!(save::world_database_path(&save_dir).exists());
+        assert_eq!(
+            app.in_game_remote_loading_phase(),
+            Some(LoadingPhase::OpenHost)
+        );
     }
 
     #[test]

@@ -22,7 +22,7 @@ use crate::interaction::{
     MachinePanelViewModel, MirrorPlane, SurvivalHudViewModel, WarningOverlayKind,
     WarningOverlayViewModel,
 };
-use crate::loading::LoadingPhase;
+use crate::loading::{LoadingPhase, LoadingState};
 use crate::menu::DEFAULT_HOST_PORT;
 use crate::menu_view::{LoadingViewModel, StartMenuItemViewModel, StartMenuViewModel};
 use crate::network_session::{RemoteEvent, RemoteSessionController};
@@ -578,6 +578,7 @@ impl ClientRuntime {
         } else {
             self.camera = Some(CameraState::from_spawn(position));
         }
+        self.app.complete_remote_loading();
         self.scene_uploaded = true;
     }
 
@@ -594,7 +595,7 @@ impl ClientRuntime {
     }
 
     fn poll_remote_session(&mut self) {
-        if matches!(self.app.screen, AppScreen::RemoteLoading(_)) && self.remote_session.is_none() {
+        if self.app.remote_loading_launch().is_some() && self.remote_session.is_none() {
             let launch = self
                 .app
                 .remote_loading_launch()
@@ -1658,6 +1659,7 @@ fn draw_screen_ui(
     let can_host_current_session = app.can_host_current_session();
     let host_port_label = localizer.strings().menu.host_port.clone();
     let start_host_label = localizer.strings().menu.start_host.clone();
+    let in_game_remote_loading_phase = app.in_game_remote_loading_phase();
     ctx.set_zoom_factor(app.settings.accessibility.ui_scale);
     if matches!(app.screen, AppScreen::StartMenu(_)) {
         draw_start_menu_ui(ctx, app, &localizer, save_thumbnail);
@@ -2402,6 +2404,28 @@ fn draw_screen_ui(
             if open_host {
                 app.host_current_session();
                 return;
+            }
+
+            if let Some(phase) = in_game_remote_loading_phase {
+                let overlay_state = LoadingState::with_total(phase, 1);
+                let model = LoadingViewModel::from_state(&overlay_state, &localizer);
+                egui::Area::new("in_game_remote_loading".into())
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        egui::Frame::window(ui.style()).show(ui, |ui| {
+                            ui.set_min_width(320.0);
+                            ui.vertical_centered(|ui| {
+                                ui.heading(model.title);
+                                ui.label(model.label);
+                                ui.label(model.progress_text);
+                                ui.add(
+                                    egui::ProgressBar::new(model.progress_fraction)
+                                        .text(model.spinner.to_string())
+                                        .desired_width(260.0),
+                                );
+                            });
+                        });
+                    });
             }
 
             if frame_index % 600 == 0 {

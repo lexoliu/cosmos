@@ -1577,6 +1577,18 @@ impl InGameSession {
         let Some(target) = self.target else {
             return false;
         };
+        if self.session_mode == SessionMode::Remote {
+            let mut queued = false;
+            for pos in self.build_target_positions(target.hit, target.face) {
+                if !can_interact_with(&self.player, pos) {
+                    continue;
+                }
+                self.pending_client_packets
+                    .push(ClientPacket::RemoveVoxel { pos });
+                queued = true;
+            }
+            return queued;
+        }
         let mut removed_count = 0u16;
         let mut changed = false;
         for pos in self.build_target_positions(target.hit, target.face) {
@@ -1632,6 +1644,20 @@ impl InGameSession {
         if material == 0 {
             return false;
         }
+        if self.session_mode == SessionMode::Remote {
+            let placements = self.collect_placeable_positions(
+                self.build_target_positions(target.place, target.face)
+                    .into_iter()
+                    .map(|pos| (pos, material)),
+            );
+            for &(pos, place_material) in &placements {
+                self.pending_client_packets.push(ClientPacket::PlaceVoxel {
+                    pos,
+                    material: place_material,
+                });
+            }
+            return !placements.is_empty();
+        }
         let placements = self.collect_placeable_positions(
             self.build_target_positions(target.place, target.face)
                 .into_iter()
@@ -1646,6 +1672,18 @@ impl InGameSession {
         };
         if !can_interact_with(&self.player, target.hit) {
             return false;
+        }
+        if self.session_mode == SessionMode::Remote {
+            if target.material == self.processor_material() {
+                if self.selected_chip().is_some() {
+                    return false;
+                }
+                return self.open_processor_editor(target.hit);
+            }
+            if self.machines.get_by_material(target.material).is_some() {
+                return self.open_machine_panel(target.hit);
+            }
+            return self.place_selected();
         }
         if self.robot_id_at(target.hit).is_some() {
             return self.toggle_robot_mode(target.hit);
@@ -2111,6 +2149,45 @@ impl InGameSession {
                 }
             },
         };
+        if self.session_mode == SessionMode::Remote {
+            self.ensure_processor_block(editor.pos);
+            let processor = self
+                .processor_blocks
+                .get_mut(&editor.pos)
+                .unwrap_or_else(|| panic!("missing processor block state at {:?}", editor.pos));
+            processor.processor.language = editor.language;
+            processor.processor.editor_buffer = editor.editor_buffer.clone();
+            processor.processor.wasm_bytes = wasm.clone();
+            processor.processor.compiled_cache = None;
+            processor.processor.running = false;
+            let program = match editor.language {
+                ScriptLanguage::Python => cosmos_core::script::ScriptProgram::Python(
+                    cosmos_core::script::PythonSource {
+                        source_text: editor.editor_buffer.clone(),
+                    },
+                ),
+                ScriptLanguage::Wasm => cosmos_core::script::ScriptProgram::Wasm(
+                    cosmos_core::script::WasmComponent {
+                        component_bytes: wasm.expect("remote wasm save requires compiled bytes"),
+                    },
+                ),
+            };
+            self.pending_client_packets.push(ClientPacket::ScriptSave {
+                id: processor.processor.id,
+                pos: editor.pos,
+                editor_buffer: editor.editor_buffer.clone(),
+                program,
+            });
+            self.script_editor
+                .as_mut()
+                .expect("script editor should still be open")
+                .running = false;
+            self.script_editor
+                .as_mut()
+                .expect("script editor should still be open")
+                .push_terminal(ScriptMessageKind::Info, "queued script save for server");
+            return true;
+        }
         self.ensure_processor_block(editor.pos);
         let processor = self
             .processor_blocks
@@ -2152,6 +2229,18 @@ impl InGameSession {
         let Some(editor) = self.script_editor.clone() else {
             return false;
         };
+        if self.session_mode == SessionMode::Remote {
+            if !self.save_script_editor() {
+                return false;
+            }
+            self.pending_client_packets
+                .push(ClientPacket::ScriptRun { pos: editor.pos });
+            self.script_editor
+                .as_mut()
+                .expect("script editor should still be open")
+                .push_terminal(ScriptMessageKind::Info, "queued processor start on server");
+            return true;
+        }
         if !self.save_script_editor() {
             return false;
         }
@@ -2178,6 +2267,19 @@ impl InGameSession {
         let Some(editor) = self.script_editor.clone() else {
             return false;
         };
+        if self.session_mode == SessionMode::Remote {
+            self.pending_client_packets
+                .push(ClientPacket::ScriptStop { pos: editor.pos });
+            self.script_editor
+                .as_mut()
+                .expect("script editor should still be open")
+                .running = false;
+            self.script_editor
+                .as_mut()
+                .expect("script editor should still be open")
+                .push_terminal(ScriptMessageKind::Info, "queued processor stop on server");
+            return true;
+        }
         let Some(processor) = self.processor_blocks.get_mut(&editor.pos) else {
             return false;
         };
@@ -7732,6 +7834,194 @@ mod tests {
             session.drain_client_packets(),
             vec![ClientPacket::chat("hello remote")]
         );
+    }
+
+    #[test]
+    fn remote_break_target_queues_remove_voxel_packet() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let target_pos = offset(session.player_position(), 0, 1, 0);
+        let _ = session.world_mut().set_voxel_lazy(
+            target_pos,
+            cosmos_core::voxel::Voxel {
+                material: active_planet.surface_material,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+
+        session.configure_as_remote_client(IdentityCode::from_bytes([3; 8]));
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: target_pos,
+                place: offset(target_pos, 0, 1, 0),
+                face: Direction::PosY,
+                material: active_planet.surface_material,
+            }),
+        });
+
+        assert!(session.break_target());
+        assert_eq!(
+            session.world().voxels().get_voxel(target_pos).material,
+            active_planet.surface_material
+        );
+        assert!(session.drain_packets().is_empty());
+        assert_eq!(
+            session.drain_client_packets(),
+            vec![ClientPacket::RemoveVoxel { pos: target_pos }]
+        );
+    }
+
+    #[test]
+    fn remote_place_selected_queues_place_voxel_packet() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let target_pos = offset(session.player_position(), 0, 1, 0);
+        let place_pos = offset(target_pos, 0, 1, 0);
+        let _ = session.world_mut().set_voxel_lazy(
+            target_pos,
+            cosmos_core::voxel::Voxel {
+                material: active_planet.surface_material,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(place_pos, cosmos_core::voxel::Voxel::VACUUM);
+        let material = session.selected_material();
+        let before = session.available_count(material);
+
+        session.configure_as_remote_client(IdentityCode::from_bytes([4; 8]));
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: target_pos,
+                place: place_pos,
+                face: Direction::PosY,
+                material: active_planet.surface_material,
+            }),
+        });
+
+        assert!(session.place_selected());
+        assert_eq!(session.world().voxels().get_voxel(place_pos).material, 0);
+        assert_eq!(session.available_count(material), before);
+        assert!(session.drain_packets().is_empty());
+        assert_eq!(
+            session.drain_client_packets(),
+            vec![ClientPacket::PlaceVoxel {
+                pos: place_pos,
+                material,
+            }]
+        );
+    }
+
+    #[test]
+    fn remote_script_editor_actions_queue_client_packets() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel {
+                material: processor_material,
+                temperature: 293,
+                ..cosmos_core::voxel::Voxel::VACUUM
+            },
+        );
+        session.configure_as_remote_client(IdentityCode::from_bytes([5; 8]));
+        assert!(session.open_processor_editor(processor_pos));
+        let source = "def tick():\n    display.print('queued')\n";
+        session
+            .script_editor_mut()
+            .expect("processor editor should remain open")
+            .editor_buffer = source.to_owned();
+
+        assert!(session.save_script_editor());
+        let processor_id = session
+            .processor_blocks
+            .get(&processor_pos)
+            .expect("remote processor state created")
+            .processor
+            .id;
+        assert_eq!(
+            session.drain_client_packets(),
+            vec![ClientPacket::ScriptSave {
+                id: processor_id,
+                pos: processor_pos,
+                editor_buffer: source.to_owned(),
+                program: cosmos_core::script::ScriptProgram::Python(
+                    cosmos_core::script::PythonSource {
+                        source_text: source.to_owned(),
+                    },
+                ),
+            }]
+        );
+
+        assert!(session.start_script_editor());
+        assert_eq!(
+            session.drain_client_packets(),
+            vec![
+                ClientPacket::ScriptSave {
+                    id: processor_id,
+                    pos: processor_pos,
+                    editor_buffer: source.to_owned(),
+                    program: cosmos_core::script::ScriptProgram::Python(
+                        cosmos_core::script::PythonSource {
+                            source_text: source.to_owned(),
+                        },
+                    ),
+                },
+                ClientPacket::ScriptRun { pos: processor_pos },
+            ]
+        );
+        assert!(
+            !session
+                .script_editor()
+                .expect("processor editor should remain open")
+                .running
+        );
+
+        assert!(session.stop_script_editor());
+        assert_eq!(
+            session.drain_client_packets(),
+            vec![ClientPacket::ScriptStop { pos: processor_pos }]
+        );
+        assert!(session.drain_packets().is_empty());
     }
 
     #[test]

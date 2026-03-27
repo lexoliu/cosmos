@@ -363,10 +363,6 @@ impl ClientRuntime {
                 }
             }
             InputAction::ToggleScriptEditor => {
-                if self.app.remote_session_active() {
-                    self.update_window_title();
-                    return;
-                }
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     if session.script_editor().is_some() {
                         session.close_script_editor();
@@ -417,20 +413,12 @@ impl ClientRuntime {
                 }
             }
             InputAction::BreakTarget => {
-                if self.app.remote_session_active() {
-                    self.update_window_title();
-                    return;
-                }
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     let _ = session.break_target();
                     self.render_bridge.sync_world(session.world().voxels());
                 }
             }
             InputAction::InteractTarget => {
-                if self.app.remote_session_active() {
-                    self.update_window_title();
-                    return;
-                }
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     let _ = session.interact_target();
                     self.render_bridge.sync_world(session.world().voxels());

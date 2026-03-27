@@ -134,6 +134,22 @@ criterion.workspace = true
 name = "script_runtime"
 harness = false
 
+[[bench]]
+name = "chunk_ops"
+harness = false
+
+[[bench]]
+name = "serialize"
+harness = false
+
+[[bench]]
+name = "noise"
+harness = false
+
+[[bench]]
+name = "simulation"
+harness = false
+
 [workspace.lints]
 rust.missing_docs = "warn"
 rust.missing_debug_implementations = "warn"

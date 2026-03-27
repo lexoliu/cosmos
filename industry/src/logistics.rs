@@ -116,6 +116,7 @@ impl LogisticsState {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use smallvec::smallvec;
 
     use cosmos_core::direction::Direction;
@@ -163,5 +164,51 @@ mod tests {
             state.kind,
             LogisticsKind::Sorter { filter: Some(9) }
         ));
+    }
+
+    proptest! {
+        #[test]
+        fn container_insert_extract_preserves_item_count(
+            capacity in 1u16..128,
+            first in 0u16..128,
+            second in 0u16..128,
+            extract in 0u16..128,
+        ) {
+            let mut state = LogisticsState {
+                kind: LogisticsKind::Container { capacity },
+                items: smallvec![],
+                powered: true,
+            };
+            let item = 7;
+            let mut inserted_total = 0u16;
+            for count in [first, second] {
+                if state.container_insert(ItemStack {
+                    item,
+                    count,
+                    durability: None,
+                }) {
+                    inserted_total = inserted_total.saturating_add(count);
+                }
+            }
+
+            let stored_before_extract = state
+                .container_items()
+                .expect("container")
+                .iter()
+                .map(|stack| stack.count)
+                .sum::<u16>();
+            let extracted = state.container_extract(item, extract);
+            let stored_after_extract = state
+                .container_items()
+                .expect("container")
+                .iter()
+                .map(|stack| stack.count)
+                .sum::<u16>();
+
+            prop_assert!(stored_before_extract <= capacity);
+            prop_assert_eq!(stored_before_extract, inserted_total.min(capacity));
+            prop_assert_eq!(stored_after_extract + extracted, stored_before_extract);
+            prop_assert!(extracted <= extract);
+        }
     }
 }

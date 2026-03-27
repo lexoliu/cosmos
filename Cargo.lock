@@ -1156,6 +1156,7 @@ dependencies = [
  "cosmos-core",
  "cosmos-simulate",
  "cosmos-voxel",
+ "proptest",
  "rayon",
  "rustc-hash 2.1.1",
  "serde",

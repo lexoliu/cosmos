@@ -26,6 +26,7 @@ impl PowerNetwork {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use smallvec::smallvec;
 
     use cosmos_core::coord::WorldPos;
@@ -44,5 +45,31 @@ mod tests {
         };
         network.rebalance(20.0, 40.0);
         assert_eq!(network.satisfaction, 0.5);
+    }
+
+    proptest! {
+        #[test]
+        fn power_network_satisfaction_stays_in_valid_range(
+            supply in -1000.0f32..1000.0,
+            demand in -1000.0f32..1000.0,
+        ) {
+            let mut network = PowerNetwork {
+                id: 7,
+                generators: smallvec![],
+                consumers: smallvec![],
+                total_supply: 0.0,
+                total_demand: 0.0,
+                satisfaction: 0.0,
+            };
+
+            network.rebalance(supply, demand);
+
+            prop_assert!(network.total_supply >= 0.0);
+            prop_assert!(network.total_demand >= 0.0);
+            prop_assert!((0.0..=1.0).contains(&network.satisfaction));
+            if network.total_demand == 0.0 {
+                prop_assert_eq!(network.satisfaction, 1.0);
+            }
+        }
     }
 }

@@ -35,6 +35,25 @@ impl PredictionHistory {
         self.states.push(state);
     }
 
+    #[must_use]
+    pub fn predicted_state(&self, tick: Tick) -> Option<&PredictedState> {
+        self.states.iter().find(|state| state.tick == tick)
+    }
+
+    #[must_use]
+    pub fn inputs_after(&self, tick: Tick) -> Vec<PredictedInput> {
+        self.inputs
+            .iter()
+            .filter(|input| input.tick.0 > tick.0)
+            .cloned()
+            .collect()
+    }
+
+    pub fn discard_through(&mut self, tick: Tick) {
+        self.inputs.retain(|input| input.tick.0 > tick.0);
+        self.states.retain(|state| state.tick.0 > tick.0);
+    }
+
     pub fn rollback_to(&mut self, tick: Tick) {
         self.inputs.retain(|input| input.tick.0 >= tick.0);
         self.states.retain(|state| state.tick.0 >= tick.0);
@@ -43,6 +62,7 @@ impl PredictionHistory {
 
 #[cfg(test)]
 mod tests {
+    use cosmos_core::direction::Direction;
     use cosmos_core::coord::WorldPos;
 
     use super::{PredictedInput, PredictedState, PredictionHistory};
@@ -116,5 +136,46 @@ mod tests {
 
         assert!(history.inputs.is_empty());
         assert!(history.states.is_empty());
+    }
+
+    #[test]
+    fn predicted_state_returns_exact_tick_match() {
+        let mut history = PredictionHistory::new();
+        history.push_state(predicted_state(4, 9));
+        history.push_state(predicted_state(5, 10));
+
+        assert_eq!(history.predicted_state(Tick(5)), Some(&predicted_state(5, 10)));
+        assert_eq!(history.predicted_state(Tick(6)), None);
+    }
+
+    #[test]
+    fn discard_through_removes_confirmed_inputs_and_states() {
+        let mut history = PredictionHistory::new();
+        for tick in 1..=4 {
+            history.push_input(PredictedInput {
+                tick: Tick(tick),
+                direction: Direction::PosX,
+            });
+            history.push_state(predicted_state(tick, tick as i64));
+        }
+
+        history.discard_through(Tick(2));
+
+        assert_eq!(
+            history.inputs_after(Tick(0)),
+            vec![
+                PredictedInput {
+                    tick: Tick(3),
+                    direction: Direction::PosX,
+                },
+                PredictedInput {
+                    tick: Tick(4),
+                    direction: Direction::PosX,
+                },
+            ]
+        );
+        assert_eq!(history.predicted_state(Tick(1)), None);
+        assert_eq!(history.predicted_state(Tick(2)), None);
+        assert_eq!(history.predicted_state(Tick(3)), Some(&predicted_state(3, 3)));
     }
 }

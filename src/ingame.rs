@@ -25,7 +25,10 @@ use cosmos_industry::{
     MachineStatus, MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
     machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
 };
-use cosmos_net::{ClientPacket, PlayerId, PlayerPresence, ScriptId, ServerPacket};
+use cosmos_net::{
+    ClientPacket, PlayerId, PlayerPresence, PredictedInput, PredictedState, PredictionHistory,
+    ScriptId, ServerPacket, Tick,
+};
 use cosmos_planet::{
     GameWorld, PlanetDef, extract_stack, gather_event_for_material, insert_stack,
     place_voxel_for_player, remove_voxel_for_player, starter_inventory, starter_quickbar,
@@ -254,6 +257,8 @@ pub struct InGameSession {
     machine_panel: Option<MachinePanelState>,
     world_tick: u64,
     remote_input_tick: u64,
+    remote_prediction: PredictionHistory,
+    pending_remote_authoritative_ticks: VecDeque<Tick>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -518,6 +523,8 @@ impl InGameSession {
             machine_panel: None,
             world_tick: 0,
             remote_input_tick: 0,
+            remote_prediction: PredictionHistory::new(),
+            pending_remote_authoritative_ticks: VecDeque::new(),
         };
         session.record_player_scent(spawn);
         session.bootstrap_creatures();
@@ -890,6 +897,49 @@ impl InGameSession {
         self.record_player_scent(position);
     }
 
+    fn apply_predicted_player_movement(&mut self, direction: Direction) -> bool {
+        match cosmos_core::actor::try_move_actor(&mut self.player, &self.world, direction) {
+            MoveOutcome::Moved(next) => {
+                self.record_player_scent(next);
+                true
+            }
+            MoveOutcome::Blocked(_) | MoveOutcome::Immobile => false,
+        }
+    }
+
+    fn record_remote_prediction(&mut self, tick: Tick, direction: Direction) {
+        self.remote_prediction
+            .push_input(PredictedInput { tick, direction });
+        self.remote_prediction.push_state(PredictedState {
+            tick,
+            player_pos: self.player_position(),
+        });
+    }
+
+    fn reconcile_remote_player_position(&mut self, tick: Tick, authoritative_position: WorldPos) {
+        let predicted_position = self
+            .remote_prediction
+            .predicted_state(tick)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing predicted state for acknowledged remote input tick {}",
+                    tick.0
+                )
+            })
+            .player_pos;
+        if predicted_position == authoritative_position {
+            self.remote_prediction.discard_through(tick);
+            return;
+        }
+        let replay_inputs = self.remote_prediction.inputs_after(tick);
+        self.remote_prediction.discard_through(tick);
+        self.teleport_player_to(authoritative_position);
+        for input in replay_inputs {
+            self.apply_predicted_player_movement(input.direction);
+            self.record_remote_prediction(input.tick, input.direction);
+        }
+    }
+
     #[must_use]
     pub fn player_body_parts(&self) -> crate::actors::PlayerBodyParts {
         self.player.body
@@ -903,6 +953,13 @@ impl InGameSession {
     pub fn set_world_tick(&mut self, ticks: u64) {
         self.world_tick = ticks;
         self.remote_input_tick = self.remote_input_tick.max(ticks);
+    }
+
+    pub fn finalize_remote_frame(&self) {
+        assert!(
+            self.pending_remote_authoritative_ticks.is_empty(),
+            "unmatched remote authoritative ticks remained after frame processing"
+        );
     }
 
     #[must_use]
@@ -1567,20 +1624,20 @@ impl InGameSession {
     }
 
     pub fn move_player(&mut self, direction: Direction) -> bool {
-        if self.session_mode == SessionMode::Remote {
+        let remote_tick = if self.session_mode == SessionMode::Remote {
             self.remote_input_tick = self.remote_input_tick.wrapping_add(1);
-            self.pending_client_packets.push(ClientPacket::Input {
-                tick: cosmos_net::Tick(self.remote_input_tick),
-                direction,
-            });
+            let tick = Tick(self.remote_input_tick);
+            self.pending_client_packets
+                .push(ClientPacket::Input { tick, direction });
+            Some(tick)
+        } else {
+            None
+        };
+        let moved = self.apply_predicted_player_movement(direction);
+        if let Some(tick) = remote_tick {
+            self.record_remote_prediction(tick, direction);
         }
-        match cosmos_core::actor::try_move_actor(&mut self.player, &self.world, direction) {
-            MoveOutcome::Moved(next) => {
-                self.record_player_scent(next);
-                true
-            }
-            MoveOutcome::Blocked(_) | MoveOutcome::Immobile => false,
-        }
+        moved
     }
 
     pub fn break_target(&mut self) -> bool {
@@ -2063,20 +2120,27 @@ impl InGameSession {
                 self.apply_remote_achievement_unlock(achievement_id);
             }
             ServerPacket::ScriptData { script } => self.apply_remote_script_data(script),
+            ServerPacket::Ack { tick } => {
+                self.pending_remote_authoritative_ticks.push_back(*tick);
+            }
             ServerPacket::EntityUpdate { player, position } => {
                 if self.session_mode == SessionMode::Remote && self.remote_player_id == Some(*player)
                 {
-                    self.teleport_player_to(WorldPos {
+                    let authoritative_position = WorldPos {
                         x: position.x.round() as i64,
                         y: position.y.round() as i64,
                         z: position.z.round() as i64,
-                    });
+                    };
+                    if let Some(tick) = self.pending_remote_authoritative_ticks.pop_front() {
+                        self.reconcile_remote_player_position(tick, authoritative_position);
+                    } else {
+                        self.teleport_player_to(authoritative_position);
+                    }
                 }
             }
             ServerPacket::Welcome { .. }
             | ServerPacket::AuthChallenge { .. }
             | ServerPacket::Pong { .. }
-            | ServerPacket::Ack { .. }
             | ServerPacket::VoiceFrame { .. }
             => {}
         }
@@ -2509,6 +2573,8 @@ impl InGameSession {
         self.script_editor = None;
         self.target = None;
         self.remote_input_tick = self.world_tick;
+        self.remote_prediction = PredictionHistory::new();
+        self.pending_remote_authoritative_ticks.clear();
     }
 
     pub fn drain_client_packets(&mut self) -> Vec<ClientPacket> {
@@ -4732,7 +4798,7 @@ mod tests {
         ChunkAgriData, CropState, LogisticsKind, LogisticsState, MachineRegistry, MachineStatus,
         MechanicalKind, MechanicalState, SignalVoxelState, SoilState,
     };
-    use cosmos_net::{ClientPacket, PlayerId, PlayerPresence, ServerPacket};
+    use cosmos_net::{ClientPacket, PlayerId, PlayerPresence, ServerPacket, Tick};
     use cosmos_physics::KeplerOrbit;
     use cosmos_planet::{GameWorld, PlanetRegistry, VegetationRegistry};
     use cosmos_script::SCRIPT_ACTION_RANGE;
@@ -7876,6 +7942,101 @@ mod tests {
                 direction: Direction::PosX,
             }]
         );
+    }
+
+    #[test]
+    fn remote_entity_update_replays_unconfirmed_inputs_after_correction() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let self_code = IdentityCode::from_bytes([6; 8]);
+        let self_presence = PlayerPresence {
+            player: PlayerId(21),
+            identity_code: self_code,
+            display_name: "self".into(),
+        };
+        session.configure_as_remote_client(self_code);
+        session.apply_server_packet(&ServerPacket::PlayerRoster {
+            players: vec![self_presence],
+        });
+        session.set_world_tick(10);
+        let before = session.player_position();
+
+        assert!(session.move_player(Direction::PosX));
+        assert!(session.move_player(Direction::PosX));
+        assert_eq!(session.player_position().x, before.x + 2);
+
+        session.apply_server_packet(&ServerPacket::Ack { tick: Tick(11) });
+        session.apply_server_packet(&ServerPacket::EntityUpdate {
+            player: PlayerId(21),
+            position: cosmos_net::Vec3Wire::new(before.x as f32, before.y as f32, before.z as f32),
+        });
+        session.finalize_remote_frame();
+
+        assert_eq!(session.player_position().x, before.x + 1);
+    }
+
+    #[test]
+    fn remote_entity_updates_consume_authoritative_ticks_in_order() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let self_code = IdentityCode::from_bytes([7; 8]);
+        let self_presence = PlayerPresence {
+            player: PlayerId(22),
+            identity_code: self_code,
+            display_name: "self".into(),
+        };
+        session.configure_as_remote_client(self_code);
+        session.apply_server_packet(&ServerPacket::PlayerRoster {
+            players: vec![self_presence],
+        });
+        session.set_world_tick(30);
+        let before = session.player_position();
+
+        assert!(session.move_player(Direction::PosX));
+        assert!(session.move_player(Direction::PosX));
+        assert_eq!(session.player_position().x, before.x + 2);
+
+        session.apply_server_packet(&ServerPacket::Ack { tick: Tick(31) });
+        session.apply_server_packet(&ServerPacket::Ack { tick: Tick(32) });
+        session.apply_server_packet(&ServerPacket::EntityUpdate {
+            player: PlayerId(22),
+            position: cosmos_net::Vec3Wire::new(before.x as f32, before.y as f32, before.z as f32),
+        });
+        session.apply_server_packet(&ServerPacket::EntityUpdate {
+            player: PlayerId(22),
+            position: cosmos_net::Vec3Wire::new(
+                (before.x + 1) as f32,
+                before.y as f32,
+                before.z as f32,
+            ),
+        });
+        session.finalize_remote_frame();
+
+        assert_eq!(session.player_position().x, before.x + 1);
     }
 
     #[test]

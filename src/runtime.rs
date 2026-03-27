@@ -569,6 +569,7 @@ impl ClientRuntime {
         for routed in frame.into_routed_packets() {
             session.apply_server_packet(&routed.packet);
         }
+        session.finalize_remote_frame();
         self.render_bridge.sync_world(session.world().voxels());
         let position = session.player_position();
         if let Some(camera) = &mut self.camera {

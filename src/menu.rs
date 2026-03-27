@@ -2,6 +2,8 @@ use crate::game_mode::GameMode;
 use crate::i18n::MenuStrings;
 use crate::save::SaveSlotSummary;
 
+pub const DEFAULT_HOST_PORT: u16 = 44777;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartMenuAction {
     NewGame,
@@ -36,8 +38,8 @@ impl Default for StartMenuState {
             rename_buffer: String::new(),
             save_slots: Vec::new(),
             player_name_buffer: String::new(),
-            host_port_buffer: "44777".to_owned(),
-            server_addr_buffer: "127.0.0.1:44777".to_owned(),
+            host_port_buffer: DEFAULT_HOST_PORT.to_string(),
+            server_addr_buffer: format!("127.0.0.1:{DEFAULT_HOST_PORT}"),
             network_error: None,
         }
     }

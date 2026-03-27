@@ -23,7 +23,7 @@ use crate::i18n::{Language, Localizer};
 use crate::identity::{FriendList, LocalIdentity, default_friends_path, default_identity_path};
 use crate::ingame::InGameSession;
 use crate::loading::{LoadingPhase, LoadingState};
-use crate::menu::{StartMenuAction, StartMenuState};
+use crate::menu::{DEFAULT_HOST_PORT, StartMenuAction, StartMenuState};
 use crate::network_session::{
     HostSessionLaunch, JoinSessionLaunch, RemoteSessionLaunch, subscribe_region_from_center,
 };
@@ -412,13 +412,11 @@ impl CosmosApp {
                     .get_by_name("start")
                     .expect("missing start planet definition")
                     .clone();
-                let launch = RemoteSessionLaunch::Host(HostSessionLaunch {
-                    bind_addr: SocketAddr::from(([127, 0, 0, 1], port)),
-                    storage_path: default_host_storage_path(),
-                    player_name: display_name,
-                    session: next_session_id(),
-                    protocol: cosmos_server::ServerConfig::CURRENT_PROTOCOL,
-                    region: subscribe_region_from_center(
+                let launch = self.host_launch(
+                    display_name,
+                    port,
+                    save::world_database_path(&self.save_dir),
+                    subscribe_region_from_center(
                         active_planet
                             .spawn_point
                             .expect("start planet spawn point missing")
@@ -426,7 +424,7 @@ impl CosmosApp {
                             .0,
                         1,
                     ),
-                });
+                );
                 AppScreen::RemoteLoading(RemoteLoadingState::new(
                     launch,
                     LoadingPhase::OpenHost,
@@ -757,6 +755,44 @@ impl CosmosApp {
     }
 
     #[must_use]
+    pub fn can_host_current_session(&self) -> bool {
+        matches!(self.screen, AppScreen::InGame(_)) && !self.remote_session_active
+    }
+
+    pub fn host_current_session(&mut self) {
+        assert!(
+            self.can_host_current_session(),
+            "host current session requires a local in-game session"
+        );
+        let elapsed = self.elapsed_session_time();
+        let player_position = match &self.screen {
+            AppScreen::InGame(session) => {
+                save::save_singleplayer_session(&self.save_dir, session, elapsed)
+                    .expect("save current singleplayer session before opening host");
+                session.player_position()
+            }
+            AppScreen::StartMenu(_)
+            | AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => panic!("host current session requires in-game screen"),
+        };
+        let launch = self.host_launch(
+            DisplayName::new(self.local_identity.code().to_string())
+                .expect("identity code must remain a valid host display name"),
+            DEFAULT_HOST_PORT,
+            save::world_database_path(&self.save_dir),
+            subscribe_region_from_center(player_position.to_chunk_and_local().0, 1),
+        );
+        self.screen = AppScreen::RemoteLoading(RemoteLoadingState::new(
+            launch,
+            LoadingPhase::OpenHost,
+        ));
+        self.remote_session_active = false;
+        self.session_started_at = Some(Instant::now());
+    }
+
+    #[must_use]
     pub fn remote_session_active(&self) -> bool {
         self.remote_session_active
     }
@@ -767,14 +803,23 @@ impl CosmosApp {
             menu.replace_saves(saves);
         }
     }
-}
 
-fn default_host_storage_path() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| panic!("data directory is unavailable"))
-        .join("cosmos")
-        .join("hosted")
-        .join("server.redb")
+    fn host_launch(
+        &self,
+        player_name: DisplayName,
+        port: u16,
+        storage_path: PathBuf,
+        region: cosmos_net::SubscribeRegion,
+    ) -> RemoteSessionLaunch {
+        RemoteSessionLaunch::Host(HostSessionLaunch {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            storage_path,
+            player_name,
+            session: next_session_id(),
+            protocol: cosmos_server::ServerConfig::CURRENT_PROTOCOL,
+            region,
+        })
+    }
 }
 
 fn next_session_id() -> cosmos_net::SessionId {
@@ -785,4 +830,134 @@ fn next_session_id() -> cosmos_net::SessionId {
     cosmos_net::SessionId(
         u64::try_from(millis).expect("unix epoch milliseconds overflowed u64"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::{AppScreen, CosmosApp};
+    use crate::game_mode::GameMode;
+    use crate::identity::{FriendList, LocalIdentity};
+    use crate::ingame::InGameSession;
+    use crate::i18n::{Language, Localizer};
+    use crate::menu::{DEFAULT_HOST_PORT, StartMenuAction, StartMenuState};
+    use crate::network_session::RemoteSessionLaunch;
+    use crate::save;
+    use crate::settings::AppSettings;
+    use cosmos_compiled_assets as compiled_assets;
+    use cosmos_planet::GameWorld;
+
+    fn test_app(save_dir: std::path::PathBuf) -> CosmosApp {
+        let planets = compiled_assets::planets();
+        let biomes = compiled_assets::biomes();
+        let vegetation = compiled_assets::vegetation();
+        let pois = compiled_assets::pois();
+        let items = compiled_assets::items();
+        let materials = compiled_assets::materials();
+        let machines = compiled_assets::machines();
+        let recipes = compiled_assets::recipes();
+        let achievements = compiled_assets::achievements();
+        let creatures = compiled_assets::creatures();
+        let behaviors = compiled_assets::behaviors();
+        let settings = AppSettings::default();
+        let mut menu = StartMenuState::default();
+        let local_identity = LocalIdentity::from_secret_bytes([3; 32]);
+        menu.set_default_player_name(local_identity.code().to_string());
+        CosmosApp {
+            screen: AppScreen::StartMenu(menu),
+            planets,
+            biomes,
+            vegetation,
+            pois,
+            items,
+            materials,
+            machines,
+            recipes,
+            achievements,
+            creatures,
+            behaviors,
+            localizer: Localizer::load(Language::English),
+            save_dir,
+            settings,
+            settings_path: std::path::PathBuf::from("settings.toml"),
+            local_identity,
+            friends: FriendList::default(),
+            friends_path: std::path::PathBuf::from("friends.toml"),
+            session_started_at: None,
+            remote_session_active: false,
+        }
+    }
+
+    fn test_session(app: &CosmosApp) -> InGameSession {
+        let active_planet = app
+            .planets
+            .get_by_name("start")
+            .expect("start planet definition")
+            .clone();
+        let mut world = GameWorld::new(
+            app.planets.clone(),
+            app.biomes.clone(),
+            app.vegetation.clone(),
+            app.pois.clone(),
+            app.creatures.clone(),
+            app.behaviors.clone(),
+        );
+        world.prewarm_spawn_area(&active_planet, 1);
+        InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            app.items.clone(),
+            app.materials.clone(),
+            app.machines.clone(),
+            app.recipes.clone(),
+            app.achievements.clone(),
+        )
+    }
+
+    #[test]
+    fn host_current_session_uses_current_save_database() {
+        let tempdir = TempDir::new().expect("create tempdir");
+        let save_dir = tempdir.path().join("slot");
+        let mut app = test_app(save_dir.clone());
+        app.screen = AppScreen::InGame(test_session(&app));
+
+        app.host_current_session();
+
+        let AppScreen::RemoteLoading(state) = &app.screen else {
+            panic!("hosting current session must enter remote loading");
+        };
+        let RemoteSessionLaunch::Host(config) = state.launch() else {
+            panic!("hosting current session must create host launch");
+        };
+        assert_eq!(config.storage_path, save::world_database_path(&save_dir));
+        assert_eq!(
+            config.bind_addr,
+            std::net::SocketAddr::from(([127, 0, 0, 1], DEFAULT_HOST_PORT))
+        );
+        assert!(save::world_database_path(&save_dir).exists());
+    }
+
+    #[test]
+    fn menu_host_game_uses_current_save_database() {
+        let tempdir = TempDir::new().expect("create tempdir");
+        let save_dir = tempdir.path().join("slot");
+        let mut app = test_app(save_dir.clone());
+        let AppScreen::StartMenu(menu) = &mut app.screen else {
+            panic!("test app must start on start menu");
+        };
+        menu.select(StartMenuAction::HostGame);
+        menu.player_name_buffer_mut().push_str("hoster");
+
+        app.activate_menu_selection();
+
+        let AppScreen::RemoteLoading(state) = &app.screen else {
+            panic!("menu host action must enter remote loading");
+        };
+        let RemoteSessionLaunch::Host(config) = state.launch() else {
+            panic!("menu host action must create host launch");
+        };
+        assert_eq!(config.storage_path, save::world_database_path(&save_dir));
+    }
 }

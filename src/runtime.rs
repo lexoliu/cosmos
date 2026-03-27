@@ -23,6 +23,7 @@ use crate::interaction::{
     WarningOverlayViewModel,
 };
 use crate::loading::LoadingPhase;
+use crate::menu::DEFAULT_HOST_PORT;
 use crate::menu_view::{LoadingViewModel, StartMenuItemViewModel, StartMenuViewModel};
 use crate::network_session::{RemoteEvent, RemoteSessionController};
 use crate::render_bridge::RenderBridge;
@@ -1654,6 +1655,9 @@ fn draw_screen_ui(
     let localizer = app.localizer.clone();
     let local_identity_code = app.local_identity.code();
     let friends = app.friends.clone();
+    let can_host_current_session = app.can_host_current_session();
+    let host_port_label = localizer.strings().menu.host_port.clone();
+    let start_host_label = localizer.strings().menu.start_host.clone();
     ctx.set_zoom_factor(app.settings.accessibility.ui_scale);
     if matches!(app.screen, AppScreen::StartMenu(_)) {
         draw_start_menu_ui(ctx, app, &localizer, save_thumbnail);
@@ -1698,6 +1702,7 @@ fn draw_screen_ui(
         }
         AppScreen::InGame(session) => {
             let hud_strings = &localizer.strings().hud;
+            let mut open_host = false;
             let hud = SurvivalHudViewModel::from_session(
                 session,
                 camera,
@@ -1778,6 +1783,15 @@ fn draw_screen_ui(
                     }
                     if let Some(coordinates) = &hud.coordinates {
                         ui.small(coordinates);
+                    }
+                    if can_host_current_session {
+                        ui.horizontal(|ui| {
+                            ui.separator();
+                            ui.small(format!("{} {}", host_port_label, DEFAULT_HOST_PORT));
+                            if ui.button(&start_host_label).clicked() {
+                                open_host = true;
+                            }
+                        });
                     }
                 });
 
@@ -2383,6 +2397,11 @@ fn draw_screen_ui(
                 if selected_language != editor.language {
                     session.set_script_editor_language(selected_language);
                 }
+            }
+
+            if open_host {
+                app.host_current_session();
+                return;
             }
 
             if frame_index % 600 == 0 {

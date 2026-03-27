@@ -563,6 +563,12 @@ struct ServerRobotState {
     traveled_voxels: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ServerPlayerActor {
+    pose: ActorPose,
+    profile: ActorProfile,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct ServerMachineState {
     facing: Direction,
@@ -872,6 +878,20 @@ fn format_grouped_code(prefix: &str, encoded: &str, chunk_len: usize) -> String 
     grouped
 }
 
+const fn player_profile() -> ActorProfile {
+    ActorProfile {
+        movement: MovementProfile {
+            speed: 4.5,
+            can_translate: true,
+            can_step_over_solids: true,
+        },
+        sensors: SensorProfile {
+            sight_range: 96.0,
+            interaction_range: 4.0,
+        },
+    }
+}
+
 impl WorldActor for ServerCreatureState {
     fn pose(&self) -> ActorPose {
         self.pose
@@ -887,6 +907,20 @@ impl WorldActor for ServerCreatureState {
 }
 
 impl WorldActor for ServerRobotState {
+    fn pose(&self) -> ActorPose {
+        self.pose
+    }
+
+    fn set_pose(&mut self, pose: ActorPose) {
+        self.pose = pose;
+    }
+
+    fn profile(&self) -> ActorProfile {
+        self.profile
+    }
+}
+
+impl WorldActor for ServerPlayerActor {
     fn pose(&self) -> ActorPose {
         self.pose
     }
@@ -1454,8 +1488,8 @@ impl Server {
             ClientPacket::Subscribe { region } => {
                 PacketOutcome::from_direct(self.handle_subscribe(session, region))
             }
-            ClientPacket::Input { tick } => {
-                PacketOutcome::from_direct(self.handle_input(session, tick))
+            ClientPacket::Input { tick, direction } => {
+                PacketOutcome::from_direct(self.handle_input(session, tick, direction))
             }
             ClientPacket::PlaceVoxel { pos, material } => {
                 PacketOutcome::from_direct(self.handle_place_voxel(session, pos, material))
@@ -1586,14 +1620,23 @@ impl Server {
             .collect()
     }
 
-    fn handle_input(&mut self, session: SessionId, tick: Tick) -> Vec<RoutedPacket<ServerPacket>> {
+    fn handle_input(
+        &mut self,
+        session: SessionId,
+        tick: Tick,
+        direction: Direction,
+    ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = self.player_for_session(session).player;
-        let position = {
-            let state = self.player_mut(player);
-            state.position.x += 1;
-            state.position
+        let current_position = self.player_for_session(session).position;
+        let mut actor = self.player_actor(current_position, direction);
+        let position = match try_move_actor(&mut actor, &self.world, direction) {
+            MoveOutcome::Moved(next) => {
+                self.player_mut(player).position = next;
+                next
+            }
+            MoveOutcome::Blocked(_) | MoveOutcome::Immobile => current_position,
         };
-        self.prediction.push_input(PredictedInput { tick });
+        self.prediction.push_input(PredictedInput { tick, direction });
         self.prediction.push_state(PredictedState {
             tick,
             player_pos: position,
@@ -2410,6 +2453,17 @@ impl Server {
             .iter_mut()
             .find(|state| state.player == player)
             .expect("player state missing")
+    }
+
+    fn player_actor(&self, position: WorldPos, facing: Direction) -> ServerPlayerActor {
+        ServerPlayerActor {
+            pose: ActorPose {
+                position,
+                facing,
+                eye_height: 1.6,
+            },
+            profile: player_profile(),
+        }
     }
 
     fn voice_medium_at(&mut self, position: WorldPos) -> AcousticMedium {
@@ -4966,6 +5020,7 @@ mod tests {
             SessionId(1),
             ClientPacket::Input {
                 tick: cosmos_net::Tick(3),
+                direction: Direction::PosX,
             },
         );
         assert!(matches!(input[0].packet, ServerPacket::Ack { .. }));
@@ -4999,6 +5054,33 @@ mod tests {
                 .material,
             4
         );
+    }
+
+    #[test]
+    fn directional_input_moves_player_along_requested_axis() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(1), test_hello(SessionId(1)));
+        let before = server.player_for_session(SessionId(1)).position;
+
+        let input = server.handle_client_packet(
+            SessionId(1),
+            ClientPacket::Input {
+                tick: cosmos_net::Tick(4),
+                direction: Direction::NegZ,
+            },
+        );
+
+        let after = server.player_for_session(SessionId(1)).position;
+        assert_eq!(after.x, before.x);
+        assert_eq!(after.z, before.z - 1);
+        assert!(matches!(
+            &input[1].packet,
+            ServerPacket::EntityUpdate { position, .. }
+                if position.x == after.x as f32
+                    && position.y == after.y as f32
+                    && position.z == after.z as f32
+        ));
     }
 
     #[test]
@@ -7484,6 +7566,7 @@ mod tests {
             SessionId(31),
             ClientPacket::Input {
                 tick: cosmos_net::Tick(2),
+                direction: Direction::PosX,
             },
         );
         let moved = server.player_for_session(SessionId(31)).position;

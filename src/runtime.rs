@@ -282,9 +282,6 @@ impl ClientRuntime {
         let Some(gamepad_id) = self.active_gamepad else {
             return;
         };
-        if self.app.remote_session_active() {
-            return;
-        }
         let Some(camera) = &mut self.camera else {
             return;
         };
@@ -377,10 +374,6 @@ impl ClientRuntime {
                 }
             }
             InputAction::Move(movement) => {
-                if self.app.remote_session_active() {
-                    self.update_window_title();
-                    return;
-                }
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     let direction = self
                         .camera

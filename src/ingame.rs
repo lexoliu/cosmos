@@ -253,6 +253,7 @@ pub struct InGameSession {
     scent_trail: VecDeque<WorldPos>,
     machine_panel: Option<MachinePanelState>,
     world_tick: u64,
+    remote_input_tick: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,6 +517,7 @@ impl InGameSession {
             scent_trail: VecDeque::new(),
             machine_panel: None,
             world_tick: 0,
+            remote_input_tick: 0,
         };
         session.record_player_scent(spawn);
         session.bootstrap_creatures();
@@ -900,6 +902,7 @@ impl InGameSession {
 
     pub fn set_world_tick(&mut self, ticks: u64) {
         self.world_tick = ticks;
+        self.remote_input_tick = self.remote_input_tick.max(ticks);
     }
 
     #[must_use]
@@ -1564,6 +1567,13 @@ impl InGameSession {
     }
 
     pub fn move_player(&mut self, direction: Direction) -> bool {
+        if self.session_mode == SessionMode::Remote {
+            self.remote_input_tick = self.remote_input_tick.wrapping_add(1);
+            self.pending_client_packets.push(ClientPacket::Input {
+                tick: cosmos_net::Tick(self.remote_input_tick),
+                direction,
+            });
+        }
         match cosmos_core::actor::try_move_actor(&mut self.player, &self.world, direction) {
             MoveOutcome::Moved(next) => {
                 self.record_player_scent(next);
@@ -2498,6 +2508,7 @@ impl InGameSession {
         self.machine_panel = None;
         self.script_editor = None;
         self.target = None;
+        self.remote_input_tick = self.world_tick;
     }
 
     pub fn drain_client_packets(&mut self) -> Vec<ClientPacket> {
@@ -7833,6 +7844,37 @@ mod tests {
         assert_eq!(
             session.drain_client_packets(),
             vec![ClientPacket::chat("hello remote")]
+        );
+    }
+
+    #[test]
+    fn remote_move_player_predicts_position_and_queues_directional_input() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, 1);
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        session.configure_as_remote_client(IdentityCode::from_bytes([2; 8]));
+        session.set_world_tick(41);
+        let before = session.player_position();
+
+        assert!(session.move_player(Direction::PosX));
+        assert_eq!(session.player_position().x, before.x + 1);
+        assert_eq!(
+            session.drain_client_packets(),
+            vec![ClientPacket::Input {
+                tick: cosmos_net::Tick(42),
+                direction: Direction::PosX,
+            }]
         );
     }
 

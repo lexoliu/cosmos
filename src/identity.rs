@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use cosmos_core::identity::{DisplayName, IdentityCode, SignedPlayerIdentity};
+use cosmos_net::{AUTH_CHALLENGE_BYTES, AuthRequest};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
@@ -66,6 +67,23 @@ impl LocalIdentity {
     #[must_use]
     pub fn sign_display_name(&self, display_name: DisplayName) -> SignedPlayerIdentity {
         SignedPlayerIdentity::sign(&self.signing_key, display_name)
+    }
+
+    #[must_use]
+    pub fn sign_auth_request(
+        &self,
+        display_name: DisplayName,
+        challenge_nonce: [u8; AUTH_CHALLENGE_BYTES],
+        timestamp_millis: u64,
+        invitation_code: Option<String>,
+    ) -> AuthRequest {
+        AuthRequest::signed(
+            &self.signing_key,
+            display_name,
+            challenge_nonce,
+            timestamp_millis,
+            invitation_code,
+        )
     }
 
     #[must_use]

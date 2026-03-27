@@ -108,6 +108,7 @@ egui-wgpu.workspace = true
 egui-winit.workspace = true
 fontdb.workspace = true
 tokio.workspace = true
+quinn.workspace = true
 gltf.workspace = true
 smallvec.workspace = true
 rustc-hash.workspace = true
@@ -118,6 +119,7 @@ ed25519-dalek.workspace = true
 rand_core.workspace = true
 data-encoding.workspace = true
 gilrs.workspace = true
+thiserror.workspace = true
 rfd = "0.15"
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }

@@ -4,12 +4,20 @@ use cosmos_core::creature::{BodyVariation, DropEntry};
 use cosmos_core::direction::Direction;
 use cosmos_core::identity::{DisplayName, IdentityCode};
 use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram, WasmComponent};
+use cosmos::identity::LocalIdentity;
+use cosmos::network_client::{RemoteClient, RemoteClientConfig};
 use cosmos_net::{
     AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ClientPacket, CreatureDeath, CreatureSpawn,
     CreatureUpdate, PlayerId, PlayerPresence, ScriptData, ServerFrame, ServerPacket, SessionId,
     StreamChannel, StreamRoute, Tick,
 };
+use cosmos_server::{Server, ServerConfig};
 use ed25519_dalek::SigningKey;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::thread::JoinHandle;
+use tempfile::tempdir;
+use tokio::sync::oneshot;
+use tokio::time::{Duration, Instant, timeout};
 
 fn sample_auth(seed: u8) -> AuthRequest {
     AuthRequest::signed(
@@ -241,4 +249,137 @@ fn script_packets_round_trip_split_python_and_wasm_programs() {
             }
         } if editor_buffer == wasm_editor && component_bytes == wasm_component
     ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn remote_client_connects_to_real_server_and_streams_frames() {
+    let dir = tempdir().expect("tempdir");
+    let server_path = dir.path().join("server.redb");
+    let endpoint = Server::bind_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .expect("bind server endpoint");
+    let server_addr = endpoint.bind_addr;
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server_thread = spawn_server(server_path, endpoint, ready_tx, shutdown_rx);
+
+    timeout(Duration::from_secs(30), ready_rx)
+        .await
+        .expect("server ready timed out")
+        .expect("server ready channel closed");
+
+    let identity_path = dir.path().join("client.identity");
+    let identity = LocalIdentity::load_or_generate(&identity_path).expect("load local identity");
+    let config = RemoteClientConfig::insecure_localhost(
+        server_addr,
+        SessionId(44),
+        ServerConfig::CURRENT_PROTOCOL,
+        DisplayName::new("player-44").expect("display name"),
+    );
+    let mut client = timeout(
+        Duration::from_secs(10),
+        RemoteClient::connect_insecure(&identity, config),
+    )
+    .await
+    .expect("client connect timed out")
+    .expect("connect remote client");
+
+    let hello = recv_frame_until(&mut client, Duration::from_secs(5), |frame| {
+        frame.chat.iter().any(|packet| {
+            matches!(
+                packet,
+                ServerPacket::Welcome { protocol }
+                    if *protocol == ServerConfig::CURRENT_PROTOCOL
+            )
+        }) && !frame.entity_state.is_empty()
+    })
+    .await;
+    assert!(hello.chat.iter().any(|packet| matches!(
+        packet,
+        ServerPacket::Welcome { protocol }
+            if *protocol == ServerConfig::CURRENT_PROTOCOL
+    )));
+    assert!(!hello.entity_state.is_empty());
+
+    client
+        .send_packet(&ClientPacket::chat("network hello"))
+        .await
+        .expect("send chat");
+    let chat = recv_frame_until(&mut client, Duration::from_secs(5), |frame| {
+        frame.chat.iter().any(|packet| {
+            matches!(
+                packet,
+                ServerPacket::ChatBroadcast { sender_name, content }
+                    if sender_name == "player-44" && content == "network hello"
+            )
+        })
+    })
+    .await;
+    assert!(chat.chat.iter().any(|packet| matches!(
+        packet,
+        ServerPacket::ChatBroadcast { sender_name, content }
+            if sender_name == "player-44" && content == "network hello"
+    )));
+
+    client
+        .subscribe_region(cosmos_net::SubscribeRegion {
+            center: ChunkCoord { x: 0, y: 0, z: 0 },
+            radius: 1,
+        })
+        .await
+        .expect("subscribe region");
+    let chunks = recv_frame_until(&mut client, Duration::from_secs(5), |frame| {
+        !frame.chunk_data.is_empty()
+    })
+    .await;
+    assert!(!chunks.chunk_data.is_empty());
+    assert!(chunks
+        .chunk_data
+        .iter()
+        .all(|packet| matches!(packet, ServerPacket::ChunkData(_))));
+
+    client.close(b"done");
+    shutdown_tx.send(()).expect("signal server shutdown");
+    server_thread.join().expect("server thread joined");
+}
+
+fn spawn_server(
+    server_path: std::path::PathBuf,
+    endpoint: cosmos_net::ServerEndpoint,
+    ready_tx: oneshot::Sender<()>,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime")
+            .block_on(async move {
+                let mut server = Server::with_config(server_path, ServerConfig::new(1));
+                ready_tx.send(()).expect("signal server ready");
+                server
+                    .run_with_endpoint(endpoint, None, Some(shutdown_rx))
+                    .await
+                    .expect("run networked server");
+            });
+    })
+}
+
+async fn recv_frame_until(
+    client: &mut RemoteClient,
+    timeout_duration: Duration,
+    predicate: impl Fn(&ServerFrame) -> bool,
+) -> ServerFrame {
+    let deadline = Instant::now() + timeout_duration;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(remaining > Duration::ZERO, "timed out waiting for server frame");
+        let frame = timeout(remaining, client.recv_frame())
+            .await
+            .expect("read frame timed out")
+            .expect("read frame")
+            .expect("server closed connection before expected frame");
+        if predicate(&frame) {
+            return frame;
+        }
+    }
 }

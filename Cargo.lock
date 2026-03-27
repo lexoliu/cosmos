@@ -1243,6 +1243,7 @@ dependencies = [
  "cosmos-core",
  "cosmos-physics",
  "cosmos-voxel",
+ "proptest",
  "rayon",
  "rustc-hash 2.1.1",
  "rustpython-ast",

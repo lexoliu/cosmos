@@ -23,3 +23,6 @@ rustpython-parser = "0.4.0"
 cosmos-core = { path = "../core" }
 cosmos-physics = { path = "../physics" }
 cosmos-voxel = { path = "../voxel" }
+
+[dev-dependencies]
+proptest.workspace = true

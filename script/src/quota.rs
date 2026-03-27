@@ -39,22 +39,51 @@ pub fn allocate_budget(
             .collect();
     }
 
-    requested
+    let mut grants = requested
         .into_iter()
         .map(|quota| {
-            let scaled = (u128::from(quota.fuel_per_tick)
-                * u128::from(global.fuel_ceiling_per_tick)
-                / u128::from(total_requested)) as u64;
-            ScriptRuntimeBudget {
-                granted_fuel_per_tick: scaled.max(1),
-                throttled: true,
-            }
+            let scaled_numerator =
+                u128::from(quota.fuel_per_tick) * u128::from(global.fuel_ceiling_per_tick);
+            let granted = (scaled_numerator / u128::from(total_requested)) as u64;
+            let remainder = (scaled_numerator % u128::from(total_requested)) as u64;
+            (granted, remainder)
+        })
+        .collect::<Vec<_>>();
+
+    let granted_total = grants.iter().map(|(granted, _)| *granted).sum::<u64>();
+    let mut leftover = global
+        .fuel_ceiling_per_tick
+        .checked_sub(granted_total)
+        .expect("scaled grants must never exceed global ceiling");
+    let mut ranked = grants
+        .iter()
+        .enumerate()
+        .map(|(index, (_, remainder))| (index, *remainder))
+        .collect::<Vec<_>>();
+    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    for (index, remainder) in ranked {
+        if leftover == 0 {
+            break;
+        }
+        if remainder == 0 {
+            break;
+        }
+        grants[index].0 += 1;
+        leftover -= 1;
+    }
+    grants
+        .into_iter()
+        .map(|(granted_fuel_per_tick, _)| ScriptRuntimeBudget {
+            granted_fuel_per_tick,
+            throttled: true,
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::{ComputeChip, GlobalScriptBudget, allocate_budget};
 
     #[test]
@@ -92,5 +121,34 @@ mod tests {
                 .sum::<u64>(),
             10_000
         );
+    }
+
+    proptest! {
+        #[test]
+        fn oversubscribed_allocation_never_exceeds_global_ceiling(
+            requested in proptest::collection::vec(1u64..10_000, 1..64),
+            fuel_ceiling_per_tick in 1u64..10_000,
+        ) {
+            let total_requested = requested.iter().sum::<u64>();
+            prop_assume!(total_requested > fuel_ceiling_per_tick);
+            let budgets = allocate_budget(
+                requested.into_iter().map(|fuel_per_tick| super::ScriptQuota {
+                    fuel_per_tick,
+                    ..super::ScriptQuota::default()
+                }),
+                GlobalScriptBudget {
+                    fuel_ceiling_per_tick,
+                },
+            );
+
+            prop_assert!(budgets.iter().all(|budget| budget.throttled));
+            prop_assert_eq!(
+                budgets
+                    .iter()
+                    .map(|budget| budget.granted_fuel_per_tick)
+                    .sum::<u64>(),
+                fuel_ceiling_per_tick
+            );
+        }
     }
 }

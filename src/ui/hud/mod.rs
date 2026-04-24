@@ -5,8 +5,8 @@ pub mod chat;
 pub mod compass;
 pub mod crosshair;
 pub mod debug;
-pub mod host_button;
 pub mod machine;
+pub mod pause_menu;
 pub mod quickbar;
 pub mod remote_overlay;
 pub mod roster;
@@ -26,9 +26,9 @@ use crate::interaction::{
     AchievementMenuViewModel, DebugOverlayViewModel, MachinePanelViewModel, SurvivalHudViewModel,
 };
 use crate::loading::LoadingPhase;
-use crate::menu::DEFAULT_HOST_PORT;
 use crate::settings::CrosshairStyle;
 
+pub use pause_menu::PauseMenuAction;
 pub use toasts::VisibleToast;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -60,12 +60,13 @@ impl HudOverlayState {
 pub struct InGameHudContext<'a> {
     pub camera: Option<CameraState>,
     pub debug_overlay_visible: bool,
-    pub hud_overlay: HudOverlayState,
+    pub hud_overlay: &'a mut HudOverlayState,
     pub smoothed_fps: f32,
     pub visible_toasts: &'a [VisibleToast],
     pub chat_message_ages: &'a [Duration],
     pub frame_index: u32,
     pub can_host_current_session: bool,
+    pub pause_menu_visible: bool,
     pub in_game_remote_loading_phase: Option<LoadingPhase>,
     pub localizer: &'a Localizer,
     pub friends: &'a FriendList,
@@ -75,7 +76,7 @@ pub struct InGameHudContext<'a> {
 }
 
 pub struct InGameHudOutcome {
-    pub request_host_session: bool,
+    pub pause_action: PauseMenuAction,
 }
 
 pub fn show_in_game(
@@ -156,16 +157,6 @@ pub fn show_in_game(
         bottom_cluster::draw_bottom_cluster(ctx, session, &hud, quickbar_bottom_offset);
     }
 
-    let mut open_host = false;
-    if !minimal && hud_ctx.can_host_current_session {
-        open_host = host_button::draw_host_button(
-            ctx,
-            &localizer.strings().menu.start_host,
-            &localizer.strings().menu.host_port,
-            DEFAULT_HOST_PORT,
-        );
-    }
-
     if hud_ctx.hud_overlay.show_build_tools {
         build_tools::draw_build_tools(ctx, session, &hud, localizer);
     }
@@ -217,13 +208,22 @@ pub fn show_in_game(
         remote_overlay::draw_remote_loading_overlay(ctx, phase, localizer);
     }
 
+    let pause_action = if hud_ctx.pause_menu_visible {
+        pause_menu::draw_pause_menu(
+            ctx,
+            localizer,
+            hud_ctx.hud_overlay,
+            hud_ctx.can_host_current_session,
+        )
+    } else {
+        PauseMenuAction::None
+    };
+
     if hud_ctx.frame_index % 600 == 0 {
         ctx.request_repaint();
     }
 
-    InGameHudOutcome {
-        request_host_session: open_host,
-    }
+    InGameHudOutcome { pause_action }
 }
 
 #[cfg(test)]

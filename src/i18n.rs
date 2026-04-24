@@ -213,14 +213,20 @@ pub struct HudStrings {
     pub machine_insert_selected: String,
     pub machine_extract_output: String,
     pub target: String,
-    pub no_target: String,
+    pub mouse_left: String,
+    pub mouse_right: String,
+    pub action_break: String,
+    pub action_harvest: String,
+    pub action_place: String,
+    pub action_open: String,
+    pub action_program: String,
+    pub action_install_chip: String,
+    pub action_toggle_mode: String,
     pub probe_title: String,
     pub probe_signal: String,
     pub probe_channel: String,
-    pub probe_strength: String,
     pub probe_machine: String,
     pub probe_logistics: String,
-    pub probe_kind: String,
     pub probe_direction: String,
     pub probe_speed: String,
     pub probe_filter: String,
@@ -297,6 +303,18 @@ pub struct SystemStrings {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct PauseMenuStrings {
+    pub title: String,
+    pub resume: String,
+    pub achievements: String,
+    pub players: String,
+    pub build_tools: String,
+    pub host_game: String,
+    pub return_to_menu: String,
+    pub exit_game: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct Strings {
     pub menu: MenuStrings,
     pub game_mode: GameModeStrings,
@@ -306,6 +324,7 @@ pub struct Strings {
     pub hints: HintStrings,
     pub script_editor: ScriptEditorStrings,
     pub system: SystemStrings,
+    pub pause_menu: PauseMenuStrings,
 }
 
 #[derive(Debug, Clone)]

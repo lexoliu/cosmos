@@ -1,3 +1,6 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId};
 
@@ -5,6 +8,41 @@ use cosmos_core::script::ScriptLanguage;
 
 use crate::i18n::Localizer;
 use crate::scripting::ScriptMessageKind;
+
+/// One-frame highlight cache stashed in `egui::Memory`. egui's layouter runs
+/// on every paint with the full source; re-tokenising each time is the single
+/// biggest allocator in the HUD while the editor is open. We hash the source
+/// plus language and reuse the stored `LayoutJob` whenever neither has
+/// changed.
+#[derive(Default, Clone)]
+struct HighlightCache {
+    source_hash: u64,
+    language: Option<ScriptLanguage>,
+    job: Option<Arc<LayoutJob>>,
+}
+
+impl HighlightCache {
+    fn layout(&mut self, language: ScriptLanguage, source: &str) -> Arc<LayoutJob> {
+        let mut hasher = DefaultHasher::new();
+        source.hash(&mut hasher);
+        let source_hash = hasher.finish();
+        if self.language == Some(language)
+            && self.source_hash == source_hash
+            && let Some(job) = &self.job
+        {
+            return Arc::clone(job);
+        }
+        let job = Arc::new(highlight_script_source(language, source));
+        self.language = Some(language);
+        self.source_hash = source_hash;
+        self.job = Some(Arc::clone(&job));
+        job
+    }
+}
+
+fn highlight_cache_id() -> egui::Id {
+    egui::Id::new("cosmos_script_editor_highlight_cache")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptHighlightKind {
@@ -298,9 +336,14 @@ pub fn draw_script_editor(
             });
             ui.separator();
             if let Some(active) = session.script_editor_mut() {
+                let cache_id = highlight_cache_id();
+                let mut cache: HighlightCache = ui
+                    .ctx()
+                    .memory(|mem| mem.data.get_temp(cache_id).unwrap_or_default());
                 let mut layouter =
                     |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
-                        let mut job = highlight_script_source(selected_language, text.as_str());
+                        let cached = cache.layout(selected_language, text.as_str());
+                        let mut job = (*cached).clone();
                         job.wrap.max_width = wrap_width;
                         ui.fonts_mut(|fonts| fonts.layout_job(job))
                     };
@@ -311,6 +354,9 @@ pub fn draw_script_editor(
                         .desired_rows(14)
                         .desired_width(f32::INFINITY),
                 );
+                drop(layouter);
+                ui.ctx()
+                    .memory_mut(|mem| mem.data.insert_temp(cache_id, cache));
                 ui.separator();
                 ui.label(&script_strings.terminal);
                 egui::ScrollArea::vertical()

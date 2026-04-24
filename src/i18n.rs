@@ -330,7 +330,7 @@ pub struct Strings {
 #[derive(Debug, Clone)]
 pub struct Localizer {
     language: Language,
-    strings: Strings,
+    strings: std::sync::Arc<Strings>,
 }
 
 impl Localizer {
@@ -354,7 +354,10 @@ impl Localizer {
             }
         };
         let strings: Strings = toml::from_str(source).expect("failed to parse localization file");
-        Self { language, strings }
+        Self {
+            language,
+            strings: std::sync::Arc::new(strings),
+        }
     }
 
     #[must_use]

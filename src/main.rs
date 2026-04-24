@@ -17,6 +17,7 @@ mod runtime;
 mod save;
 mod scripting;
 mod settings;
+mod ui;
 
 use app::CosmosApp;
 use runtime::ClientRuntime;

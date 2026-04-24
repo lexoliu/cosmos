@@ -4,6 +4,7 @@ use crate::app::{AppScreen, CosmosApp};
 use crate::game_mode::GameMode;
 use crate::i18n::Localizer;
 use crate::menu_view::{StartMenuItemViewModel, StartMenuViewModel};
+use crate::ui::visuals::menu_backdrop_frame;
 
 pub fn draw_start_menu(
     ctx: &egui::Context,
@@ -30,7 +31,9 @@ pub fn draw_start_menu(
         let model = StartMenuViewModel::from_state(menu, localizer);
         let mut selected_mode = model.selected_mode;
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default()
+            .frame(menu_backdrop_frame())
+            .show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(48.0);
                 ui.heading(&model.title);

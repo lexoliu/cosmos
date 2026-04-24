@@ -1240,6 +1240,7 @@ impl ApplicationHandler for ClientRuntime {
                 .insert(0, "japanese-ui".into());
             egui_ctx.set_fonts(fonts);
         }
+        crate::ui::visuals::apply_game_theme(&egui_ctx);
         let egui_state = EguiState::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,

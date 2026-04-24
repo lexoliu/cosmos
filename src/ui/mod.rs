@@ -5,6 +5,7 @@ pub mod hud;
 pub mod loading;
 pub mod settings;
 pub mod start_menu;
+pub mod visuals;
 
 use std::time::Duration;
 

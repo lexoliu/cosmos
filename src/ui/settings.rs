@@ -3,6 +3,7 @@ use crate::i18n::{Language, Localizer};
 use crate::settings::{
     BindingAction, CrosshairStyle, GamepadBindingAction, GraphicsQuality, PendingBinding,
 };
+use crate::ui::visuals::menu_backdrop_frame;
 use cosmos_render::{MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, RenderScale};
 
 pub fn draw_settings(ctx: &egui::Context, app: &mut CosmosApp, localizer: &Localizer) {
@@ -25,7 +26,9 @@ pub fn draw_settings(ctx: &egui::Context, app: &mut CosmosApp, localizer: &Local
     let mut remove_friend = false;
     let mut remove_friend_code = None;
 
-    egui::CentralPanel::default().show(ctx, |ui| {
+    egui::CentralPanel::default()
+        .frame(menu_backdrop_frame())
+        .show(ctx, |ui| {
         ui.vertical_centered(|ui| {
             ui.add_space(60.0);
             ui.heading(&settings.title);

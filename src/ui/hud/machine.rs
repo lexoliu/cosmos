@@ -1,6 +1,7 @@
 use egui::RichText;
 
 use crate::interaction::{MachineBufferEntryViewModel, MachinePanelViewModel};
+use crate::ui::visuals::game_panel_frame;
 
 pub fn draw_machine_panel(
     ctx: &egui::Context,
@@ -11,6 +12,9 @@ pub fn draw_machine_panel(
     let mut next_recipe = machine_panel.selected_recipe_id;
     egui::Window::new(machine_panel.title.clone())
         .default_width(360.0)
+        .resizable(false)
+        .collapsible(false)
+        .frame(game_panel_frame())
         .open(&mut open)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {

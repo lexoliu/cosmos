@@ -1,8 +1,9 @@
-use egui::Align2;
+use egui::{Align2, RichText};
 
 use crate::i18n::Localizer;
 use crate::interaction::{BrushShape, BuildBrush, MirrorPlane, SurvivalHudViewModel};
 use crate::save;
+use crate::ui::visuals::{accent_color, game_panel_frame};
 
 pub fn draw_build_tools(
     ctx: &egui::Context,
@@ -12,10 +13,20 @@ pub fn draw_build_tools(
 ) {
     let hud_strings = &localizer.strings().hud;
     let system_strings = &localizer.strings().system;
-    egui::Window::new(hud.build_tools.title.clone())
+    egui::Window::new("build_tools_panel")
+        .title_bar(false)
+        .resizable(false)
+        .collapsible(false)
         .default_width(300.0)
         .anchor(Align2::RIGHT_BOTTOM, [-20.0, -20.0])
+        .frame(game_panel_frame())
         .show(ctx, |ui| {
+            ui.label(
+                RichText::new(&hud.build_tools.title)
+                    .heading()
+                    .color(accent_color()),
+            );
+            ui.separator();
             let current = session.build_tool_state();
             let mut shape = current.brush.shape;
             let mut primary = current.brush.primary;

@@ -1,7 +1,7 @@
 use egui::{Align2, Color32, RichText};
 
 use crate::interaction::{AchievementMenuViewModel, AchievementTreeEntryViewModel};
-use crate::ui::visuals::accent_color;
+use crate::ui::visuals::{accent_color, game_panel_frame};
 
 const COLOR_UNLOCKED: Color32 = Color32::from_rgb(120, 220, 160);
 const COLOR_IN_PROGRESS: Color32 = Color32::from_rgb(232, 200, 120);
@@ -15,11 +15,18 @@ pub fn draw_achievements(
     roster_visible: bool,
 ) {
     let vertical_offset = if roster_visible { 348.0 } else { 96.0 };
-    egui::Window::new(title.to_owned())
+    egui::Window::new("achievements_panel")
+        .title_bar(false)
+        .resizable(false)
+        .collapsible(false)
         .default_width(340.0)
         .default_height(440.0)
+        .max_height(440.0)
         .anchor(Align2::RIGHT_TOP, [-16.0, vertical_offset])
+        .frame(game_panel_frame())
         .show(ctx, |ui| {
+            ui.label(RichText::new(title).heading().color(accent_color()));
+            ui.separator();
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for entry in &achievements.entries {
                     draw_entry(ui, entry);

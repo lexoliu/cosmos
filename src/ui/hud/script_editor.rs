@@ -273,6 +273,9 @@ pub fn draw_script_editor(
     egui::Window::new(format!("{} {:?}", script_strings.title, editor.pos))
         .default_width(520.0)
         .default_height(420.0)
+        .resizable(true)
+        .collapsible(false)
+        .frame(crate::ui::visuals::game_panel_frame())
         .show(ctx, |ui| {
             let powered = session
                 .script_editor_powered()

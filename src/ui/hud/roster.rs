@@ -2,6 +2,7 @@ use egui::{Align2, Color32, RichText};
 
 use crate::interaction::SurvivalHudViewModel;
 use crate::ui::hud::chat::{ChatUiAction, draw_player_chat_action_label};
+use crate::ui::visuals::{accent_color, game_panel_frame};
 
 pub fn draw_player_roster(
     ctx: &egui::Context,
@@ -12,10 +13,20 @@ pub fn draw_player_roster(
     if hud.player_roster.players.is_empty() {
         return;
     }
-    egui::Window::new(hud.player_roster.title.clone())
+    egui::Window::new("player_roster_panel")
+        .title_bar(false)
+        .resizable(false)
+        .collapsible(false)
         .default_width(260.0)
         .anchor(Align2::RIGHT_TOP, [-16.0, 96.0])
+        .frame(game_panel_frame())
         .show(ctx, |ui| {
+            ui.label(
+                RichText::new(&hud.player_roster.title)
+                    .heading()
+                    .color(accent_color()),
+            );
+            ui.separator();
             egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                 let mut chat_action = None;
                 for player in &hud.player_roster.players {

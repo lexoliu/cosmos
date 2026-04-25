@@ -484,11 +484,41 @@ impl AppSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsCategory {
+    Language,
+    Identity,
+    Graphics,
+    Audio,
+    Controls,
+    Gameplay,
+    Accessibility,
+}
+
+impl SettingsCategory {
+    pub const ALL: [Self; 7] = [
+        Self::Language,
+        Self::Identity,
+        Self::Graphics,
+        Self::Audio,
+        Self::Controls,
+        Self::Gameplay,
+        Self::Accessibility,
+    ];
+}
+
+impl Default for SettingsCategory {
+    fn default() -> Self {
+        Self::Language
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SettingsScreenState {
     pub awaiting_binding: Option<PendingBinding>,
     pub friend_code_buffer: String,
     pub friend_status: Option<String>,
+    pub category: SettingsCategory,
 }
 
 #[must_use]

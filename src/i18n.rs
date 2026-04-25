@@ -88,6 +88,7 @@ pub struct SettingsStrings {
     pub friend_count: String,
     pub add_friend: String,
     pub remove_friend: String,
+    pub graphics: String,
     pub quality: String,
     pub render_scale: String,
     pub vsync: String,

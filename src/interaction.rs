@@ -17,7 +17,7 @@ use crate::i18n::{HudStrings, Localizer};
 use crate::identity::FriendList;
 use crate::ingame::{
     BuildToolState, DebugOverlaySnapshot, InGameSession, InteractionTarget, MachinePanelSnapshot,
-    SurvivalMeter, SurvivalStats,
+    SurvivalMeter, SurvivalStats, TargetActionPrompt, TargetActionPromptKind, TargetActionTrigger,
 };
 use crate::settings::GameplaySettings;
 
@@ -520,7 +520,10 @@ pub struct QuickbarSlotViewModel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetViewModel {
     pub title: String,
-    pub description: String,
+    pub subtitle: Option<String>,
+    pub left_click_hint: Option<String>,
+    pub right_click_hint: Option<String>,
+    pub visible: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -715,20 +718,57 @@ impl TargetViewModel {
         let Some(target) = target else {
             return Self {
                 title: strings.target.clone(),
-                description: strings.no_target.clone(),
+                subtitle: None,
+                left_click_hint: None,
+                right_click_hint: None,
+                visible: false,
             };
         };
         let material_name = session
             .materials()
             .name_of(target.material)
             .unwrap_or("unknown");
+        let prompts = session.target_action_prompts(target);
         Self {
-            title: strings.target.clone(),
-            description: format!(
-                "{} ({}, {}, {})",
-                material_name, target.hit.x, target.hit.y, target.hit.z
-            ),
+            title: material_name.to_owned(),
+            subtitle: None,
+            left_click_hint: prompt_text(&prompts, TargetActionTrigger::LeftMouse, strings),
+            right_click_hint: prompt_text(&prompts, TargetActionTrigger::RightMouse, strings),
+            visible: true,
         }
+    }
+}
+
+fn prompt_text(
+    prompts: &[TargetActionPrompt],
+    trigger: TargetActionTrigger,
+    strings: &HudStrings,
+) -> Option<String> {
+    prompts.iter().find(|prompt| prompt.trigger == trigger).map(|prompt| {
+        format!(
+            "{} {}",
+            prompt_trigger_label(prompt.trigger, strings),
+            prompt_kind_label(prompt.kind, strings)
+        )
+    })
+}
+
+fn prompt_trigger_label(trigger: TargetActionTrigger, strings: &HudStrings) -> &str {
+    match trigger {
+        TargetActionTrigger::LeftMouse => &strings.mouse_left,
+        TargetActionTrigger::RightMouse => &strings.mouse_right,
+    }
+}
+
+fn prompt_kind_label(kind: TargetActionPromptKind, strings: &HudStrings) -> &str {
+    match kind {
+        TargetActionPromptKind::Break => &strings.action_break,
+        TargetActionPromptKind::Harvest => &strings.action_harvest,
+        TargetActionPromptKind::Place => &strings.action_place,
+        TargetActionPromptKind::Open => &strings.action_open,
+        TargetActionPromptKind::Program => &strings.action_program,
+        TargetActionPromptKind::InstallChip => &strings.action_install_chip,
+        TargetActionPromptKind::ToggleMode => &strings.action_toggle_mode,
     }
 }
 
@@ -930,85 +970,85 @@ impl TargetDiagnosticsViewModel {
         let snapshot = session.target_diagnostics_snapshot()?;
         let mut lines = Vec::new();
         if let Some(signal) = snapshot.signal {
-            lines.push(format!(
-                "{}: {} {} | {} {}/15",
-                strings.probe_signal,
-                strings.probe_channel,
-                signal.channel,
-                strings.probe_strength,
-                signal.strength
-            ));
+            lines.push(format!("{} {}", strings.probe_channel, signal.channel));
+            lines.push(format!("{} {}/15", strings.probe_signal, signal.strength));
         }
         if let Some(machine) = snapshot.machine {
             lines.push(format!(
-                "{}: {} | {} {}% | {} {}% ({} / {} mW)",
+                "{} {}",
                 strings.probe_machine,
                 machine_status_label(machine.status, strings),
-                strings.machine_progress,
-                machine.progress_percent,
+            ));
+            lines.push(format!(
+                "{} {}%",
+                strings.machine_progress, machine.progress_percent
+            ));
+            lines.push(format!("{} {}%", strings.machine_power, machine.power_percent));
+            lines.push(format!(
+                "{} {}/{} mW",
                 strings.machine_power,
-                machine.power_percent,
                 machine.power_supply_milliwatts,
                 machine.power_demand_milliwatts,
             ));
             lines.push(format!(
-                "{}: {} | {}: {}K",
+                "{} {}",
                 strings.machine_recipe,
                 if machine.recipe_name.is_empty() {
                     strings.machine_no_recipe.as_str()
                 } else {
                     machine.recipe_name.as_str()
                 },
-                strings.machine_temperature,
-                machine.temperature_kelvin,
+            ));
+            lines.push(format!(
+                "{} {}K",
+                strings.machine_temperature, machine.temperature_kelvin
             ));
         }
         if let Some(logistics) = snapshot.logistics {
             lines.push(format!(
-                "{}: {} {} | {} {}",
+                "{} {}",
                 strings.probe_logistics,
-                strings.probe_kind,
                 logistics_kind_label(&logistics, strings),
+            ));
+            lines.push(format!(
+                "{} {}",
                 strings.probe_powered,
                 bool_label(logistics.powered, &strings.probe_on, &strings.probe_off),
             ));
             if let Some(direction) = logistics.direction {
                 lines.push(format!(
-                    "{}: {}",
+                    "{} {}",
                     strings.probe_direction,
                     direction_label(direction),
                 ));
             }
             if let Some(speed_tenths) = logistics.speed_tenths {
                 lines.push(format!(
-                    "{}: {}.{}",
+                    "{} {}.{}",
                     strings.probe_speed,
                     speed_tenths / 10,
                     speed_tenths % 10,
                 ));
             }
             if let Some(filter_name) = logistics.filter_name {
-                lines.push(format!("{}: {}", strings.probe_filter, filter_name));
+                lines.push(format!("{} {}", strings.probe_filter, filter_name));
             }
             if let Some(capacity) = logistics.capacity {
                 let stored = logistics.stored_items.unwrap_or(0);
-                lines.push(format!(
-                    "{}: {}/{}",
-                    strings.probe_capacity, stored, capacity
-                ));
+                lines.push(format!("{} {}/{}", strings.probe_capacity, stored, capacity));
             } else if let Some(stored) = logistics.stored_items {
-                lines.push(format!("{}: {}", strings.probe_stored, stored));
+                lines.push(format!("{} {}", strings.probe_stored, stored));
             }
             if let Some(fluid_only) = logistics.fluid_only {
                 lines.push(format!(
-                    "{}: {}",
+                    "{} {}",
                     strings.probe_fluid_only,
                     bool_label(fluid_only, &strings.probe_yes, &strings.probe_no),
                 ));
             }
             if let Some(rate_tenths) = logistics.rate_tenths {
                 lines.push(format!(
-                    "{}: {}.{}",
+                    "{} {}.{}",
                     strings.probe_speed,
                     rate_tenths / 10,
                     rate_tenths % 10,
@@ -1016,10 +1056,7 @@ impl TargetDiagnosticsViewModel {
             }
         }
         Some(Self {
-            title: format!(
-                "{} ({}, {}, {})",
-                strings.probe_title, snapshot.pos.x, snapshot.pos.y, snapshot.pos.z
-            ),
+            title: strings.probe_title.clone(),
             lines,
         })
     }

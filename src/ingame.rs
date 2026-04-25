@@ -76,6 +76,29 @@ pub struct InteractionTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetActionTrigger {
+    LeftMouse,
+    RightMouse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetActionPromptKind {
+    Break,
+    Harvest,
+    Place,
+    Open,
+    Program,
+    InstallChip,
+    ToggleMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetActionPrompt {
+    pub trigger: TargetActionTrigger,
+    pub kind: TargetActionPromptKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurvivalMeter(u16);
 
 impl SurvivalMeter {
@@ -1263,6 +1286,24 @@ impl InGameSession {
     #[must_use]
     pub fn target(&self) -> Option<InteractionTarget> {
         self.target
+    }
+
+    #[must_use]
+    pub fn target_action_prompts(&self, target: InteractionTarget) -> Vec<TargetActionPrompt> {
+        let mut prompts = Vec::with_capacity(2);
+        if let Some(kind) = self.target_break_action_kind(target) {
+            prompts.push(TargetActionPrompt {
+                trigger: TargetActionTrigger::LeftMouse,
+                kind,
+            });
+        }
+        if let Some(kind) = self.target_use_action_kind(target) {
+            prompts.push(TargetActionPrompt {
+                trigger: TargetActionTrigger::RightMouse,
+                kind,
+            });
+        }
+        prompts
     }
 
     #[must_use]
@@ -2786,6 +2827,85 @@ impl InGameSession {
 
     fn can_break_placed_voxel(&self, pos: WorldPos) -> bool {
         !matches!(self.game_mode, GameMode::Adventure) || self.placed_voxels.contains(&pos)
+    }
+
+    fn target_break_action_kind(
+        &self,
+        target: InteractionTarget,
+    ) -> Option<TargetActionPromptKind> {
+        if self.session_mode == SessionMode::Local
+            && can_interact_with(&self.player, target.hit)
+            && self.creature_id_at(target.hit).is_some()
+        {
+            return Some(TargetActionPromptKind::Harvest);
+        }
+        self.build_target_positions(target.hit, target.face)
+            .into_iter()
+            .any(|pos| self.can_break_target_position(pos, target.hit))
+            .then_some(TargetActionPromptKind::Break)
+    }
+
+    fn can_break_target_position(&self, pos: WorldPos, direct_hit: WorldPos) -> bool {
+        if !can_interact_with(&self.player, pos) {
+            return false;
+        }
+        if self.session_mode == SessionMode::Remote {
+            return true;
+        }
+        if pos == direct_hit && self.creature_id_at(pos).is_some() {
+            return true;
+        }
+        (self.robot_id_at(pos).is_some() || self.world.voxels().get_voxel(pos).material != 0)
+            && self.can_break_placed_voxel(pos)
+    }
+
+    fn target_use_action_kind(
+        &self,
+        target: InteractionTarget,
+    ) -> Option<TargetActionPromptKind> {
+        if !can_interact_with(&self.player, target.hit) {
+            return None;
+        }
+        match self.session_mode {
+            SessionMode::Remote => {
+                if target.material == self.processor_material() {
+                    return (self.selected_chip().is_none())
+                        .then_some(TargetActionPromptKind::Program);
+                }
+                if self.machines.get_by_material(target.material).is_some() {
+                    return Some(TargetActionPromptKind::Open);
+                }
+            }
+            SessionMode::Local => {
+                if self.robot_id_at(target.hit).is_some() {
+                    return Some(TargetActionPromptKind::ToggleMode);
+                }
+                if target.material == self.processor_material() {
+                    return Some(if self.selected_chip().is_some() {
+                        TargetActionPromptKind::InstallChip
+                    } else {
+                        TargetActionPromptKind::Program
+                    });
+                }
+                if self.machines.get_by_material(target.material).is_some() {
+                    return Some(TargetActionPromptKind::Open);
+                }
+            }
+        }
+        self.has_place_target(target)
+            .then_some(TargetActionPromptKind::Place)
+    }
+
+    fn has_place_target(&self, target: InteractionTarget) -> bool {
+        if self.selected_material() == 0 {
+            return false;
+        }
+        self.build_target_positions(target.place, target.face)
+            .into_iter()
+            .any(|pos| {
+                can_interact_with(&self.player, pos)
+                    && self.world.voxels().get_voxel(pos).material == 0
+            })
     }
 
     fn place_materials(&mut self, placements: &[(WorldPos, MaterialId)]) -> bool {

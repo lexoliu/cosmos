@@ -108,6 +108,9 @@ fn hud_view_model_respects_gameplay_settings() {
     assert!(visible.coordinates.is_some());
     assert_eq!(visible.compass.cardinal, "N");
     assert_eq!(visible.compass.markers.len(), 1);
+    assert!(!visible.target.visible);
+    assert!(visible.target.left_click_hint.is_none());
+    assert!(visible.target.right_click_hint.is_none());
     assert_eq!(visible.body_silhouette.head.label, "Head");
     assert_eq!(visible.body_silhouette.torso.health_value, 100);
     assert_eq!(visible.build_tools.brush_value, "Point");
@@ -364,19 +367,110 @@ fn signal_probe_hud_surfaces_target_machine_diagnostics() {
     let diagnostics = hud
         .target_diagnostics
         .expect("signal probe should expose diagnostics");
-    assert_eq!(
-        diagnostics.title,
-        format!(
-            "Signal Probe ({}, {}, {})",
-            machine_pos.x, machine_pos.y, machine_pos.z
-        )
+    assert_eq!(diagnostics.title, "Signal Probe");
+    assert!(diagnostics.lines.iter().any(|line| line == "Machine Working"));
+    assert!(diagnostics.lines.iter().any(|line| line == "Progress 0%"));
+    assert!(diagnostics.lines.iter().any(|line| line == "Power 100%"));
+}
+
+#[test]
+fn hud_target_prompt_reports_break_and_place_actions() {
+    let mut session = session_for_hud();
+    let localizer = Localizer::load(Language::English);
+    let camera = CameraState::from_spawn(session.player_position());
+    let surface_material = session.active_planet().surface_material;
+    let target_pos = WorldPos {
+        x: session.player_position().x,
+        y: session.player_position().y + 2,
+        z: session.player_position().z,
+    };
+    let place_pos = WorldPos {
+        x: target_pos.x,
+        y: target_pos.y + 1,
+        z: target_pos.z,
+    };
+    let _ = session.world_mut().set_voxel_lazy(
+        target_pos,
+        cosmos_core::voxel::Voxel {
+            material: surface_material,
+            temperature: 293,
+            ..cosmos_core::voxel::Voxel::VACUUM
+        },
     );
-    assert!(
-        diagnostics
-            .lines
-            .iter()
-            .any(|line| line.contains("Machine: Working | Progress 0% | Power 100% (0 / 0 mW)"))
+    session.apply_probe(InteractionProbeResult {
+        hit: Some(InteractionTarget {
+            hit: target_pos,
+            place: place_pos,
+            face: Direction::PosY,
+            material: surface_material,
+        }),
+    });
+
+    let hud = SurvivalHudViewModel::from_session(
+        &mut session,
+        Some(camera),
+        Vec::new(),
+        &localizer,
+        GameplaySettings::default(),
+        IdentityCode::from_bytes([9; 8]),
+        &FriendList::default(),
     );
+
+    assert!(hud.target.visible);
+    assert_eq!(hud.target.subtitle, None);
+    assert_eq!(hud.target.left_click_hint.as_deref(), Some("LMB Break"));
+    assert_eq!(hud.target.right_click_hint.as_deref(), Some("RMB Place"));
+}
+
+#[test]
+fn hud_target_prompt_reports_open_for_machine_targets() {
+    let mut session = session_for_hud();
+    let localizer = Localizer::load(Language::English);
+    let camera = CameraState::from_spawn(session.player_position());
+    let furnace_material = session
+        .materials()
+        .id_of("furnace")
+        .expect("furnace material");
+    let machine_pos = WorldPos {
+        x: session.player_position().x,
+        y: session.player_position().y + 2,
+        z: session.player_position().z,
+    };
+    let _ = session.world_mut().set_voxel_lazy(
+        machine_pos,
+        cosmos_core::voxel::Voxel {
+            material: furnace_material,
+            temperature: 293,
+            ..cosmos_core::voxel::Voxel::VACUUM
+        },
+    );
+    session.apply_probe(InteractionProbeResult {
+        hit: Some(InteractionTarget {
+            hit: machine_pos,
+            place: WorldPos {
+                x: machine_pos.x,
+                y: machine_pos.y + 1,
+                z: machine_pos.z,
+            },
+            face: Direction::PosY,
+            material: furnace_material,
+        }),
+    });
+
+    let hud = SurvivalHudViewModel::from_session(
+        &mut session,
+        Some(camera),
+        Vec::new(),
+        &localizer,
+        GameplaySettings::default(),
+        IdentityCode::from_bytes([9; 8]),
+        &FriendList::default(),
+    );
+
+    assert!(hud.target.visible);
+    assert_eq!(hud.target.subtitle, None);
+    assert_eq!(hud.target.left_click_hint.as_deref(), Some("LMB Break"));
+    assert_eq!(hud.target.right_click_hint.as_deref(), Some("RMB Open"));
 }
 
 #[test]

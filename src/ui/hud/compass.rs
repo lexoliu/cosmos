@@ -1,4 +1,4 @@
-use egui::{Align2, Color32, RichText};
+use egui::{Align2, RichText};
 
 use crate::interaction::SurvivalHudViewModel;
 use crate::ui::frames::compact_panel_frame;
@@ -21,14 +21,6 @@ pub fn draw_compass_strip(ctx: &egui::Context, hud: &SurvivalHudViewModel, max_w
                     for marker in &hud.compass.markers {
                         ui.separator();
                         ui.small(format!("{} {}m", marker.label, marker.distance_voxels));
-                    }
-                    if let Some(next_hint) = &hud.next_hint {
-                        ui.separator();
-                        ui.small(
-                            RichText::new(format!("{}: {}", hud.next_hint_label, next_hint))
-                                .italics()
-                                .color(Color32::from_rgb(214, 214, 176)),
-                        );
                     }
                 });
             });

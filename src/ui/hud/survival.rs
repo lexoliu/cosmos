@@ -3,7 +3,7 @@ use egui::{Align2, Color32, RichText};
 use crate::interaction::SurvivalHudViewModel;
 use crate::ui::frames::compact_panel_frame;
 
-pub fn draw_survival_cluster(ctx: &egui::Context, hud: &SurvivalHudViewModel) {
+pub fn draw_survival_cluster(ctx: &egui::Context, hud: &SurvivalHudViewModel, frame_index: u32) {
     let meters = [
         SurvivalMeterRow {
             label: &hud.health_label,
@@ -31,7 +31,7 @@ pub fn draw_survival_cluster(ctx: &egui::Context, hud: &SurvivalHudViewModel) {
         .show(ctx, |ui| {
             compact_panel_frame().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    draw_body_silhouette(ui, &hud.body_silhouette);
+                    draw_body_silhouette(ui, &hud.body_silhouette, frame_index);
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -47,7 +47,11 @@ pub fn draw_survival_cluster(ctx: &egui::Context, hud: &SurvivalHudViewModel) {
         });
 }
 
-fn draw_body_silhouette(ui: &mut egui::Ui, body: &crate::interaction::BodySilhouetteViewModel) {
+fn draw_body_silhouette(
+    ui: &mut egui::Ui,
+    body: &crate::interaction::BodySilhouetteViewModel,
+    frame_index: u32,
+) {
     let desired_size = egui::vec2(68.0, 116.0);
     let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
     let painter = ui.painter_at(rect);
@@ -76,7 +80,8 @@ fn draw_body_silhouette(ui: &mut egui::Ui, body: &crate::interaction::BodySilhou
         egui::vec2(10.0, 34.0),
     );
 
-    painter.circle_filled(head_center, head_radius, body_part_color(body.head.health_value));
+    let head_color = body_part_display_color(body.head.health_value, frame_index);
+    painter.circle_filled(head_center, head_radius, head_color);
     painter.circle_stroke(head_center, head_radius, stroke);
 
     for (part, part_rect) in [
@@ -86,7 +91,8 @@ fn draw_body_silhouette(ui: &mut egui::Ui, body: &crate::interaction::BodySilhou
         (&body.left_leg, left_leg_rect),
         (&body.right_leg, right_leg_rect),
     ] {
-        painter.rect_filled(part_rect, 4.0, body_part_color(part.health_value));
+        let fill = body_part_display_color(part.health_value, frame_index);
+        painter.rect_filled(part_rect, 4.0, fill);
         painter.rect_stroke(part_rect, 4.0, stroke, egui::StrokeKind::Inside);
     }
 
@@ -156,4 +162,22 @@ fn body_part_color(health_value: u16) -> Color32 {
         1..=40 => Color32::from_rgb(255, 110, 110),
         0 => Color32::from_rgb(70, 70, 70),
     }
+}
+
+/// Damaged body parts (health < 50) pulse toward a darker tone so the player
+/// notices them without staring at the silhouette. A destroyed part (0 HP)
+/// stays solid dark so it doesn't falsely look like it's recovering.
+fn body_part_display_color(health_value: u16, frame_index: u32) -> Color32 {
+    let base = body_part_color(health_value);
+    if health_value == 0 || health_value >= 50 {
+        return base;
+    }
+    let phase = (frame_index as f32 * 0.18).sin().abs();
+    let damage_factor = if health_value < 25 { 0.55 } else { 0.75 };
+    let lerp = damage_factor + (1.0 - damage_factor) * phase;
+    Color32::from_rgb(
+        (f32::from(base.r()) * lerp).round() as u8,
+        (f32::from(base.g()) * lerp).round() as u8,
+        (f32::from(base.b()) * lerp).round() as u8,
+    )
 }

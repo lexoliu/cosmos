@@ -5,6 +5,7 @@ pub mod chat;
 pub mod compass;
 pub mod crosshair;
 pub mod debug;
+pub mod hint;
 pub mod machine;
 pub mod pause_menu;
 pub mod quickbar;
@@ -146,7 +147,7 @@ pub fn show_in_game(
 
     if !minimal {
         warning::draw_warning_overlay(ctx, &hud.warning_overlay, hud_ctx.frame_index);
-        survival::draw_survival_cluster(ctx, &hud);
+        survival::draw_survival_cluster(ctx, &hud, hud_ctx.frame_index);
     }
 
     crosshair::draw_crosshair(ctx, hud_ctx.crosshair_style);
@@ -154,6 +155,7 @@ pub fn show_in_game(
     if !minimal {
         target::draw_target_diagnostics(ctx, &hud);
         compass::draw_compass_strip(ctx, &hud, compass_max_width);
+        hint::draw_hint(ctx, &hud);
         bottom_cluster::draw_bottom_cluster(ctx, session, &hud, quickbar_bottom_offset);
     }
 

@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use cosmos_render::{
-    DEFAULT_CAMERA_FOV_DEGREES, MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, RenderScale,
+    DEFAULT_CAMERA_FOV_DEGREES, MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, QualityPreset,
+    RenderScale,
 };
 use serde::{Deserialize, Serialize};
 use winit::keyboard::Key;
@@ -406,9 +407,9 @@ impl Default for AppSettings {
         Self {
             language: Language::English,
             graphics_quality: GraphicsQuality::default(),
-            render_scale: RenderScale::full(),
+            render_scale: QualityPreset::Medium.default_render_scale(),
             vsync_enabled: true,
-            fps_cap: None,
+            fps_cap: Some(60),
             audio: AudioLevels::default(),
             controls: InputBindings::default(),
             gamepad: GamepadBindings::default(),
@@ -426,9 +427,15 @@ impl AppSettings {
         }
         let source = std::fs::read_to_string(path)
             .with_context(|| format!("read settings file {}", path.display()))?;
-        let settings: Self = toml::from_str(&source)
+        let document: toml::Value = toml::from_str(&source)
             .with_context(|| format!("parse settings file {}", path.display()))?;
+        let loaded: Self = toml::from_str(&source)
+            .with_context(|| format!("parse settings file {}", path.display()))?;
+        let settings = loaded.clone().normalize_legacy_runtime_budget(&document);
         settings.validate();
+        if settings != loaded {
+            settings.save(path)?;
+        }
         Ok(settings)
     }
 
@@ -455,6 +462,25 @@ impl AppSettings {
         self.look.validate();
         self.gameplay.validate();
         self.accessibility.validate();
+    }
+
+    fn normalize_legacy_runtime_budget(mut self, document: &toml::Value) -> Self {
+        let Some(table) = document.as_table() else {
+            panic!("settings file must deserialize to a top-level table");
+        };
+        let defaults = Self::default();
+        let has_fps_cap = table.contains_key("fps_cap");
+        if !has_fps_cap {
+            self.fps_cap = defaults.fps_cap;
+        }
+        if !table.contains_key("render_scale")
+            || (!has_fps_cap
+                && self.graphics_quality == GraphicsQuality::Standard
+                && self.render_scale == RenderScale::full())
+        {
+            self.render_scale = defaults.render_scale;
+        }
+        self
     }
 }
 
@@ -491,7 +517,7 @@ mod tests {
         GraphicsQuality, InputBindings, LookSettings, default_settings_path,
     };
     use crate::i18n::Language;
-    use cosmos_render::RenderScale;
+    use cosmos_render::{QualityPreset, RenderScale};
 
     #[test]
     fn character_binding_matches_case_insensitive_key_input() {
@@ -605,6 +631,38 @@ mod tests {
         };
         let result = std::panic::catch_unwind(|| settings.validate());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn default_settings_favor_playable_runtime_budget() {
+        let settings = AppSettings::default();
+        assert_eq!(settings.render_scale, QualityPreset::Medium.default_render_scale());
+        assert_eq!(settings.fps_cap, Some(60));
+    }
+
+    #[test]
+    fn load_or_default_migrates_legacy_runtime_budget() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let legacy_settings = AppSettings {
+            render_scale: RenderScale::full(),
+            ..AppSettings::default()
+        };
+        let legacy_source = toml::to_string(&legacy_settings)
+            .expect("serialize legacy settings")
+            .lines()
+            .filter(|line| !line.starts_with("fps_cap = "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, legacy_source).expect("write legacy settings");
+
+        let loaded = AppSettings::load_or_default(&path).expect("load migrated settings");
+        assert_eq!(loaded.render_scale, QualityPreset::Medium.default_render_scale());
+        assert_eq!(loaded.fps_cap, Some(60));
+
+        let persisted = std::fs::read_to_string(&path).expect("read migrated settings");
+        assert!(persisted.contains("fps_cap = 60"));
     }
 
     #[test]

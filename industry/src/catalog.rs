@@ -105,7 +105,7 @@ mod tests {
             "/../assets/machines.toml"
         )))
         .expect("parse machines.toml");
-        assert_eq!(machines.len(), 2);
+        assert_eq!(machines.len(), 3);
         assert_eq!(
             machines.get(0).expect("first machine").name.as_ref(),
             "furnace"

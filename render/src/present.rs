@@ -8,6 +8,8 @@ pub const MIN_CAMERA_FOV_DEGREES: f32 = 60.0;
 pub const MAX_CAMERA_FOV_DEGREES: f32 = 120.0;
 pub const DEFAULT_CAMERA_FOV_DEGREES: f32 = 2.0 * 0.95 * 180.0 / std::f32::consts::PI;
 
+const IN_GAME_PRESET: u32 = 1;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct Params {
@@ -17,13 +19,20 @@ struct Params {
     frame_index: u32,
     overlay_value: u32,
     overlay_max: u32,
+    exposure: f32,
+    _pad0: f32,
     camera_x: i32,
     camera_y: i32,
     camera_z: i32,
+    _pad1: u32,
     camera_yaw: f32,
     camera_pitch: f32,
     camera_fov_degrees: f32,
-    _padding: [u32; 2],
+    _pad2: u32,
+    sun_dir_x: f32,
+    sun_dir_y: f32,
+    sun_dir_z: f32,
+    _pad3: u32,
 }
 
 #[repr(C)]
@@ -61,8 +70,8 @@ pub struct PresentedRgbFrame {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FormatKind {
-    Bgra8Srgb = 0,
-    Rgba16Float = 1,
+    Bgra8Srgb,
+    Rgba16Float,
 }
 
 impl FormatKind {
@@ -91,14 +100,319 @@ impl FormatKind {
 }
 
 #[derive(Debug)]
+struct GraphTextures {
+    pos_depth_view: wgpu::TextureView,
+    normal_material_view: wgpu::TextureView,
+    shadow_mask_view: wgpu::TextureView,
+    hdr_a_view: wgpu::TextureView,
+    hdr_b_view: wgpu::TextureView,
+    _pos_depth: wgpu::Texture,
+    _normal_material: wgpu::Texture,
+    _shadow_mask: wgpu::Texture,
+    _hdr_a: wgpu::Texture,
+    _hdr_b: wgpu::Texture,
+}
+
+impl GraphTextures {
+    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let storage_sampled =
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
+        let make = |label: &str, format: wgpu::TextureFormat| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: storage_sampled,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let (pos_depth, pos_depth_view) =
+            make("graph pos_depth", wgpu::TextureFormat::Rgba32Float);
+        let (normal_material, normal_material_view) =
+            make("graph normal_material", wgpu::TextureFormat::Rgba32Uint);
+        let (shadow_mask, shadow_mask_view) =
+            make("graph shadow_mask", wgpu::TextureFormat::R32Float);
+        let (hdr_a, hdr_a_view) = make("graph hdr_a", wgpu::TextureFormat::Rgba16Float);
+        let (hdr_b, hdr_b_view) = make("graph hdr_b", wgpu::TextureFormat::Rgba16Float);
+        Self {
+            pos_depth_view,
+            normal_material_view,
+            shadow_mask_view,
+            hdr_a_view,
+            hdr_b_view,
+            _pos_depth: pos_depth,
+            _normal_material: normal_material,
+            _shadow_mask: shadow_mask,
+            _hdr_a: hdr_a,
+            _hdr_b: hdr_b,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct GraphPipelines {
+    raymarch: wgpu::ComputePipeline,
+    raymarch_layout: wgpu::BindGroupLayout,
+    shadow: wgpu::ComputePipeline,
+    shadow_layout: wgpu::BindGroupLayout,
+    shade: wgpu::ComputePipeline,
+    shade_layout: wgpu::BindGroupLayout,
+    atmosphere: wgpu::ComputePipeline,
+    atmosphere_layout: wgpu::BindGroupLayout,
+    composite: wgpu::ComputePipeline,
+    composite_layout: wgpu::BindGroupLayout,
+}
+
+impl GraphPipelines {
+    fn new(device: &wgpu::Device, format_kind: FormatKind) -> Self {
+        let raymarch_shader = make_shader(
+            device,
+            "raymarch.wgsl",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/shaders/raymarch.wgsl"
+            )),
+        );
+        let shadow_shader = make_shader(
+            device,
+            "shadow.wgsl",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/shaders/shadow.wgsl"
+            )),
+        );
+        let shade_shader = make_shader(
+            device,
+            "shade.wgsl",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/shaders/shade.wgsl"
+            )),
+        );
+        let atmosphere_shader = make_shader(
+            device,
+            "atmosphere.wgsl",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/shaders/atmosphere.wgsl"
+            )),
+        );
+        let (composite_label, composite_src) = match format_kind {
+            FormatKind::Bgra8Srgb => (
+                "composite.wgsl",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../assets/shaders/composite.wgsl"
+                )),
+            ),
+            FormatKind::Rgba16Float => (
+                "composite_rgba16f.wgsl",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../assets/shaders/composite_rgba16f.wgsl"
+                )),
+            ),
+        };
+        let composite_shader = make_shader(device, composite_label, composite_src);
+
+        let raymarch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("graph raymarch bgl"),
+            entries: &[
+                uniform_buffer_entry(0),
+                storage_buffer_entry(1, true),
+                storage_buffer_entry(2, false),
+                storage_texture_entry(3, wgpu::TextureFormat::Rgba32Float),
+                storage_texture_entry(4, wgpu::TextureFormat::Rgba32Uint),
+            ],
+        });
+        let raymarch = make_pipeline(
+            device,
+            "graph raymarch",
+            &raymarch_layout,
+            &raymarch_shader,
+        );
+
+        let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("graph shadow bgl"),
+            entries: &[
+                uniform_buffer_entry(0),
+                storage_buffer_entry(1, true),
+                texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
+                storage_texture_entry(3, wgpu::TextureFormat::R32Float),
+            ],
+        });
+        let shadow = make_pipeline(device, "graph shadow", &shadow_layout, &shadow_shader);
+
+        let shade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("graph shade bgl"),
+            entries: &[
+                uniform_buffer_entry(0),
+                storage_buffer_entry(1, true),
+                texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(3, wgpu::TextureSampleType::Uint),
+                texture_entry(4, wgpu::TextureSampleType::Float { filterable: false }),
+                storage_texture_entry(5, wgpu::TextureFormat::Rgba16Float),
+            ],
+        });
+        let shade = make_pipeline(device, "graph shade", &shade_layout, &shade_shader);
+
+        let atmosphere_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("graph atmosphere bgl"),
+            entries: &[
+                uniform_buffer_entry(0),
+                texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
+                storage_texture_entry(3, wgpu::TextureFormat::Rgba16Float),
+            ],
+        });
+        let atmosphere = make_pipeline(
+            device,
+            "graph atmosphere",
+            &atmosphere_layout,
+            &atmosphere_shader,
+        );
+
+        let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("graph composite bgl"),
+            entries: &[
+                uniform_buffer_entry(0),
+                texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
+                storage_texture_entry(2, format_kind.render_texture_format()),
+            ],
+        });
+        let composite = make_pipeline(
+            device,
+            "graph composite",
+            &composite_layout,
+            &composite_shader,
+        );
+
+        Self {
+            raymarch,
+            raymarch_layout,
+            shadow,
+            shadow_layout,
+            shade,
+            shade_layout,
+            atmosphere,
+            atmosphere_layout,
+            composite,
+            composite_layout,
+        }
+    }
+}
+
+fn make_shader(
+    device: &wgpu::Device,
+    label: &'static str,
+    src: &'static str,
+) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(src)),
+    })
+}
+
+fn make_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    bg_layout: &wgpu::BindGroupLayout,
+    shader: &wgpu::ShaderModule,
+) -> wgpu::ComputePipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[bg_layout],
+        push_constant_ranges: &[],
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        module: shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+fn uniform_buffer_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn storage_buffer_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn storage_texture_entry(
+    binding: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }
+}
+
+fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+#[derive(Debug)]
 pub struct ComputePresenter {
     format_kind: FormatKind,
-    scene_pipeline: wgpu::ComputePipeline,
-    scene_bind_group_layout: wgpu::BindGroupLayout,
-    scene_params: wgpu::Buffer,
+
+    overlay_pipeline: wgpu::ComputePipeline,
+    overlay_bind_group_layout: wgpu::BindGroupLayout,
+    overlay_params: wgpu::Buffer,
+
+    graph_pipelines: GraphPipelines,
+    graph_textures: GraphTextures,
+
     upscale_pipeline: wgpu::ComputePipeline,
     upscale_bind_group_layout: wgpu::BindGroupLayout,
     upscale_params: wgpu::Buffer,
+
     scene_words: wgpu::Buffer,
     probe: wgpu::Buffer,
     probe_readback: wgpu::Buffer,
@@ -118,6 +432,8 @@ pub struct ComputePresenter {
     camera_origin: [i32; 3],
     camera_angles: [f32; 2],
     camera_fov_degrees: f32,
+    sun_dir: [f32; 3],
+    exposure: f32,
 }
 
 fn align_to(value: u32, alignment: u32) -> u32 {
@@ -189,7 +505,7 @@ impl ComputePresenter {
         let render_width = scaled_dimension(width, render_scale);
         let render_height = scaled_dimension(height, render_scale);
 
-        let (scene_shader_label, scene_shader_src) = match format_kind {
+        let (overlay_label, overlay_src) = match format_kind {
             FormatKind::Bgra8Srgb => (
                 "present_bgra8.wgsl",
                 include_str!(concat!(
@@ -205,72 +521,24 @@ impl ComputePresenter {
                 )),
             ),
         };
-        let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(scene_shader_label),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(scene_shader_src)),
-        });
-
-        let scene_bind_group_layout =
+        let overlay_shader = make_shader(device, overlay_label, overlay_src);
+        let overlay_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("present scene bgl"),
+                label: Some("overlay bgl"),
                 entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: format_kind.render_texture_format(),
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
+                    storage_texture_entry(0, format_kind.render_texture_format()),
+                    uniform_buffer_entry(1),
                 ],
             });
+        let overlay_pipeline = make_pipeline(
+            device,
+            "overlay pipeline",
+            &overlay_bind_group_layout,
+            &overlay_shader,
+        );
 
-        let scene_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("present scene pipeline layout"),
-                bind_group_layouts: &[&scene_bind_group_layout],
-                push_constant_ranges: &[],
-            });
-        let scene_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("present scene pipeline"),
-            layout: Some(&scene_pipeline_layout),
-            module: &scene_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let graph_pipelines = GraphPipelines::new(device, format_kind);
+        let graph_textures = GraphTextures::new(device, render_width, render_height);
 
         let (upscale_shader_label, upscale_shader_src) = match format_kind {
             FormatKind::Bgra8Srgb => (
@@ -288,69 +556,30 @@ impl ComputePresenter {
                 )),
             ),
         };
-        let upscale_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(upscale_shader_label),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(upscale_shader_src)),
-        });
+        let upscale_shader = make_shader(device, upscale_shader_label, upscale_shader_src);
 
         let upscale_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("present upscale bgl"),
                 entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
+                    texture_entry(0, wgpu::TextureSampleType::Float { filterable: false }),
+                    uniform_buffer_entry(1),
+                    storage_buffer_entry(2, false),
                 ],
             });
-
-        let upscale_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("present upscale pipeline layout"),
-                bind_group_layouts: &[&upscale_bind_group_layout],
-                push_constant_ranges: &[],
-            });
-        let upscale_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("present upscale pipeline"),
-            layout: Some(&upscale_pipeline_layout),
-            module: &upscale_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let upscale_pipeline = make_pipeline(
+            device,
+            "present upscale pipeline",
+            &upscale_bind_group_layout,
+            &upscale_shader,
+        );
 
         let (out, output_bytes_per_row) = create_output_buffer(device, format_kind, width, height);
         let (render_target, render_target_view) =
             create_render_target(device, format_kind, render_width, render_height);
 
-        let scene_params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("present scene params"),
+        let overlay_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("overlay params"),
             size: std::mem::size_of::<Params>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -387,9 +616,11 @@ impl ComputePresenter {
 
         let mut presenter = Self {
             format_kind,
-            scene_pipeline,
-            scene_bind_group_layout,
-            scene_params,
+            overlay_pipeline,
+            overlay_bind_group_layout,
+            overlay_params,
+            graph_pipelines,
+            graph_textures,
             upscale_pipeline,
             upscale_bind_group_layout,
             upscale_params,
@@ -412,30 +643,43 @@ impl ComputePresenter {
             camera_origin: [0, 0, 0],
             camera_angles: [0.0, 0.0],
             camera_fov_degrees: DEFAULT_CAMERA_FOV_DEGREES,
+            sun_dir: [0.45, 0.80, 0.35],
+            exposure: 1.0,
         };
-        presenter.write_scene_params(None);
+        presenter.write_overlay_params(None);
         presenter.write_upscale_params(None);
         presenter
     }
 
-    fn write_scene_params(&mut self, queue: Option<&wgpu::Queue>) {
-        let params = Params {
+    fn build_params(&self) -> Params {
+        Params {
             width: self.render_width,
             height: self.render_height,
             preset: self.preset,
             frame_index: self.frame_index,
             overlay_value: self.overlay_value,
             overlay_max: self.overlay_max,
+            exposure: self.exposure,
+            _pad0: 0.0,
             camera_x: self.camera_origin[0],
             camera_y: self.camera_origin[1],
             camera_z: self.camera_origin[2],
+            _pad1: 0,
             camera_yaw: self.camera_angles[0],
             camera_pitch: self.camera_angles[1],
             camera_fov_degrees: self.camera_fov_degrees,
-            _padding: [0, 0],
-        };
+            _pad2: 0,
+            sun_dir_x: self.sun_dir[0],
+            sun_dir_y: self.sun_dir[1],
+            sun_dir_z: self.sun_dir[2],
+            _pad3: 0,
+        }
+    }
+
+    fn write_overlay_params(&mut self, queue: Option<&wgpu::Queue>) {
+        let params = self.build_params();
         if let Some(queue) = queue {
-            queue.write_buffer(&self.scene_params, 0, bytemuck::bytes_of(&params));
+            queue.write_buffer(&self.overlay_params, 0, bytemuck::bytes_of(&params));
         }
     }
 
@@ -466,7 +710,8 @@ impl ComputePresenter {
             self.render_width,
             self.render_height,
         );
-        self.write_scene_params(Some(queue));
+        self.graph_textures = GraphTextures::new(device, self.render_width, self.render_height);
+        self.write_overlay_params(Some(queue));
         self.write_upscale_params(Some(queue));
     }
 
@@ -488,7 +733,8 @@ impl ComputePresenter {
             self.render_width,
             self.render_height,
         );
-        self.write_scene_params(Some(queue));
+        self.graph_textures = GraphTextures::new(device, self.render_width, self.render_height);
+        self.write_overlay_params(Some(queue));
         self.write_upscale_params(Some(queue));
     }
 
@@ -519,6 +765,15 @@ impl ComputePresenter {
         self.camera_fov_degrees = camera_fov_degrees;
     }
 
+    pub fn set_sun_direction(&mut self, x: f32, y: f32, z: f32) {
+        self.sun_dir = [x, y, z];
+    }
+
+    pub fn set_exposure(&mut self, exposure: f32) {
+        assert!(exposure > 0.0, "exposure must be positive");
+        self.exposure = exposure;
+    }
+
     pub fn upload_scene_words(
         &mut self,
         device: &wgpu::Device,
@@ -534,28 +789,179 @@ impl ComputePresenter {
                 mapped_at_creation: false,
             });
         }
-        let data: &[u32] = if scene_words.is_empty() {
-            &[0]
-        } else {
-            scene_words
-        };
+        let data: &[u32] = if scene_words.is_empty() { &[0] } else { scene_words };
         queue.write_buffer(&self.scene_words, 0, cast_slice(data));
     }
 
-    pub fn encode_compute_only(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        preset: u32,
-    ) {
-        self.preset = preset;
-        self.write_scene_params(Some(queue));
-        self.write_upscale_params(Some(queue));
+    fn dispatch_render_xy(&self, cpass: &mut wgpu::ComputePass<'_>) {
+        cpass.dispatch_workgroups(
+            self.render_width.div_ceil(8),
+            self.render_height.div_ceil(8),
+            1,
+        );
+    }
 
-        let scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("present scene bg"),
-            layout: &self.scene_bind_group_layout,
+    fn encode_game_graph(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
+        let raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph raymarch bg"),
+            layout: &self.graph_pipelines.raymarch_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.overlay_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.scene_words.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.probe.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.pos_depth_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.normal_material_view,
+                    ),
+                },
+            ],
+        });
+        let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph shadow bg"),
+            layout: &self.graph_pipelines.shadow_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.overlay_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.scene_words.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.pos_depth_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.shadow_mask_view,
+                    ),
+                },
+            ],
+        });
+        let shade_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph shade bg"),
+            layout: &self.graph_pipelines.shade_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.overlay_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.scene_words.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.pos_depth_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.normal_material_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.shadow_mask_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_a_view),
+                },
+            ],
+        });
+        let atmosphere_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph atmosphere bg"),
+            layout: &self.graph_pipelines.atmosphere_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.overlay_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.pos_depth_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_a_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_b_view),
+                },
+            ],
+        });
+        let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph composite bg"),
+            layout: &self.graph_pipelines.composite_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.overlay_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_b_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.render_target_view),
+                },
+            ],
+        });
+
+        for (label, pipeline, bind_group) in [
+            ("raymarch", &self.graph_pipelines.raymarch, &raymarch_bg),
+            ("shadow", &self.graph_pipelines.shadow, &shadow_bg),
+            ("shade", &self.graph_pipelines.shade, &shade_bg),
+            (
+                "atmosphere",
+                &self.graph_pipelines.atmosphere,
+                &atmosphere_bg,
+            ),
+            ("composite", &self.graph_pipelines.composite, &composite_bg),
+        ] {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(pipeline);
+            cpass.set_bind_group(0, bind_group, &[]);
+            self.dispatch_render_xy(&mut cpass);
+        }
+    }
+
+    fn encode_overlay(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
+        let overlay_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("overlay bg"),
+            layout: &self.overlay_bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -563,34 +969,21 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: self.scene_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.scene_words.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.probe.as_entire_binding(),
+                    resource: self.overlay_params.as_entire_binding(),
                 },
             ],
         });
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("overlay"),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(&self.overlay_pipeline);
+        cpass.set_bind_group(0, &overlay_bg, &[]);
+        self.dispatch_render_xy(&mut cpass);
+    }
 
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("present scene compute"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.scene_pipeline);
-            cpass.set_bind_group(0, &scene_bind_group, &[]);
-            cpass.dispatch_workgroups(
-                self.render_width.div_ceil(8),
-                self.render_height.div_ceil(8),
-                1,
-            );
-        }
-
-        let upscale_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    fn encode_upscale(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
+        let upscale_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("present upscale bg"),
             layout: &self.upscale_bind_group_layout,
             entries: &[
@@ -608,20 +1001,54 @@ impl ComputePresenter {
                 },
             ],
         });
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("present upscale compute"),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(&self.upscale_pipeline);
+        cpass.set_bind_group(0, &upscale_bg, &[]);
+        cpass.dispatch_workgroups(
+            self.output_width.div_ceil(8),
+            self.output_height.div_ceil(8),
+            1,
+        );
+    }
 
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("present upscale compute"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.upscale_pipeline);
-            cpass.set_bind_group(0, &upscale_bind_group, &[]);
-            cpass.dispatch_workgroups(
-                self.output_width.div_ceil(8),
-                self.output_height.div_ceil(8),
-                1,
-            );
+    fn clear_probe(&self, queue: &wgpu::Queue) {
+        let zeroed = InteractionProbe {
+            hit_x: 0,
+            hit_y: 0,
+            hit_z: 0,
+            place_x: 0,
+            place_y: 0,
+            place_z: 0,
+            face: 0,
+            material: 0,
+            has_hit: 0,
+            _padding: [0; 3],
+        };
+        queue.write_buffer(&self.probe, 0, bytemuck::bytes_of(&zeroed));
+    }
+
+    pub fn encode_compute_only(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        preset: u32,
+    ) {
+        self.preset = preset;
+        self.write_overlay_params(Some(queue));
+        self.write_upscale_params(Some(queue));
+
+        if preset == IN_GAME_PRESET {
+            self.encode_game_graph(device, encoder);
+        } else {
+            self.clear_probe(queue);
+            self.encode_overlay(device, encoder);
         }
+
+        self.encode_upscale(device, encoder);
     }
 
     pub fn encode_and_present(

@@ -201,6 +201,8 @@ struct GraphPipelines {
     bloom_extract_layout: wgpu::BindGroupLayout,
     bloom_blur: wgpu::ComputePipeline,
     bloom_blur_layout: wgpu::BindGroupLayout,
+    exposure: wgpu::ComputePipeline,
+    exposure_layout: wgpu::BindGroupLayout,
     composite: wgpu::ComputePipeline,
     composite_layout: wgpu::BindGroupLayout,
 }
@@ -253,6 +255,14 @@ impl GraphPipelines {
             include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../assets/shaders/bloom_blur.wgsl"
+            )),
+        );
+        let exposure_shader = make_shader(
+            device,
+            "exposure.wgsl",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/shaders/exposure.wgsl"
             )),
         );
         let (composite_label, composite_src) = match format_kind {
@@ -361,13 +371,29 @@ impl GraphPipelines {
             &bloom_blur_shader,
         );
 
+        let exposure_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("graph exposure bgl"),
+            entries: &[
+                uniform_buffer_entry(0),
+                texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
+                storage_buffer_entry(2, false),
+            ],
+        });
+        let exposure = make_pipeline(
+            device,
+            "graph exposure",
+            &exposure_layout,
+            &exposure_shader,
+        );
+
         let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph composite bgl"),
             entries: &[
                 uniform_buffer_entry(0),
                 texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
-                storage_texture_entry(3, format_kind.render_texture_format()),
+                storage_buffer_entry(3, true),
+                storage_texture_entry(4, format_kind.render_texture_format()),
             ],
         });
         let composite = make_pipeline(
@@ -390,6 +416,8 @@ impl GraphPipelines {
             bloom_extract_layout,
             bloom_blur,
             bloom_blur_layout,
+            exposure,
+            exposure_layout,
             composite,
             composite_layout,
         }
@@ -501,6 +529,7 @@ pub struct ComputePresenter {
     scene_words: wgpu::Buffer,
     probe: wgpu::Buffer,
     probe_readback: wgpu::Buffer,
+    exposure_state: wgpu::Buffer,
     render_target: wgpu::Texture,
     render_target_view: wgpu::TextureView,
     pub out: wgpu::Buffer,
@@ -699,6 +728,19 @@ impl ComputePresenter {
             mapped_at_creation: false,
         });
 
+        let exposure_state = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("graph exposure state"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        {
+            let mut view = exposure_state.slice(..).get_mapped_range_mut();
+            let initial: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
+            view.copy_from_slice(bytemuck::cast_slice(&initial));
+        }
+        exposure_state.unmap();
+
         let mut presenter = Self {
             format_kind,
             overlay_pipeline,
@@ -712,6 +754,7 @@ impl ComputePresenter {
             scene_words,
             probe,
             probe_readback,
+            exposure_state,
             render_target,
             render_target_view,
             out,
@@ -892,6 +935,10 @@ impl ComputePresenter {
         cpass.dispatch_workgroups(half_w.div_ceil(8), half_h.div_ceil(8), 1);
     }
 
+    fn dispatch_single(&self, cpass: &mut wgpu::ComputePass<'_>) {
+        cpass.dispatch_workgroups(1, 1, 1);
+    }
+
     fn encode_game_graph(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
         let raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph raymarch bg"),
@@ -1045,6 +1092,24 @@ impl ComputePresenter {
                 },
             ],
         });
+        let exposure_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph exposure bg"),
+            layout: &self.graph_pipelines.exposure_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.overlay_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_b_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.exposure_state.as_entire_binding(),
+                },
+            ],
+        });
         let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph composite bg"),
             layout: &self.graph_pipelines.composite_layout,
@@ -1063,34 +1128,65 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
+                    resource: self.exposure_state.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
                     resource: wgpu::BindingResource::TextureView(&self.render_target_view),
                 },
             ],
         });
 
-        for (label, pipeline, bind_group, half_res) in [
-            ("raymarch", &self.graph_pipelines.raymarch, &raymarch_bg, false),
-            ("shadow", &self.graph_pipelines.shadow, &shadow_bg, false),
-            ("shade", &self.graph_pipelines.shade, &shade_bg, false),
+        #[derive(Clone, Copy)]
+        enum DispatchScale {
+            Full,
+            Half,
+            Single,
+        }
+        for (label, pipeline, bind_group, scale) in [
+            (
+                "raymarch",
+                &self.graph_pipelines.raymarch,
+                &raymarch_bg,
+                DispatchScale::Full,
+            ),
+            (
+                "shadow",
+                &self.graph_pipelines.shadow,
+                &shadow_bg,
+                DispatchScale::Full,
+            ),
+            ("shade", &self.graph_pipelines.shade, &shade_bg, DispatchScale::Full),
             (
                 "atmosphere",
                 &self.graph_pipelines.atmosphere,
                 &atmosphere_bg,
-                false,
+                DispatchScale::Full,
+            ),
+            (
+                "exposure",
+                &self.graph_pipelines.exposure,
+                &exposure_bg,
+                DispatchScale::Single,
             ),
             (
                 "bloom_extract",
                 &self.graph_pipelines.bloom_extract,
                 &bloom_extract_bg,
-                true,
+                DispatchScale::Half,
             ),
             (
                 "bloom_blur",
                 &self.graph_pipelines.bloom_blur,
                 &bloom_blur_bg,
-                true,
+                DispatchScale::Half,
             ),
-            ("composite", &self.graph_pipelines.composite, &composite_bg, false),
+            (
+                "composite",
+                &self.graph_pipelines.composite,
+                &composite_bg,
+                DispatchScale::Full,
+            ),
         ] {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(label),
@@ -1098,10 +1194,10 @@ impl ComputePresenter {
             });
             cpass.set_pipeline(pipeline);
             cpass.set_bind_group(0, bind_group, &[]);
-            if half_res {
-                self.dispatch_half_xy(&mut cpass);
-            } else {
-                self.dispatch_render_xy(&mut cpass);
+            match scale {
+                DispatchScale::Full => self.dispatch_render_xy(&mut cpass),
+                DispatchScale::Half => self.dispatch_half_xy(&mut cpass),
+                DispatchScale::Single => self.dispatch_single(&mut cpass),
             }
         }
     }

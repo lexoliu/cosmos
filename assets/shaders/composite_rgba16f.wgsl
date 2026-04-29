@@ -24,10 +24,18 @@ struct Params {
     _pad3: u32,
 }
 
+struct ExposureState {
+    value: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+}
+
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var hdr_in: texture_2d<f32>;
 @group(0) @binding(2) var bloom_in: texture_2d<f32>;
-@group(0) @binding(3) var ldr_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var<storage, read> exposure: ExposureState;
+@group(0) @binding(4) var ldr_out: texture_storage_2d<rgba16float, write>;
 
 const BLOOM_INTENSITY: f32 = 0.045;
 
@@ -96,7 +104,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b11 = textureLoad(bloom_in, half_coord_n, 0).rgb;
     let bloom = (b00 + b10 + b01 + b11) * 0.25;
     let combined = hdr + bloom * BLOOM_INTENSITY;
-    let exposed = combined * params.exposure;
+    let exposed = combined * exposure.value * params.exposure;
     var ldr = agx_tonemap(exposed);
     let uv = vec2<f32>(
         (f32(gid.x) + 0.5) / f32(params.width),

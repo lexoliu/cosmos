@@ -30,7 +30,8 @@ struct Params {
 @group(0) @binding(2) var pos_depth_in: texture_2d<f32>;
 @group(0) @binding(3) var normal_material_in: texture_2d<u32>;
 @group(0) @binding(4) var shadow_in: texture_2d<f32>;
-@group(0) @binding(5) var hdr_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var gi_in: texture_2d<f32>;
+@group(0) @binding(6) var hdr_out: texture_storage_2d<rgba16float, write>;
 
 const SUN_RADIANCE: vec3<f32> = vec3<f32>(2.7, 2.45, 2.05);
 const SKY_RADIANCE: vec3<f32> = vec3<f32>(0.32, 0.42, 0.6);
@@ -274,7 +275,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ambient_intensity = mix(0.18, 1.0, sun_strength);
     let ambient_tint = mix(night_ambient_tint, vec3<f32>(1.0), sun_strength);
     let indirect = albedo * hemisphere * ao * ambient_intensity * ambient_tint;
-    let lit_color = direct + indirect;
+
+    // Single-bounce GI sample (half-res). 4-tap upsample so the per-pixel
+    // noise blends across full-res neighbours.
+    let gi_size = textureDimensions(gi_in);
+    let gi_max = vec2<i32>(i32(gi_size.x) - 1, i32(gi_size.y) - 1);
+    let gi_coord = vec2<i32>(min(coord.x / 2, gi_max.x), min(coord.y / 2, gi_max.y));
+    let gi_coord_n = vec2<i32>(min(gi_coord.x + 1, gi_max.x), min(gi_coord.y + 1, gi_max.y));
+    let g00 = textureLoad(gi_in, gi_coord, 0).rgb;
+    let g10 = textureLoad(gi_in, vec2<i32>(gi_coord_n.x, gi_coord.y), 0).rgb;
+    let g01 = textureLoad(gi_in, vec2<i32>(gi_coord.x, gi_coord_n.y), 0).rgb;
+    let g11 = textureLoad(gi_in, gi_coord_n, 0).rgb;
+    let gi_sample = (g00 + g10 + g01 + g11) * 0.25;
+    let gi_term = albedo * gi_sample * ao * 0.85;
+
+    let lit_color = direct + indirect + gi_term;
 
     textureStore(hdr_out, coord, vec4<f32>(lit_color, 1.0));
 }

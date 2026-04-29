@@ -106,15 +106,24 @@ struct GraphTextures {
     shadow_mask_view: wgpu::TextureView,
     hdr_a_view: wgpu::TextureView,
     hdr_b_view: wgpu::TextureView,
-    bloom_a_view: wgpu::TextureView,
-    bloom_b_view: wgpu::TextureView,
+    bloom_mip0_view: wgpu::TextureView,
+    bloom_mip1_view: wgpu::TextureView,
+    bloom_mip2_view: wgpu::TextureView,
+    bloom_up1_view: wgpu::TextureView,
+    bloom_up0_view: wgpu::TextureView,
+    bloom_mip0_extent: (u32, u32),
+    bloom_mip1_extent: (u32, u32),
+    bloom_mip2_extent: (u32, u32),
     _pos_depth: wgpu::Texture,
     _normal_material: wgpu::Texture,
     _shadow_mask: wgpu::Texture,
     _hdr_a: wgpu::Texture,
     _hdr_b: wgpu::Texture,
-    _bloom_a: wgpu::Texture,
-    _bloom_b: wgpu::Texture,
+    _bloom_mip0: wgpu::Texture,
+    _bloom_mip1: wgpu::Texture,
+    _bloom_mip2: wgpu::Texture,
+    _bloom_up1: wgpu::Texture,
+    _bloom_up0: wgpu::Texture,
 }
 
 impl GraphTextures {
@@ -154,19 +163,41 @@ impl GraphTextures {
             make("graph hdr_a", wgpu::TextureFormat::Rgba16Float, width, height);
         let (hdr_b, hdr_b_view) =
             make("graph hdr_b", wgpu::TextureFormat::Rgba16Float, width, height);
-        let half_w = (width / 2).max(1);
-        let half_h = (height / 2).max(1);
-        let (bloom_a, bloom_a_view) = make(
-            "graph bloom_a",
+        let mip0_w = (width / 2).max(1);
+        let mip0_h = (height / 2).max(1);
+        let mip1_w = (mip0_w / 2).max(1);
+        let mip1_h = (mip0_h / 2).max(1);
+        let mip2_w = (mip1_w / 2).max(1);
+        let mip2_h = (mip1_h / 2).max(1);
+        let (bloom_mip0, bloom_mip0_view) = make(
+            "graph bloom_mip0",
             wgpu::TextureFormat::Rgba16Float,
-            half_w,
-            half_h,
+            mip0_w,
+            mip0_h,
         );
-        let (bloom_b, bloom_b_view) = make(
-            "graph bloom_b",
+        let (bloom_mip1, bloom_mip1_view) = make(
+            "graph bloom_mip1",
             wgpu::TextureFormat::Rgba16Float,
-            half_w,
-            half_h,
+            mip1_w,
+            mip1_h,
+        );
+        let (bloom_mip2, bloom_mip2_view) = make(
+            "graph bloom_mip2",
+            wgpu::TextureFormat::Rgba16Float,
+            mip2_w,
+            mip2_h,
+        );
+        let (bloom_up1, bloom_up1_view) = make(
+            "graph bloom_up1",
+            wgpu::TextureFormat::Rgba16Float,
+            mip1_w,
+            mip1_h,
+        );
+        let (bloom_up0, bloom_up0_view) = make(
+            "graph bloom_up0",
+            wgpu::TextureFormat::Rgba16Float,
+            mip0_w,
+            mip0_h,
         );
         Self {
             pos_depth_view,
@@ -174,15 +205,24 @@ impl GraphTextures {
             shadow_mask_view,
             hdr_a_view,
             hdr_b_view,
-            bloom_a_view,
-            bloom_b_view,
+            bloom_mip0_view,
+            bloom_mip1_view,
+            bloom_mip2_view,
+            bloom_up1_view,
+            bloom_up0_view,
+            bloom_mip0_extent: (mip0_w, mip0_h),
+            bloom_mip1_extent: (mip1_w, mip1_h),
+            bloom_mip2_extent: (mip2_w, mip2_h),
             _pos_depth: pos_depth,
             _normal_material: normal_material,
             _shadow_mask: shadow_mask,
             _hdr_a: hdr_a,
             _hdr_b: hdr_b,
-            _bloom_a: bloom_a,
-            _bloom_b: bloom_b,
+            _bloom_mip0: bloom_mip0,
+            _bloom_mip1: bloom_mip1,
+            _bloom_mip2: bloom_mip2,
+            _bloom_up1: bloom_up1,
+            _bloom_up0: bloom_up0,
         }
     }
 }
@@ -199,8 +239,10 @@ struct GraphPipelines {
     atmosphere_layout: wgpu::BindGroupLayout,
     bloom_extract: wgpu::ComputePipeline,
     bloom_extract_layout: wgpu::BindGroupLayout,
-    bloom_blur: wgpu::ComputePipeline,
-    bloom_blur_layout: wgpu::BindGroupLayout,
+    bloom_downsample: wgpu::ComputePipeline,
+    bloom_downsample_layout: wgpu::BindGroupLayout,
+    bloom_upsample: wgpu::ComputePipeline,
+    bloom_upsample_layout: wgpu::BindGroupLayout,
     exposure: wgpu::ComputePipeline,
     exposure_layout: wgpu::BindGroupLayout,
     composite: wgpu::ComputePipeline,
@@ -249,12 +291,20 @@ impl GraphPipelines {
                 "/../assets/shaders/bloom.wgsl"
             )),
         );
-        let bloom_blur_shader = make_shader(
+        let bloom_downsample_shader = make_shader(
             device,
-            "bloom_blur.wgsl",
+            "bloom_downsample.wgsl",
             include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../assets/shaders/bloom_blur.wgsl"
+                "/../assets/shaders/bloom_downsample.wgsl"
+            )),
+        );
+        let bloom_upsample_shader = make_shader(
+            device,
+            "bloom_upsample.wgsl",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/shaders/bloom_upsample.wgsl"
             )),
         );
         let exposure_shader = make_shader(
@@ -356,19 +406,35 @@ impl GraphPipelines {
             &bloom_extract_shader,
         );
 
-        let bloom_blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("graph bloom_blur bgl"),
-            entries: &[
-                uniform_buffer_entry(0),
-                texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
-                storage_texture_entry(2, wgpu::TextureFormat::Rgba16Float),
-            ],
-        });
-        let bloom_blur = make_pipeline(
+        let bloom_downsample_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("graph bloom_downsample bgl"),
+                entries: &[
+                    texture_entry(0, wgpu::TextureSampleType::Float { filterable: false }),
+                    storage_texture_entry(1, wgpu::TextureFormat::Rgba16Float),
+                ],
+            });
+        let bloom_downsample = make_pipeline(
             device,
-            "graph bloom_blur",
-            &bloom_blur_layout,
-            &bloom_blur_shader,
+            "graph bloom_downsample",
+            &bloom_downsample_layout,
+            &bloom_downsample_shader,
+        );
+
+        let bloom_upsample_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("graph bloom_upsample bgl"),
+                entries: &[
+                    texture_entry(0, wgpu::TextureSampleType::Float { filterable: false }),
+                    texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
+                    storage_texture_entry(2, wgpu::TextureFormat::Rgba16Float),
+                ],
+            });
+        let bloom_upsample = make_pipeline(
+            device,
+            "graph bloom_upsample",
+            &bloom_upsample_layout,
+            &bloom_upsample_shader,
         );
 
         let exposure_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -414,8 +480,10 @@ impl GraphPipelines {
             atmosphere_layout,
             bloom_extract,
             bloom_extract_layout,
-            bloom_blur,
-            bloom_blur_layout,
+            bloom_downsample,
+            bloom_downsample_layout,
+            bloom_upsample,
+            bloom_upsample_layout,
             exposure,
             exposure_layout,
             composite,
@@ -1070,25 +1138,93 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.bloom_a_view),
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.bloom_mip0_view,
+                    ),
                 },
             ],
         });
-        let bloom_blur_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph bloom_blur bg"),
-            layout: &self.graph_pipelines.bloom_blur_layout,
+        let bloom_downsample_01_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph bloom_downsample 0->1 bg"),
+            layout: &self.graph_pipelines.bloom_downsample_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.bloom_mip0_view,
+                    ),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.bloom_a_view),
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.bloom_mip1_view,
+                    ),
+                },
+            ],
+        });
+        let bloom_downsample_12_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph bloom_downsample 1->2 bg"),
+            layout: &self.graph_pipelines.bloom_downsample_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.bloom_mip1_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.bloom_mip2_view,
+                    ),
+                },
+            ],
+        });
+        let bloom_upsample_21_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph bloom_upsample 2->1 bg"),
+            layout: &self.graph_pipelines.bloom_upsample_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.bloom_mip2_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.bloom_mip1_view,
+                    ),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.bloom_b_view),
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.bloom_up1_view,
+                    ),
+                },
+            ],
+        });
+        let bloom_upsample_10_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph bloom_upsample 1->0 bg"),
+            layout: &self.graph_pipelines.bloom_upsample_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.bloom_up1_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.bloom_mip0_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.bloom_up0_view,
+                    ),
                 },
             ],
         });
@@ -1124,7 +1260,9 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.bloom_b_view),
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.bloom_up0_view,
+                    ),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -1137,68 +1275,96 @@ impl ComputePresenter {
             ],
         });
 
-        #[derive(Clone, Copy)]
-        enum DispatchScale {
-            Full,
-            Half,
-            Single,
+        let mip0 = self.graph_textures.bloom_mip0_extent;
+        let mip1 = self.graph_textures.bloom_mip1_extent;
+        let mip2 = self.graph_textures.bloom_mip2_extent;
+        struct Step<'a> {
+            label: &'static str,
+            pipeline: &'a wgpu::ComputePipeline,
+            bind_group: &'a wgpu::BindGroup,
+            extent: (u32, u32),
         }
-        for (label, pipeline, bind_group, scale) in [
-            (
-                "raymarch",
-                &self.graph_pipelines.raymarch,
-                &raymarch_bg,
-                DispatchScale::Full,
-            ),
-            (
-                "shadow",
-                &self.graph_pipelines.shadow,
-                &shadow_bg,
-                DispatchScale::Full,
-            ),
-            ("shade", &self.graph_pipelines.shade, &shade_bg, DispatchScale::Full),
-            (
-                "atmosphere",
-                &self.graph_pipelines.atmosphere,
-                &atmosphere_bg,
-                DispatchScale::Full,
-            ),
-            (
-                "exposure",
-                &self.graph_pipelines.exposure,
-                &exposure_bg,
-                DispatchScale::Single,
-            ),
-            (
-                "bloom_extract",
-                &self.graph_pipelines.bloom_extract,
-                &bloom_extract_bg,
-                DispatchScale::Half,
-            ),
-            (
-                "bloom_blur",
-                &self.graph_pipelines.bloom_blur,
-                &bloom_blur_bg,
-                DispatchScale::Half,
-            ),
-            (
-                "composite",
-                &self.graph_pipelines.composite,
-                &composite_bg,
-                DispatchScale::Full,
-            ),
-        ] {
+        let render_extent = (self.render_width, self.render_height);
+        let single = (1, 1);
+        let steps: [Step<'_>; 10] = [
+            Step {
+                label: "raymarch",
+                pipeline: &self.graph_pipelines.raymarch,
+                bind_group: &raymarch_bg,
+                extent: render_extent,
+            },
+            Step {
+                label: "shadow",
+                pipeline: &self.graph_pipelines.shadow,
+                bind_group: &shadow_bg,
+                extent: render_extent,
+            },
+            Step {
+                label: "shade",
+                pipeline: &self.graph_pipelines.shade,
+                bind_group: &shade_bg,
+                extent: render_extent,
+            },
+            Step {
+                label: "atmosphere",
+                pipeline: &self.graph_pipelines.atmosphere,
+                bind_group: &atmosphere_bg,
+                extent: render_extent,
+            },
+            Step {
+                label: "exposure",
+                pipeline: &self.graph_pipelines.exposure,
+                bind_group: &exposure_bg,
+                extent: single,
+            },
+            Step {
+                label: "bloom_extract",
+                pipeline: &self.graph_pipelines.bloom_extract,
+                bind_group: &bloom_extract_bg,
+                extent: mip0,
+            },
+            Step {
+                label: "bloom_downsample_01",
+                pipeline: &self.graph_pipelines.bloom_downsample,
+                bind_group: &bloom_downsample_01_bg,
+                extent: mip1,
+            },
+            Step {
+                label: "bloom_downsample_12",
+                pipeline: &self.graph_pipelines.bloom_downsample,
+                bind_group: &bloom_downsample_12_bg,
+                extent: mip2,
+            },
+            Step {
+                label: "bloom_upsample_21",
+                pipeline: &self.graph_pipelines.bloom_upsample,
+                bind_group: &bloom_upsample_21_bg,
+                extent: mip1,
+            },
+            Step {
+                label: "bloom_upsample_10",
+                pipeline: &self.graph_pipelines.bloom_upsample,
+                bind_group: &bloom_upsample_10_bg,
+                extent: mip0,
+            },
+        ];
+        for step in &steps {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
+                label: Some(step.label),
                 timestamp_writes: None,
             });
-            cpass.set_pipeline(pipeline);
-            cpass.set_bind_group(0, bind_group, &[]);
-            match scale {
-                DispatchScale::Full => self.dispatch_render_xy(&mut cpass),
-                DispatchScale::Half => self.dispatch_half_xy(&mut cpass),
-                DispatchScale::Single => self.dispatch_single(&mut cpass),
-            }
+            cpass.set_pipeline(step.pipeline);
+            cpass.set_bind_group(0, step.bind_group, &[]);
+            cpass.dispatch_workgroups(step.extent.0.div_ceil(8), step.extent.1.div_ceil(8), 1);
+        }
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("composite"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.graph_pipelines.composite);
+            cpass.set_bind_group(0, &composite_bg, &[]);
+            self.dispatch_render_xy(&mut cpass);
         }
     }
 

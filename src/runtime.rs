@@ -49,6 +49,29 @@ fn fps_cap_interval(fps_cap: Option<u16>) -> Option<Duration> {
     fps_cap.map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps)))
 }
 
+const DAY_LENGTH_TICKS: u64 = 24_000;
+const PLANET_AXIAL_TILT_RADIANS: f32 = 0.39; // ~22.4 degrees, close to Earth.
+
+/// Map a world tick to the unit sun direction. The sun rotates in the X-Y
+/// plane with an offset for axial tilt so it doesn't pass exactly through the
+/// zenith every noon. y > 0 means above the horizon (daytime); y < 0 means
+/// below (night).
+fn sun_direction_from_tick(world_tick: u64) -> [f32; 3] {
+    let phase = (world_tick % DAY_LENGTH_TICKS) as f32 / DAY_LENGTH_TICKS as f32;
+    let angle = phase * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2; // sunrise at phase 0.25
+    let cos_a = angle.cos();
+    let sin_a = angle.sin();
+    let tilt_cos = PLANET_AXIAL_TILT_RADIANS.cos();
+    let tilt_sin = PLANET_AXIAL_TILT_RADIANS.sin();
+    // Rotate the basic (cos, sin, 0) sun position around the X axis by the
+    // axial tilt so the sun arcs across the sky instead of across the equator.
+    let x = cos_a;
+    let y = sin_a * tilt_cos;
+    let z = sin_a * tilt_sin;
+    let length = (x * x + y * y + z * z).sqrt().max(1e-4);
+    [x / length, y / length, z / length]
+}
+
 pub struct ClientRuntime {
     app: CosmosApp,
     gilrs: Gilrs,
@@ -1122,6 +1145,13 @@ impl ClientRuntime {
         }
         gpu.presenter
             .set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
+        let world_tick = match &self.app.screen {
+            AppScreen::InGame(session) => session.world_tick(),
+            _ => 0,
+        };
+        let sun_dir = sun_direction_from_tick(world_tick);
+        gpu.presenter
+            .set_sun_direction(sun_dir[0], sun_dir[1], sun_dir[2]);
         gpu.presenter
             .upload_scene_words(&gpu.device, &gpu.queue, &scene_words);
 

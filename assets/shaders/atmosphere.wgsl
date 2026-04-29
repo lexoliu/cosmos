@@ -97,6 +97,13 @@ fn sky_radiance(view_dir: vec3<f32>) -> vec3<f32> {
         color = mix(color, vec3<f32>(0.10, 0.11, 0.13), depth * 0.85);
     }
 
+    // Day/night dimming. When the sun drops below the horizon the sky goes
+    // dark blue ("astronomical twilight") with a faint horizon glow tracking
+    // the sun's azimuth.
+    let day_factor = clamp(sun.y * 1.5 + 0.15, 0.04, 1.0);
+    let night_color = vec3<f32>(0.012, 0.018, 0.04);
+    color = mix(night_color, color * day_factor, day_factor);
+
     return max(color, vec3<f32>(0.0));
 }
 

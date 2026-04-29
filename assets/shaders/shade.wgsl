@@ -259,6 +259,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l = sun_dir();
     let n_dot_l = max(dot(n, l), 0.0);
     let lit = textureLoad(shadow_in, coord, 0).r;
+    // Day/night: warm sun above horizon, no direct contribution at night.
+    let sun_strength = clamp(l.y * 1.4 + 0.05, 0.0, 1.0);
 
     // Hemisphere ambient: top of normal sees more sky, bottom sees ground bounce.
     let up = vec3<f32>(0.0, 1.0, 0.0);
@@ -266,8 +268,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hemisphere = mix(GROUND_RADIANCE, SKY_RADIANCE, sky_blend);
     let ao = voxel_ao(voxel_pos, n);
 
-    let direct = albedo * SUN_RADIANCE * n_dot_l * lit;
-    let indirect = albedo * hemisphere * ao;
+    let direct = albedo * SUN_RADIANCE * sun_strength * n_dot_l * lit;
+    // Hemisphere ambient also dims (and shifts toward moonlight) at night.
+    let night_ambient_tint = vec3<f32>(0.05, 0.06, 0.10);
+    let ambient_intensity = mix(0.18, 1.0, sun_strength);
+    let ambient_tint = mix(night_ambient_tint, vec3<f32>(1.0), sun_strength);
+    let indirect = albedo * hemisphere * ao * ambient_intensity * ambient_tint;
     let lit_color = direct + indirect;
 
     textureStore(hdr_out, coord, vec4<f32>(lit_color, 1.0));

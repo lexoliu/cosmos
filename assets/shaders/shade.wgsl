@@ -134,33 +134,106 @@ fn voxel_ao(hit_voxel: vec3<i32>, normal: vec3<f32>) -> f32 {
     return mix(1.0, 0.55, f32(occupied) / 8.0);
 }
 
-fn material_albedo(material: u32, world_pos: vec3<f32>) -> vec3<f32> {
-    let p = floor(world_pos);
-    // tiny per-voxel hash to avoid totally uniform terrain
-    let h = fract(sin(dot(p, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
-    let tint = mix(0.92, 1.06, h);
-    if (material == 1u) {
-        // Grass / canopy
-        return tint * mix(
-            vec3<f32>(0.18, 0.40, 0.18),
-            vec3<f32>(0.32, 0.55, 0.20),
-            h,
-        );
+fn hash2(p: vec2<f32>) -> f32 {
+    let h = dot(p, vec2<f32>(127.1, 311.7));
+    return fract(sin(h) * 43758.5453);
+}
+
+fn value_noise_2d(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash2(i);
+    let b = hash2(i + vec2<f32>(1.0, 0.0));
+    let c = hash2(i + vec2<f32>(0.0, 1.0));
+    let d = hash2(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) * 2.0 - 1.0;
+}
+
+fn surface_uv(world_pos: vec3<f32>, normal: vec3<f32>) -> vec2<f32> {
+    let abs_n = abs(normal);
+    if (abs_n.y >= abs_n.x && abs_n.y >= abs_n.z) {
+        return world_pos.xz;
     }
-    if (material == 2u) {
-        // Soil / sand
-        return tint * mix(
+    if (abs_n.x >= abs_n.z) {
+        return world_pos.zy;
+    }
+    return world_pos.xy;
+}
+
+fn surface_detail(uv: vec2<f32>) -> f32 {
+    // Two octaves of value noise gives the eye something to focus on without
+    // being so busy it competes with the voxel silhouettes.
+    let high = value_noise_2d(uv * 12.0);
+    let mid = value_noise_2d(uv * 3.5);
+    return high * 0.30 + mid * 0.70;
+}
+
+fn material_albedo(material: u32, world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    let voxel = floor(world_pos);
+    let voxel_hash = fract(
+        sin(dot(voxel, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453,
+    );
+    let voxel_tint = mix(0.92, 1.06, voxel_hash);
+
+    let uv = surface_uv(world_pos, normal);
+    let detail = surface_detail(uv);
+
+    var amplitude = 0.30;
+    var base: vec3<f32>;
+    if (material == 1u) {
+        // Grass / canopy: green palette with stronger surface variation.
+        amplitude = 0.36;
+        base = mix(
+            vec3<f32>(0.16, 0.36, 0.16),
+            vec3<f32>(0.30, 0.55, 0.20),
+            voxel_hash,
+        );
+    } else if (material == 2u) {
+        // Sand / soil: warmer palette with mild noise; sand is fairly uniform.
+        amplitude = 0.18;
+        base = mix(
             vec3<f32>(0.55, 0.45, 0.30),
             vec3<f32>(0.74, 0.62, 0.43),
-            h,
+            voxel_hash,
+        );
+    } else {
+        // Stone / underground: cool grey, strong surface noise (cracks, grain).
+        amplitude = 0.42;
+        base = mix(
+            vec3<f32>(0.30, 0.31, 0.34),
+            vec3<f32>(0.48, 0.49, 0.52),
+            voxel_hash,
         );
     }
-    // Stone / underground
-    return tint * mix(
-        vec3<f32>(0.30, 0.31, 0.34),
-        vec3<f32>(0.46, 0.47, 0.50),
-        h,
-    );
+    let modulation = clamp(1.0 + detail * amplitude, 0.55, 1.45);
+    return base * voxel_tint * modulation;
+}
+
+fn perturbed_normal(geometric: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
+    // Tiny normal perturbation using analytical gradient of the same noise.
+    let uv = surface_uv(world_pos, geometric);
+    let h = 0.04;
+    let dx = (value_noise_2d(uv + vec2<f32>(h, 0.0))
+        - value_noise_2d(uv - vec2<f32>(h, 0.0))) / (2.0 * h);
+    let dy = (value_noise_2d(uv + vec2<f32>(0.0, h))
+        - value_noise_2d(uv - vec2<f32>(0.0, h))) / (2.0 * h);
+    var tangent = vec3<f32>(0.0, 0.0, 0.0);
+    var bitangent = vec3<f32>(0.0, 0.0, 0.0);
+    let abs_n = abs(geometric);
+    if (abs_n.y >= abs_n.x && abs_n.y >= abs_n.z) {
+        tangent = vec3<f32>(1.0, 0.0, 0.0);
+        bitangent = vec3<f32>(0.0, 0.0, 1.0);
+    } else if (abs_n.x >= abs_n.z) {
+        tangent = vec3<f32>(0.0, 0.0, 1.0);
+        bitangent = vec3<f32>(0.0, 1.0, 0.0);
+    } else {
+        tangent = vec3<f32>(1.0, 0.0, 0.0);
+        bitangent = vec3<f32>(0.0, 1.0, 0.0);
+    }
+    let amplitude = 0.18;
+    let perturbed = geometric + tangent * (-dx * amplitude) + bitangent * (-dy * amplitude);
+    return normalize(perturbed);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -176,13 +249,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let normal_material = textureLoad(normal_material_in, coord, 0);
-    let normal = decode_normal(vec3<u32>(normal_material.x, normal_material.y, normal_material.z));
+    let geometric = decode_normal(vec3<u32>(normal_material.x, normal_material.y, normal_material.z));
     let material = normal_material.w;
     let world_pos = camera_origin() + pos_depth.xyz;
-    let voxel_pos = vec3<i32>(floor(world_pos - normal * 0.5));
+    let voxel_pos = vec3<i32>(floor(world_pos - geometric * 0.5));
 
-    let albedo = material_albedo(material, world_pos);
-    let n = normalize(normal);
+    let n = perturbed_normal(normalize(geometric), world_pos);
+    let albedo = material_albedo(material, world_pos, normalize(geometric));
     let l = sun_dir();
     let n_dot_l = max(dot(n, l), 0.0);
     let lit = textureLoad(shadow_in, coord, 0).r;

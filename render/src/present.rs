@@ -106,54 +106,83 @@ struct GraphTextures {
     shadow_mask_view: wgpu::TextureView,
     hdr_a_view: wgpu::TextureView,
     hdr_b_view: wgpu::TextureView,
+    bloom_a_view: wgpu::TextureView,
+    bloom_b_view: wgpu::TextureView,
     _pos_depth: wgpu::Texture,
     _normal_material: wgpu::Texture,
     _shadow_mask: wgpu::Texture,
     _hdr_a: wgpu::Texture,
     _hdr_b: wgpu::Texture,
+    _bloom_a: wgpu::Texture,
+    _bloom_b: wgpu::Texture,
 }
 
 impl GraphTextures {
     fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let storage_sampled =
             wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
-        let make = |label: &str, format: wgpu::TextureFormat| {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: storage_sampled,
-                view_formats: &[],
-            });
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            (tex, view)
-        };
+        let make =
+            |label: &str, format: wgpu::TextureFormat, w: u32, h: u32| {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: w.max(1),
+                        height: h.max(1),
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: storage_sampled,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                (tex, view)
+            };
         let (pos_depth, pos_depth_view) =
-            make("graph pos_depth", wgpu::TextureFormat::Rgba32Float);
-        let (normal_material, normal_material_view) =
-            make("graph normal_material", wgpu::TextureFormat::Rgba32Uint);
+            make("graph pos_depth", wgpu::TextureFormat::Rgba32Float, width, height);
+        let (normal_material, normal_material_view) = make(
+            "graph normal_material",
+            wgpu::TextureFormat::Rgba32Uint,
+            width,
+            height,
+        );
         let (shadow_mask, shadow_mask_view) =
-            make("graph shadow_mask", wgpu::TextureFormat::R32Float);
-        let (hdr_a, hdr_a_view) = make("graph hdr_a", wgpu::TextureFormat::Rgba16Float);
-        let (hdr_b, hdr_b_view) = make("graph hdr_b", wgpu::TextureFormat::Rgba16Float);
+            make("graph shadow_mask", wgpu::TextureFormat::R32Float, width, height);
+        let (hdr_a, hdr_a_view) =
+            make("graph hdr_a", wgpu::TextureFormat::Rgba16Float, width, height);
+        let (hdr_b, hdr_b_view) =
+            make("graph hdr_b", wgpu::TextureFormat::Rgba16Float, width, height);
+        let half_w = (width / 2).max(1);
+        let half_h = (height / 2).max(1);
+        let (bloom_a, bloom_a_view) = make(
+            "graph bloom_a",
+            wgpu::TextureFormat::Rgba16Float,
+            half_w,
+            half_h,
+        );
+        let (bloom_b, bloom_b_view) = make(
+            "graph bloom_b",
+            wgpu::TextureFormat::Rgba16Float,
+            half_w,
+            half_h,
+        );
         Self {
             pos_depth_view,
             normal_material_view,
             shadow_mask_view,
             hdr_a_view,
             hdr_b_view,
+            bloom_a_view,
+            bloom_b_view,
             _pos_depth: pos_depth,
             _normal_material: normal_material,
             _shadow_mask: shadow_mask,
             _hdr_a: hdr_a,
             _hdr_b: hdr_b,
+            _bloom_a: bloom_a,
+            _bloom_b: bloom_b,
         }
     }
 }
@@ -168,6 +197,10 @@ struct GraphPipelines {
     shade_layout: wgpu::BindGroupLayout,
     atmosphere: wgpu::ComputePipeline,
     atmosphere_layout: wgpu::BindGroupLayout,
+    bloom_extract: wgpu::ComputePipeline,
+    bloom_extract_layout: wgpu::BindGroupLayout,
+    bloom_blur: wgpu::ComputePipeline,
+    bloom_blur_layout: wgpu::BindGroupLayout,
     composite: wgpu::ComputePipeline,
     composite_layout: wgpu::BindGroupLayout,
 }
@@ -204,6 +237,22 @@ impl GraphPipelines {
             include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../assets/shaders/atmosphere.wgsl"
+            )),
+        );
+        let bloom_extract_shader = make_shader(
+            device,
+            "bloom.wgsl",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/shaders/bloom.wgsl"
+            )),
+        );
+        let bloom_blur_shader = make_shader(
+            device,
+            "bloom_blur.wgsl",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/shaders/bloom_blur.wgsl"
             )),
         );
         let (composite_label, composite_src) = match format_kind {
@@ -281,12 +330,44 @@ impl GraphPipelines {
             &atmosphere_shader,
         );
 
+        let bloom_extract_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("graph bloom_extract bgl"),
+                entries: &[
+                    uniform_buffer_entry(0),
+                    texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
+                    storage_texture_entry(2, wgpu::TextureFormat::Rgba16Float),
+                ],
+            });
+        let bloom_extract = make_pipeline(
+            device,
+            "graph bloom_extract",
+            &bloom_extract_layout,
+            &bloom_extract_shader,
+        );
+
+        let bloom_blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("graph bloom_blur bgl"),
+            entries: &[
+                uniform_buffer_entry(0),
+                texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
+                storage_texture_entry(2, wgpu::TextureFormat::Rgba16Float),
+            ],
+        });
+        let bloom_blur = make_pipeline(
+            device,
+            "graph bloom_blur",
+            &bloom_blur_layout,
+            &bloom_blur_shader,
+        );
+
         let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph composite bgl"),
             entries: &[
                 uniform_buffer_entry(0),
                 texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
-                storage_texture_entry(2, format_kind.render_texture_format()),
+                texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
+                storage_texture_entry(3, format_kind.render_texture_format()),
             ],
         });
         let composite = make_pipeline(
@@ -305,6 +386,10 @@ impl GraphPipelines {
             shade_layout,
             atmosphere,
             atmosphere_layout,
+            bloom_extract,
+            bloom_extract_layout,
+            bloom_blur,
+            bloom_blur_layout,
             composite,
             composite_layout,
         }
@@ -801,6 +886,12 @@ impl ComputePresenter {
         );
     }
 
+    fn dispatch_half_xy(&self, cpass: &mut wgpu::ComputePass<'_>) {
+        let half_w = (self.render_width / 2).max(1);
+        let half_h = (self.render_height / 2).max(1);
+        cpass.dispatch_workgroups(half_w.div_ceil(8), half_h.div_ceil(8), 1);
+    }
+
     fn encode_game_graph(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
         let raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph raymarch bg"),
@@ -918,6 +1009,42 @@ impl ComputePresenter {
                 },
             ],
         });
+        let bloom_extract_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph bloom_extract bg"),
+            layout: &self.graph_pipelines.bloom_extract_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.overlay_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_b_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.bloom_a_view),
+                },
+            ],
+        });
+        let bloom_blur_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph bloom_blur bg"),
+            layout: &self.graph_pipelines.bloom_blur_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.overlay_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.bloom_a_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.bloom_b_view),
+                },
+            ],
+        });
         let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph composite bg"),
             layout: &self.graph_pipelines.composite_layout,
@@ -932,21 +1059,38 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.bloom_b_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
                     resource: wgpu::BindingResource::TextureView(&self.render_target_view),
                 },
             ],
         });
 
-        for (label, pipeline, bind_group) in [
-            ("raymarch", &self.graph_pipelines.raymarch, &raymarch_bg),
-            ("shadow", &self.graph_pipelines.shadow, &shadow_bg),
-            ("shade", &self.graph_pipelines.shade, &shade_bg),
+        for (label, pipeline, bind_group, half_res) in [
+            ("raymarch", &self.graph_pipelines.raymarch, &raymarch_bg, false),
+            ("shadow", &self.graph_pipelines.shadow, &shadow_bg, false),
+            ("shade", &self.graph_pipelines.shade, &shade_bg, false),
             (
                 "atmosphere",
                 &self.graph_pipelines.atmosphere,
                 &atmosphere_bg,
+                false,
             ),
-            ("composite", &self.graph_pipelines.composite, &composite_bg),
+            (
+                "bloom_extract",
+                &self.graph_pipelines.bloom_extract,
+                &bloom_extract_bg,
+                true,
+            ),
+            (
+                "bloom_blur",
+                &self.graph_pipelines.bloom_blur,
+                &bloom_blur_bg,
+                true,
+            ),
+            ("composite", &self.graph_pipelines.composite, &composite_bg, false),
         ] {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(label),
@@ -954,7 +1098,11 @@ impl ComputePresenter {
             });
             cpass.set_pipeline(pipeline);
             cpass.set_bind_group(0, bind_group, &[]);
-            self.dispatch_render_xy(&mut cpass);
+            if half_res {
+                self.dispatch_half_xy(&mut cpass);
+            } else {
+                self.dispatch_render_xy(&mut cpass);
+            }
         }
     }
 

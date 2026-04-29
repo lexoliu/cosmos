@@ -29,7 +29,10 @@ struct Params {
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var hdr_in: texture_2d<f32>;
-@group(0) @binding(2) var ldr_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var bloom_in: texture_2d<f32>;
+@group(0) @binding(3) var ldr_out: texture_storage_2d<rgba8unorm, write>;
+
+const BLOOM_INTENSITY: f32 = 0.045;
 
 const AGX_INSET: mat3x3<f32> = mat3x3<f32>(
     vec3<f32>(0.842479062253094,  0.0423282422610123, 0.0423756549057051),
@@ -94,7 +97,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
     let hdr = textureLoad(hdr_in, coord, 0).rgb;
-    let exposed = hdr * params.exposure;
+    // Bloom buffer is half-res; sample 4 neighbouring half-res pixels for a
+    // cheap bilinear-style upsample without needing a sampler.
+    let half_w = max(i32(params.width) / 2 - 1, 0);
+    let half_h = max(i32(params.height) / 2 - 1, 0);
+    let half_coord = vec2<i32>(min(i32(gid.x) / 2, half_w), min(i32(gid.y) / 2, half_h));
+    let half_coord_n = vec2<i32>(min(half_coord.x + 1, half_w), min(half_coord.y + 1, half_h));
+    let b00 = textureLoad(bloom_in, half_coord, 0).rgb;
+    let b10 = textureLoad(bloom_in, vec2<i32>(half_coord_n.x, half_coord.y), 0).rgb;
+    let b01 = textureLoad(bloom_in, vec2<i32>(half_coord.x, half_coord_n.y), 0).rgb;
+    let b11 = textureLoad(bloom_in, half_coord_n, 0).rgb;
+    let bloom = (b00 + b10 + b01 + b11) * 0.25;
+    let combined = hdr + bloom * BLOOM_INTENSITY;
+    let exposed = combined * params.exposure;
     var ldr = agx_tonemap(exposed);
     let uv = vec2<f32>(
         (f32(gid.x) + 0.5) / f32(params.width),

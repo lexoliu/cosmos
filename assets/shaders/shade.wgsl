@@ -31,7 +31,8 @@ struct Params {
 @group(0) @binding(3) var normal_material_in: texture_2d<u32>;
 @group(0) @binding(4) var shadow_in: texture_2d<f32>;
 @group(0) @binding(5) var gi_in: texture_2d<f32>;
-@group(0) @binding(6) var hdr_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var reflect_in: texture_2d<f32>;
+@group(0) @binding(7) var hdr_out: texture_storage_2d<rgba16float, write>;
 
 const SUN_RADIANCE: vec3<f32> = vec3<f32>(2.7, 2.45, 2.05);
 const SKY_RADIANCE: vec3<f32> = vec3<f32>(0.32, 0.42, 0.6);
@@ -289,7 +290,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let gi_sample = (g00 + g10 + g01 + g11) * 0.25;
     let gi_term = albedo * gi_sample * ao * 0.85;
 
-    let lit_color = direct + indirect + gi_term;
+    // Reflections (also half-res). Schlick Fresnel against view direction
+    // gives a grazing-angle weighting that fades reflections out when looking
+    // straight down at a surface and enhances them at glancing angles.
+    let r00 = textureLoad(reflect_in, gi_coord, 0).rgb;
+    let r10 = textureLoad(reflect_in, vec2<i32>(gi_coord_n.x, gi_coord.y), 0).rgb;
+    let r01 = textureLoad(reflect_in, vec2<i32>(gi_coord.x, gi_coord_n.y), 0).rgb;
+    let r11 = textureLoad(reflect_in, gi_coord_n, 0).rgb;
+    let refl_sample = (r00 + r10 + r01 + r11) * 0.25;
+    let view_dir = normalize(pos_depth.xyz);
+    let n_dot_v = max(dot(n, -view_dir), 0.0);
+    let f0 = 0.04;
+    let fresnel = f0 + (1.0 - f0) * pow(1.0 - n_dot_v, 5.0);
+    let refl_term = refl_sample * fresnel * 0.55;
+
+    let lit_color = direct + indirect + gi_term + refl_term;
 
     textureStore(hdr_out, coord, vec4<f32>(lit_color, 1.0));
 }

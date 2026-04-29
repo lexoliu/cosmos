@@ -116,6 +116,8 @@ struct GraphTextures {
     bloom_mip2_extent: (u32, u32),
     gi_view: wgpu::TextureView,
     gi_extent: (u32, u32),
+    reflect_view: wgpu::TextureView,
+    reflect_extent: (u32, u32),
     _pos_depth: wgpu::Texture,
     _normal_material: wgpu::Texture,
     _shadow_mask: wgpu::Texture,
@@ -127,6 +129,7 @@ struct GraphTextures {
     _bloom_up1: wgpu::Texture,
     _bloom_up0: wgpu::Texture,
     _gi: wgpu::Texture,
+    _reflect: wgpu::Texture,
 }
 
 impl GraphTextures {
@@ -208,6 +211,12 @@ impl GraphTextures {
             mip0_w,
             mip0_h,
         );
+        let (reflect_tex, reflect_view) = make(
+            "graph reflect",
+            wgpu::TextureFormat::Rgba16Float,
+            mip0_w,
+            mip0_h,
+        );
         Self {
             pos_depth_view,
             normal_material_view,
@@ -224,6 +233,8 @@ impl GraphTextures {
             bloom_mip2_extent: (mip2_w, mip2_h),
             gi_view,
             gi_extent: (mip0_w, mip0_h),
+            reflect_view,
+            reflect_extent: (mip0_w, mip0_h),
             _pos_depth: pos_depth,
             _normal_material: normal_material,
             _shadow_mask: shadow_mask,
@@ -235,6 +246,7 @@ impl GraphTextures {
             _bloom_up1: bloom_up1,
             _bloom_up0: bloom_up0,
             _gi: gi,
+            _reflect: reflect_tex,
         }
     }
 }
@@ -249,6 +261,8 @@ struct GraphPipelines {
     shade_layout: wgpu::BindGroupLayout,
     gi: wgpu::ComputePipeline,
     gi_layout: wgpu::BindGroupLayout,
+    reflect: wgpu::ComputePipeline,
+    reflect_layout: wgpu::BindGroupLayout,
     atmosphere: wgpu::ComputePipeline,
     atmosphere_layout: wgpu::BindGroupLayout,
     bloom_extract: wgpu::ComputePipeline,
@@ -295,6 +309,14 @@ impl GraphPipelines {
             include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../assets/shaders/gi.wgsl"
+            )),
+        );
+        let reflect_shader = make_shader(
+            device,
+            "reflect.wgsl",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/shaders/reflect.wgsl"
             )),
         );
         let atmosphere_shader = make_shader(
@@ -392,7 +414,8 @@ impl GraphPipelines {
                 texture_entry(3, wgpu::TextureSampleType::Uint),
                 texture_entry(4, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(5, wgpu::TextureSampleType::Float { filterable: false }),
-                storage_texture_entry(6, wgpu::TextureFormat::Rgba16Float),
+                texture_entry(6, wgpu::TextureSampleType::Float { filterable: false }),
+                storage_texture_entry(7, wgpu::TextureFormat::Rgba16Float),
             ],
         });
         let shade = make_pipeline(device, "graph shade", &shade_layout, &shade_shader);
@@ -408,6 +431,18 @@ impl GraphPipelines {
             ],
         });
         let gi = make_pipeline(device, "graph gi", &gi_layout, &gi_shader);
+
+        let reflect_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("graph reflect bgl"),
+            entries: &[
+                uniform_buffer_entry(0),
+                storage_buffer_entry(1, true),
+                texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(3, wgpu::TextureSampleType::Uint),
+                storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
+            ],
+        });
+        let reflect = make_pipeline(device, "graph reflect", &reflect_layout, &reflect_shader);
 
         let atmosphere_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph atmosphere bgl"),
@@ -513,6 +548,8 @@ impl GraphPipelines {
             shade_layout,
             gi,
             gi_layout,
+            reflect,
+            reflect_layout,
             atmosphere,
             atmosphere_layout,
             bloom_extract,
@@ -1167,7 +1204,45 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.reflect_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
                     resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_a_view),
+                },
+            ],
+        });
+        let reflect_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph reflect bg"),
+            layout: &self.graph_pipelines.reflect_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.overlay_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.scene_words.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.pos_depth_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.normal_material_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.reflect_view,
+                    ),
                 },
             ],
         });
@@ -1350,6 +1425,7 @@ impl ComputePresenter {
         let mip1 = self.graph_textures.bloom_mip1_extent;
         let mip2 = self.graph_textures.bloom_mip2_extent;
         let gi_extent = self.graph_textures.gi_extent;
+        let reflect_extent = self.graph_textures.reflect_extent;
         struct Step<'a> {
             label: &'static str,
             pipeline: &'a wgpu::ComputePipeline,
@@ -1358,7 +1434,7 @@ impl ComputePresenter {
         }
         let render_extent = (self.render_width, self.render_height);
         let single = (1, 1);
-        let steps: [Step<'_>; 11] = [
+        let steps: [Step<'_>; 12] = [
             Step {
                 label: "raymarch",
                 pipeline: &self.graph_pipelines.raymarch,
@@ -1376,6 +1452,12 @@ impl ComputePresenter {
                 pipeline: &self.graph_pipelines.gi,
                 bind_group: &gi_bg,
                 extent: gi_extent,
+            },
+            Step {
+                label: "reflect",
+                pipeline: &self.graph_pipelines.reflect,
+                bind_group: &reflect_bg,
+                extent: reflect_extent,
             },
             Step {
                 label: "shade",

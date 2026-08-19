@@ -118,6 +118,8 @@ struct GraphTextures {
     gi_extent: (u32, u32),
     reflect_view: wgpu::TextureView,
     reflect_extent: (u32, u32),
+    vol_view: wgpu::TextureView,
+    vol_extent: (u32, u32),
     _pos_depth: wgpu::Texture,
     _normal_material: wgpu::Texture,
     _shadow_mask: wgpu::Texture,
@@ -130,6 +132,7 @@ struct GraphTextures {
     _bloom_up0: wgpu::Texture,
     _gi: wgpu::Texture,
     _reflect: wgpu::Texture,
+    _vol: wgpu::Texture,
 }
 
 impl GraphTextures {
@@ -217,6 +220,12 @@ impl GraphTextures {
             mip0_w,
             mip0_h,
         );
+        let (vol, vol_view) = make(
+            "graph volumetric",
+            wgpu::TextureFormat::Rgba16Float,
+            mip0_w,
+            mip0_h,
+        );
         Self {
             pos_depth_view,
             normal_material_view,
@@ -235,6 +244,8 @@ impl GraphTextures {
             gi_extent: (mip0_w, mip0_h),
             reflect_view,
             reflect_extent: (mip0_w, mip0_h),
+            vol_view,
+            vol_extent: (mip0_w, mip0_h),
             _pos_depth: pos_depth,
             _normal_material: normal_material,
             _shadow_mask: shadow_mask,
@@ -247,6 +258,7 @@ impl GraphTextures {
             _bloom_up0: bloom_up0,
             _gi: gi,
             _reflect: reflect_tex,
+            _vol: vol,
         }
     }
 }
@@ -263,6 +275,8 @@ struct GraphPipelines {
     gi_layout: wgpu::BindGroupLayout,
     reflect: wgpu::ComputePipeline,
     reflect_layout: wgpu::BindGroupLayout,
+    volumetric: wgpu::ComputePipeline,
+    volumetric_layout: wgpu::BindGroupLayout,
     atmosphere: wgpu::ComputePipeline,
     atmosphere_layout: wgpu::BindGroupLayout,
     bloom_extract: wgpu::ComputePipeline,
@@ -317,6 +331,14 @@ impl GraphPipelines {
             include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../assets/shaders/reflect.wgsl"
+            )),
+        );
+        let volumetric_shader = make_shader(
+            device,
+            "volumetric.wgsl",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/shaders/volumetric.wgsl"
             )),
         );
         let atmosphere_shader = make_shader(
@@ -444,6 +466,22 @@ impl GraphPipelines {
         });
         let reflect = make_pipeline(device, "graph reflect", &reflect_layout, &reflect_shader);
 
+        let volumetric_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("graph volumetric bgl"),
+            entries: &[
+                uniform_buffer_entry(0),
+                storage_buffer_entry(1, true),
+                texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
+                storage_texture_entry(3, wgpu::TextureFormat::Rgba16Float),
+            ],
+        });
+        let volumetric = make_pipeline(
+            device,
+            "graph volumetric",
+            &volumetric_layout,
+            &volumetric_shader,
+        );
+
         let atmosphere_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph atmosphere bgl"),
             entries: &[
@@ -528,8 +566,9 @@ impl GraphPipelines {
                 uniform_buffer_entry(0),
                 texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
-                storage_buffer_entry(3, true),
-                storage_texture_entry(4, format_kind.render_texture_format()),
+                texture_entry(3, wgpu::TextureSampleType::Float { filterable: false }),
+                storage_buffer_entry(4, true),
+                storage_texture_entry(5, format_kind.render_texture_format()),
             ],
         });
         let composite = make_pipeline(
@@ -550,6 +589,8 @@ impl GraphPipelines {
             gi_layout,
             reflect,
             reflect_layout,
+            volumetric,
+            volumetric_layout,
             atmosphere,
             atmosphere_layout,
             bloom_extract,
@@ -1374,6 +1415,30 @@ impl ComputePresenter {
                 },
             ],
         });
+        let volumetric_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph volumetric bg"),
+            layout: &self.graph_pipelines.volumetric_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.overlay_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.scene_words.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.pos_depth_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.vol_view),
+                },
+            ],
+        });
         let exposure_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph exposure bg"),
             layout: &self.graph_pipelines.exposure_layout,
@@ -1412,10 +1477,14 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: self.exposure_state.as_entire_binding(),
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.vol_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
+                    resource: self.exposure_state.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
                     resource: wgpu::BindingResource::TextureView(&self.render_target_view),
                 },
             ],
@@ -1426,6 +1495,7 @@ impl ComputePresenter {
         let mip2 = self.graph_textures.bloom_mip2_extent;
         let gi_extent = self.graph_textures.gi_extent;
         let reflect_extent = self.graph_textures.reflect_extent;
+        let vol_extent = self.graph_textures.vol_extent;
         struct Step<'a> {
             label: &'static str,
             pipeline: &'a wgpu::ComputePipeline,
@@ -1434,7 +1504,7 @@ impl ComputePresenter {
         }
         let render_extent = (self.render_width, self.render_height);
         let single = (1, 1);
-        let steps: [Step<'_>; 12] = [
+        let steps: [Step<'_>; 13] = [
             Step {
                 label: "raymarch",
                 pipeline: &self.graph_pipelines.raymarch,
@@ -1470,6 +1540,12 @@ impl ComputePresenter {
                 pipeline: &self.graph_pipelines.atmosphere,
                 bind_group: &atmosphere_bg,
                 extent: render_extent,
+            },
+            Step {
+                label: "volumetric",
+                pipeline: &self.graph_pipelines.volumetric,
+                bind_group: &volumetric_bg,
+                extent: vol_extent,
             },
             Step {
                 label: "exposure",

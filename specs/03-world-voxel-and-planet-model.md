@@ -1,17 +1,35 @@
 # 03. World, Voxel, and Planet Model
 
+## Canonical scale and units
+
+Cosmos commits to one set of physical units everywhere — in storage, simulation, scripting, and the renderer's uniform buffers. There is no gameplay-vs-simulation unit split.
+
+| Quantity | Unit | Notes |
+|---|---|---|
+| Length | metre (m) | One voxel edge = **1 m** exactly. A 2-voxel-tall player is 2 m tall. |
+| Mass | kilogram (kg) | Material `density` is kg/m³. Voxel mass = `density × 1 m³`. |
+| Time | second (s) | Server tick = 50 ms (20 Hz). Client predicted tick = 16.67 ms (60 Hz). |
+| Temperature | kelvin (K) | See encoding below. |
+| Pressure | pascal (Pa) | See encoding below. |
+| Energy | joule (J) | All `latent_heat_*` and `specific_heat` use SI. |
+| Force | newton (N) | Thrusters, gravity, drag. |
+| Angle | radian (rad) | Internal. UI may display degrees; conversion happens at the boundary. |
+
+**Voxel scale is non-negotiable.** Every gameplay number, every physics formula, every shader uniform assumes 1 voxel = 1 m. A "27-voxel shelter" is therefore 27 m³ — a small but realistic survival cell. A "5000-voxel-radius starter planet" has a 5 km surface radius and a 314 km² surface area.
+
 ## Coordinate model
 
-The codebase defines three coordinate types in `core/src/coord.rs`:
+Three coordinate types in `core/src/coord.rs`:
 
-- `WorldPos { x: i64, y: i64, z: i64 }` — absolute world coordinate, sufficient for an astronomically large space
-- `ChunkCoord { x: i32, y: i32, z: i32 }` — chunk grid coordinate, derived from `WorldPos` by Euclidean division
-- `LocalPos { x: u8, y: u8, z: u8 }` — position within a chunk (0..31), derived from Euclidean remainder
+- `WorldPos { x: i64, y: i64, z: i64 }` — absolute world coordinate in voxels (= metres). i64 range is astronomically large.
+- `ChunkCoord { x: i32, y: i32, z: i32 }` — chunk grid coordinate, derived from `WorldPos` by Euclidean division.
+- `LocalPos { x: u8, y: u8, z: u8 }` — position within a chunk (0..32), derived from Euclidean remainder.
 
 Constants:
 
-- `CHUNK_SIZE: usize = 32`
-- `CHUNK_VOLUME: usize = 32 * 32 * 32 = 32768`
+- `CHUNK_SIZE: usize = 32` (voxels per chunk edge)
+- `CHUNK_VOLUME: usize = 32_768`
+- `CHUNK_EDGE_METRES: f32 = 32.0`
 
 ### Conversions
 
@@ -22,7 +40,7 @@ LocalPos::to_index() -> usize          // x + y * 32 + z * 1024
 LocalPos::from_index(usize) -> LocalPos
 ```
 
-Euclidean division/remainder is used (not truncating division) to handle negative coordinates correctly. This is a critical invariant — truncating division would misplace voxels across chunk boundaries at negative coordinates.
+Euclidean division/remainder is required (not truncating division) so negative coordinates land in the correct chunk. Truncating division would misplace voxels across chunk boundaries at negative coordinates — proptest enforces this invariant with random `i64` triples.
 
 ### Direction
 
@@ -30,145 +48,149 @@ Euclidean division/remainder is used (not truncating division) to handle negativ
 
 ## Voxel payload
 
-A voxel carries the following data (defined conceptually in `core/src/voxel.rs`):
+A voxel is a 10-byte struct optimised for cache density:
 
-| Field | Type | Purpose |
-|-------|------|---------|
-| `material` | `MaterialId` (`u16`) | Material identity, 0 = vacuum, up to 65536 kinds |
-| `fluid_type` | `u8` | Fluid species occupying this voxel |
-| `fluid_level` | `u8` | Fluid fill level (0-255) |
-| `temperature` | `u16` | Temperature in some encoded unit |
-| `pressure` | `u16` | Pressure in some encoded unit |
+| Field | Type | Encoding | Purpose |
+|---|---|---|---|
+| `material` | `MaterialId` (`u16`) | direct | Material identity. 0 = vacuum, up to 65 535 kinds. |
+| `fluid_type` | `MaterialId` (`u16`) | direct | Fluid species occupying this voxel (vacuum = no fluid). Same enumeration as `material` so any fluidisable material can flow. |
+| `fluid_level` | `u8` | direct | Fluid fill 0..=255 mapped linearly to 0..=1 m³. |
+| `temperature` | `u16` | `kelvin × 16` | Range 0–4095.9375 K, resolution 0.0625 K. Covers cryogenic (1 K) to stellar-flame (3000 K) regimes. |
+| `pressure` | `u16` | `pascal × 16` | Range 0–1 048 560 Pa (= 0–10.35 atm), resolution 16 Pa. Higher pressures (deep-sea trenches, gas-giant cores) saturate at the ceiling, which is treated as a sentinel by the fluid solver. |
 
-This is intentionally compact and generic enough to support thermal, fluid, atmospheric, and industrial systems without per-voxel extensibility overhead.
+The encodings are documented in `core/src/voxel.rs` as `pub const TEMPERATURE_SCALE: f32 = 16.0;` and `pub const PRESSURE_SCALE: f32 = 16.0;` and accessed only through `Voxel::temperature_kelvin()` / `Voxel::pressure_pascal()` accessors. Direct `u16` access outside `core` is forbidden.
 
 ## Material system
 
-The material model in `core/src/material.rs` expresses the following properties for each material:
+The material model in `core/src/material.rs` uses SI units throughout.
 
 ### Physical properties
 
-| Field | Type | Purpose |
-|-------|------|---------|
-| `density` | `f32` | kg/m³, used for mass computation, buoyancy, and fluid layering |
-| `phase_at_293k` | `Phase` | Solid / Liquid / Gas at room temperature |
-| `melting_point` | `f32` | Temperature at which solid→liquid transition occurs |
-| `boiling_point` | `f32` | Temperature at which liquid→gas transition occurs |
-| `ignition_point` | `Option<f32>` | Temperature at which combustion begins (None = non-flammable) |
+| Field | Type | Unit | Purpose |
+|---|---|---|---|
+| `density` | `f32` | kg/m³ | Mass per voxel = density × 1 m³. |
+| `phase_at_293k` | `Phase` | — | Solid / Liquid / Gas / Plasma at 293.15 K, 101 325 Pa. |
+| `melting_point` | `f32` | K | Solid↔liquid transition at 1 atm. |
+| `boiling_point` | `f32` | K | Liquid↔gas transition at 1 atm. Adjusted at runtime by Clausius-Clapeyron when local pressure deviates. |
+| `ignition_point` | `Option<f32>` | K | Combustion onset (None = non-flammable). |
+| `molar_mass` | `f32` | kg/mol | Required for ideal-gas calculations. |
 
 ### Thermal properties
 
-| Field | Type | Purpose |
-|-------|------|---------|
-| `thermal_conductivity` | `f32` | Heat transfer rate through the material |
-| `specific_heat` | `f32` | Energy required to raise temperature by 1K per unit mass |
-| `latent_heat_fusion` | `f32` | Energy absorbed/released during solid↔liquid transition |
-| `latent_heat_vaporization` | `f32` | Energy absorbed/released during liquid↔gas transition |
-| `viscosity` | `f32` | Fluid flow resistance, controls flow transfer rate |
+| Field | Type | Unit | Purpose |
+|---|---|---|---|
+| `thermal_conductivity` | `f32` | W/(m·K) | Conduction kernel coefficient. |
+| `specific_heat` | `f32` | J/(kg·K) | Energy required to raise 1 kg by 1 K. |
+| `latent_heat_fusion` | `f32` | J/kg | Solid↔liquid transition. |
+| `latent_heat_vaporisation` | `f32` | J/kg | Liquid↔gas transition. |
+| `viscosity` | `f32` | Pa·s | Dynamic viscosity for fluid flow rate. |
+| `emissivity` | `f32` | 0..1 | Stefan-Boltzmann radiation coefficient. |
 
 ### Mechanical properties
 
-| Field | Type | Purpose |
-|-------|------|---------|
-| `hardness` | `f32` | Resistance to tool-based breaking |
-| `tensile_strength` | `f32` | Resistance to being pulled apart (fracture threshold) |
-| `compressive_strength` | `f32` | Resistance to compression |
-| `slide_angle` | `f32` | Granular material slope threshold for sliding |
+| Field | Type | Unit | Purpose |
+|---|---|---|---|
+| `hardness` | `f32` | Mohs-equivalent | Tool-tier gating and break time. |
+| `tensile_strength` | `f32` | Pa | Fracture threshold under tension. |
+| `compressive_strength` | `f32` | Pa | Fracture threshold under compression. |
+| `slide_angle` | `f32` | rad | Granular slope threshold. |
 
 ### Acoustic properties
 
-| Field | Type | Purpose |
-|-------|------|---------|
-| `sound_absorption` | `[f32; 3]` | Low/mid/high frequency absorption coefficients |
-| `sound_speed` | `f32` | Speed of sound through this material |
+| Field | Type | Unit | Purpose |
+|---|---|---|---|
+| `sound_absorption` | `[f32; 3]` | 0..1 per band | Low/mid/high frequency absorption coefficients (Sabine-style). |
+| `sound_speed` | `f32` | m/s | Phase velocity through the bulk material. Air ≈ 343, water ≈ 1480, steel ≈ 5960. |
 
 ### Optical properties
 
-`OpticalProps` is a nested struct, also uploaded to GPU for shading:
+`OpticalProps` is a nested struct, also uploaded to GPU verbatim for shading.
 
 | Field | Type | Purpose |
-|-------|------|---------|
-| `albedo` | `[f32; 3]` | Base color (linear RGB) |
-| `roughness` | `f32` | Surface roughness for Cook-Torrance BRDF |
-| `metallic` | `f32` | Metallic vs dielectric (0.0-1.0) |
-| `emission` | `f32` | Emissive intensity (HDR, can exceed 1.0) |
-| `ior` | `f32` | Index of refraction (Fresnel computation) |
-| `opacity` | `f32` | Transparency (1.0 = fully opaque) |
-| `absorption` | `[f32; 3]` | Volumetric absorption per meter (used in SSS and water) |
-| `subsurface` | `f32` | Subsurface scattering intensity (0.0 = opaque, 1.0 = translucent). Used for ice, wax, leaves, thin stone |
-| `subsurface_color` | `[f32; 3]` | Subsurface scattering tint, defaults to albedo |
+|---|---|---|
+| `albedo` | `[f32; 3]` | Base diffuse colour (linear sRGB). |
+| `roughness` | `f32` | GGX α (perceptual roughness squared in shader). |
+| `metallic` | `f32` | 0 = dielectric, 1 = conductor. |
+| `emission` | `f32` | Emissive radiance multiplier (HDR; uncapped). |
+| `ior` | `f32` | Index of refraction (Fresnel). |
+| `opacity` | `f32` | 1 = fully opaque. |
+| `absorption` | `[f32; 3]` | Volumetric absorption per metre (water, ice, glass). |
+| `subsurface` | `f32` | Subsurface scattering intensity. |
+| `subsurface_color` | `[f32; 3]` | Tint of light that re-emerges. |
 
 `OpticalProps` derives `bytemuck::Pod` and `encase::ShaderType` for zero-copy GPU upload.
 
-### Behavioral tags
+### Behavioural tags
 
 | Field | Type | Purpose |
-|-------|------|---------|
-| `granular` | `bool` | Whether this material falls like sand |
-| `signal` | `SignalBehavior` | Role in signal network (wire, gate, sensor, actuator, timer, or none) |
-| `is_soil` | `bool` | Whether this material can host soil state overlay |
-| `is_farmland` | `bool` | Whether this material can host crop state overlay |
+|---|---|---|
+| `granular` | `bool` | Falls like sand. |
+| `signal` | `SignalBehavior` | Role in signal network. |
+| `is_soil` | `bool` | Can host soil overlay. |
+| `is_farmland` | `bool` | Can host crop overlay. |
 
-### MaterialRegistry
+### MaterialRegistry and fail-fast loading
 
-`MaterialRegistry` loads all material definitions from `assets/materials.toml` at startup. Materials are assigned contiguous `MaterialId` values, with vacuum always at ID 0. The registry provides `&self[MaterialId] -> &MaterialDef` for fast lookup.
+`MaterialRegistry` loads `assets/materials.toml` at startup. Vacuum is reserved at `MaterialId(0)`; air is `MaterialId(1)`. Any TOML reference to an undefined material or any out-of-range field value causes registry construction to panic with a typed `MaterialLoadError` (per `CLAUDE.md`'s fast-fail rule). There is no silent fallback.
 
-The materials TOML file contains approximately 30 materials with complete physical parameters.
+`assets/materials.toml` initially carries roughly 30 materials with complete physical parameters. `ash` is included as the canonical combustion product so that fire actually produces something tracked.
 
 ## Reactions
 
-The codebase includes a material reaction registry in `core/src/reaction.rs`:
+`core/src/reaction.rs`:
 
 ```
 Reaction {
     reactant_a: MaterialId,
     reactant_b: MaterialId,
-    min_temp: f32,
+    min_temp_k: f32,
     product_a: MaterialId,
     product_b: MaterialId,
-    heat_delta: f32,
+    enthalpy_per_voxel_j: f32,        // signed: positive = exothermic, negative = endothermic
 }
 ```
 
-`ReactionRegistry` loads from `assets/reactions.toml` and provides `find(a, b, temp) -> Option<&Reaction>`. The lookup is symmetric — `find(a, b, t)` and `find(b, a, t)` return the same result.
+`ReactionRegistry` loads from `assets/reactions.toml` and provides `find(a, b, temp_k) -> Option<&Reaction>`. Lookup is symmetric: `find(a, b, t)` and `find(b, a, t)` return the same result.
 
-Reaction logic is treated as part of the simulation stack, not as a crafting table. Two adjacent voxels at sufficient temperature undergo reactions through the simulation tick, not through player menu actions.
+Reaction logic is part of the simulation stack, not crafting. Two adjacent voxels at sufficient temperature undergo reactions through the simulation tick — never through a player menu.
+
+Loading is fail-fast: undefined material references are a panic.
 
 ## Chunk storage
 
 ### ChunkData
 
-The chunk representation in `voxel/src/chunk.rs` separates dense material data from sparse extension data:
+`voxel/src/chunk.rs` separates dense material data from sparse extension data:
 
 ```
 ChunkData {
     coord: ChunkCoord,
-    material: Box<[MaterialId; CHUNK_VOLUME]>,   // 64 KB (u16 × 32768), always allocated
+    material: Box<[MaterialId; CHUNK_VOLUME]>,   // 64 KB (u16 × 32 768), always allocated
     ext: Option<Box<ChunkExtData>>,              // allocated on first fluid/thermal activity
 }
 
 ChunkExtData {
-    fluid_type: [u8; CHUNK_VOLUME],     // 32 KB
-    fluid_level: [u8; CHUNK_VOLUME],    // 32 KB
-    temperature: [u16; CHUNK_VOLUME],   // 64 KB
-    pressure: [u16; CHUNK_VOLUME],      // 64 KB
+    fluid_type: [MaterialId; CHUNK_VOLUME],      // 64 KB (u16)
+    fluid_level: [u8; CHUNK_VOLUME],             // 32 KB
+    temperature: [u16; CHUNK_VOLUME],            // 64 KB (kelvin × 16)
+    pressure: [u16; CHUNK_VOLUME],               // 64 KB (pascal × 16)
 }
 ```
 
 Design rationale:
 
-- `material` uses `Box` to avoid stack overflow (64 KB is too large for the stack)
-- `ext` is `Option<Box<...>>` — a single heap allocation for all extension data, created only when a chunk first encounters fluid or thermal activity. Most chunks (uniform air, solid rock) never allocate extension data.
+- `material` uses `Box` to avoid stack overflow (64 KB exceeds stack limits)
+- `ext` is `Option<Box<...>>` — a single heap allocation for all extension data, created only when a chunk first encounters fluid or thermal activity. Most chunks (uniform stone, uniform vacuum) never allocate it.
 - `get(LocalPos) -> Voxel` / `set(LocalPos, Voxel)` with lazy `ext` allocation on write
 - `is_uniform() -> bool` for fast detection of chunks where all voxels share the same material (enables S64 compression to a single node)
 
 ### Chunk memory pool
 
-Chunk material arrays (`Box<[MaterialId; CHUNK_VOLUME]>`, 128 KB each) are allocated and dropped frequently as the player moves — view-distance edge chunks are created and discarded every few seconds. Routing every allocation through the system allocator adds measurable overhead under load.
+Chunk material arrays (`Box<[MaterialId; CHUNK_VOLUME]>`, 64 KB each) are allocated and dropped frequently as the player moves — view-distance edge chunks are created and discarded every few seconds. Routing every allocation through the system allocator adds measurable overhead under load.
 
-A dedicated chunk pool pre-allocates a fixed number of material arrays. When a chunk is unloaded, its backing array returns to the pool instead of being freed; when a new chunk is needed, the pool hands out a recycled array (zeroed on return) instead of calling the allocator. This is distinct from `bumpalo` (per-frame scratch memory) — chunk arrays are long-lived, cross-frame data.
+A dedicated pool pre-allocates a fixed number of material arrays. When a chunk is unloaded, its backing array returns to the pool instead of being freed; when a new chunk is needed, the pool hands out a recycled array (zeroed on return) instead of calling the allocator. This is distinct from `bumpalo` (per-frame scratch memory) — chunk arrays are long-lived, cross-frame data.
 
-Pool sizing: initial capacity = view-distance shell volume (e.g., 2,000 for 8-chunk radius), grows on demand, shrinks on sustained low usage.
+Pool sizing: initial capacity ≈ the volume of the active sphere at default view distance. For a default view radius of 8 chunks (= 256 m), that is `(4/3)·π·8³ ≈ 2 145` chunks rounded up to 2 200. Grows on demand, shrinks on sustained low usage.
 
 ## World indexing
 
@@ -185,6 +207,8 @@ Operations: `get_chunk`, `get_chunk_mut`, `get_or_create_chunk`, `get_voxel(Worl
 
 Setting a voxel automatically marks the containing chunk as dirty for S64 rebuild and GPU re-upload.
 
+`VoxelWorld` is owned by exactly one thread — the game thread. All other consumers (render, audio, script, network) read state through snapshots delivered over typed channels. There is no shared `RwLock`/`Mutex` over the world (see spec 07).
+
 ### Future storage evolution
 
 The current `FxHashMap` is acceptable for early development. The active direction pushes toward a more locality-aware storage model for server-scale execution:
@@ -194,63 +218,82 @@ The current `FxHashMap` is acceptable for early development. The active directio
 - separate index tables for O(1) lookup
 - NUMA-aware allocation for high-core-count servers
 
-This is treated as an optimization pass (Phase 11), not a blocking redesign.
+This is treated as an optimisation pass, not a blocking redesign.
 
 ## Planets
 
 ### Planet definition
 
-Planets are modeled as deterministic definitions in `planet/src/`:
-
 ```
 PlanetDef {
     name: String,
     center: WorldPos,
-    radius: i64,
+    radius_voxels: i64,                 // surface radius in voxels = metres
+    mass_kg: f64,                       // for gravity computation: g = G·M/r²
     seed: u64,
     surface_material: MaterialId,
     subsurface_material: MaterialId,
     core_material: MaterialId,
     has_atmosphere: bool,
-    atmosphere_height: i64,
-    sea_level: Option<i64>,
+    atmosphere_height_voxels: i64,      // metres above surface
+    surface_pressure_pa: f32,           // 1 atm = 101 325 Pa for Earth-like
+    surface_temperature_k: f32,         // average surface temperature
+    sea_level_voxels: Option<i64>,
     sea_material: MaterialId,
+    axial_tilt_rad: f32,
+    rotation_period_seconds: f32,
     noise_params: NoiseParams,
-    spawn_point: Option<WorldPos>,    // required for the starter planet
+    spawn_point: Option<WorldPos>,
+    biome_table: Vec<BiomeDef>,
+    cave_params: CaveParams,
+    satellites: Vec<SatelliteDef>,
 }
 ```
 
 `PlanetRegistry` loads definitions from `assets/planets.toml`.
 
-The world model is a **single shared voxel space**. A planet is not a special scene type — it is a region with particular density, terrain, atmosphere, ocean, and resource parameters. Traveling between planets means flying through the same coordinate space.
+The world model is a **single shared voxel space**. A planet is not a special scene type — it is a region with particular density, terrain, atmosphere, ocean, and resource parameters. Travelling between planets means flying through the same coordinate space.
+
+### Reference values for the starter planet
+
+| Parameter | Value | Note |
+|---|---|---|
+| Radius | 5 000 m (5 km) | Small enough that horizon is reachable in minutes; large enough that orbit feels meaningful. |
+| Surface gravity | 9.81 m/s² | Earth-like; mass derived as `g·r²/G`. |
+| Atmosphere height | 8 000 m | Scale height ≈ 1 200 m → atmosphere thins exponentially above the surface. |
+| Surface pressure | 101 325 Pa | 1 atm. |
+| Surface temperature | 288 K | 15 °C average. |
+| Day length | 1 200 s real time | 20 minutes; matches the day/night cycle (24 000 ticks × 50 ms). |
+
+Other planet types scale these parameters — desert worlds have higher surface temperature and lower pressure, frozen worlds cluster around 200 K, gas giants have enormous radius and pressure ceiling.
 
 ### Chunk generation
 
-`planet/src/generator.rs` provides `generate_chunk(planet: &PlanetDef, coord: ChunkCoord) -> ChunkData`:
+`planet/src/generator.rs` provides `generate_chunk(planet: &PlanetDef, coord: ChunkCoord) -> ChunkData`.
 
-For each voxel, the generator:
+For each voxel:
 
-1. Computes world coordinate → distance to planet center `d`
-2. Runs fastnoise-lite 3D domain-warped simplex noise → terrain height offset `h`
-3. Fills layers based on distance:
-   - `d < radius * 0.3 + h_core` → `core_material` (planetary core)
-   - `d < radius - 5 + h_sub` → `subsurface_material`
+1. Compute world coordinate → distance to planet centre `d` in metres.
+2. Run fastnoise-lite 3D domain-warped simplex noise → terrain height offset `h`.
+3. Fill layers based on distance:
+   - `d < 0.30 · radius + h_core` → `core_material`
+   - `d < radius − 5 + h_sub` → `subsurface_material`
    - `d < radius + h_surface` → `surface_material`
-   - `sea_level.is_some() && d < sea_level && d >= radius + h` → `sea_material` (liquid fill)
-   - `d < radius + atmosphere_height` → air (`MaterialId = 1`)
-   - else → vacuum (`MaterialId = 0`)
-4. Sets atmospheric pressure via exponential decay: `P0 * exp(-altitude / scale_height)`
-5. Sets temperature via altitude linear decrease + latitude modulation
+   - `sea_level.is_some() && d < sea_level && d ≥ radius + h` → `sea_material` (liquid fill, level 255)
+   - `d < radius + atmosphere_height` → air (`MaterialId(1)`)
+   - else → vacuum (`MaterialId(0)`)
+4. Set atmospheric pressure via barometric formula: `P = P0 · exp(-(d - radius) / scale_height)`.
+5. Set temperature via altitude lapse rate (≈ -6.5 K/km in the troposphere) plus latitude modulation (cos² of latitude).
 
-The function is pure and deterministic — same planet definition and chunk coordinate always produce the same chunk data.
+The function is pure and deterministic — same planet definition and chunk coordinate always produce the same chunk data. Any RNG inside generation must be seeded by `(planet.seed, chunk.x, chunk.y, chunk.z)` (see spec 04 on deterministic RNG).
 
 ### Lazy generation and caching
 
 `VoxelWorld` integrates with `PlanetRegistry`:
 
-- On `get_chunk()` cache miss: check if the coordinate falls within any planet's range → generate on demand and cache
-- Coordinates outside all planet ranges → `None` (vacuum)
-- Ray march shader treats missing chunks as vacuum — rays pass straight through
+- on `get_chunk()` cache miss: check whether the coordinate falls within any planet's bounding sphere → generate on demand and cache
+- coordinates outside all planet ranges → `None` (vacuum)
+- ray march shader treats missing chunks as vacuum — rays pass straight through
 
 ### Batch parallel generation
 
@@ -265,21 +308,21 @@ Each planet has a biome map generated from layered noise. Biome type determines 
 ```
 BiomeDef {
     name: String,
-    surface_material: MaterialId,       // top layer (grass, sand, snow, etc.)
-    subsurface_material: MaterialId,    // below surface (dirt, sandstone, permafrost)
-    vegetation_density: f32,            // 0.0-1.0
-    tree_species: Vec<String>,          // references to VegetationRegistry
-    creature_species: Vec<String>,      // references to CreatureRegistry
-    ore_weights: Vec<(MaterialId, f32)>, // ore type → relative probability
-    base_temperature: f32,              // surface temperature modifier (Kelvin)
-    precipitation: f32,                 // 0.0 (arid) to 1.0 (rain forest)
+    surface_material: MaterialId,
+    subsurface_material: MaterialId,
+    vegetation_density: f32,            // 0..1
+    tree_species: Vec<String>,
+    creature_species: Vec<String>,
+    ore_weights: Vec<(MaterialId, f32)>,
+    base_temperature_k: f32,
+    precipitation: f32,                 // 0 (arid) .. 1 (rain forest)
 }
 ```
 
 **Biome noise**: two independent 2D noise layers evaluated at the surface position:
 
-1. **Temperature noise**: `fastnoise_lite::Simplex`, large scale (period ~500 voxels), combined with latitude gradient (poles are colder)
-2. **Moisture noise**: `fastnoise_lite::Simplex`, medium scale (period ~300 voxels), combined with distance-to-ocean
+1. **Temperature noise** (`fastnoise_lite::Simplex`, scale ≈ 500 m), combined with latitude gradient
+2. **Moisture noise** (`fastnoise_lite::Simplex`, scale ≈ 300 m), combined with distance-to-ocean
 
 The (temperature, moisture) pair maps to a biome via a Whittaker-style classification grid:
 
@@ -292,89 +335,93 @@ The (temperature, moisture) pair maps to a biome via a Whittaker-style classific
 
 Each planet type overrides the biome table. A frozen planet has only cold/frozen rows. A desert planet has only hot/dry cells. The starter planet uses the full grid.
 
-`assets/biomes.toml` defines all biome types. `PlanetDef` gains a `biome_table: Vec<BiomeDef>` field.
+`assets/biomes.toml` defines all biome types.
 
 ### Cave generation
 
-Underground cave systems are generated using 3D worm noise:
+Underground cave systems are generated with 3D worm noise.
 
-**Algorithm**: `fastnoise_lite::Cellular` (Worley noise) in 3D with domain warping. Voxels where the noise value exceeds a threshold are carved to air, producing interconnected tunnel networks.
+**Algorithm**: `fastnoise_lite::Cellular` (Worley) in 3D with domain warping. Voxels where the noise value exceeds a threshold are carved to air, producing interconnected tunnel networks.
 
 **Parameters per planet**:
 
 ```
 CaveParams {
-    frequency: f32,                     // noise frequency (0.02 = sparse, 0.05 = dense)
-    threshold: f32,                     // carve threshold (higher = fewer caves)
-    warp_amplitude: f32,                // domain warp for organic shapes
-    min_depth: i64,                     // minimum depth below surface (no caves near surface)
-    max_depth: i64,                     // maximum depth
-    lake_chance: f32,                   // probability of underground water pool per cave chamber
-    crystal_chance: f32,                // probability of crystal/ore cluster per cave wall
+    frequency: f32,                     // 0.02 = sparse, 0.05 = dense
+    threshold: f32,                     // higher = fewer caves
+    warp_amplitude: f32,                // organic shapes
+    min_depth_m: i64,                   // no caves near surface
+    max_depth_m: i64,
+    lake_chance: f32,                   // probability of underground water pool per chamber
+    crystal_chance: f32,                // probability of crystal/ore cluster per wall
     mushroom_chance: f32,               // probability of bioluminescent fungi per floor
 }
 ```
 
 **Cave features** (post-carve decoration pass):
 
-- **Underground lakes**: detect cave floor regions below a local minimum → fill with water fluid
-- **Ore clusters**: cave wall voxels adjacent to air → probabilistic replacement with ore material (biome-weighted)
-- **Stalactites/stalagmites**: detect ceiling/floor positions → generate tapered columns of stone (small L-system, downward/upward)
-- **Bioluminescent fungi**: floor voxels in caves → probabilistic placement of mushroom material (emission > 0)
+- **Underground lakes**: detect cave-floor regions below a local minimum → fill with water fluid
+- **Ore clusters**: cave-wall voxels adjacent to air → seeded-RNG replacement with ore material (biome-weighted)
+- **Stalactites/stalagmites**: detect ceiling/floor positions → tapered stone columns (small L-system)
+- **Bioluminescent fungi**: floor voxels in caves → seeded-RNG placement of mushroom material (`emission > 0`)
 
-### Points of Interest (POI) generation
+All probabilistic placement uses RNG seeded by `(planet.seed, chunk.x, chunk.y, chunk.z, "cave_decor")` so that regenerating a chunk reproduces identical results.
+
+### Points of Interest (POI)
 
 POIs are generated during chunk generation as deterministic structures placed at seed-determined locations.
 
-**POI placement**: a separate coarse-grained noise layer (period ~2000 voxels) identifies POI candidate positions. Each candidate is assigned a POI type based on altitude, biome, and planet type.
+A coarse-grained noise layer (period ≈ 2 000 m) identifies POI candidate positions. Each candidate is assigned a POI type based on altitude, biome, and planet type.
 
 ```
 PoiDef {
     name: String,
     structure: PoiStructure,
     loot_table: Vec<(ItemId, u8, f32)>, // (item, max_count, probability)
-    creature_spawns: Vec<(String, u8)>, // (creature species, count) — guardian creatures
-    min_spacing: u32,                   // minimum distance between POIs of this type
+    creature_spawns: Vec<(String, u8)>, // (species, count) — guardians
+    min_spacing_m: u32,
 }
 
 PoiStructure {
-    Ruin { footprint: (u8, u8), height: u8, material: MaterialId, decay: f32 },
-    Cave { room_count: u8, corridor_width: u8 },
-    Wreck { template: String },         // ship wreck voxel template
+    Ruin { footprint_m: (u8, u8), height_m: u8, material: MaterialId, decay: f32 },
+    Cave { room_count: u8, corridor_width_m: u8 },
+    Wreck { template: String },         // ship-wreck voxel template
     Anomaly { effect: AnomalyEffect },
 }
 
 AnomalyEffect {
-    AntiGravity { radius: u8 },
-    Radiation { intensity: f32 },
-    TemperatureExtreme { temperature: f32 },
+    AntiGravity { radius_m: u8 },
+    Radiation { intensity_sv_per_h: f32 },
+    TemperatureExtreme { temperature_k: f32 },
 }
 ```
 
-**Surface ruins**: procedurally generated building footprints using BSP (binary space partition) room subdivision. Walls are stone/metal material with random decay (voxels probabilistically removed based on `decay` factor). Interiors contain loot containers (block entities) and guardian creatures.
+POI definitions live in `assets/pois.toml`.
 
-**Space debris**: abandoned ship wrecks in planetary orbits (generated as VoxelBody instances at orbit-height positions). Players can EVA into them, explore corridors, and salvage components.
+**Surface ruins**: BSP-subdivided footprints. Walls are stone or metal with seeded-RNG decay (voxels probabilistically removed based on `decay`). Interiors contain loot containers (block entities) and guardian creatures.
 
-**Anomaly zones**: special regions with modified physics parameters (anti-gravity: gravity = 0, radiation: high radiation_flux, temperature: extreme values). Contain rare minerals only found under these conditions.
+**Space debris**: abandoned ship wrecks in planetary orbits, generated as VoxelBody instances at orbit-height positions. Players can EVA into them, explore corridors, and salvage components.
 
-All POI generation is deterministic: `generate_poi(planet: &PlanetDef, region_coord: (i32, i32), seed: u64) -> Option<PoiInstance>`. Same seed + same coordinate = same POI every time.
+**Anomaly zones**: special regions with modified physics parameters (anti-gravity = 0 m/s², radiation = high `radiation_flux`, extreme temperature). Contain rare minerals only found under these conditions.
+
+All POI generation is deterministic: `generate_poi(planet, region_coord, seed) -> Option<PoiInstance>`. Same seed + same coordinate = same POI every time.
 
 ### Vegetation generation
 
 After terrain layer fill, the chunk generator places vegetation as voxel structures:
 
-1. Identify surface voxels (solid below, air above)
-2. Biome noise layer selects biome type per surface position
-3. Vegetation density noise determines tree/bush/grass probability
-4. Tree positions via Poisson disk sampling (enforces minimum spacing, seeded by chunk coordinate)
-5. For each tree position: select species from biome table → evaluate L-system grammar → voxelize → stamp into chunk
-6. Grass/flowers: probabilistic single-voxel placement on soil-type surface voxels
+1. Identify surface voxels (solid below, air above).
+2. Biome noise selects biome type per surface position.
+3. Vegetation density noise determines tree/bush/grass probability.
+4. Tree positions via Poisson disk sampling (seeded by `(planet.seed, chunk_coord, "trees")`, enforces minimum spacing).
+5. For each tree position: select species from biome table → evaluate L-system grammar → voxelise → stamp into chunk.
+6. Grass/flowers: probabilistic single-voxel placement on soil-type surface voxels.
 
-This is part of the pure deterministic `generate_chunk` function. Full vegetation system design is in spec 04b.
+This is part of the pure deterministic `generate_chunk` function. Trees produced this way are **mature**: no `ActiveChunks.vegetation` registration. Only player-planted saplings go through the growth simulation in spec 04b. The boundary is therefore: terrain generation produces fully-grown forests; player agriculture produces growing saplings.
 
 ## Camera-relative rendering
 
-World coordinates use `i64`, providing astronomical range. However, GPU shaders operate in `f32`, where precision degrades beyond ~2¹⁶ units from the origin (visible as vertex/surface jitter). The rendering system uses **camera-relative coordinates**: all positions are transformed to `(world_pos - camera_pos)` on the CPU before GPU upload, keeping shader-space values small and centered near zero. This applies to:
+World coordinates use `i64`, providing astronomical range. GPU shaders operate in `f32`, where precision degrades beyond ~2¹⁶ units from the origin (visible as vertex/surface jitter). The rendering system uses **camera-relative coordinates**: all positions are transformed to `(world_pos - camera_pos)` on the CPU before GPU upload, keeping shader-space values small and centred near zero. This applies to:
 
 - Ray march origin and chunk offsets in `raymarch.wgsl`
 - VoxelBody positions in physics rendering
@@ -388,8 +435,8 @@ The camera itself is always at the origin in shader space. This is a standard te
 Certain blocks (processing blocks, containers, machines, signs) carry state beyond the material/fluid/thermal voxel payload. This state is stored in **sparse per-chunk overlays** indexed by `LocalPos`, following the same pattern as the agriculture overlay:
 
 - `ChunkBlockEntities: FxHashMap<LocalPos, BlockEntity>`
-- `BlockEntity` is an enum: `Container(Inventory)`, `Processor(ScriptState)`, `Machine(MachineState)`, `Sign(String)`, etc.
-- Only chunks with block entities allocate the map — the vast majority of chunks have none
-- Block entity state is persisted alongside chunk data in `CHUNK_TABLE` (bitcode-serialized)
+- `BlockEntity` is an enum: `Container(Inventory)`, `Processor(ScriptState)`, `Machine(MachineState)`, `Sign(String)`, etc. The `Processor` and `Machine` variants are distinct because a processor runs a script while a machine runs a recipe; a processing block that also ran a recipe would compose two block entities at the same LocalPos via a small map of named slots.
+- Only chunks with block entities allocate the map — the vast majority of chunks have none.
+- Block entity state is persisted alongside chunk data in `CHUNK_TABLE` (bitcode-serialised).
 
 This avoids bloating the per-voxel struct while providing extensible per-block state for industrial, scripting, and decoration systems.

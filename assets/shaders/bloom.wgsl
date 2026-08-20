@@ -4,28 +4,7 @@
 // Soft knee threshold (Bungie's curve) so the transition into bloom is smooth
 // rather than a hard step.
 
-struct Params {
-    width: u32,
-    height: u32,
-    preset: u32,
-    frame_index: u32,
-    overlay_value: u32,
-    overlay_max: u32,
-    exposure: f32,
-    _pad0: f32,
-    camera_x: i32,
-    camera_y: i32,
-    camera_z: i32,
-    _pad1: u32,
-    camera_yaw: f32,
-    camera_pitch: f32,
-    camera_fov_degrees: f32,
-    _pad2: u32,
-    sun_dir_x: f32,
-    sun_dir_y: f32,
-    sun_dir_z: f32,
-    _pad3: u32,
-}
+//!include "common/types.wgsl"
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var hdr_in: texture_2d<f32>;

@@ -45,8 +45,8 @@ use cosmos_net::{
     ServerPacket, SessionId, Tick,
 };
 use cosmos_planet::{
-    GameWorld, PlanetDef, gather_event_for_material, insert_stack, place_voxel_for_player,
-    remove_voxel_for_player, starter_inventory,
+    GameWorld, PlanetDef, SpawnArea, gather_event_for_material, insert_stack,
+    place_voxel_for_player, remove_voxel_for_player, starter_inventory,
 };
 use cosmos_script::runtime::{
     ContainerItemSample, MechanicalSample, MechanicalSampleKind, OrbitContextSample, ThrusterSample,
@@ -364,6 +364,17 @@ pub struct ServerConfig {
 
 impl ServerConfig {
     pub const CURRENT_PROTOCOL: u32 = 1;
+
+    /// Chunks to prewarm around spawn. Horizontal reach follows the configured
+    /// view distance; vertical reach stays short because players stand on a
+    /// planet surface, not in the middle of a cube of terrain.
+    #[must_use]
+    pub fn spawn_area(&self) -> SpawnArea {
+        let horizontal = u8::try_from(self.prewarm_radius)
+            .expect("server view distance must be non-negative")
+            .min(SpawnArea::MAX_HORIZONTAL_RADIUS);
+        SpawnArea::new(horizontal, horizontal.min(SpawnArea::MAX_VERTICAL_RADIUS))
+    }
 
     pub fn new(prewarm_radius: i32) -> Self {
         Self {
@@ -1002,7 +1013,7 @@ impl Server {
             .expect("missing start planet definition")
             .clone();
         let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let script_validator = ScriptValidator::new().expect("create script validator");
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
         let storage = StorageDatabase::open(storage_path).expect("open server storage");
@@ -1078,7 +1089,7 @@ impl Server {
         );
         server
             .world
-            .prewarm_spawn_area(&server.active_planet, server.config.prewarm_radius);
+            .prewarm_spawn_area(&server.active_planet, server.config.spawn_area());
         server.restore_chunks();
         server.restore_placed_voxels();
         server.machine_blocks.clear();

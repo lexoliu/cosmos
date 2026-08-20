@@ -1,174 +1,53 @@
-// Half-res specular reflection. For every surface pixel, mirror-reflect the
-// view direction off the perturbed normal, fire one DDA, accumulate radiance
-// from the hit point or sky. shade.wgsl mixes the result in with a Fresnel
-// weight per material.
+// Specular reflections at half resolution.
+//
+// One mirror ray per half-res pixel, roughened by the material's roughness so a
+// rough surface gets a blurred reflection instead of a mirror-sharp one. shade
+// weights the result by Fresnel.
 
-struct Params {
-    width: u32,
-    height: u32,
-    preset: u32,
-    frame_index: u32,
-    overlay_value: u32,
-    overlay_max: u32,
-    exposure: f32,
-    _pad0: f32,
-    camera_x: i32,
-    camera_y: i32,
-    camera_z: i32,
-    _pad1: u32,
-    camera_yaw: f32,
-    camera_pitch: f32,
-    camera_fov_degrees: f32,
-    _pad2: u32,
-    sun_dir_x: f32,
-    sun_dir_y: f32,
-    sun_dir_z: f32,
-    _pad3: u32,
-}
+//!include "common/types.wgsl"
 
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> scene_words: array<u32>;
+//!include "common/scene.wgsl"
 @group(0) @binding(2) var pos_depth_in: texture_2d<f32>;
 @group(0) @binding(3) var normal_material_in: texture_2d<u32>;
 @group(0) @binding(4) var reflect_out: texture_storage_2d<rgba16float, write>;
 
+//!include "common/camera.wgsl"
+//!include "common/sky.wgsl"
+//!include "common/material.wgsl"
+
 const REFL_MAX_DISTANCE: f32 = 64.0;
-const REFL_MAX_STEPS: u32 = 64u;
 
-fn camera_origin() -> vec3<f32> {
-    return vec3<f32>(
-        f32(params.camera_x) + 0.5,
-        f32(params.camera_y) + 1.62,
-        f32(params.camera_z) + 0.5,
-    );
-}
-fn sun_dir() -> vec3<f32> {
-    return normalize(vec3<f32>(params.sun_dir_x, params.sun_dir_y, params.sun_dir_z));
-}
-fn decode_normal(encoded: vec3<u32>) -> vec3<f32> {
-    return vec3<f32>(
-        f32(i32(encoded.x) - 1),
-        f32(i32(encoded.y) - 1),
-        f32(i32(encoded.z) - 1),
-    );
-}
-fn scene_chunk_count() -> u32 { return scene_words[0]; }
-fn chunk_base(index: u32) -> u32 { return 1u + index * 5u; }
-fn payload_base() -> u32 { return 1u + scene_chunk_count() * 5u; }
-
-fn div_floor_32(value: i32) -> i32 {
-    let q = value / 32;
-    let r = value % 32;
-    if (r < 0) { return q - 1; }
-    return q;
-}
-fn mod_floor_32(value: i32) -> u32 {
-    return u32(value - div_floor_32(value) * 32);
+fn hash2u(p: vec2<u32>) -> vec2<f32> {
+    let h = p ^ (p.yx >> vec2<u32>(13u, 17u));
+    let s = h * vec2<u32>(0x9E3779B1u, 0x85EBCA77u);
+    return vec2<f32>(s & vec2<u32>(0x00FFFFFFu)) / 16777216.0;
 }
 
-fn chunk_payload(coord: vec3<i32>) -> vec2<u32> {
-    let chunk_count = scene_chunk_count();
-    for (var index = 0u; index < chunk_count; index += 1u) {
-        let base = chunk_base(index);
-        if (i32(scene_words[base + 0u]) == coord.x
-            && i32(scene_words[base + 1u]) == coord.y
-            && i32(scene_words[base + 2u]) == coord.z)
-        {
-            return vec2<u32>(scene_words[base + 3u], scene_words[base + 4u]);
-        }
+/// Perturb a mirror direction by roughness. Not a true GGX sample — a cheap
+/// cone jitter — but it keeps rough materials from showing mirror reflections,
+/// which was the most obvious artefact of ignoring roughness entirely.
+fn roughen(dir: vec3<f32>, normal: vec3<f32>, roughness: f32, seed: vec2<f32>) -> vec3<f32> {
+    if (roughness <= 0.05) {
+        return dir;
     }
-    return vec2<u32>(0u, 0u);
-}
-
-fn voxel_occupied(world: vec3<i32>) -> bool {
-    let chunk = vec3<i32>(div_floor_32(world.x), div_floor_32(world.y), div_floor_32(world.z));
-    let payload = chunk_payload(chunk);
-    let offset_words = payload.x;
-    let word_count = payload.y;
-    if (word_count == 0u) { return false; }
-    let local_x = mod_floor_32(world.x);
-    let local_y = mod_floor_32(world.y);
-    let local_z = mod_floor_32(world.z);
-    let voxel_index = local_x + local_y * 32u + local_z * 1024u;
-    let pair_index = offset_words + (voxel_index / 64u) * 2u;
-    let bit = voxel_index % 64u;
-    if (pair_index + 1u >= offset_words + word_count) { return false; }
-    let lo = scene_words[payload_base() + pair_index];
-    let hi = scene_words[payload_base() + pair_index + 1u];
-    if (bit < 32u) { return (lo & (1u << bit)) != 0u; }
-    return (hi & (1u << (bit - 32u))) != 0u;
-}
-
-struct Hit {
-    hit: bool,
-    pos: vec3<i32>,
-    normal: vec3<i32>,
-    distance: f32,
-}
-
-fn ray_step(c: f32) -> i32 {
-    if (c > 0.0001) { return 1; }
-    if (c < -0.0001) { return -1; }
-    return 0;
-}
-fn ray_delta(c: f32) -> f32 {
-    if (abs(c) < 0.0001) { return 1e20; }
-    return abs(1.0 / c);
-}
-fn initial_side(o: f32, v: i32, s: i32, d: f32) -> f32 {
-    if (s > 0) { return (f32(v) + 1.0 - o) * d; }
-    if (s < 0) { return (o - f32(v)) * d; }
-    return 1e20;
-}
-
-fn trace(origin: vec3<f32>, dir: vec3<f32>) -> Hit {
-    var voxel = vec3<i32>(floor(origin));
-    let step = vec3<i32>(ray_step(dir.x), ray_step(dir.y), ray_step(dir.z));
-    let delta = vec3<f32>(ray_delta(dir.x), ray_delta(dir.y), ray_delta(dir.z));
-    var side = vec3<f32>(
-        initial_side(origin.x, voxel.x, step.x, delta.x),
-        initial_side(origin.y, voxel.y, step.y, delta.y),
-        initial_side(origin.z, voxel.z, step.z, delta.z),
+    let helper = select(
+        vec3<f32>(0.0, 1.0, 0.0),
+        vec3<f32>(1.0, 0.0, 0.0),
+        abs(dir.y) > 0.95,
     );
-    var normal = vec3<i32>(0, 0, 0);
-    var distance = 0.0;
-    for (var i = 0u; i < REFL_MAX_STEPS; i += 1u) {
-        if (side.x <= side.y && side.x <= side.z) {
-            voxel.x += step.x; distance = side.x; side.x += delta.x;
-            normal = vec3<i32>(-step.x, 0, 0);
-        } else if (side.y <= side.z) {
-            voxel.y += step.y; distance = side.y; side.y += delta.y;
-            normal = vec3<i32>(0, -step.y, 0);
-        } else {
-            voxel.z += step.z; distance = side.z; side.z += delta.z;
-            normal = vec3<i32>(0, 0, -step.z);
-        }
-        if (distance > REFL_MAX_DISTANCE) { break; }
-        if (voxel_occupied(voxel)) {
-            return Hit(true, voxel, normal, distance);
-        }
+    let t = normalize(cross(helper, dir));
+    let b = cross(dir, t);
+    let phi = 6.28318530718 * seed.x;
+    // Squaring roughness keeps the low end tight, matching the usual
+    // perceptual-roughness convention.
+    let spread = roughness * roughness * 0.6 * sqrt(clamp(seed.y, 0.0, 1.0));
+    let jittered = normalize(dir + (t * cos(phi) + b * sin(phi)) * spread);
+    // Never bend the ray below the surface.
+    if (dot(jittered, normal) <= 0.0) {
+        return dir;
     }
-    return Hit(false, vec3<i32>(0), vec3<i32>(0), 0.0);
-}
-
-fn sky_radiance(view_dir: vec3<f32>) -> vec3<f32> {
-    let sun = sun_dir();
-    let height = clamp(view_dir.y * 0.5 + 0.5, 0.0, 1.0);
-    let horizon = vec3<f32>(0.85, 0.88, 0.92);
-    let zenith = vec3<f32>(0.42, 0.62, 0.95);
-    let cos_theta = clamp(dot(view_dir, sun), -1.0, 1.0);
-    var color = mix(horizon, zenith, smoothstep(0.05, 0.85, height));
-    color += vec3<f32>(0.0058, 0.0135, 0.0331)
-        * (3.0 / 50.27) * (1.0 + cos_theta * cos_theta) * 12.0;
-    let day_factor = clamp(sun.y * 1.5 + 0.15, 0.04, 1.0);
-    color = mix(vec3<f32>(0.012, 0.018, 0.04), color * day_factor, day_factor);
-    return max(color, vec3<f32>(0.0));
-}
-
-fn material_albedo(material: u32) -> vec3<f32> {
-    if (material == 1u) { return vec3<f32>(0.24, 0.46, 0.20); }
-    if (material == 2u) { return vec3<f32>(0.64, 0.54, 0.36); }
-    return vec3<f32>(0.40, 0.41, 0.44);
+    return jittered;
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -178,10 +57,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let full_coord = vec2<i32>(coord.x * 2 + 1, coord.y * 2 + 1);
     let in_size = textureDimensions(pos_depth_in);
     let max_xy = vec2<i32>(i32(in_size.x) - 1, i32(in_size.y) - 1);
-    let read = clamp(full_coord, vec2<i32>(0, 0), max_xy);
+    let read = clamp(vec2<i32>(coord.x * 2 + 1, coord.y * 2 + 1), vec2<i32>(0, 0), max_xy);
 
     let pos_depth = textureLoad(pos_depth_in, read, 0);
     if (pos_depth.w <= 0.0) {
@@ -189,25 +67,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let normal_material = textureLoad(normal_material_in, read, 0);
-    let normal = normalize(decode_normal(vec3<u32>(
-        normal_material.x,
-        normal_material.y,
-        normal_material.z,
-    )));
+    let normal = normalize(decode_normal(normal_material.xyz));
+    let surface_material = normal_material.w;
+
     let view = normalize(pos_depth.xyz);
-    let refl = reflect(view, normal);
+    let mirror = reflect(view, normal);
+    let seed = hash2u(vec2<u32>(gid.x ^ params.frame_index, gid.y ^ (params.frame_index << 3u)));
+    let refl = roughen(mirror, normal, material_roughness_of(surface_material), seed);
+
+    // Launch from the face rather than the voxel centre, otherwise the ray
+    // starts inside the surface it is reflecting off.
     let world = camera_origin() + pos_depth.xyz;
-    let origin = world + normal * 0.05;
-    let hit = trace(origin, refl);
+    let origin = world + normal * 0.5001;
+    let hit = trace_scene(origin, refl, REFL_MAX_DISTANCE);
+
     var contribution: vec3<f32>;
     if (hit.hit) {
-        var material: u32 = 3u;
-        if (hit.pos.y >= 64) { material = 1u; }
-        else if (hit.pos.y >= -8) { material = 2u; }
-        let day_factor = clamp(sun_dir().y * 1.5 + 0.15, 0.05, 1.0);
-        contribution = material_albedo(material) * (0.5 + 0.5 * day_factor);
+        // Reflected surfaces are approximated with their own albedo under
+        // ambient daylight; a full second shading pass is not affordable here.
+        let daylight = clamp(sun_dir().y * 1.5 + 0.15, 0.05, 1.0);
+        let emissive = material_albedo_of(hit.material) * material_emission_of(hit.material);
+        contribution = material_albedo_of(hit.material) * (0.5 + 0.5 * daylight) + emissive;
     } else {
-        contribution = sky_radiance(refl);
+        contribution = sky_radiance_indirect(refl);
     }
     textureStore(reflect_out, coord, vec4<f32>(contribution, 1.0));
 }

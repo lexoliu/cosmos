@@ -9,10 +9,16 @@ use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::creature::CreatureRegistry;
 use cosmos_core::poi::PoiRegistry;
 use cosmos_planet::VegetationRegistry;
-use cosmos_planet::{GameWorld, PlanetRegistry};
+use cosmos_planet::{GameWorld, PlanetRegistry, SpawnArea};
 use cosmos_render::{
-    ComputePresenter, DEFAULT_CAMERA_FOV_DEGREES, PresentedRgbFrame, RenderScale, S64Builder,
+    ChunkGpuManager, ChunkUpload, ComputePresenter, DEFAULT_CAMERA_FOV_DEGREES, PresentedRgbFrame,
+    RenderScale, S64Builder, SCENE_HEADER_WORDS, build_material_palette, pack_scene_words,
 };
+
+/// Frames rendered before capture so eye adaptation reaches steady state.
+/// The exposure pass moves 40% of the way to its target per frame when
+/// brightening and 6% when darkening, so darkening is what sets this count.
+const ADAPTATION_SETTLE_FRAMES: usize = 64;
 
 pub async fn render_present_shader_to_frame(
     width: u32,
@@ -53,29 +59,38 @@ pub async fn render_present_shader_to_frame(
         "/../assets/behavior_trees.toml"
     )))
     .expect("parse behavior_trees.toml");
+    let materials = cosmos_core::material::MaterialRegistry::from_toml_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/materials.toml"
+    )))
+    .expect("parse materials.toml");
     let active_planet = planets.get_by_name("start").expect("start planet").clone();
     let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-    world.prewarm_spawn_area(&active_planet, 1);
+    world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
     let camera_origin = active_planet.spawn_point.expect("start planet spawn point");
 
+    // The scene must be packed by the same code the client uses. This harness
+    // used to open-code a flat `[count, (x, y, z, offset, len).., payload]`
+    // array, which the shader stopped understanding when the layout became
+    // hash-indexed: it reads word 1 as the hash capacity, and word 1 here was
+    // the first chunk's X coordinate. Every ray missed, so the golden images
+    // that gate the whole renderer were pictures of an empty world.
     let mut builder = S64Builder::new();
-    let mut payload = Vec::new();
-    let chunks = world.voxels().iter_chunks().collect::<Vec<_>>();
-    let mut scene_words = Vec::with_capacity(1 + chunks.len() * 5 + chunks.len() * 1024);
-    scene_words.push(u32::try_from(chunks.len()).expect("chunk count overflowed u32"));
-    for (coord, chunk) in chunks {
-        let s64 = builder.build_for_chunk_material(&chunk.material);
-        scene_words.push(coord.x as u32);
-        scene_words.push(coord.y as u32);
-        scene_words.push(coord.z as u32);
-        scene_words.push(u32::try_from(payload.len()).expect("payload offset overflowed u32"));
-        scene_words.push(u32::try_from(s64.data.len() * 2).expect("payload length overflowed u32"));
-        for word in &s64.data {
-            payload.push(*word as u32);
-            payload.push((word >> 32) as u32);
-        }
-    }
-    scene_words.extend(payload);
+    let mut chunk_gpu = ChunkGpuManager::new();
+    chunk_gpu.apply_uploads(
+        world
+            .voxels()
+            .iter_chunks()
+            .map(|(coord, chunk)| ChunkUpload {
+                coord: *coord,
+                s64_data: builder.build_for_chunk_material(&chunk.material).data,
+            }),
+    );
+    let scene_words = pack_scene_words(&chunk_gpu);
+    anyhow::ensure!(
+        !chunk_gpu.is_empty() && scene_words.len() > SCENE_HEADER_WORDS,
+        "golden-image scene is empty; the render would not be measuring anything"
+    );
 
     let mut presenter = ComputePresenter::new(
         &gpu.device,
@@ -84,7 +99,7 @@ pub async fn render_present_shader_to_frame(
         height,
     );
     presenter.set_render_scale(&gpu.device, &gpu.queue, render_scale);
-    presenter.set_overlay_state(0, 0, 1);
+    presenter.set_frame_index(0);
     presenter.set_camera_origin(
         i32::try_from(camera_origin.x).expect("camera x overflowed i32"),
         i32::try_from(camera_origin.y).expect("camera y overflowed i32"),
@@ -93,7 +108,23 @@ pub async fn render_present_shader_to_frame(
     presenter.set_camera_angles(0.35, -0.18);
     presenter.set_camera_fov_degrees(camera_fov_degrees);
     presenter.upload_scene_words(&gpu.device, &gpu.queue, &scene_words);
+    // Without this every material shades with an all-zero palette entry, so the
+    // whole world is pure black and the only thing left in frame is
+    // atmospheric haze. Nothing uploaded it before, in the harness or the
+    // client.
+    presenter.upload_material_palette(
+        &gpu.device,
+        &gpu.queue,
+        &build_material_palette(&materials),
+    );
 
+    // Eye adaptation is temporal: the exposure buffer lerps toward the target
+    // by a fraction each frame. A single-frame capture is therefore a picture
+    // of a transient, and its brightness depends on how far one lerp happens to
+    // get — useless as a regression baseline. Settle first, then capture.
+    for _ in 0..ADAPTATION_SETTLE_FRAMES {
+        let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, preset.as_u32());
+    }
     Ok(presenter.render_to_rgb(&gpu.device, &gpu.queue, preset.as_u32()))
 }
 

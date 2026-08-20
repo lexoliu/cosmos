@@ -16,7 +16,9 @@ use cosmos_core::material::MaterialRegistry;
 use cosmos_core::poi::PoiRegistry;
 use cosmos_core::recipe::RecipeRegistry;
 use cosmos_industry::MachineRegistry;
-use cosmos_planet::{GameWorld, PlanetDef, PlanetRegistry, VegetationRegistry, generate_chunk};
+use cosmos_planet::{
+    GameWorld, PlanetDef, PlanetRegistry, SpawnArea, VegetationRegistry, generate_chunks_parallel,
+};
 
 use crate::game_mode::GameMode;
 use crate::i18n::{Language, Localizer};
@@ -87,6 +89,15 @@ impl RemoteLoadingState {
     }
 }
 
+/// Chunks generated per loading frame.
+///
+/// Generation runs across the rayon pool, so the batch has to be big enough to
+/// fill every core — advancing one chunk per frame left the pool idle and made
+/// a several-hundred-chunk spawn area take a quarter of a minute to load. A
+/// batch of this size is roughly one frame of work on a typical machine, which
+/// keeps the loading screen animating while still saturating the cores.
+const LOADING_CHUNKS_PER_FRAME: usize = 32;
+
 impl LoadingSession {
     #[must_use]
     pub fn new(
@@ -98,10 +109,10 @@ impl LoadingSession {
         behaviors: &BehaviorTreeRegistry,
         active_planet: PlanetDef,
         game_mode: GameMode,
-        radius_chunks: i32,
+        spawn_area: SpawnArea,
         resume: Option<ResumeSnapshot>,
     ) -> Self {
-        let remaining_chunks = GameWorld::spawn_area_chunk_coords(&active_planet, radius_chunks);
+        let remaining_chunks = GameWorld::spawn_area_chunk_coords(&active_planet, spawn_area);
         let total_steps = remaining_chunks.len();
         assert!(total_steps > 0, "spawn area chunk list must not be empty");
         Self {
@@ -126,20 +137,25 @@ impl LoadingSession {
         self.state.advance();
         let step_count = steps.min(self.remaining_chunks.len());
         let total = self.state.total_steps();
-        for _ in 0..step_count {
-            let coord = self
-                .remaining_chunks
-                .pop()
-                .expect("loading progress exceeded queued chunks");
-            let chunk = generate_chunk(
-                &self.active_planet,
-                self.world.biomes(),
-                self.world.vegetation(),
-                self.world.pois(),
-                coord,
-            );
+
+        // Coordinates are queued farthest-first, so popping off the end builds
+        // outwards from the player. The batch generates across the rayon pool:
+        // a chunk costs several milliseconds of noise sampling, and loading
+        // them one per frame on the main thread is what made "new game" crawl.
+        let batch = self
+            .remaining_chunks
+            .split_off(self.remaining_chunks.len() - step_count);
+        let generated = generate_chunks_parallel(
+            &self.active_planet,
+            self.world.biomes(),
+            self.world.vegetation(),
+            self.world.pois(),
+            batch,
+        );
+        for chunk in generated {
             self.world.insert_generated_chunk(chunk);
         }
+
         self.state
             .set_completed_steps(total - self.remaining_chunks.len());
     }
@@ -263,7 +279,7 @@ impl CosmosApp {
         match &mut self.screen {
             AppScreen::StartMenu(_) => 0,
             AppScreen::Loading(session) => {
-                session.advance(1);
+                session.advance(LOADING_CHUNKS_PER_FRAME);
                 if session.is_complete() {
                     let (mut world, active_planet, game_mode, resume) =
                         match std::mem::replace(&mut self.screen, AppScreen::Exiting) {
@@ -304,6 +320,21 @@ impl CosmosApp {
         }
     }
 
+    /// Start a new singleplayer world immediately, as if the player had
+    /// picked the mode and pressed New Game.
+    ///
+    /// Exists so the client can be launched straight into a world — for a
+    /// smoke test, a screenshot, or a developer skipping the menu — without
+    /// anything having to synthesise key events.
+    pub fn start_new_game(&mut self, mode: GameMode) {
+        let AppScreen::StartMenu(menu) = &mut self.screen else {
+            panic!("a new game can only be started from the start menu");
+        };
+        menu.select_mode(mode);
+        menu.select(StartMenuAction::NewGame);
+        self.activate_menu_selection();
+    }
+
     pub fn activate_menu_selection(&mut self) {
         let (selected, selected_mode) = match &self.screen {
             AppScreen::StartMenu(menu) => (menu.selected(), menu.selected_mode()),
@@ -341,7 +372,7 @@ impl CosmosApp {
                     &self.behaviors,
                     active_planet,
                     selected_mode,
-                    1,
+                    self.settings.render_distance.spawn_area(),
                     None,
                 ))
             }
@@ -382,7 +413,7 @@ impl CosmosApp {
                     &self.behaviors,
                     active_planet,
                     selected_mode,
-                    1,
+                    self.settings.render_distance.spawn_area(),
                     Some(snapshot),
                 ))
             }
@@ -873,7 +904,7 @@ mod tests {
     use crate::save;
     use crate::settings::AppSettings;
     use cosmos_compiled_assets as compiled_assets;
-    use cosmos_planet::GameWorld;
+    use cosmos_planet::{GameWorld, SpawnArea};
 
     fn test_app(save_dir: std::path::PathBuf) -> CosmosApp {
         let planets = compiled_assets::planets();
@@ -932,7 +963,7 @@ mod tests {
             app.creatures.clone(),
             app.behaviors.clone(),
         );
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         InGameSession::new(
             world,
             active_planet,

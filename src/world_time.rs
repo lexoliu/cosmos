@@ -63,7 +63,10 @@ mod tests {
         for tick in (0..DAY_LENGTH_TICKS).step_by(97) {
             let [x, y, z] = sun_direction(tick);
             let length = (x * x + y * y + z * z).sqrt();
-            assert!((length - 1.0).abs() < 1e-4, "tick {tick} gave length {length}");
+            assert!(
+                (length - 1.0).abs() < 1e-4,
+                "tick {tick} gave length {length}"
+            );
         }
     }
 }

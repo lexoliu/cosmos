@@ -108,7 +108,10 @@ mod tests {
     fn uploading_a_chunk_makes_its_words_readable() {
         let mut manager = ChunkGpuManager::new();
         manager.apply_uploads([upload(ORIGIN, &[1, 2, 3])]);
-        assert_eq!(manager.get(ORIGIN).expect("resident").s64_words(), &[1, 2, 3]);
+        assert_eq!(
+            manager.get(ORIGIN).expect("resident").s64_words(),
+            &[1, 2, 3]
+        );
         assert_eq!(manager.len(), 1);
     }
 

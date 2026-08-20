@@ -112,11 +112,7 @@ pub async fn render_present_shader_to_frame(
     // whole world is pure black and the only thing left in frame is
     // atmospheric haze. Nothing uploaded it before, in the harness or the
     // client.
-    presenter.upload_material_palette(
-        &gpu.device,
-        &gpu.queue,
-        &build_material_palette(&materials),
-    );
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &build_material_palette(&materials));
 
     // Eye adaptation is temporal: the exposure buffer lerps toward the target
     // by a fraction each frame. A single-frame capture is therefore a picture

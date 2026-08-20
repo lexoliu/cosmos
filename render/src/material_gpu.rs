@@ -148,6 +148,9 @@ mod tests {
         let palette = build_material_palette(&registry);
         let stone = usize::from(registry.id_of("stone").expect("stone exists"));
         let dirt = usize::from(registry.id_of("dirt").expect("dirt exists"));
-        assert_ne!(palette[stone].albedo_roughness, palette[dirt].albedo_roughness);
+        assert_ne!(
+            palette[stone].albedo_roughness,
+            palette[dirt].albedo_roughness
+        );
     }
 }

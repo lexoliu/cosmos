@@ -77,7 +77,6 @@ impl QualityPreset {
             Self::High | Self::Ultra => RenderScale(1.0),
         }
     }
-
 }
 
 /// Scales the internal render resolution to hold a frame-time budget.
@@ -203,7 +202,11 @@ mod tests {
         run(&mut controller, 100.0, 400);
         assert_eq!(controller.render_scale().get(), RenderScale::MIN);
         run(&mut controller, 2.0, 400);
-        assert_eq!(controller.render_scale().get(), 0.8, "ceiling not respected");
+        assert_eq!(
+            controller.render_scale().get(),
+            0.8,
+            "ceiling not respected"
+        );
     }
 
     /// A frame time inside the dead band must not move the resolution, or the

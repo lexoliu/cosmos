@@ -11,10 +11,8 @@
 
 use std::sync::Arc;
 
-use cosmos_core::behavior::BehaviorTreeRegistry;
 use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::ChunkCoord;
-use cosmos_core::creature::CreatureRegistry;
 use cosmos_core::poi::PoiRegistry;
 use cosmos_planet::{GameWorld, PlanetDef, SpawnArea, VegetationRegistry, generate_chunk};
 use cosmos_voxel::ChunkData;
@@ -56,6 +54,7 @@ impl GeneratorContext {
 }
 
 /// Streams chunks in and out around a moving centre.
+#[derive(Debug)]
 pub struct ChunkStreamer {
     context: Arc<GeneratorContext>,
     ready_tx: flume::Sender<ChunkData>,
@@ -71,17 +70,9 @@ pub struct ChunkStreamer {
     centre: Option<ChunkCoord>,
 }
 
-impl std::fmt::Debug for ChunkStreamer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ChunkStreamer")
-            .field("in_flight", &self.in_flight.len())
-            .field("pending", &self.pending.len())
-            .field("centre", &self.centre)
-            .finish()
-    }
-}
-
 impl ChunkStreamer {
+    /// A streamer for `planet`, keeping `area` loaded around whatever centre
+    /// it is updated with.
     #[must_use]
     pub fn new(
         planet: PlanetDef,
@@ -109,6 +100,8 @@ impl ChunkStreamer {
         }
     }
 
+    /// Change how far the world is kept loaded. Takes effect on the next
+    /// update.
     pub fn set_area(&mut self, area: SpawnArea) {
         if self.area == area {
             return;
@@ -117,11 +110,6 @@ impl ChunkStreamer {
         // Force the desired set to be recomputed against the new reach.
         self.centre = None;
         self.pending.clear();
-    }
-
-    #[must_use]
-    pub fn in_flight(&self) -> usize {
-        self.in_flight.len()
     }
 
     /// Insert whatever finished, then request and evict around `centre`.
@@ -208,7 +196,7 @@ impl ChunkStreamer {
         }
     }
 
-    fn evict(&mut self, world: &mut GameWorld, centre: ChunkCoord) -> bool {
+    fn evict(&self, world: &mut GameWorld, centre: ChunkCoord) -> bool {
         let horizontal = self.area.horizontal_radius() + EVICTION_MARGIN_CHUNKS;
         let vertical = self.area.vertical_radius() + EVICTION_MARGIN_CHUNKS;
         let stale = world

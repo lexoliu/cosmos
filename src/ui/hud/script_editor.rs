@@ -117,11 +117,7 @@ pub fn highlight_script_source(language: ScriptLanguage, source: &str) -> Layout
             continue;
         }
         let next = cursor + current.len_utf8();
-        append_script_span(
-            &mut job,
-            &source[cursor..next],
-            ScriptHighlightKind::Plain,
-        );
+        append_script_span(&mut job, &source[cursor..next], ScriptHighlightKind::Plain);
         cursor = next;
     }
     job
@@ -343,13 +339,12 @@ pub fn draw_script_editor(
                 let mut cache: HighlightCache = ui
                     .ctx()
                     .memory(|mem| mem.data.get_temp(cache_id).unwrap_or_default());
-                let mut layouter =
-                    |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
-                        let cached = cache.layout(selected_language, text.as_str());
-                        let mut job = (*cached).clone();
-                        job.wrap.max_width = wrap_width;
-                        ui.fonts_mut(|fonts| fonts.layout_job(job))
-                    };
+                let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+                    let cached = cache.layout(selected_language, text.as_str());
+                    let mut job = (*cached).clone();
+                    job.wrap.max_width = wrap_width;
+                    ui.fonts_mut(|fonts| fonts.layout_job(job))
+                };
                 ui.add(
                     egui::TextEdit::multiline(&mut active.editor_buffer)
                         .font(egui::TextStyle::Monospace)

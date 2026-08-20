@@ -1651,7 +1651,8 @@ impl Server {
             }
             MoveOutcome::Blocked(_) | MoveOutcome::Immobile => current_position,
         };
-        self.prediction.push_input(PredictedInput { tick, direction });
+        self.prediction
+            .push_input(PredictedInput { tick, direction });
         self.prediction.push_state(PredictedState {
             tick,
             player_pos: position,

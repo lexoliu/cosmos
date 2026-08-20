@@ -53,6 +53,7 @@ pub struct MoveIntent {
     pub forward: f32,
     /// Right/left across the camera's heading, in `[-1, 1]`.
     pub right: f32,
+    /// Whether the jump control is held.
     pub jump: bool,
     /// Camera heading in radians, matching `CameraState::yaw_radians`.
     pub yaw: f32,
@@ -141,17 +142,12 @@ impl PlayerBody {
         )
     }
 
-    #[must_use]
-    pub fn is_on_ground(self) -> bool {
-        self.on_ground
-    }
-
-    #[must_use]
-    pub fn velocity(self) -> Vec3 {
-        self.velocity
-    }
-
     /// Advance by `dt` seconds.
+    ///
+    /// # Panics
+    ///
+    /// If `dt` is negative or not finite. A bad timestep would move the body
+    /// an arbitrary distance, which is worth stopping at rather than absorbing.
     pub fn step(&mut self, world: &VoxelWorld, intent: MoveIntent, dt: f32) {
         assert!(dt >= 0.0 && dt.is_finite(), "timestep must be finite: {dt}");
         if dt == 0.0 {
@@ -222,7 +218,7 @@ impl PlayerBody {
         let mut clear = 0.0;
         let mut blocked = distance;
         for _ in 0..CONTACT_BISECTION_STEPS {
-            let candidate = 0.5 * (clear + blocked);
+            let candidate = f32::midpoint(clear, blocked);
             let (voxel, offset) = normalise(self.voxel, self.offset + axis * candidate);
             if intersects_solid(world, voxel, offset) {
                 blocked = candidate;
@@ -355,7 +351,7 @@ mod tests {
         for _ in 0..240 {
             body.step(&world, idle(0.0), 1.0 / 60.0);
         }
-        assert!(body.is_on_ground(), "body never landed");
+        assert!(body.on_ground, "body never landed");
         let (voxel, offset) = body.eye();
         assert_eq!(voxel.y, 0, "feet should rest in the voxel above the floor");
         assert!(
@@ -392,7 +388,7 @@ mod tests {
                 1.0 / 60.0,
             );
         }
-        let velocity = body.velocity();
+        let velocity = body.velocity;
         assert!(
             velocity.x > 0.5 && velocity.z < -0.5,
             "diagonal heading must produce motion on both axes, got {velocity:?}"
@@ -403,7 +399,7 @@ mod tests {
     fn a_wall_blocks_movement_without_stopping_the_other_axis() {
         let mut world = world_with_floor();
         // Wall along x = 2, spanning the body's full height.
-        for y in 0..HEIGHT.ceil() as i64 + 1 {
+        for y in 0..=HEIGHT.ceil() as i64 {
             for z in -24..24 {
                 solid_at(&mut world, 2, y, z);
             }
@@ -438,7 +434,7 @@ mod tests {
         for _ in 0..30 {
             body.step(&world, idle(0.0), 1.0 / 60.0);
         }
-        assert!(body.is_on_ground());
+        assert!(body.on_ground);
         body.step(
             &world,
             MoveIntent {
@@ -447,14 +443,14 @@ mod tests {
             },
             1.0 / 60.0,
         );
-        assert!(!body.is_on_ground(), "jump did not leave the ground");
+        assert!(!body.on_ground, "jump did not leave the ground");
         let mut peak = body.eye().0.y;
         for _ in 0..120 {
             body.step(&world, idle(0.0), 1.0 / 60.0);
             peak = peak.max(body.voxel().y);
         }
         assert!(peak >= 1, "jump did not clear a voxel, peak = {peak}");
-        assert!(body.is_on_ground(), "body never came back down");
+        assert!(body.on_ground, "body never came back down");
         assert_eq!(body.voxel().y, 0);
     }
 

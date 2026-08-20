@@ -32,4 +32,6 @@ pub use present::{
 pub use probe::{InteractionProbe, ProbeReadback};
 pub use quality::{DynamicResolutionController, QualityPreset, RenderScale};
 pub use s64::{S64, S64Builder};
-pub use scene::{NO_CHUNK, SCENE_HASH_SLOT_WORDS, SCENE_HEADER_WORDS, SceneSample, SceneView, pack_scene_words};
+pub use scene::{
+    NO_CHUNK, SCENE_HASH_SLOT_WORDS, SCENE_HEADER_WORDS, SceneSample, SceneView, pack_scene_words,
+};

@@ -151,7 +151,10 @@ pub fn pack_scene_words(chunk_gpu: &ChunkGpuManager) -> Vec<u32> {
 }
 
 fn insert_hash_slot(table: &mut [u32], capacity: usize, coord: ChunkCoord, offset: u32) {
-    debug_assert!(capacity.is_power_of_two(), "hash capacity must be a power of two");
+    debug_assert!(
+        capacity.is_power_of_two(),
+        "hash capacity must be a power of two"
+    );
     let mask = capacity - 1;
     let mut index = (chunk_hash(coord) as usize) & mask;
     for _ in 0..capacity {
@@ -301,9 +304,8 @@ impl<'a> SceneView<'a> {
         let voxel_index = (local[0] % LEAF_AXIS)
             + (local[1] % LEAF_AXIS) * LEAF_AXIS
             + (local[2] % LEAF_AXIS) * LEAF_AXIS * LEAF_AXIS;
-        let word = self.s64_word(
-            payload_start + (descriptor & 0xFFFF_FFFF) as u32 + (voxel_index / 4) as u32,
-        );
+        let word = self
+            .s64_word(payload_start + (descriptor & 0xFFFF_FFFF) as u32 + (voxel_index / 4) as u32);
         let shift = ((voxel_index % 4) * 16) as u32;
         let material = ((word >> shift) & 0xFFFF) as MaterialId;
         if material == 0 {
@@ -386,7 +388,10 @@ mod tests {
         let words = scene_from(&[]);
         let view = SceneView::new(&words);
         assert!(view.is_empty());
-        assert_eq!(view.chunk_payload_offset(ChunkCoord { x: 0, y: 0, z: 0 }), NO_CHUNK);
+        assert_eq!(
+            view.chunk_payload_offset(ChunkCoord { x: 0, y: 0, z: 0 }),
+            NO_CHUNK
+        );
         // An empty scene still yields a chunk-sized skip so a ray does not
         // crawl through it one voxel at a time.
         assert_eq!(view.sample([0, 0, 0]).skip, 32);
@@ -509,14 +514,22 @@ mod tests {
         }
         // A coordinate that was never inserted must miss.
         assert_eq!(
-            view.chunk_payload_offset(ChunkCoord { x: 99, y: 99, z: 99 }),
+            view.chunk_payload_offset(ChunkCoord {
+                x: 99,
+                y: 99,
+                z: 99
+            }),
             NO_CHUNK
         );
     }
 
     #[test]
     fn negative_coordinates_use_floor_division() {
-        let coord = ChunkCoord { x: -1, y: -1, z: -1 };
+        let coord = ChunkCoord {
+            x: -1,
+            y: -1,
+            z: -1,
+        };
         let words = scene_from(&[(coord, [3u16; CHUNK_VOLUME])]);
         let view = SceneView::new(&words);
 

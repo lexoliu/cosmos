@@ -12,24 +12,22 @@ use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 use crate::app::{AppScreen, CosmosApp};
 use crate::camera::{CameraMove, CameraState};
-use crate::player::{MoveIntent, PlayerBody};
-use crate::streaming::ChunkStreamer;
 use crate::game_mode::GameMode;
 use crate::i18n::Language;
 use crate::interaction::AchievementToastViewModel;
 use crate::loading::LoadingPhase;
 use crate::network_session::{RemoteEvent, RemoteSessionController};
+use crate::player::{MoveIntent, PlayerBody};
 use crate::render_bridge::RenderBridge;
 use crate::save;
 use crate::settings::{
     BindingAction, CharacterBinding, GamepadBindingAction, GamepadButtonBinding, PendingBinding,
 };
+use crate::streaming::ChunkStreamer;
 use crate::ui::fade::{TOAST_VISIBLE_DURATION, toast_alpha};
 use crate::ui::fonts::load_japanese_font;
 use crate::ui::{HudOverlayState, PauseMenuAction, VisibleToast, draw_screen_ui};
-use cosmos_render::{
-    DynamicResolutionController, GpuContext, RenderScale, build_material_palette,
-};
+use cosmos_render::{DynamicResolutionController, GpuContext, RenderScale, build_material_palette};
 
 struct ActiveToast {
     toast: AchievementToastViewModel,
@@ -55,7 +53,8 @@ fn fps_cap_interval(fps_cap: Option<u16>) -> Option<Duration> {
 
 /// Simulation rate, independent of how fast frames are drawn.
 const WORLD_TICK_RATE_HZ: u32 = 20;
-const WORLD_TICK_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / WORLD_TICK_RATE_HZ as u64);
+const WORLD_TICK_INTERVAL: Duration =
+    Duration::from_nanos(1_000_000_000 / WORLD_TICK_RATE_HZ as u64);
 /// Most simulation time one frame will ever try to make up. After a long stall
 /// — a breakpoint, a window drag, a slow chunk load — the backlog is dropped
 /// instead of running hundreds of ticks and stalling again.
@@ -400,15 +399,12 @@ impl ClientRuntime {
         }
         let direction = camera.direction(movement);
         let _ = session.move_player(direction);
-        self.render_bridge.sync_world(session.world_mut().voxels_mut());
+        self.render_bridge
+            .sync_world(session.world_mut().voxels_mut());
         camera.set_position(session.player_position());
     }
 
-    fn apply_pause_menu_action(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        action: PauseMenuAction,
-    ) {
+    fn apply_pause_menu_action(&mut self, event_loop: &ActiveEventLoop, action: PauseMenuAction) {
         match action {
             PauseMenuAction::None => {}
             PauseMenuAction::Resume => {
@@ -518,7 +514,8 @@ impl ClientRuntime {
                             CameraState::from_spawn(session.player_position()).direction(movement)
                         });
                     let _ = session.move_player(direction);
-                    self.render_bridge.sync_world(session.world_mut().voxels_mut());
+                    self.render_bridge
+                        .sync_world(session.world_mut().voxels_mut());
                 }
                 if let (Some(camera), AppScreen::InGame(session)) =
                     (&mut self.camera, &self.app.screen)
@@ -544,13 +541,15 @@ impl ClientRuntime {
             InputAction::BreakTarget => {
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     let _ = session.break_target();
-                    self.render_bridge.sync_world(session.world_mut().voxels_mut());
+                    self.render_bridge
+                        .sync_world(session.world_mut().voxels_mut());
                 }
             }
             InputAction::InteractTarget => {
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     let _ = session.interact_target();
-                    self.render_bridge.sync_world(session.world_mut().voxels_mut());
+                    self.render_bridge
+                        .sync_world(session.world_mut().voxels_mut());
                 }
             }
             InputAction::TogglePauseMenu => {
@@ -719,7 +718,8 @@ impl ClientRuntime {
             session.apply_server_packet(&routed.packet);
         }
         session.finalize_remote_frame();
-        self.render_bridge.sync_world(session.world_mut().voxels_mut());
+        self.render_bridge
+            .sync_world(session.world_mut().voxels_mut());
         let position = session.player_position();
         if let Some(camera) = &mut self.camera {
             camera.set_position(position);
@@ -752,12 +752,16 @@ impl ClientRuntime {
                 RemoteSessionController::spawn(self.app.local_identity.secret_bytes(), launch)
                     .unwrap_or_else(|error| panic!("spawn remote session controller: {error}"));
             self.remote_session = Some(remote_session);
-            self.app.set_remote_loading_phase(LoadingPhase::ConnectServer);
+            self.app
+                .set_remote_loading_phase(LoadingPhase::ConnectServer);
             self.update_window_title();
         }
 
         loop {
-            let event = self.remote_session.as_ref().and_then(RemoteSessionController::try_recv);
+            let event = self
+                .remote_session
+                .as_ref()
+                .and_then(RemoteSessionController::try_recv);
             let Some(event) = event else {
                 break;
             };
@@ -835,7 +839,8 @@ impl ClientRuntime {
             return;
         }
         if let AppScreen::InGame(session) = &mut self.app.screen {
-            self.render_bridge.sync_world(session.world_mut().voxels_mut());
+            self.render_bridge
+                .sync_world(session.world_mut().voxels_mut());
             self.camera = Some(CameraState::from_spawn(session.player_position()));
             self.scene_uploaded = true;
         }
@@ -1183,11 +1188,9 @@ impl ClientRuntime {
             self.player_body = None;
             return;
         }
-        let body = self
-            .player_body
-            .get_or_insert_with(|| {
-                PlayerBody::spawn_on_surface(session.world().voxels(), session.player_position())
-            });
+        let body = self.player_body.get_or_insert_with(|| {
+            PlayerBody::spawn_on_surface(session.world().voxels(), session.player_position())
+        });
 
         let yaw = self.camera.map_or(0.0, |camera| camera.yaw_radians);
         let intent = if inputs_locked || session.chat().is_open() {
@@ -1750,11 +1753,13 @@ impl ApplicationHandler for ClientRuntime {
                     match button {
                         MouseButton::Left => {
                             let _ = session.break_target();
-                            self.render_bridge.sync_world(session.world_mut().voxels_mut());
+                            self.render_bridge
+                                .sync_world(session.world_mut().voxels_mut());
                         }
                         MouseButton::Right => {
                             let _ = session.interact_target();
-                            self.render_bridge.sync_world(session.world_mut().voxels_mut());
+                            self.render_bridge
+                                .sync_world(session.world_mut().voxels_mut());
                         }
                         _ => {}
                     }

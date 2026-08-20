@@ -744,13 +744,16 @@ fn prompt_text(
     trigger: TargetActionTrigger,
     strings: &HudStrings,
 ) -> Option<String> {
-    prompts.iter().find(|prompt| prompt.trigger == trigger).map(|prompt| {
-        format!(
-            "{} {}",
-            prompt_trigger_label(prompt.trigger, strings),
-            prompt_kind_label(prompt.kind, strings)
-        )
-    })
+    prompts
+        .iter()
+        .find(|prompt| prompt.trigger == trigger)
+        .map(|prompt| {
+            format!(
+                "{} {}",
+                prompt_trigger_label(prompt.trigger, strings),
+                prompt_kind_label(prompt.kind, strings)
+            )
+        })
 }
 
 fn prompt_trigger_label(trigger: TargetActionTrigger, strings: &HudStrings) -> &str {
@@ -983,7 +986,10 @@ impl TargetDiagnosticsViewModel {
                 "{} {}%",
                 strings.machine_progress, machine.progress_percent
             ));
-            lines.push(format!("{} {}%", strings.machine_power, machine.power_percent));
+            lines.push(format!(
+                "{} {}%",
+                strings.machine_power, machine.power_percent
+            ));
             lines.push(format!(
                 "{} {}/{} mW",
                 strings.machine_power,
@@ -1035,7 +1041,10 @@ impl TargetDiagnosticsViewModel {
             }
             if let Some(capacity) = logistics.capacity {
                 let stored = logistics.stored_items.unwrap_or(0);
-                lines.push(format!("{} {}/{}", strings.probe_capacity, stored, capacity));
+                lines.push(format!(
+                    "{} {}/{}",
+                    strings.probe_capacity, stored, capacity
+                ));
             } else if let Some(stored) = logistics.stored_items {
                 lines.push(format!("{} {}", strings.probe_stored, stored));
             }

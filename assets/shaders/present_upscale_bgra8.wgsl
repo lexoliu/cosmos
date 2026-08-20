@@ -1,4 +1,6 @@
-struct Params {
+// Distinct from the graph-wide `Params`: this is the present-time upscale
+// block, mirroring `UpscaleParams` in `render/src/present.rs`.
+struct UpscaleParams {
     render_width: u32,
     render_height: u32,
     output_width: u32,
@@ -13,7 +15,7 @@ struct Params {
 var input_image: texture_2d<f32>;
 
 @group(0) @binding(1)
-var<uniform> params: Params;
+var<uniform> params: UpscaleParams;
 
 @group(0) @binding(2)
 var<storage, read_write> out_words: array<u32>;
@@ -51,7 +53,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let color = bilinear_color(gid.xy);
-    let packed = pack4x8unorm(color);
+    // The destination surface is Bgra8UnormSrgb, so byte 0 is blue. Packing the
+    // colour in RGBA order wrote red into the blue channel and vice versa —
+    // every frame the game has ever drawn had red and blue exchanged, which is
+    // why the sky came out brown instead of blue.
+    let packed = pack4x8unorm(vec4<f32>(color.b, color.g, color.r, color.a));
     let y_base_words = (gid.y * params.output_bytes_per_row) / 4u;
     out_words[y_base_words + gid.x] = packed;
 }

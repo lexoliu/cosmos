@@ -189,6 +189,18 @@ impl MaterialRegistry {
         })
     }
 
+    /// Number of material slots, i.e. one past the highest valid id.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.materials.len()
+    }
+
+    /// Always false for a parsed registry: id 0 (vacuum) is always present.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.materials.is_empty()
+    }
+
     #[must_use]
     pub fn get(&self, id: MaterialId) -> Option<&MaterialDef> {
         self.materials.get(usize::from(id))

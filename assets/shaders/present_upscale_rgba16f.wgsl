@@ -1,6 +1,8 @@
 enable f16;
 
-struct Params {
+// Distinct from the graph-wide `Params`: this is the present-time upscale
+// block, mirroring `UpscaleParams` in `render/src/present.rs`.
+struct UpscaleParams {
     render_width: u32,
     render_height: u32,
     output_width: u32,
@@ -15,7 +17,7 @@ struct Params {
 var input_image: texture_2d<f32>;
 
 @group(0) @binding(1)
-var<uniform> params: Params;
+var<uniform> params: UpscaleParams;
 
 @group(0) @binding(2)
 var<storage, read_write> out_words: array<u32>;

@@ -1497,7 +1497,7 @@ mod tests {
     use crate::game_mode::GameMode;
     use crate::i18n::{Language, Localizer};
     use crate::ingame::InGameSession;
-    use cosmos_planet::GameWorld;
+    use cosmos_planet::{GameWorld, SpawnArea};
 
     #[test]
     fn line_brush_follows_facing_direction() {
@@ -1729,7 +1729,7 @@ mod tests {
             .expect("missing start planet")
             .clone();
         let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         InGameSession::new(
             world,
             active_planet,

@@ -1,0 +1,62 @@
+// Shared material palette.
+//
+// `assets/materials.toml` gives every material a full optical description —
+// albedo, roughness, metallic, emission, index of refraction, opacity — and
+// this is how the shading passes see it. Before the palette existed the passes
+// guessed three colours from the hit altitude, which is why stone, iron and
+// ice all shaded identically.
+//
+// Packed as two vec4s (32 bytes, 16-byte aligned) to match `MaterialGpu` in
+// `render/src/material_gpu.rs`. Index 0 is the reserved empty material and is
+// always black.
+
+struct MaterialGpu {
+    // rgb = albedo, w = roughness
+    albedo_roughness: vec4<f32>,
+    // x = metallic, y = emission, z = opacity, w = index of refraction
+    metallic_emission_opacity_ior: vec4<f32>,
+}
+
+@group(0) @binding(15) var<storage, read> material_palette: array<MaterialGpu>;
+
+/// Palette entry for a material id, clamped to the uploaded range so an id the
+/// palette does not cover shades as empty rather than reading out of bounds.
+fn material_of(id: u32) -> MaterialGpu {
+    let count = arrayLength(&material_palette);
+    if (id >= count) {
+        return MaterialGpu(vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+    }
+    return material_palette[id];
+}
+
+fn material_albedo_of(id: u32) -> vec3<f32> {
+    return material_of(id).albedo_roughness.rgb;
+}
+
+fn material_roughness_of(id: u32) -> f32 {
+    return clamp(material_of(id).albedo_roughness.w, 0.03, 1.0);
+}
+
+fn material_metallic_of(id: u32) -> f32 {
+    return clamp(material_of(id).metallic_emission_opacity_ior.x, 0.0, 1.0);
+}
+
+fn material_emission_of(id: u32) -> f32 {
+    return max(material_of(id).metallic_emission_opacity_ior.y, 0.0);
+}
+
+fn material_opacity_of(id: u32) -> f32 {
+    return clamp(material_of(id).metallic_emission_opacity_ior.z, 0.0, 1.0);
+}
+
+fn material_ior_of(id: u32) -> f32 {
+    return max(material_of(id).metallic_emission_opacity_ior.w, 1.0);
+}
+
+/// Normal-incidence reflectance. Dielectrics derive F0 from the index of
+/// refraction; metals reflect their albedo instead.
+fn material_f0(id: u32) -> vec3<f32> {
+    let ior = material_ior_of(id);
+    let dielectric = pow((ior - 1.0) / (ior + 1.0), 2.0);
+    return mix(vec3<f32>(dielectric), material_albedo_of(id), material_metallic_of(id));
+}

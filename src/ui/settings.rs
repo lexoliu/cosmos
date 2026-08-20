@@ -4,7 +4,7 @@ use crate::app::{AppScreen, CosmosApp};
 use crate::i18n::{Language, Localizer, SettingsStrings};
 use crate::settings::{
     AppSettings, BindingAction, CrosshairStyle, GamepadBindingAction, GraphicsQuality,
-    PendingBinding, SettingsCategory,
+    PendingBinding, RenderDistance, SettingsCategory,
 };
 use crate::ui::visuals::{accent_color, menu_backdrop_frame};
 use cosmos_render::{MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, RenderScale};
@@ -252,6 +252,24 @@ fn draw_graphics(ui: &mut egui::Ui, strings: &SettingsStrings, draft: &mut AppSe
     {
         draft.render_scale = RenderScale::new(render_scale);
     }
+    ui.add_space(6.0);
+    ui.label(&strings.render_distance);
+    ui.horizontal(|ui| {
+        for distance in RenderDistance::all() {
+            ui.selectable_value(&mut draft.render_distance, distance, distance.label());
+        }
+    });
+    let spawn_area = draft.render_distance.spawn_area();
+    ui.small(format!(
+        "{}: {} · {}: {}",
+        strings.render_distance_chunks,
+        spawn_area.chunk_count(),
+        strings.render_distance_reach,
+        spawn_area.horizontal_reach_voxels(),
+    ));
+    ui.add_space(6.0);
+
+    ui.checkbox(&mut draft.dynamic_resolution, &strings.dynamic_resolution);
     ui.checkbox(&mut draft.vsync_enabled, &strings.vsync);
     let mut uncapped = draft.fps_cap.is_none();
     ui.checkbox(&mut uncapped, &strings.uncapped);

@@ -7,6 +7,7 @@ use cosmos_core::vegetation::VegetationSpeciesDef;
 use cosmos_core::voxel::Voxel;
 use cosmos_voxel::ChunkData;
 use fastnoise_lite::{FastNoiseLite, FractalType, NoiseType};
+use rayon::prelude::*;
 
 use crate::planet::{CaveParams, NoiseParams, PlanetDef, PlanetKind};
 use crate::poi::poi_instances_for_chunk;
@@ -25,6 +26,18 @@ pub fn generate_chunk(
     let terrain_noise = build_noise(planet.seed, planet.noise_params);
     let cave_noise = build_cave_noise(planet.seed.wrapping_add(17), planet.cave_params);
     let biome_sampler = BiomeSampler::new(planet);
+    let planet_biomes = PlanetBiomes::new(planet, biomes);
+
+    // Climate is a property of the column, not of each voxel in it, so it is
+    // computed once per (x, z) rather than 32 times over.
+    let columns: Vec<ColumnSample> = (0..CHUNK_SIZE * CHUNK_SIZE)
+        .map(|index| {
+            let x = u8::try_from(index % CHUNK_SIZE).expect("chunk size overflowed u8");
+            let z = u8::try_from(index / CHUNK_SIZE).expect("chunk size overflowed u8");
+            let world = coord.to_world_pos(LocalPos { x, y: 0, z });
+            biome_sampler.column(planet, &terrain_noise, world.x, world.z)
+        })
+        .collect();
 
     for index in 0..CHUNK_VOLUME {
         let local = LocalPos::from_index(index);
@@ -34,8 +47,9 @@ pub fn generate_chunk(
         let subsurface_radius = (surface_radius - 5.0).max(0.0);
         let core_radius = planet.radius as f64 * 0.3;
         let depth_below_surface = (surface_radius - distance).floor() as i64;
+        let column = columns[usize::from(local.z) * CHUNK_SIZE + usize::from(local.x)];
         let surface_sample =
-            biome_sampler.sample(planet, biomes, &terrain_noise, world, surface_radius);
+            biome_sampler.sample(planet, &planet_biomes, column, world, surface_radius);
         let carve_cave =
             should_carve_cave(planet.cave_params, &cave_noise, world, depth_below_surface);
         let material = if carve_cave {
@@ -133,16 +147,24 @@ fn build_biome_noise(seed: u64, frequency: f32) -> FastNoiseLite {
     noise
 }
 
-pub fn generate_chunks<'a>(
-    planet: &'a PlanetDef,
-    biomes: &'a BiomeRegistry,
-    vegetation: &'a VegetationRegistry,
-    pois: &'a PoiRegistry,
-    coords: impl IntoIterator<Item = ChunkCoord> + 'a,
-) -> impl Iterator<Item = ChunkData> + 'a {
+/// Generate a batch of chunks across the rayon pool.
+///
+/// Each chunk is a pure function of the planet, the registries and its own
+/// coordinate, so generation is embarrassingly parallel — and it is by far the
+/// most expensive thing between pressing "new game" and seeing terrain.
+/// Chunks come back in the order the coordinates were given, which keeps
+/// generation deterministic regardless of how the work was scheduled.
+pub fn generate_chunks_parallel(
+    planet: &PlanetDef,
+    biomes: &BiomeRegistry,
+    vegetation: &VegetationRegistry,
+    pois: &PoiRegistry,
+    coords: Vec<ChunkCoord>,
+) -> Vec<ChunkData> {
     coords
-        .into_iter()
-        .map(move |coord| generate_chunk(planet, biomes, vegetation, pois, coord))
+        .into_par_iter()
+        .map(|coord| generate_chunk(planet, biomes, vegetation, pois, coord))
+        .collect()
 }
 
 struct BiomeSampler {
@@ -167,51 +189,60 @@ impl BiomeSampler {
         }
     }
 
-    fn sample<'a>(
+    /// The part of a surface sample that depends only on the column.
+    ///
+    /// Three of the inputs below are functions of `(x, z)` alone — the terrain
+    /// height under the column, which is itself an fBm noise evaluation, and
+    /// the temperature and moisture fields. They used to be recomputed for all
+    /// 32 voxels of every column, which was most of what a chunk cost to
+    /// generate.
+    fn column(
         &self,
         planet: &PlanetDef,
-        biomes: &'a BiomeRegistry,
         terrain_noise: &FastNoiseLite,
-        world: WorldPos,
-        surface_radius: f64,
-    ) -> SurfaceSample<'a> {
-        let latitude =
-            ((world.y - planet.center.y).abs() as f32 / planet.radius as f32).clamp(0.0, 1.0);
-        let altitude = (distance_to_center(planet, world) - surface_radius) as f32;
-        let temperature_signal = (self
-            .temperature_noise
-            .get_noise_2d(world.x as f32, world.z as f32)
-            + 1.0)
-            * 0.5;
-        let planet_base = planet_temperature_bias(planet.planet_kind);
-        let target_temperature = planet_base + (temperature_signal - 0.5) * 32.0
-            - latitude * 42.0
-            - altitude.max(0.0) * 0.35;
+        world_x: i64,
+        world_z: i64,
+    ) -> ColumnSample {
+        let temperature_signal =
+            (self.temperature_noise.get_noise_2d(world_x as f32, world_z as f32) + 1.0) * 0.5;
 
-        let surface_y = surface_height_at(planet, terrain_noise, world.x, world.z)
+        let surface_y = surface_height_at(planet, terrain_noise, world_x, world_z)
             .unwrap_or(planet.center.y + planet.radius);
         let ocean_influence = if let Some(sea_level) = planet.sea_level {
             ((sea_level - surface_y + 24) as f32 / 48.0).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let moisture_signal = ((self
-            .moisture_noise
-            .get_noise_2d(world.x as f32, world.z as f32)
+        let moisture_signal = ((self.moisture_noise.get_noise_2d(world_x as f32, world_z as f32)
             + 1.0)
             * 0.5
             * 0.75
             + ocean_influence * 0.25)
             .clamp(0.0, 1.0);
 
-        let preferred = whittaker_biome_name(target_temperature, moisture_signal);
-        let biome = resolve_biome(
-            planet,
-            biomes,
-            preferred,
-            target_temperature,
+        ColumnSample {
+            temperature_signal,
             moisture_signal,
-        );
+        }
+    }
+
+    fn sample<'a>(
+        &self,
+        planet: &PlanetDef,
+        planet_biomes: &PlanetBiomes<'a>,
+        column: ColumnSample,
+        world: WorldPos,
+        surface_radius: f64,
+    ) -> SurfaceSample<'a> {
+        let latitude =
+            ((world.y - planet.center.y).abs() as f32 / planet.radius as f32).clamp(0.0, 1.0);
+        let altitude = (distance_to_center(planet, world) - surface_radius) as f32;
+        let planet_base = planet_temperature_bias(planet.planet_kind);
+        let target_temperature = planet_base + (column.temperature_signal - 0.5) * 32.0
+            - latitude * 42.0
+            - altitude.max(0.0) * 0.35;
+
+        let biome = planet_biomes.resolve(target_temperature, column.moisture_signal);
         let pressure = atmospheric_pressure(planet, altitude)
             .min(u16::MAX as f32)
             .round() as u16;
@@ -227,32 +258,68 @@ impl BiomeSampler {
     }
 }
 
-fn resolve_biome<'a>(
-    planet: &PlanetDef,
-    biomes: &'a BiomeRegistry,
-    preferred_name: &str,
-    target_temperature: f32,
-    target_moisture: f32,
-) -> &'a BiomeDef {
-    if planet.biome_table.iter().any(|name| name == preferred_name) {
-        return biomes
-            .get_by_name(preferred_name)
-            .unwrap_or_else(|| panic!("missing biome definition {preferred_name}"));
+/// Climate inputs shared by every voxel in a column.
+#[derive(Debug, Clone, Copy)]
+struct ColumnSample {
+    temperature_signal: f32,
+    moisture_signal: f32,
+}
+
+/// The planet's biome table, resolved once instead of once per voxel.
+///
+/// Choosing a biome used to mean a linear scan of the planet's biome names
+/// comparing strings, then `BiomeRegistry::get_by_name`, itself another linear
+/// scan with another string compare — for every one of a chunk's 32 768
+/// voxels. Both scans depend only on the planet, so they happen once here and
+/// the per-voxel path is an array index.
+struct PlanetBiomes<'a> {
+    entries: Vec<&'a BiomeDef>,
+    /// Entry index for each Whittaker class the planet actually lists.
+    by_class: [Option<usize>; WHITTAKER_CLASSES.len()],
+}
+
+impl<'a> PlanetBiomes<'a> {
+    fn new(planet: &PlanetDef, biomes: &'a BiomeRegistry) -> Self {
+        assert!(
+            !planet.biome_table.is_empty(),
+            "planet {} must define biome table entries",
+            planet.name
+        );
+        let entries = planet
+            .biome_table
+            .iter()
+            .map(|name| {
+                biomes
+                    .get_by_name(name)
+                    .unwrap_or_else(|| panic!("missing biome definition {name}"))
+            })
+            .collect::<Vec<_>>();
+        let by_class = std::array::from_fn(|class| {
+            planet
+                .biome_table
+                .iter()
+                .position(|name| name == WHITTAKER_CLASSES[class])
+        });
+        Self { entries, by_class }
     }
-    planet
-        .biome_table
-        .iter()
-        .map(|name| {
-            biomes
-                .get_by_name(name)
-                .unwrap_or_else(|| panic!("missing biome definition {name}"))
-        })
-        .min_by(|left, right| {
-            biome_distance(left, target_temperature, target_moisture)
-                .partial_cmp(&biome_distance(right, target_temperature, target_moisture))
-                .unwrap_or(Ordering::Equal)
-        })
-        .unwrap_or_else(|| panic!("planet {} must define biome table entries", planet.name))
+
+    /// The planet's biome for a climate: its Whittaker class when the planet
+    /// has one, otherwise the closest entry it does have.
+    fn resolve(&self, target_temperature: f32, target_moisture: f32) -> &'a BiomeDef {
+        let class = whittaker_class(target_temperature, target_moisture);
+        if let Some(index) = self.by_class[class] {
+            return self.entries[index];
+        }
+        self.entries
+            .iter()
+            .copied()
+            .min_by(|left, right| {
+                biome_distance(left, target_temperature, target_moisture)
+                    .partial_cmp(&biome_distance(right, target_temperature, target_moisture))
+                    .unwrap_or(Ordering::Equal)
+            })
+            .expect("biome table is non-empty")
+    }
 }
 
 fn biome_distance(biome: &BiomeDef, target_temperature: f32, target_moisture: f32) -> f32 {
@@ -260,7 +327,24 @@ fn biome_distance(biome: &BiomeDef, target_temperature: f32, target_moisture: f3
         + (biome.precipitation - target_moisture) * 60.0
 }
 
-fn whittaker_biome_name(target_temperature: f32, target_moisture: f32) -> &'static str {
+/// Whittaker classes, indexed by `whittaker_class`. Order is
+/// `thermal_band * 3 + moisture_band`.
+const WHITTAKER_CLASSES: [&str; 12] = [
+    "desert",
+    "savanna",
+    "tropical_forest",
+    "grassland",
+    "temperate_forest",
+    "swamp",
+    "tundra",
+    "boreal_forest",
+    "snow_forest",
+    "ice_desert",
+    "taiga",
+    "glacier",
+];
+
+fn whittaker_class(target_temperature: f32, target_moisture: f32) -> usize {
     let thermal_band = if target_temperature >= 305.0 {
         0
     } else if target_temperature >= 280.0 {
@@ -277,21 +361,7 @@ fn whittaker_biome_name(target_temperature: f32, target_moisture: f32) -> &'stat
     } else {
         2
     };
-    match (thermal_band, moisture_band) {
-        (0, 0) => "desert",
-        (0, 1) => "savanna",
-        (0, 2) => "tropical_forest",
-        (1, 0) => "grassland",
-        (1, 1) => "temperate_forest",
-        (1, 2) => "swamp",
-        (2, 0) => "tundra",
-        (2, 1) => "boreal_forest",
-        (2, 2) => "snow_forest",
-        (3, 0) => "ice_desert",
-        (3, 1) => "taiga",
-        (3, 2) => "glacier",
-        _ => unreachable!("invalid whittaker biome bands"),
-    }
+    thermal_band * 3 + moisture_band
 }
 
 fn planet_temperature_bias(kind: PlanetKind) -> f32 {
@@ -369,6 +439,7 @@ fn decorate_caves(
     biome_sampler: &BiomeSampler,
     coord: ChunkCoord,
 ) {
+    let planet_biomes = PlanetBiomes::new(planet, biomes);
     for index in 0..CHUNK_VOLUME {
         let local = LocalPos::from_index(index);
         let current = chunk.get(local);
@@ -385,8 +456,8 @@ fn decorate_caves(
         let is_wall = has_solid_neighbor(chunk, local);
         let sample = biome_sampler.sample(
             planet,
-            biomes,
-            terrain_noise,
+            &planet_biomes,
+            biome_sampler.column(planet, terrain_noise, world.x, world.z),
             world,
             surface_radius_at(planet, terrain_noise, world),
         );
@@ -471,6 +542,7 @@ fn stamp_surface_vegetation(
     biome_sampler: &BiomeSampler,
     coord: ChunkCoord,
 ) {
+    let planet_biomes = PlanetBiomes::new(planet, biomes);
     for x in 0..u8::try_from(CHUNK_SIZE).expect("chunk size overflowed u8") {
         for z in 0..u8::try_from(CHUNK_SIZE).expect("chunk size overflowed u8") {
             let Some(surface_local) = surface_local_in_column(chunk, x, z) else {
@@ -479,8 +551,8 @@ fn stamp_surface_vegetation(
             let world = coord.to_world_pos(surface_local);
             let sample = biome_sampler.sample(
                 planet,
-                biomes,
-                terrain_noise,
+                &planet_biomes,
+                biome_sampler.column(planet, terrain_noise, world.x, world.z),
                 world,
                 surface_radius_at(planet, terrain_noise, world),
             );
@@ -893,6 +965,7 @@ fn stamp_cave_shrine(
     corridor_width: u8,
 ) {
     let room_radius = i64::from(corridor_width.max(2)) + 2;
+    let planet_biomes = PlanetBiomes::new(planet, biomes);
     for room in 0..room_count {
         let offset_x = i64::from(room) * i64::from(corridor_width + 4) - i64::from(room_count) * 2;
         let center = WorldPos {
@@ -901,7 +974,7 @@ fn stamp_cave_shrine(
             z: origin.z,
         };
         carve_sphere(chunk, center, room_radius);
-        let sample_biome = resolve_biome(planet, biomes, "temperate_forest", 290.0, 0.6);
+        let sample_biome = planet_biomes.resolve(290.0, 0.6);
         if let Some(local) = world_to_local(chunk.coord(), center) {
             let mut voxel = chunk.get(local);
             voxel.material =
@@ -1137,7 +1210,7 @@ mod tests {
     use cosmos_core::poi::PoiRegistry;
 
     use crate::{
-        PlanetRegistry, VegetationRegistry, generate_chunk, generate_chunks, poi::generate_poi,
+        PlanetRegistry, VegetationRegistry, generate_chunk, generate_chunks_parallel, poi::generate_poi,
     };
 
     fn biomes() -> BiomeRegistry {
@@ -1195,7 +1268,7 @@ mod tests {
             ChunkCoord { x: 0, y: 8, z: 0 },
         ];
         let generated =
-            generate_chunks(planet, &biomes(), &vegetation(), &pois(), coords).collect::<Vec<_>>();
+            generate_chunks_parallel(planet, &biomes(), &vegetation(), &pois(), coords);
         assert_eq!(generated.len(), 3);
     }
 

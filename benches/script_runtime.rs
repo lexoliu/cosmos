@@ -5,7 +5,7 @@ use cosmos_core::coord::WorldPos;
 use cosmos_core::direction::Direction;
 use cosmos_core::script::ScriptLanguage;
 use cosmos_core::voxel::Voxel;
-use cosmos_planet::GameWorld;
+use cosmos_planet::{GameWorld, SpawnArea};
 use criterion::{Criterion, criterion_group, criterion_main};
 
 const PYTHON_BENCH_SCRIPT: &str = include_str!("../assets/scripts/benchmark_processor.py");
@@ -20,7 +20,7 @@ fn benchmark_session() -> InGameSession {
     let behaviors = compiled_assets::behaviors();
     let active_planet = planets.get_by_name("start").expect("start planet").clone();
     let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-    world.prewarm_spawn_area(&active_planet, 1);
+    world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
     InGameSession::new(
         world,
         active_planet,

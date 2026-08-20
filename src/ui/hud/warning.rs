@@ -1,3 +1,4 @@
+use crate::ui::visuals::translucent;
 use egui::{Align2, Color32, RichText};
 
 use crate::interaction::{WarningOverlayKind, WarningOverlayViewModel};
@@ -75,10 +76,10 @@ fn warning_overlay_pulse(frame_index: u32) -> f32 {
 
 fn warning_overlay_color(kind: WarningOverlayKind, alpha: u8) -> Color32 {
     match kind {
-        WarningOverlayKind::LowHealth => Color32::from_rgba_premultiplied(255, 64, 64, alpha),
-        WarningOverlayKind::Freezing => Color32::from_rgba_premultiplied(90, 170, 255, alpha),
-        WarningOverlayKind::Overheating => Color32::from_rgba_premultiplied(255, 150, 64, alpha),
-        WarningOverlayKind::LowOxygen => Color32::from_rgba_premultiplied(16, 20, 28, alpha),
-        WarningOverlayKind::Radiation => Color32::from_rgba_premultiplied(110, 255, 120, alpha),
+        WarningOverlayKind::LowHealth => translucent(255, 64, 64, alpha),
+        WarningOverlayKind::Freezing => translucent(90, 170, 255, alpha),
+        WarningOverlayKind::Overheating => translucent(255, 150, 64, alpha),
+        WarningOverlayKind::LowOxygen => translucent(16, 20, 28, alpha),
+        WarningOverlayKind::Radiation => translucent(110, 255, 120, alpha),
     }
 }

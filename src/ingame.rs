@@ -7755,7 +7755,21 @@ mod tests {
             recipes(),
             achievements(),
         );
-        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        // Site the processor next to the creature it is going to shoot.
+        //
+        // This used to sit two voxels above the player and assume the seeded
+        // fauna happened to land within weapon range of it — which held only
+        // while the surface under the spawn point happened to be within a
+        // couple of metres of the spawn altitude. Rescaling the planet moved
+        // the noise input and the assumption stopped holding. The subject here
+        // is a script firing a weapon, not where fauna spawn.
+        let (target_id, target_pos) = session
+            .creatures
+            .iter()
+            .map(|(id, creature)| (*id, creature.actor.pose.position))
+            .min_by_key(|(id, _)| *id)
+            .expect("bootstrapped creature");
+        let processor_pos = offset(target_pos, 2, 1, 0);
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
@@ -7765,21 +7779,15 @@ mod tests {
                 ..cosmos_core::voxel::Voxel::VACUUM
             },
         );
-        let (target_id, distance_sq) = session
-            .creatures
-            .iter()
-            .map(|(id, creature)| {
-                let pos = creature.actor.pose.position;
-                let dx = pos.x - processor_pos.x;
-                let dy = pos.y - processor_pos.y;
-                let dz = pos.z - processor_pos.z;
-                (*id, dx * dx + dy * dy + dz * dz)
-            })
-            .min_by_key(|(id, distance_sq)| (*distance_sq, *id))
-            .expect("bootstrapped creature");
+        let distance_sq = {
+            let dx = target_pos.x - processor_pos.x;
+            let dy = target_pos.y - processor_pos.y;
+            let dz = target_pos.z - processor_pos.z;
+            dx * dx + dy * dy + dz * dz
+        };
         assert!(
             distance_sq <= i64::from(SCRIPT_ACTION_RANGE) * i64::from(SCRIPT_ACTION_RANGE),
-            "nearest creature must be in script action range"
+            "the processor must be sited within weapon range of its target"
         );
 
         assert!(session.open_processor_editor(processor_pos));

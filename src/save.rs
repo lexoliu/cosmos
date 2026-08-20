@@ -716,7 +716,7 @@ mod tests {
     use cosmos_compiled_assets as compiled_assets;
     use cosmos_core::coord::LocalPos;
     use cosmos_core::direction::Direction;
-    use cosmos_planet::GameWorld;
+    use cosmos_planet::{GameWorld, SpawnArea};
 
     #[test]
     fn singleplayer_save_round_trips_world_player_chat_and_creatures() {
@@ -745,7 +745,7 @@ mod tests {
             creatures.clone(),
             behaviors.clone(),
         );
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -792,7 +792,7 @@ mod tests {
 
         let mut restored_world =
             GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-        restored_world.prewarm_spawn_area(&active_planet, 1);
+        restored_world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         snapshot
             .restore_world(&mut restored_world)
             .expect("restore world");
@@ -843,7 +843,7 @@ mod tests {
             creatures.clone(),
             behaviors.clone(),
         );
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -894,7 +894,7 @@ mod tests {
 
         let mut restored_world =
             GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-        restored_world.prewarm_spawn_area(&active_planet, 1);
+        restored_world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         snapshot
             .restore_world(&mut restored_world)
             .expect("restore world");
@@ -953,7 +953,7 @@ mod tests {
             creatures.clone(),
             behaviors.clone(),
         );
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -1029,7 +1029,7 @@ mod tests {
 
         let mut restored_world =
             GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-        restored_world.prewarm_spawn_area(&active_planet, 1);
+        restored_world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         snapshot
             .restore_world(&mut restored_world)
             .expect("restore world");
@@ -1092,7 +1092,7 @@ mod tests {
             creatures.clone(),
             behaviors.clone(),
         );
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -1152,7 +1152,7 @@ mod tests {
 
         let mut restored_world =
             GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-        restored_world.prewarm_spawn_area(&active_planet, 1);
+        restored_world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         snapshot
             .restore_world(&mut restored_world)
             .expect("restore world");
@@ -1198,7 +1198,7 @@ mod tests {
             creatures.clone(),
             behaviors.clone(),
         );
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -1288,7 +1288,7 @@ mod tests {
 
         let mut restored_world =
             GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-        restored_world.prewarm_spawn_area(&active_planet, 1);
+        restored_world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         snapshot
             .restore_world(&mut restored_world)
             .expect("restore world");
@@ -1351,7 +1351,7 @@ mod tests {
             creatures.clone(),
             behaviors.clone(),
         );
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -1437,7 +1437,7 @@ mod tests {
 
         let mut restored_world =
             GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-        restored_world.prewarm_spawn_area(&active_planet, 1);
+        restored_world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         snapshot
             .restore_world(&mut restored_world)
             .expect("restore world");

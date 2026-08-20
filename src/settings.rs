@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use cosmos_planet::SpawnArea;
 use cosmos_render::{
     DEFAULT_CAMERA_FOV_DEGREES, MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, QualityPreset,
     RenderScale,
@@ -387,11 +388,67 @@ impl InputBindings {
     }
 }
 
+
+/// How far the world is generated around the player, in chunks.
+///
+/// The client used to hardcode a radius of one chunk: a 3x3x3 box, 96 voxels
+/// on a side, which put the edge of the world roughly 48 voxels from the
+/// player's face in every direction. Terrain simply stopped there, which is the
+/// single biggest reason the scene reads as empty rather than as a world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RenderDistance {
+    Near,
+    Medium,
+    Far,
+}
+
+impl RenderDistance {
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [Self::Near, Self::Medium, Self::Far]
+    }
+
+    /// Vertical reach stays short at every setting: the player is on a planet
+    /// surface, so chunks far above and below are sky and bedrock.
+    #[must_use]
+    pub const fn spawn_area(self) -> SpawnArea {
+        match self {
+            Self::Near => SpawnArea::new(4, 2),
+            Self::Medium => SpawnArea::new(6, 2),
+            Self::Far => SpawnArea::new(8, 2),
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Near => "Near",
+            Self::Medium => "Medium",
+            Self::Far => "Far",
+        }
+    }
+}
+
+impl Default for RenderDistance {
+    fn default() -> Self {
+        Self::Medium
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub language: Language,
     pub graphics_quality: GraphicsQuality,
     pub render_scale: RenderScale,
+    #[serde(default)]
+    pub render_distance: RenderDistance,
+    /// Let the renderer trade internal resolution for frame rate.
+    #[serde(default = "default_true")]
+    pub dynamic_resolution: bool,
     pub vsync_enabled: bool,
     pub fps_cap: Option<u16>,
     pub audio: AudioLevels,
@@ -408,6 +465,8 @@ impl Default for AppSettings {
             language: Language::English,
             graphics_quality: GraphicsQuality::default(),
             render_scale: QualityPreset::Medium.default_render_scale(),
+            render_distance: RenderDistance::default(),
+            dynamic_resolution: true,
             vsync_enabled: true,
             fps_cap: Some(60),
             audio: AudioLevels::default(),

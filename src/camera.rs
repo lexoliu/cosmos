@@ -12,6 +12,9 @@ pub enum CameraMove {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraState {
     pub position: WorldPos,
+    /// Eye offset within `position`, in voxels. x/z sit inside `[0, 1)`; y is
+    /// the eye height above the feet, so it is larger than one voxel.
+    pub eye_offset: [f32; 3],
     pub yaw_radians: f32,
     pub pitch_radians: f32,
 }
@@ -20,13 +23,25 @@ impl CameraState {
     const BASE_LOOK_SENSITIVITY: f32 = 0.0035;
     const MAX_PITCH: f32 = 1.45;
 
+    /// Standing eye height above the feet, matching `PlayerBody`.
+    const DEFAULT_EYE_OFFSET: [f32; 3] = [0.5, 1.62, 0.5];
+
     #[must_use]
     pub const fn from_spawn(position: WorldPos) -> Self {
         Self {
             position,
+            eye_offset: Self::DEFAULT_EYE_OFFSET,
             yaw_radians: 0.0,
             pitch_radians: -0.2,
         }
+    }
+
+    pub fn set_eye_offset(&mut self, x: f32, y: f32, z: f32) {
+        assert!(
+            x.is_finite() && y.is_finite() && z.is_finite(),
+            "eye offset must be finite, got ({x}, {y}, {z})"
+        );
+        self.eye_offset = [x, y, z];
     }
 
     pub fn set_position(&mut self, position: WorldPos) {

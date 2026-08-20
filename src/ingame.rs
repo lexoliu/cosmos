@@ -546,7 +546,7 @@ impl InGameSession {
             stats: Self::initial_stats(game_mode),
             scent_trail: VecDeque::new(),
             machine_panel: None,
-            world_tick: 0,
+            world_tick: crate::world_time::NEW_WORLD_TICK,
             remote_input_tick: 0,
             remote_prediction: PredictionHistory::new(),
             pending_remote_authoritative_ticks: VecDeque::new(),
@@ -911,6 +911,30 @@ impl InGameSession {
     }
 
     #[must_use]
+    /// Whether this session's world is owned by a remote server.
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        self.session_mode == SessionMode::Remote
+    }
+
+    /// Place the player at `position`, for the client-side body to drive.
+    ///
+    /// The body integrates a continuous position; gameplay works in whole
+    /// voxels, so once a frame the body reports which voxel it now occupies and
+    /// the actor pose follows. Local sessions only: a remote session's position
+    /// is the server's to decide, and goes through the prediction path instead.
+    pub fn set_player_voxel(&mut self, position: WorldPos) {
+        assert!(
+            !self.is_remote(),
+            "remote player position is server-authoritative"
+        );
+        if self.player.pose.position == position {
+            return;
+        }
+        self.player.pose.position = position;
+        self.record_player_scent(position);
+    }
+
     pub fn player_position(&self) -> WorldPos {
         self.player.pose().position
     }
@@ -2629,7 +2653,12 @@ impl InGameSession {
         self.machine_panel = None;
         self.script_editor = None;
         self.target = None;
-        self.remote_input_tick = self.world_tick;
+        // A remote session's clock belongs to the server. Carrying the local
+        // start-of-day tick a fresh singleplayer world begins at into the
+        // server's tick space would put client input sequence numbers years
+        // ahead of the ticks they answer, and they never go backwards.
+        self.world_tick = 0;
+        self.remote_input_tick = 0;
         self.remote_prediction = PredictionHistory::new();
         self.pending_remote_authoritative_ticks.clear();
     }
@@ -4957,7 +4986,7 @@ mod tests {
     };
     use cosmos_net::{ClientPacket, PlayerId, PlayerPresence, ServerPacket, Tick};
     use cosmos_physics::KeplerOrbit;
-    use cosmos_planet::{GameWorld, PlanetRegistry, VegetationRegistry};
+    use cosmos_planet::{GameWorld, PlanetRegistry, SpawnArea, VegetationRegistry};
     use cosmos_script::SCRIPT_ACTION_RANGE;
     use cosmos_script::runtime::{OrbitContextSample, ThrusterSample};
     use rustc_hash::FxHashMap;
@@ -5110,7 +5139,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5131,7 +5160,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let session = InGameSession::new(
             world,
             active_planet,
@@ -5153,7 +5182,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -5191,7 +5220,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5247,7 +5276,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5287,7 +5316,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5337,7 +5366,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5378,7 +5407,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5436,7 +5465,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5483,7 +5512,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5523,7 +5552,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5586,7 +5615,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let item_registry = items();
         let pickaxe_item = item_id(&item_registry, "stone_pickaxe");
         let mut session = InGameSession::new(
@@ -5647,7 +5676,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5667,7 +5696,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -5687,7 +5716,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let item_registry = items();
         let probe_item = item_id(&item_registry, "signal_probe");
         let mut session = InGameSession::new(
@@ -5746,7 +5775,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let item_registry = items();
         let probe_item = item_id(&item_registry, "signal_probe");
         let mut session = InGameSession::new(
@@ -5805,7 +5834,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let item_registry = items();
         let probe_item = item_id(&item_registry, "signal_probe");
         let mut session = InGameSession::new(
@@ -5872,7 +5901,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let session = InGameSession::new(
             world,
             active_planet,
@@ -5899,7 +5928,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -5923,7 +5952,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -5944,7 +5973,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let item_registry = items();
         let robot_item = item_id(&item_registry, "service_robot_unit");
         let furnace_item = item_id(&item_registry, "furnace_block");
@@ -6059,7 +6088,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let item_registry = items();
         let furnace_item = item_id(&item_registry, "furnace_block");
         let ore_item = item_id(&item_registry, "iron_ore_block");
@@ -6195,7 +6224,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let item_registry = items();
         let processor_item = item_id(&item_registry, "processor_block");
         let chip_item = item_id(&item_registry, "silicon_control_chip");
@@ -6266,7 +6295,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6317,7 +6346,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6372,7 +6401,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6437,7 +6466,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6491,7 +6520,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6572,7 +6601,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6701,7 +6730,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6826,7 +6855,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6973,7 +7002,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7053,7 +7082,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7157,7 +7186,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7233,7 +7262,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7336,7 +7365,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7449,7 +7478,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7661,7 +7690,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7729,7 +7758,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7796,7 +7825,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7865,7 +7894,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7891,7 +7920,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7924,7 +7953,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7953,7 +7982,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7997,7 +8026,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8042,7 +8071,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8069,7 +8098,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8137,7 +8166,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8165,7 +8194,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8196,7 +8225,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8239,7 +8268,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8291,7 +8320,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -8338,7 +8367,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -8392,7 +8421,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8479,7 +8508,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8515,7 +8544,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8543,7 +8572,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -8593,7 +8622,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -8686,7 +8715,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8758,7 +8787,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8792,7 +8821,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -8847,7 +8876,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),

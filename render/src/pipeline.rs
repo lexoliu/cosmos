@@ -1,142 +1,98 @@
+//! Inventory of the compute passes the render graph actually runs.
+//!
+//! This list used to be a wish list. It declared eighteen passes — denoise,
+//! clouds, water, subsurface scattering, aerial perspective, an atmosphere LUT
+//! — whose WGSL files were empty `@compute` stubs that no pipeline was ever
+//! created from, while omitting two bloom passes the graph really does
+//! dispatch. `render_shader_compile` then "validated" the stubs, which compile
+//! trivially, so the suite stayed green over a graph that was half fiction.
+//!
+//! Everything named here is built in `GraphPipelines::new` and dispatched in
+//! `ComputePresenter::encode_game_graph`. Passes from spec 05 that are not yet
+//! written are tracked in the specs, not mocked up here.
+
+/// A compute pass in the graph, and the shader it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ComputeShaderKind {
     Raymarch,
-    Shade,
     Shadow,
     Gi,
     Denoise,
+    Shade,
     Reflect,
-    AtmosphereLut,
-    Atmosphere,
-    AerialPerspective,
-    Water,
-    ProceduralTex,
     Volumetric,
-    Clouds,
-    Upscale,
-    Bloom,
+    Atmosphere,
+    BloomExtract,
+    BloomDownsample,
+    BloomUpsample,
     Exposure,
-    Sss,
     Composite,
 }
 
 impl ComputeShaderKind {
+    /// Every pass the graph runs, in dispatch order.
+    pub const ALL: &'static [Self] = &[
+        Self::Raymarch,
+        Self::Shadow,
+        Self::Gi,
+        Self::Denoise,
+        Self::Shade,
+        Self::Reflect,
+        Self::Volumetric,
+        Self::Atmosphere,
+        Self::BloomExtract,
+        Self::BloomDownsample,
+        Self::BloomUpsample,
+        Self::Exposure,
+        Self::Composite,
+    ];
+
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Raymarch => "raymarch",
-            Self::Shade => "shade",
             Self::Shadow => "shadow",
             Self::Gi => "gi",
             Self::Denoise => "denoise",
+            Self::Shade => "shade",
             Self::Reflect => "reflect",
-            Self::AtmosphereLut => "atmosphere_lut",
-            Self::Atmosphere => "atmosphere",
-            Self::AerialPerspective => "aerial_perspective",
-            Self::Water => "water",
-            Self::ProceduralTex => "procedural_tex",
             Self::Volumetric => "volumetric",
-            Self::Clouds => "clouds",
-            Self::Upscale => "upscale",
-            Self::Bloom => "bloom",
+            Self::Atmosphere => "atmosphere",
+            Self::BloomExtract => "bloom_extract",
+            Self::BloomDownsample => "bloom_downsample",
+            Self::BloomUpsample => "bloom_upsample",
             Self::Exposure => "exposure",
-            Self::Sss => "sss",
             Self::Composite => "composite",
+        }
+    }
+
+    /// Resolution this pass is dispatched at, relative to the internal render
+    /// target. Bloom runs down its own mip chain and is sized per level.
+    #[must_use]
+    pub const fn scale(self) -> ComputePassScale {
+        match self {
+            Self::Raymarch | Self::Shadow | Self::Shade | Self::Atmosphere | Self::Composite => {
+                ComputePassScale::Full
+            }
+            Self::Gi | Self::Denoise | Self::Reflect | Self::Volumetric => {
+                ComputePassScale::Half
+            }
+            Self::BloomExtract | Self::BloomDownsample | Self::BloomUpsample => {
+                ComputePassScale::BloomMip
+            }
+            Self::Exposure => ComputePassScale::Single,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComputePassScale {
+    /// One thread per pixel of the internal render target.
     Full,
+    /// One thread per 2x2 quad of the internal render target.
     Half,
-    Quarter,
+    /// Sized by the bloom mip the dispatch targets.
+    BloomMip,
+    /// A single workgroup, for passes that reduce to one value.
+    Single,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ComputePipelineDesc {
-    pub kind: ComputeShaderKind,
-    pub label: &'static str,
-    pub entry_point: &'static str,
-    pub scale: ComputePassScale,
-    pub uses_history: bool,
-    pub hdr_output: bool,
-}
-
-impl ComputePipelineDesc {
-    #[must_use]
-    pub const fn new(kind: ComputeShaderKind, scale: ComputePassScale) -> Self {
-        Self {
-            kind,
-            label: kind.label(),
-            entry_point: "main",
-            scale,
-            uses_history: false,
-            hdr_output: true,
-        }
-    }
-
-    #[must_use]
-    pub const fn with_history(mut self) -> Self {
-        self.uses_history = true;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_non_hdr_output(mut self) -> Self {
-        self.hdr_output = false;
-        self
-    }
-}
-
-pub const PHASE_ONE_PIPELINES: &[ComputePipelineDesc] = &[
-    ComputePipelineDesc::new(ComputeShaderKind::Raymarch, ComputePassScale::Full)
-        .with_non_hdr_output(),
-    ComputePipelineDesc::new(ComputeShaderKind::Shade, ComputePassScale::Full),
-];
-
-pub const PHASE_FIVE_PIPELINES: &[ComputePipelineDesc] = &[
-    ComputePipelineDesc::new(ComputeShaderKind::Shadow, ComputePassScale::Full)
-        .with_non_hdr_output(),
-    ComputePipelineDesc::new(ComputeShaderKind::Gi, ComputePassScale::Half).with_history(),
-    ComputePipelineDesc::new(ComputeShaderKind::Denoise, ComputePassScale::Half).with_history(),
-    ComputePipelineDesc::new(ComputeShaderKind::Reflect, ComputePassScale::Half).with_history(),
-    ComputePipelineDesc::new(ComputeShaderKind::AtmosphereLut, ComputePassScale::Quarter)
-        .with_non_hdr_output(),
-    ComputePipelineDesc::new(ComputeShaderKind::Atmosphere, ComputePassScale::Full),
-    ComputePipelineDesc::new(ComputeShaderKind::AerialPerspective, ComputePassScale::Half)
-        .with_history(),
-    ComputePipelineDesc::new(ComputeShaderKind::Water, ComputePassScale::Full),
-    ComputePipelineDesc::new(ComputeShaderKind::ProceduralTex, ComputePassScale::Full)
-        .with_non_hdr_output(),
-    ComputePipelineDesc::new(ComputeShaderKind::Volumetric, ComputePassScale::Half).with_history(),
-    ComputePipelineDesc::new(ComputeShaderKind::Clouds, ComputePassScale::Half).with_history(),
-    ComputePipelineDesc::new(ComputeShaderKind::Upscale, ComputePassScale::Full).with_history(),
-    ComputePipelineDesc::new(ComputeShaderKind::Bloom, ComputePassScale::Half),
-    ComputePipelineDesc::new(ComputeShaderKind::Exposure, ComputePassScale::Quarter)
-        .with_non_hdr_output(),
-    ComputePipelineDesc::new(ComputeShaderKind::Sss, ComputePassScale::Half),
-    ComputePipelineDesc::new(ComputeShaderKind::Composite, ComputePassScale::Full)
-        .with_non_hdr_output(),
-];
-
-pub const ALL_COMPUTE_PIPELINES: &[ComputePipelineDesc] = &[
-    PHASE_ONE_PIPELINES[0],
-    PHASE_ONE_PIPELINES[1],
-    PHASE_FIVE_PIPELINES[0],
-    PHASE_FIVE_PIPELINES[1],
-    PHASE_FIVE_PIPELINES[2],
-    PHASE_FIVE_PIPELINES[3],
-    PHASE_FIVE_PIPELINES[4],
-    PHASE_FIVE_PIPELINES[5],
-    PHASE_FIVE_PIPELINES[6],
-    PHASE_FIVE_PIPELINES[7],
-    PHASE_FIVE_PIPELINES[8],
-    PHASE_FIVE_PIPELINES[9],
-    PHASE_FIVE_PIPELINES[10],
-    PHASE_FIVE_PIPELINES[11],
-    PHASE_FIVE_PIPELINES[12],
-    PHASE_FIVE_PIPELINES[13],
-    PHASE_FIVE_PIPELINES[14],
-    PHASE_FIVE_PIPELINES[15],
-];

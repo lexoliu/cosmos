@@ -6,6 +6,10 @@ use crate::i18n::Localizer;
 use crate::menu_view::{StartMenuItemViewModel, StartMenuViewModel};
 use crate::ui::visuals::menu_backdrop_frame;
 
+/// Width of the game-mode selector, in points. Needed as a number because the
+/// selector has to be centred by hand; see the comment at its call site.
+const MODE_SELECTOR_WIDTH: f32 = 300.0;
+
 pub fn draw_start_menu(
     ctx: &egui::Context,
     app: &mut CosmosApp,
@@ -38,24 +42,44 @@ pub fn draw_start_menu(
                 ui.add_space(48.0);
                 ui.heading(&model.title);
                 ui.add_space(16.0);
-                ui.label(format!(
-                    "{}: {}",
-                    model.game_mode_label, model.selected_mode_label
-                ));
+                // One control rather than a row of radios.
+                //
+                // `vertical_centered` centres a child by its own width, and a
+                // `horizontal` group claims the panel's full width — so the row
+                // of four radios laid itself out from the left edge of the
+                // window and ran off it. A combo box is a single widget, so it
+                // centres correctly at any window size, and it shows the
+                // current mode itself, which the separate label duplicated.
+                // `vertical_centered` centres a child by the width it
+                // allocates, and both a `horizontal` row of radios and a combo
+                // box allocate everything they are offered — so either one
+                // pins itself to the left edge of the window. Giving the combo
+                // an explicit width makes the surrounding row able to centre
+                // it by hand.
                 ui.horizontal(|ui| {
-                    for mode in GameMode::ALL {
-                        if ui
-                            .radio_value(
-                                &mut selected_mode,
-                                mode,
-                                mode.label(&localizer.strings().game_mode),
-                            )
-                            .clicked()
-                        {
-                            menu.select_mode(mode);
-                        }
-                    }
+                    ui.add_space(((ui.available_width() - MODE_SELECTOR_WIDTH) * 0.5).max(0.0));
+                    egui::ComboBox::from_id_salt("game-mode")
+                        .width(MODE_SELECTOR_WIDTH)
+                        .selected_text(format!(
+                        "{}: {}",
+                            model.game_mode_label, model.selected_mode_label
+                        ))
+                        .show_ui(ui, |ui| {
+                            for mode in GameMode::ALL {
+                                if ui
+                                    .selectable_value(
+                                        &mut selected_mode,
+                                        mode,
+                                        mode.label(&localizer.strings().game_mode),
+                                    )
+                                    .clicked()
+                                {
+                                    menu.select_mode(mode);
+                                }
+                            }
+                        });
                 });
+                ui.add_space(8.0);
                 if let Some(continue_hint) = &model.continue_hint {
                     ui.small(continue_hint);
                 }

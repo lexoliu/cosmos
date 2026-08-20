@@ -11,7 +11,7 @@ pub use gameplay::{
     place_voxel_for_player, placement_creates_shelter, remove_voxel_for_player, starter_inventory,
     starter_quickbar,
 };
-pub use generator::{generate_chunk, generate_chunks};
+pub use generator::{generate_chunk, generate_chunks_parallel};
 pub use planet::{CaveParams, NoiseParams, PlanetDef, PlanetKind, PlanetRegistry, StaticPlanetDef};
 pub use poi::{
     POI_REGION_SIZE, PoiInstance, PoiRegionCoord, generate_poi, poi_instances_for_chunk,
@@ -19,4 +19,4 @@ pub use poi::{
 pub use vegetation::{
     StaticLSystemDef, StaticLSystemRule, StaticVegetationSpeciesDef, VegetationRegistry,
 };
-pub use world::GameWorld;
+pub use world::{GameWorld, SpawnArea};

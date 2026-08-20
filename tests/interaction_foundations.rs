@@ -18,7 +18,7 @@ use cosmos_core::coord::{LocalPos, WorldPos};
 use cosmos_core::direction::Direction;
 use cosmos_core::identity::IdentityCode;
 use cosmos_net::{PlayerId, PlayerPresence, ServerPacket};
-use cosmos_planet::GameWorld;
+use cosmos_planet::{GameWorld, SpawnArea};
 
 #[test]
 fn interaction_brush_and_symmetry_work() {
@@ -550,7 +550,7 @@ fn session_for_hud() -> InGameSession {
         .expect("missing start planet")
         .clone();
     let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-    world.prewarm_spawn_area(&active_planet, 1);
+    world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
     InGameSession::new(
         world,
         active_planet,

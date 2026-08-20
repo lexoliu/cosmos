@@ -1,0 +1,474 @@
+//! Continuous player body.
+//!
+//! Movement used to be a single voxel per key press, snapped to one of four
+//! compass directions: `CameraState::direction` rounded yaw to the nearest
+//! axis, so walking forward moved you along whichever axis you happened to be
+//! closest to facing rather than where you were looking. There was no gravity,
+//! no jumping and no collision response beyond "is the destination voxel
+//! solid". That is the single biggest reason the game does not feel playable.
+//!
+//! This body integrates velocity every frame, walks in the direction the camera
+//! is actually pointing, falls, jumps, and slides along walls.
+//!
+//! The position is split into an integer voxel and a fraction in `[0, 1)`
+//! rather than kept as one float triple. On a planet kilometres across an f32
+//! world coordinate runs out of mantissa long before it runs out of range, and
+//! the renderer already works in camera-relative space for the same reason.
+
+use cosmos_core::coord::WorldPos;
+use cosmos_voxel::VoxelWorld;
+use glam::Vec3;
+
+/// Player collision box, in voxels (= metres).
+const HALF_WIDTH: f32 = 0.3;
+const HEIGHT: f32 = 1.8;
+/// Eye offset above the feet.
+const EYE_HEIGHT: f32 = 1.62;
+
+const GRAVITY: f32 = -24.0;
+const WALK_SPEED: f32 = 4.8;
+const JUMP_SPEED: f32 = 8.4;
+/// Terminal fall speed, so a long drop cannot tunnel through a floor between
+/// two frames.
+const MAX_FALL_SPEED: f32 = 48.0;
+/// How quickly horizontal velocity reaches the requested speed. Ground has
+/// grip; air does not, which is what makes a jump keep its momentum.
+const GROUND_ACCEL: f32 = 38.0;
+const AIR_ACCEL: f32 = 6.0;
+/// Largest step a single integration may take, in voxels. A frame longer than
+/// this is split, so a stall cannot move the body through a wall.
+const MAX_SUBSTEP: f32 = 0.25;
+/// How far up a spawn point may be lifted to find clear space, in voxels.
+/// Comfortably more than the terrain noise amplitude of any shipped planet.
+const MAX_SPAWN_LIFT: u32 = 64;
+/// Bisection steps used to find the contact point against a blocking voxel.
+/// Twelve halvings of a step no larger than `MAX_SUBSTEP` resolve contact to
+/// well under a tenth of a millimetre.
+const CONTACT_BISECTION_STEPS: u32 = 12;
+
+/// What the player is asking the body to do this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MoveIntent {
+    /// Forward/back along the camera's heading, in `[-1, 1]`.
+    pub forward: f32,
+    /// Right/left across the camera's heading, in `[-1, 1]`.
+    pub right: f32,
+    pub jump: bool,
+    /// Camera heading in radians, matching `CameraState::yaw_radians`.
+    pub yaw: f32,
+}
+
+impl MoveIntent {
+    /// Requested horizontal velocity in world space.
+    ///
+    /// Yaw is used in full rather than rounded to an axis, which is the whole
+    /// point: the player walks where the camera looks.
+    fn desired_velocity(self) -> Vec3 {
+        let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
+        // Matches `forward_dir` in common/camera.wgsl with pitch removed.
+        let forward = Vec3::new(sin_yaw, 0.0, -cos_yaw);
+        let right = Vec3::new(cos_yaw, 0.0, sin_yaw);
+        let requested = forward * self.forward + right * self.right;
+        let length = requested.length();
+        if length <= f32::EPSILON {
+            return Vec3::ZERO;
+        }
+        // Normalise so moving diagonally is not faster than moving straight.
+        requested / length * WALK_SPEED * length.min(1.0)
+    }
+}
+
+/// A player as a moving box in the voxel world.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerBody {
+    /// Voxel the feet are in. The fractional part lives in `offset`.
+    voxel: WorldPos,
+    /// Feet position within `voxel`, each component in `[0, 1)`.
+    offset: Vec3,
+    velocity: Vec3,
+    on_ground: bool,
+}
+
+impl PlayerBody {
+    /// Stand a body in the middle of `spawn`, without checking the world.
+    #[must_use]
+    pub fn spawn_at(spawn: WorldPos) -> Self {
+        Self {
+            voxel: spawn,
+            offset: Vec3::new(0.5, 0.0, 0.5),
+            velocity: Vec3::ZERO,
+            on_ground: false,
+        }
+    }
+
+    /// Stand a body at `spawn`, lifting it clear if that point is inside
+    /// terrain.
+    ///
+    /// A planet's declared spawn point sits at a fixed altitude while the
+    /// surface under it moves with the terrain noise, so it can land inside
+    /// rock. That did not matter when the player had no body; now it does — a
+    /// body that starts embedded is blocked on every axis and can never move
+    /// again. Anything left above the ground simply falls.
+    #[must_use]
+    pub fn spawn_on_surface(world: &VoxelWorld, spawn: WorldPos) -> Self {
+        let mut body = Self::spawn_at(spawn);
+        for _ in 0..MAX_SPAWN_LIFT {
+            if !intersects_solid(world, body.voxel, body.offset) {
+                return body;
+            }
+            body.voxel.y += 1;
+        }
+        // Nothing clear within the search range: leave the body at the top of
+        // it rather than embedded at the bottom, so the player can still move.
+        body
+    }
+
+    /// The voxel the feet occupy. This is what gameplay treats as the player's
+    /// position: interaction range, scent trails and achievements all work in
+    /// whole voxels.
+    #[must_use]
+    pub fn voxel(self) -> WorldPos {
+        self.voxel
+    }
+
+    /// Eye position, split the way the renderer wants it: an integer voxel and
+    /// a sub-voxel offset.
+    #[must_use]
+    pub fn eye(self) -> (WorldPos, Vec3) {
+        (
+            self.voxel,
+            Vec3::new(self.offset.x, self.offset.y + EYE_HEIGHT, self.offset.z),
+        )
+    }
+
+    #[must_use]
+    pub fn is_on_ground(self) -> bool {
+        self.on_ground
+    }
+
+    #[must_use]
+    pub fn velocity(self) -> Vec3 {
+        self.velocity
+    }
+
+    /// Advance by `dt` seconds.
+    pub fn step(&mut self, world: &VoxelWorld, intent: MoveIntent, dt: f32) {
+        assert!(dt >= 0.0 && dt.is_finite(), "timestep must be finite: {dt}");
+        if dt == 0.0 {
+            return;
+        }
+        // Long frames are split so the body can never cross a wall in one
+        // integration, which is the classic way a player ends up inside terrain.
+        let steps = (dt / MAX_SUBSTEP).ceil().max(1.0);
+        let sub_dt = dt / steps;
+        for _ in 0..steps as u32 {
+            self.integrate(world, intent, sub_dt);
+        }
+    }
+
+    fn integrate(&mut self, world: &VoxelWorld, intent: MoveIntent, dt: f32) {
+        let desired = intent.desired_velocity();
+        let accel = if self.on_ground {
+            GROUND_ACCEL
+        } else {
+            AIR_ACCEL
+        };
+        let blend = (accel * dt).min(1.0);
+        self.velocity.x += (desired.x - self.velocity.x) * blend;
+        self.velocity.z += (desired.z - self.velocity.z) * blend;
+
+        if intent.jump && self.on_ground {
+            self.velocity.y = JUMP_SPEED;
+            self.on_ground = false;
+        }
+
+        self.velocity.y = (self.velocity.y + GRAVITY * dt).max(-MAX_FALL_SPEED);
+
+        // Axis at a time, so a body that cannot move along one axis still
+        // slides along the others instead of stopping dead against a wall.
+        self.move_axis(world, Vec3::X, self.velocity.x * dt);
+        let vertical = self.velocity.y * dt;
+        let hit_vertical = self.move_axis(world, Vec3::Y, vertical);
+        if hit_vertical {
+            self.on_ground = vertical < 0.0;
+            self.velocity.y = 0.0;
+        } else if vertical < 0.0 {
+            self.on_ground = false;
+        }
+        self.move_axis(world, Vec3::Z, self.velocity.z * dt);
+    }
+
+    /// Move along one axis, stopping against the first solid voxel. Returns
+    /// whether the move was blocked.
+    fn move_axis(&mut self, world: &VoxelWorld, axis: Vec3, distance: f32) -> bool {
+        if distance == 0.0 {
+            return false;
+        }
+        let (moved_voxel, moved_offset) = normalise(self.voxel, self.offset + axis * distance);
+        if !intersects_solid(world, moved_voxel, moved_offset) {
+            self.voxel = moved_voxel;
+            self.offset = moved_offset;
+            return false;
+        }
+
+        // Blocked. Bisect for the furthest distance that still clears, rather
+        // than rejecting the move outright, so walking into a wall leaves the
+        // body flush against it and sliding stays smooth.
+        //
+        // Snapping the body's centre to the voxel grid instead — the obvious
+        // shortcut — is wrong: contact happens where the box's leading *face*
+        // meets the wall, which is HALF_WIDTH short of that, and the shortcut
+        // walks the body into the wall by exactly that margin.
+        let mut clear = 0.0;
+        let mut blocked = distance;
+        for _ in 0..CONTACT_BISECTION_STEPS {
+            let candidate = 0.5 * (clear + blocked);
+            let (voxel, offset) = normalise(self.voxel, self.offset + axis * candidate);
+            if intersects_solid(world, voxel, offset) {
+                blocked = candidate;
+            } else {
+                clear = candidate;
+            }
+        }
+        let (voxel, offset) = normalise(self.voxel, self.offset + axis * clear);
+        self.voxel = voxel;
+        self.offset = offset;
+        true
+    }
+}
+
+/// Re-split a position so every offset component is back in `[0, 1)`.
+fn normalise(voxel: WorldPos, offset: Vec3) -> (WorldPos, Vec3) {
+    let carry = Vec3::new(offset.x.floor(), offset.y.floor(), offset.z.floor());
+    (
+        WorldPos {
+            x: voxel.x + carry.x as i64,
+            y: voxel.y + carry.y as i64,
+            z: voxel.z + carry.z as i64,
+        },
+        offset - carry,
+    )
+}
+
+/// Does the collision box centred on this position overlap any solid voxel?
+fn intersects_solid(world: &VoxelWorld, voxel: WorldPos, offset: Vec3) -> bool {
+    let min = Vec3::new(offset.x - HALF_WIDTH, offset.y, offset.z - HALF_WIDTH);
+    let max = Vec3::new(
+        offset.x + HALF_WIDTH,
+        offset.y + HEIGHT,
+        offset.z + HALF_WIDTH,
+    );
+    // `max` is exclusive: a box whose face sits exactly on a boundary must not
+    // claim the voxel on the far side of it, or standing on the ground would
+    // read as standing inside it.
+    for vy in min.y.floor() as i64..=(max.y - 1e-4).floor() as i64 {
+        for vz in min.z.floor() as i64..=(max.z - 1e-4).floor() as i64 {
+            for vx in min.x.floor() as i64..=(max.x - 1e-4).floor() as i64 {
+                let probe = WorldPos {
+                    x: voxel.x + vx,
+                    y: voxel.y + vy,
+                    z: voxel.z + vz,
+                };
+                if world.get_voxel(probe).material != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HEIGHT, MoveIntent, PlayerBody};
+    use cosmos_core::coord::WorldPos;
+    use cosmos_core::voxel::Voxel;
+    use cosmos_voxel::VoxelWorld;
+
+    const ORIGIN: WorldPos = WorldPos { x: 0, y: 0, z: 0 };
+
+    fn solid_at(world: &mut VoxelWorld, x: i64, y: i64, z: i64) {
+        world.set_voxel(
+            WorldPos { x, y, z },
+            Voxel {
+                material: 1,
+                ..Voxel::VACUUM
+            },
+        );
+    }
+
+    /// A floor at y = -1 wide enough that a body walking for a second or two
+    /// stays on it, so a test that means to check collision does not
+    /// accidentally check falling off the edge.
+    fn world_with_floor() -> VoxelWorld {
+        let mut world = VoxelWorld::new();
+        for z in -24..24 {
+            for x in -24..24 {
+                solid_at(&mut world, x, -1, z);
+            }
+        }
+        world
+    }
+
+    fn idle(yaw: f32) -> MoveIntent {
+        MoveIntent {
+            yaw,
+            ..MoveIntent::default()
+        }
+    }
+
+    /// A spawn point inside terrain must not trap the player.
+    #[test]
+    fn spawning_inside_terrain_lifts_the_body_clear() {
+        let mut world = world_with_floor();
+        // Fill the spawn column solid from y = 0 to y = 5.
+        for y in 0..6 {
+            solid_at(&mut world, 0, y, 0);
+        }
+        let body = PlayerBody::spawn_on_surface(&world, ORIGIN);
+        assert!(
+            body.voxel().y >= 6,
+            "body spawned inside terrain at y = {}",
+            body.voxel().y
+        );
+
+        // And it can still move once lifted.
+        let mut moved = body;
+        let before = moved.voxel();
+        for _ in 0..60 {
+            moved.step(
+                &world,
+                MoveIntent {
+                    forward: 1.0,
+                    ..MoveIntent::default()
+                },
+                1.0 / 60.0,
+            );
+        }
+        assert_ne!(moved.voxel(), before, "lifted body could not move");
+    }
+
+    #[test]
+    fn a_body_falls_until_it_lands_on_the_floor() {
+        let world = world_with_floor();
+        let mut body = PlayerBody::spawn_at(WorldPos { x: 0, y: 4, z: 0 });
+        for _ in 0..240 {
+            body.step(&world, idle(0.0), 1.0 / 60.0);
+        }
+        assert!(body.is_on_ground(), "body never landed");
+        let (voxel, offset) = body.eye();
+        assert_eq!(voxel.y, 0, "feet should rest in the voxel above the floor");
+        assert!(
+            offset.y.abs() - super::EYE_HEIGHT < 1e-2,
+            "eye should sit an eye-height above the floor"
+        );
+    }
+
+    #[test]
+    fn a_resting_body_does_not_sink_through_the_floor() {
+        let world = world_with_floor();
+        let mut body = PlayerBody::spawn_at(ORIGIN);
+        for _ in 0..600 {
+            body.step(&world, idle(0.0), 1.0 / 60.0);
+        }
+        assert_eq!(body.voxel().y, 0);
+    }
+
+    /// The bug this replaces: forward used to snap to a compass axis, so a
+    /// camera facing 45 degrees moved along one axis only.
+    #[test]
+    fn walking_forward_follows_the_camera_rather_than_an_axis() {
+        let world = world_with_floor();
+        let mut body = PlayerBody::spawn_at(ORIGIN);
+        let yaw = std::f32::consts::FRAC_PI_4;
+        for _ in 0..60 {
+            body.step(
+                &world,
+                MoveIntent {
+                    forward: 1.0,
+                    yaw,
+                    ..MoveIntent::default()
+                },
+                1.0 / 60.0,
+            );
+        }
+        let velocity = body.velocity();
+        assert!(
+            velocity.x > 0.5 && velocity.z < -0.5,
+            "diagonal heading must produce motion on both axes, got {velocity:?}"
+        );
+    }
+
+    #[test]
+    fn a_wall_blocks_movement_without_stopping_the_other_axis() {
+        let mut world = world_with_floor();
+        // Wall along x = 2, spanning the body's full height.
+        for y in 0..HEIGHT.ceil() as i64 + 1 {
+            for z in -24..24 {
+                solid_at(&mut world, 2, y, z);
+            }
+        }
+        let mut body = PlayerBody::spawn_at(ORIGIN);
+        // Facing +x, and also pushing along +z.
+        let yaw = std::f32::consts::FRAC_PI_2;
+        for _ in 0..180 {
+            body.step(
+                &world,
+                MoveIntent {
+                    forward: 1.0,
+                    right: 1.0,
+                    yaw,
+                    ..MoveIntent::default()
+                },
+                1.0 / 60.0,
+            );
+        }
+        assert!(body.voxel().x < 2, "body walked into the wall");
+        assert!(
+            body.voxel().z > 1,
+            "body should still have slid along the wall, z = {}",
+            body.voxel().z
+        );
+    }
+
+    #[test]
+    fn jumping_leaves_the_ground_and_returns_to_it() {
+        let world = world_with_floor();
+        let mut body = PlayerBody::spawn_at(ORIGIN);
+        for _ in 0..30 {
+            body.step(&world, idle(0.0), 1.0 / 60.0);
+        }
+        assert!(body.is_on_ground());
+        body.step(
+            &world,
+            MoveIntent {
+                jump: true,
+                ..MoveIntent::default()
+            },
+            1.0 / 60.0,
+        );
+        assert!(!body.is_on_ground(), "jump did not leave the ground");
+        let mut peak = body.eye().0.y;
+        for _ in 0..120 {
+            body.step(&world, idle(0.0), 1.0 / 60.0);
+            peak = peak.max(body.voxel().y);
+        }
+        assert!(peak >= 1, "jump did not clear a voxel, peak = {peak}");
+        assert!(body.is_on_ground(), "body never came back down");
+        assert_eq!(body.voxel().y, 0);
+    }
+
+    /// A long frame must not let the body pass through the floor.
+    #[test]
+    fn a_long_frame_is_substepped_rather_than_tunnelling() {
+        let world = world_with_floor();
+        let mut body = PlayerBody::spawn_at(WorldPos { x: 0, y: 20, z: 0 });
+        // One enormous step: without substepping this falls far past the floor.
+        body.step(&world, idle(0.0), 1.0);
+        assert!(
+            body.voxel().y >= 0,
+            "body tunnelled to y = {}",
+            body.voxel().y
+        );
+    }
+}

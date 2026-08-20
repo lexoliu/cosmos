@@ -881,11 +881,13 @@ fn stamp_pois(
                 chunk,
                 planet,
                 terrain_noise,
-                instance.origin,
-                *footprint,
-                *height,
-                *material,
-                *decay,
+                RuinShape {
+                    origin: instance.origin,
+                    footprint: *footprint,
+                    height: *height,
+                    material: *material,
+                    decay: *decay,
+                },
             ),
             PoiStructure::Cave {
                 room_count,
@@ -926,16 +928,32 @@ fn stamp_pois(
     }
 }
 
+/// What a ruin looks like, so `stamp_ruin` takes a shape rather than eight
+/// positional arguments that are easy to transpose at the call site.
+#[derive(Debug, Clone, Copy)]
+struct RuinShape {
+    origin: WorldPos,
+    /// Extent in x and z, in voxels.
+    footprint: [u8; 2],
+    height: u8,
+    material: u16,
+    /// How much of the structure has crumbled away, in `[0, 1]`.
+    decay: f32,
+}
+
 fn stamp_ruin(
     chunk: &mut ChunkData,
     planet: &PlanetDef,
     terrain_noise: &FastNoiseLite,
-    origin: WorldPos,
-    footprint: [u8; 2],
-    height: u8,
-    material: u16,
-    decay: f32,
+    shape: RuinShape,
 ) {
+    let RuinShape {
+        origin,
+        footprint,
+        height,
+        material,
+        decay,
+    } = shape;
     let base_y = surface_height_at(planet, terrain_noise, origin.x, origin.z).unwrap_or(origin.y);
     let half_x = i64::from(footprint[0]) / 2;
     let half_z = i64::from(footprint[1]) / 2;

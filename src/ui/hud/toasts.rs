@@ -30,7 +30,7 @@ fn draw_toast(ui: &mut egui::Ui, toast: &VisibleToast) {
     let alpha = toast.alpha;
     let frame = egui::Frame {
         fill: translucent(14, 18, 24, alpha.saturating_sub(40)),
-        stroke: Stroke::new(1.0, with_alpha(ACCENT_GOLD, alpha / 2)),
+        stroke: Stroke::new(1.0_f32, with_alpha(ACCENT_GOLD, alpha / 2)),
         corner_radius: CornerRadius::same(6),
         inner_margin: Margin::symmetric(12, 8),
         outer_margin: Margin::ZERO,

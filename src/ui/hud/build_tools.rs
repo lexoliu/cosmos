@@ -215,54 +215,51 @@ pub fn draw_build_tools(
                         egui::Button::new(&hud_strings.blueprint_export),
                     )
                     .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new()
+                    && let Some(path) = rfd::FileDialog::new()
                         .add_filter("Cosmos Blueprint", &["toml"])
-                        .set_file_name(&save::blueprint_file_name(&blueprint_name))
+                        .set_file_name(save::blueprint_file_name(&blueprint_name))
                         .save_file()
-                    {
-                        let blueprint = active_blueprint
-                            .clone()
-                            .expect("export button requires an active blueprint");
-                        match save::export_blueprint(&path, &blueprint_name, &blueprint) {
-                            Ok(exported_path) => {
-                                session.push_system_message(format!(
-                                    "{} {}",
-                                    system_strings.blueprint_exported,
-                                    exported_path.display()
-                                ));
-                            }
-                            Err(error) => {
-                                session.push_system_message(format!(
-                                    "{} {}: {error}",
-                                    system_strings.blueprint_export_failed, blueprint_name
-                                ));
-                            }
+                {
+                    let blueprint = active_blueprint
+                        .clone()
+                        .expect("export button requires an active blueprint");
+                    match save::export_blueprint(&path, &blueprint_name, &blueprint) {
+                        Ok(exported_path) => {
+                            session.push_system_message(format!(
+                                "{} {}",
+                                system_strings.blueprint_exported,
+                                exported_path.display()
+                            ));
+                        }
+                        Err(error) => {
+                            session.push_system_message(format!(
+                                "{} {}: {error}",
+                                system_strings.blueprint_export_failed, blueprint_name
+                            ));
                         }
                     }
                 }
-                if ui.button(&hud_strings.blueprint_import).clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
+                if ui.button(&hud_strings.blueprint_import).clicked()
+                    && let Some(path) = rfd::FileDialog::new()
                         .add_filter("Cosmos Blueprint", &["toml"])
                         .pick_file()
-                    {
-                        match save::import_blueprint(&path) {
-                            Ok(imported) => {
-                                *session.blueprint_name_mut() = imported.name;
-                                session.set_active_blueprint(imported.blueprint);
-                                session.push_system_message(format!(
-                                    "{} {}",
-                                    system_strings.blueprint_imported,
-                                    path.display()
-                                ));
-                            }
-                            Err(error) => {
-                                session.push_system_message(format!(
-                                    "{} {}: {error}",
-                                    system_strings.blueprint_import_failed,
-                                    path.display()
-                                ));
-                            }
+                {
+                    match save::import_blueprint(&path) {
+                        Ok(imported) => {
+                            *session.blueprint_name_mut() = imported.name;
+                            session.set_active_blueprint(imported.blueprint);
+                            session.push_system_message(format!(
+                                "{} {}",
+                                system_strings.blueprint_imported,
+                                path.display()
+                            ));
+                        }
+                        Err(error) => {
+                            session.push_system_message(format!(
+                                "{} {}: {error}",
+                                system_strings.blueprint_import_failed,
+                                path.display()
+                            ));
                         }
                     }
                 }

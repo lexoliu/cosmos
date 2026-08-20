@@ -203,21 +203,11 @@ fn min_optional_u16(left: Option<u16>, right: Option<u16>) -> Option<u16> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct VoicePipelineConfig {
     pub capture: VoiceCaptureConfig,
     pub codec: VoiceCodecConfig,
     pub routing: VoiceRouting,
-}
-
-impl Default for VoicePipelineConfig {
-    fn default() -> Self {
-        Self {
-            capture: VoiceCaptureConfig::default(),
-            codec: VoiceCodecConfig::default(),
-            routing: VoiceRouting::default(),
-        }
-    }
 }
 
 #[cfg(test)]

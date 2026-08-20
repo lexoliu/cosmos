@@ -60,7 +60,7 @@ pub fn apply_game_theme(ctx: &egui::Context) {
         visuals.override_text_color = Some(COLOR_TEXT_PRIMARY);
         visuals.panel_fill = COLOR_BG_TRANSPARENT;
         visuals.window_fill = COLOR_BG_DEEP;
-        visuals.window_stroke = Stroke::new(1.0, COLOR_BORDER_SOFT);
+        visuals.window_stroke = Stroke::new(1.0_f32, COLOR_BORDER_SOFT);
         visuals.window_corner_radius = CornerRadius::same(8);
         visuals.window_shadow = WINDOW_SHADOW;
         visuals.menu_corner_radius = CornerRadius::same(6);
@@ -72,41 +72,41 @@ pub fn apply_game_theme(ctx: &egui::Context) {
         visuals.hyperlink_color = COLOR_ACCENT;
         visuals.selection = Selection {
             bg_fill: COLOR_ACCENT_DIM,
-            stroke: Stroke::new(1.0, COLOR_ACCENT),
+            stroke: Stroke::new(1.0_f32, COLOR_ACCENT),
         };
 
         let widgets = &mut visuals.widgets;
         widgets.noninteractive.bg_fill = COLOR_BG_PANEL;
         widgets.noninteractive.weak_bg_fill = COLOR_BG_PANEL;
-        widgets.noninteractive.bg_stroke = Stroke::new(1.0, COLOR_BORDER_EDGE);
-        widgets.noninteractive.fg_stroke = Stroke::new(1.0, COLOR_TEXT_PRIMARY);
+        widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, COLOR_BORDER_EDGE);
+        widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT_PRIMARY);
         widgets.noninteractive.corner_radius = CornerRadius::same(4);
 
         widgets.inactive.bg_fill = COLOR_WIDGET_INACTIVE;
         widgets.inactive.weak_bg_fill = translucent(26, 32, 42, 120);
-        widgets.inactive.bg_stroke = Stroke::new(1.0, COLOR_BORDER_SOFT);
-        widgets.inactive.fg_stroke = Stroke::new(1.0, COLOR_TEXT_PRIMARY);
+        widgets.inactive.bg_stroke = Stroke::new(1.0_f32, COLOR_BORDER_SOFT);
+        widgets.inactive.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT_PRIMARY);
         widgets.inactive.corner_radius = CornerRadius::same(5);
         widgets.inactive.expansion = 0.0;
 
         widgets.hovered.bg_fill = COLOR_WIDGET_HOVERED;
         widgets.hovered.weak_bg_fill = translucent(44, 58, 78, 128);
-        widgets.hovered.bg_stroke = Stroke::new(1.5, COLOR_ACCENT);
-        widgets.hovered.fg_stroke = Stroke::new(1.0, COLOR_TEXT_PRIMARY);
+        widgets.hovered.bg_stroke = Stroke::new(1.5_f32, COLOR_ACCENT);
+        widgets.hovered.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT_PRIMARY);
         widgets.hovered.corner_radius = CornerRadius::same(5);
         widgets.hovered.expansion = 1.0;
 
         widgets.active.bg_fill = COLOR_WIDGET_ACTIVE;
         widgets.active.weak_bg_fill = COLOR_WIDGET_ACTIVE;
-        widgets.active.bg_stroke = Stroke::new(1.5, COLOR_ACCENT);
-        widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        widgets.active.bg_stroke = Stroke::new(1.5_f32, COLOR_ACCENT);
+        widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
         widgets.active.corner_radius = CornerRadius::same(5);
         widgets.active.expansion = 1.0;
 
         widgets.open.bg_fill = COLOR_WIDGET_INACTIVE;
         widgets.open.weak_bg_fill = COLOR_WIDGET_INACTIVE;
-        widgets.open.bg_stroke = Stroke::new(1.0, COLOR_ACCENT);
-        widgets.open.fg_stroke = Stroke::new(1.0, COLOR_TEXT_PRIMARY);
+        widgets.open.bg_stroke = Stroke::new(1.0_f32, COLOR_ACCENT);
+        widgets.open.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT_PRIMARY);
         widgets.open.corner_radius = CornerRadius::same(5);
 
         let spacing = &mut style.spacing;
@@ -144,11 +144,10 @@ pub fn apply_game_theme(ctx: &egui::Context) {
 
 /// Dark translucent frame for in-game HUD surfaces. Use when we want a panel
 /// to feel embedded in the scene rather than floating like a dev tool.
-#[must_use]
 pub fn game_panel_frame() -> egui::Frame {
     egui::Frame {
         fill: COLOR_BG_DEEP,
-        stroke: Stroke::new(1.0, COLOR_BORDER_SOFT),
+        stroke: Stroke::new(1.0_f32, COLOR_BORDER_SOFT),
         corner_radius: CornerRadius::same(8),
         inner_margin: Margin::same(10),
         outer_margin: Margin::ZERO,
@@ -158,7 +157,6 @@ pub fn game_panel_frame() -> egui::Frame {
 
 /// Full-screen backdrop frame used by menu / loading / settings CentralPanels
 /// so text stays readable over whatever the compute presenter paints behind.
-#[must_use]
 pub fn menu_backdrop_frame() -> egui::Frame {
     egui::Frame {
         fill: translucent(6, 9, 14, 210),

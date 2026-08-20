@@ -124,23 +124,23 @@ fn is_primary_region(seed: u64, region: PoiRegionCoord, spacing_regions: i32) ->
     let cell_z = region.z.div_euclid(spacing_regions);
     let origin_x = cell_x * spacing_regions;
     let origin_z = cell_z * spacing_regions;
-    let offset_x = i32::from(sample_region_offset(
+    let offset_x = sample_region_offset(
         seed ^ 0x7A11_AB1E,
         PoiRegionCoord {
             x: cell_x,
             z: cell_z,
         },
         0,
-    ))
+    )
     .rem_euclid(spacing_regions);
-    let offset_z = i32::from(sample_region_offset(
+    let offset_z = sample_region_offset(
         seed ^ 0x55A7_7A77,
         PoiRegionCoord {
             x: cell_x,
             z: cell_z,
         },
         1,
-    ))
+    )
     .rem_euclid(spacing_regions);
     region.x == origin_x + offset_x && region.z == origin_z + offset_z
 }

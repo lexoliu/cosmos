@@ -158,7 +158,6 @@ impl AchievementRegistry {
         self.achievements.is_empty()
     }
 
-    #[must_use]
     pub fn iter(&self) -> impl Iterator<Item = &AchievementDef> {
         self.achievements.iter()
     }
@@ -195,12 +194,10 @@ impl PlayerAchievements {
         current.min(def.criteria.target)
     }
 
-    #[must_use]
     pub fn unlocked_ids(&self) -> impl Iterator<Item = &AchievementId> {
         self.unlocked.iter()
     }
 
-    #[must_use]
     pub fn progress_entries(&self) -> impl Iterator<Item = (&AchievementId, &u64)> {
         self.progress.iter()
     }

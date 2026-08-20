@@ -394,7 +394,7 @@ impl ClientRuntime {
         let Some(movement) = movement else {
             return;
         };
-        if self.frame_index % 8 != 0 {
+        if !self.frame_index.is_multiple_of(8) {
             return;
         }
         let direction = camera.direction(movement);

@@ -66,7 +66,7 @@ fn draw_body_silhouette(
     let painter = ui.painter_at(rect);
     let center_x = rect.center().x;
     let top = rect.top() + 8.0;
-    let stroke = egui::Stroke::new(1.0, translucent(255, 255, 255, 36));
+    let stroke = egui::Stroke::new(1.0_f32, translucent(255, 255, 255, 36));
 
     let head_center = egui::pos2(center_x, top + 9.0);
     let head_radius = 9.0;
@@ -147,7 +147,7 @@ fn draw_vertical_survival_meter(ui: &mut egui::Ui, meter: SurvivalMeterRow<'_>) 
         painter.rect_stroke(
             rect,
             4.0,
-            egui::Stroke::new(1.0, translucent(255, 255, 255, 32)),
+            egui::Stroke::new(1.0_f32, translucent(255, 255, 255, 32)),
             egui::StrokeKind::Inside,
         );
         response.on_hover_text(format!("{} {}", meter.label, meter.value));

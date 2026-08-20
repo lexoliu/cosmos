@@ -170,7 +170,6 @@ impl PlanetRegistry {
             .and_then(|&index| self.planets.get(index))
     }
 
-    #[must_use]
     pub fn iter(&self) -> impl Iterator<Item = &PlanetDef> {
         self.planets.iter()
     }

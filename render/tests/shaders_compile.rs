@@ -40,8 +40,12 @@ fn all_shaders() -> Vec<(&'static str, &'static str)> {
 fn every_shader_parses_and_validates() {
     for (label, source) in all_shaders() {
         let resolved = resolve_includes(source);
-        let module = naga::front::wgsl::parse_str(&resolved)
-            .unwrap_or_else(|error| panic!("{label} failed to parse:\n{}", error.emit_to_string(&resolved)));
+        let module = naga::front::wgsl::parse_str(&resolved).unwrap_or_else(|error| {
+            panic!(
+                "{label} failed to parse:\n{}",
+                error.emit_to_string(&resolved)
+            )
+        });
         Validator::new(ValidationFlags::all(), Capabilities::all())
             .validate(&module)
             .unwrap_or_else(|error| panic!("{label} failed validation:\n{error:?}"));

@@ -12,7 +12,6 @@ use crate::{
     PlanetDef, PlanetRegistry, VegetationRegistry, generate_chunk, generate_chunks_parallel,
 };
 
-
 /// The block of chunks kept resident around the spawn point.
 ///
 /// Horizontal and vertical reach are separate on purpose. The player stands on

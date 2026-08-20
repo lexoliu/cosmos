@@ -4,7 +4,9 @@ use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::coord::{CHUNK_SIZE, CHUNK_VOLUME, ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::material::{MaterialDef, MaterialRegistry, Phase};
 use cosmos_core::voxel::{MaterialId, Voxel};
-use cosmos_net::{ChunkDataPacket, PlayerId, ServerFrame, ServerPacket, Tick, Vec3Wire, VoxelChange};
+use cosmos_net::{
+    ChunkDataPacket, PlayerId, ServerFrame, ServerPacket, Tick, Vec3Wire, VoxelChange,
+};
 use cosmos_planet::generate_chunk;
 use cosmos_voxel::{ChunkData, VoxelWorld};
 
@@ -31,7 +33,9 @@ pub fn generated_chunk(coord: ChunkCoord) -> ChunkData {
     let biomes = compiled_assets::biomes();
     let vegetation = compiled_assets::vegetation();
     let pois = compiled_assets::pois();
-    let planet = planets.get_by_name("start").expect("start planet definition");
+    let planet = planets
+        .get_by_name("start")
+        .expect("start planet definition");
     generate_chunk(planet, &biomes, &vegetation, &pois, coord)
 }
 
@@ -41,7 +45,9 @@ pub fn patterned_chunk(coord: ChunkCoord) -> ChunkData {
         material.phase_at_293k == Phase::Solid && !material.granular
     });
     let secondary = first_material_id(&materials, |material| material.granular);
-    let liquid = first_material_id(&materials, |material| material.phase_at_293k == Phase::Liquid);
+    let liquid = first_material_id(&materials, |material| {
+        material.phase_at_293k == Phase::Liquid
+    });
     let mut chunk = ChunkData::new(coord);
     for index in 0..CHUNK_VOLUME {
         let local = LocalPos::from_index(index);
@@ -57,7 +63,8 @@ pub fn patterned_chunk(coord: ChunkCoord) -> ChunkData {
         } else {
             Voxel {
                 material,
-                temperature: 293 + u16::try_from(index % 11).expect("temperature offset overflowed u16"),
+                temperature: 293
+                    + u16::try_from(index % 11).expect("temperature offset overflowed u16"),
                 ..Voxel::VACUUM
             }
         };
@@ -117,7 +124,9 @@ pub fn populated_simulation_world() -> (VoxelWorld, Vec<ChunkCoord>, MaterialReg
         material.phase_at_293k == Phase::Solid && !material.granular
     });
     let granular = first_material_id(&materials, |material| material.granular);
-    let liquid = first_material_id(&materials, |material| material.phase_at_293k == Phase::Liquid);
+    let liquid = first_material_id(&materials, |material| {
+        material.phase_at_293k == Phase::Liquid
+    });
     let active = vec![
         ChunkCoord { x: 0, y: 0, z: 0 },
         ChunkCoord { x: 1, y: 0, z: 0 },

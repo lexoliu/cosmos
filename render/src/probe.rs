@@ -105,7 +105,10 @@ pub struct ProbeReadback {
 impl std::fmt::Debug for ProbeReadback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProbeReadback")
-            .field("in_flight", &self.slots.iter().filter(|s| !s.is_free()).count())
+            .field(
+                "in_flight",
+                &self.slots.iter().filter(|s| !s.is_free()).count(),
+            )
             .field("latest", &self.latest)
             .finish()
     }

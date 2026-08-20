@@ -1,5 +1,5 @@
-use cosmos_core::direction::Direction;
 use cosmos_core::coord::WorldPos;
+use cosmos_core::direction::Direction;
 
 use crate::Tick;
 
@@ -62,8 +62,8 @@ impl PredictionHistory {
 
 #[cfg(test)]
 mod tests {
-    use cosmos_core::direction::Direction;
     use cosmos_core::coord::WorldPos;
+    use cosmos_core::direction::Direction;
 
     use super::{PredictedInput, PredictedState, PredictionHistory};
     use crate::Tick;
@@ -144,7 +144,10 @@ mod tests {
         history.push_state(predicted_state(4, 9));
         history.push_state(predicted_state(5, 10));
 
-        assert_eq!(history.predicted_state(Tick(5)), Some(&predicted_state(5, 10)));
+        assert_eq!(
+            history.predicted_state(Tick(5)),
+            Some(&predicted_state(5, 10))
+        );
         assert_eq!(history.predicted_state(Tick(6)), None);
     }
 
@@ -176,6 +179,9 @@ mod tests {
         );
         assert_eq!(history.predicted_state(Tick(1)), None);
         assert_eq!(history.predicted_state(Tick(2)), None);
-        assert_eq!(history.predicted_state(Tick(3)), Some(&predicted_state(3, 3)));
+        assert_eq!(
+            history.predicted_state(Tick(3)),
+            Some(&predicted_state(3, 3))
+        );
     }
 }

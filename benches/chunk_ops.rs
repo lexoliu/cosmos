@@ -34,8 +34,9 @@ fn bench_chunk_ops(c: &mut Criterion) {
                         LocalPos::from_index(index),
                         Voxel {
                             material,
-                            temperature: 293 + u16::try_from(index % 9)
-                                .expect("benchmark temperature overflowed u16"),
+                            temperature: 293
+                                + u16::try_from(index % 9)
+                                    .expect("benchmark temperature overflowed u16"),
                             ..Voxel::VACUUM
                         },
                     );

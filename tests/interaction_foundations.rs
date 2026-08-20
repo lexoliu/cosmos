@@ -368,7 +368,12 @@ fn signal_probe_hud_surfaces_target_machine_diagnostics() {
         .target_diagnostics
         .expect("signal probe should expose diagnostics");
     assert_eq!(diagnostics.title, "Signal Probe");
-    assert!(diagnostics.lines.iter().any(|line| line == "Machine Working"));
+    assert!(
+        diagnostics
+            .lines
+            .iter()
+            .any(|line| line == "Machine Working")
+    );
     assert!(diagnostics.lines.iter().any(|line| line == "Progress 0%"));
     assert!(diagnostics.lines.iter().any(|line| line == "Power 100%"));
 }

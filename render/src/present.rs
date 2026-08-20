@@ -142,39 +142,54 @@ impl GraphTextures {
     fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let storage_sampled =
             wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
-        let make =
-            |label: &str, format: wgpu::TextureFormat, w: u32, h: u32| {
-                let tex = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: w.max(1),
-                        height: h.max(1),
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: storage_sampled,
-                    view_formats: &[],
-                });
-                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-                (tex, view)
-            };
-        let (pos_depth, pos_depth_view) =
-            make("graph pos_depth", wgpu::TextureFormat::Rgba32Float, width, height);
+        let make = |label: &str, format: wgpu::TextureFormat, w: u32, h: u32| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: storage_sampled,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let (pos_depth, pos_depth_view) = make(
+            "graph pos_depth",
+            wgpu::TextureFormat::Rgba32Float,
+            width,
+            height,
+        );
         let (normal_material, normal_material_view) = make(
             "graph normal_material",
             wgpu::TextureFormat::Rgba32Uint,
             width,
             height,
         );
-        let (shadow_mask, shadow_mask_view) =
-            make("graph shadow_mask", wgpu::TextureFormat::R32Float, width, height);
-        let (hdr_a, hdr_a_view) =
-            make("graph hdr_a", wgpu::TextureFormat::Rgba16Float, width, height);
-        let (hdr_b, hdr_b_view) =
-            make("graph hdr_b", wgpu::TextureFormat::Rgba16Float, width, height);
+        let (shadow_mask, shadow_mask_view) = make(
+            "graph shadow_mask",
+            wgpu::TextureFormat::R32Float,
+            width,
+            height,
+        );
+        let (hdr_a, hdr_a_view) = make(
+            "graph hdr_a",
+            wgpu::TextureFormat::Rgba16Float,
+            width,
+            height,
+        );
+        let (hdr_b, hdr_b_view) = make(
+            "graph hdr_b",
+            wgpu::TextureFormat::Rgba16Float,
+            width,
+            height,
+        );
         let mip0_w = (width / 2).max(1);
         let mip0_h = (height / 2).max(1);
         let mip1_w = (mip0_w / 2).max(1);
@@ -211,12 +226,7 @@ impl GraphTextures {
             mip0_w,
             mip0_h,
         );
-        let (gi, gi_view) = make(
-            "graph gi",
-            wgpu::TextureFormat::Rgba16Float,
-            mip0_w,
-            mip0_h,
-        );
+        let (gi, gi_view) = make("graph gi", wgpu::TextureFormat::Rgba16Float, mip0_w, mip0_h);
         let (gi_denoised, gi_denoised_view) = make(
             "graph gi denoised",
             wgpu::TextureFormat::Rgba16Float,
@@ -263,7 +273,7 @@ impl GraphTextures {
             reflect_extent: (mip0_w, mip0_h),
             vol_view,
             vol_extent: (mip0_w, mip0_h),
-                    _pos_depth: pos_depth,
+            _pos_depth: pos_depth,
             _normal_material: normal_material,
             _shadow_mask: shadow_mask,
             _hdr_a: hdr_a,
@@ -351,12 +361,7 @@ impl GraphPipelines {
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba32Uint),
             ],
         });
-        let raymarch = make_pipeline(
-            device,
-            "graph raymarch",
-            &raymarch_layout,
-            &raymarch_shader,
-        );
+        let raymarch = make_pipeline(device, "graph raymarch", &raymarch_layout, &raymarch_shader);
 
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph shadow bgl"),
@@ -511,12 +516,7 @@ impl GraphPipelines {
                 storage_buffer_entry(2, false),
             ],
         });
-        let exposure = make_pipeline(
-            device,
-            "graph exposure",
-            &exposure_layout,
-            &exposure_shader,
-        );
+        let exposure = make_pipeline(device, "graph exposure", &exposure_layout, &exposure_shader);
 
         let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph composite bgl"),
@@ -622,10 +622,7 @@ fn storage_buffer_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutE
     }
 }
 
-fn storage_texture_entry(
-    binding: u32,
-    format: wgpu::TextureFormat,
-) -> wgpu::BindGroupLayoutEntry {
+fn storage_texture_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -1071,7 +1068,11 @@ impl ComputePresenter {
                 mapped_at_creation: false,
             });
         }
-        let data: &[u32] = if scene_words.is_empty() { &[0] } else { scene_words };
+        let data: &[u32] = if scene_words.is_empty() {
+            &[0]
+        } else {
+            scene_words
+        };
         queue.write_buffer(&self.scene_words, 0, cast_slice(data));
     }
 
@@ -1358,9 +1359,7 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.reflect_view,
-                    ),
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.reflect_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 15,
@@ -1754,7 +1753,11 @@ impl ComputePresenter {
     }
 
     fn clear_probe(&self, queue: &wgpu::Queue) {
-        queue.write_buffer(&self.probe, 0, bytemuck::bytes_of(&InteractionProbe::empty()));
+        queue.write_buffer(
+            &self.probe,
+            0,
+            bytemuck::bytes_of(&InteractionProbe::empty()),
+        );
     }
 
     pub fn encode_compute_only(

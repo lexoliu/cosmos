@@ -203,8 +203,11 @@ impl BiomeSampler {
         world_x: i64,
         world_z: i64,
     ) -> ColumnSample {
-        let temperature_signal =
-            (self.temperature_noise.get_noise_2d(world_x as f32, world_z as f32) + 1.0) * 0.5;
+        let temperature_signal = (self
+            .temperature_noise
+            .get_noise_2d(world_x as f32, world_z as f32)
+            + 1.0)
+            * 0.5;
 
         let surface_y = surface_height_at(planet, terrain_noise, world_x, world_z)
             .unwrap_or(planet.center.y + planet.radius);
@@ -213,7 +216,9 @@ impl BiomeSampler {
         } else {
             0.0
         };
-        let moisture_signal = ((self.moisture_noise.get_noise_2d(world_x as f32, world_z as f32)
+        let moisture_signal = ((self
+            .moisture_noise
+            .get_noise_2d(world_x as f32, world_z as f32)
             + 1.0)
             * 0.5
             * 0.75
@@ -1210,7 +1215,8 @@ mod tests {
     use cosmos_core::poi::PoiRegistry;
 
     use crate::{
-        PlanetRegistry, VegetationRegistry, generate_chunk, generate_chunks_parallel, poi::generate_poi,
+        PlanetRegistry, VegetationRegistry, generate_chunk, generate_chunks_parallel,
+        poi::generate_poi,
     };
 
     fn biomes() -> BiomeRegistry {
@@ -1267,8 +1273,7 @@ mod tests {
             ChunkCoord { x: 1, y: 7, z: 0 },
             ChunkCoord { x: 0, y: 8, z: 0 },
         ];
-        let generated =
-            generate_chunks_parallel(planet, &biomes(), &vegetation(), &pois(), coords);
+        let generated = generate_chunks_parallel(planet, &biomes(), &vegetation(), &pois(), coords);
         assert_eq!(generated.len(), 3);
     }
 

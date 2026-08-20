@@ -187,7 +187,11 @@ mod tests {
         )))
         .expect("parse planets.toml");
         let start = registry.get_by_name("start").expect("start planet");
-        assert_eq!(start.radius, 256);
+        // Spec 03 fixes the starter planet at a 5 km surface radius; the
+        // horizon, the orbit numbers and the gameplay distances are all
+        // derived from it, so it is pinned here rather than left to drift.
+        assert_eq!(start.radius, 5000);
+        assert_eq!(start.atmosphere_height, 8000);
         assert_eq!(start.surface_material, 5);
         assert_eq!(start.core_material, 1);
         assert!(start.has_atmosphere);

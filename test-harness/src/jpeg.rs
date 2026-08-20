@@ -6,6 +6,7 @@ use crate::headless_gpu::HeadlessGpu;
 use crate::preset::ScenePreset;
 use cosmos_core::behavior::BehaviorTreeRegistry;
 use cosmos_core::biome::BiomeRegistry;
+use cosmos_core::coord::WorldPos;
 use cosmos_core::creature::CreatureRegistry;
 use cosmos_core::poi::PoiRegistry;
 use cosmos_planet::VegetationRegistry;
@@ -19,6 +20,28 @@ use cosmos_render::{
 /// The exposure pass moves 40% of the way to its target per frame when
 /// brightening and 6% when darkening, so darkening is what sets this count.
 const ADAPTATION_SETTLE_FRAMES: usize = 64;
+
+/// The standing position above the topmost solid voxel in `column`.
+fn camera_on_surface(world: &GameWorld, column: WorldPos) -> WorldPos {
+    /// How far above and below the declared spawn to look for ground.
+    const SEARCH_RANGE: i64 = 64;
+    /// Eye clearance above the surface, in voxels.
+    const STAND_HEIGHT: i64 = 2;
+
+    for offset in (-SEARCH_RANGE..=SEARCH_RANGE).rev() {
+        let probe = WorldPos {
+            y: column.y + offset,
+            ..column
+        };
+        if world.voxels().get_voxel(probe).material != 0 {
+            return WorldPos {
+                y: probe.y + STAND_HEIGHT,
+                ..column
+            };
+        }
+    }
+    panic!("no ground within {SEARCH_RANGE} voxels of the spawn column at {column:?}");
+}
 
 pub async fn render_present_shader_to_frame(
     width: u32,
@@ -66,8 +89,15 @@ pub async fn render_present_shader_to_frame(
     .expect("parse materials.toml");
     let active_planet = planets.get_by_name("start").expect("start planet").clone();
     let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-    world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-    let camera_origin = active_planet.spawn_point.expect("start planet spawn point");
+    world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 2));
+    // Stand the camera on the ground rather than at the planet's declared
+    // spawn altitude. That altitude is fixed while the terrain under it moves
+    // with the noise, so depending on the seed it lands inside rock or well
+    // above it — and a golden image of the inside of a rock proves nothing.
+    let camera_origin = camera_on_surface(
+        &world,
+        active_planet.spawn_point.expect("start planet spawn point"),
+    );
 
     // The scene must be packed by the same code the client uses. This harness
     // used to open-code a flat `[count, (x, y, z, offset, len).., payload]`

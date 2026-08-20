@@ -8,8 +8,8 @@ use crate::protocol::{
 };
 use crate::transport::{StreamChannel, StreamRoute};
 use bitcode::{Decode, Encode};
-use cosmos_core::direction::Direction;
 use cosmos_core::coord::WorldPos;
+use cosmos_core::direction::Direction;
 use cosmos_core::script::ScriptProgram;
 use serde::{Deserialize, Serialize};
 

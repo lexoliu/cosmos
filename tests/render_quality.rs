@@ -16,7 +16,10 @@ struct Graphics {
 fn a_render_scale_outside_the_supported_range_fails_to_load() {
     let valid: Graphics =
         toml::from_str("render_scale = 0.67").expect("a scale inside the range must load");
-    assert_eq!(valid.render_scale, QualityPreset::Medium.default_render_scale());
+    assert_eq!(
+        valid.render_scale,
+        QualityPreset::Medium.default_render_scale()
+    );
 
     assert!(
         toml::from_str::<Graphics>("render_scale = 2.0").is_err(),

@@ -74,9 +74,7 @@ impl ComputeShaderKind {
             Self::Raymarch | Self::Shadow | Self::Shade | Self::Atmosphere | Self::Composite => {
                 ComputePassScale::Full
             }
-            Self::Gi | Self::Denoise | Self::Reflect | Self::Volumetric => {
-                ComputePassScale::Half
-            }
+            Self::Gi | Self::Denoise | Self::Reflect | Self::Volumetric => ComputePassScale::Half,
             Self::BloomExtract | Self::BloomDownsample | Self::BloomUpsample => {
                 ComputePassScale::BloomMip
             }

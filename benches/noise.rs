@@ -32,8 +32,13 @@ fn bench_noise(c: &mut Criterion) {
 
     group.bench_function("generate_chunk_batch_32", |b| {
         b.iter(|| {
-            let chunks =
-                generate_chunks_parallel(&planet, &biomes, &vegetation, &pois, batch_coords.clone());
+            let chunks = generate_chunks_parallel(
+                &planet,
+                &biomes,
+                &vegetation,
+                &pois,
+                batch_coords.clone(),
+            );
             black_box(chunks);
         });
     });

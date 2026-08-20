@@ -6,6 +6,7 @@
 //! forever. These drive the streamer directly rather than through the client,
 //! so they check the behaviour rather than the plumbing.
 
+use cosmos::streaming::ChunkStreamer;
 use cosmos_core::behavior::BehaviorTreeRegistry;
 use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::{ChunkCoord, LocalPos};
@@ -13,7 +14,6 @@ use cosmos_core::creature::CreatureRegistry;
 use cosmos_core::poi::PoiRegistry;
 use cosmos_core::voxel::Voxel;
 use cosmos_planet::{GameWorld, PlanetRegistry, SpawnArea, VegetationRegistry};
-use cosmos::streaming::ChunkStreamer;
 use std::time::{Duration, Instant};
 
 fn registries() -> (
@@ -104,7 +104,10 @@ fn the_area_around_the_player_fills_in() {
     let mut harness = harness();
     let centre = ChunkCoord { x: 0, y: 8, z: 0 };
     let filled = pump(&mut harness, centre, |world| area_around(world, centre));
-    assert!(filled, "the streamer never filled the area around the player");
+    assert!(
+        filled,
+        "the streamer never filled the area around the player"
+    );
     assert_eq!(harness.world.voxels().len(), AREA.chunk_count());
 }
 
@@ -119,11 +122,7 @@ fn walking_away_generates_new_ground_and_drops_the_old() {
     );
 
     // Ten chunks away is well outside both the load area and the margin.
-    let destination = ChunkCoord {
-        x: 10,
-        y: 8,
-        z: 0,
-    };
+    let destination = ChunkCoord { x: 10, y: 8, z: 0 };
     let arrived = pump(&mut harness, destination, |world| {
         !resident(world, start) && area_around(world, destination)
     });
@@ -159,11 +158,7 @@ fn a_chunk_the_player_edited_is_never_evicted() {
     );
     assert!(harness.world.voxels().is_edited(start));
 
-    let destination = ChunkCoord {
-        x: 10,
-        y: 8,
-        z: 0,
-    };
+    let destination = ChunkCoord { x: 10, y: 8, z: 0 };
     assert!(
         pump(&mut harness, destination, |world| resident(
             world,

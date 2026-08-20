@@ -40,7 +40,11 @@ pub fn draw_build_tools(
                 ui.radio_value(&mut shape, BrushShape::Line, &hud.build_tools.line_label);
                 ui.radio_value(&mut shape, BrushShape::Plane, &hud.build_tools.plane_label);
                 ui.radio_value(&mut shape, BrushShape::Box, &hud.build_tools.box_label);
-                ui.radio_value(&mut shape, BrushShape::Sphere, &hud.build_tools.sphere_label);
+                ui.radio_value(
+                    &mut shape,
+                    BrushShape::Sphere,
+                    &hud.build_tools.sphere_label,
+                );
                 ui.radio_value(
                     &mut shape,
                     BrushShape::Cylinder,
@@ -120,7 +124,10 @@ pub fn draw_build_tools(
                     )
                 })
                 .unwrap_or_else(|| hud_strings.blueprint_none.clone());
-            ui.label(format!("{}: {}", hud_strings.blueprint_active, active_value));
+            ui.label(format!(
+                "{}: {}",
+                hud_strings.blueprint_active, active_value
+            ));
             ui.horizontal(|ui| {
                 ui.label(&hud_strings.blueprint_name);
                 ui.add(
@@ -143,7 +150,10 @@ pub fn draw_build_tools(
             let blueprint_name = session.blueprint_name().trim().to_owned();
             let can_capture = selection.is_some_and(|selection| selection.capturable);
             if ui
-                .add_enabled(can_capture, egui::Button::new(&hud_strings.blueprint_capture))
+                .add_enabled(
+                    can_capture,
+                    egui::Button::new(&hud_strings.blueprint_capture),
+                )
                 .clicked()
             {
                 let _ = session.capture_blueprint_selection();
@@ -257,7 +267,10 @@ pub fn draw_build_tools(
                     }
                 }
                 if ui
-                    .add_enabled(has_blueprint, egui::Button::new(&hud_strings.blueprint_stamp))
+                    .add_enabled(
+                        has_blueprint,
+                        egui::Button::new(&hud_strings.blueprint_stamp),
+                    )
                     .clicked()
                 {
                     if session.stamp_active_blueprint() {

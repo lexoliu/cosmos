@@ -28,11 +28,7 @@ pub fn draw_pause_menu(
         egui::Order::Middle,
         egui::Id::new("pause_menu_scrim"),
     ));
-    scrim_painter.rect_filled(
-        screen_rect,
-        0.0,
-        translucent(0, 0, 0, 140),
-    );
+    scrim_painter.rect_filled(screen_rect, 0.0, translucent(0, 0, 0, 140));
 
     let mut action = PauseMenuAction::None;
 

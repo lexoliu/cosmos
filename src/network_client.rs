@@ -72,9 +72,9 @@ impl RemoteClient {
             .connect(config.server_addr, &config.server_name)?
             .await?;
         let (mut outbound, mut inbound) = connection.accept_bi().await?;
-        let challenge = read_frame(&mut inbound).await?.ok_or(
-            RemoteClientError::ConnectionClosedDuringHandshake,
-        )?;
+        let challenge = read_frame(&mut inbound)
+            .await?
+            .ok_or(RemoteClientError::ConnectionClosedDuringHandshake)?;
         let nonce = auth_challenge_nonce(&challenge)?;
         let timestamp_millis = current_unix_millis()?;
         let auth = identity.sign_auth_request(
@@ -194,10 +194,7 @@ async fn read_message_bytes(recv: &mut RecvStream) -> Result<Option<Vec<u8>>, Re
     Ok(Some(bytes))
 }
 
-async fn write_message_bytes(
-    send: &mut SendStream,
-    bytes: &[u8],
-) -> Result<(), RemoteClientError> {
+async fn write_message_bytes(send: &mut SendStream, bytes: &[u8]) -> Result<(), RemoteClientError> {
     let len = u32::try_from(bytes.len()).expect("network frame exceeded u32::MAX");
     send.write_all(&len.to_le_bytes()).await?;
     send.write_all(bytes).await?;

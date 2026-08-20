@@ -120,7 +120,10 @@ pub(crate) fn draw_chat_area(
     egui::Area::new("chat_area".into())
         .anchor(
             Align2::LEFT_BOTTOM,
-            [params.chat_left_offset, if chat_open { -20.0 } else { -16.0 }],
+            [
+                params.chat_left_offset,
+                if chat_open { -20.0 } else { -16.0 },
+            ],
         )
         .show(ctx, |ui| {
             let chat_frame = if chat_open {

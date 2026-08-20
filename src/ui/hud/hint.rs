@@ -20,12 +20,7 @@ pub fn draw_hint(ctx: &egui::Context, hud: &SurvivalHudViewModel) {
                             .small()
                             .color(HINT_COLOR.gamma_multiply(0.65)),
                     );
-                    ui.label(
-                        RichText::new(text)
-                            .small()
-                            .color(HINT_COLOR)
-                            .italics(),
-                    );
+                    ui.label(RichText::new(text).small().color(HINT_COLOR).italics());
                 });
             });
         });

@@ -1424,23 +1424,21 @@ impl InGameSession {
             return false;
         };
         match command {
-            ChatCommand::Say { content } => {
-                match self.session_mode {
-                    SessionMode::Local => {
-                        self.chat.push(ChatEntry {
-                            sender: sender.to_owned(),
-                            content: content.clone(),
-                            kind: ChatMessageKind::Player,
-                        });
-                        self.pending_packets
-                            .push(ServerPacket::chat_broadcast(sender, content));
-                    }
-                    SessionMode::Remote => {
-                        self.pending_client_packets
-                            .push(ClientPacket::chat(content));
-                    }
+            ChatCommand::Say { content } => match self.session_mode {
+                SessionMode::Local => {
+                    self.chat.push(ChatEntry {
+                        sender: sender.to_owned(),
+                        content: content.clone(),
+                        kind: ChatMessageKind::Player,
+                    });
+                    self.pending_packets
+                        .push(ServerPacket::chat_broadcast(sender, content));
                 }
-            }
+                SessionMode::Remote => {
+                    self.pending_client_packets
+                        .push(ClientPacket::chat(content));
+                }
+            },
             ChatCommand::Whisper { player, content } => {
                 self.chat.push(ChatEntry {
                     sender: sender.to_owned(),
@@ -1975,7 +1973,10 @@ impl InGameSession {
 
     fn apply_remote_creature_update(&mut self, update: &cosmos_net::CreatureUpdate) {
         let Some(creature) = self.creatures.get_mut(&update.creature_id) else {
-            panic!("remote creature update referenced unknown id {}", update.creature_id);
+            panic!(
+                "remote creature update referenced unknown id {}",
+                update.creature_id
+            );
         };
         let origin = creature.actor.pose().position;
         if origin != update.pose.position {
@@ -2000,7 +2001,10 @@ impl InGameSession {
 
     fn apply_remote_creature_death(&mut self, death: &cosmos_net::CreatureDeath) {
         let Some(creature) = self.creatures.remove(&death.creature_id) else {
-            panic!("remote creature death referenced unknown id {}", death.creature_id);
+            panic!(
+                "remote creature death referenced unknown id {}",
+                death.creature_id
+            );
         };
         assert_eq!(
             creature.actor.pose().position,
@@ -2046,7 +2050,8 @@ impl InGameSession {
         };
         state.processor.compiled_cache = None;
         state.processor.running = script.running;
-        self.machine_blocks.insert(script.pos, state.machine.clone());
+        self.machine_blocks
+            .insert(script.pos, state.machine.clone());
         let _ = self
             .processor_radios
             .entry(script.pos)
@@ -2205,7 +2210,8 @@ impl InGameSession {
                 self.pending_remote_authoritative_ticks.push_back(*tick);
             }
             ServerPacket::EntityUpdate { player, position } => {
-                if self.session_mode == SessionMode::Remote && self.remote_player_id == Some(*player)
+                if self.session_mode == SessionMode::Remote
+                    && self.remote_player_id == Some(*player)
                 {
                     let authoritative_position = WorldPos {
                         x: position.x.round() as i64,
@@ -2222,8 +2228,7 @@ impl InGameSession {
             ServerPacket::Welcome { .. }
             | ServerPacket::AuthChallenge { .. }
             | ServerPacket::Pong { .. }
-            | ServerPacket::VoiceFrame { .. }
-            => {}
+            | ServerPacket::VoiceFrame { .. } => {}
         }
     }
 
@@ -2316,16 +2321,16 @@ impl InGameSession {
             processor.processor.compiled_cache = None;
             processor.processor.running = false;
             let program = match editor.language {
-                ScriptLanguage::Python => cosmos_core::script::ScriptProgram::Python(
-                    cosmos_core::script::PythonSource {
+                ScriptLanguage::Python => {
+                    cosmos_core::script::ScriptProgram::Python(cosmos_core::script::PythonSource {
                         source_text: editor.editor_buffer.clone(),
-                    },
-                ),
-                ScriptLanguage::Wasm => cosmos_core::script::ScriptProgram::Wasm(
-                    cosmos_core::script::WasmComponent {
+                    })
+                }
+                ScriptLanguage::Wasm => {
+                    cosmos_core::script::ScriptProgram::Wasm(cosmos_core::script::WasmComponent {
                         component_bytes: wasm.expect("remote wasm save requires compiled bytes"),
-                    },
-                ),
+                    })
+                }
             };
             self.pending_client_packets.push(ClientPacket::ScriptSave {
                 id: processor.processor.id,
@@ -2888,10 +2893,7 @@ impl InGameSession {
             && self.can_break_placed_voxel(pos)
     }
 
-    fn target_use_action_kind(
-        &self,
-        target: InteractionTarget,
-    ) -> Option<TargetActionPromptKind> {
+    fn target_use_action_kind(&self, target: InteractionTarget) -> Option<TargetActionPromptKind> {
         if !can_interact_with(&self.player, target.hit) {
             return None;
         }
@@ -3485,7 +3487,9 @@ impl InGameSession {
                     target,
                     seed_material,
                 )
-                .map_err(|error| format!("script agri.plant target {:?} failed: {}", target, error))?;
+                .map_err(|error| {
+                    format!("script agri.plant target {:?} failed: {}", target, error)
+                })?;
                 self.placed_voxels.insert(target);
                 Ok(())
             }
@@ -4774,8 +4778,7 @@ impl InGameSession {
             &mut self.pending_packets,
             material,
             target,
-        )
-        {
+        ) {
             self.placed_voxels.remove(&origin);
             self.placed_voxels.insert(next);
             robot.traveled_voxels += 1;
@@ -8535,7 +8538,14 @@ mod tests {
             position: cosmos_net::Vec3Wire::new(11.0, 12.0, 13.0),
         });
 
-        assert_eq!(session.player_position(), WorldPos { x: 11, y: 12, z: 13 });
+        assert_eq!(
+            session.player_position(),
+            WorldPos {
+                x: 11,
+                y: 12,
+                z: 13
+            }
+        );
         assert!(!session.tick_world());
     }
 
@@ -8654,8 +8664,10 @@ mod tests {
         let _ = session
             .world_mut()
             .set_voxel_lazy(moved_pos, cosmos_core::voxel::Voxel::VACUUM);
-        let material =
-            cosmos_core::creature::creature_display_material_runtime(&def, active_planet.surface_material);
+        let material = cosmos_core::creature::creature_display_material_runtime(
+            &def,
+            active_planet.surface_material,
+        );
 
         session.apply_server_packet(&ServerPacket::CreatureSpawn(cosmos_net::CreatureSpawn {
             creature_id: 88,
@@ -8669,7 +8681,10 @@ mod tests {
             variation: def.body_plan.variation,
             health: 17.0,
         }));
-        assert_eq!(session.world().voxels().get_voxel(spawn_pos).material, material);
+        assert_eq!(
+            session.world().voxels().get_voxel(spawn_pos).material,
+            material
+        );
         assert_eq!(
             session
                 .creatures
@@ -8691,14 +8706,14 @@ mod tests {
             fear: 0.2,
             fatigue: 0.1,
         }));
-        let creature = session
-            .creatures
-            .get(&88)
-            .expect("remote creature updated");
+        let creature = session.creatures.get(&88).expect("remote creature updated");
         assert_eq!(creature.actor.pose.position, moved_pos);
         assert_eq!(creature.health, 15.0);
         assert_eq!(session.world().voxels().get_voxel(spawn_pos).material, 0);
-        assert_eq!(session.world().voxels().get_voxel(moved_pos).material, material);
+        assert_eq!(
+            session.world().voxels().get_voxel(moved_pos).material,
+            material
+        );
         let death_pose = creature.actor.pose;
 
         session.apply_server_packet(&ServerPacket::CreatureDeath(cosmos_net::CreatureDeath {
@@ -8749,7 +8764,10 @@ mod tests {
         assert_eq!(processor.processor.chip, ComputeChip::SiliconControl);
         assert_eq!(processor.processor.language, ScriptLanguage::Python);
         assert!(processor.processor.running);
-        assert_eq!(session.world().voxels().get_voxel(pos).material, session.processor_material());
+        assert_eq!(
+            session.world().voxels().get_voxel(pos).material,
+            session.processor_material()
+        );
 
         assert!(session.open_processor_editor(pos));
         session.apply_server_packet(&ServerPacket::ScriptOutput {
@@ -8764,13 +8782,17 @@ mod tests {
             pos,
             error: "boom".into(),
         });
-        let editor = session.script_editor().expect("processor editor remains open");
+        let editor = session
+            .script_editor()
+            .expect("processor editor remains open");
         assert!(!editor.running);
         assert!(editor.terminal.iter().any(|entry| entry.text == "hi"));
-        assert!(editor
-            .terminal
-            .iter()
-            .any(|entry| entry.text == "saved processor script at tick 42"));
+        assert!(
+            editor
+                .terminal
+                .iter()
+                .any(|entry| entry.text == "saved processor script at tick 42")
+        );
         assert!(editor.terminal.iter().any(|entry| entry.text == "boom"));
         assert!(
             !session
@@ -8805,9 +8827,11 @@ mod tests {
             achievement_id: "lumberjack".into(),
         });
 
-        assert!(session
-            .progress()
-            .is_unlocked(&cosmos_core::achievement::AchievementId::new("lumberjack")));
+        assert!(
+            session
+                .progress()
+                .is_unlocked(&cosmos_core::achievement::AchievementId::new("lumberjack"))
+        );
         assert_eq!(session.drain_toasts().len(), 1);
         assert!(matches!(
             session.chat().history().last(),

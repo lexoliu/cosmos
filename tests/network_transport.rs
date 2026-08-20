@@ -1,11 +1,11 @@
+use cosmos::identity::LocalIdentity;
+use cosmos::network_client::{RemoteClient, RemoteClientConfig};
 use cosmos_core::actor::ActorPose;
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::creature::{BodyVariation, DropEntry};
 use cosmos_core::direction::Direction;
 use cosmos_core::identity::{DisplayName, IdentityCode};
 use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram, WasmComponent};
-use cosmos::identity::LocalIdentity;
-use cosmos::network_client::{RemoteClient, RemoteClientConfig};
 use cosmos_net::{
     AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ClientPacket, CreatureDeath, CreatureSpawn,
     CreatureUpdate, PlayerId, PlayerPresence, ScriptData, ServerFrame, ServerPacket, SessionId,
@@ -332,10 +332,12 @@ async fn remote_client_connects_to_real_server_and_streams_frames() {
     })
     .await;
     assert!(!chunks.chunk_data.is_empty());
-    assert!(chunks
-        .chunk_data
-        .iter()
-        .all(|packet| matches!(packet, ServerPacket::ChunkData(_))));
+    assert!(
+        chunks
+            .chunk_data
+            .iter()
+            .all(|packet| matches!(packet, ServerPacket::ChunkData(_)))
+    );
 
     client.close(b"done");
     shutdown_tx.send(()).expect("signal server shutdown");
@@ -372,7 +374,10 @@ async fn recv_frame_until(
     let deadline = Instant::now() + timeout_duration;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(remaining > Duration::ZERO, "timed out waiting for server frame");
+        assert!(
+            remaining > Duration::ZERO,
+            "timed out waiting for server frame"
+        );
         let frame = timeout(remaining, client.recv_frame())
             .await
             .expect("read frame timed out")

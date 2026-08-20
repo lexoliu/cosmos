@@ -1,8 +1,8 @@
-use std::path::PathBuf;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::achievement::AchievementRegistry;
@@ -460,10 +460,7 @@ impl CosmosApp {
                         1,
                     ),
                 );
-                AppScreen::RemoteLoading(RemoteLoadingState::new(
-                    launch,
-                    LoadingPhase::OpenHost,
-                ))
+                AppScreen::RemoteLoading(RemoteLoadingState::new(launch, LoadingPhase::OpenHost))
             }
             StartMenuAction::JoinServer => {
                 let (display_name, server_addr) = match &mut self.screen {
@@ -496,11 +493,10 @@ impl CosmosApp {
                         player_name: display_name,
                         session: next_session_id(),
                         protocol: cosmos_server::ServerConfig::CURRENT_PROTOCOL,
-                        region: subscribe_region_from_center(cosmos_core::coord::ChunkCoord {
-                            x: 0,
-                            y: 0,
-                            z: 0,
-                        }, 1),
+                        region: subscribe_region_from_center(
+                            cosmos_core::coord::ChunkCoord { x: 0, y: 0, z: 0 },
+                            1,
+                        ),
                     }),
                     LoadingPhase::ConnectServer,
                 ))
@@ -520,13 +516,13 @@ impl CosmosApp {
             if self.remote_session_active {
                 false
             } else {
-            save::save_singleplayer_session(&self.save_dir, session, elapsed)
-                .expect("save singleplayer session");
-            if let Some(thumbnail_jpeg) = thumbnail_jpeg {
-                save::save_thumbnail_jpeg(&self.save_dir, thumbnail_jpeg)
-                    .expect("save singleplayer thumbnail");
-            }
-            true
+                save::save_singleplayer_session(&self.save_dir, session, elapsed)
+                    .expect("save singleplayer session");
+                if let Some(thumbnail_jpeg) = thumbnail_jpeg {
+                    save::save_thumbnail_jpeg(&self.save_dir, thumbnail_jpeg)
+                        .expect("save singleplayer thumbnail");
+                }
+                true
             }
         } else {
             false
@@ -550,12 +546,12 @@ impl CosmosApp {
         let elapsed = self.elapsed_session_time();
         if let AppScreen::InGame(session) = &self.screen {
             if !self.remote_session_active {
-            save::save_singleplayer_session(&self.save_dir, session, elapsed)
-                .expect("save singleplayer session");
-            if let Some(thumbnail_jpeg) = thumbnail_jpeg {
-                save::save_thumbnail_jpeg(&self.save_dir, thumbnail_jpeg)
-                    .expect("save singleplayer thumbnail");
-            }
+                save::save_singleplayer_session(&self.save_dir, session, elapsed)
+                    .expect("save singleplayer session");
+                if let Some(thumbnail_jpeg) = thumbnail_jpeg {
+                    save::save_thumbnail_jpeg(&self.save_dir, thumbnail_jpeg)
+                        .expect("save singleplayer thumbnail");
+                }
             }
             self.session_started_at = None;
         }
@@ -884,9 +880,7 @@ fn next_session_id() -> cosmos_net::SessionId {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is before unix epoch")
         .as_millis();
-    cosmos_net::SessionId(
-        u64::try_from(millis).expect("unix epoch milliseconds overflowed u64"),
-    )
+    cosmos_net::SessionId(u64::try_from(millis).expect("unix epoch milliseconds overflowed u64"))
 }
 
 #[cfg(test)]
@@ -895,9 +889,9 @@ mod tests {
 
     use super::{AppScreen, CosmosApp};
     use crate::game_mode::GameMode;
+    use crate::i18n::{Language, Localizer};
     use crate::identity::{FriendList, LocalIdentity};
     use crate::ingame::InGameSession;
-    use crate::i18n::{Language, Localizer};
     use crate::loading::LoadingPhase;
     use crate::menu::{DEFAULT_HOST_PORT, StartMenuAction, StartMenuState};
     use crate::network_session::RemoteSessionLaunch;

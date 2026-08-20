@@ -18,7 +18,6 @@ pub const fn translucent(red: u8, green: u8, blue: u8, alpha: u8) -> Color32 {
     )
 }
 
-
 const COLOR_BG_DEEP: Color32 = translucent(10, 13, 18, 224);
 const COLOR_BG_PANEL: Color32 = translucent(18, 23, 30, 180);
 const COLOR_BG_TRANSPARENT: Color32 = translucent(0, 0, 0, 0);
@@ -209,8 +208,7 @@ mod tests {
         for theme in [egui::Theme::Dark, egui::Theme::Light] {
             let style = ctx.style_of(theme);
             assert_eq!(
-                style.visuals.window_fill,
-                COLOR_BG_DEEP,
+                style.visuals.window_fill, COLOR_BG_DEEP,
                 "{theme:?} style was left at egui's defaults"
             );
             assert_eq!(style.visuals.override_text_color, Some(COLOR_TEXT_PRIMARY));

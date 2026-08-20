@@ -388,7 +388,6 @@ impl InputBindings {
     }
 }
 
-
 /// How far the world is generated around the player, in chunks.
 ///
 /// The client used to hardcode a radius of one chunk: a 3x3x3 box, 96 voxels
@@ -725,7 +724,10 @@ mod tests {
     #[test]
     fn default_settings_favor_playable_runtime_budget() {
         let settings = AppSettings::default();
-        assert_eq!(settings.render_scale, QualityPreset::Medium.default_render_scale());
+        assert_eq!(
+            settings.render_scale,
+            QualityPreset::Medium.default_render_scale()
+        );
         assert_eq!(settings.fps_cap, Some(60));
     }
 
@@ -747,7 +749,10 @@ mod tests {
         std::fs::write(&path, legacy_source).expect("write legacy settings");
 
         let loaded = AppSettings::load_or_default(&path).expect("load migrated settings");
-        assert_eq!(loaded.render_scale, QualityPreset::Medium.default_render_scale());
+        assert_eq!(
+            loaded.render_scale,
+            QualityPreset::Medium.default_render_scale()
+        );
         assert_eq!(loaded.fps_cap, Some(60));
 
         let persisted = std::fs::read_to_string(&path).expect("read migrated settings");

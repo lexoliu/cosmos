@@ -58,8 +58,7 @@ impl RenderBenchmarkContext {
             )))
             .expect("parse behavior_trees.toml");
             let active_planet = planets.get_by_name("start").expect("start planet").clone();
-            let mut world =
-                GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
+            let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
             world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
             let camera_origin = active_planet.spawn_point.expect("start planet spawn point");
 
@@ -80,12 +79,8 @@ impl RenderBenchmarkContext {
                 "ray-march benchmark needs a populated scene to be meaningful"
             );
 
-            let mut presenter = ComputePresenter::new(
-                &gpu.device,
-                wgpu::TextureFormat::Bgra8UnormSrgb,
-                640,
-                360,
-            );
+            let mut presenter =
+                ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Bgra8UnormSrgb, 640, 360);
             presenter.set_render_scale(&gpu.device, &gpu.queue, RenderScale::full());
             presenter.set_frame_index(0);
             presenter.set_camera_origin(
@@ -111,11 +106,11 @@ fn bench_ray_march(c: &mut Criterion) {
     let mut context = RenderBenchmarkContext::new();
     group.bench_function("present_first_voxel_rgb_640x360", |b| {
         b.iter(|| {
-            black_box(
-                context
-                    .presenter
-                    .render_to_rgb(&context.gpu.device, &context.gpu.queue, context.preset),
-            );
+            black_box(context.presenter.render_to_rgb(
+                &context.gpu.device,
+                &context.gpu.queue,
+                context.preset,
+            ));
         });
     });
     group.finish();

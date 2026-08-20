@@ -1,3 +1,4 @@
+use crate::ui::visuals::translucent;
 use egui::{Align2, Color32, CornerRadius, Margin, RichText, Stroke};
 
 use crate::interaction::AchievementToastViewModel;
@@ -28,7 +29,7 @@ pub fn draw_toasts(ctx: &egui::Context, visible_toasts: &[VisibleToast]) {
 fn draw_toast(ui: &mut egui::Ui, toast: &VisibleToast) {
     let alpha = toast.alpha;
     let frame = egui::Frame {
-        fill: Color32::from_rgba_premultiplied(14, 18, 24, alpha.saturating_sub(40)),
+        fill: translucent(14, 18, 24, alpha.saturating_sub(40)),
         stroke: Stroke::new(1.0, with_alpha(ACCENT_GOLD, alpha / 2)),
         corner_radius: CornerRadius::same(6),
         inner_margin: Margin::symmetric(12, 8),
@@ -37,7 +38,7 @@ fn draw_toast(ui: &mut egui::Ui, toast: &VisibleToast) {
             offset: [0, 3],
             blur: 12,
             spread: 0,
-            color: Color32::from_rgba_premultiplied(0, 0, 0, alpha / 3),
+            color: translucent(0, 0, 0, alpha / 3),
         },
     };
     frame.show(ui, |ui| {

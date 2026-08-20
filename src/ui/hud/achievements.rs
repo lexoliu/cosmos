@@ -1,3 +1,4 @@
+use crate::ui::visuals::translucent;
 use egui::{Align2, Color32, RichText};
 
 use crate::interaction::{AchievementMenuViewModel, AchievementTreeEntryViewModel};
@@ -5,8 +6,8 @@ use crate::ui::visuals::{accent_color, game_panel_frame};
 
 const COLOR_UNLOCKED: Color32 = Color32::from_rgb(120, 220, 160);
 const COLOR_IN_PROGRESS: Color32 = Color32::from_rgb(232, 200, 120);
-const COLOR_LOCKED: Color32 = Color32::from_rgba_premultiplied(190, 200, 210, 200);
-const COLOR_HIDDEN: Color32 = Color32::from_rgba_premultiplied(140, 148, 160, 180);
+const COLOR_LOCKED: Color32 = translucent(190, 200, 210, 200);
+const COLOR_HIDDEN: Color32 = translucent(140, 148, 160, 180);
 
 pub fn draw_achievements(
     ctx: &egui::Context,
@@ -66,7 +67,7 @@ fn draw_entry(ui: &mut egui::Ui, entry: &AchievementTreeEntryViewModel) {
             ui.label(
                 RichText::new(&entry.description)
                     .small()
-                    .color(Color32::from_rgba_premultiplied(220, 226, 232, 180)),
+                    .color(translucent(220, 226, 232, 180)),
             );
         });
     }

@@ -1,7 +1,11 @@
+use crate::ui::visuals::translucent;
 use egui::{Align2, Color32, RichText};
 
 use crate::interaction::SurvivalHudViewModel;
 use crate::ui::frames::compact_panel_frame;
+
+/// Width of the corner survival panel, in points.
+const SURVIVAL_CLUSTER_WIDTH: f32 = 288.0;
 
 pub fn draw_survival_cluster(ctx: &egui::Context, hud: &SurvivalHudViewModel, frame_index: u32) {
     let meters = [
@@ -30,6 +34,11 @@ pub fn draw_survival_cluster(ctx: &egui::Context, hud: &SurvivalHudViewModel, fr
         .anchor(Align2::LEFT_BOTTOM, [16.0, -16.0])
         .show(ctx, |ui| {
             compact_panel_frame().show(ui, |ui| {
+                // An auto-sized `Area` offers its content the whole window, and
+                // `vertical_centered` takes all of it — so without a width this
+                // corner panel stretched its frame clear across the screen and
+                // dimmed the play area behind it.
+                ui.set_max_width(SURVIVAL_CLUSTER_WIDTH);
                 ui.vertical_centered(|ui| {
                     draw_body_silhouette(ui, &hud.body_silhouette, frame_index);
                 });
@@ -57,7 +66,7 @@ fn draw_body_silhouette(
     let painter = ui.painter_at(rect);
     let center_x = rect.center().x;
     let top = rect.top() + 8.0;
-    let stroke = egui::Stroke::new(1.0, Color32::from_rgba_premultiplied(255, 255, 255, 36));
+    let stroke = egui::Stroke::new(1.0, translucent(255, 255, 255, 36));
 
     let head_center = egui::pos2(center_x, top + 9.0);
     let head_radius = 9.0;
@@ -133,12 +142,12 @@ fn draw_vertical_survival_meter(ui: &mut egui::Ui, meter: SurvivalMeterRow<'_>) 
             egui::pos2(rect.left(), rect.bottom() - fill_height),
             rect.right_bottom(),
         );
-        painter.rect_filled(rect, 4.0, Color32::from_rgba_premultiplied(255, 255, 255, 18));
+        painter.rect_filled(rect, 4.0, translucent(255, 255, 255, 18));
         painter.rect_filled(fill_rect, 4.0, survival_meter_color(meter.value));
         painter.rect_stroke(
             rect,
             4.0,
-            egui::Stroke::new(1.0, Color32::from_rgba_premultiplied(255, 255, 255, 32)),
+            egui::Stroke::new(1.0, translucent(255, 255, 255, 32)),
             egui::StrokeKind::Inside,
         );
         response.on_hover_text(format!("{} {}", meter.label, meter.value));

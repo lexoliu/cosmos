@@ -1306,19 +1306,28 @@ mod tests {
         let biomes = biomes();
         let vegetation = vegetation();
         let pois = pois();
-        let a = generate_chunk(
-            planet,
-            &biomes,
-            &vegetation,
-            &pois,
-            ChunkCoord { x: 0, y: 7, z: 0 },
-        );
+        // Take the chunks from the planet's nominal surface rather than a
+        // hardcoded height. Two chunks deep in the core are both uniformly core
+        // material, and two chunks in the sky are both empty — either way a
+        // fixed coordinate quietly stops testing anything once the planet is
+        // rescaled, which is exactly what happened to the `y = 7` this
+        // replaces.
+        let (surface, _) = cosmos_core::coord::WorldPos {
+            x: 0,
+            y: planet.center.y + planet.radius,
+            z: 0,
+        }
+        .to_chunk_and_local();
+        let a = generate_chunk(planet, &biomes, &vegetation, &pois, surface);
         let b = generate_chunk(
             planet,
             &biomes,
             &vegetation,
             &pois,
-            ChunkCoord { x: 1, y: 7, z: 0 },
+            ChunkCoord {
+                x: surface.x + 1,
+                ..surface
+            },
         );
         assert_ne!(a.material, b.material);
     }

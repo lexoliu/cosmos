@@ -2869,10 +2869,11 @@ impl Server {
     }
 
     fn bootstrap_creatures(&mut self) {
-        let anchor = self
+        let spawn = self
             .active_planet
             .spawn_point
             .expect("active planet spawn point missing");
+        let anchor = self.ground_anchor(spawn);
         let mut species = Vec::new();
         for biome_name in &self.active_planet.biome_table {
             let biome = self
@@ -2898,6 +2899,30 @@ impl Server {
                 let _ = self.spawn_creature(&def, pos);
             }
         }
+    }
+
+    /// The first free voxel above the ground in `column`.
+    ///
+    /// A planet's declared spawn point is a fixed altitude while the terrain
+    /// under it rides the noise, so the two can be tens of voxels apart. The
+    /// creature search that uses this anchor only looks a voxel or two up and
+    /// down, so anchoring it to the spawn point meant fauna simply failed to
+    /// spawn whenever the surface was not almost exactly there.
+    fn ground_anchor(&mut self, column: WorldPos) -> WorldPos {
+        let reach = self.active_planet.noise_params.amplitude.ceil() as i64 + 8;
+        for offset in (-reach..=reach).rev() {
+            let probe = WorldPos {
+                y: column.y + offset,
+                ..column
+            };
+            if self.world.get_voxel_lazy(probe).material != 0 {
+                return WorldPos {
+                    y: probe.y + 1,
+                    ..column
+                };
+            }
+        }
+        column
     }
 
     fn creature_def(&self, species_name: &str) -> CreatureDef {
@@ -6880,26 +6905,32 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
         let _ = server.handle_client_packet(SessionId(23), test_hello(SessionId(23)));
-        let spawn = server.active_planet.spawn_point.expect("spawn point");
-        let processor_pos = WorldPos {
-            x: spawn.x,
-            y: spawn.y,
-            z: spawn.z + 1,
-        };
-        let (target_id, distance_sq) = server
+        // Site the processor next to the creature it is going to shoot.
+        //
+        // This used to sit beside the declared spawn point and assume the
+        // seeded fauna happened to land within weapon range of it, which held
+        // only while the surface was almost exactly at the spawn altitude. The
+        // subject here is a script firing a weapon, not where fauna spawn.
+        let (target_id, target_pos) = server
             .creatures
             .iter()
-            .map(|creature| {
-                let dx = creature.pose.position.x - processor_pos.x;
-                let dy = creature.pose.position.y - processor_pos.y;
-                let dz = creature.pose.position.z - processor_pos.z;
-                (creature.id, dx * dx + dy * dy + dz * dz)
-            })
-            .min_by_key(|(id, distance_sq)| (*distance_sq, *id))
+            .map(|creature| (creature.id, creature.pose.position))
+            .min_by_key(|(id, _)| *id)
             .expect("bootstrapped creature");
+        let processor_pos = WorldPos {
+            x: target_pos.x + 2,
+            y: target_pos.y + 1,
+            z: target_pos.z,
+        };
+        let distance_sq = {
+            let dx = target_pos.x - processor_pos.x;
+            let dy = target_pos.y - processor_pos.y;
+            let dz = target_pos.z - processor_pos.z;
+            dx * dx + dy * dy + dz * dz
+        };
         assert!(
             distance_sq <= i64::from(SCRIPT_ACTION_RANGE) * i64::from(SCRIPT_ACTION_RANGE),
-            "nearest creature must be in script action range"
+            "the processor must be sited within weapon range of its target"
         );
         let source =
             format!("def tick():\n    weapon.target_creature({target_id})\n    weapon.fire()\n");

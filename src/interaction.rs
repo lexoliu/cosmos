@@ -1264,7 +1264,7 @@ fn body_part_view_model(health_value: u16, label: &str) -> BodyPartViewModel {
     }
 }
 
-fn brush_shape_label<'a>(shape: BrushShape, strings: &'a HudStrings) -> &'a str {
+fn brush_shape_label(shape: BrushShape, strings: &HudStrings) -> &str {
     match shape {
         BrushShape::Point => &strings.build_brush_point,
         BrushShape::Line => &strings.build_brush_line,
@@ -1291,7 +1291,7 @@ fn build_symmetry_label(symmetry: Option<MirrorPlane>, strings: &HudStrings) -> 
     }
 }
 
-fn machine_status_label<'a>(status: MachineStatus, strings: &'a HudStrings) -> &'a str {
+fn machine_status_label(status: MachineStatus, strings: &HudStrings) -> &str {
     match status {
         MachineStatus::Idle => &strings.machine_status_idle,
         MachineStatus::Working => &strings.machine_status_working,

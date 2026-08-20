@@ -149,6 +149,12 @@ impl GameWorld {
         self.voxels.len()
     }
 
+    /// Whether this holds nothing at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.voxels.is_empty()
+    }
+
     #[must_use]
     pub fn voxels(&self) -> &VoxelWorld {
         &self.voxels
@@ -196,13 +202,12 @@ impl GameWorld {
     }
 
     pub fn ensure_chunk(&mut self, coord: ChunkCoord) -> Option<&ChunkData> {
-        if self.voxels.get_chunk(coord).is_none() {
-            if let Some(planet) = self.covering_planet(coord) {
-                let chunk =
-                    generate_chunk(planet, &self.biomes, &self.vegetation, &self.pois, coord);
-                self.register_generated_chunk(&chunk);
-                self.voxels.insert_chunk(chunk);
-            }
+        if self.voxels.get_chunk(coord).is_none()
+            && let Some(planet) = self.covering_planet(coord)
+        {
+            let chunk = generate_chunk(planet, &self.biomes, &self.vegetation, &self.pois, coord);
+            self.register_generated_chunk(&chunk);
+            self.voxels.insert_chunk(chunk);
         }
         self.voxels.get_chunk(coord)
     }

@@ -1,5 +1,5 @@
 use crate::ui::visuals::translucent;
-use egui::{Align2, Color32, RichText, Vec2};
+use egui::{Align2, RichText, Vec2};
 
 use crate::i18n::Localizer;
 use crate::ui::hud::HudOverlayState;

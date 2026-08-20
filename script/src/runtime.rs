@@ -51,6 +51,10 @@ mod processor_component {
 }
 
 pub const SCRIPT_SENSOR_RANGE: i16 = 16;
+/// A sensor reach beyond this would let a script see outside the chunks the
+/// simulation guarantees are loaded. Checked at compile time rather than in a
+/// test, so raising the constant fails the build rather than a test run.
+const _: () = assert!(SCRIPT_SENSOR_RANGE < 17);
 pub const SCRIPT_ACTION_RANGE: i16 = 8;
 const PYTHON_BLOCKING_HOST_SOURCE: &str = include_str!("../python/blocking_host.py");
 
@@ -1954,14 +1958,12 @@ impl ScriptRuntime {
         ids.into_iter().zip(budgets).collect()
     }
 
-    #[must_use]
     pub fn iter(&self) -> impl Iterator<Item = (&ProcessorId, &ProcessorInstance)> {
         self.processors
             .iter()
             .map(|(id, processor)| (id, processor.instance()))
     }
 
-    #[must_use]
     pub fn active_processors(&self) -> impl Iterator<Item = (&ProcessorId, &ProcessorInstance)> {
         self.processors
             .iter()
@@ -3098,7 +3100,7 @@ fn install_python_host_api(
                 })
                 .into(),
             ),
-            ("recv", radio_recv.into()),
+            ("recv", radio_recv),
         ],
     )?;
     install_python_module(
@@ -3116,7 +3118,7 @@ fn install_python_host_api(
                 })
                 .into(),
             ),
-            ("read", disk_read.into()),
+            ("read", disk_read),
         ],
     )?;
     Ok(PythonHostApiInstall {
@@ -3293,8 +3295,8 @@ mod tests {
     use crate::quota::{ComputeChip, GlobalScriptBudget, ScriptRuntimeBudget};
     use crate::runtime::{
         ContainerItemSample, CreatureSensorSample, MechanicalSample, MechanicalSampleKind,
-        OrbitContextSample, ProcessorId, ProcessorInstance, SCRIPT_SENSOR_RANGE, ScriptEffect,
-        ScriptRuntime, ScriptTickContext, ScriptTickResult, SignalSampleKey, ThrusterSample,
+        OrbitContextSample, ProcessorId, ProcessorInstance, ScriptEffect, ScriptRuntime,
+        ScriptTickContext, ScriptTickResult, SignalSampleKey, ThrusterSample,
         python_budget_timeout, sensor_distance_ahead,
     };
     use crate::script::{ScriptModule, ScriptSource};
@@ -6057,7 +6059,6 @@ mod tests {
         );
         assert!(matches!(results[0], ScriptTickResult::Trap(_)));
         assert!(!runtime.is_running(ProcessorId(9)));
-        assert!(SCRIPT_SENSOR_RANGE < 17);
     }
 
     #[test]

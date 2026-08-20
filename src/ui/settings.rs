@@ -135,7 +135,7 @@ struct CategoryAction {
     remove_friend_code: Option<String>,
 }
 
-fn category_label<'a>(strings: &'a SettingsStrings, category: SettingsCategory) -> &'a str {
+fn category_label(strings: &SettingsStrings, category: SettingsCategory) -> &str {
     match category {
         SettingsCategory::Language => &strings.language,
         SettingsCategory::Identity => &strings.identity,

@@ -1108,16 +1108,6 @@ impl ComputePresenter {
         );
     }
 
-    fn dispatch_half_xy(&self, cpass: &mut wgpu::ComputePass<'_>) {
-        let half_w = (self.render_width / 2).max(1);
-        let half_h = (self.render_height / 2).max(1);
-        cpass.dispatch_workgroups(half_w.div_ceil(8), half_h.div_ceil(8), 1);
-    }
-
-    fn dispatch_single(&self, cpass: &mut wgpu::ComputePass<'_>) {
-        cpass.dispatch_workgroups(1, 1, 1);
-    }
-
     fn encode_game_graph(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
         let raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph raymarch bg"),
@@ -1867,7 +1857,7 @@ impl ComputePresenter {
         for y in 0..self.output_height {
             let row_start = (y * self.output_bytes_per_row) as usize;
             let row = &bytes[row_start..row_start + (self.output_width * 4) as usize];
-            for px in row.chunks_exact(4) {
+            for px in row.as_chunks::<4>().0 {
                 rgb.extend_from_slice(&[px[2], px[1], px[0]]);
             }
         }

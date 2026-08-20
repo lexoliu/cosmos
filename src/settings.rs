@@ -11,8 +11,9 @@ use winit::keyboard::Key;
 
 use crate::i18n::Language;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum GraphicsQuality {
+    #[default]
     Standard,
     High,
 }
@@ -21,12 +22,6 @@ impl GraphicsQuality {
     #[must_use]
     pub const fn all() -> [Self; 2] {
         [Self::Standard, Self::High]
-    }
-}
-
-impl Default for GraphicsQuality {
-    fn default() -> Self {
-        Self::Standard
     }
 }
 
@@ -394,9 +389,10 @@ impl InputBindings {
 /// on a side, which put the edge of the world roughly 48 voxels from the
 /// player's face in every direction. Terrain simply stopped there, which is the
 /// single biggest reason the scene reads as empty rather than as a world.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RenderDistance {
     Near,
+    #[default]
     Medium,
     Far,
 }
@@ -425,12 +421,6 @@ impl RenderDistance {
             Self::Medium => "Medium",
             Self::Far => "Far",
         }
-    }
-}
-
-impl Default for RenderDistance {
-    fn default() -> Self {
-        Self::Medium
     }
 }
 
@@ -542,8 +532,9 @@ impl AppSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsCategory {
+    #[default]
     Language,
     Identity,
     Graphics,
@@ -563,12 +554,6 @@ impl SettingsCategory {
         Self::Gameplay,
         Self::Accessibility,
     ];
-}
-
-impl Default for SettingsCategory {
-    fn default() -> Self {
-        Self::Language
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

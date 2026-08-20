@@ -194,10 +194,8 @@ pub fn show_in_game(
         toasts::draw_toasts(ctx, hud_ctx.visible_toasts);
     }
 
-    if !minimal {
-        if let Some(debug_overlay) = &debug_overlay {
-            debug::draw_debug_overlay(ctx, debug_overlay);
-        }
+    if !minimal && let Some(debug_overlay) = &debug_overlay {
+        debug::draw_debug_overlay(ctx, debug_overlay);
     }
 
     if let Some(machine_panel) = machine_panel {
@@ -221,7 +219,7 @@ pub fn show_in_game(
         PauseMenuAction::None
     };
 
-    if hud_ctx.frame_index % 600 == 0 {
+    if hud_ctx.frame_index.is_multiple_of(600) {
         ctx.request_repaint();
     }
 

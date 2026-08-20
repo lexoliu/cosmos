@@ -4,7 +4,7 @@ use egui::{Color32, RichText};
 pub fn chrome_panel_frame() -> egui::Frame {
     egui::Frame {
         fill: translucent(18, 22, 28, 136),
-        stroke: egui::Stroke::new(1.0, translucent(255, 255, 255, 24)),
+        stroke: egui::Stroke::new(1.0_f32, translucent(255, 255, 255, 24)),
         inner_margin: egui::Margin::same(6),
         ..Default::default()
     }
@@ -13,7 +13,7 @@ pub fn chrome_panel_frame() -> egui::Frame {
 pub fn compact_panel_frame() -> egui::Frame {
     egui::Frame {
         fill: translucent(14, 18, 24, 110),
-        stroke: egui::Stroke::new(1.0, translucent(255, 255, 255, 18)),
+        stroke: egui::Stroke::new(1.0_f32, translucent(255, 255, 255, 18)),
         inner_margin: egui::Margin::symmetric(10, 6),
         ..Default::default()
     }
@@ -33,7 +33,7 @@ pub fn hud_chip_frame(emphasis: bool) -> egui::Frame {
     };
     egui::Frame {
         fill,
-        stroke: egui::Stroke::new(1.0, stroke),
+        stroke: egui::Stroke::new(1.0_f32, stroke),
         inner_margin: egui::Margin::symmetric(8, 4),
         ..Default::default()
     }

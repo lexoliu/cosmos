@@ -72,7 +72,7 @@ impl MaterialRegistry {
     #[must_use]
     pub fn from_static_entries(entries: &'static [StaticMaterialEntry]) -> Self {
         let mut ordered = entries.to_vec();
-        ordered.sort_by(|a, b| a.id.cmp(&b.id));
+        ordered.sort_by_key(|a| a.id);
 
         let max_id = ordered.last().map(|entry| entry.id).unwrap_or(0);
         let expected_count = usize::from(max_id);
@@ -138,7 +138,7 @@ impl MaterialRegistry {
 
         let parsed: MaterialTable = toml::from_str(input)?;
         let mut ordered = parsed.materials.into_iter().collect::<Vec<_>>();
-        ordered.sort_by(|a, b| a.1.id.cmp(&b.1.id));
+        ordered.sort_by_key(|a| a.1.id);
 
         let max_id = ordered.last().map(|(_, entry)| entry.id).unwrap_or(0);
         let expected_count = usize::from(max_id);

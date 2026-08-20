@@ -352,7 +352,6 @@ pub fn draw_script_editor(
                         .desired_rows(14)
                         .desired_width(f32::INFINITY),
                 );
-                drop(layouter);
                 ui.ctx()
                     .memory_mut(|mem| mem.data.insert_temp(cache_id, cache));
                 ui.separator();

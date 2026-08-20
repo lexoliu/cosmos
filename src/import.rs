@@ -41,7 +41,7 @@ impl ImportedScene {
                     indices.len().is_multiple_of(3),
                     "gltf primitive indices must be a multiple of 3"
                 );
-                for triangle in indices.chunks_exact(3) {
+                for triangle in indices.as_chunks::<3>().0 {
                     let [a, b, c] = [
                         positions[usize::try_from(triangle[0]).expect("index overflowed usize")],
                         positions[usize::try_from(triangle[1]).expect("index overflowed usize")],

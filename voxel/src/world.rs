@@ -71,7 +71,6 @@ impl VoxelWorld {
         self.edited.contains(&coord)
     }
 
-    #[must_use]
     pub fn edited_chunks(&self) -> impl Iterator<Item = ChunkCoord> + '_ {
         self.edited.iter().copied()
     }
@@ -89,7 +88,6 @@ impl VoxelWorld {
         self.get_or_create_chunk(chunk_coord).set(local_pos, voxel)
     }
 
-    #[must_use]
     pub fn dirty_chunks(&self) -> impl Iterator<Item = ChunkCoord> + '_ {
         self.dirty.iter().copied()
     }

@@ -75,7 +75,7 @@ impl RenderBenchmarkContext {
             }));
             let scene_words = pack_scene_words(&chunk_gpu);
             assert!(
-                chunk_gpu.len() > 0 && scene_words.len() > SCENE_HEADER_WORDS,
+                !chunk_gpu.is_empty() && scene_words.len() > SCENE_HEADER_WORDS,
                 "ray-march benchmark needs a populated scene to be meaningful"
             );
 

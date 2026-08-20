@@ -114,7 +114,7 @@ pub fn save_blueprint(name: &str, blueprint: &Blueprint) -> anyhow::Result<PathB
 }
 
 fn save_blueprint_in(root: &Path, name: &str, blueprint: &Blueprint) -> anyhow::Result<PathBuf> {
-    std::fs::create_dir_all(&root)
+    std::fs::create_dir_all(root)
         .with_context(|| format!("create blueprint root directory {}", root.display()))?;
     let path = root.join(blueprint_file_name(name));
     let source = toml::to_string_pretty(&StoredBlueprint {
@@ -159,7 +159,7 @@ pub fn import_blueprint(path: &Path) -> anyhow::Result<ImportedBlueprint> {
 }
 
 fn load_blueprint_from_path(path: &Path) -> anyhow::Result<Blueprint> {
-    let source = std::fs::read_to_string(&path)
+    let source = std::fs::read_to_string(path)
         .with_context(|| format!("read blueprint {}", path.display()))?;
     let stored: StoredBlueprint =
         toml::from_str(&source).with_context(|| format!("parse blueprint {}", path.display()))?;
@@ -192,9 +192,9 @@ pub fn list_save_slots() -> anyhow::Result<Vec<SaveSlotSummary>> {
 }
 
 fn list_save_slots_in(root: &Path) -> anyhow::Result<Vec<SaveSlotSummary>> {
-    std::fs::create_dir_all(&root)
+    std::fs::create_dir_all(root)
         .with_context(|| format!("create save root directory {}", root.display()))?;
-    let mut saves = std::fs::read_dir(&root)
+    let mut saves = std::fs::read_dir(root)
         .with_context(|| format!("read save root directory {}", root.display()))?
         .map(|entry| {
             let entry = entry.with_context(|| format!("read entry under {}", root.display()))?;
@@ -221,7 +221,7 @@ fn list_save_slots_in(root: &Path) -> anyhow::Result<Vec<SaveSlotSummary>> {
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
-    saves.sort_by(|left, right| right.meta.last_played.cmp(&left.meta.last_played));
+    saves.sort_by_key(|save| std::cmp::Reverse(save.meta.last_played));
     Ok(saves)
 }
 
@@ -240,9 +240,9 @@ fn create_save_slot_in(
     world_seed: u64,
     game_mode: GameMode,
 ) -> anyhow::Result<PathBuf> {
-    std::fs::create_dir_all(&root)
+    std::fs::create_dir_all(root)
         .with_context(|| format!("create save root directory {}", root.display()))?;
-    let directory_name = allocate_directory_name(&root, requested_name);
+    let directory_name = allocate_directory_name(root, requested_name);
     let save_dir = root.join(&directory_name);
     let meta = SaveMeta::updated(None, requested_name, world_seed, game_mode, Duration::ZERO);
     save_save_meta(&save_dir, &meta)?;
@@ -263,7 +263,7 @@ fn rename_save_slot_in(
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
         .unwrap_or_else(|| panic!("save path {} has no terminal name", save_dir.display()));
-    let next = allocate_directory_name_excluding(&root, requested_name, current);
+    let next = allocate_directory_name_excluding(root, requested_name, current);
     let renamed_dir = root.join(&next);
     if renamed_dir != save_dir {
         std::fs::rename(save_dir, &renamed_dir).with_context(|| {

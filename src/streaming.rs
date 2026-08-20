@@ -283,7 +283,7 @@ mod tests {
 
     #[test]
     fn distance_orders_nearest_first() {
-        let mut coords = vec![
+        let mut coords = [
             ChunkCoord { x: 5, y: 0, z: 0 },
             ChunkCoord { x: 1, y: 0, z: 0 },
             ChunkCoord { x: 3, y: 0, z: 0 },

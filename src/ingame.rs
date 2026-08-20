@@ -910,7 +910,6 @@ impl InGameSession {
         self.extract_from_machine(panel.pos)
     }
 
-    #[must_use]
     /// Whether this session's world is owned by a remote server.
     #[must_use]
     pub fn is_remote(&self) -> bool {
@@ -1556,18 +1555,15 @@ impl InGameSession {
 
     #[must_use]
     pub fn next_hint(&self) -> Option<AchievementId> {
-        for id in [
+        [
             AchievementId::new("lumberjack"),
             AchievementId::new("home_sweet_home"),
             AchievementId::new("alchemist"),
             AchievementId::new("automation_pioneer"),
             AchievementId::new("liftoff"),
-        ] {
-            if !self.progress.is_unlocked(&id) {
-                return Some(id);
-            }
-        }
-        None
+        ]
+        .into_iter()
+        .find(|id| !self.progress.is_unlocked(id))
     }
 
     pub fn select_slot(&mut self, slot: usize) {
@@ -1863,15 +1859,14 @@ impl InGameSession {
                 continue;
             };
             let result = machine.state.tick(&self.recipes, &self.items);
-            if result.produced_outputs {
-                if machine
+            if result.produced_outputs
+                && machine
                     .state
                     .output_buffer
                     .iter()
                     .any(|stack| self.items.material_of(stack.item) == Some(3))
-                {
-                    smelted_iron += 1;
-                }
+            {
+                smelted_iron += 1;
             }
         }
         if smelted_iron > 0 {
@@ -1890,7 +1885,7 @@ impl InGameSession {
     }
 
     pub fn drain_packets(&mut self) -> Vec<ServerPacket> {
-        self.pending_packets.drain(..).collect()
+        std::mem::take(&mut self.pending_packets)
     }
 
     fn clear_remote_block_state(&mut self, pos: WorldPos) {
@@ -2052,14 +2047,8 @@ impl InGameSession {
         state.processor.running = script.running;
         self.machine_blocks
             .insert(script.pos, state.machine.clone());
-        let _ = self
-            .processor_radios
-            .entry(script.pos)
-            .or_insert_with(FxHashMap::default);
-        let _ = self
-            .processor_disks
-            .entry(script.pos)
-            .or_insert_with(FxHashMap::default);
+        let _ = self.processor_radios.entry(script.pos).or_default();
+        let _ = self.processor_disks.entry(script.pos).or_default();
         if let Some(editor) = &mut self.script_editor
             && editor.pos == script.pos
         {
@@ -2565,14 +2554,8 @@ impl InGameSession {
 
     fn ensure_processor_block(&mut self, pos: WorldPos) {
         if self.processor_blocks.contains_key(&pos) {
-            let _ = self
-                .processor_radios
-                .entry(pos)
-                .or_insert_with(FxHashMap::default);
-            let _ = self
-                .processor_disks
-                .entry(pos)
-                .or_insert_with(FxHashMap::default);
+            let _ = self.processor_radios.entry(pos).or_default();
+            let _ = self.processor_disks.entry(pos).or_default();
             return;
         }
         let material = self.world.get_voxel_lazy(pos).material;
@@ -2669,7 +2652,7 @@ impl InGameSession {
     }
 
     pub fn drain_client_packets(&mut self) -> Vec<ClientPacket> {
-        self.pending_client_packets.drain(..).collect()
+        std::mem::take(&mut self.pending_client_packets)
     }
 
     fn insert_selected_into_machine(&mut self, pos: WorldPos) -> bool {
@@ -3563,7 +3546,7 @@ impl InGameSession {
             ScriptEffect::DiskWrite { addr, data } => {
                 self.processor_disks
                     .entry(processor_pos)
-                    .or_insert_with(FxHashMap::default)
+                    .or_default()
                     .insert(addr, data);
                 Ok(())
             }
@@ -3880,7 +3863,7 @@ impl InGameSession {
                         let _ = self
                             .world
                             .set_voxel_lazy(base, cosmos_core::voxel::Voxel::VACUUM);
-                        self.spawn_creature(&def, base);
+                        self.spawn_creature(def, base);
                         return true;
                     }
                     LocomotionType::Flying { .. } => {
@@ -3892,7 +3875,7 @@ impl InGameSession {
                         let _ = self
                             .world
                             .set_voxel_lazy(pos, cosmos_core::voxel::Voxel::VACUUM);
-                        self.spawn_creature(&def, pos);
+                        self.spawn_creature(def, pos);
                         return true;
                     }
                     LocomotionType::Burrowing { .. } => {
@@ -3909,7 +3892,7 @@ impl InGameSession {
                                 ..cosmos_core::voxel::Voxel::VACUUM
                             },
                         );
-                        self.spawn_creature(&def, pos);
+                        self.spawn_creature(def, pos);
                         return true;
                     }
                     LocomotionType::Aquatic { .. } => {
@@ -3929,7 +3912,7 @@ impl InGameSession {
                                 ..cosmos_core::voxel::Voxel::VACUUM
                             },
                         );
-                        self.spawn_creature(&def, pos);
+                        self.spawn_creature(def, pos);
                         return true;
                     }
                 }
@@ -3939,7 +3922,7 @@ impl InGameSession {
     }
 
     fn maintain_creature_population(&mut self) {
-        if self.world_tick % 180 != 0 {
+        if !self.world_tick.is_multiple_of(180) {
             return;
         }
         let mut species = FxHashSet::default();
@@ -4526,7 +4509,7 @@ impl InGameSession {
         match action {
             BehaviorNode::Wander { radius } => {
                 let stride = radius.max(2.0).round() as i64;
-                let sign = if (self.world_tick + id) % 2 == 0 {
+                let sign = if (self.world_tick + id).is_multiple_of(2) {
                     1
                 } else {
                     -1
@@ -6833,7 +6816,7 @@ mod tests {
             .agriculture
             .get(&harvest_coord)
             .expect("agriculture chunk should exist");
-        assert!(chunk.crops.get(&harvest_local).is_none());
+        assert!(!chunk.crops.contains_key(&harvest_local));
         let planted = chunk
             .crops
             .get(&plant_local)
@@ -6981,7 +6964,7 @@ mod tests {
             .agriculture
             .get(&coord)
             .expect("agriculture chunk should exist");
-        assert!(chunk.crops.get(&harvest_local).is_none());
+        assert!(!chunk.crops.contains_key(&harvest_local));
         let planted = chunk
             .crops
             .get(&plant_local)
@@ -7664,7 +7647,7 @@ mod tests {
             .map(|entry| entry.text.as_str())
             .collect::<Vec<_>>();
         assert!(
-            terminal_entries.iter().any(|entry| *entry == "logi-ok"),
+            terminal_entries.contains(&"logi-ok"),
             "terminal entries: {terminal_entries:?}"
         );
 

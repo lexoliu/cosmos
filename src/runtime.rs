@@ -169,6 +169,46 @@ fn movement_slot(bindings: &InputBindings, key: &Key) -> Option<MovementSlot> {
     .find_map(|(action, slot)| bindings.binding(action).matches(key).then_some(slot))
 }
 
+/// What the interface is doing that would justify taking input from the game.
+///
+/// This decision used to be egui's: every window event went to
+/// `State::on_window_event` first and whatever it reported as `consumed` was
+/// withheld from the game. Two separate faults came out of that. egui reports
+/// the keyboard consumed whenever *any* widget holds focus, and focus persists
+/// until something takes it away, so one stray click on a text field silently
+/// swallowed WASD for the rest of the session. And it reports the pointer
+/// consumed from hover state -- but a locked cursor never moves, so it went on
+/// hovering whatever HUD panel sat under the frozen position and claimed every
+/// click, which is why breaking and placing blocks did nothing.
+///
+/// The game's own state is the honest answer, and it is a pure function of
+/// four flags, so it can be tested without a window or a GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InterfaceState {
+    in_session: bool,
+    pause_menu_visible: bool,
+    chat_open: bool,
+    script_editor_open: bool,
+}
+
+impl InterfaceState {
+    /// Outside a session, behind the pause menu, or with a text surface open,
+    /// the interface owns input. Otherwise the player does.
+    const fn owns_input(self) -> bool {
+        !self.in_session || self.pause_menu_visible || self.chat_open || self.script_editor_open
+    }
+
+    /// Whether egui should be shown this event at all.
+    ///
+    /// Withheld rather than merely overruled: egui updates its hover state
+    /// from pointer events it is shown, so letting them through and ignoring
+    /// the verdict would still leave it hovering a panel it cannot see the
+    /// cursor leave.
+    const fn egui_should_see(self, pointer_event: bool) -> bool {
+        !pointer_event || self.owns_input()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InputAction {
     None,
@@ -450,23 +490,25 @@ impl ClientRuntime {
     }
 
     /// Whether the interface, rather than the game, should receive input.
-    ///
-    /// This used to be answered by egui: every event went to
-    /// `State::on_window_event` first and whatever it reported as `consumed`
-    /// was withheld from the game. But egui reports keyboard input as consumed
-    /// whenever *any* widget holds focus, and focus persists until something
-    /// takes it away — so one stray click on a text field silently swallowed
-    /// WASD for the rest of the session, with nothing on screen to say why.
-    ///
-    /// The game's own state is the honest answer: outside a session, with the
-    /// pause menu up, or with a text surface open, the interface owns input.
-    /// Otherwise the player does. The same rule decides the pointer, because
-    /// during play the cursor is locked and the HUD is not clickable anyway.
     fn interface_owns_input(&self) -> bool {
-        let AppScreen::InGame(session) = &self.app.screen else {
-            return true;
-        };
-        self.pause_menu_visible || session.chat().is_open() || session.script_editor().is_some()
+        self.interface_state().owns_input()
+    }
+
+    fn interface_state(&self) -> InterfaceState {
+        match &self.app.screen {
+            AppScreen::InGame(session) => InterfaceState {
+                in_session: true,
+                pause_menu_visible: self.pause_menu_visible,
+                chat_open: session.chat().is_open(),
+                script_editor_open: session.script_editor().is_some(),
+            },
+            _ => InterfaceState {
+                in_session: false,
+                pause_menu_visible: self.pause_menu_visible,
+                chat_open: false,
+                script_editor_open: false,
+            },
+        }
     }
 
     fn apply_input_action(&mut self, event_loop: &ActiveEventLoop, action: InputAction) {
@@ -1714,8 +1756,7 @@ impl ApplicationHandler for ClientRuntime {
                 | WindowEvent::CursorLeft { .. }
                 | WindowEvent::CursorEntered { .. }
         );
-        let game_owns_pointer = !self.interface_owns_input();
-        let egui_response = if game_owns_pointer && pointer_event {
+        let egui_response = if !self.interface_state().egui_should_see(pointer_event) {
             false
         } else if let (Some(window), Some(egui_runtime)) = (&self.window, &mut self.egui) {
             let response = egui_runtime.state.on_window_event(window, &event);
@@ -1832,9 +1873,77 @@ impl ApplicationHandler for ClientRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeldMovement, MovementSlot, fps_cap_interval, movement_slot};
+    use super::{HeldMovement, InterfaceState, MovementSlot, fps_cap_interval, movement_slot};
     use crate::settings::InputBindings;
     use winit::keyboard::{Key, NamedKey};
+
+    /// Playing: the game gets everything. This is the case both faults broke
+    /// -- egui claimed the keyboard from a focused widget and the pointer from
+    /// a hover that a locked cursor could never leave.
+    #[test]
+    fn during_play_the_game_owns_input_and_egui_never_sees_the_pointer() {
+        let playing = InterfaceState {
+            in_session: true,
+            pause_menu_visible: false,
+            chat_open: false,
+            script_editor_open: false,
+        };
+        assert!(!playing.owns_input());
+        assert!(
+            !playing.egui_should_see(true),
+            "a locked cursor's events must be withheld from egui, not merely overruled"
+        );
+        assert!(
+            playing.egui_should_see(false),
+            "keyboard events still reach egui so panel toggles keep working"
+        );
+    }
+
+    #[test]
+    fn every_interface_surface_takes_input_back() {
+        let playing = InterfaceState {
+            in_session: true,
+            pause_menu_visible: false,
+            chat_open: false,
+            script_editor_open: false,
+        };
+        for (name, state) in [
+            (
+                "pause menu",
+                InterfaceState {
+                    pause_menu_visible: true,
+                    ..playing
+                },
+            ),
+            (
+                "chat",
+                InterfaceState {
+                    chat_open: true,
+                    ..playing
+                },
+            ),
+            (
+                "script editor",
+                InterfaceState {
+                    script_editor_open: true,
+                    ..playing
+                },
+            ),
+            (
+                "no session",
+                InterfaceState {
+                    in_session: false,
+                    ..playing
+                },
+            ),
+        ] {
+            assert!(state.owns_input(), "{name} must take input back");
+            assert!(
+                state.egui_should_see(true),
+                "{name} must be clickable, so egui has to see the pointer"
+            );
+        }
+    }
 
     /// The whole reason movement exists as held state: the default bindings
     /// have to resolve to slots, or nothing downstream ever runs.

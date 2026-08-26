@@ -1031,9 +1031,7 @@ impl Server {
         server.restore_machine_blocks();
         server.restore_robots();
         server.restore_scripts();
-        if !server.restore_creatures() {
-            server.bootstrap_creatures();
-        }
+        server.restore_or_bootstrap_creatures();
         server
     }
 
@@ -1067,10 +1065,25 @@ impl Server {
         server.restore_scripts();
         server.creatures.clear();
         server.next_creature_id = 1;
-        if !server.restore_creatures() {
-            server.bootstrap_creatures();
-        }
+        server.restore_or_bootstrap_creatures();
         server
+    }
+
+    /// Populate the world's creatures, and make the result durable.
+    ///
+    /// The initial roll used to be left unsaved: nothing persisted creatures
+    /// until the first tick that moved one, so a server restarted before then
+    /// found no records and rolled again -- against a world that had since
+    /// picked up whatever voxels the previous run persisted, so the second
+    /// roll landed the creatures somewhere else. Spec 09 requires the world to
+    /// come back identical after a restart, and re-rolling the fauna is
+    /// exactly the kind of divergence that criterion is there to catch.
+    fn restore_or_bootstrap_creatures(&mut self) {
+        if self.restore_creatures() {
+            return;
+        }
+        self.bootstrap_creatures();
+        self.persist_creatures();
     }
 
     fn persist_config_file(&self) -> anyhow::Result<()> {
@@ -2409,8 +2422,12 @@ impl Server {
                     ..Voxel::VACUUM
                 },
             );
+            // A creature's display voxel lives in the chunk as well as in the
+            // creature record, so a restored chunk already carries it. Landing
+            // on that same material is the round trip working; landing on
+            // anything else means the creature is inside a block.
             assert!(
-                replaced.material == 0,
+                replaced.material == 0 || replaced.material == record.material,
                 "restoring creature at {:?} replaced non-empty voxel {}",
                 record.pose.position,
                 replaced.material
@@ -5464,9 +5481,12 @@ mod tests {
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
         let _ = server.handle_client_packet(SessionId(18), test_hello(SessionId(18)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
+        // Above head height, so the only thing the sensor can see along +Z is
+        // the obstacle this test puts there. At ground level the ray reaches
+        // the hillside first and the reading says nothing about the sensor.
         let processor_pos = WorldPos {
             x: spawn.x + 2,
-            y: spawn.y - 1,
+            y: spawn.y + 2,
             z: spawn.z + 3,
         };
         let obstacle_pos = WorldPos {
@@ -5474,6 +5494,11 @@ mod tests {
             y: processor_pos.y,
             z: processor_pos.z + 2,
         };
+        assert_eq!(
+            server.world.get_voxel_lazy(processor_pos).material,
+            0,
+            "the sensor rig must start in open air"
+        );
         let _ = server.world.set_voxel_lazy(
             obstacle_pos,
             Voxel {

@@ -9,7 +9,7 @@ use cosmos_voxel::ChunkData;
 use fastnoise_lite::{FastNoiseLite, FractalType, NoiseType};
 use rayon::prelude::*;
 
-use crate::planet::{CaveParams, NoiseParams, PlanetDef, PlanetKind};
+use crate::planet::{CaveParams, NoiseParams, PlanetDef, PlanetKind, SpawnColumn};
 use crate::poi::poi_instances_for_chunk;
 use crate::vegetation::VegetationRegistry;
 
@@ -1224,6 +1224,53 @@ fn terrain_hash(seed: u64, x: i64, y: i64, z: i64) -> f32 {
     hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
     hash ^= hash >> 31;
     (hash as f64 / u64::MAX as f64) as f32
+}
+
+/// Resolve a planet's spawn altitude against the terrain it actually
+/// generates.
+///
+/// The spawn column is authored as an (x, z) pair because the altitude is not
+/// something an author can know: the surface is `radius` displaced by up to
+/// `noise_params.amplitude` voxels of 3D noise, so any hand-written `y` is a
+/// guess that terrain moves out from under. Writing one down is how the
+/// starter planet came to spawn the player buried in a hillside.
+///
+/// This scans the column downward through the band the surface must lie in,
+/// applying the same solidity predicate `generate_chunk` does -- `distance <=
+/// surface_radius_at` -- and returns the voxel above the topmost solid one.
+/// Downward rather than upward so that caves, which are carved strictly below
+/// the surface, cannot be mistaken for open sky. `None` means the column has
+/// no surface at all, which for a column inside the planet's radius means the
+/// planet definition is wrong.
+#[must_use]
+pub fn resolve_spawn_point(planet: &PlanetDef, column: SpawnColumn) -> Option<WorldPos> {
+    let terrain_noise = build_noise(planet.seed, planet.noise_params);
+    let solid = |y: i64| {
+        let world = WorldPos {
+            x: column.x,
+            y,
+            z: column.z,
+        };
+        distance_to_center(planet, world) <= surface_radius_at(planet, &terrain_noise, world)
+    };
+
+    // The surface cannot lie outside `radius +/- amplitude`, so scanning that
+    // band rather than the whole planet keeps this to a few dozen samples.
+    let amplitude = planet.noise_params.amplitude.ceil() as i64 + 1;
+    let dx = column.x - planet.center.x;
+    let dz = column.z - planet.center.z;
+    let radial_sq = dx * dx + dz * dz;
+    let base =
+        planet.center.y + ((planet.radius * planet.radius - radial_sq).max(0) as f64).sqrt() as i64;
+
+    ((base - amplitude)..=(base + amplitude))
+        .rev()
+        .find(|&y| solid(y))
+        .map(|ground| WorldPos {
+            x: column.x,
+            y: ground + 1,
+            z: column.z,
+        })
 }
 
 #[cfg(test)]

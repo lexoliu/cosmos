@@ -133,7 +133,7 @@ pub fn show_in_game(
         (screen_rect.width() * 0.26).clamp(240.0, 320.0)
     };
     let chat_history_height = (screen_rect.height() * 0.18).clamp(120.0, 156.0);
-    let quickbar_cluster_width = bottom_cluster::QUICKBAR_CLUSTER_WIDTH;
+    let quickbar_cluster_width = bottom_cluster::quickbar_cluster_width(hud.quickbar.len());
     let chat_right_edge = screen_rect.left() + chat_left_offset + chat_panel_width;
     let quickbar_left_edge = screen_rect.center().x - (quickbar_cluster_width / 2.0);
     let quickbar_bottom_offset = if chat_open && chat_right_edge > quickbar_left_edge - 24.0 {
@@ -250,5 +250,161 @@ mod tests {
         assert!(overlay.show_build_tools);
         assert!(overlay.show_players);
         assert!(overlay.show_achievements);
+    }
+}
+
+/// The bottom-left and bottom-centre clusters are laid out by egui, not by
+/// arithmetic anyone can check by reading the source: each sizes itself to
+/// its content and then anchors to the same screen edge. They overlapped in
+/// the shipped build -- the quickbar capped its width at 640 while everything
+/// else positioned against 468, so it ran underneath the survival meters.
+///
+/// egui runs headlessly, so the rectangles it actually produced can be
+/// measured rather than assumed.
+#[cfg(test)]
+mod layout_tests {
+    use crate::camera::CameraState;
+    use crate::game_mode::GameMode;
+    use crate::i18n::{Language, Localizer};
+    use crate::identity::FriendList;
+    use crate::ingame::InGameSession;
+    use crate::interaction::SurvivalHudViewModel;
+    use crate::settings::GameplaySettings;
+    use cosmos_compiled_assets as compiled_assets;
+    use cosmos_core::identity::IdentityCode;
+    use cosmos_planet::{GameWorld, SpawnArea};
+    /// Window sizes to lay the HUD out at. The narrow end is where two
+    /// bottom-anchored clusters are most likely to meet in the middle.
+    const WINDOW_SIZES: [(f32, f32); 4] = [
+        (1024.0, 640.0),
+        (1280.0, 720.0),
+        (1600.0, 900.0),
+        (1920.0, 1080.0),
+    ];
+
+    fn session_for_hud() -> InGameSession {
+        let planets = compiled_assets::planets();
+        let active_planet = planets
+            .get_by_name("start")
+            .expect("missing start planet")
+            .clone();
+        let mut world = GameWorld::new(
+            planets,
+            compiled_assets::biomes(),
+            compiled_assets::vegetation(),
+            compiled_assets::pois(),
+            compiled_assets::creatures(),
+            compiled_assets::behaviors(),
+        );
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
+        InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            compiled_assets::items(),
+            compiled_assets::materials(),
+            compiled_assets::machines(),
+            compiled_assets::recipes(),
+            compiled_assets::achievements(),
+        )
+    }
+
+    fn hud_view_model(session: &mut InGameSession) -> SurvivalHudViewModel {
+        let camera = CameraState::from_spawn(session.player_position());
+        SurvivalHudViewModel::from_session(
+            session,
+            Some(camera),
+            Vec::new(),
+            &Localizer::load(Language::English),
+            GameplaySettings {
+                hints_enabled: true,
+                coordinates_visible: true,
+                ..GameplaySettings::default()
+            },
+            IdentityCode::from_bytes([9; 8]),
+            &FriendList::default(),
+        )
+    }
+
+    /// One window size, and the two bottom-anchored rectangles egui produced
+    /// for it.
+    struct MeasuredLayout {
+        size: (f32, f32),
+        survival: egui::Rect,
+        quickbar: egui::Rect,
+    }
+
+    /// Lay both bottom clusters out at every window size and report the
+    /// rectangles egui gave them.
+    ///
+    /// Two passes per size: the first sizes the auto-sized areas, the second
+    /// positions them against those sizes, which is when the anchored
+    /// rectangles become final. One session serves every size -- generating a
+    /// spawn area costs far more than laying the HUD out does.
+    fn bottom_cluster_rects() -> (usize, Vec<MeasuredLayout>) {
+        let mut session = session_for_hud();
+        let hud = hud_view_model(&mut session);
+        let mut measured = Vec::with_capacity(WINDOW_SIZES.len());
+        for size in WINDOW_SIZES {
+            let ctx = egui::Context::default();
+            let input = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(size.0, size.1),
+                )),
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                let _ = ctx.run(input(), |ctx| {
+                    super::survival::draw_survival_cluster(ctx, &hud, 0);
+                    super::bottom_cluster::draw_bottom_cluster(ctx, &mut session, &hud, -20.0);
+                });
+            }
+            let area = |id: &str| {
+                ctx.memory(|memory| memory.area_rect(egui::Id::new(id)))
+                    .unwrap_or_else(|| panic!("{id} was never laid out"))
+            };
+            measured.push(MeasuredLayout {
+                size,
+                survival: area("survival_cluster"),
+                quickbar: area("hud_bottom_cluster"),
+            });
+        }
+        (hud.quickbar.len(), measured)
+    }
+
+    #[test]
+    fn the_survival_cluster_never_overlaps_the_quickbar() {
+        let (_, measured) = bottom_cluster_rects();
+        for layout in measured {
+            let MeasuredLayout {
+                size,
+                survival,
+                quickbar,
+            } = layout;
+            assert!(
+                !survival.intersects(quickbar),
+                "at {size:?} the survival cluster {survival:?} overlaps the quickbar {quickbar:?}"
+            );
+        }
+    }
+
+    /// The rest of the HUD -- the chat panel's overlap check, the compass --
+    /// positions against `quickbar_cluster_width`. That figure is only worth
+    /// anything if egui lays the row out to match it, which is exactly what a
+    /// hardcoded constant failed to do.
+    #[test]
+    fn the_quickbar_measures_the_width_the_rest_of_the_hud_assumes() {
+        let (slot_count, measured) = bottom_cluster_rects();
+        let expected = super::bottom_cluster::quickbar_cluster_width(slot_count);
+        for layout in measured {
+            assert!(
+                (layout.quickbar.width() - expected).abs() <= 1.0,
+                "at {:?} the quickbar measured {} wide but the chat and compass \
+                 position against {expected}",
+                layout.size,
+                layout.quickbar.width()
+            );
+        }
     }
 }

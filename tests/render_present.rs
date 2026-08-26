@@ -92,3 +92,71 @@ fn first_voxel_changes_when_render_scale_changes() {
 
     assert_ne!(low.rgb, full.rgb);
 }
+
+/// Counts of pixels whose horizontal neighbour differs by a large step versus
+/// a small one, along the silhouette rows of a frame.
+///
+/// A voxel silhouette rendered at one sample per pixel is a staircase: every
+/// boundary pixel jumps the full contrast of the edge. Resolving several
+/// samples into each output pixel replaces some of those jumps with partial
+/// coverage, so hard steps fall and intermediate values rise. Both have to
+/// move for the claim to hold -- a merely blurrier image would raise the
+/// intermediates without lowering anything.
+fn edge_step_profile(frame: &cosmos_render::PresentedRgbFrame) -> (usize, usize) {
+    const HARD_STEP: i32 = 96;
+    const SOFT_STEP: i32 = 8;
+
+    let mut hard = 0;
+    let mut soft = 0;
+    for y in 0..frame.height as usize {
+        for x in 1..frame.width as usize {
+            let index = (y * frame.width as usize + x) * 3;
+            let previous = index - 3;
+            let delta = (0..3)
+                .map(|channel| {
+                    i32::from(frame.rgb[index + channel]) - i32::from(frame.rgb[previous + channel])
+                })
+                .map(i32::abs)
+                .max()
+                .expect("three channels");
+            if delta >= HARD_STEP {
+                hard += 1;
+            } else if delta >= SOFT_STEP {
+                soft += 1;
+            }
+        }
+    }
+    (hard, soft)
+}
+
+/// Supersampling is the only anti-aliasing this renderer has -- there is no
+/// temporal reprojection to resolve from -- so a render scale above 1.0 has to
+/// actually average the extra samples. It is easy to regress into a bilinear
+/// tap, which picks two of the samples and throws the rest away, leaving the
+/// staircase exactly where it was while costing four times the pixels.
+#[test]
+fn supersampling_resolves_edges_that_native_rendering_leaves_hard() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let render = |scale| {
+        rt.block_on(cosmos_test_harness::jpeg::render_present_shader_to_frame(
+            640,
+            360,
+            cosmos_test_harness::preset::ScenePreset::FirstVoxel,
+            cosmos_render::DEFAULT_CAMERA_FOV_DEGREES,
+            scale,
+        ))
+        .expect("render frame")
+    };
+
+    let (native_hard, native_soft) = edge_step_profile(&render(RenderScale::full()));
+    let (super_hard, super_soft) = edge_step_profile(&render(RenderScale::new(RenderScale::MAX)));
+    assert!(
+        super_hard < native_hard,
+        "supersampling left as many hard edge steps as native ({super_hard} vs {native_hard}): \
+         the present pass is picking samples rather than averaging them"
+    );
+    assert!(
+        super_soft > native_soft,
+        "supersampling produced no extra partial-coverage pixels ({super_soft} vs {native_soft})"
+    );
+}

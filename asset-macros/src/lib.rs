@@ -394,7 +394,7 @@ fn expand_static_planet(
     let noise_params = expand_noise_params(planet.noise_params);
     let biome_table = expand_str_slice(&planet.biome_table);
     let cave_params = expand_cave_params(planet.cave_params);
-    let spawn_point = option_world_pos(planet.spawn_point);
+    let spawn_column = option_spawn_column(planet.spawn_column);
     Ok(quote! {
         cosmos_planet::StaticPlanetDef {
             name: #name,
@@ -412,7 +412,7 @@ fn expand_static_planet(
             noise_params: #noise_params,
             biome_table: #biome_table,
             cave_params: #cave_params,
-            spawn_point: #spawn_point,
+            spawn_column: #spawn_column,
         }
     })
 }
@@ -886,11 +886,12 @@ fn expand_world_pos(pos: cosmos_core::coord::WorldPos) -> proc_macro2::TokenStre
     quote! { cosmos_core::coord::WorldPos { x: #x, y: #y, z: #z } }
 }
 
-fn option_world_pos(pos: Option<cosmos_core::coord::WorldPos>) -> proc_macro2::TokenStream {
-    match pos {
-        Some(pos) => {
-            let pos = expand_world_pos(pos);
-            quote!(Some(#pos))
+fn option_spawn_column(column: Option<cosmos_planet::SpawnColumn>) -> proc_macro2::TokenStream {
+    match column {
+        Some(column) => {
+            let x = column.x;
+            let z = column.z;
+            quote!(Some(cosmos_planet::SpawnColumn { x: #x, z: #z }))
         }
         None => quote!(None),
     }

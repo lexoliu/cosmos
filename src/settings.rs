@@ -3,8 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use cosmos_planet::SpawnArea;
 use cosmos_render::{
-    DEFAULT_CAMERA_FOV_DEGREES, MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, QualityPreset,
-    RenderScale,
+    DEFAULT_CAMERA_FOV_DEGREES, MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, RenderScale,
 };
 use serde::{Deserialize, Serialize};
 use winit::keyboard::Key;
@@ -453,7 +452,12 @@ impl Default for AppSettings {
         Self {
             language: Language::English,
             graphics_quality: GraphicsQuality::default(),
-            render_scale: QualityPreset::Medium.default_render_scale(),
+            // Above native by default: supersampling is the only
+            // anti-aliasing the renderer has, and dynamic resolution is the
+            // safety net — if the frame budget slips the controller walks the
+            // scale back within a few hundred milliseconds. Spare GPU headroom
+            // becomes image quality rather than idle time.
+            render_scale: RenderScale::new(1.5),
             render_distance: RenderDistance::default(),
             dynamic_resolution: true,
             vsync_enabled: true,
@@ -521,11 +525,13 @@ impl AppSettings {
         if !has_fps_cap {
             self.fps_cap = defaults.fps_cap;
         }
-        if !table.contains_key("render_scale")
-            || (!has_fps_cap
-                && self.graphics_quality == GraphicsQuality::Standard
-                && self.render_scale == RenderScale::full())
-        {
+        // A settings file that predates the key gets the current default. The
+        // clause that used to sit here also pushed anyone at full resolution
+        // down to two thirds, on the theory that a machine missing the frame
+        // budget should render fewer pixels forever. Dynamic resolution now
+        // answers that per frame, so the configured scale is a ceiling and
+        // native is the right ceiling to start from.
+        if !table.contains_key("render_scale") {
             self.render_scale = defaults.render_scale;
         }
         self
@@ -590,7 +596,7 @@ mod tests {
         GraphicsQuality, InputBindings, LookSettings, default_settings_path,
     };
     use crate::i18n::Language;
-    use cosmos_render::{QualityPreset, RenderScale};
+    use cosmos_render::RenderScale;
 
     #[test]
     fn character_binding_matches_case_insensitive_key_input() {
@@ -706,13 +712,16 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// The configured scale is the ceiling dynamic resolution works down from.
+    /// It starts above native so spare headroom supersamples; the default used
+    /// to be two thirds of native, which made every frame soft on hardware
+    /// that never needed it and had nothing to give the quality back.
     #[test]
-    fn default_settings_favor_playable_runtime_budget() {
+    fn default_settings_supersample_with_dynamic_resolution_as_the_safety_net() {
         let settings = AppSettings::default();
-        assert_eq!(
-            settings.render_scale,
-            QualityPreset::Medium.default_render_scale()
-        );
+        assert!(settings.render_scale.get() > RenderScale::full().get());
+        assert!(settings.render_scale.get() <= RenderScale::MAX);
+        assert!(settings.dynamic_resolution);
         assert_eq!(settings.fps_cap, Some(60));
     }
 
@@ -734,10 +743,9 @@ mod tests {
         std::fs::write(&path, legacy_source).expect("write legacy settings");
 
         let loaded = AppSettings::load_or_default(&path).expect("load migrated settings");
-        assert_eq!(
-            loaded.render_scale,
-            QualityPreset::Medium.default_render_scale()
-        );
+        // The scale the file asked for is honoured; only the missing frame cap
+        // is filled in.
+        assert_eq!(loaded.render_scale, RenderScale::full());
         assert_eq!(loaded.fps_cap, Some(60));
 
         let persisted = std::fs::read_to_string(&path).expect("read migrated settings");

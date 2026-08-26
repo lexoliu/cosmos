@@ -4,6 +4,13 @@ use crate::interaction::SurvivalHudViewModel;
 use crate::ui::frames::compact_panel_frame;
 use crate::ui::hud::quickbar::draw_quickbar_slot;
 
+/// Width of the quickbar cluster, in points.
+///
+/// `hud/mod.rs` positions the chat area against this figure while the panel
+/// itself capped at 640, so the quickbar was 170 points wider than everything
+/// else believed and ran underneath the survival cluster in the corner.
+pub const QUICKBAR_CLUSTER_WIDTH: f32 = 468.0;
+
 pub fn draw_bottom_cluster(
     ctx: &egui::Context,
     session: &mut crate::ingame::InGameSession,
@@ -14,7 +21,7 @@ pub fn draw_bottom_cluster(
         .anchor(Align2::CENTER_BOTTOM, [0.0, bottom_offset])
         .show(ctx, |ui| {
             compact_panel_frame().show(ui, |ui| {
-                ui.set_max_width(640.0);
+                ui.set_max_width(QUICKBAR_CLUSTER_WIDTH);
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
                 ui.horizontal_centered(|ui| {
                     for slot in &hud.quickbar {

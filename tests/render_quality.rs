@@ -3,7 +3,7 @@
 //! this checks the pieces are exported and hold together as the client uses
 //! them, rather than repeating those cases.
 
-use cosmos_render::{DynamicResolutionController, QualityPreset, RenderScale};
+use cosmos_render::{DynamicResolutionController, RenderScale};
 
 /// Settings are TOML on disk, so a hand-edited file must not be able to smuggle
 /// in a scale the renderer cannot honour.
@@ -16,14 +16,16 @@ struct Graphics {
 fn a_render_scale_outside_the_supported_range_fails_to_load() {
     let valid: Graphics =
         toml::from_str("render_scale = 0.67").expect("a scale inside the range must load");
-    assert_eq!(
-        valid.render_scale,
-        QualityPreset::Medium.default_render_scale()
-    );
+    assert!((valid.render_scale.get() - 0.67).abs() < 1e-6);
 
+    // Supersampling is in range now; only past the ceiling is refused.
     assert!(
-        toml::from_str::<Graphics>("render_scale = 2.0").is_err(),
-        "a scale above 1.0 must not load"
+        toml::from_str::<Graphics>("render_scale = 2.0").is_ok(),
+        "supersampling up to the ceiling must load"
+    );
+    assert!(
+        toml::from_str::<Graphics>("render_scale = 3.0").is_err(),
+        "a scale above the ceiling must not load"
     );
     assert!(
         toml::from_str::<Graphics>("render_scale = 0.1").is_err(),

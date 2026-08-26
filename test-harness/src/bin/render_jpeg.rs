@@ -13,6 +13,10 @@ struct Args {
     height: u32,
     #[arg(default_value = "voxel")]
     preset: String,
+
+    /// Internal render scale. Above 1.0 supersamples and resolves down.
+    #[arg(long, default_value_t = 1.0)]
+    scale: f32,
 }
 
 fn main() {
@@ -20,11 +24,14 @@ fn main() {
     let preset = ScenePreset::parse(&args.preset);
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    rt.block_on(cosmos_test_harness::jpeg::render_present_shader_to_jpeg(
-        args.out,
-        args.width,
-        args.height,
-        preset,
-    ))
-    .expect("render jpeg");
+    let frame = rt
+        .block_on(cosmos_test_harness::jpeg::render_present_shader_to_frame(
+            args.width,
+            args.height,
+            preset,
+            cosmos_render::DEFAULT_CAMERA_FOV_DEGREES,
+            cosmos_render::RenderScale::new(args.scale),
+        ))
+        .expect("render frame");
+    cosmos_test_harness::jpeg::write_rgb_jpeg(&args.out, &frame).expect("write jpeg");
 }

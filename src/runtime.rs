@@ -21,7 +21,8 @@ use crate::player::{MoveIntent, PlayerBody};
 use crate::render_bridge::RenderBridge;
 use crate::save;
 use crate::settings::{
-    BindingAction, CharacterBinding, GamepadBindingAction, GamepadButtonBinding, PendingBinding,
+    BindingAction, CharacterBinding, GamepadBindingAction, GamepadButtonBinding, InputBindings,
+    PendingBinding,
 };
 use crate::streaming::ChunkStreamer;
 use crate::ui::fade::{TOAST_VISIBLE_DURATION, toast_alpha};
@@ -147,6 +148,25 @@ enum MovementSlot {
     Left,
     Right,
     Jump,
+}
+
+/// Which movement slot a key drives, if any.
+///
+/// Jump is on Space rather than a rebindable binding because
+/// `CharacterBinding` only accepts ASCII alphanumerics; it sits with the other
+/// fixed named-key controls (Escape, F1-F5) until that widens.
+fn movement_slot(bindings: &InputBindings, key: &Key) -> Option<MovementSlot> {
+    if *key == Key::Named(NamedKey::Space) {
+        return Some(MovementSlot::Jump);
+    }
+    [
+        (BindingAction::MoveForward, MovementSlot::Forward),
+        (BindingAction::MoveBackward, MovementSlot::Backward),
+        (BindingAction::MoveLeft, MovementSlot::Left),
+        (BindingAction::MoveRight, MovementSlot::Right),
+    ]
+    .into_iter()
+    .find_map(|(action, slot)| bindings.binding(action).matches(key).then_some(slot))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,6 +447,26 @@ impl ClientRuntime {
 
     fn in_game_inputs_locked(&self) -> bool {
         self.pause_menu_visible
+    }
+
+    /// Whether the interface, rather than the game, should receive input.
+    ///
+    /// This used to be answered by egui: every event went to
+    /// `State::on_window_event` first and whatever it reported as `consumed`
+    /// was withheld from the game. But egui reports keyboard input as consumed
+    /// whenever *any* widget holds focus, and focus persists until something
+    /// takes it away — so one stray click on a text field silently swallowed
+    /// WASD for the rest of the session, with nothing on screen to say why.
+    ///
+    /// The game's own state is the honest answer: outside a session, with the
+    /// pause menu up, or with a text surface open, the interface owns input.
+    /// Otherwise the player does. The same rule decides the pointer, because
+    /// during play the cursor is locked and the HUD is not clickable anyway.
+    fn interface_owns_input(&self) -> bool {
+        let AppScreen::InGame(session) = &self.app.screen else {
+            return true;
+        };
+        self.pause_menu_visible || session.chat().is_open() || session.script_editor().is_some()
     }
 
     fn apply_input_action(&mut self, event_loop: &ActiveEventLoop, action: InputAction) {
@@ -1114,35 +1154,6 @@ impl ClientRuntime {
         self.apply_input_action(event_loop, action);
     }
 
-    /// Advance the world on its own fixed clock.
-    ///
-    /// This used to tick exactly once per rendered frame, so the simulation ran
-    /// at whatever rate the GPU happened to deliver: day length, crop growth,
-    /// machine throughput and creature behaviour all sped up on a fast machine
-    /// and crawled on a slow one. Ticks are now metered against wall time.
-    /// Which movement slot a key drives, if any.
-    ///
-    /// Jump is on Space rather than a rebindable binding because
-    /// `CharacterBinding` only accepts ASCII alphanumerics; it sits with the
-    /// other fixed named-key controls (Escape, F1-F5) until that widens.
-    fn movement_slot(&self, key: &Key) -> Option<MovementSlot> {
-        if *key == Key::Named(NamedKey::Space) {
-            return Some(MovementSlot::Jump);
-        }
-        let controls = &self.app.settings.controls;
-        for (action, slot) in [
-            (BindingAction::MoveForward, MovementSlot::Forward),
-            (BindingAction::MoveBackward, MovementSlot::Backward),
-            (BindingAction::MoveLeft, MovementSlot::Left),
-            (BindingAction::MoveRight, MovementSlot::Right),
-        ] {
-            if controls.binding(action).matches(key) {
-                return Some(slot);
-            }
-        }
-        None
-    }
-
     /// Hold the pointer inside the window while the player is looking around.
     ///
     /// Without this the OS cursor wanders off the window during mouse-look and
@@ -1160,10 +1171,11 @@ impl ClientRuntime {
         if want_grab {
             // Locked is the right mode and is what macOS supports; Confined is
             // the fallback on platforms that only offer that.
-            let locked = window
+            if let Err(error) = window
                 .set_cursor_grab(CursorGrabMode::Locked)
-                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
-            if locked.is_err() {
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+            {
+                tracing::warn!(%error, "cursor grab refused; the pointer will stay visible");
                 return;
             }
         } else {
@@ -1278,6 +1290,12 @@ impl ClientRuntime {
         }
     }
 
+    /// Advance the world on its own fixed clock.
+    ///
+    /// This used to tick exactly once per rendered frame, so the simulation ran
+    /// at whatever rate the GPU happened to deliver: day length, crop growth,
+    /// machine throughput and creature behaviour all sped up on a fast machine
+    /// and crawled on a slow one. Ticks are now metered against wall time.
     fn advance_world_simulation(&mut self, now: Instant) {
         if !matches!(self.app.screen, AppScreen::InGame(_)) {
             self.world_tick_clock = None;
@@ -1677,16 +1695,37 @@ impl ApplicationHandler for ClientRuntime {
             return;
         }
 
-        let egui_response =
-            if let (Some(window), Some(egui_runtime)) = (&self.window, &mut self.egui) {
-                let response = egui_runtime.state.on_window_event(window, &event);
-                if response.repaint {
-                    window.request_redraw();
-                }
-                response.consumed
-            } else {
-                false
-            };
+        // While the cursor is locked for mouse-look the game owns the pointer.
+        //
+        // A locked cursor stops moving, so egui goes on reporting a hover over
+        // whatever HUD panel happened to be under it and claims every click as
+        // consumed — which is why breaking and placing blocks did nothing. Its
+        // hover state must not be updated from a pointer that is not really
+        // there, so those events are withheld from it entirely rather than
+        // just having their verdict ignored. This keys off the game's own
+        // state rather than whether the platform honoured the grab request,
+        // so a refused grab degrades to a visible cursor rather than to
+        // unusable controls.
+        let pointer_event = matches!(
+            event,
+            WindowEvent::MouseInput { .. }
+                | WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::CursorLeft { .. }
+                | WindowEvent::CursorEntered { .. }
+        );
+        let game_owns_pointer = !self.interface_owns_input();
+        let egui_response = if game_owns_pointer && pointer_event {
+            false
+        } else if let (Some(window), Some(egui_runtime)) = (&self.window, &mut self.egui) {
+            let response = egui_runtime.state.on_window_event(window, &event);
+            if response.repaint {
+                window.request_redraw();
+            }
+            response.consumed
+        } else {
+            false
+        };
 
         match event {
             WindowEvent::CloseRequested => {
@@ -1729,12 +1768,16 @@ impl ApplicationHandler for ClientRuntime {
                 // matter as much as presses. A release is always honoured even
                 // when egui consumed the event, or a key held while a panel
                 // opens would stay stuck down.
-                if let Some(slot) = self.movement_slot(&event.logical_key) {
+                let interface_owns_input = self.interface_owns_input();
+                if let Some(slot) = movement_slot(&self.app.settings.controls, &event.logical_key) {
                     let pressed = event.state == ElementState::Pressed;
-                    let allowed = !egui_response && !self.in_game_inputs_locked();
-                    *self.held_movement.slot(slot) = pressed && allowed;
+                    *self.held_movement.slot(slot) = pressed && !interface_owns_input;
                 }
-                if event.state == ElementState::Pressed && !egui_response {
+                // Escape and the panel toggles still have to reach the game
+                // while the interface has the keyboard, or there would be no
+                // way to close the thing holding it.
+                if event.state == ElementState::Pressed && !(egui_response && interface_owns_input)
+                {
                     self.handle_pressed_key(event_loop, &event.logical_key);
                 }
             }
@@ -1789,7 +1832,60 @@ impl ApplicationHandler for ClientRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::fps_cap_interval;
+    use super::{HeldMovement, MovementSlot, fps_cap_interval, movement_slot};
+    use crate::settings::InputBindings;
+    use winit::keyboard::{Key, NamedKey};
+
+    /// The whole reason movement exists as held state: the default bindings
+    /// have to resolve to slots, or nothing downstream ever runs.
+    #[test]
+    fn the_default_bindings_map_to_movement_slots() {
+        let bindings = InputBindings::default();
+        for (character, expected) in [
+            ('w', MovementSlot::Forward),
+            ('s', MovementSlot::Backward),
+            ('a', MovementSlot::Left),
+            ('d', MovementSlot::Right),
+        ] {
+            let key = Key::Character(character.to_string().into());
+            assert_eq!(
+                movement_slot(&bindings, &key),
+                Some(expected),
+                "'{character}' did not map to {expected:?}"
+            );
+        }
+        assert_eq!(
+            movement_slot(&bindings, &Key::Named(NamedKey::Space)),
+            Some(MovementSlot::Jump)
+        );
+        assert_eq!(
+            movement_slot(&bindings, &Key::Named(NamedKey::Escape)),
+            None,
+            "escape must stay available to the pause menu"
+        );
+    }
+
+    #[test]
+    fn opposing_keys_cancel_and_a_single_key_drives_one_axis() {
+        let mut held = HeldMovement::default();
+        assert_eq!(held.intent(0.0).forward, 0.0);
+
+        *held.slot(MovementSlot::Forward) = true;
+        assert_eq!(held.intent(0.0).forward, 1.0);
+
+        *held.slot(MovementSlot::Backward) = true;
+        assert_eq!(
+            held.intent(0.0).forward,
+            0.0,
+            "holding both directions must cancel, not pick one"
+        );
+
+        *held.slot(MovementSlot::Right) = true;
+        let intent = held.intent(0.0);
+        assert_eq!(intent.right, 1.0);
+        assert_eq!(intent.forward, 0.0);
+    }
+
     use std::time::Duration;
 
     #[test]

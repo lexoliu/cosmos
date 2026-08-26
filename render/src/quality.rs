@@ -5,7 +5,12 @@ pub struct RenderScale(f32);
 
 impl RenderScale {
     pub const MIN: f32 = 0.5;
-    pub const MAX: f32 = 1.0;
+    /// Above 1.0 the graph renders more pixels than the window has and the
+    /// present pass resolves them down — plain supersampling. It is the only
+    /// anti-aliasing the renderer has: everything is one sample per pixel with
+    /// hard voxel silhouettes, and without a previous-frame camera to
+    /// reproject from there is no temporal resolve to lean on instead.
+    pub const MAX: f32 = 2.0;
 
     #[must_use]
     pub fn new(value: f32) -> Self {
@@ -18,9 +23,10 @@ impl RenderScale {
         Self(value)
     }
 
+    /// Native resolution: one rendered pixel per window pixel.
     #[must_use]
     pub const fn full() -> Self {
-        Self(Self::MAX)
+        Self(1.0)
     }
 
     #[must_use]
@@ -57,25 +63,6 @@ impl<'de> Deserialize<'de> for RenderScale {
             )));
         }
         Ok(Self(value))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QualityPreset {
-    Low,
-    Medium,
-    High,
-    Ultra,
-}
-
-impl QualityPreset {
-    #[must_use]
-    pub const fn default_render_scale(self) -> RenderScale {
-        match self {
-            Self::Low => RenderScale(0.5),
-            Self::Medium => RenderScale(0.67),
-            Self::High | Self::Ultra => RenderScale(1.0),
-        }
     }
 }
 
@@ -165,14 +152,7 @@ impl DynamicResolutionController {
 
 #[cfg(test)]
 mod tests {
-    use super::{DynamicResolutionController, QualityPreset, RenderScale};
-
-    #[test]
-    fn preset_defaults_match_plan() {
-        assert_eq!(QualityPreset::Low.default_render_scale().get(), 0.5);
-        assert_eq!(QualityPreset::Medium.default_render_scale().get(), 0.67);
-        assert_eq!(QualityPreset::High.default_render_scale().get(), 1.0);
-    }
+    use super::{DynamicResolutionController, RenderScale};
 
     fn run(controller: &mut DynamicResolutionController, frame_ms: f32, frames: usize) {
         for _ in 0..frames {
@@ -184,7 +164,7 @@ mod tests {
     fn a_frame_budget_miss_lowers_the_resolution() {
         let mut controller = DynamicResolutionController::new(16.6, RenderScale::full());
         run(&mut controller, 33.0, 60);
-        assert!(controller.render_scale().get() < RenderScale::MAX);
+        assert!(controller.render_scale().get() < RenderScale::full().get());
     }
 
     /// The point of the controller: it must actually reach the floor under
@@ -215,7 +195,7 @@ mod tests {
     fn a_frame_time_on_budget_holds_steady() {
         let mut controller = DynamicResolutionController::new(16.6, RenderScale::full());
         run(&mut controller, 16.6, 120);
-        assert_eq!(controller.render_scale().get(), RenderScale::MAX);
+        assert_eq!(controller.render_scale(), RenderScale::full());
     }
 
     #[test]

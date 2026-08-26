@@ -38,6 +38,9 @@ const AIR_ACCEL: f32 = 6.0;
 /// Largest step a single integration may take, in voxels. A frame longer than
 /// this is split, so a stall cannot move the body through a wall.
 const MAX_SUBSTEP: f32 = 0.25;
+/// How far the body may be lifted in one frame to escape terrain it is inside.
+/// Generous enough to clear a chunk that streamed in around it.
+const MAX_DEPENETRATION_LIFT: u32 = 48;
 /// How far up a spawn point may be lifted to find clear space, in voxels.
 /// Comfortably more than the terrain noise amplitude of any shipped planet.
 const MAX_SPAWN_LIFT: u32 = 64;
@@ -163,6 +166,7 @@ impl PlayerBody {
     }
 
     fn integrate(&mut self, world: &VoxelWorld, intent: MoveIntent, dt: f32) {
+        self.resolve_penetration(world);
         let desired = intent.desired_velocity();
         let accel = if self.on_ground {
             GROUND_ACCEL
@@ -192,6 +196,33 @@ impl PlayerBody {
             self.on_ground = false;
         }
         self.move_axis(world, Vec3::Z, self.velocity.z * dt);
+    }
+
+    /// Lift the body out of any terrain it is already inside.
+    ///
+    /// Every axis of movement is resolved by bisecting between "here" and
+    /// "there", which assumes "here" is clear. A body that starts a frame
+    /// embedded has no clear starting point, so every axis reports blocked and
+    /// it can never move again — it is stuck for the rest of the session.
+    ///
+    /// It can end up embedded through no fault of its own: terrain streams in
+    /// underneath it, a chunk it was standing in is edited, or it spawns before
+    /// the ground below has loaded and lands inside what arrives. Lifting is
+    /// the only recovery, and it has to happen before anything else each frame.
+    fn resolve_penetration(&mut self, world: &VoxelWorld) {
+        if !intersects_solid(world, self.voxel, self.offset) {
+            return;
+        }
+        for _ in 0..MAX_DEPENETRATION_LIFT {
+            self.voxel.y += 1;
+            if !intersects_solid(world, self.voxel, self.offset) {
+                // Whatever downward speed it had was accumulated inside solid
+                // matter and is not worth carrying out.
+                self.velocity.y = self.velocity.y.max(0.0);
+                self.on_ground = true;
+                return;
+            }
+        }
     }
 
     /// Move along one axis, stopping against the first solid voxel. Returns
@@ -342,6 +373,46 @@ mod tests {
             );
         }
         assert_ne!(moved.voxel(), before, "lifted body could not move");
+    }
+
+    /// A body that finds itself inside terrain must climb out rather than
+    /// staying wedged: every axis is blocked while it overlaps, so without
+    /// this it is stuck for good.
+    #[test]
+    fn a_body_buried_by_terrain_climbs_out_and_can_move_again() {
+        let mut world = world_with_floor();
+        let mut body = PlayerBody::spawn_at(ORIGIN);
+        for _ in 0..30 {
+            body.step(&world, idle(0.0), 1.0 / 60.0);
+        }
+        assert!(body.on_ground);
+
+        // Bury it: fill the voxels it occupies, as a streamed-in chunk would.
+        for y in 0..3 {
+            solid_at(&mut world, 0, y, 0);
+        }
+        assert!(super::intersects_solid(&world, body.voxel(), body.offset));
+
+        let before = body.voxel();
+        for _ in 0..120 {
+            body.step(
+                &world,
+                MoveIntent {
+                    forward: 1.0,
+                    ..MoveIntent::default()
+                },
+                1.0 / 60.0,
+            );
+        }
+        assert!(
+            !super::intersects_solid(&world, body.voxel(), body.offset),
+            "body never climbed out of the terrain that buried it"
+        );
+        assert_ne!(
+            body.voxel(),
+            before,
+            "body stayed wedged and could not move"
+        );
     }
 
     #[test]

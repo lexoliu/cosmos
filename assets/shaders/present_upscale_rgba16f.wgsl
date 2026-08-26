@@ -48,13 +48,43 @@ fn bilinear_color(output_coord: vec2<u32>) -> vec4<f32> {
     return mix(top, bottom, frac.y);
 }
 
+/// Resolve the render target to one output pixel.
+///
+/// Below native the render target has fewer pixels than the window and a
+/// bilinear tap is the right filter. At or above native — supersampling — the
+/// footprint covers several source texels, and averaging them is the whole
+/// point: a bilinear tap would just pick two of the samples and throw the
+/// anti-aliasing away.
+fn resolve_color(output_coord: vec2<u32>) -> vec4<f32> {
+    let render_size = vec2<f32>(f32(params.render_width), f32(params.render_height));
+    let output_size = vec2<f32>(f32(params.output_width), f32(params.output_height));
+    let scale = render_size / output_size;
+    if (scale.x <= 1.0 && scale.y <= 1.0) {
+        return bilinear_color(output_coord);
+    }
+
+    let lo = vec2<f32>(output_coord) * scale;
+    let hi = lo + scale;
+    let first = vec2<i32>(floor(lo));
+    let last = vec2<i32>(ceil(hi)) - vec2<i32>(1, 1);
+    var sum = vec4<f32>(0.0);
+    var count = 0.0;
+    for (var y = first.y; y <= last.y; y += 1) {
+        for (var x = first.x; x <= last.x; x += 1) {
+            sum += sample_color(vec2<i32>(x, y));
+            count += 1.0;
+        }
+    }
+    return sum / max(count, 1.0);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.output_width || gid.y >= params.output_height) {
         return;
     }
 
-    let color = bilinear_color(gid.xy);
+    let color = resolve_color(gid.xy);
     let y_base_words = (gid.y * params.output_bytes_per_row) / 4u;
     let offset_words = y_base_words + gid.x * 2u;
     out_words[offset_words + 0u] = pack2x16float(vec2<f32>(color.x, color.y));

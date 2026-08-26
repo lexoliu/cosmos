@@ -168,7 +168,11 @@ pub async fn render_present_shader_to_jpeg(
         RenderScale::full(),
     )
     .await?;
+    write_rgb_jpeg(out_path, &frame)
+}
 
+/// Write a presented frame out as a JPEG.
+pub fn write_rgb_jpeg(out_path: impl AsRef<Path>, frame: &PresentedRgbFrame) -> anyhow::Result<()> {
     let file = std::fs::File::create(out_path.as_ref()).context("create jpeg file")?;
     let mut encoder = image::codecs::jpeg::JpegEncoder::new(file);
     encoder

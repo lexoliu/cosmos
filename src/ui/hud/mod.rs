@@ -133,7 +133,7 @@ pub fn show_in_game(
         (screen_rect.width() * 0.26).clamp(240.0, 320.0)
     };
     let chat_history_height = (screen_rect.height() * 0.18).clamp(120.0, 156.0);
-    let quickbar_cluster_width = 468.0;
+    let quickbar_cluster_width = bottom_cluster::QUICKBAR_CLUSTER_WIDTH;
     let chat_right_edge = screen_rect.left() + chat_left_offset + chat_panel_width;
     let quickbar_left_edge = screen_rect.center().x - (quickbar_cluster_width / 2.0);
     let quickbar_bottom_offset = if chat_open && chat_right_edge > quickbar_left_edge - 24.0 {

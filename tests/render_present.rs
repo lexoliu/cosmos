@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use cosmos_render::{MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, RenderScale};
+use cosmos_render::{MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, QualityTier, RenderScale};
+use cosmos_test_harness::jpeg::FrameRequest;
 
 #[test]
 fn first_voxel_matches_golden() {
@@ -45,20 +46,24 @@ fn first_voxel_changes_when_camera_fov_changes() {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let narrow = rt
         .block_on(cosmos_test_harness::jpeg::render_present_shader_to_frame(
-            320,
-            180,
-            cosmos_test_harness::preset::ScenePreset::FirstVoxel,
-            MIN_CAMERA_FOV_DEGREES,
-            RenderScale::full(),
+            FrameRequest {
+                width: 320,
+                height: 180,
+                preset: cosmos_test_harness::preset::ScenePreset::FirstVoxel,
+                camera_fov_degrees: MIN_CAMERA_FOV_DEGREES,
+                ..FrameRequest::default()
+            },
         ))
         .expect("render narrow fov");
     let wide = rt
         .block_on(cosmos_test_harness::jpeg::render_present_shader_to_frame(
-            320,
-            180,
-            cosmos_test_harness::preset::ScenePreset::FirstVoxel,
-            MAX_CAMERA_FOV_DEGREES,
-            RenderScale::full(),
+            FrameRequest {
+                width: 320,
+                height: 180,
+                preset: cosmos_test_harness::preset::ScenePreset::FirstVoxel,
+                camera_fov_degrees: MAX_CAMERA_FOV_DEGREES,
+                ..FrameRequest::default()
+            },
         ))
         .expect("render wide fov");
 
@@ -70,20 +75,25 @@ fn first_voxel_changes_when_render_scale_changes() {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let low = rt
         .block_on(cosmos_test_harness::jpeg::render_present_shader_to_frame(
-            320,
-            180,
-            cosmos_test_harness::preset::ScenePreset::FirstVoxel,
-            MIN_CAMERA_FOV_DEGREES,
-            RenderScale::new(0.5),
+            FrameRequest {
+                width: 320,
+                height: 180,
+                preset: cosmos_test_harness::preset::ScenePreset::FirstVoxel,
+                camera_fov_degrees: MIN_CAMERA_FOV_DEGREES,
+                render_scale: RenderScale::new(0.5),
+                ..FrameRequest::default()
+            },
         ))
         .expect("render low scale");
     let full = rt
         .block_on(cosmos_test_harness::jpeg::render_present_shader_to_frame(
-            320,
-            180,
-            cosmos_test_harness::preset::ScenePreset::FirstVoxel,
-            MIN_CAMERA_FOV_DEGREES,
-            RenderScale::full(),
+            FrameRequest {
+                width: 320,
+                height: 180,
+                preset: cosmos_test_harness::preset::ScenePreset::FirstVoxel,
+                camera_fov_degrees: MIN_CAMERA_FOV_DEGREES,
+                ..FrameRequest::default()
+            },
         ))
         .expect("render full scale");
 
@@ -136,11 +146,13 @@ fn supersampling_resolves_edges_that_native_rendering_leaves_hard() {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let render = |scale| {
         rt.block_on(cosmos_test_harness::jpeg::render_present_shader_to_frame(
-            640,
-            360,
-            cosmos_test_harness::preset::ScenePreset::FirstVoxel,
-            cosmos_render::DEFAULT_CAMERA_FOV_DEGREES,
-            scale,
+            FrameRequest {
+                width: 640,
+                height: 360,
+                preset: cosmos_test_harness::preset::ScenePreset::FirstVoxel,
+                render_scale: scale,
+                ..FrameRequest::default()
+            },
         ))
         .expect("render frame")
     };
@@ -155,5 +167,60 @@ fn supersampling_resolves_edges_that_native_rendering_leaves_hard() {
     assert!(
         super_soft > native_soft,
         "supersampling produced no extra partial-coverage pixels ({super_soft} vs {native_soft})"
+    );
+}
+
+/// Spec 05's tier is a sampling budget, so it has to change the samples the
+/// graph takes. The setting existed for the whole life of the project and
+/// drove nothing -- a radio button that changed a saved value and no pixel --
+/// which is a failure no golden image would ever catch, because both tiers
+/// produced the identical frame.
+#[test]
+fn the_quality_tier_changes_the_frame_it_produces() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let render = |quality| {
+        rt.block_on(cosmos_test_harness::jpeg::render_present_shader_to_frame(
+            FrameRequest {
+                quality,
+                ..FrameRequest::default()
+            },
+        ))
+        .expect("render frame")
+    };
+
+    let standard = render(QualityTier::STANDARD);
+    let high = render(QualityTier::HIGH);
+    assert_eq!(standard.rgb.len(), high.rgb.len());
+    assert_ne!(
+        standard.rgb, high.rgb,
+        "both tiers rendered the same pixels, so the setting reaches nothing"
+    );
+}
+
+/// Shadows used to be one ray toward the sun's centre, so every edge was a
+/// hard 0/1 step. Sampling the disc gives partial visibility along the
+/// penumbra -- values that are neither fully lit nor fully shadowed. Counting
+/// them is the difference between a soft shadow and a binary one.
+#[test]
+fn soft_shadows_produce_a_penumbra_a_single_ray_cannot() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let render = |shadow_taps| {
+        rt.block_on(cosmos_test_harness::jpeg::render_present_shader_to_frame(
+            FrameRequest {
+                quality: QualityTier {
+                    shadow_taps,
+                    ..QualityTier::HIGH
+                },
+                ..FrameRequest::default().with_low_sun()
+            },
+        ))
+        .expect("render frame")
+    };
+
+    let single_ray = render(1);
+    let disc_sampled = render(QualityTier::HIGH.shadow_taps);
+    assert_ne!(
+        single_ray.rgb, disc_sampled.rgb,
+        "sampling the sun's disc produced the same frame as a single centre ray"
     );
 }

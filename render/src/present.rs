@@ -5,13 +5,20 @@ use bytemuck::{Pod, Zeroable, cast_slice};
 use crate::material_gpu::MaterialGpu;
 use crate::probe::{InteractionProbe, ProbeReadback};
 use crate::shader::{resolve_includes, sources};
-use crate::{GpuContext, RenderScale};
+use wgpu::util::DeviceExt as _;
+
+use crate::{GpuContext, QualityTier, RenderScale};
 
 pub const MIN_CAMERA_FOV_DEGREES: f32 = 60.0;
 pub const MAX_CAMERA_FOV_DEGREES: f32 = 120.0;
 pub const DEFAULT_CAMERA_FOV_DEGREES: f32 = 2.0 * 0.95 * 180.0 / std::f32::consts::PI;
 
 const IN_GAME_PRESET: u32 = 1;
+
+/// Iterations the a-trous filter is allocated for. The highest tier's count --
+/// buffers are made once at this size so a quality change is a uniform write
+/// rather than an allocation.
+const MAX_DENOISE_PASSES: u32 = QualityTier::HIGH.denoise_passes;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -21,9 +28,9 @@ struct Params {
     preset: u32,
     frame_index: u32,
     exposure: f32,
-    _pad0: f32,
-    _pad5: f32,
-    _pad6: f32,
+    shadow_taps: u32,
+    denoise_passes: u32,
+    _pad0: u32,
     camera_x: i32,
     camera_y: i32,
     camera_z: i32,
@@ -43,6 +50,26 @@ struct Params {
     sun_dir_y: f32,
     sun_dir_z: f32,
     _pad3: u32,
+}
+
+/// One a-trous iteration's tap stride. Mirrors `DenoiseParams` in
+/// `denoise.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct DenoiseParams {
+    stride: i32,
+    _pad: [u32; 3],
+}
+
+impl DenoiseParams {
+    /// Stride for iteration `pass`. A-trous doubles the gap each time, so the
+    /// filter reaches twice as far for the same tap count.
+    const fn for_pass(pass: u32) -> Self {
+        Self {
+            stride: 1 << (pass + 1),
+            _pad: [0; 3],
+        }
+    }
 }
 
 #[repr(C)]
@@ -131,8 +158,8 @@ struct GraphTextures {
     _bloom_mip2: wgpu::Texture,
     _bloom_up1: wgpu::Texture,
     _bloom_up0: wgpu::Texture,
-    _gi: wgpu::Texture,
-    _gi_denoised: wgpu::Texture,
+    gi: wgpu::Texture,
+    gi_denoised: wgpu::Texture,
     _reflect: wgpu::Texture,
     _reflect_denoised: wgpu::Texture,
     _vol: wgpu::Texture,
@@ -140,8 +167,13 @@ struct GraphTextures {
 
 impl GraphTextures {
     fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
-        let storage_sampled =
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
+        // COPY_* is for the a-trous ping-pong: with an even iteration count
+        // the last write lands in the buffer the graph does not read from, and
+        // one copy is cheaper than an extra filter pass to move it.
+        let storage_sampled = wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST;
         let make = |label: &str, format: wgpu::TextureFormat, w: u32, h: u32| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -283,8 +315,8 @@ impl GraphTextures {
             _bloom_mip2: bloom_mip2,
             _bloom_up1: bloom_up1,
             _bloom_up0: bloom_up0,
-            _gi: gi,
-            _gi_denoised: gi_denoised,
+            gi,
+            gi_denoised,
             _reflect: reflect_tex,
             _reflect_denoised: reflect_denoised,
             _vol: vol,
@@ -383,6 +415,7 @@ impl GraphPipelines {
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(3, wgpu::TextureSampleType::Uint),
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
+                uniform_buffer_entry(5),
             ],
         });
         let denoise = make_pipeline(device, "graph denoise", &denoise_layout, &denoise_shader);
@@ -655,6 +688,7 @@ pub struct ComputePresenter {
     overlay_pipeline: wgpu::ComputePipeline,
     overlay_bind_group_layout: wgpu::BindGroupLayout,
     overlay_params: wgpu::Buffer,
+    denoise_strides: Vec<wgpu::Buffer>,
 
     graph_pipelines: GraphPipelines,
     graph_textures: GraphTextures,
@@ -677,6 +711,7 @@ pub struct ComputePresenter {
     render_width: u32,
     render_height: u32,
     render_scale: RenderScale,
+    quality: QualityTier,
     preset: u32,
     frame_index: u32,
     camera_origin: [i32; 3],
@@ -835,6 +870,20 @@ impl ComputePresenter {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // One buffer per a-trous iteration, holding that iteration's stride.
+        // Allocated for the largest tier so changing quality is a bind-group
+        // choice rather than an allocation, and uploaded at creation because
+        // the strides are fixed by the algorithm and never change.
+        let denoise_strides = (0..MAX_DENOISE_PASSES)
+            .map(|pass| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("graph denoise stride"),
+                    contents: bytemuck::bytes_of(&DenoiseParams::for_pass(pass)),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                })
+            })
+            .collect::<Vec<_>>();
+
         let upscale_params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("present upscale params"),
             size: std::mem::size_of::<UpscaleParams>() as u64,
@@ -888,6 +937,7 @@ impl ComputePresenter {
             overlay_pipeline,
             overlay_bind_group_layout,
             overlay_params,
+            denoise_strides,
             graph_pipelines,
             graph_textures,
             upscale_pipeline,
@@ -907,6 +957,7 @@ impl ComputePresenter {
             render_width,
             render_height,
             render_scale,
+            quality: QualityTier::default(),
             preset: 0,
             frame_index: 0,
             camera_origin: [0, 0, 0],
@@ -929,9 +980,9 @@ impl ComputePresenter {
             preset: self.preset,
             frame_index: self.frame_index,
             exposure: self.exposure,
-            _pad0: 0.0,
-            _pad5: 0.0,
-            _pad6: 0.0,
+            shadow_taps: self.quality.shadow_taps,
+            denoise_passes: self.quality.denoise_passes,
+            _pad0: 0,
             camera_x: self.camera_origin[0],
             camera_y: self.camera_origin[1],
             camera_z: self.camera_origin[2],
@@ -988,6 +1039,24 @@ impl ComputePresenter {
         self.graph_textures = GraphTextures::new(device, self.render_width, self.render_height);
         self.write_overlay_params(Some(queue));
         self.write_upscale_params(Some(queue));
+    }
+
+    /// Set the sampling budget the graph runs at.
+    ///
+    /// Separate from `set_render_scale`, which dynamic resolution drives per
+    /// frame: this is the player's setting and changes only when they change
+    /// it.
+    pub fn set_quality(&mut self, quality: QualityTier, queue: &wgpu::Queue) {
+        if self.quality == quality {
+            return;
+        }
+        self.quality = quality;
+        self.write_overlay_params(Some(queue));
+    }
+
+    #[must_use]
+    pub const fn quality(&self) -> QualityTier {
+        self.quality
     }
 
     pub fn set_render_scale(
@@ -1205,38 +1274,58 @@ impl ComputePresenter {
                 },
             ],
         });
-        let denoise_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph denoise bg"),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.gi_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.pos_depth_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.normal_material_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.gi_denoised_view,
-                    ),
-                },
-            ],
-            layout: &self.graph_pipelines.denoise_layout,
-        });
+        // One bind group per a-trous iteration, alternating which of the two
+        // GI buffers is read and which is written -- a storage texture cannot
+        // be both in the same dispatch.
+        let denoise_pass_bg = |pass: u32| {
+            let (source, destination) = if pass.is_multiple_of(2) {
+                (
+                    &self.graph_textures.gi_view,
+                    &self.graph_textures.gi_denoised_view,
+                )
+            } else {
+                (
+                    &self.graph_textures.gi_denoised_view,
+                    &self.graph_textures.gi_view,
+                )
+            };
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("graph denoise bg"),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.overlay_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(source),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.graph_textures.pos_depth_view,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.graph_textures.normal_material_view,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(destination),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: self.denoise_strides[pass as usize].as_entire_binding(),
+                    },
+                ],
+                layout: &self.graph_pipelines.denoise_layout,
+            })
+        };
+        let denoise_passes = self.quality.denoise_passes.clamp(1, MAX_DENOISE_PASSES);
+        let denoise_bgs = (0..denoise_passes).map(denoise_pass_bg).collect::<Vec<_>>();
 
         let reflect_denoise_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph reflect denoise bg"),
@@ -1266,6 +1355,13 @@ impl ComputePresenter {
                     resource: wgpu::BindingResource::TextureView(
                         &self.graph_textures.reflect_denoised_view,
                     ),
+                },
+                // Reflections take one iteration whatever the tier: they are
+                // already importance-sampled, so the wide passes that make
+                // sense for a 1-spp GI estimate would only over-blur them.
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.denoise_strides[0].as_entire_binding(),
                 },
             ],
             layout: &self.graph_pipelines.denoise_layout,
@@ -1574,7 +1670,7 @@ impl ComputePresenter {
         }
         let render_extent = (self.render_width, self.render_height);
         let single = (1, 1);
-        let steps: [Step<'_>; 15] = [
+        let steps: Vec<Step<'_>> = vec![
             Step {
                 label: "raymarch",
                 pipeline: &self.graph_pipelines.raymarch,
@@ -1593,12 +1689,15 @@ impl ComputePresenter {
                 bind_group: &gi_bg,
                 extent: gi_extent,
             },
-            Step {
-                label: "denoise_gi",
-                pipeline: &self.graph_pipelines.denoise,
-                bind_group: &denoise_bg,
-                extent: gi_extent,
-            },
+        ]
+        .into_iter()
+        .chain(denoise_bgs.iter().map(|bind_group| Step {
+            label: "denoise_gi",
+            pipeline: &self.graph_pipelines.denoise,
+            bind_group,
+            extent: gi_extent,
+        }))
+        .chain(vec![
             Step {
                 label: "reflect",
                 pipeline: &self.graph_pipelines.reflect,
@@ -1665,7 +1764,8 @@ impl ComputePresenter {
                 bind_group: &bloom_upsample_10_bg,
                 extent: mip0,
             },
-        ];
+        ])
+        .collect();
         for step in &steps {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(step.label),
@@ -1674,6 +1774,19 @@ impl ComputePresenter {
             cpass.set_pipeline(step.pipeline);
             cpass.set_bind_group(0, step.bind_group, &[]);
             cpass.dispatch_workgroups(step.extent.0.div_ceil(8), step.extent.1.div_ceil(8), 1);
+        }
+        if denoise_passes.is_multiple_of(2) {
+            // Iterations alternate, so an even count leaves the result in the
+            // raw GI buffer while `shade` reads the denoised one.
+            encoder.copy_texture_to_texture(
+                self.graph_textures.gi.as_image_copy(),
+                self.graph_textures.gi_denoised.as_image_copy(),
+                wgpu::Extent3d {
+                    width: gi_extent.0,
+                    height: gi_extent.1,
+                    depth_or_array_layers: 1,
+                },
+            );
         }
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

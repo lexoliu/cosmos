@@ -16,9 +16,11 @@ struct Params {
     preset: u32,
     frame_index: u32,
     exposure: f32,
-    _pad0: f32,
-    _pad5: f32,
-    _pad6: f32,
+    /// Rays cast toward the sun's disc per pixel: spec 05's quality tier.
+    shadow_taps: u32,
+    /// A-trous iterations run over the GI buffer, likewise tier-driven.
+    denoise_passes: u32,
+    _pad0: u32,
     camera_x: i32,
     camera_y: i32,
     camera_z: i32,

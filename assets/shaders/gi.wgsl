@@ -15,14 +15,9 @@
 //!include "common/camera.wgsl"
 //!include "common/sky.wgsl"
 //!include "common/material.wgsl"
+//!include "common/noise.wgsl"
 
 const GI_MAX_DISTANCE: f32 = 32.0;
-
-fn hash3(p: vec3<u32>) -> vec3<f32> {
-    let h = p.xyz ^ (p.yzx >> vec3<u32>(13u, 17u, 5u));
-    let s = h * vec3<u32>(0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-    return vec3<f32>(s & vec3<u32>(0x00FFFFFFu)) / 16777216.0;
-}
 
 /// Cosine-weighted hemisphere sample around `n`, in world space.
 fn sample_cosine_hemisphere(n: vec3<f32>, seed: vec2<f32>) -> vec3<f32> {
@@ -31,14 +26,8 @@ fn sample_cosine_hemisphere(n: vec3<f32>, seed: vec2<f32>) -> vec3<f32> {
     let r = sqrt(u1);
     let phi = 6.28318530718 * u2;
     let local = vec3<f32>(r * cos(phi), r * sin(phi), sqrt(1.0 - u1));
-    let helper = select(
-        vec3<f32>(0.0, 1.0, 0.0),
-        vec3<f32>(1.0, 0.0, 0.0),
-        abs(n.y) > 0.95,
-    );
-    let t = normalize(cross(helper, n));
-    let b = cross(n, t);
-    return normalize(t * local.x + b * local.y + n * local.z);
+    let basis = basis_around(n);
+    return normalize(basis[0] * local.x + basis[1] * local.y + n * local.z);
 }
 
 @compute @workgroup_size(8, 8, 1)

@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use cosmos_planet::SpawnArea;
 use cosmos_render::{
-    DEFAULT_CAMERA_FOV_DEGREES, MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, RenderScale,
+    DEFAULT_CAMERA_FOV_DEGREES, MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, QualityTier,
+    RenderScale,
 };
 use serde::{Deserialize, Serialize};
 use winit::keyboard::Key;
@@ -21,6 +22,20 @@ impl GraphicsQuality {
     #[must_use]
     pub const fn all() -> [Self; 2] {
         [Self::Standard, Self::High]
+    }
+
+    /// The sampling counts this setting stands for.
+    ///
+    /// The setting existed and drove nothing: it was a radio button that
+    /// changed a saved value and no pixel. Spec 05 defines the two tiers as
+    /// sampling budgets -- shadow rays and denoise iterations -- so this is
+    /// where the setting becomes the render graph's behaviour.
+    #[must_use]
+    pub const fn tier(self) -> QualityTier {
+        match self {
+            Self::Standard => QualityTier::STANDARD,
+            Self::High => QualityTier::HIGH,
+        }
     }
 }
 

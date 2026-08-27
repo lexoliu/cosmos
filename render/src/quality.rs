@@ -66,6 +66,46 @@ impl<'de> Deserialize<'de> for RenderScale {
     }
 }
 
+/// The sampling budget one frame runs at.
+///
+/// Spec 05 is explicit that tiers never toggle features: every player gets the
+/// same ray tracing, GI, reflections and atmosphere, and the tiers differ only
+/// in how many samples those passes take. So this is a set of counts, not a
+/// set of switches -- there is deliberately no variant here that turns
+/// anything off, and dynamic resolution rather than this is what absorbs a
+/// machine that cannot hold the frame budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QualityTier {
+    /// Rays cast toward the sun's disc per pixel. One gives a binary,
+    /// aliased shadow edge; more resolve the penumbra.
+    pub shadow_taps: u32,
+    /// A-trous iterations over the half-resolution GI buffer. Each doubles
+    /// the filter's reach for the same 25 taps.
+    pub denoise_passes: u32,
+}
+
+impl QualityTier {
+    /// Spec 05: soft 4 tap shadows, spatial 3 pass denoise.
+    pub const STANDARD: Self = Self {
+        shadow_taps: 4,
+        denoise_passes: 3,
+    };
+
+    /// Spec 05: soft 16 tap shadows, spatial 5 pass denoise. The default --
+    /// the spec names High as the default and leaves DRS to give resolution
+    /// back if the frame budget slips.
+    pub const HIGH: Self = Self {
+        shadow_taps: 16,
+        denoise_passes: 5,
+    };
+}
+
+impl Default for QualityTier {
+    fn default() -> Self {
+        Self::HIGH
+    }
+}
+
 /// Scales the internal render resolution to hold a frame-time budget.
 ///
 /// This has existed and been unit-tested since the phase-5 work and was wired
@@ -152,7 +192,34 @@ impl DynamicResolutionController {
 
 #[cfg(test)]
 mod tests {
-    use super::{DynamicResolutionController, RenderScale};
+    use super::{DynamicResolutionController, QualityTier, RenderScale};
+
+    /// Spec 05's tier table, pinned. The numbers are the whole content of the
+    /// tier -- if they drift the setting stops meaning what the spec says it
+    /// means, and nothing else would notice.
+    #[test]
+    fn the_tiers_match_the_sampling_counts_spec_05_lists() {
+        assert_eq!(QualityTier::STANDARD.shadow_taps, 4);
+        assert_eq!(QualityTier::STANDARD.denoise_passes, 3);
+        assert_eq!(QualityTier::HIGH.shadow_taps, 16);
+        assert_eq!(QualityTier::HIGH.denoise_passes, 5);
+        assert_eq!(
+            QualityTier::default(),
+            QualityTier::HIGH,
+            "spec 05 names High as the default"
+        );
+    }
+
+    /// Every tier runs the whole pipeline; the only difference is how many
+    /// samples it takes. A tier that reached zero would be a feature toggle,
+    /// which the spec rules out.
+    #[test]
+    fn no_tier_can_switch_a_pass_off() {
+        for tier in [QualityTier::STANDARD, QualityTier::HIGH] {
+            assert!(tier.shadow_taps >= 1, "{tier:?} disables shadow tracing");
+            assert!(tier.denoise_passes >= 1, "{tier:?} disables denoising");
+        }
+    }
 
     fn run(controller: &mut DynamicResolutionController, frame_ms: f32, frames: usize) {
         for _ in 0..frames {

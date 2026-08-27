@@ -30,7 +30,7 @@ pub use present::{
     PresentedRgbFrame,
 };
 pub use probe::{InteractionProbe, ProbeReadback};
-pub use quality::{DynamicResolutionController, RenderScale};
+pub use quality::{DynamicResolutionController, QualityTier, RenderScale};
 pub use s64::{S64, S64Builder};
 pub use scene::{
     NO_CHUNK, SCENE_HASH_SLOT_WORDS, SCENE_HEADER_WORDS, SceneSample, SceneView, pack_scene_words,

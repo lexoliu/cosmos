@@ -13,7 +13,8 @@ use cosmos_planet::VegetationRegistry;
 use cosmos_planet::{GameWorld, PlanetRegistry, SpawnArea};
 use cosmos_render::{
     ChunkGpuManager, ChunkUpload, ComputePresenter, DEFAULT_CAMERA_FOV_DEGREES, PresentedRgbFrame,
-    RenderScale, S64Builder, SCENE_HEADER_WORDS, build_material_palette, pack_scene_words,
+    QualityTier, RenderScale, S64Builder, SCENE_HEADER_WORDS, build_material_palette,
+    pack_scene_words,
 };
 
 /// Frames rendered before capture so eye adaptation reaches steady state.
@@ -43,13 +44,65 @@ fn camera_on_surface(world: &GameWorld, column: WorldPos) -> WorldPos {
     panic!("no ground within {SEARCH_RANGE} voxels of the spawn column at {column:?}");
 }
 
+/// What to render.
+///
+/// These arrived as five positional parameters, which is a shape that invites
+/// a caller to transpose two of them silently -- `width` and `height` are both
+/// `u32`, and a golden test that renders 360x640 fails in a way that looks
+/// like a rendering bug. Named fields, and a `Default` that is the golden
+/// baseline, so a test states only what it is varying.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameRequest {
+    pub width: u32,
+    pub height: u32,
+    pub preset: ScenePreset,
+    pub camera_fov_degrees: f32,
+    pub render_scale: RenderScale,
+    pub quality: QualityTier,
+    /// Where the sun is. Worth varying: with the sun high over a small loaded
+    /// region almost nothing is in shadow, so a frame rendered that way cannot
+    /// tell a soft shadow from a hard one.
+    pub sun_direction: [f32; 3],
+}
+
+impl Default for FrameRequest {
+    fn default() -> Self {
+        Self {
+            width: 640,
+            height: 360,
+            preset: ScenePreset::FirstVoxel,
+            camera_fov_degrees: DEFAULT_CAMERA_FOV_DEGREES,
+            render_scale: RenderScale::full(),
+            quality: QualityTier::default(),
+            sun_direction: [0.45, 0.80, 0.35],
+        }
+    }
+}
+
+impl FrameRequest {
+    /// The sun low over the horizon, so terrain throws shadows long enough to
+    /// land inside the loaded region instead of running off the edge of it.
+    #[must_use]
+    pub fn with_low_sun(self) -> Self {
+        Self {
+            sun_direction: [0.82, 0.16, 0.55],
+            ..self
+        }
+    }
+}
+
 pub async fn render_present_shader_to_frame(
-    width: u32,
-    height: u32,
-    preset: ScenePreset,
-    camera_fov_degrees: f32,
-    render_scale: RenderScale,
+    request: FrameRequest,
 ) -> anyhow::Result<PresentedRgbFrame> {
+    let FrameRequest {
+        width,
+        height,
+        preset,
+        camera_fov_degrees,
+        render_scale,
+        quality,
+        sun_direction,
+    } = request;
     let gpu = HeadlessGpu::new().await?;
 
     let planets = PlanetRegistry::from_toml_str(include_str!(concat!(
@@ -129,6 +182,7 @@ pub async fn render_present_shader_to_frame(
         height,
     );
     presenter.set_render_scale(&gpu.device, &gpu.queue, render_scale);
+    presenter.set_quality(quality, &gpu.queue);
     presenter.set_frame_index(0);
     presenter.set_camera_origin(
         i32::try_from(camera_origin.x).expect("camera x overflowed i32"),
@@ -136,6 +190,7 @@ pub async fn render_present_shader_to_frame(
         i32::try_from(camera_origin.z).expect("camera z overflowed i32"),
     );
     presenter.set_camera_angles(0.35, -0.18);
+    presenter.set_sun_direction(sun_direction[0], sun_direction[1], sun_direction[2]);
     presenter.set_camera_fov_degrees(camera_fov_degrees);
     presenter.upload_scene_words(&gpu.device, &gpu.queue, &scene_words);
     // Without this every material shades with an all-zero palette entry, so the
@@ -160,13 +215,12 @@ pub async fn render_present_shader_to_jpeg(
     height: u32,
     preset: ScenePreset,
 ) -> anyhow::Result<()> {
-    let frame = render_present_shader_to_frame(
+    let frame = render_present_shader_to_frame(FrameRequest {
         width,
         height,
         preset,
-        DEFAULT_CAMERA_FOV_DEGREES,
-        RenderScale::full(),
-    )
+        ..FrameRequest::default()
+    })
     .await?;
     write_rgb_jpeg(out_path, &frame)
 }

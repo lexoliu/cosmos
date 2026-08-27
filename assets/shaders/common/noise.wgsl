@@ -72,3 +72,27 @@ fn perturbed_normal(geometric: vec3<f32>, world_pos: vec3<f32>, amplitude: f32) 
     let perturbed = geometric + basis[0] * (-dx * amplitude) + basis[1] * (-dy * amplitude);
     return normalize(perturbed);
 }
+
+/// Three decorrelated values in [0, 1) from an integer seed.
+///
+/// Every pass that jitters a sample -- GI's hemisphere direction, the shadow
+/// ray's offset within the sun's disc -- needs the same thing: a per-pixel,
+/// per-frame value that does not band. `sin`-based hashes do band at the
+/// magnitudes pixel coordinates reach, so this mixes the bits instead.
+fn hash3(p: vec3<u32>) -> vec3<f32> {
+    let h = p.xyz ^ (p.yzx >> vec3<u32>(13u, 17u, 5u));
+    let s = h * vec3<u32>(0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+    return vec3<f32>(s & vec3<u32>(0x00FFFFFFu)) / 16777216.0;
+}
+
+/// An orthonormal basis around `n`. Used wherever a direction has to be
+/// perturbed within a cone or hemisphere about it.
+fn basis_around(n: vec3<f32>) -> mat2x3<f32> {
+    let helper = select(
+        vec3<f32>(0.0, 1.0, 0.0),
+        vec3<f32>(1.0, 0.0, 0.0),
+        abs(n.y) > 0.95,
+    );
+    let t = normalize(cross(helper, n));
+    return mat2x3<f32>(t, cross(n, t));
+}

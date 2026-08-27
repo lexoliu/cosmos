@@ -6,10 +6,16 @@
 // with a four-tap box upsample that is not edge-aware — so the noise reached
 // the frame more or less intact, and bled across silhouettes on the way.
 //
-// This is one a-trous iteration: a 5x5 B3-spline kernel sampled at a stride, so
-// it covers a 9x9 neighbourhood for 25 taps. Weights are gated on depth and
+// One a-trous iteration: a 5x5 B3-spline kernel sampled at a stride, so it
+// covers a 9x9 neighbourhood for 25 taps. Weights are gated on depth and
 // normal, which is what stops irradiance leaking between surfaces that merely
 // happen to be adjacent on screen.
+//
+// The graph runs several iterations with the stride doubling each time -- how
+// many is spec 05's quality tier, 3 for Standard and 5 for High. Doubling is
+// the point of a-trous: each pass reaches twice as far for the same 25 taps,
+// so five of them cover a 129x129 footprint at 125 samples rather than the
+// 16641 a single kernel that wide would need.
 //
 // It is spatial only. Temporal accumulation is what actually converges a 1-spp
 // estimate, and that needs the previous frame's camera in `Params` to
@@ -23,9 +29,17 @@
 @group(0) @binding(3) var normal_material_in: texture_2d<u32>;
 @group(0) @binding(4) var gi_out: texture_storage_2d<rgba16float, write>;
 
-/// Gap between taps. Two covers a 9x9 footprint from a 5x5 kernel, which is
-/// about as wide as a single iteration can go before the gaps show.
-const DENOISE_STRIDE: i32 = 2;
+/// Per-iteration state. Only the tap stride varies between iterations, and it
+/// cannot live in `Params` because every iteration is encoded into the same
+/// command buffer and would read whatever value the last write left there.
+struct DenoiseParams {
+    stride: i32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+@group(0) @binding(5) var<uniform> denoise: DenoiseParams;
 
 /// B3-spline row, the standard a-trous kernel.
 const KERNEL: array<f32, 5> = array<f32, 5>(1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0);
@@ -72,7 +86,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var dy = -2; dy <= 2; dy += 1) {
         for (var dx = -2; dx <= 2; dx += 1) {
             let tap = clamp(
-                coord + vec2<i32>(dx, dy) * DENOISE_STRIDE,
+                coord + vec2<i32>(dx, dy) * denoise.stride,
                 vec2<i32>(0, 0),
                 half_limit,
             );

@@ -1443,6 +1443,7 @@ impl ClientRuntime {
         gpu.set_vsync_enabled(self.app.settings.vsync_enabled)
             .expect("reconfigure present mode from app settings");
         gpu.set_render_scale(render_scale);
+        gpu.set_quality(self.app.settings.graphics_quality.tier());
         gpu.presenter.set_frame_index(self.frame_index);
         if let (Some(camera), AppScreen::InGame(session)) = (&mut self.camera, &self.app.screen) {
             // Local sessions get their camera from the player body, which has

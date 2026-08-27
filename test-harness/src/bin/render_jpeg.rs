@@ -26,11 +26,13 @@ fn main() {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let frame = rt
         .block_on(cosmos_test_harness::jpeg::render_present_shader_to_frame(
-            args.width,
-            args.height,
-            preset,
-            cosmos_render::DEFAULT_CAMERA_FOV_DEGREES,
-            cosmos_render::RenderScale::new(args.scale),
+            cosmos_test_harness::jpeg::FrameRequest {
+                width: args.width,
+                height: args.height,
+                preset,
+                render_scale: cosmos_render::RenderScale::new(args.scale),
+                ..cosmos_test_harness::jpeg::FrameRequest::default()
+            },
         ))
         .expect("render frame");
     cosmos_test_harness::jpeg::write_rgb_jpeg(&args.out, &frame).expect("write jpeg");

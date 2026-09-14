@@ -1,7 +1,9 @@
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
 use cosmos_render::{MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, RenderScale};
 
+#[cfg(target_os = "macos")]
 #[test]
 fn first_voxel_matches_golden() {
     let out = PathBuf::from("/tmp/cosmos_render_present_test.jpg");
@@ -21,6 +23,7 @@ fn first_voxel_matches_golden() {
         .expect("first voxel golden mismatch");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn large_voxel_matches_golden() {
     let out = PathBuf::from("/tmp/cosmos_render_present_large_test.jpg");

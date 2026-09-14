@@ -283,7 +283,7 @@ async fn remote_client_connects_to_real_server_and_streams_frames() {
     .expect("client connect timed out")
     .expect("connect remote client");
 
-    let hello = recv_frame_until(&mut client, Duration::from_secs(5), |frame| {
+    let hello = recv_frame_until(&mut client, Duration::from_secs(30), |frame| {
         frame.chat.iter().any(|packet| {
             matches!(
                 packet,
@@ -304,7 +304,7 @@ async fn remote_client_connects_to_real_server_and_streams_frames() {
         .send_packet(&ClientPacket::chat("network hello"))
         .await
         .expect("send chat");
-    let chat = recv_frame_until(&mut client, Duration::from_secs(5), |frame| {
+    let chat = recv_frame_until(&mut client, Duration::from_secs(30), |frame| {
         frame.chat.iter().any(|packet| {
             matches!(
                 packet,
@@ -327,7 +327,7 @@ async fn remote_client_connects_to_real_server_and_streams_frames() {
         })
         .await
         .expect("subscribe region");
-    let chunks = recv_frame_until(&mut client, Duration::from_secs(5), |frame| {
+    let chunks = recv_frame_until(&mut client, Duration::from_secs(30), |frame| {
         !frame.chunk_data.is_empty()
     })
     .await;

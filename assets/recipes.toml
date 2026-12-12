@@ -15,3 +15,78 @@ outputs = [{ material = 4, count = 1 }]
 duration_ticks = 60
 energy_per_tick = 5.0
 min_temperature = 373
+
+[[recipe]]
+name = "stone_mill_gravel"
+machine_material = 1
+inputs = [{ material = 1, count = 1 }]
+outputs = [{ material = 2, count = 1 }]
+duration_ticks = 80
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "stone_mill_ore_powder"
+machine_material = 1
+inputs = [{ material = 8, count = 1 }]
+outputs = [{ material = 8, count = 1 }]
+duration_ticks = 100
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "casting_iron_plate"
+machine_material = 1
+inputs = [{ material = 3, count = 2 }]
+outputs = [{ material = 3, count = 1 }]
+duration_ticks = 120
+energy_per_tick = 0.0
+min_temperature = 800
+
+[[recipe]]
+name = "steam_boiler_cycle"
+machine_material = 3
+inputs = [{ material = 4, count = 1 }, { material = 5, count = 1 }]
+outputs = [{ material = 4, count = 1 }]
+duration_ticks = 100
+energy_per_tick = 0.0
+min_temperature = 373
+
+[[recipe]]
+name = "crusher_double_ore"
+machine_material = 3
+inputs = [{ material = 8, count = 1 }]
+outputs = [{ material = 8, count = 2 }]
+duration_ticks = 60
+energy_per_tick = 2.0
+
+[[recipe]]
+name = "press_iron_sheet"
+machine_material = 3
+inputs = [{ material = 3, count = 1 }]
+outputs = [{ material = 3, count = 1 }]
+duration_ticks = 50
+energy_per_tick = 1.75
+
+[[recipe]]
+name = "chemical_synthesis"
+machine_material = 3
+inputs = [{ material = 4, count = 1 }, { material = 5, count = 1 }]
+outputs = [{ material = 2, count = 1 }]
+duration_ticks = 120
+energy_per_tick = 4.0
+min_temperature = 350
+
+[[recipe]]
+name = "assemble_processor"
+machine_material = 10
+inputs = [{ material = 3, count = 2 }, { material = 1, count = 1 }]
+outputs = [{ material = 10, count = 1 }]
+duration_ticks = 180
+energy_per_tick = 6.0
+
+[[recipe]]
+name = "print_robot_chassis"
+machine_material = 10
+inputs = [{ material = 3, count = 2 }, { material = 10, count = 1 }]
+outputs = [{ material = 9, count = 1 }]
+duration_ticks = 240
+energy_per_tick = 10.0

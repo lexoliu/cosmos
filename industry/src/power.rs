@@ -1,6 +1,16 @@
+use petgraph::unionfind::UnionFind;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use cosmos_core::coord::WorldPos;
+use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos, WorldPos};
+use cosmos_core::direction::Direction;
+use cosmos_core::item::{ItemId, ItemKind, ItemRegistry};
+use cosmos_core::material::MaterialRegistry;
+use cosmos_core::signal::SignalBehavior;
+use cosmos_simulate::{ActiveChunks, SimKind};
+use cosmos_voxel::VoxelWorld;
+
+use crate::agriculture::compute_light_at;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PowerNetwork {
@@ -14,8 +24,16 @@ pub struct PowerNetwork {
 
 impl PowerNetwork {
     pub fn rebalance(&mut self, supply: f32, demand: f32) {
-        self.total_supply = supply.max(0.0);
-        self.total_demand = demand.max(0.0);
+        self.total_supply = if supply.is_finite() {
+            supply.max(0.0)
+        } else {
+            0.0
+        };
+        self.total_demand = if demand.is_finite() {
+            demand.max(0.0)
+        } else {
+            0.0
+        };
         self.satisfaction = if self.total_demand == 0.0 {
             1.0
         } else {
@@ -24,14 +42,523 @@ impl PowerNetwork {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GeneratorKind {
+    Fuel {
+        max_output_watts: f32,
+        fuel_energy_joules: f32,
+        burn_rate_watts: f32,
+        efficiency: f32,
+    },
+    Solar {
+        peak_output_watts: f32,
+    },
+    Nuclear {
+        max_output_watts: f32,
+        fuel_energy_joules: f32,
+        throttle: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeneratorState {
+    pub kind: GeneratorKind,
+    pub enabled: bool,
+    pub last_output_watts: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeneratorCatchUpReport {
+    pub active_ticks_equivalent: f32,
+    pub energy_generated_joules: f32,
+    pub fuel_consumed_joules: f32,
+}
+
+impl GeneratorState {
+    #[must_use]
+    pub const fn new(kind: GeneratorKind) -> Self {
+        Self {
+            kind,
+            enabled: true,
+            last_output_watts: 0.0,
+        }
+    }
+
+    pub fn insert_fuel(&mut self, energy_joules: f32) {
+        if !energy_joules.is_finite() || energy_joules <= 0.0 {
+            return;
+        }
+        match &mut self.kind {
+            GeneratorKind::Fuel {
+                fuel_energy_joules, ..
+            }
+            | GeneratorKind::Nuclear {
+                fuel_energy_joules, ..
+            } => {
+                *fuel_energy_joules += energy_joules;
+            }
+            GeneratorKind::Solar { .. } => {}
+        }
+    }
+
+    pub fn insert_fuel_item(&mut self, item_id: ItemId, count: u16, items: &ItemRegistry) -> bool {
+        let Some(def) = items.get(item_id) else {
+            return false;
+        };
+        let ItemKind::Fuel { energy_per_unit } = def.kind else {
+            return false;
+        };
+        if matches!(self.kind, GeneratorKind::Solar { .. }) || count == 0 {
+            return false;
+        }
+        self.insert_fuel(energy_per_unit * f32::from(count));
+        true
+    }
+
+    #[must_use]
+    pub fn remaining_fuel_joules(&self) -> f32 {
+        match self.kind {
+            GeneratorKind::Fuel {
+                fuel_energy_joules, ..
+            }
+            | GeneratorKind::Nuclear {
+                fuel_energy_joules, ..
+            } => fuel_energy_joules,
+            GeneratorKind::Solar { .. } => 0.0,
+        }
+    }
+
+    pub fn step_output(&mut self, light_factor: f32, dt_seconds: f32) -> f32 {
+        if !self.enabled || dt_seconds <= 0.0 {
+            self.last_output_watts = 0.0;
+            return 0.0;
+        }
+        let watts = match &mut self.kind {
+            GeneratorKind::Fuel {
+                max_output_watts,
+                fuel_energy_joules,
+                burn_rate_watts,
+                efficiency,
+            } => {
+                let burn_w = burn_rate_watts.max(0.0);
+                let needed_j = burn_w * dt_seconds;
+                if *fuel_energy_joules <= 0.0 || burn_w <= 0.0 {
+                    0.0
+                } else {
+                    let consumed = fuel_energy_joules.min(needed_j);
+                    *fuel_energy_joules -= consumed;
+                    let scale = consumed / needed_j;
+                    let eff = efficiency.clamp(0.0, 1.0);
+                    (burn_w * eff).min(max_output_watts.max(0.0)) * scale
+                }
+            }
+            GeneratorKind::Solar { peak_output_watts } => {
+                peak_output_watts.max(0.0) * light_factor.clamp(0.0, 1.0)
+            }
+            GeneratorKind::Nuclear {
+                max_output_watts,
+                fuel_energy_joules,
+                throttle,
+            } => {
+                let target_w = max_output_watts.max(0.0) * throttle.clamp(0.0, 1.0);
+                let needed_j = target_w * dt_seconds;
+                if *fuel_energy_joules <= 0.0 || target_w <= 0.0 {
+                    0.0
+                } else {
+                    let consumed = fuel_energy_joules.min(needed_j);
+                    *fuel_energy_joules -= consumed;
+                    target_w * (consumed / needed_j)
+                }
+            }
+        };
+        self.last_output_watts = watts;
+        watts
+    }
+
+    /// Analytically integrates fuel consumption and electrical output over `elapsed_ticks`
+    /// without running tick-by-tick loops.
+    pub fn catch_up_analytical(
+        &mut self,
+        elapsed_ticks: u64,
+        load_factor: f32,
+        light_factor: f32,
+        dt_seconds: f32,
+    ) -> GeneratorCatchUpReport {
+        if !self.enabled || elapsed_ticks == 0 || dt_seconds <= 0.0 {
+            return GeneratorCatchUpReport {
+                active_ticks_equivalent: 0.0,
+                energy_generated_joules: 0.0,
+                fuel_consumed_joules: 0.0,
+            };
+        }
+        let load = load_factor.clamp(0.0, 1.0);
+        let total_time_s = (elapsed_ticks as f64) * f64::from(dt_seconds);
+        match &mut self.kind {
+            GeneratorKind::Fuel {
+                max_output_watts,
+                fuel_energy_joules,
+                burn_rate_watts,
+                efficiency,
+            } => {
+                let effective_burn_w = f64::from(burn_rate_watts.max(0.0)) * f64::from(load);
+                if effective_burn_w <= 0.0 || *fuel_energy_joules <= 0.0 {
+                    self.last_output_watts = 0.0;
+                    return GeneratorCatchUpReport {
+                        active_ticks_equivalent: 0.0,
+                        energy_generated_joules: 0.0,
+                        fuel_consumed_joules: 0.0,
+                    };
+                }
+                let max_burnable_j = effective_burn_w * total_time_s;
+                let available_j = f64::from((*fuel_energy_joules).max(0.0));
+                let consumed_j = available_j.min(max_burnable_j);
+                *fuel_energy_joules = (available_j - consumed_j).max(0.0) as f32;
+                let active_s = consumed_j / effective_burn_w;
+                let active_ticks = (active_s / f64::from(dt_seconds)) as f32;
+                let output_w = f64::from(
+                    (burn_rate_watts.max(0.0) * efficiency.clamp(0.0, 1.0))
+                        .min(max_output_watts.max(0.0)),
+                ) * f64::from(load);
+                let energy_gen = (output_w * active_s) as f32;
+                self.last_output_watts = if *fuel_energy_joules > 0.0 {
+                    output_w as f32
+                } else {
+                    0.0
+                };
+                GeneratorCatchUpReport {
+                    active_ticks_equivalent: active_ticks,
+                    energy_generated_joules: energy_gen,
+                    fuel_consumed_joules: consumed_j as f32,
+                }
+            }
+            GeneratorKind::Nuclear {
+                max_output_watts,
+                fuel_energy_joules,
+                throttle,
+            } => {
+                let output_w = f64::from(max_output_watts.max(0.0) * throttle.clamp(0.0, 1.0))
+                    * f64::from(load);
+                if output_w <= 0.0 || *fuel_energy_joules <= 0.0 {
+                    self.last_output_watts = 0.0;
+                    return GeneratorCatchUpReport {
+                        active_ticks_equivalent: 0.0,
+                        energy_generated_joules: 0.0,
+                        fuel_consumed_joules: 0.0,
+                    };
+                }
+                let max_burnable_j = output_w * total_time_s;
+                let available_j = f64::from((*fuel_energy_joules).max(0.0));
+                let consumed_j = available_j.min(max_burnable_j);
+                *fuel_energy_joules = (available_j - consumed_j).max(0.0) as f32;
+                let active_s = consumed_j / output_w;
+                self.last_output_watts = if *fuel_energy_joules > 0.0 {
+                    output_w as f32
+                } else {
+                    0.0
+                };
+                GeneratorCatchUpReport {
+                    active_ticks_equivalent: (active_s / f64::from(dt_seconds)) as f32,
+                    energy_generated_joules: consumed_j as f32,
+                    fuel_consumed_joules: consumed_j as f32,
+                }
+            }
+            GeneratorKind::Solar { peak_output_watts } => {
+                let watts = peak_output_watts.max(0.0) * light_factor.clamp(0.0, 1.0);
+                self.last_output_watts = watts;
+                GeneratorCatchUpReport {
+                    active_ticks_equivalent: elapsed_ticks as f32,
+                    energy_generated_joules: (f64::from(watts) * total_time_s) as f32,
+                    fuel_consumed_joules: 0.0,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PowerConsumer {
+    pub demand_watts: f32,
+    pub active: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PowerStepStats {
+    pub network_count: usize,
+    pub total_supply_watts: f32,
+    pub total_demand_watts: f32,
+    pub powered_wires: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PowerGridState {
+    pub generators: FxHashMap<WorldPos, GeneratorState>,
+    pub consumers: FxHashMap<WorldPos, PowerConsumer>,
+    pub networks: Vec<PowerNetwork>,
+    pub consumer_satisfaction: FxHashMap<WorldPos, f32>,
+    pub wire_emissions: FxHashMap<WorldPos, f32>,
+    pub base_wire_emission: f32,
+}
+
+impl Default for PowerGridState {
+    fn default() -> Self {
+        Self {
+            generators: FxHashMap::default(),
+            consumers: FxHashMap::default(),
+            networks: Vec::new(),
+            consumer_satisfaction: FxHashMap::default(),
+            wire_emissions: FxHashMap::default(),
+            base_wire_emission: 0.25,
+        }
+    }
+}
+
+impl PowerGridState {
+    pub fn step_active(
+        &mut self,
+        world: &VoxelWorld,
+        active_chunks: &ActiveChunks,
+        materials: &MaterialRegistry,
+        planet_center: Option<WorldPos>,
+        sky_light: f32,
+        dt_seconds: f32,
+    ) -> PowerStepStats {
+        let mut active = active_chunks.iter(SimKind::Signal).collect::<Vec<_>>();
+        active.sort_by_key(|c| (c.x, c.y, c.z));
+        self.step(
+            world,
+            &active,
+            materials,
+            planet_center,
+            sky_light,
+            dt_seconds,
+        )
+    }
+
+    pub fn step(
+        &mut self,
+        world: &VoxelWorld,
+        active_chunks: &[ChunkCoord],
+        materials: &MaterialRegistry,
+        planet_center: Option<WorldPos>,
+        sky_light: f32,
+        dt_seconds: f32,
+    ) -> PowerStepStats {
+        let mut conductive_nodes = FxHashMap::<WorldPos, bool>::default();
+
+        for &coord in active_chunks {
+            let Some(chunk) = world.get_chunk(coord) else {
+                continue;
+            };
+            for index in 0..CHUNK_VOLUME {
+                let local = LocalPos::from_index(index);
+                let mat = chunk.get(local).material;
+                if mat == 0 {
+                    continue;
+                }
+                let Some(def) = materials.get(mat) else {
+                    continue;
+                };
+                if matches!(def.signal, SignalBehavior::Wire { .. }) {
+                    conductive_nodes.insert(coord.to_world_pos(local), true);
+                } else if def.signal != SignalBehavior::None {
+                    conductive_nodes
+                        .entry(coord.to_world_pos(local))
+                        .or_insert(false);
+                }
+            }
+        }
+        for &pos in self.generators.keys().chain(self.consumers.keys()) {
+            conductive_nodes.entry(pos).or_insert(false);
+        }
+
+        let mut positions = conductive_nodes.keys().copied().collect::<Vec<_>>();
+        positions.sort_by_key(|p| (p.x, p.y, p.z));
+
+        self.networks.clear();
+        self.consumer_satisfaction.clear();
+        self.wire_emissions.clear();
+
+        if positions.is_empty() {
+            return PowerStepStats::default();
+        }
+
+        let index_by_pos = positions
+            .iter()
+            .enumerate()
+            .map(|(i, &pos)| (pos, i))
+            .collect::<FxHashMap<_, _>>();
+        let mut uf = UnionFind::new(positions.len());
+
+        for (i, &pos) in positions.iter().enumerate() {
+            for dir in Direction::all() {
+                let (dx, dy, dz) = dir.offset();
+                let nb = WorldPos {
+                    x: pos.x + i64::from(dx),
+                    y: pos.y + i64::from(dy),
+                    z: pos.z + i64::from(dz),
+                };
+                if let Some(&j) = index_by_pos.get(&nb) {
+                    uf.union(i, j);
+                }
+            }
+        }
+
+        let mut components: FxHashMap<usize, Vec<WorldPos>> = FxHashMap::default();
+        for (i, &pos) in positions.iter().enumerate() {
+            components.entry(uf.find(i)).or_default().push(pos);
+        }
+
+        let mut ordered_components = components.into_values().collect::<Vec<_>>();
+        for comp in &mut ordered_components {
+            comp.sort_by_key(|p| (p.x, p.y, p.z));
+        }
+        ordered_components.sort_by_key(|comp| (comp[0].x, comp[0].y, comp[0].z));
+
+        let mut stats = PowerStepStats::default();
+
+        for (idx, comp) in ordered_components.into_iter().enumerate() {
+            let mut generators = SmallVec::<[WorldPos; 8]>::new();
+            let mut consumers = SmallVec::<[WorldPos; 32]>::new();
+            let mut wires = Vec::new();
+            let mut supply = 0.0f32;
+            let mut demand = 0.0f32;
+
+            for pos in comp {
+                if conductive_nodes.get(&pos).copied().unwrap_or(false) {
+                    wires.push(pos);
+                }
+                if let Some(gen_state) = self.generators.get_mut(&pos) {
+                    generators.push(pos);
+                    let light = match gen_state.kind {
+                        GeneratorKind::Solar { .. } => compute_light_at(
+                            world,
+                            pos,
+                            materials,
+                            planet_center,
+                            sky_light,
+                            12,
+                            4,
+                            0.1,
+                        ),
+                        _ => 1.0,
+                    };
+                    supply += gen_state.step_output(light, dt_seconds);
+                }
+                if let Some(consumer) = self.consumers.get(&pos) {
+                    consumers.push(pos);
+                    if consumer.active {
+                        demand += consumer.demand_watts.max(0.0);
+                    }
+                }
+            }
+
+            if generators.is_empty() && consumers.is_empty() {
+                for wire in wires {
+                    self.wire_emissions.insert(wire, 0.0);
+                }
+                continue;
+            }
+
+            let mut network = PowerNetwork {
+                id: (idx as u64) + 1,
+                generators,
+                consumers: consumers.clone(),
+                total_supply: 0.0,
+                total_demand: 0.0,
+                satisfaction: 0.0,
+            };
+            network.rebalance(supply, demand);
+
+            for pos in consumers {
+                self.consumer_satisfaction.insert(pos, network.satisfaction);
+            }
+
+            let wire_emission = if network.total_supply > 0.0 {
+                let factor = if network.total_demand > 0.0 {
+                    network.satisfaction.clamp(0.1, 1.0)
+                } else {
+                    1.0
+                };
+                self.base_wire_emission.max(0.0) * factor
+            } else {
+                0.0
+            };
+            for wire in wires {
+                self.wire_emissions.insert(wire, wire_emission);
+                if wire_emission > 0.0 {
+                    stats.powered_wires += 1;
+                }
+            }
+
+            stats.total_supply_watts += network.total_supply;
+            stats.total_demand_watts += network.total_demand;
+            self.networks.push(network);
+        }
+
+        stats.network_count = self.networks.len();
+        stats
+    }
+
+    #[must_use]
+    pub fn satisfaction_at(&self, pos: WorldPos) -> f32 {
+        self.consumer_satisfaction.get(&pos).copied().unwrap_or(0.0)
+    }
+
+    #[must_use]
+    pub fn wire_emission_at(&self, pos: WorldPos) -> f32 {
+        self.wire_emissions.get(&pos).copied().unwrap_or(0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
     use smallvec::smallvec;
 
-    use cosmos_core::coord::WorldPos;
+    use cosmos_core::coord::{ChunkCoord, WorldPos};
+    use cosmos_core::material::{MaterialDef, MaterialRegistry, StaticMaterialEntry};
+    use cosmos_core::signal::SignalBehavior;
+    use cosmos_core::voxel::Voxel;
+    use cosmos_voxel::VoxelWorld;
 
-    use super::PowerNetwork;
+    use super::{GeneratorKind, GeneratorState, PowerConsumer, PowerGridState, PowerNetwork};
+
+    const MAT_WIRE: u16 = 1;
+    const MAT_GLASS: u16 = 2;
+    const MAT_STONE: u16 = 3;
+
+    fn power_materials() -> MaterialRegistry {
+        let mut wire = MaterialDef::vacuum();
+        wire.density = 8.9;
+        wire.signal = SignalBehavior::Wire { max_channels: 16 };
+        wire.optical.opacity = 1.0;
+
+        let mut glass = MaterialDef::vacuum();
+        glass.density = 2.5;
+        glass.optical.opacity = 0.1;
+
+        let mut stone = MaterialDef::vacuum();
+        stone.density = 2.5;
+        stone.optical.opacity = 1.0;
+
+        MaterialRegistry::from_static_entries(Box::leak(Box::new([
+            StaticMaterialEntry {
+                name: "wire",
+                id: MAT_WIRE,
+                def: wire,
+            },
+            StaticMaterialEntry {
+                name: "glass",
+                id: MAT_GLASS,
+                def: glass,
+            },
+            StaticMaterialEntry {
+                name: "stone",
+                id: MAT_STONE,
+                def: stone,
+            },
+        ])))
+    }
 
     #[test]
     fn power_network_rebalances_to_brownout_ratio() {
@@ -45,6 +572,138 @@ mod tests {
         };
         network.rebalance(20.0, 40.0);
         assert_eq!(network.satisfaction, 0.5);
+    }
+
+    #[test]
+    fn union_find_power_grid_computes_brownout_and_wire_emission() {
+        let materials = power_materials();
+        let mut world = VoxelWorld::new();
+        let mut grid = PowerGridState::default();
+
+        let gen_pos = WorldPos { x: 0, y: 1, z: 0 };
+        let w1 = WorldPos { x: 1, y: 1, z: 0 };
+        let w2 = WorldPos { x: 2, y: 1, z: 0 };
+        let c1 = WorldPos { x: 3, y: 1, z: 0 };
+
+        for w in [w1, w2] {
+            let _ = world.set_voxel(
+                w,
+                Voxel {
+                    material: MAT_WIRE,
+                    ..Voxel::VACUUM
+                },
+            );
+        }
+        grid.generators.insert(
+            gen_pos,
+            GeneratorState::new(GeneratorKind::Fuel {
+                max_output_watts: 100.0,
+                fuel_energy_joules: 1000.0,
+                burn_rate_watts: 50.0,
+                efficiency: 1.0,
+            }),
+        );
+        grid.consumers.insert(
+            c1,
+            PowerConsumer {
+                demand_watts: 100.0,
+                active: true,
+            },
+        );
+
+        // Disconnected unpowered wire at x=10.
+        let dark_wire = WorldPos { x: 10, y: 1, z: 0 };
+        let _ = world.set_voxel(
+            dark_wire,
+            Voxel {
+                material: MAT_WIRE,
+                ..Voxel::VACUUM
+            },
+        );
+
+        let stats = grid.step(
+            &world,
+            &[ChunkCoord { x: 0, y: 0, z: 0 }],
+            &materials,
+            None,
+            1.0,
+            0.05,
+        );
+        assert_eq!(stats.network_count, 1);
+        assert!((grid.satisfaction_at(c1) - 0.5).abs() < 1e-5);
+        assert!(grid.wire_emission_at(w1) > 0.0);
+        assert!(grid.wire_emission_at(w2) > 0.0);
+        assert_eq!(grid.wire_emission_at(dark_wire), 0.0);
+    }
+
+    #[test]
+    fn solar_generator_respects_glass_and_opaque_roofs() {
+        let materials = power_materials();
+        let mut world = VoxelWorld::new();
+        let mut grid = PowerGridState::default();
+
+        let solar_glass = WorldPos { x: 1, y: 1, z: 0 };
+        let solar_stone = WorldPos { x: 5, y: 1, z: 0 };
+        let _ = world.set_voxel(
+            WorldPos { x: 1, y: 3, z: 0 },
+            Voxel {
+                material: MAT_GLASS,
+                ..Voxel::VACUUM
+            },
+        );
+        let _ = world.set_voxel(
+            WorldPos { x: 5, y: 3, z: 0 },
+            Voxel {
+                material: MAT_STONE,
+                ..Voxel::VACUUM
+            },
+        );
+        grid.generators.insert(
+            solar_glass,
+            GeneratorState::new(GeneratorKind::Solar {
+                peak_output_watts: 100.0,
+            }),
+        );
+        grid.generators.insert(
+            solar_stone,
+            GeneratorState::new(GeneratorKind::Solar {
+                peak_output_watts: 100.0,
+            }),
+        );
+
+        let _ = grid.step(
+            &world,
+            &[ChunkCoord { x: 0, y: 0, z: 0 }],
+            &materials,
+            None,
+            1.0,
+            0.05,
+        );
+        assert!((grid.generators[&solar_glass].last_output_watts - 90.0).abs() < 1e-3);
+        assert_eq!(grid.generators[&solar_stone].last_output_watts, 0.0);
+    }
+
+    #[test]
+    fn analytical_fuel_catch_up_matches_tick_by_tick_integration() {
+        let mut tick_gen = GeneratorState::new(GeneratorKind::Fuel {
+            max_output_watts: 100.0,
+            fuel_energy_joules: 500.0,
+            burn_rate_watts: 40.0,
+            efficiency: 0.75,
+        });
+        let mut analytical_gen = tick_gen;
+
+        let mut tick_energy = 0.0f32;
+        for _ in 0..300 {
+            tick_energy += tick_gen.step_output(1.0, 0.05) * 0.05;
+        }
+        let report = analytical_gen.catch_up_analytical(300, 1.0, 1.0, 0.05);
+
+        assert!(
+            (tick_gen.remaining_fuel_joules() - analytical_gen.remaining_fuel_joules()).abs()
+                < 1e-3
+        );
+        assert!((tick_energy - report.energy_generated_joules).abs() < 1e-2);
     }
 
     proptest! {

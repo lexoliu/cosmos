@@ -18,3 +18,59 @@ material = 10
 max_input_slots = 1
 max_output_slots = 1
 base_power_watts = 24.0
+
+[[machine]]
+name = "stone_mill"
+material = 1
+max_input_slots = 1
+max_output_slots = 1
+base_power_watts = 0.0
+
+[[machine]]
+name = "casting_table"
+material = 1
+max_input_slots = 2
+max_output_slots = 1
+base_power_watts = 0.0
+
+[[machine]]
+name = "steam_engine"
+material = 3
+max_input_slots = 2
+max_output_slots = 1
+base_power_watts = 0.0
+
+[[machine]]
+name = "crusher"
+material = 3
+max_input_slots = 1
+max_output_slots = 2
+base_power_watts = 40.0
+
+[[machine]]
+name = "press"
+material = 3
+max_input_slots = 1
+max_output_slots = 1
+base_power_watts = 35.0
+
+[[machine]]
+name = "chemical_reactor"
+material = 3
+max_input_slots = 4
+max_output_slots = 2
+base_power_watts = 80.0
+
+[[machine]]
+name = "assembler"
+material = 10
+max_input_slots = 4
+max_output_slots = 2
+base_power_watts = 120.0
+
+[[machine]]
+name = "printer_3d"
+material = 10
+max_input_slots = 4
+max_output_slots = 1
+base_power_watts = 200.0

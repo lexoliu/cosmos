@@ -11,6 +11,11 @@ glam.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
 petgraph.workspace = true
-tokio.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

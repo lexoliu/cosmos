@@ -1203,11 +1203,11 @@ dependencies = [
  "cosmos-voxel",
  "glam",
  "petgraph 0.8.3",
+ "proptest",
  "rayon",
  "rustc-hash 2.1.1",
  "serde",
  "thiserror 2.0.18",
- "tokio",
 ]
 
 [[package]]

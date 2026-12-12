@@ -48,6 +48,8 @@ jobs:
       run_lint: ${{ steps.plan.outputs.run_lint }}
       run_test_crates: ${{ steps.plan.outputs.run_test_crates }}
       run_test_client: ${{ steps.plan.outputs.run_test_client }}
+      client_shard_count: ${{ steps.plan.outputs.client_shard_count }}
+      client_shards: ${{ steps.plan.outputs.client_shards }}
       lint_needs_alsa_udev: ${{ steps.plan.outputs.lint_needs_alsa_udev }}
       crates_needs_alsa_udev: ${{ steps.plan.outputs.crates_needs_alsa_udev }}
       crates_needs_vulkan: ${{ steps.plan.outputs.crates_needs_vulkan }}
@@ -222,11 +224,15 @@ jobs:
           PY
 
   test-client:
-    name: Test client
+    name: Test client (${{ matrix.shard }}/${{ needs.scope.outputs.client_shard_count }})
     runs-on: ubuntu-latest
     needs: scope
     if: needs.scope.outputs.run_test_client == 'true'
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.scope.outputs.client_shards) }}
     steps:
       - uses: actions/checkout@v4
       - name: Reclaim runner disk
@@ -252,22 +258,29 @@ jobs:
       - uses: water-rs/stow@main
         with:
           shared-key: linux-dev
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
+          save-if: ${{ (github.ref == 'refs/heads/main' || github.event_name == 'merge_group') && matrix.shard == 1 }}
       - name: Run Nextest on affected client binary and integration targets
         if: needs.scope.outputs.client_nextest_cmds != '[]'
         env:
           NEXTEST_CMDS: ${{ needs.scope.outputs.client_nextest_cmds }}
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ needs.scope.outputs.client_shard_count }}
           WGPU_BACKEND: vulkan
           RAYON_NUM_THREADS: "1"
         run: |
           python3 - <<'PY'
           import json, os, shlex, subprocess
+          shard = int(os.environ["SHARD"])
+          shard_count = int(os.environ["SHARD_COUNT"])
           for cmd in json.loads(os.environ["NEXTEST_CMDS"]):
-              print("+", shlex.join(cmd), flush=True)
-              subprocess.run(cmd, check=True)
+              run_cmd = list(cmd)
+              if shard_count > 1:
+                  run_cmd.extend(["--partition", f"hash:{shard}/{shard_count}"])
+              print("+", shlex.join(run_cmd), flush=True)
+              subprocess.run(run_cmd, check=True)
           PY
       - name: Verify replay determinism across thread counts (1, 4, 16)
-        if: needs.scope.outputs.client_determinism_cmds != '[]'
+        if: needs.scope.outputs.client_determinism_cmds != '[]' && matrix.shard == 1
         env:
           DETERMINISM_CMDS: ${{ needs.scope.outputs.client_determinism_cmds }}
         run: |
@@ -281,7 +294,7 @@ jobs:
                   subprocess.run(cmd, env=env, check=True)
           PY
       - name: Run doc-tests on root library
-        if: needs.scope.outputs.client_doctest_cmd != 'null'
+        if: needs.scope.outputs.client_doctest_cmd != 'null' && matrix.shard == 1
         env:
           DOCTEST_CMD: ${{ needs.scope.outputs.client_doctest_cmd }}
         run: |

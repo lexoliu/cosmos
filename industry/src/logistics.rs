@@ -1,4 +1,9 @@
+//! Logistics transport: belts with backpressure, sorters, hoppers, `ItemId`-safe containers,
+//! and fluid-coupled pipes/pumps.
+
+use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
+use std::hash::BuildHasher;
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -17,26 +22,57 @@ const MAX_BELT_STACKS: usize = 4;
 const MAX_SORTER_STACKS: usize = 2;
 const MAX_HOPPER_STACKS: usize = 4;
 
+/// Logistics block archetype and routing/capacity parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LogisticsKind {
-    Belt { direction: Direction, speed: f32 },
-    Sorter { filter: Option<MaterialId> },
-    Container { capacity: u16 },
-    Pipe { fluid_only: bool },
-    Pump { rate: f32 },
+    /// Conveyor belt moving items along `direction` at `speed` (`m/s`).
+    Belt {
+        /// Transport direction along the belt.
+        direction: Direction,
+        /// Linear belt speed in `m/s`.
+        speed: f32,
+    },
+    /// Item sorter diverting items matching `filter` to a side output.
+    Sorter {
+        /// Optional `MaterialId` routed to `filtered_side`.
+        filter: Option<MaterialId>,
+    },
+    /// Item storage container bounded by `capacity` total item units.
+    Container {
+        /// Maximum total item count across stored stacks.
+        capacity: u16,
+    },
+    /// Fluid conduit block coupled to `VoxelWorld` fluid fields.
+    Pipe {
+        /// Whether this pipe rejects solid item transport.
+        fluid_only: bool,
+    },
+    /// Powered fluid pump transferring `rate` (`m^3/s`) from intake to output.
+    Pump {
+        /// Volumetric pumping rate in `m^3/s`.
+        rate: f32,
+    },
+    /// Automated extractor/inserter transferring items from source to destination.
     Hopper,
 }
 
+/// Per-block runtime state for a logistics node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogisticsState {
+    /// Logistics block kind and configuration.
     pub kind: LogisticsKind,
+    /// Buffered item stacks currently held on or inside this block.
     pub items: SmallVec<[ItemStack; 4]>,
+    /// Whether this logistics block currently has power.
     pub powered: bool,
 }
 
+/// Error returned when invoking a container-only or sorter-only operation on another block kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogisticsActionError {
+    /// Target block is not a `LogisticsKind::Container`.
     NotAContainer,
+    /// Target block is not a `LogisticsKind::Sorter`.
     NotASorter,
 }
 
@@ -49,9 +85,12 @@ impl Display for LogisticsActionError {
     }
 }
 
+/// Directional routing configuration for a [`LogisticsKind::Sorter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SorterRouteConfig {
+    /// Default output direction for unmatched items.
     pub forward: Direction,
+    /// Diverted output direction for items matching the sorter's material filter.
     pub filtered_side: Direction,
 }
 
@@ -64,9 +103,12 @@ impl Default for SorterRouteConfig {
     }
 }
 
+/// Extraction/insertion face configuration for a [`LogisticsKind::Hopper`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HopperRouteConfig {
+    /// Neighbor direction from which the hopper extracts items.
     pub extract_dir: Direction,
+    /// Neighbor direction into which the hopper inserts items.
     pub insert_dir: Direction,
 }
 
@@ -79,9 +121,12 @@ impl Default for HopperRouteConfig {
     }
 }
 
+/// Intake/output face configuration for a [`LogisticsKind::Pump`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PumpRouteConfig {
+    /// Neighbor direction from which fluid is drawn.
     pub intake_dir: Direction,
+    /// Neighbor direction into which fluid is pushed.
     pub output_dir: Direction,
 }
 
@@ -94,48 +139,86 @@ impl Default for PumpRouteConfig {
     }
 }
 
+/// Summary statistics emitted by [`LogisticsNetwork::step`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LogisticsStepStats {
+    /// Number of belt-to-neighbor item transfers completed.
     pub belt_transfers: usize,
+    /// Number of sorter routing transfers completed.
     pub sorter_routes: usize,
+    /// Number of hopper extract/insert transfers completed.
     pub hopper_transfers: usize,
+    /// Number of pump/pipe fluid transfers completed.
     pub fluid_transfers: usize,
+    /// Number of nodes stalled by downstream backpressure.
     pub backpressured_nodes: usize,
 }
 
+/// Authoritative network state for belts, sorters, hoppers, containers, pipes, and pumps.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct LogisticsNetwork {
+    /// Logistics block states keyed by world position.
     pub nodes: FxHashMap<WorldPos, LogisticsState>,
+    /// Per-belt fractional transport progress (`0.0..=1.0`).
     pub belt_progress: FxHashMap<WorldPos, f32>,
+    /// Per-sorter directional configuration overrides.
     pub sorter_routes: FxHashMap<WorldPos, SorterRouteConfig>,
+    /// Per-hopper directional configuration overrides.
     pub hopper_routes: FxHashMap<WorldPos, HopperRouteConfig>,
+    /// Per-pump directional configuration overrides.
     pub pump_routes: FxHashMap<WorldPos, PumpRouteConfig>,
+    /// Signal-driven valve open fractions (`0.0` = closed, `1.0` = open).
     pub valve_open_fraction: FxHashMap<WorldPos, f32>,
 }
 
+/// Shared asset registries and machine material lookup passed to [`LogisticsNetwork::step`].
+#[derive(Debug, Clone, Copy)]
+pub struct LogisticsRegistries<'a> {
+    /// Machine catalog definitions.
+    pub machines: &'a MachineRegistry,
+    /// Map of machine positions to their backing `MaterialId`.
+    pub machine_materials: &'a FxHashMap<WorldPos, MaterialId>,
+    /// Item registry.
+    pub items: &'a ItemRegistry,
+    /// Material registry.
+    pub materials: &'a MaterialRegistry,
+}
+
 impl LogisticsState {
+    /// Returns container item capacity if this node is a container.
     #[must_use]
-    pub fn container_capacity(&self) -> Option<u16> {
+    pub const fn container_capacity(&self) -> Option<u16> {
         match self.kind {
             LogisticsKind::Container { capacity } => Some(capacity),
             _ => None,
         }
     }
 
+    /// Returns belt speed in `m/s` if this node is a belt.
     #[must_use]
-    pub fn belt_speed(&self) -> Option<f32> {
+    pub const fn belt_speed(&self) -> Option<f32> {
         match self.kind {
             LogisticsKind::Belt { speed, .. } => Some(speed),
             _ => None,
         }
     }
 
+    /// Updates a sorter's material filter.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is not a [`LogisticsKind::Sorter`].
     pub fn set_sorter_filter(&mut self, filter: Option<MaterialId>) {
         self.try_set_sorter_filter(filter)
             .expect("set_sorter_filter called on non-sorter logistics state");
     }
 
-    pub fn try_set_sorter_filter(
+    /// Fallibly updates a sorter's material filter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LogisticsActionError::NotASorter`] if `self` is not a sorter.
+    pub const fn try_set_sorter_filter(
         &mut self,
         filter: Option<MaterialId>,
     ) -> Result<(), LogisticsActionError> {
@@ -149,6 +232,7 @@ impl LogisticsState {
         Ok(())
     }
 
+    /// Returns a slice of stored item stacks if `self` is a container.
     #[must_use]
     pub fn container_items(&self) -> Option<&[ItemStack]> {
         match self.kind {
@@ -157,6 +241,7 @@ impl LogisticsState {
         }
     }
 
+    /// Returns `(ItemId, count)` pairs for all items in a container, including non-material items.
     #[must_use]
     pub fn container_item_list(&self) -> Option<Vec<(ItemId, u16)>> {
         self.container_items().map(|entries| {
@@ -167,11 +252,21 @@ impl LogisticsState {
         })
     }
 
+    /// Inserts `stack` into a container, returning `false` when capacity would be exceeded.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is not a [`LogisticsKind::Container`].
     pub fn container_insert(&mut self, stack: ItemStack) -> bool {
         self.try_container_insert(stack)
             .expect("container_insert called on non-container logistics state")
     }
 
+    /// Fallibly inserts `stack` into a container, respecting total capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LogisticsActionError::NotAContainer`] if `self` is not a container.
     pub fn try_container_insert(&mut self, stack: ItemStack) -> Result<bool, LogisticsActionError> {
         let LogisticsKind::Container { capacity } = self.kind else {
             return Err(LogisticsActionError::NotAContainer);
@@ -199,11 +294,21 @@ impl LogisticsState {
         Ok(true)
     }
 
+    /// Extracts up to `count` units of `item` from a container, returning the actual count moved.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is not a [`LogisticsKind::Container`].
     pub fn container_extract(&mut self, item: ItemId, count: u16) -> u16 {
         self.try_container_extract(item, count)
             .expect("container_extract called on non-container logistics state")
     }
 
+    /// Fallibly extracts up to `count` units of `item` from a container.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LogisticsActionError::NotAContainer`] if `self` is not a container.
     pub fn try_container_extract(
         &mut self,
         item: ItemId,
@@ -241,32 +346,36 @@ impl LogisticsState {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct LogisticsRegistries<'a> {
-    pub machines: &'a MachineRegistry,
-    pub machine_materials: &'a FxHashMap<WorldPos, MaterialId>,
-    pub items: &'a ItemRegistry,
-    pub materials: &'a MaterialRegistry,
-}
-
 impl LogisticsNetwork {
-    pub fn step(
+    /// Steps hoppers, sorters, belts, pumps, and fluid-coupled pipes in deterministic order.
+    pub fn step<S: BuildHasher>(
         &mut self,
         world: &mut VoxelWorld,
-        machines: &mut FxHashMap<WorldPos, MachineState>,
+        machines: &mut HashMap<WorldPos, MachineState, S>,
         registries: LogisticsRegistries<'_>,
         dt_seconds: f32,
     ) -> LogisticsStepStats {
-        let machine_defs = registries.machines;
-        let machine_materials = registries.machine_materials;
-        let items = registries.items;
-        let materials = registries.materials;
         let mut stats = LogisticsStepStats::default();
         let mut positions = self.nodes.keys().copied().collect::<Vec<_>>();
         positions.sort_by_key(|p| (p.x, p.y, p.z));
 
-        // 1. Hopper extraction & insertion.
-        for &pos in &positions {
+        self.step_hoppers(&positions, machines, registries, &mut stats);
+        self.step_sorters(&positions, machines, registries, &mut stats);
+        self.step_belts(&positions, machines, registries, dt_seconds, &mut stats);
+        stats.fluid_transfers +=
+            self.step_pipes_and_pumps(&positions, world, registries.materials, dt_seconds);
+
+        stats
+    }
+
+    fn step_hoppers<S: BuildHasher>(
+        &mut self,
+        positions: &[WorldPos],
+        machines: &mut HashMap<WorldPos, MachineState, S>,
+        registries: LogisticsRegistries<'_>,
+        stats: &mut LogisticsStepStats,
+    ) {
+        for &pos in positions {
             let Some(node) = self.nodes.get(&pos) else {
                 continue;
             };
@@ -278,7 +387,7 @@ impl LogisticsNetwork {
             let dst_pos = offset_pos(pos, route.insert_dir);
 
             if self.nodes[&pos].items.len() < MAX_HOPPER_STACKS
-                && let Some(extracted) = self.extract_one_stack_from(src_pos, machines, items)
+                && let Some(extracted) = self.extract_one_stack_from(src_pos, machines)
             {
                 push_stack_merging(
                     &mut self.nodes.get_mut(&pos).expect("hopper").items,
@@ -288,14 +397,7 @@ impl LogisticsNetwork {
             }
 
             if let Some(front) = self.nodes[&pos].items.first().copied() {
-                if self.insert_stack_into(
-                    dst_pos,
-                    front,
-                    machines,
-                    machine_defs,
-                    machine_materials,
-                    items,
-                ) {
+                if self.insert_stack_into(dst_pos, front, machines, registries) {
                     self.nodes.get_mut(&pos).expect("hopper").items.remove(0);
                     stats.hopper_transfers += 1;
                 } else {
@@ -303,9 +405,16 @@ impl LogisticsNetwork {
                 }
             }
         }
+    }
 
-        // 2. Sorter routing.
-        for &pos in &positions {
+    fn step_sorters<S: BuildHasher>(
+        &mut self,
+        positions: &[WorldPos],
+        machines: &mut HashMap<WorldPos, MachineState, S>,
+        registries: LogisticsRegistries<'_>,
+        stats: &mut LogisticsStepStats,
+    ) {
+        for &pos in positions {
             let Some(node) = self.nodes.get(&pos) else {
                 continue;
             };
@@ -319,30 +428,32 @@ impl LogisticsNetwork {
                 continue;
             };
             let route = self.sorter_routes.get(&pos).copied().unwrap_or_default();
-            let matches_filter = filter.is_some() && items.material_of(front.item) == filter;
+            let matches_filter =
+                filter.is_some() && registries.items.material_of(front.item) == filter;
             let target_dir = if matches_filter {
                 route.filtered_side
             } else {
                 route.forward
             };
             let dst_pos = offset_pos(pos, target_dir);
-            if self.insert_stack_into(
-                dst_pos,
-                front,
-                machines,
-                machine_defs,
-                machine_materials,
-                items,
-            ) {
+            if self.insert_stack_into(dst_pos, front, machines, registries) {
                 self.nodes.get_mut(&pos).expect("sorter").items.remove(0);
                 stats.sorter_routes += 1;
             } else {
                 stats.backpressured_nodes += 1;
             }
         }
+    }
 
-        // 3. Belt transport with backpressure.
-        for &pos in &positions {
+    fn step_belts<S: BuildHasher>(
+        &mut self,
+        positions: &[WorldPos],
+        machines: &mut HashMap<WorldPos, MachineState, S>,
+        registries: LogisticsRegistries<'_>,
+        dt_seconds: f32,
+        stats: &mut LogisticsStepStats,
+    ) {
+        for &pos in positions {
             let Some(node) = self.nodes.get(&pos) else {
                 continue;
             };
@@ -356,18 +467,14 @@ impl LogisticsNetwork {
                 continue;
             }
             let progress = self.belt_progress.entry(pos).or_insert(0.0);
-            *progress = (*progress + speed.max(0.0) * dt_seconds.max(0.0)).min(1.0);
+            *progress = speed
+                .max(0.0)
+                .mul_add(dt_seconds.max(0.0), *progress)
+                .min(1.0);
             if *progress + 1e-6 >= 1.0 {
                 let front = node.items[0];
                 let dst_pos = offset_pos(pos, direction);
-                if self.insert_stack_into(
-                    dst_pos,
-                    front,
-                    machines,
-                    machine_defs,
-                    machine_materials,
-                    items,
-                ) {
+                if self.insert_stack_into(dst_pos, front, machines, registries) {
                     self.nodes.get_mut(&pos).expect("belt").items.remove(0);
                     *self.belt_progress.get_mut(&pos).expect("progress") = 0.0;
                     stats.belt_transfers += 1;
@@ -376,19 +483,12 @@ impl LogisticsNetwork {
                 }
             }
         }
-
-        // 4. Pumps & fluid-coupled pipes.
-        stats.fluid_transfers +=
-            self.step_pipes_and_pumps(&positions, world, materials, dt_seconds);
-
-        stats
     }
 
-    fn extract_one_stack_from(
+    fn extract_one_stack_from<S: BuildHasher>(
         &mut self,
         src_pos: WorldPos,
-        machines: &mut FxHashMap<WorldPos, MachineState>,
-        _items: &ItemRegistry,
+        machines: &mut HashMap<WorldPos, MachineState, S>,
     ) -> Option<ItemStack> {
         if let Some(machine) = machines.get_mut(&src_pos)
             && !machine.output_buffer.is_empty()
@@ -410,21 +510,20 @@ impl LogisticsNetwork {
         }
     }
 
-    fn insert_stack_into(
+    fn insert_stack_into<S: BuildHasher>(
         &mut self,
         dst_pos: WorldPos,
         stack: ItemStack,
-        machines: &mut FxHashMap<WorldPos, MachineState>,
-        machine_defs: &MachineRegistry,
-        machine_materials: &FxHashMap<WorldPos, MaterialId>,
-        items: &ItemRegistry,
+        machines: &mut HashMap<WorldPos, MachineState, S>,
+        registries: LogisticsRegistries<'_>,
     ) -> bool {
         if let Some(machine) = machines.get_mut(&dst_pos) {
-            let max_slots = machine_materials
+            let max_slots = registries
+                .machine_materials
                 .get(&dst_pos)
-                .and_then(|&mat| machine_defs.get_by_material(mat))
+                .and_then(|&mat| registries.machines.get_by_material(mat))
                 .map_or(4, |def| def.max_input_slots);
-            return machine.push_input_stack(stack, items, max_slots);
+            return machine.push_input_stack(stack, registries.items, max_slots);
         }
         let Some(dst_node) = self.nodes.get_mut(&dst_pos) else {
             return false;
@@ -460,7 +559,7 @@ impl LogisticsNetwork {
     }
 
     fn step_pipes_and_pumps(
-        &mut self,
+        &self,
         positions: &[WorldPos],
         world: &mut VoxelWorld,
         materials: &MaterialRegistry,
@@ -490,9 +589,7 @@ impl LogisticsNetwork {
             let route = self.pump_routes.get(&pos).copied().unwrap_or_default();
             let intake_pos = offset_pos(pos, route.intake_dir);
             let output_pos = offset_pos(pos, route.output_dir);
-            let units = (rate * dt_seconds.max(0.0) * valve * 255.0)
-                .round()
-                .clamp(0.0, 255.0) as u8;
+            let units = float_to_u8_clamped(rate * dt_seconds.max(0.0) * valve * 255.0);
             if units > 0 && move_fluid(world, intake_pos, output_pos, units, materials, &self.nodes)
             {
                 transfers += 1;
@@ -555,6 +652,11 @@ impl LogisticsNetwork {
 
         transfers
     }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+const fn float_to_u8_clamped(value: f32) -> u8 {
+    value.round().clamp(0.0, 255.0) as u8
 }
 
 fn move_fluid(
@@ -634,12 +736,12 @@ fn push_stack_merging(buffer: &mut SmallVec<[ItemStack; 4]>, stack: ItemStack) {
 }
 
 #[inline]
-fn offset_pos(pos: WorldPos, dir: Direction) -> WorldPos {
+const fn offset_pos(pos: WorldPos, dir: Direction) -> WorldPos {
     let (dx, dy, dz) = dir.offset();
     WorldPos {
-        x: pos.x + i64::from(dx),
-        y: pos.y + i64::from(dy),
-        z: pos.z + i64::from(dz),
+        x: pos.x + dx as i64,
+        y: pos.y + dy as i64,
+        z: pos.z + dz as i64,
     }
 }
 
@@ -760,21 +862,21 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn belt_sorter_hopper_and_backpressure_conserve_items() {
-        let items = items();
-        let materials = materials();
-        let machines_reg = machines();
-        let (ore_item, _) = items.get_by_name("iron_ore_block").expect("iron_ore_block");
-        let (stone_item, _) = items.get_by_name("stone_block").expect("stone_block");
-
-        let mut world = VoxelWorld::new();
+    fn setup_belt_sorter_fixture(
+        ore_item: u16,
+        stone_item: u16,
+    ) -> (
+        LogisticsNetwork,
+        FxHashMap<WorldPos, MachineState>,
+        FxHashMap<WorldPos, u16>,
+        WorldPos,
+        WorldPos,
+        WorldPos,
+    ) {
         let mut net = LogisticsNetwork::default();
         let mut machine_states = FxHashMap::default();
         let mut machine_materials = FxHashMap::default();
 
-        // Machine output at (0, 2, 0) -> Hopper at (0, 1, 0) -> Belt at (0, 0, 0) -> Sorter at (1, 0, 0)
-        // Filtered ore -> (1, 0, 1) container; unmatched stone -> (2, 0, 0) container (capacity 1 to test backpressure!)
         let machine_pos = WorldPos { x: 0, y: 2, z: 0 };
         let hopper_pos = WorldPos { x: 0, y: 1, z: 0 };
         let belt_pos = WorldPos { x: 0, y: 0, z: 0 };
@@ -858,6 +960,27 @@ mod tests {
                 powered: true,
             },
         );
+        (
+            net,
+            machine_states,
+            machine_materials,
+            sorter_pos,
+            ore_chest,
+            other_chest,
+        )
+    }
+
+    #[test]
+    fn belt_sorter_hopper_and_backpressure_conserve_items() {
+        let items = items();
+        let materials = materials();
+        let machines_reg = machines();
+        let (ore_item, _) = items.get_by_name("iron_ore_block").expect("iron_ore_block");
+        let (stone_item, _) = items.get_by_name("stone_block").expect("stone_block");
+
+        let mut world = VoxelWorld::new();
+        let (mut net, mut machine_states, machine_materials, sorter_pos, ore_chest, other_chest) =
+            setup_belt_sorter_fixture(ore_item, stone_item);
 
         for _ in 0..10 {
             let _ = net.step(
@@ -873,8 +996,6 @@ mod tests {
             );
         }
 
-        // Ore stack (3) routed into ore_chest; stone stack (2) exceeds other_chest capacity (1)
-        // so sorter backpressures and holds stone stack without losing it!
         assert_eq!(net.nodes[&ore_chest].items[0].count, 3);
         assert!(net.nodes[&other_chest].items.is_empty());
         assert_eq!(net.nodes[&sorter_pos].items[0].count, 2);

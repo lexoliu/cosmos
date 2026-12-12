@@ -1,3 +1,6 @@
+//! Union-Find power grid connectivity, fuel/solar/nuclear generation, brownout throttling,
+//! dynamic wire emission, and analytical offline generator catch-up.
+
 use petgraph::unionfind::UnionFind;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -12,17 +15,25 @@ use cosmos_voxel::VoxelWorld;
 
 use crate::agriculture::compute_light_at;
 
+/// Connected electrical power network discovered via Union-Find across wires and equipment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PowerNetwork {
+    /// Deterministic network identifier.
     pub id: u64,
+    /// Generator positions belonging to this network.
     pub generators: SmallVec<[WorldPos; 8]>,
+    /// Consumer positions belonging to this network.
     pub consumers: SmallVec<[WorldPos; 32]>,
+    /// Total electrical supply in watts (`W`).
     pub total_supply: f32,
+    /// Total electrical demand in watts (`W`).
     pub total_demand: f32,
+    /// Supply-to-demand ratio clamped to `[0.0, 1.0]`.
     pub satisfaction: f32,
 }
 
 impl PowerNetwork {
+    /// Updates `total_supply`, `total_demand`, and proportional `satisfaction` (`0.0..=1.0`).
     pub fn rebalance(&mut self, supply: f32, demand: f32) {
         self.total_supply = if supply.is_finite() {
             supply.max(0.0)
@@ -42,39 +53,60 @@ impl PowerNetwork {
     }
 }
 
+/// Electrical generator archetype and fuel/output parameters.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GeneratorKind {
+    /// Combustion generator consuming stored fuel energy (joules).
     Fuel {
+        /// Maximum electrical output in watts (`W`).
         max_output_watts: f32,
+        /// Remaining chemical fuel energy in joules (`J`).
         fuel_energy_joules: f32,
+        /// Fuel burn rate in watts (`J/s`).
         burn_rate_watts: f32,
+        /// Thermal-to-electrical conversion efficiency (`0.0..=1.0`).
         efficiency: f32,
     },
+    /// Photovoltaic panel generating power proportional to optical sky/emissive light.
     Solar {
+        /// Peak output in watts (`W`) at full `1.0` illumination.
         peak_output_watts: f32,
     },
+    /// Fission reactor producing steady high output while fissile fuel remains.
     Nuclear {
+        /// Maximum electrical output in watts (`W`).
         max_output_watts: f32,
+        /// Remaining fissile energy in joules (`J`).
         fuel_energy_joules: f32,
+        /// Control rod throttle fraction (`0.0..=1.0`).
         throttle: f32,
     },
 }
 
+/// Per-block runtime state for an electrical generator.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GeneratorState {
+    /// Generator archetype and internal fuel store.
     pub kind: GeneratorKind,
+    /// Whether the generator is switched on.
     pub enabled: bool,
+    /// Output produced during the most recent tick in watts (`W`).
     pub last_output_watts: f32,
 }
 
+/// Analytical offline fast-forward summary for a generator.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GeneratorCatchUpReport {
+    /// Equivalent active ticks sustained by stored fuel.
     pub active_ticks_equivalent: f32,
+    /// Total electrical energy generated in joules (`J`).
     pub energy_generated_joules: f32,
+    /// Total fuel energy consumed in joules (`J`).
     pub fuel_consumed_joules: f32,
 }
 
 impl GeneratorState {
+    /// Creates an enabled generator of `kind` with zero initial `last_output_watts`.
     #[must_use]
     pub const fn new(kind: GeneratorKind) -> Self {
         Self {
@@ -84,6 +116,7 @@ impl GeneratorState {
         }
     }
 
+    /// Adds `energy_joules` to `Fuel` or `Nuclear` generators.
     pub fn insert_fuel(&mut self, energy_joules: f32) {
         if !energy_joules.is_finite() || energy_joules <= 0.0 {
             return;
@@ -101,6 +134,7 @@ impl GeneratorState {
         }
     }
 
+    /// Inserts `count` units of a `Fuel` item from `items`, returning `false` if incompatible.
     pub fn insert_fuel_item(&mut self, item_id: ItemId, count: u16, items: &ItemRegistry) -> bool {
         let Some(def) = items.get(item_id) else {
             return false;
@@ -115,8 +149,9 @@ impl GeneratorState {
         true
     }
 
+    /// Returns stored fuel energy in joules (`0.0` for solar panels).
     #[must_use]
-    pub fn remaining_fuel_joules(&self) -> f32 {
+    pub const fn remaining_fuel_joules(&self) -> f32 {
         match self.kind {
             GeneratorKind::Fuel {
                 fuel_energy_joules, ..
@@ -128,6 +163,7 @@ impl GeneratorState {
         }
     }
 
+    /// Advances fuel consumption by `dt_seconds` and returns supplied power in watts (`W`).
     pub fn step_output(&mut self, light_factor: f32, dt_seconds: f32) -> f32 {
         if !self.enabled || dt_seconds <= 0.0 {
             self.last_output_watts = 0.0;
@@ -176,7 +212,8 @@ impl GeneratorState {
     }
 
     /// Analytically integrates fuel consumption and electrical output over `elapsed_ticks`
-    /// without running tick-by-tick loops.
+    /// in O(1) without running tick-by-tick loops.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn catch_up_analytical(
         &mut self,
         elapsed_ticks: u64,
@@ -275,27 +312,42 @@ impl GeneratorState {
     }
 }
 
+/// Electrical load descriptor for a machine, light, sensor, or processor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PowerConsumer {
+    /// Active electrical draw in watts (`W`).
     pub demand_watts: f32,
+    /// Whether this consumer is currently drawing load.
     pub active: bool,
 }
 
+/// Summary statistics from one power-network step.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PowerStepStats {
+    /// Number of active power networks discovered.
     pub network_count: usize,
+    /// Sum of supply across all networks in watts (`W`).
     pub total_supply_watts: f32,
+    /// Sum of demand across all networks in watts (`W`).
     pub total_demand_watts: f32,
+    /// Count of powered wire voxels with non-zero emission.
     pub powered_wires: usize,
 }
 
+/// Authoritative power grid state tracking generators, consumers, networks, and wire glow.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PowerGridState {
+    /// Registered generators keyed by world position.
     pub generators: FxHashMap<WorldPos, GeneratorState>,
+    /// Registered consumers keyed by world position.
     pub consumers: FxHashMap<WorldPos, PowerConsumer>,
+    /// Solved connected power networks from the most recent step.
     pub networks: Vec<PowerNetwork>,
+    /// Per-consumer satisfaction ratio (`0.0..=1.0`).
     pub consumer_satisfaction: FxHashMap<WorldPos, f32>,
+    /// Dynamic per-wire emission levels (`0.0` when unpowered).
     pub wire_emissions: FxHashMap<WorldPos, f32>,
+    /// Nominal emissive radiance on fully powered wires.
     pub base_wire_emission: f32,
 }
 
@@ -313,6 +365,7 @@ impl Default for PowerGridState {
 }
 
 impl PowerGridState {
+    /// Evaluates power networks across all active `SimKind::Signal` chunks in `active_chunks`.
     pub fn step_active(
         &mut self,
         world: &VoxelWorld,
@@ -334,6 +387,8 @@ impl PowerGridState {
         )
     }
 
+    /// Discovers connected power networks via `UnionFind`, steps generators, balances
+    /// brownout ratios, and updates dynamic wire emissions.
     pub fn step(
         &mut self,
         world: &VoxelWorld,
@@ -343,6 +398,38 @@ impl PowerGridState {
         sky_light: f32,
         dt_seconds: f32,
     ) -> PowerStepStats {
+        let conductive_nodes = self.collect_conductive_nodes(world, active_chunks, materials);
+        let ordered_components = partition_connected_components(&conductive_nodes);
+
+        self.networks.clear();
+        self.consumer_satisfaction.clear();
+        self.wire_emissions.clear();
+
+        let mut stats = PowerStepStats::default();
+        for (idx, comp) in ordered_components.into_iter().enumerate() {
+            self.solve_component(
+                idx,
+                comp,
+                &conductive_nodes,
+                world,
+                materials,
+                planet_center,
+                sky_light,
+                dt_seconds,
+                &mut stats,
+            );
+        }
+
+        stats.network_count = self.networks.len();
+        stats
+    }
+
+    fn collect_conductive_nodes(
+        &self,
+        world: &VoxelWorld,
+        active_chunks: &[ChunkCoord],
+        materials: &MaterialRegistry,
+    ) -> FxHashMap<WorldPos, bool> {
         let mut conductive_nodes = FxHashMap::<WorldPos, bool>::default();
 
         for &coord in active_chunks {
@@ -370,144 +457,155 @@ impl PowerGridState {
         for &pos in self.generators.keys().chain(self.consumers.keys()) {
             conductive_nodes.entry(pos).or_insert(false);
         }
-
-        let mut positions = conductive_nodes.keys().copied().collect::<Vec<_>>();
-        positions.sort_by_key(|p| (p.x, p.y, p.z));
-
-        self.networks.clear();
-        self.consumer_satisfaction.clear();
-        self.wire_emissions.clear();
-
-        if positions.is_empty() {
-            return PowerStepStats::default();
-        }
-
-        let index_by_pos = positions
-            .iter()
-            .enumerate()
-            .map(|(i, &pos)| (pos, i))
-            .collect::<FxHashMap<_, _>>();
-        let mut uf = UnionFind::new(positions.len());
-
-        for (i, &pos) in positions.iter().enumerate() {
-            for dir in Direction::all() {
-                let (dx, dy, dz) = dir.offset();
-                let nb = WorldPos {
-                    x: pos.x + i64::from(dx),
-                    y: pos.y + i64::from(dy),
-                    z: pos.z + i64::from(dz),
-                };
-                if let Some(&j) = index_by_pos.get(&nb) {
-                    uf.union(i, j);
-                }
-            }
-        }
-
-        let mut components: FxHashMap<usize, Vec<WorldPos>> = FxHashMap::default();
-        for (i, &pos) in positions.iter().enumerate() {
-            components.entry(uf.find(i)).or_default().push(pos);
-        }
-
-        let mut ordered_components = components.into_values().collect::<Vec<_>>();
-        for comp in &mut ordered_components {
-            comp.sort_by_key(|p| (p.x, p.y, p.z));
-        }
-        ordered_components.sort_by_key(|comp| (comp[0].x, comp[0].y, comp[0].z));
-
-        let mut stats = PowerStepStats::default();
-
-        for (idx, comp) in ordered_components.into_iter().enumerate() {
-            let mut generators = SmallVec::<[WorldPos; 8]>::new();
-            let mut consumers = SmallVec::<[WorldPos; 32]>::new();
-            let mut wires = Vec::new();
-            let mut supply = 0.0f32;
-            let mut demand = 0.0f32;
-
-            for pos in comp {
-                if conductive_nodes.get(&pos).copied().unwrap_or(false) {
-                    wires.push(pos);
-                }
-                if let Some(gen_state) = self.generators.get_mut(&pos) {
-                    generators.push(pos);
-                    let light = match gen_state.kind {
-                        GeneratorKind::Solar { .. } => compute_light_at(
-                            world,
-                            pos,
-                            materials,
-                            planet_center,
-                            sky_light,
-                            12,
-                            4,
-                            0.1,
-                        ),
-                        _ => 1.0,
-                    };
-                    supply += gen_state.step_output(light, dt_seconds);
-                }
-                if let Some(consumer) = self.consumers.get(&pos) {
-                    consumers.push(pos);
-                    if consumer.active {
-                        demand += consumer.demand_watts.max(0.0);
-                    }
-                }
-            }
-
-            if generators.is_empty() && consumers.is_empty() {
-                for wire in wires {
-                    self.wire_emissions.insert(wire, 0.0);
-                }
-                continue;
-            }
-
-            let mut network = PowerNetwork {
-                id: (idx as u64) + 1,
-                generators,
-                consumers: consumers.clone(),
-                total_supply: 0.0,
-                total_demand: 0.0,
-                satisfaction: 0.0,
-            };
-            network.rebalance(supply, demand);
-
-            for pos in consumers {
-                self.consumer_satisfaction.insert(pos, network.satisfaction);
-            }
-
-            let wire_emission = if network.total_supply > 0.0 {
-                let factor = if network.total_demand > 0.0 {
-                    network.satisfaction.clamp(0.1, 1.0)
-                } else {
-                    1.0
-                };
-                self.base_wire_emission.max(0.0) * factor
-            } else {
-                0.0
-            };
-            for wire in wires {
-                self.wire_emissions.insert(wire, wire_emission);
-                if wire_emission > 0.0 {
-                    stats.powered_wires += 1;
-                }
-            }
-
-            stats.total_supply_watts += network.total_supply;
-            stats.total_demand_watts += network.total_demand;
-            self.networks.push(network);
-        }
-
-        stats.network_count = self.networks.len();
-        stats
+        conductive_nodes
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn solve_component(
+        &mut self,
+        idx: usize,
+        comp: Vec<WorldPos>,
+        conductive_nodes: &FxHashMap<WorldPos, bool>,
+        world: &VoxelWorld,
+        materials: &MaterialRegistry,
+        planet_center: Option<WorldPos>,
+        sky_light: f32,
+        dt_seconds: f32,
+        stats: &mut PowerStepStats,
+    ) {
+        let mut generators = SmallVec::<[WorldPos; 8]>::new();
+        let mut consumers = SmallVec::<[WorldPos; 32]>::new();
+        let mut wires = Vec::new();
+        let mut supply = 0.0f32;
+        let mut demand = 0.0f32;
+
+        for pos in comp {
+            if conductive_nodes.get(&pos).copied().unwrap_or(false) {
+                wires.push(pos);
+            }
+            if let Some(gen_state) = self.generators.get_mut(&pos) {
+                generators.push(pos);
+                let light = match gen_state.kind {
+                    GeneratorKind::Solar { .. } => compute_light_at(
+                        world,
+                        pos,
+                        materials,
+                        planet_center,
+                        sky_light,
+                        12,
+                        4,
+                        0.1,
+                    ),
+                    _ => 1.0,
+                };
+                supply += gen_state.step_output(light, dt_seconds);
+            }
+            if let Some(consumer) = self.consumers.get(&pos) {
+                consumers.push(pos);
+                if consumer.active {
+                    demand += consumer.demand_watts.max(0.0);
+                }
+            }
+        }
+
+        if generators.is_empty() && consumers.is_empty() {
+            for wire in wires {
+                self.wire_emissions.insert(wire, 0.0);
+            }
+            return;
+        }
+
+        let mut network = PowerNetwork {
+            id: (idx as u64) + 1,
+            generators,
+            consumers: consumers.clone(),
+            total_supply: 0.0,
+            total_demand: 0.0,
+            satisfaction: 0.0,
+        };
+        network.rebalance(supply, demand);
+
+        for pos in consumers {
+            self.consumer_satisfaction.insert(pos, network.satisfaction);
+        }
+
+        let wire_emission = if network.total_supply > 0.0 {
+            let factor = if network.total_demand > 0.0 {
+                network.satisfaction.clamp(0.1, 1.0)
+            } else {
+                1.0
+            };
+            self.base_wire_emission.max(0.0) * factor
+        } else {
+            0.0
+        };
+        for wire in wires {
+            self.wire_emissions.insert(wire, wire_emission);
+            if wire_emission > 0.0 {
+                stats.powered_wires += 1;
+            }
+        }
+
+        stats.total_supply_watts += network.total_supply;
+        stats.total_demand_watts += network.total_demand;
+        self.networks.push(network);
+    }
+
+    /// Returns the most recent satisfaction ratio (`0.0..=1.0`) for consumer `pos`.
     #[must_use]
     pub fn satisfaction_at(&self, pos: WorldPos) -> f32 {
         self.consumer_satisfaction.get(&pos).copied().unwrap_or(0.0)
     }
 
+    /// Returns the dynamic emission level for wire voxel `pos` (`0.0` if dark).
     #[must_use]
     pub fn wire_emission_at(&self, pos: WorldPos) -> f32 {
         self.wire_emissions.get(&pos).copied().unwrap_or(0.0)
     }
+}
+
+fn partition_connected_components(
+    conductive_nodes: &FxHashMap<WorldPos, bool>,
+) -> Vec<Vec<WorldPos>> {
+    let mut positions = conductive_nodes.keys().copied().collect::<Vec<_>>();
+    positions.sort_by_key(|p| (p.x, p.y, p.z));
+
+    if positions.is_empty() {
+        return Vec::new();
+    }
+
+    let index_by_pos = positions
+        .iter()
+        .enumerate()
+        .map(|(i, &pos)| (pos, i))
+        .collect::<FxHashMap<_, _>>();
+    let mut uf = UnionFind::new(positions.len());
+
+    for (i, &pos) in positions.iter().enumerate() {
+        for dir in Direction::all() {
+            let (dx, dy, dz) = dir.offset();
+            let nb = WorldPos {
+                x: pos.x + i64::from(dx),
+                y: pos.y + i64::from(dy),
+                z: pos.z + i64::from(dz),
+            };
+            if let Some(&j) = index_by_pos.get(&nb) {
+                uf.union(i, j);
+            }
+        }
+    }
+
+    let mut components: FxHashMap<usize, Vec<WorldPos>> = FxHashMap::default();
+    for (i, &pos) in positions.iter().enumerate() {
+        components.entry(uf.find(i)).or_default().push(pos);
+    }
+
+    let mut ordered_components = components.into_values().collect::<Vec<_>>();
+    for comp in &mut ordered_components {
+        comp.sort_by_key(|p| (p.x, p.y, p.z));
+    }
+    ordered_components.sort_by_key(|comp| (comp[0].x, comp[0].y, comp[0].z));
+    ordered_components
 }
 
 #[cfg(test)]
@@ -571,7 +669,7 @@ mod tests {
             satisfaction: 0.0,
         };
         network.rebalance(20.0, 40.0);
-        assert_eq!(network.satisfaction, 0.5);
+        assert!((network.satisfaction - 0.5).abs() < 1e-6);
     }
 
     #[test]
@@ -611,7 +709,6 @@ mod tests {
             },
         );
 
-        // Disconnected unpowered wire at x=10.
         let dark_wire = WorldPos { x: 10, y: 1, z: 0 };
         let _ = world.set_voxel(
             dark_wire,
@@ -633,7 +730,7 @@ mod tests {
         assert!((grid.satisfaction_at(c1) - 0.5).abs() < 1e-5);
         assert!(grid.wire_emission_at(w1) > 0.0);
         assert!(grid.wire_emission_at(w2) > 0.0);
-        assert_eq!(grid.wire_emission_at(dark_wire), 0.0);
+        assert!(grid.wire_emission_at(dark_wire).abs() < 1e-6);
     }
 
     #[test]
@@ -680,7 +777,7 @@ mod tests {
             0.05,
         );
         assert!((grid.generators[&solar_glass].last_output_watts - 90.0).abs() < 1e-3);
-        assert_eq!(grid.generators[&solar_stone].last_output_watts, 0.0);
+        assert!(grid.generators[&solar_stone].last_output_watts.abs() < 1e-6);
     }
 
     #[test]
@@ -695,7 +792,7 @@ mod tests {
 
         let mut tick_energy = 0.0f32;
         for _ in 0..300 {
-            tick_energy += tick_gen.step_output(1.0, 0.05) * 0.05;
+            tick_energy = tick_gen.step_output(1.0, 0.05).mul_add(0.05, tick_energy);
         }
         let report = analytical_gen.catch_up_analytical(300, 1.0, 1.0, 0.05);
 
@@ -727,7 +824,7 @@ mod tests {
             prop_assert!(network.total_demand >= 0.0);
             prop_assert!((0.0..=1.0).contains(&network.satisfaction));
             if network.total_demand == 0.0 {
-                prop_assert_eq!(network.satisfaction, 1.0);
+                prop_assert!((network.satisfaction - 1.0).abs() < f32::EPSILON);
             }
         }
     }

@@ -1,4 +1,8 @@
-use rustc_hash::FxHashMap;
+//! Recipe machine runtime, status reporting, and proportional brownout throttling.
+
+use std::collections::HashMap;
+use std::hash::BuildHasher;
+
 use smallvec::SmallVec;
 
 use cosmos_core::coord::WorldPos;
@@ -10,32 +14,51 @@ use crate::power::PowerGridState;
 
 const MAX_OUTPUT_SLOTS: usize = 4;
 
+/// Operational status reported for a machine block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MachineStatus {
+    /// Machine has no active work (no recipe, missing inputs, or below temperature).
     Idle,
+    /// Machine is actively processing inputs toward recipe completion.
     Working,
+    /// Output buffer cannot accept the active recipe's outputs.
     Blocked,
+    /// Machine has zero electrical power satisfaction.
     Unpowered,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Per-block runtime state for a recipe machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineState {
+    /// Selected recipe ID, if any.
     pub recipe: Option<RecipeId>,
+    /// Accumulated whole-tick progress toward `recipe.duration_ticks`.
     pub progress: u32,
+    /// Pending input item stacks.
     pub input_buffer: SmallVec<[ItemStack; 4]>,
+    /// Produced output item stacks awaiting extraction.
     pub output_buffer: SmallVec<[ItemStack; 4]>,
+    /// Whether the machine currently receives non-zero power satisfaction.
     pub powered: bool,
+    /// Current machine temperature in Kelvin.
     pub temperature: u16,
 }
 
+/// Outcome flags emitted by a single machine simulation step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MachineTickResult {
+    /// Whether recipe inputs were consumed this tick.
     pub consumed_inputs: bool,
+    /// Whether recipe outputs were pushed into `output_buffer` this tick.
     pub produced_outputs: bool,
+    /// Whether progress was halted by a full output buffer.
     pub blocked: bool,
 }
 
 impl MachineState {
+    /// Returns the machine's current status without inspecting recipe definitions.
+    ///
+    /// Empty input buffers with zero progress report [`MachineStatus::Idle`], never `Working`.
     #[must_use]
     pub fn status(&self) -> MachineStatus {
         if !self.powered {
@@ -50,6 +73,7 @@ impl MachineState {
         MachineStatus::Idle
     }
 
+    /// Returns the exact recipe-aware status using `recipes` and `items`.
     #[must_use]
     pub fn status_for_recipe(
         &self,
@@ -79,6 +103,7 @@ impl MachineState {
         MachineStatus::Working
     }
 
+    /// Returns the localization key of the currently assigned recipe.
     #[must_use]
     pub fn recipe_name<'a>(&self, recipes: &'a RecipeRegistry) -> Option<&'a str> {
         self.recipe
@@ -86,14 +111,18 @@ impl MachineState {
             .map(|recipe| recipe.name.as_ref())
     }
 
+    /// Returns normalized recipe progress in `[0.0, 1.0]`.
     #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
     pub fn progress_fraction(&self, recipes: &RecipeRegistry) -> f32 {
         let Some(recipe) = self.recipe.and_then(|recipe_id| recipes.get(recipe_id)) else {
             return 0.0;
         };
-        self.progress.min(recipe.duration_ticks) as f32 / recipe.duration_ticks as f32
+        (f64::from(self.progress.min(recipe.duration_ticks)) / f64::from(recipe.duration_ticks))
+            as f32
     }
 
+    /// Assigns a new recipe, resetting `progress` when the recipe changes.
     pub fn set_recipe(&mut self, recipe: Option<RecipeId>) {
         if self.recipe != recipe {
             self.recipe = recipe;
@@ -101,6 +130,11 @@ impl MachineState {
         }
     }
 
+    /// Advances the machine by one full unthrottled tick when powered.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.recipe` or a recipe output material does not exist in `recipes`/`items`.
     #[must_use]
     pub fn tick(&mut self, recipes: &RecipeRegistry, items: &ItemRegistry) -> MachineTickResult {
         let satisfaction = if self.powered { 1.0 } else { 0.0 };
@@ -108,6 +142,11 @@ impl MachineState {
         self.tick_throttled(recipes, items, satisfaction, &mut accum)
     }
 
+    /// Advances the machine proportionally to `satisfaction` (`0.0..=1.0`) using `work_accum`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.recipe` or a recipe output material does not exist in `recipes`/`items`.
     #[must_use]
     pub fn tick_throttled(
         &mut self,
@@ -121,7 +160,7 @@ impl MachineState {
             return MachineTickResult::default();
         };
         let Some(recipe) = recipes.get(recipe_id) else {
-            panic!("machine references missing recipe {}", recipe_id);
+            panic!("machine references missing recipe {recipe_id}");
         };
         let effective_satisfaction = if recipe.energy_per_tick <= 0.0 {
             if self.powered { 1.0 } else { 0.0 }
@@ -152,6 +191,7 @@ impl MachineState {
         *work_accum += effective_satisfaction;
         let mut result = MachineTickResult::default();
 
+        #[allow(clippy::while_float)]
         while *work_accum + 1e-6 >= 1.0 {
             *work_accum = (*work_accum - 1.0).max(0.0);
             if !self.has_inputs(recipe, items) {
@@ -188,6 +228,7 @@ impl MachineState {
         result
     }
 
+    /// Inserts `stack` into `input_buffer` up to `max_slots` stacks, merging matching items.
     pub fn push_input_stack(
         &mut self,
         stack: ItemStack,
@@ -213,6 +254,7 @@ impl MachineState {
         true
     }
 
+    /// Returns `true` when `input_buffer` contains all required counts for `recipe`.
     #[must_use]
     pub fn has_inputs(&self, recipe: &RecipeDef, items: &ItemRegistry) -> bool {
         recipe.inputs.iter().all(|slot| {
@@ -226,6 +268,7 @@ impl MachineState {
         })
     }
 
+    /// Returns `true` when `output_buffer` can fit all outputs produced by `recipe`.
     #[must_use]
     pub fn can_fit_outputs(&self, recipe: &RecipeDef, items: &ItemRegistry) -> bool {
         let mut simulated = self.output_buffer.clone();
@@ -288,10 +331,16 @@ impl MachineState {
     }
 }
 
-pub fn step_machines_with_power(
-    machines: &mut FxHashMap<WorldPos, MachineState>,
-    work_accums: &mut FxHashMap<WorldPos, f32>,
-    machine_materials: &FxHashMap<WorldPos, u16>,
+/// Steps all registered machines in deterministic coordinate order using `power_grid`
+/// brownout satisfaction ratios.
+///
+/// # Panics
+///
+/// Panics if a machine references an unknown recipe or missing output item mapping.
+pub fn step_machines_with_power<S1: BuildHasher, S2: BuildHasher, S3: BuildHasher>(
+    machines: &mut HashMap<WorldPos, MachineState, S1>,
+    work_accums: &mut HashMap<WorldPos, f32, S2>,
+    machine_materials: &HashMap<WorldPos, u16, S3>,
     power_grid: &PowerGridState,
     machine_registry: &MachineRegistry,
     recipes: &RecipeRegistry,
@@ -322,6 +371,7 @@ pub fn step_machines_with_power(
 }
 
 impl MachineStatus {
+    /// Returns the numeric status code exported to the script capability API.
     #[must_use]
     pub const fn code(self) -> i32 {
         match self {
@@ -444,7 +494,6 @@ mod tests {
             temperature: 293,
         };
         let mut accum = 0.0;
-        // At 0.5 satisfaction, a 4-tick recipe completes in 8 ticks.
         for tick in 0..7 {
             let res = machine.tick_throttled(&recipes, &items, 0.5, &mut accum);
             assert!(!res.produced_outputs, "completed too early at tick {tick}");

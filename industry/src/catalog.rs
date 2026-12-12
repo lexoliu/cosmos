@@ -1,3 +1,5 @@
+//! Machine, recipe, and crop asset catalog definitions and fail-fast cross-reference validators.
+
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -8,100 +10,196 @@ use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::text::GameStr;
 use cosmos_core::voxel::MaterialId;
 
+/// Typed error returned when industry TOML definitions fail validation.
 #[derive(Debug, Error)]
 pub enum IndustryAssetError {
+    /// Failed to deserialize TOML input.
     #[error("failed to parse industry TOML: {0}")]
     TomlParse(#[from] toml::de::Error),
+    /// A machine definition has an empty name key.
     #[error("machine at index {index} has an empty name")]
-    EmptyMachineName { index: usize },
+    EmptyMachineName {
+        /// Zero-based index of the offending machine entry.
+        index: usize,
+    },
+    /// Two machines share the same localization key.
     #[error("duplicate machine name `{name}`")]
-    DuplicateMachineName { name: String },
+    DuplicateMachineName {
+        /// Duplicated machine name key.
+        name: String,
+    },
+    /// A machine defines zero input buffer slots.
     #[error("machine `{name}` must define at least one input slot")]
-    ZeroInputSlots { name: String },
+    ZeroInputSlots {
+        /// Offending machine name key.
+        name: String,
+    },
+    /// A machine defines zero output buffer slots.
     #[error("machine `{name}` must define at least one output slot")]
-    ZeroOutputSlots { name: String },
+    ZeroOutputSlots {
+        /// Offending machine name key.
+        name: String,
+    },
+    /// A machine specifies negative or non-finite base power.
     #[error("machine `{name}` has invalid base_power_watts {watts}")]
-    InvalidPowerWatts { name: String, watts: f32 },
+    InvalidPowerWatts {
+        /// Offending machine name key.
+        name: String,
+        /// Invalid power value in watts.
+        watts: f32,
+    },
+    /// An entry references a material ID absent from `MaterialRegistry`.
     #[error("{registry} entry `{entry}` references unknown material {material}")]
     UnknownMaterial {
+        /// Registry kind (`machine`, `recipe`, or `crop`).
         registry: &'static str,
+        /// Offending entry name key.
         entry: String,
+        /// Unknown `MaterialId`.
         material: MaterialId,
     },
+    /// A recipe references a `machine_material` with no matching machine or material.
     #[error("recipe `{recipe}` references unknown machine material {material}")]
     UnknownMachineMaterial {
+        /// Offending recipe name key.
         recipe: String,
+        /// Unknown machine `MaterialId`.
         material: MaterialId,
     },
+    /// A recipe definition has an empty name key.
     #[error("recipe at index {index} has an empty name")]
-    EmptyRecipeName { index: usize },
+    EmptyRecipeName {
+        /// Zero-based index of the offending recipe entry.
+        index: usize,
+    },
+    /// A recipe or crop stage specifies zero duration ticks.
     #[error("{registry} entry `{entry}` must have positive duration_ticks")]
     ZeroDuration {
+        /// Registry kind (`recipe` or `crop`).
         registry: &'static str,
+        /// Offending entry name key.
         entry: String,
     },
+    /// A recipe specifies no output slots.
     #[error("recipe `{recipe}` must define at least one output")]
-    EmptyRecipeOutputs { recipe: String },
+    EmptyRecipeOutputs {
+        /// Offending recipe name key.
+        recipe: String,
+    },
+    /// A recipe specifies negative or non-finite energy per tick.
     #[error("recipe `{recipe}` has invalid energy_per_tick {energy}")]
-    InvalidRecipeEnergy { recipe: String, energy: f32 },
+    InvalidRecipeEnergy {
+        /// Offending recipe name key.
+        recipe: String,
+        /// Invalid energy rate.
+        energy: f32,
+    },
+    /// A crop definition has an empty name key.
     #[error("crop at index {index} has an empty name")]
-    EmptyCropName { index: usize },
+    EmptyCropName {
+        /// Zero-based index of the offending crop entry.
+        index: usize,
+    },
+    /// A crop defines zero growth stages.
     #[error("crop `{crop}` must define at least one stage")]
-    EmptyCropStages { crop: String },
+    EmptyCropStages {
+        /// Offending crop name key.
+        crop: String,
+    },
+    /// A crop defines zero harvest yield count.
     #[error("crop `{crop}` must produce a positive yield_count")]
-    ZeroCropYield { crop: String },
+    ZeroCropYield {
+        /// Offending crop name key.
+        crop: String,
+    },
+    /// A crop stage specifies an out-of-range `min_light` outside `[0, 1]`.
     #[error("crop `{crop}` stage {stage} has invalid min_light {min_light}")]
     InvalidCropLight {
+        /// Offending crop name key.
         crop: String,
+        /// Zero-based stage index.
         stage: usize,
+        /// Invalid light value.
         min_light: f32,
     },
+    /// A crop stage defines `min_temperature > max_temperature`.
     #[error(
         "crop `{crop}` stage {stage} has invalid temperature range [{min_temperature}, {max_temperature}]"
     )]
     InvalidCropTemperatureRange {
+        /// Offending crop name key.
         crop: String,
+        /// Zero-based stage index.
         stage: usize,
+        /// Lower temperature bound in Kelvin.
         min_temperature: u16,
+        /// Upper temperature bound in Kelvin.
         max_temperature: u16,
     },
+    /// A crop stage specifies negative or non-finite water/nutrient consumption.
     #[error("crop `{crop}` stage {stage} has invalid {field} {value}")]
     InvalidCropConsumption {
+        /// Offending crop name key.
         crop: String,
+        /// Zero-based stage index.
         stage: usize,
+        /// Field name.
         field: &'static str,
+        /// Invalid consumption value.
         value: f32,
     },
+    /// Two crops share the same localization key.
     #[error("duplicate crop name `{name}`")]
-    DuplicateCropName { name: String },
+    DuplicateCropName {
+        /// Duplicated crop name key.
+        name: String,
+    },
+    /// Two recipes share the same localization key.
     #[error("duplicate recipe name `{name}`")]
-    DuplicateRecipeName { name: String },
+    DuplicateRecipeName {
+        /// Duplicated recipe name key.
+        name: String,
+    },
 }
 
+/// Static definition of a crafting/processing machine loaded from `machines.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MachineDef {
+    /// Localization key / identifier for this machine.
     pub name: GameStr,
+    /// Backing voxel `MaterialId`.
     pub material: MaterialId,
+    /// Maximum input buffer slots.
     pub max_input_slots: u8,
+    /// Maximum output buffer slots.
     pub max_output_slots: u8,
+    /// Base electrical demand in watts (`0.0` for non-electric machines).
     pub base_power_watts: f32,
 }
 
+/// Registry of all configured machine definitions.
 #[derive(Debug, Default, Clone)]
 pub struct MachineRegistry {
     machines: Vec<MachineDef>,
 }
 
+/// Compile-time static machine definition emitted by `cosmos-asset-macros`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticMachineDef {
+    /// Localization key / identifier for this machine.
     pub name: &'static str,
+    /// Backing voxel `MaterialId`.
     pub material: MaterialId,
+    /// Maximum input buffer slots.
     pub max_input_slots: u8,
+    /// Maximum output buffer slots.
     pub max_output_slots: u8,
+    /// Base electrical demand in watts.
     pub base_power_watts: f32,
 }
 
 impl MachineRegistry {
+    /// Builds a [`MachineRegistry`] from compile-time static machine entries.
     #[must_use]
     pub fn from_static_machines(machines: &'static [StaticMachineDef]) -> Self {
         Self::new(
@@ -118,11 +216,22 @@ impl MachineRegistry {
         )
     }
 
+    /// Constructs a validated [`MachineRegistry`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if any machine definition violates [`Self::try_new`] invariants.
     #[must_use]
     pub fn new(machines: Vec<MachineDef>) -> Self {
         Self::try_new(machines).unwrap_or_else(|error| panic!("{error}"))
     }
 
+    /// Fallibly constructs a [`MachineRegistry`], checking names, slot counts, and power bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndustryAssetError`] if any machine name is empty/duplicated, slots are zero, or
+    /// `base_power_watts` is negative/non-finite.
     pub fn try_new(machines: Vec<MachineDef>) -> Result<Self, IndustryAssetError> {
         let mut seen = FxHashSet::default();
         for (index, machine) in machines.iter().enumerate() {
@@ -154,6 +263,15 @@ impl MachineRegistry {
         Ok(Self { machines })
     }
 
+    /// Parses a [`MachineRegistry`] from a TOML string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`toml::de::Error`] if TOML parsing fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any parsed machine violates [`Self::try_new`] invariants.
     pub fn from_toml_str(input: &str) -> Result<Self, toml::de::Error> {
         #[derive(Deserialize)]
         struct MachineTable {
@@ -164,6 +282,11 @@ impl MachineRegistry {
         Ok(Self::new(parsed.machine))
     }
 
+    /// Parses and cross-validates a [`MachineRegistry`] against `materials`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndustryAssetError`] on parse failure, invalid bounds, or unknown material IDs.
     pub fn from_toml_validated(
         input: &str,
         materials: &MaterialRegistry,
@@ -179,6 +302,12 @@ impl MachineRegistry {
         Ok(registry)
     }
 
+    /// Validates all machine material cross-references against `materials`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndustryAssetError::UnknownMaterial`] if any machine references vacuum or an
+    /// undefined `MaterialId`.
     pub fn validate(&self, materials: &MaterialRegistry) -> Result<(), IndustryAssetError> {
         for machine in &self.machines {
             if machine.material == 0 || materials.get(machine.material).is_none() {
@@ -192,13 +321,15 @@ impl MachineRegistry {
         Ok(())
     }
 
+    /// Returns the machine definition at `index`.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<&MachineDef> {
         self.machines.get(index)
     }
 
+    /// Returns the number of registered machines.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.machines.len()
     }
 
@@ -206,10 +337,11 @@ impl MachineRegistry {
     /// loaded, which callers check for rather than meeting it later as a
     /// lookup failure.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.machines.is_empty()
     }
 
+    /// Returns the first machine definition matching `material`.
     #[must_use]
     pub fn get_by_material(&self, material: MaterialId) -> Option<&MachineDef> {
         self.machines
@@ -217,6 +349,7 @@ impl MachineRegistry {
             .find(|machine| machine.material == material)
     }
 
+    /// Returns the machine definition matching localization key `name`.
     #[must_use]
     pub fn get_by_name(&self, name: &str) -> Option<&MachineDef> {
         self.machines
@@ -224,11 +357,17 @@ impl MachineRegistry {
             .find(|machine| machine.name.as_ref() == name)
     }
 
+    /// Iterates over all machine definitions in registration order.
     pub fn iter(&self) -> impl Iterator<Item = &MachineDef> {
         self.machines.iter()
     }
 }
 
+/// Validates recipe names, bounds, machine materials, and slot material cross-references.
+///
+/// # Errors
+///
+/// Returns [`IndustryAssetError`] on any invalid field or missing cross-reference.
 pub fn validate_recipes(
     recipes: &RecipeRegistry,
     materials: &MaterialRegistry,
@@ -283,6 +422,11 @@ pub fn validate_recipes(
     Ok(())
 }
 
+/// Validates crop names, growth stage physical bounds, and material cross-references.
+///
+/// # Errors
+///
+/// Returns [`IndustryAssetError`] on any invalid field or missing cross-reference.
 pub fn validate_crops(
     crops: &CropRegistry,
     materials: &MaterialRegistry,
@@ -307,66 +451,80 @@ pub fn validate_crops(
                 crop: crop.name.clone(),
             });
         }
-        if crop.yield_material == 0 || materials.get(crop.yield_material).is_none() {
-            return Err(IndustryAssetError::UnknownMaterial {
-                registry: "crop",
-                entry: crop.name.clone(),
-                material: crop.yield_material,
-            });
-        }
-        if crop.seed_material == 0 || materials.get(crop.seed_material).is_none() {
-            return Err(IndustryAssetError::UnknownMaterial {
-                registry: "crop",
-                entry: crop.name.clone(),
-                material: crop.seed_material,
-            });
-        }
-        for (stage_index, stage) in crop.stages.iter().enumerate() {
-            if stage.duration_ticks == 0 {
-                return Err(IndustryAssetError::ZeroDuration {
-                    registry: "crop",
-                    entry: crop.name.clone(),
-                });
-            }
-            if stage.model_material == 0 || materials.get(stage.model_material).is_none() {
+        for (material, ok) in [
+            (
+                crop.yield_material,
+                crop.yield_material != 0 && materials.get(crop.yield_material).is_some(),
+            ),
+            (
+                crop.seed_material,
+                crop.seed_material != 0 && materials.get(crop.seed_material).is_some(),
+            ),
+        ] {
+            if !ok {
                 return Err(IndustryAssetError::UnknownMaterial {
                     registry: "crop",
                     entry: crop.name.clone(),
-                    material: stage.model_material,
-                });
-            }
-            if !stage.min_light.is_finite() || !(0.0..=1.0).contains(&stage.min_light) {
-                return Err(IndustryAssetError::InvalidCropLight {
-                    crop: crop.name.clone(),
-                    stage: stage_index,
-                    min_light: stage.min_light,
-                });
-            }
-            if stage.min_temperature > stage.max_temperature {
-                return Err(IndustryAssetError::InvalidCropTemperatureRange {
-                    crop: crop.name.clone(),
-                    stage: stage_index,
-                    min_temperature: stage.min_temperature,
-                    max_temperature: stage.max_temperature,
-                });
-            }
-            if !stage.water_per_tick.is_finite() || stage.water_per_tick < 0.0 {
-                return Err(IndustryAssetError::InvalidCropConsumption {
-                    crop: crop.name.clone(),
-                    stage: stage_index,
-                    field: "water_per_tick",
-                    value: stage.water_per_tick,
-                });
-            }
-            if !stage.nutrient_per_tick.is_finite() || stage.nutrient_per_tick < 0.0 {
-                return Err(IndustryAssetError::InvalidCropConsumption {
-                    crop: crop.name.clone(),
-                    stage: stage_index,
-                    field: "nutrient_per_tick",
-                    value: stage.nutrient_per_tick,
+                    material,
                 });
             }
         }
+        for (stage_index, stage) in crop.stages.iter().enumerate() {
+            validate_crop_stage(crop, stage_index, stage, materials)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_crop_stage(
+    crop: &cosmos_core::crop::CropDef,
+    stage_index: usize,
+    stage: &cosmos_core::crop::CropStageDef,
+    materials: &MaterialRegistry,
+) -> Result<(), IndustryAssetError> {
+    if stage.duration_ticks == 0 {
+        return Err(IndustryAssetError::ZeroDuration {
+            registry: "crop",
+            entry: crop.name.clone(),
+        });
+    }
+    if stage.model_material == 0 || materials.get(stage.model_material).is_none() {
+        return Err(IndustryAssetError::UnknownMaterial {
+            registry: "crop",
+            entry: crop.name.clone(),
+            material: stage.model_material,
+        });
+    }
+    if !stage.min_light.is_finite() || !(0.0..=1.0).contains(&stage.min_light) {
+        return Err(IndustryAssetError::InvalidCropLight {
+            crop: crop.name.clone(),
+            stage: stage_index,
+            min_light: stage.min_light,
+        });
+    }
+    if stage.min_temperature > stage.max_temperature {
+        return Err(IndustryAssetError::InvalidCropTemperatureRange {
+            crop: crop.name.clone(),
+            stage: stage_index,
+            min_temperature: stage.min_temperature,
+            max_temperature: stage.max_temperature,
+        });
+    }
+    if !stage.water_per_tick.is_finite() || stage.water_per_tick < 0.0 {
+        return Err(IndustryAssetError::InvalidCropConsumption {
+            crop: crop.name.clone(),
+            stage: stage_index,
+            field: "water_per_tick",
+            value: stage.water_per_tick,
+        });
+    }
+    if !stage.nutrient_per_tick.is_finite() || stage.nutrient_per_tick < 0.0 {
+        return Err(IndustryAssetError::InvalidCropConsumption {
+            crop: crop.name.clone(),
+            stage: stage_index,
+            field: "nutrient_per_tick",
+            value: stage.nutrient_per_tick,
+        });
     }
     Ok(())
 }

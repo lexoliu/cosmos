@@ -1,3 +1,6 @@
+//! End-to-end integration tests across signals, power brownouts, logistics, machines,
+//! mechanical joints, greenhouse lighting, and offline catch-up.
+
 use glam::DVec3;
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
@@ -5,7 +8,7 @@ use smallvec::smallvec;
 use cosmos_core::coord::{ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::crop::CropRegistry;
 use cosmos_core::direction::Direction;
-use cosmos_core::item::{ItemRegistry, ItemStack};
+use cosmos_core::item::{ItemId, ItemRegistry, ItemStack};
 use cosmos_core::material::{MaterialDef, MaterialRegistry, StaticMaterialEntry};
 use cosmos_core::recipe::{RecipeDef, RecipeRegistry, RecipeSlot};
 use cosmos_core::signal::{ActuatorKind, GateKind, SignalBehavior};
@@ -71,14 +74,14 @@ fn test_materials() -> MaterialRegistry {
     let mut valve = stone.clone();
     valve.signal = SignalBehavior::Actuator(ActuatorKind::Valve);
 
-    let mut piston_act = stone;
+    let mut piston_act = stone.clone();
     piston_act.signal = SignalBehavior::Actuator(ActuatorKind::Piston);
 
     MaterialRegistry::from_static_entries(Box::leak(Box::new([
         StaticMaterialEntry {
             name: "stone",
             id: MAT_STONE,
-            def: dirt.clone(), // stone opacity=1.0
+            def: stone,
         },
         StaticMaterialEntry {
             name: "dirt",
@@ -138,53 +141,34 @@ fn test_materials() -> MaterialRegistry {
     ])))
 }
 
-#[test]
-fn end_to_end_signal_gate_power_logistics_machine_and_greenhouse() {
-    let materials = test_materials();
-    let items = ItemRegistry::from_toml_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../assets/items.toml"
-    )))
-    .expect("parse items.toml");
-    let machines_reg = MachineRegistry::from_toml_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../assets/machines.toml"
-    )))
-    .expect("parse machines.toml");
-    let crops = CropRegistry::from_toml_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../assets/crops.toml"
-    )))
-    .expect("parse crops.toml");
+struct E2eFixture {
+    world: VoxelWorld,
+    signals: SignalNetworkState,
+    power: PowerGridState,
+    logistics: LogisticsNetwork,
+    machine_states: FxHashMap<WorldPos, MachineState>,
+    machine_work: FxHashMap<WorldPos, f32>,
+    machine_mats: FxHashMap<WorldPos, u16>,
+    mechanical: FxHashMap<WorldPos, MechanicalState>,
+    bodies: BodyRegistry,
+    joints: Vec<MechanicalJoint>,
+    agriculture: FxHashMap<ChunkCoord, ChunkAgriData>,
+    crusher_pos: WorldPos,
+    in_chest: WorldPos,
+    out_hopper: WorldPos,
+    out_chest: WorldPos,
+    pump_pos: WorldPos,
+    crop_local: LocalPos,
+}
 
-    // Recipe: material 8 (iron_ore_block in items.toml) -> material 3 (iron_block), 4 ticks, 5W/tick (100W)
-    let ore_item = items.item_for_material(8).expect("iron_ore_block");
-    let iron_item = items.item_for_material(3).expect("iron_block");
-    let recipes = RecipeRegistry::new(vec![RecipeDef {
-        name: "electric_smelt".into(),
-        machine_material: 3,
-        inputs: vec![RecipeSlot {
-            material: 8,
-            count: 1,
-        }],
-        outputs: vec![RecipeSlot {
-            material: 3,
-            count: 1,
-        }],
-        duration_ticks: 4,
-        energy_per_tick: 5.0,
-        min_temperature: None,
-    }]);
-
-    let mut world = VoxelWorld::new();
-    let mut signals = SignalNetworkState::default();
-    let mut power = PowerGridState::default();
-    let mut logistics = LogisticsNetwork::default();
-    let mut machine_states = FxHashMap::default();
-    let mut machine_work = FxHashMap::default();
-    let mut machine_mats = FxHashMap::default();
-
-    // 1. Signal circuit: two sources -> AND gate -> wire -> Valve + Lamp + Piston actuator.
+fn setup_signal_and_mechanical(
+    world: &mut VoxelWorld,
+    signals: &mut SignalNetworkState,
+) -> (
+    FxHashMap<WorldPos, MechanicalState>,
+    BodyRegistry,
+    Vec<MechanicalJoint>,
+) {
     let s1 = WorldPos { x: 0, y: 1, z: 0 };
     let s2 = WorldPos { x: 1, y: 1, z: 1 };
     let gate = WorldPos { x: 1, y: 1, z: 0 };
@@ -222,8 +206,37 @@ fn end_to_end_signal_gate_power_logistics_machine_and_greenhouse() {
         },
     );
 
-    // 2. Power grid across chunk boundary: Fuel generator at (29, 1, 10) -> wires (30..=33, 1, 10) -> Crusher at (34, 1, 10)
-    // Supply = 50W, Demand = 100W -> 0.5 brownout satisfaction!
+    let mechanical = FxHashMap::from_iter([(
+        piston_pos,
+        MechanicalState {
+            kind: MechanicalKind::Piston { max_extension: 3 },
+            signal_input: 0,
+            current_value: 0.0,
+            target_value: 0.0,
+        },
+    )]);
+    let mut bodies = BodyRegistry::new();
+    bodies.insert(VoxelBody::new(1));
+    let joints = vec![MechanicalJoint {
+        block_pos: piston_pos,
+        parent_body_id: None,
+        child_body_id: 1,
+        anchor_offset: DVec3::new(3.0, 0.0, 0.0),
+        child_local_offset: DVec3::ZERO,
+        axis: DVec3::Y,
+        mode: JointCouplingMode::Kinematic,
+    }];
+    (mechanical, bodies, joints)
+}
+
+fn setup_power_and_machines(
+    world: &mut VoxelWorld,
+    power: &mut PowerGridState,
+) -> (
+    FxHashMap<WorldPos, MachineState>,
+    FxHashMap<WorldPos, u16>,
+    WorldPos,
+) {
     let gen_pos = WorldPos { x: 29, y: 1, z: 10 };
     for x in 30..=33 {
         let _ = world.set_voxel(
@@ -251,9 +264,26 @@ fn end_to_end_signal_gate_power_logistics_machine_and_greenhouse() {
             active: true,
         },
     );
+    let machine_states = FxHashMap::from_iter([(
+        crusher_pos,
+        MachineState {
+            recipe: Some(0),
+            progress: 0,
+            input_buffer: smallvec![],
+            output_buffer: smallvec![],
+            powered: true,
+            temperature: 293,
+        },
+    )]);
+    let machine_mats = FxHashMap::from_iter([(crusher_pos, 3)]);
+    (machine_states, machine_mats, crusher_pos)
+}
 
-    // 3. Logistics line feeding crusher and extracting its outputs:
-    // Input chest (34, 3, 10) -> Hopper (34, 2, 10) -> Crusher (34, 1, 10) -> Hopper (34, 0, 10) -> Output chest (34, -1, 10)
+fn setup_logistics_lines(
+    world: &mut VoxelWorld,
+    logistics: &mut LogisticsNetwork,
+    ore_item: u16,
+) -> [WorldPos; 4] {
     let in_chest = WorldPos { x: 34, y: 3, z: 10 };
     let in_hopper = WorldPos { x: 34, y: 2, z: 10 };
     let out_hopper = WorldPos { x: 34, y: 0, z: 10 };
@@ -274,28 +304,19 @@ fn end_to_end_signal_gate_power_logistics_machine_and_greenhouse() {
             powered: true,
         },
     );
-    logistics.nodes.insert(
-        in_hopper,
-        LogisticsState {
-            kind: LogisticsKind::Hopper,
-            items: smallvec![],
-            powered: true,
-        },
-    );
-    logistics
-        .hopper_routes
-        .insert(in_hopper, HopperRouteConfig::default());
-    logistics.nodes.insert(
-        out_hopper,
-        LogisticsState {
-            kind: LogisticsKind::Hopper,
-            items: smallvec![],
-            powered: true,
-        },
-    );
-    logistics
-        .hopper_routes
-        .insert(out_hopper, HopperRouteConfig::default());
+    for hopper_pos in [in_hopper, out_hopper] {
+        logistics.nodes.insert(
+            hopper_pos,
+            LogisticsState {
+                kind: LogisticsKind::Hopper,
+                items: smallvec![],
+                powered: true,
+            },
+        );
+        logistics
+            .hopper_routes
+            .insert(hopper_pos, HopperRouteConfig::default());
+    }
     logistics.nodes.insert(
         out_chest,
         LogisticsState {
@@ -305,7 +326,6 @@ fn end_to_end_signal_gate_power_logistics_machine_and_greenhouse() {
         },
     );
 
-    // Also add Sorter + Pipe/Pump gated by the AND-gate Valve!
     let fluid_src = WorldPos { x: 3, y: 1, z: 5 };
     let pump_pos = WorldPos { x: 4, y: 1, z: 5 };
     let pipe_pos = WorldPos { x: 5, y: 1, z: 5 };
@@ -313,7 +333,7 @@ fn end_to_end_signal_gate_power_logistics_machine_and_greenhouse() {
         fluid_src,
         Voxel {
             material: MAT_WATER,
-            fluid_type: MAT_WATER as u8,
+            fluid_type: u8::try_from(MAT_WATER).expect("water material id fits u8"),
             fluid_level: 200,
             ..Voxel::VACUUM
         },
@@ -342,48 +362,25 @@ fn end_to_end_signal_gate_power_logistics_machine_and_greenhouse() {
         },
     );
 
-    machine_states.insert(
-        crusher_pos,
-        MachineState {
-            recipe: Some(0),
-            progress: 0,
-            input_buffer: smallvec![],
-            output_buffer: smallvec![],
-            powered: true,
-            temperature: 293,
-        },
-    );
-    machine_mats.insert(crusher_pos, 3);
-    assert_eq!(machine_states[&crusher_pos].status(), MachineStatus::Idle);
+    [in_chest, out_hopper, out_chest, pump_pos]
+}
 
-    // 4. Mechanical piston coupled to VoxelBody #1 driven by signal actuator.
-    let mut mechanical = FxHashMap::from_iter([(
-        piston_pos,
-        MechanicalState {
-            kind: MechanicalKind::Piston { max_extension: 3 },
-            signal_input: 0,
-            current_value: 0.0,
-            target_value: 0.0,
-        },
-    )]);
-    let mut bodies = BodyRegistry::new();
-    bodies.insert(VoxelBody::new(1));
-    let joints = vec![MechanicalJoint {
-        block_pos: piston_pos,
-        parent_body_id: None,
-        child_body_id: 1,
-        anchor_offset: DVec3::new(3.0, 0.0, 0.0),
-        child_local_offset: DVec3::ZERO,
-        axis: DVec3::Y,
-        mode: JointCouplingMode::Kinematic,
-    }];
+fn setup_e2e_fixture(ore_item: u16) -> E2eFixture {
+    let mut world = VoxelWorld::new();
+    let mut signals = SignalNetworkState::default();
+    let mut power = PowerGridState::default();
+    let mut logistics = LogisticsNetwork::default();
 
-    // 5. Greenhouse crop under opaque stone roof illuminated by the Signal Lamp at (3, 2, 0)!
+    let (mechanical, bodies, joints) = setup_signal_and_mechanical(&mut world, &mut signals);
+    let (machine_states, machine_mats, crusher_pos) =
+        setup_power_and_machines(&mut world, &mut power);
+    let [in_chest, out_hopper, out_chest, pump_pos] =
+        setup_logistics_lines(&mut world, &mut logistics, ore_item);
+
     let chunk0 = ChunkCoord { x: 0, y: 0, z: 0 };
     let crop_local = LocalPos::new(4, 2, 0);
-    let crop_pos = chunk0.to_world_pos(crop_local);
     let _ = world.set_voxel(
-        crop_pos,
+        chunk0.to_world_pos(crop_local),
         Voxel {
             material: 2,
             temperature: 293,
@@ -397,7 +394,7 @@ fn end_to_end_signal_gate_power_logistics_machine_and_greenhouse() {
             ..Voxel::VACUUM
         },
     );
-    let mut agriculture = FxHashMap::from_iter([(
+    let agriculture = FxHashMap::from_iter([(
         chunk0,
         ChunkAgriData {
             crops: FxHashMap::from_iter([(
@@ -422,108 +419,144 @@ fn end_to_end_signal_gate_power_logistics_machine_and_greenhouse() {
         },
     )]);
 
-    let active_chunks = [
-        ChunkCoord { x: 0, y: 0, z: 0 },
-        ChunkCoord { x: 1, y: 0, z: 0 },
-        ChunkCoord { x: 1, y: -1, z: 0 },
-    ];
-
-    for _ in 0..40 {
-        let sig_stats = step_signals(
-            &mut signals,
-            &world,
-            &active_chunks,
-            &materials,
-            &SignalWorldInputs::default(),
-        );
-        for event in &sig_stats.actuator_events {
-            if let SignalActuatorEvent::Valve {
-                open,
-                flow_fraction,
-                ..
-            } = *event
-            {
-                logistics
-                    .valve_open_fraction
-                    .insert(pump_pos, if open { flow_fraction } else { 0.0 });
-            }
-        }
-        apply_signal_events_to_mechanical(&sig_stats.actuator_events, &mut mechanical);
-        step_mechanical(&mut mechanical, 0.05, MechanicalStepConfig::default());
-        let _ = apply_joint_constraints(&mechanical, &joints, &mut bodies, 0.05);
-
-        let _ = power.step(&world, &active_chunks, &materials, None, 1.0, 0.05);
-        let _ = logistics.step(
-            &mut world,
-            &mut machine_states,
-            LogisticsRegistries {
-                machines: &machines_reg,
-                machine_materials: &machine_mats,
-                items: &items,
-                materials: &materials,
-            },
-            0.05,
-        );
-        step_machines_with_power(
-            &mut machine_states,
-            &mut machine_work,
-            &machine_mats,
-            &power,
-            &machines_reg,
-            &recipes,
-            &items,
-        );
-        let _ = step_agriculture_with_context(
-            &mut world,
-            &mut agriculture,
-            &[chunk0],
-            &crops,
-            &materials,
-            AgricultureContext {
-                planet_center: None,
-                lamp_emissions: Some(&signals.lamp_emissions),
-            },
-            AgricultureConfig::default(),
-        );
+    E2eFixture {
+        world,
+        signals,
+        power,
+        logistics,
+        machine_states,
+        machine_work: FxHashMap::default(),
+        machine_mats,
+        mechanical,
+        bodies,
+        joints,
+        agriculture,
+        crusher_pos,
+        in_chest,
+        out_hopper,
+        out_chest,
+        pump_pos,
+        crop_local,
     }
+}
 
-    // Verify cross-chunk power satisfaction (0.5 brownout) & dynamic wire glow
-    assert!((power.satisfaction_at(crusher_pos) - 0.5).abs() < 1e-4);
-    assert!(power.wire_emission_at(WorldPos { x: 30, y: 1, z: 10 }) > 0.0);
+#[allow(clippy::too_many_arguments)]
+fn step_e2e_tick(
+    fixture: &mut E2eFixture,
+    active_chunks: &[ChunkCoord],
+    chunk0: ChunkCoord,
+    materials: &MaterialRegistry,
+    items: &ItemRegistry,
+    machines_reg: &MachineRegistry,
+    recipes: &RecipeRegistry,
+    crops: &CropRegistry,
+) {
+    let sig_stats = step_signals(
+        &mut fixture.signals,
+        &fixture.world,
+        active_chunks,
+        materials,
+        &SignalWorldInputs::default(),
+    );
+    for event in &sig_stats.actuator_events {
+        if let SignalActuatorEvent::Valve {
+            open,
+            flow_fraction,
+            ..
+        } = *event
+        {
+            fixture
+                .logistics
+                .valve_open_fraction
+                .insert(fixture.pump_pos, if open { flow_fraction } else { 0.0 });
+        }
+    }
+    apply_signal_events_to_mechanical(&sig_stats.actuator_events, &mut fixture.mechanical);
+    step_mechanical(
+        &mut fixture.mechanical,
+        0.05,
+        MechanicalStepConfig::default(),
+    );
+    let _ = apply_joint_constraints(
+        &fixture.mechanical,
+        &fixture.joints,
+        &mut fixture.bodies,
+        0.05,
+    );
+    let _ = fixture
+        .power
+        .step(&fixture.world, active_chunks, materials, None, 1.0, 0.05);
+    let _ = fixture.logistics.step(
+        &mut fixture.world,
+        &mut fixture.machine_states,
+        LogisticsRegistries {
+            machines: machines_reg,
+            machine_materials: &fixture.machine_mats,
+            items,
+            materials,
+        },
+        0.05,
+    );
+    step_machines_with_power(
+        &mut fixture.machine_states,
+        &mut fixture.machine_work,
+        &fixture.machine_mats,
+        &fixture.power,
+        machines_reg,
+        recipes,
+        items,
+    );
+    let _ = step_agriculture_with_context(
+        &mut fixture.world,
+        &mut fixture.agriculture,
+        &[chunk0],
+        crops,
+        materials,
+        AgricultureContext {
+            planet_center: None,
+            lamp_emissions: Some(&fixture.signals.lamp_emissions),
+        },
+        AgricultureConfig::default(),
+    );
+}
 
-    // Verify 4 ore items conserved across hopper -> brownout machine (4 ticks/item @ 0.5x = 8 ticks/item -> 4 items in 32 ticks) -> hopper -> output chest!
-    let produced_iron: u16 = logistics.nodes[&out_chest]
+fn assert_e2e_results(
+    fixture: &mut E2eFixture,
+    chunk0: ChunkCoord,
+    iron_item: ItemId,
+    crops: &CropRegistry,
+    materials: &MaterialRegistry,
+) {
+    assert!((fixture.power.satisfaction_at(fixture.crusher_pos) - 0.5).abs() < 1e-4);
+    assert!(
+        fixture
+            .power
+            .wire_emission_at(WorldPos { x: 30, y: 1, z: 10 })
+            > 0.0
+    );
+
+    let produced_iron = fixture.logistics.nodes[&fixture.out_chest]
         .items
         .iter()
+        .chain(fixture.logistics.nodes[&fixture.out_hopper].items.iter())
+        .chain(
+            fixture.machine_states[&fixture.crusher_pos]
+                .output_buffer
+                .iter(),
+        )
         .filter(|s| s.item == iron_item)
         .map(|s| s.count)
-        .sum::<u16>()
-        + logistics.nodes[&out_hopper]
-            .items
-            .iter()
-            .filter(|s| s.item == iron_item)
-            .map(|s| s.count)
-            .sum::<u16>()
-        + machine_states[&crusher_pos]
-            .output_buffer
-            .iter()
-            .filter(|s| s.item == iron_item)
-            .map(|s| s.count)
-            .sum::<u16>();
+        .sum::<u16>();
     assert_eq!(produced_iron, 4);
-    assert!(logistics.nodes[&in_chest].items.is_empty());
+    assert!(fixture.logistics.nodes[&fixture.in_chest].items.is_empty());
 
-    // Verify mechanical piston extended VoxelBody #1 proportionally to attenuated signal (w1=15 -> w2=14 -> 3.0 * 14/15 = 2.8m)
     let expected_ext = 3.0 * (14.0 / 15.0);
-    assert!((bodies.get(1).expect("piston body").position.y - expected_ext).abs() < 1e-4);
+    assert!((fixture.bodies.get(1).expect("piston body").position.y - expected_ext).abs() < 1e-4);
+    assert!(fixture.agriculture[&chunk0].crops[&fixture.crop_local].harvestable);
 
-    // Verify signal-driven lamp illuminated the stone-roofed greenhouse crop -> harvestable!
-    assert!(agriculture[&chunk0].crops[&crop_local].harvestable);
-
-    // Verify sorter route config and analytical offline catch-up helper remain sound
     let _ = SorterRouteConfig::default();
     let env = FxHashMap::from_iter([(
-        crop_local,
+        fixture.crop_local,
         AgriEnvSummary {
             light: 1.0,
             temperature_k: 293.0,
@@ -531,15 +564,81 @@ fn end_to_end_signal_gate_power_logistics_machine_and_greenhouse() {
         },
     )]);
     let catch_up = catch_up_chunk_agriculture(
-        &mut world,
-        &mut agriculture,
+        &mut fixture.world,
+        &mut fixture.agriculture,
         chunk0,
         100,
-        &crops,
-        &materials,
+        crops,
+        materials,
         Some(&env),
         None,
         AgricultureConfig::default(),
     );
     assert_eq!(catch_up.crops_evaluated, 1);
+}
+
+#[test]
+fn end_to_end_signal_gate_power_logistics_machine_and_greenhouse() {
+    let materials = test_materials();
+    let items = ItemRegistry::from_toml_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/items.toml"
+    )))
+    .expect("parse items.toml");
+    let machines_reg = MachineRegistry::from_toml_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/machines.toml"
+    )))
+    .expect("parse machines.toml");
+    let crops = CropRegistry::from_toml_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/crops.toml"
+    )))
+    .expect("parse crops.toml");
+
+    let ore_item = items.item_for_material(8).expect("iron_ore_block");
+    let iron_item = items.item_for_material(3).expect("iron_block");
+    let recipes = RecipeRegistry::new(vec![RecipeDef {
+        name: "electric_smelt".into(),
+        machine_material: 3,
+        inputs: vec![RecipeSlot {
+            material: 8,
+            count: 1,
+        }],
+        outputs: vec![RecipeSlot {
+            material: 3,
+            count: 1,
+        }],
+        duration_ticks: 4,
+        energy_per_tick: 5.0,
+        min_temperature: None,
+    }]);
+
+    let mut fixture = setup_e2e_fixture(ore_item);
+    assert_eq!(
+        fixture.machine_states[&fixture.crusher_pos].status(),
+        MachineStatus::Idle
+    );
+
+    let chunk0 = ChunkCoord { x: 0, y: 0, z: 0 };
+    let active_chunks = [
+        chunk0,
+        ChunkCoord { x: 1, y: 0, z: 0 },
+        ChunkCoord { x: 1, y: -1, z: 0 },
+    ];
+
+    for _ in 0..40 {
+        step_e2e_tick(
+            &mut fixture,
+            &active_chunks,
+            chunk0,
+            &materials,
+            &items,
+            &machines_reg,
+            &recipes,
+            &crops,
+        );
+    }
+
+    assert_e2e_results(&mut fixture, chunk0, iron_item, &crops, &materials);
 }

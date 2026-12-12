@@ -20,3 +20,6 @@ cosmos-physics = { path = "../physics" }
 
 [dev-dependencies]
 proptest.workspace = true
+
+[lints]
+workspace = true

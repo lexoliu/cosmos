@@ -7,6 +7,7 @@ The root crate is the client application. The repository is a Rust workspace con
 ```
 cosmos/
 ├── AGENTS.md               # repository architectural invariants
+├── CLAUDE.md               # symlink -> AGENTS.md
 ├── Cargo.toml              # workspace root AND client crate [package]
 ├── src/                    # client presentation, prediction & UI shell (src/main.rs)
 ├── core/                   # cosmos-core

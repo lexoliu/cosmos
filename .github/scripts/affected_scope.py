@@ -733,6 +733,8 @@ def compute_affected_scope(
     run_lint = bool(clippy_cmds)
     run_test_crates = bool(crates_nextest_cmds or crates_doctest_cmd or crates_determinism_cmds)
     run_test_client = bool(client_nextest_cmds or client_doctest_cmd or client_determinism_cmds)
+    client_shard_count = 2 if (run_test_client and root_sel.all_targets) else 1
+    client_shards = list(range(1, client_shard_count + 1))
 
     return {
         "full_workspace": full_workspace,
@@ -743,6 +745,8 @@ def compute_affected_scope(
         "run_lint": run_lint,
         "run_test_crates": run_test_crates,
         "run_test_client": run_test_client,
+        "client_shard_count": client_shard_count,
+        "client_shards": client_shards,
         "lint_needs_alsa_udev": run_lint
         and any_transitively_touches(affected_packages, native_audio_input_targets),
         "crates_needs_alsa_udev": run_test_crates
@@ -857,6 +861,8 @@ def _write_github_output(output_path: Path, plan: dict[str, object]) -> None:
     )
     json_keys = (
         "affected_packages",
+        "client_shard_count",
+        "client_shards",
         "clippy_cmds",
         "crates_nextest_cmds",
         "crates_doctest_cmd",

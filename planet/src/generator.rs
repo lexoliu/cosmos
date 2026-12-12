@@ -14,11 +14,17 @@ use fastnoise_lite::{
     NoiseType,
 };
 use rayon::prelude::*;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::planet::{CaveParams, NoiseParams, PlanetDef, SpawnColumn};
-use crate::poi::poi_instances_for_chunk;
-use crate::vegetation::VegetationRegistry;
+use crate::poi::{
+    RuinVoxelKind, anomaly_region_from_instance, generate_bsp_ruin_plan, local_to_world_pos,
+    poi_instances_for_chunk,
+};
+use crate::vegetation::{
+    MAX_TREE_EXTENT_M, TreeAnchor, VegetationRegistry, generate_tree_skeleton,
+    rasterise_tree_in_chunk, tree_may_intersect_chunk,
+};
 use crate::voxel_si::{self, DEEP_SPACE_TEMP_K, MAX_TEMPERATURE_K};
 
 /// Reference atmospheric pressure (1 atm) in pascals for ideal-gas density scaling.
@@ -36,6 +42,12 @@ const SALT_CAVE_MUSHROOM: u64 = 0xF061_B100_0003_0003;
 const SALT_CAVE_STALAGMITE: u64 = 0x57A1_A601_0004_0004;
 const SALT_CAVE_STALACTITE: u64 = 0x57A1_AC02_0005_0005;
 const SALT_CAVE_SPELEOTHEM_LEN: u64 = 0x57A1_1E03_0006_0006;
+const SALT_TREE_JX: u64 = 0x72EE_0001_A531_ACE0;
+const SALT_TREE_JY: u64 = 0x72EE_0002_B00C_F00D;
+const SALT_TREE_JZ: u64 = 0x72EE_0003_C1D0_5EED;
+const SALT_TREE_DENSITY: u64 = 0x72EE_0004_DE45_1710;
+const SALT_TREE_PRIO: u64 = 0x72EE_0005_9102_1733;
+const TREE_POISSON_CELL_M: i64 = 4;
 
 const CARDINAL_OFFSETS: [(i8, i8, i8); 6] = [
     (1, 0, 0),
@@ -167,18 +179,28 @@ pub fn generate_chunk(
             &biome_sampler,
             coord,
         );
-        stamp_surface_vegetation(
-            &mut chunk,
-            planet,
-            biomes,
-            vegetation,
-            &surface_radii,
-            &biome_sampler,
-            coord,
-        );
     }
-    stamp_pois(&mut chunk, planet, biomes, pois, &terrain_noise, coord);
+    stamp_surface_vegetation(
+        &mut chunk,
+        planet,
+        biomes,
+        vegetation,
+        &terrain_noise,
+        &cave_noise,
+        &surface_radii,
+        &biome_sampler,
+        has_surface_or_interior,
+        coord,
+    );
+    stamp_pois(&mut chunk, planet, biomes, pois, coord);
     chunk
+}
+
+/// Evaluate exact terrain surface radius along unit direction `r_hat`.
+#[must_use]
+pub(crate) fn surface_radius_for_unit(planet: &PlanetDef, r_hat: [f64; 3]) -> f64 {
+    let terrain_noise = TerrainNoise::new(planet.seed, planet.noise_params);
+    surface_radius_from_unit(planet, &terrain_noise, r_hat)
 }
 
 /// Compute local ambient `(temperature_k, pressure_pa)` at any world position
@@ -600,38 +622,6 @@ fn core_radius_from_unit(planet: &PlanetDef, terrain_noise: &TerrainNoise, r_hat
     (core_base + f64::from(terrain_noise.core.get_noise_3d(sx, sy, sz)) * core_amp).max(0.0)
 }
 
-fn surface_radius_at(planet: &PlanetDef, terrain_noise: &TerrainNoise, world: WorldPos) -> f64 {
-    let (_, r_hat) = radial_distance_and_unit(planet, world);
-    surface_radius_from_unit(planet, terrain_noise, r_hat)
-}
-
-fn surface_height_at(
-    planet: &PlanetDef,
-    terrain_noise: &TerrainNoise,
-    world_x: i64,
-    world_z: i64,
-) -> Option<i64> {
-    let dx = world_x - planet.center.x;
-    let dz = world_z - planet.center.z;
-    let radial_sq = dx * dx + dz * dz;
-    let max_radius = planet.radius + planet.noise_params.amplitude.ceil() as i64 + 4;
-    if radial_sq > max_radius * max_radius {
-        return None;
-    }
-    let base_y =
-        planet.center.y + ((planet.radius * planet.radius - radial_sq).max(0) as f64).sqrt() as i64;
-    let probe = WorldPos {
-        x: world_x,
-        y: base_y,
-        z: world_z,
-    };
-    let surface_radius = surface_radius_at(planet, terrain_noise, probe);
-    let vertical = (surface_radius * surface_radius - radial_sq as f64)
-        .max(0.0)
-        .sqrt();
-    Some(planet.center.y + vertical as i64)
-}
-
 fn decorate_caves(
     chunk: &mut ChunkData,
     planet: &PlanetDef,
@@ -981,102 +971,475 @@ fn stamp_radial_speleothem(
     }
 }
 
+/// Enumerate all surviving spherical Poisson-disk tree anchors within the
+/// `±1` chunk (`MAX_TREE_EXTENT_M`) halo around `coord`, guaranteeing
+/// `min_spacing` across chunk boundaries and all six planetary hemispheres.
+#[must_use]
+pub fn sample_tree_anchors_for_chunk<'a>(
+    planet: &PlanetDef,
+    biomes: &BiomeRegistry,
+    vegetation: &'a VegetationRegistry,
+    coord: ChunkCoord,
+) -> Vec<TreeAnchor<'a>> {
+    if !planet.has_atmosphere || vegetation.is_empty() {
+        return Vec::new();
+    }
+    let terrain_noise = TerrainNoise::new(planet.seed, planet.noise_params);
+    let cave_noise = build_cave_noise(planet.seed.wrapping_add(17), planet.cave_params);
+    let biome_sampler = BiomeSampler::new(planet);
+    let planet_biomes = PlanetBiomes::new(planet, biomes);
+    sample_tree_anchors_internal(
+        planet,
+        &planet_biomes,
+        vegetation,
+        &terrain_noise,
+        &cave_noise,
+        &biome_sampler,
+        coord,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct CandidateTreeAnchor<'a> {
+    cell: (i64, i64, i64),
+    world_pos: WorldPos,
+    r_hat: [f64; 3],
+    surface_radius: f64,
+    species: &'a VegetationSpeciesDef,
+    priority: u64,
+}
+
+fn chunk_radial_bounds(planet: &PlanetDef, coord: ChunkCoord) -> (f64, f64) {
+    let min_x = i64::from(coord.x) * CHUNK_SIZE_I64 - planet.center.x;
+    let min_y = i64::from(coord.y) * CHUNK_SIZE_I64 - planet.center.y;
+    let min_z = i64::from(coord.z) * CHUNK_SIZE_I64 - planet.center.z;
+    let max_x = min_x + CHUNK_SIZE_I64 - 1;
+    let max_y = min_y + CHUNK_SIZE_I64 - 1;
+    let max_z = min_z + CHUNK_SIZE_I64 - 1;
+
+    let cx = 0_i64.clamp(min_x, max_x) as f64;
+    let cy = 0_i64.clamp(min_y, max_y) as f64;
+    let cz = 0_i64.clamp(min_z, max_z) as f64;
+    let min_d = (cx * cx + cy * cy + cz * cz).sqrt();
+
+    let fx = min_x.abs().max(max_x.abs()) as f64;
+    let fy = min_y.abs().max(max_y.abs()) as f64;
+    let fz = min_z.abs().max(max_z.abs()) as f64;
+    let max_d = (fx * fx + fy * fy + fz * fz).sqrt();
+    (min_d, max_d)
+}
+
+fn sample_tree_anchors_internal<'a>(
+    planet: &PlanetDef,
+    planet_biomes: &PlanetBiomes<'_>,
+    vegetation: &'a VegetationRegistry,
+    terrain_noise: &TerrainNoise,
+    cave_noise: &FastNoiseLite,
+    biome_sampler: &BiomeSampler,
+    coord: ChunkCoord,
+) -> Vec<TreeAnchor<'a>> {
+    if !planet.has_atmosphere || vegetation.is_empty() {
+        return Vec::new();
+    }
+
+    let surface_min = planet.radius as f64 - f64::from(planet.noise_params.amplitude) - 4.0;
+    let surface_max = planet.radius as f64 + f64::from(planet.noise_params.amplitude) + 4.0;
+    let halo_f = f64::from(MAX_TREE_EXTENT_M) + 2.0;
+    let (chunk_min_d, chunk_max_d) = chunk_radial_bounds(planet, coord);
+    if chunk_max_d < surface_min - halo_f || chunk_min_d > surface_max + halo_f {
+        return Vec::new();
+    }
+
+    let halo_m = MAX_TREE_EXTENT_M.ceil() as i64;
+    let conflict_m = i64::from(vegetation.max_min_spacing().max(4));
+    let total_pad = halo_m + conflict_m;
+
+    let rel_min_x = i64::from(coord.x) * CHUNK_SIZE_I64 - planet.center.x - total_pad;
+    let rel_max_x =
+        i64::from(coord.x) * CHUNK_SIZE_I64 + CHUNK_SIZE_I64 - 1 - planet.center.x + total_pad;
+    let rel_min_y = i64::from(coord.y) * CHUNK_SIZE_I64 - planet.center.y - total_pad;
+    let rel_max_y =
+        i64::from(coord.y) * CHUNK_SIZE_I64 + CHUNK_SIZE_I64 - 1 - planet.center.y + total_pad;
+    let rel_min_z = i64::from(coord.z) * CHUNK_SIZE_I64 - planet.center.z - total_pad;
+    let rel_max_z =
+        i64::from(coord.z) * CHUNK_SIZE_I64 + CHUNK_SIZE_I64 - 1 - planet.center.z + total_pad;
+
+    let cell_size = TREE_POISSON_CELL_M;
+    let cell_size_f = cell_size as f64;
+    let half_diag = cell_size_f * 0.866_025_403_8;
+
+    let min_cx = rel_min_x.div_euclid(cell_size);
+    let max_cx = rel_max_x.div_euclid(cell_size);
+    let min_cy = rel_min_y.div_euclid(cell_size);
+    let max_cy = rel_max_y.div_euclid(cell_size);
+    let min_cz = rel_min_z.div_euclid(cell_size);
+    let max_cz = rel_max_z.div_euclid(cell_size);
+
+    let mut candidates: FxHashMap<(i64, i64, i64), CandidateTreeAnchor<'a>> = FxHashMap::default();
+
+    for cz in min_cz..=max_cz {
+        let center_z = (cz as f64 + 0.5) * cell_size_f;
+        for cy in min_cy..=max_cy {
+            let center_y = (cy as f64 + 0.5) * cell_size_f;
+            for cx in min_cx..=max_cx {
+                let center_x = (cx as f64 + 0.5) * cell_size_f;
+                let center_d =
+                    (center_x * center_x + center_y * center_y + center_z * center_z).sqrt();
+                if center_d < surface_min - half_diag - 2.0
+                    || center_d > surface_max + half_diag + 2.0
+                {
+                    continue;
+                }
+
+                // Deterministic jittered point inside 3D cell `(cx, cy, cz)`.
+                let jx = f64::from(terrain_hash(planet.seed ^ SALT_TREE_JX, cx, cy, cz));
+                let jy = f64::from(terrain_hash(planet.seed ^ SALT_TREE_JY, cx, cy, cz));
+                let jz = f64::from(terrain_hash(planet.seed ^ SALT_TREE_JZ, cx, cy, cz));
+                let px = (cx as f64 + jx) * cell_size_f;
+                let py = (cy as f64 + jy) * cell_size_f;
+                let pz = (cz as f64 + jz) * cell_size_f;
+                let pd = (px * px + py * py + pz * pz).sqrt();
+                if pd < 1.0 {
+                    continue;
+                }
+                let raw_r_hat = [px / pd, py / pd, pz / pd];
+                let raw_surf_r = surface_radius_from_unit(planet, terrain_noise, raw_r_hat);
+                if (center_d - raw_surf_r).abs() > half_diag + 3.0 {
+                    continue;
+                }
+                if planet
+                    .sea_level
+                    .is_some_and(|sea_r| raw_surf_r <= sea_r as f64 + 0.5)
+                {
+                    continue;
+                }
+
+                // Snap to exact outermost exterior solid surface voxel along `raw_r_hat`.
+                let Some((world_pos, d_solid, r_hat, surface_radius)) = snap_exterior_surface_voxel(
+                    planet,
+                    terrain_noise,
+                    cave_noise,
+                    raw_r_hat,
+                    raw_surf_r,
+                ) else {
+                    continue;
+                };
+
+                // Enforce unique cell ownership so each surface voxel belongs to at most one cell.
+                let owner_cell = (
+                    (world_pos.x - planet.center.x).div_euclid(cell_size),
+                    (world_pos.y - planet.center.y).div_euclid(cell_size),
+                    (world_pos.z - planet.center.z).div_euclid(cell_size),
+                );
+                if owner_cell != (cx, cy, cz) {
+                    continue;
+                }
+
+                let sample =
+                    biome_sampler.sample_3d(planet, planet_biomes, r_hat, d_solid, surface_radius);
+                if sample.biome.vegetation_density <= 0.0 {
+                    continue;
+                }
+
+                let r = planet.radius as f64;
+                let noise_01 = ((biome_sampler.vegetation_noise.get_noise_3d(
+                    (r_hat[0] * r) as f32,
+                    (r_hat[1] * r) as f32,
+                    (r_hat[2] * r) as f32,
+                ) + 1.0)
+                    * 0.5)
+                    .clamp(0.0, 1.0);
+                let cell_roll = terrain_hash(planet.seed ^ SALT_TREE_DENSITY, cx, cy, cz);
+                let density_roll = cell_roll * 0.7 + noise_01 * 0.3;
+                if density_roll > sample.biome.vegetation_density {
+                    continue;
+                }
+
+                let species = select_species_3d(sample.biome, vegetation, planet.seed, world_pos);
+                let priority = terrain_hash_u64(planet.seed ^ SALT_TREE_PRIO, cx, cy, cz);
+
+                candidates.insert(
+                    owner_cell,
+                    CandidateTreeAnchor {
+                        cell: owner_cell,
+                        world_pos,
+                        r_hat,
+                        surface_radius,
+                        species,
+                        priority,
+                    },
+                );
+            }
+        }
+    }
+
+    // Priority-dominance Poisson-disk conflict elimination: a candidate survives
+    // iff no higher-priority candidate within `max(A.min_spacing, B.min_spacing)`
+    // conflicts with it. Because conflict neighborhoods are symmetric and strictly
+    // bounded by `conflict_m`, every chunk agrees identically on survival across
+    // all chunk boundaries and hemispheres.
+    let search_cells = (conflict_m + cell_size - 1) / cell_size;
+    let mut survivors = Vec::new();
+    for (&cell, candidate) in &candidates {
+        if !tree_may_intersect_chunk(candidate.world_pos, MAX_TREE_EXTENT_M, coord) {
+            continue;
+        }
+        let mut suppressed = false;
+        'conflict: for dz in -search_cells..=search_cells {
+            for dy in -search_cells..=search_cells {
+                for dx in -search_cells..=search_cells {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
+                    let neighbor_cell = (cell.0 + dx, cell.1 + dy, cell.2 + dz);
+                    let Some(other) = candidates.get(&neighbor_cell) else {
+                        continue;
+                    };
+                    if (other.priority, other.cell) <= (candidate.priority, candidate.cell) {
+                        continue;
+                    }
+                    let req =
+                        i64::from(candidate.species.min_spacing.max(other.species.min_spacing));
+                    let ddx = candidate.world_pos.x - other.world_pos.x;
+                    let ddy = candidate.world_pos.y - other.world_pos.y;
+                    let ddz = candidate.world_pos.z - other.world_pos.z;
+                    if ddx * ddx + ddy * ddy + ddz * ddz < req * req {
+                        suppressed = true;
+                        break 'conflict;
+                    }
+                }
+            }
+        }
+        if !suppressed {
+            survivors.push(TreeAnchor {
+                world_pos: candidate.world_pos,
+                r_hat: candidate.r_hat,
+                surface_radius: candidate.surface_radius,
+                species: candidate.species,
+            });
+        }
+    }
+
+    // Sort deterministically by world coordinate so overlapping outer leaf tips
+    // always stamp in the exact same order from every adjacent chunk.
+    survivors.sort_unstable_by_key(|anchor| {
+        (anchor.world_pos.x, anchor.world_pos.y, anchor.world_pos.z)
+    });
+    survivors
+}
+
+fn snap_exterior_surface_voxel(
+    planet: &PlanetDef,
+    terrain_noise: &TerrainNoise,
+    cave_noise: &FastNoiseLite,
+    raw_r_hat: [f64; 3],
+    raw_surf_r: f64,
+) -> Option<(WorldPos, f64, [f64; 3], f64)> {
+    let mut pos = WorldPos {
+        x: planet.center.x + (raw_r_hat[0] * raw_surf_r).round() as i64,
+        y: planet.center.y + (raw_r_hat[1] * raw_surf_r).round() as i64,
+        z: planet.center.z + (raw_r_hat[2] * raw_surf_r).round() as i64,
+    };
+    let up = radial_cardinal_up(raw_r_hat);
+
+    // Adjust along local cardinal radial normal so `pos` is the exact outermost
+    // solid exterior surface voxel (`d <= surf_r`, outward neighbor `d > surf_r`).
+    for _ in 0..3 {
+        let (d, r_hat) = radial_distance_and_unit(planet, pos);
+        let surf_r = surface_radius_from_unit(planet, terrain_noise, r_hat);
+        if d > surf_r {
+            pos = WorldPos {
+                x: pos.x - i64::from(up.0),
+                y: pos.y - i64::from(up.1),
+                z: pos.z - i64::from(up.2),
+            };
+        } else {
+            let above = WorldPos {
+                x: pos.x + i64::from(up.0),
+                y: pos.y + i64::from(up.1),
+                z: pos.z + i64::from(up.2),
+            };
+            let (d_above, r_above) = radial_distance_and_unit(planet, above);
+            let surf_above = surface_radius_from_unit(planet, terrain_noise, r_above);
+            if d_above <= surf_above {
+                pos = above;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let (d, r_hat) = radial_distance_and_unit(planet, pos);
+    let surf_r = surface_radius_from_unit(planet, terrain_noise, r_hat);
+    if d > surf_r || (surf_r - d) > 1.5 {
+        return None;
+    }
+
+    let depth = (surf_r - d).floor() as i64;
+    if should_carve_cave(planet, cave_noise, pos, depth) {
+        return None;
+    }
+
+    let up_final = radial_cardinal_up(r_hat);
+    let above = WorldPos {
+        x: pos.x + i64::from(up_final.0),
+        y: pos.y + i64::from(up_final.1),
+        z: pos.z + i64::from(up_final.2),
+    };
+    let (d_above, r_above) = radial_distance_and_unit(planet, above);
+    let surf_above = surface_radius_from_unit(planet, terrain_noise, r_above);
+    if d_above <= surf_above {
+        return None;
+    }
+    if planet
+        .sea_level
+        .is_some_and(|sea_r| d_above <= sea_r as f64 + 0.5)
+    {
+        return None;
+    }
+
+    Some((pos, d, r_hat, surf_r))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stamp_surface_vegetation(
     chunk: &mut ChunkData,
     planet: &PlanetDef,
     biomes: &BiomeRegistry,
     vegetation: &VegetationRegistry,
+    terrain_noise: &TerrainNoise,
+    cave_noise: &FastNoiseLite,
     surface_radii: &[f64],
     biome_sampler: &BiomeSampler,
+    has_surface_or_interior: bool,
     coord: ChunkCoord,
 ) {
-    if !planet.has_atmosphere {
-        return;
-    }
-
-    // Collect exterior surface voxels first so newly stamped trunks/leaves are
-    // never mistaken for planetary ground during the scan.
-    let mut surface_anchors = Vec::new();
-    for (index, &surface_radius) in surface_radii.iter().enumerate() {
-        let local = LocalPos::from_index(index);
-        if chunk.get(local).material == 0 {
-            continue;
-        }
-        let world = coord.to_world_pos(local);
-        let (distance, r_hat) = radial_distance_and_unit(planet, world);
-        if (distance - surface_radius).abs() > 1.5 {
-            continue;
-        }
-        let up = radial_cardinal_up(r_hat);
-        let Some(above_local) = neighbor_local(local, up.0, up.1, up.2) else {
-            continue;
-        };
-        let above = chunk.get(above_local);
-        if above.material != 0 {
-            continue;
-        }
-        if planet.sea_material != 0
-            && voxel_si::fluid_type(above) == planet.sea_material
-            && above.fluid_level > 0
-        {
-            continue;
-        }
-        surface_anchors.push((local, world, distance, r_hat, surface_radius, above_local));
-    }
-
-    if surface_anchors.is_empty() {
+    if !planet.has_atmosphere || vegetation.is_empty() {
         return;
     }
 
     let planet_biomes = PlanetBiomes::new(planet, biomes);
-    for (surface_local, world, distance, r_hat, surface_radius, above_local) in surface_anchors {
+
+    // 1. Collect exterior surface voxels in `coord` for ground cover before
+    //    stamping trees so newly stamped trunks/leaves are never mistaken for ground.
+    let mut ground_cover_spots = Vec::new();
+    if has_surface_or_interior {
+        for (index, &surface_radius) in surface_radii.iter().enumerate() {
+            let local = LocalPos::from_index(index);
+            if chunk.get(local).material == 0 {
+                continue;
+            }
+            let world = coord.to_world_pos(local);
+            let (distance, r_hat) = radial_distance_and_unit(planet, world);
+            if (distance - surface_radius).abs() > 1.5 {
+                continue;
+            }
+            let up = radial_cardinal_up(r_hat);
+            let Some(above_local) = neighbor_local(local, up.0, up.1, up.2) else {
+                continue;
+            };
+            let above = chunk.get(above_local);
+            if above.material != 0 {
+                continue;
+            }
+            if planet.sea_material != 0
+                && voxel_si::fluid_type(above) == planet.sea_material
+                && above.fluid_level > 0
+            {
+                continue;
+            }
+            ground_cover_spots.push((world, distance, r_hat, surface_radius, above_local));
+        }
+    }
+
+    // 2. Enumerate deterministic spherical Poisson-disk tree anchors across
+    //    `coord` and its 26 neighbouring chunks (`±1` / `MAX_TREE_EXTENT_M` halo),
+    //    evaluate L-system + space-colonization skeletons oriented along `r_hat`,
+    //    and stamp only voxels intersecting `coord` into exterior air.
+    let anchors = sample_tree_anchors_internal(
+        planet,
+        &planet_biomes,
+        vegetation,
+        terrain_noise,
+        cave_noise,
+        biome_sampler,
+        coord,
+    );
+
+    for anchor in anchors {
+        let skeleton = generate_tree_skeleton(anchor.species, planet.seed, anchor.world_pos);
+        if !tree_may_intersect_chunk(anchor.world_pos, skeleton.bounding_radius_m + 1.0, coord) {
+            continue;
+        }
+        let frame = radial_tangent_frame(anchor.r_hat);
+        rasterise_tree_in_chunk(
+            &skeleton,
+            anchor.world_pos,
+            frame,
+            anchor.species.trunk_material,
+            anchor.species.leaf_material,
+            coord,
+            |local, world, material, is_trunk| {
+                // Never stamp tree voxels inside underground caves below the true surface.
+                let (d, _) = radial_distance_and_unit(planet, world);
+                let surf_r = surface_radii[local.to_index()];
+                if d < surf_r - 1.5 {
+                    return;
+                }
+                if is_trunk {
+                    set_trunk_if_exterior_air_or_leaves(
+                        chunk,
+                        planet,
+                        local,
+                        material,
+                        anchor.species.leaf_material,
+                    );
+                } else {
+                    set_material_if_open_air(chunk, planet, local, material);
+                }
+            },
+        );
+    }
+
+    // 3. Probabilistic single-voxel surface ground cover (grass/flowers) on
+    //    unoccupied exterior surface cells.
+    for (world, distance, r_hat, surface_radius, above_local) in ground_cover_spots {
+        if chunk.get(above_local).material != 0 {
+            continue;
+        }
         let sample =
             biome_sampler.sample_3d(planet, &planet_biomes, r_hat, distance, surface_radius);
         if sample.biome.vegetation_density <= 0.0 {
             continue;
         }
-        let r = planet.radius as f64;
-        let vegetation_roll = ((biome_sampler.vegetation_noise.get_noise_3d(
-            (r_hat[0] * r) as f32,
-            (r_hat[1] * r) as f32,
-            (r_hat[2] * r) as f32,
-        ) + 1.0)
-            * 0.5)
-            .clamp(0.0, 1.0);
-        if vegetation_roll > sample.biome.vegetation_density {
-            maybe_stamp_ground_cover(
-                chunk,
-                planet,
-                vegetation,
-                sample.biome,
-                planet.seed,
-                world,
-                above_local,
-            );
-            continue;
-        }
-        let species = select_species_3d(sample.biome, vegetation, planet.seed, world);
-        if !is_species_anchor_3d(species, planet.seed, world) {
-            maybe_stamp_ground_cover(
-                chunk,
-                planet,
-                vegetation,
-                sample.biome,
-                planet.seed,
-                world,
-                above_local,
-            );
-            continue;
-        }
-        stamp_species_radial(
+        maybe_stamp_ground_cover(
             chunk,
             planet,
-            species,
+            vegetation,
+            sample.biome,
             planet.seed,
-            surface_local,
-            r_hat,
             world,
+            above_local,
         );
+    }
+}
+
+fn set_trunk_if_exterior_air_or_leaves(
+    chunk: &mut ChunkData,
+    planet: &PlanetDef,
+    local: LocalPos,
+    trunk_material: u16,
+    leaf_material: u16,
+) {
+    let mut voxel = chunk.get(local);
+    let is_ocean = planet.sea_material != 0
+        && voxel_si::fluid_type(voxel) == planet.sea_material
+        && voxel.fluid_level > 0;
+    if !is_ocean && (voxel.material == 0 || (leaf_material != 0 && voxel.material == leaf_material))
+    {
+        voxel.material = trunk_material;
+        voxel_si::clear_fluid(&mut voxel);
+        chunk.set(local, voxel);
     }
 }
 
@@ -1095,227 +1458,6 @@ fn maybe_stamp_ground_cover(
     }
     let species = select_species_3d(biome, vegetation, seed, world);
     set_material_if_open_air(chunk, planet, above_local, species.leaf_material);
-}
-
-fn stamp_species_radial(
-    chunk: &mut ChunkData,
-    planet: &PlanetDef,
-    species: &VegetationSpeciesDef,
-    seed: u64,
-    surface_local: LocalPos,
-    r_hat: [f64; 3],
-    world: WorldPos,
-) {
-    let mature_stage = species
-        .growth_stages
-        .last()
-        .unwrap_or_else(|| panic!("species {} missing growth stages", species.name));
-    let frame = radial_tangent_frame(r_hat);
-
-    for dy in 1..=i32::from(mature_stage.trunk_height) {
-        if let Some(local) = offset_local_in_frame(surface_local, frame, [0, dy, 0]) {
-            set_material_if_open_air(chunk, planet, local, species.trunk_material);
-        }
-    }
-
-    let base = BranchCursor {
-        x: 0,
-        y: i32::from(mature_stage.trunk_height),
-        z: 0,
-        yaw: 0,
-    };
-    let iterations = species
-        .lsystem
-        .iterations
-        .min(mature_stage.lsystem_iterations);
-    let expanded = expand_lsystem(species, iterations);
-    let branch_points = trace_branches(species, &expanded, base);
-    for point in &branch_points.segments {
-        if let Some(local) = offset_local_in_frame(surface_local, frame, *point) {
-            set_material_if_open_air(chunk, planet, local, species.trunk_material);
-        }
-    }
-    let leaf_radius = i32::from(
-        species
-            .canopy_algorithm
-            .leaf_radius
-            .max(mature_stage.canopy_radius),
-    );
-    for tip in branch_points.tips {
-        stamp_leaf_cluster_radial(
-            chunk,
-            planet,
-            species,
-            seed,
-            surface_local,
-            frame,
-            tip,
-            leaf_radius,
-            world,
-        );
-    }
-}
-
-fn offset_local_in_frame(
-    origin: LocalPos,
-    frame: ([f64; 3], [f64; 3], [f64; 3]),
-    delta: [i32; 3],
-) -> Option<LocalPos> {
-    let (u, up, v) = frame;
-    let dx = f64::from(delta[0]);
-    let dy = f64::from(delta[1]);
-    let dz = f64::from(delta[2]);
-    let x = (f64::from(origin.x) + u[0] * dx + up[0] * dy + v[0] * dz).round() as i32;
-    let y = (f64::from(origin.y) + u[1] * dx + up[1] * dy + v[1] * dz).round() as i32;
-    let z = (f64::from(origin.z) + u[2] * dx + up[2] * dy + v[2] * dz).round() as i32;
-    if !(0..CHUNK_SIZE as i32).contains(&x)
-        || !(0..CHUNK_SIZE as i32).contains(&y)
-        || !(0..CHUNK_SIZE as i32).contains(&z)
-    {
-        return None;
-    }
-    Some(LocalPos::new(x as u8, y as u8, z as u8))
-}
-
-fn expand_lsystem(species: &VegetationSpeciesDef, iterations: u8) -> String {
-    let mut current = species.lsystem.axiom.clone();
-    for _ in 0..iterations {
-        let mut next = String::with_capacity(current.len() * 2);
-        for symbol in current.chars() {
-            if let Some(rule) = species
-                .lsystem
-                .rules
-                .iter()
-                .find(|rule| rule.symbol == symbol)
-            {
-                next.push_str(&rule.expansion);
-            } else {
-                next.push(symbol);
-            }
-        }
-        current = next;
-    }
-    current
-}
-
-#[derive(Debug, Clone, Copy)]
-struct BranchCursor {
-    x: i32,
-    y: i32,
-    z: i32,
-    yaw: i32,
-}
-
-#[derive(Debug, Default)]
-struct BranchGeometry {
-    segments: Vec<[i32; 3]>,
-    tips: Vec<[i32; 3]>,
-}
-
-fn trace_branches(
-    species: &VegetationSpeciesDef,
-    expanded: &str,
-    base: BranchCursor,
-) -> BranchGeometry {
-    let mut geometry = BranchGeometry::default();
-    let mut cursor = base;
-    let mut stack = Vec::new();
-    let segment_length = i32::from(species.lsystem.segment_length.max(1));
-    let turn = ((species.lsystem.branch_angle / 45.0).round() as i32).clamp(1, 3);
-    for symbol in expanded.chars() {
-        match symbol {
-            'F' => {
-                for _ in 0..segment_length {
-                    let (dx, dz) = yaw_vector(cursor.yaw);
-                    cursor.x += dx;
-                    cursor.y += 1;
-                    cursor.z += dz;
-                    geometry.segments.push([cursor.x, cursor.y, cursor.z]);
-                }
-            }
-            '+' => cursor.yaw = (cursor.yaw + turn).rem_euclid(8),
-            '-' => cursor.yaw = (cursor.yaw - turn).rem_euclid(8),
-            '[' => stack.push(cursor),
-            ']' => {
-                geometry.tips.push([cursor.x, cursor.y, cursor.z]);
-                cursor = stack.pop().unwrap_or(base);
-            }
-            _ => {}
-        }
-    }
-    geometry.tips.push([cursor.x, cursor.y, cursor.z]);
-    geometry
-}
-
-fn yaw_vector(yaw: i32) -> (i32, i32) {
-    match yaw.rem_euclid(8) {
-        0 => (1, 0),
-        1 => (1, 1),
-        2 => (0, 1),
-        3 => (-1, 1),
-        4 => (-1, 0),
-        5 => (-1, -1),
-        6 => (0, -1),
-        7 => (1, -1),
-        _ => unreachable!("yaw vector requires 0..8"),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stamp_leaf_cluster_radial(
-    chunk: &mut ChunkData,
-    planet: &PlanetDef,
-    species: &VegetationSpeciesDef,
-    seed: u64,
-    surface_local: LocalPos,
-    frame: ([f64; 3], [f64; 3], [f64; 3]),
-    tip: [i32; 3],
-    leaf_radius: i32,
-    world: WorldPos,
-) {
-    let clump_count = usize::from((species.canopy_algorithm.attraction_points / 32).clamp(1, 4));
-    for clump in 0..clump_count {
-        let offset = if clump == 0 {
-            [0, 0, 0]
-        } else {
-            let clump_seed = seed
-                ^ ((clump as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                ^ ((world.x as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-                ^ ((world.y as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
-            [
-                i32::from(hash_offset(clump_seed, 0, leaf_radius.max(1))),
-                i32::from(hash_offset(clump_seed, 1, (leaf_radius / 2).max(1))),
-                i32::from(hash_offset(clump_seed, 2, leaf_radius.max(1))),
-            ]
-        };
-        for dz in -leaf_radius..=leaf_radius {
-            for dy in -leaf_radius..=leaf_radius {
-                for dx in -leaf_radius..=leaf_radius {
-                    if dx * dx + dy * dy + dz * dz > leaf_radius * leaf_radius {
-                        continue;
-                    }
-                    if let Some(local) = offset_local_in_frame(
-                        surface_local,
-                        frame,
-                        [
-                            tip[0] + dx + offset[0],
-                            tip[1] + dy + offset[1],
-                            tip[2] + dz + offset[2],
-                        ],
-                    ) {
-                        set_material_if_open_air(chunk, planet, local, species.leaf_material);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn hash_offset(seed: u64, axis: i32, radius: i32) -> i8 {
-    let value = terrain_hash(seed, i64::from(axis), i64::from(radius), 0);
-    let span = radius.saturating_mul(2).saturating_add(1);
-    let offset = (value * span as f32).floor() as i32 - radius;
-    i8::try_from(offset).unwrap_or(0)
 }
 
 fn select_species_3d<'a>(
@@ -1339,236 +1481,268 @@ fn select_species_3d<'a>(
         .unwrap_or_else(|| panic!("missing vegetation species {species_name}"))
 }
 
-fn is_species_anchor_3d(species: &VegetationSpeciesDef, seed: u64, world: WorldPos) -> bool {
-    let spacing = i64::from(species.min_spacing.max(1));
-    let cell_x = world.x.div_euclid(spacing);
-    let cell_y = world.y.div_euclid(spacing);
-    let cell_z = world.z.div_euclid(spacing);
-    let cell_seed = seed
-        ^ (cell_x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (cell_y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ (cell_z as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
-    let ox = ((terrain_hash(cell_seed ^ 0xA531_ACE0, cell_x, cell_y, cell_z) * spacing as f32)
-        .floor() as i64)
-        .clamp(0, spacing - 1);
-    let oy = ((terrain_hash(cell_seed ^ 0xB00C_F00D, cell_x, cell_y, cell_z) * spacing as f32)
-        .floor() as i64)
-        .clamp(0, spacing - 1);
-    let oz = ((terrain_hash(cell_seed ^ 0xC1D0_5EED, cell_x, cell_y, cell_z) * spacing as f32)
-        .floor() as i64)
-        .clamp(0, spacing - 1);
-    world.x == cell_x * spacing + ox
-        && world.y == cell_y * spacing + oy
-        && world.z == cell_z * spacing + oz
-}
-
 fn stamp_pois(
     chunk: &mut ChunkData,
     planet: &PlanetDef,
     biomes: &BiomeRegistry,
     pois: &PoiRegistry,
-    terrain_noise: &TerrainNoise,
     coord: ChunkCoord,
 ) {
     for instance in poi_instances_for_chunk(planet, pois, coord) {
         match &instance.def.structure {
-            PoiStructure::Ruin {
-                footprint,
-                height,
-                material,
-                decay,
-            } => stamp_ruin(
-                chunk,
-                planet,
-                terrain_noise,
-                RuinShape {
-                    origin: instance.origin,
-                    footprint: *footprint,
-                    height: *height,
-                    material: *material,
-                    decay: *decay,
-                },
-            ),
+            PoiStructure::Ruin { .. } => {
+                if let Some(plan) = generate_bsp_ruin_plan(planet, &instance) {
+                    stamp_bsp_ruin(chunk, planet, &plan);
+                }
+            }
             PoiStructure::Cave {
                 room_count,
                 corridor_width,
-            } => stamp_cave_shrine(
+            } => stamp_cave_shrine_radial(
                 chunk,
                 planet,
-                terrain_noise,
                 biomes,
-                instance.origin,
+                &instance,
                 *room_count,
                 *corridor_width,
             ),
-            PoiStructure::Wreck {
-                footprint,
-                height,
-                material,
-            } => stamp_wreck(
-                chunk,
-                planet,
-                terrain_noise,
-                instance.origin,
-                *footprint,
-                *height,
-                *material,
-            ),
-            PoiStructure::Anomaly { effect, material } => {
-                stamp_anomaly(
-                    chunk,
-                    planet,
-                    terrain_noise,
-                    instance.origin,
-                    effect,
-                    *material,
-                );
+            PoiStructure::Anomaly { .. } => {
+                if let Some(zone) = anomaly_region_from_instance(&instance) {
+                    stamp_volumetric_anomaly(chunk, planet, &zone);
+                }
+            }
+            PoiStructure::Wreck { .. } => {
+                // Orbital wrecks are instantiated as `VoxelBody` templates in
+                // vacuum orbit (`orbital_wrecks_for_planet`), never stamped as
+                // static blocks inside a planetary atmosphere.
             }
         }
     }
 }
 
-/// What a ruin looks like, so `stamp_ruin` takes a shape rather than eight
-/// positional arguments that are easy to transpose at the call site.
-#[derive(Debug, Clone, Copy)]
-struct RuinShape {
-    origin: WorldPos,
-    /// Extent in x and z, in voxels.
-    footprint: [u8; 2],
-    height: u8,
-    material: u16,
-    /// How much of the structure has crumbled away, in `[0, 1]`.
-    decay: f32,
-}
+fn stamp_bsp_ruin(chunk: &mut ChunkData, planet: &PlanetDef, plan: &crate::poi::BspRuinPlan) {
+    let coord = chunk.coord();
+    let min_x = i64::from(coord.x) * CHUNK_SIZE_I64;
+    let min_y = i64::from(coord.y) * CHUNK_SIZE_I64;
+    let min_z = i64::from(coord.z) * CHUNK_SIZE_I64;
+    let max_x = min_x + CHUNK_SIZE_I64 - 1;
+    let max_y = min_y + CHUNK_SIZE_I64 - 1;
+    let max_z = min_z + CHUNK_SIZE_I64 - 1;
 
-fn stamp_ruin(
-    chunk: &mut ChunkData,
-    planet: &PlanetDef,
-    terrain_noise: &TerrainNoise,
-    shape: RuinShape,
-) {
-    let RuinShape {
-        origin,
-        footprint,
-        height,
-        material,
-        decay,
-    } = shape;
-    let base_y = surface_height_at(planet, terrain_noise, origin.x, origin.z).unwrap_or(origin.y);
-    let half_x = i64::from(footprint[0]) / 2;
-    let half_z = i64::from(footprint[1]) / 2;
-    for z in -half_z..=half_z {
-        for x in -half_x..=half_x {
-            for y in 0..i64::from(height) {
-                let pos = WorldPos {
-                    x: origin.x + x,
-                    y: base_y + y,
-                    z: origin.z + z,
-                };
-                let wall = x.abs() == half_x || z.abs() == half_z || y == i64::from(height) - 1;
-                if !wall {
-                    continue;
+    let bound = plan.bounding_radius_m().ceil() as i64;
+    let bx0 = (plan.origin.x - bound).max(min_x);
+    let bx1 = (plan.origin.x + bound).min(max_x);
+    let by0 = (plan.origin.y - bound).max(min_y);
+    let by1 = (plan.origin.y + bound).min(max_y);
+    let bz0 = (plan.origin.z - bound).max(min_z);
+    let bz1 = (plan.origin.z + bound).min(max_z);
+    if bx0 > bx1 || by0 > by1 || bz0 > bz1 {
+        return;
+    }
+
+    let (u, up, v) = radial_tangent_frame(plan.r_hat);
+
+    for wz in bz0..=bz1 {
+        let dz = (wz - plan.origin.z) as f64;
+        for wy in by0..=by1 {
+            let dy = (wy - plan.origin.y) as f64;
+            for wx in bx0..=bx1 {
+                let dx = (wx - plan.origin.x) as f64;
+                let lx = (dx * u[0] + dy * u[1] + dz * u[2]).round() as i32;
+                let ly = (dx * up[0] + dy * up[1] + dz * up[2]).round() as i32;
+                let lz = (dx * v[0] + dy * v[1] + dz * v[2]).round() as i32;
+
+                let kind = plan.classify_local_voxel(planet.seed, lx, ly, lz);
+                let local =
+                    LocalPos::new((wx - min_x) as u8, (wy - min_y) as u8, (wz - min_z) as u8);
+                match kind {
+                    RuinVoxelKind::Outside => {}
+                    RuinVoxelKind::Foundation(mat) => {
+                        let mut voxel = chunk.get(local);
+                        if voxel.material == 0 {
+                            voxel.material = mat;
+                            voxel_si::clear_fluid(&mut voxel);
+                            chunk.set(local, voxel);
+                        }
+                    }
+                    RuinVoxelKind::Floor(mat)
+                    | RuinVoxelKind::Pillar(mat)
+                    | RuinVoxelKind::Wall(mat)
+                    | RuinVoxelKind::Roof(mat)
+                    | RuinVoxelKind::LootContainer(mat) => {
+                        let mut voxel = chunk.get(local);
+                        voxel.material = mat;
+                        voxel_si::clear_fluid(&mut voxel);
+                        chunk.set(local, voxel);
+                    }
+                    RuinVoxelKind::InteriorAir => {
+                        let current = chunk.get(local);
+                        let world = WorldPos {
+                            x: wx,
+                            y: wy,
+                            z: wz,
+                        };
+                        let (distance, _) = radial_distance_and_unit(planet, world);
+                        let carved = make_open_air_or_vacuum(
+                            planet,
+                            distance,
+                            voxel_si::temperature_kelvin(current),
+                        );
+                        chunk.set(local, carved);
+                    }
                 }
-                if terrain_hash(planet.seed ^ 0xCAFE_BABE, pos.x, pos.y, pos.z) < decay {
-                    continue;
-                }
-                set_world_material(chunk, pos, material);
             }
+        }
+    }
+
+    // Ensure every loot container's exact recorded world coordinate holds its
+    // container block cleanly even under mid-latitude rounding.
+    for container in &plan.loot_containers {
+        if container.chunk == coord {
+            let mut voxel = chunk.get(container.local);
+            voxel.material = container.material;
+            voxel_si::clear_fluid(&mut voxel);
+            chunk.set(container.local, voxel);
         }
     }
 }
 
-fn stamp_cave_shrine(
+fn stamp_cave_shrine_radial(
     chunk: &mut ChunkData,
     planet: &PlanetDef,
-    _terrain_noise: &TerrainNoise,
     biomes: &BiomeRegistry,
-    origin: WorldPos,
+    instance: &crate::poi::PoiInstance<'_>,
     room_count: u8,
     corridor_width: u8,
 ) {
+    let frame = radial_tangent_frame(instance.r_hat);
     let room_radius = i64::from(corridor_width.max(2)) + 2;
+    let step = i32::from(corridor_width.max(2) + 5);
     let planet_biomes = PlanetBiomes::new(planet, biomes);
+
+    let mut centers = Vec::with_capacity(usize::from(room_count));
     for room in 0..room_count {
-        let offset_x = i64::from(room) * i64::from(corridor_width + 4) - i64::from(room_count) * 2;
-        let center = WorldPos {
-            x: origin.x + offset_x,
-            y: origin.y - 24,
-            z: origin.z,
-        };
+        let offset_u = i32::from(room) * step - (i32::from(room_count) * step) / 2;
+        let center = local_to_world_pos(instance.origin, frame, [offset_u, 0, 0]);
+        centers.push(center);
         carve_sphere(chunk, planet, center, room_radius);
-        let sample_biome = planet_biomes.resolve(290.0, 0.6);
+    }
+
+    // Connect consecutive underground chambers with radial-plane corridors.
+    let corridor_r = i64::from((corridor_width / 2).max(1));
+    for pair in centers.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let steps = (a.x - b.x)
+            .abs()
+            .max((a.y - b.y).abs())
+            .max((a.z - b.z).abs())
+            .max(1);
+        for s in 0..=steps {
+            let t = s as f64 / steps as f64;
+            let p = WorldPos {
+                x: a.x + ((b.x - a.x) as f64 * t).round() as i64,
+                y: a.y + ((b.y - a.y) as f64 * t).round() as i64,
+                z: a.z + ((b.z - a.z) as f64 * t).round() as i64,
+            };
+            carve_sphere(chunk, planet, p, corridor_r);
+        }
+    }
+
+    // Place ore altar pedestals at chamber centers.
+    let sample_biome = planet_biomes.resolve(290.0, 0.6);
+    for (idx, center) in centers.into_iter().enumerate() {
         if let Some(local) = world_to_local(chunk.coord(), center) {
             let mut voxel = chunk.get(local);
-            voxel.material =
-                select_ore_material(sample_biome, planet.seed ^ u64::from(room), center);
+            voxel.material = select_ore_material(sample_biome, planet.seed ^ (idx as u64), center);
             voxel_si::clear_fluid(&mut voxel);
             chunk.set(local, voxel);
         }
     }
 }
 
-fn stamp_wreck(
+fn stamp_volumetric_anomaly(
     chunk: &mut ChunkData,
     planet: &PlanetDef,
-    terrain_noise: &TerrainNoise,
-    origin: WorldPos,
-    footprint: [u8; 2],
-    height: u8,
-    material: u16,
+    zone: &crate::poi::AnomalyRegion,
 ) {
-    let base_y = surface_height_at(planet, terrain_noise, origin.x, origin.z).unwrap_or(origin.y)
-        + planet.atmosphere_height / 3;
-    let half_x = i64::from(footprint[0]) / 2;
-    let half_z = i64::from(footprint[1]) / 2;
-    for z in -half_z..=half_z {
-        for x in -half_x..=half_x {
-            for y in 0..i64::from(height) {
-                let pos = WorldPos {
-                    x: origin.x + x,
-                    y: base_y + y,
-                    z: origin.z + z,
-                };
-                let shell =
-                    x.abs() == half_x || z.abs() == half_z || y == 0 || y == i64::from(height) - 1;
-                if shell {
-                    set_world_material(chunk, pos, material);
-                }
-            }
-        }
-    }
-}
+    let coord = chunk.coord();
+    let min_x = i64::from(coord.x) * CHUNK_SIZE_I64;
+    let min_y = i64::from(coord.y) * CHUNK_SIZE_I64;
+    let min_z = i64::from(coord.z) * CHUNK_SIZE_I64;
+    let max_x = min_x + CHUNK_SIZE_I64 - 1;
+    let max_y = min_y + CHUNK_SIZE_I64 - 1;
+    let max_z = min_z + CHUNK_SIZE_I64 - 1;
 
-fn stamp_anomaly(
-    chunk: &mut ChunkData,
-    planet: &PlanetDef,
-    terrain_noise: &TerrainNoise,
-    origin: WorldPos,
-    effect: &AnomalyEffect,
-    material: u16,
-) {
-    let base_y = surface_height_at(planet, terrain_noise, origin.x, origin.z).unwrap_or(origin.y);
-    let (radius, anomaly_temp_k) = match effect {
-        AnomalyEffect::AntiGravity { radius } => (i64::from(*radius), None),
-        AnomalyEffect::Radiation { .. } => (10, Some(420.0_f32)),
-        AnomalyEffect::TemperatureExtreme { temperature } => (12, Some(*temperature)),
-    };
-    for z in -radius..=radius {
-        for x in -radius..=radius {
-            let dist_sq = x * x + z * z;
-            if dist_sq > radius * radius {
-                continue;
-            }
-            let pos = WorldPos {
-                x: origin.x + x,
-                y: base_y,
-                z: origin.z + z,
-            };
-            set_world_material(chunk, pos, material);
-            if let Some(local) = world_to_local(chunk.coord(), pos) {
+    let r_i64 = zone.radius_m.ceil() as i64;
+    let bx0 = (zone.origin.x - r_i64).max(min_x);
+    let bx1 = (zone.origin.x + r_i64).min(max_x);
+    let by0 = (zone.origin.y - r_i64).max(min_y);
+    let by1 = (zone.origin.y + r_i64).min(max_y);
+    let bz0 = (zone.origin.z - r_i64).max(min_z);
+    let bz1 = (zone.origin.z + r_i64).min(max_z);
+    if bx0 > bx1 || by0 > by1 || bz0 > bz1 {
+        return;
+    }
+
+    let r_f64 = f64::from(zone.radius_m);
+    let r_sq = r_f64 * r_f64;
+
+    for wz in bz0..=bz1 {
+        let dz = (wz - zone.origin.z) as f64;
+        for wy in by0..=by1 {
+            let dy = (wy - zone.origin.y) as f64;
+            for wx in bx0..=bx1 {
+                let dx = (wx - zone.origin.x) as f64;
+                let d_sq = dx * dx + dy * dy + dz * dz;
+                if d_sq > r_sq {
+                    continue;
+                }
+                let dist = d_sq.sqrt();
+                let norm = (dist / r_f64.max(1e-3)).clamp(0.0, 1.0) as f32;
+                let falloff = (1.0 - norm * norm).max(0.05);
+                let radial_h = dx * zone.r_hat[0] + dy * zone.r_hat[1] + dz * zone.r_hat[2];
+                let local =
+                    LocalPos::new((wx - min_x) as u8, (wy - min_y) as u8, (wz - min_z) as u8);
                 let mut voxel = chunk.get(local);
-                if let Some(temp_k) = anomaly_temp_k {
-                    voxel_si::set_temperature_kelvin(&mut voxel, temp_k);
+                let hash = terrain_hash(planet.seed ^ 0xA40A_1101, wx, wy, wz);
+
+                match zone.effect {
+                    AnomalyEffect::TemperatureExtreme { temperature } => {
+                        let ambient = voxel_si::temperature_kelvin(voxel);
+                        let target_temp = if norm <= 0.65 {
+                            temperature
+                        } else {
+                            ambient + (temperature - ambient) * falloff
+                        };
+                        voxel_si::set_temperature_kelvin(&mut voxel, target_temp);
+                        if radial_h.abs() <= 2.5 && dist <= r_f64 * 0.55 && hash < 0.14 {
+                            voxel.material = zone.material;
+                            voxel_si::clear_fluid(&mut voxel);
+                        }
+                    }
+                    AnomalyEffect::Radiation { intensity } => {
+                        let ambient = voxel_si::temperature_kelvin(voxel);
+                        let elevated = (ambient + 65.0 * intensity * falloff)
+                            .clamp(DEEP_SPACE_TEMP_K, MAX_TEMPERATURE_K);
+                        voxel_si::set_temperature_kelvin(&mut voxel, elevated);
+                        if radial_h.abs() <= 2.5 && dist <= r_f64 * 0.6 && hash < 0.16 {
+                            voxel.material = zone.material;
+                            voxel_si::clear_fluid(&mut voxel);
+                        }
+                    }
+                    AnomalyEffect::AntiGravity { .. } => {
+                        // Levitating mineral crystal shards suspended in open air along +r_hat.
+                        if voxel.material == 0
+                            && radial_h >= 2.5
+                            && radial_h <= r_f64 * 0.75
+                            && dist <= r_f64 * 0.75
+                            && hash < 0.04
+                        {
+                            voxel.material = zone.material;
+                            voxel_si::clear_fluid(&mut voxel);
+                        }
+                    }
                 }
                 chunk.set(local, voxel);
             }
@@ -1600,17 +1774,6 @@ fn carve_sphere(chunk: &mut ChunkData, planet: &PlanetDef, center: WorldPos, rad
                 }
             }
         }
-    }
-}
-
-fn set_world_material(chunk: &mut ChunkData, pos: WorldPos, material: u16) {
-    if let Some(local) = world_to_local(chunk.coord(), pos) {
-        let mut voxel = chunk.get(local);
-        voxel.material = material;
-        if material != 0 {
-            voxel_si::clear_fluid(&mut voxel);
-        }
-        chunk.set(local, voxel);
     }
 }
 
@@ -1673,7 +1836,7 @@ fn select_ore_material(biome: &BiomeDef, seed: u64, world: WorldPos) -> u16 {
         .material
 }
 
-fn terrain_hash(seed: u64, x: i64, y: i64, z: i64) -> f32 {
+fn terrain_hash_u64(seed: u64, x: i64, y: i64, z: i64) -> u64 {
     let mut hash = seed
         ^ (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
@@ -1682,8 +1845,11 @@ fn terrain_hash(seed: u64, x: i64, y: i64, z: i64) -> f32 {
     hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     hash ^= hash >> 27;
     hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
-    hash ^= hash >> 31;
-    (hash as f64 / u64::MAX as f64) as f32
+    hash ^ (hash >> 31)
+}
+
+fn terrain_hash(seed: u64, x: i64, y: i64, z: i64) -> f32 {
+    (terrain_hash_u64(seed, x, y, z) as f64 / u64::MAX as f64) as f32
 }
 
 /// Resolve a planet's spawn altitude against the terrain it actually
@@ -1896,7 +2062,7 @@ mod tests {
         let poi = generate_poi(
             planet,
             &poi_registry,
-            crate::poi::PoiRegionCoord { x: 0, z: 0 },
+            crate::poi::PoiRegionCoord { x: 0, y: 32, z: 0 },
         );
         assert!(poi.is_none() || poi.is_some());
     }
@@ -2303,6 +2469,10 @@ mod tests {
             .num_threads(4)
             .build()
             .expect("4-thread rayon pool");
+        let pool_8 = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .expect("8-thread rayon pool");
 
         let hashes_1: Vec<blake3::Hash> = pool_1.install(|| {
             generate_chunks_parallel(planet, &biomes, &vegetation, &pois, coords.clone())
@@ -2316,9 +2486,419 @@ mod tests {
                 .map(chunk_blake3)
                 .collect()
         });
+        let hashes_8: Vec<blake3::Hash> = pool_8.install(|| {
+            generate_chunks_parallel(planet, &biomes, &vegetation, &pois, coords.clone())
+                .iter()
+                .map(chunk_blake3)
+                .collect()
+        });
 
         assert_eq!(serial_hashes, hashes_1);
         assert_eq!(serial_hashes, hashes_4);
+        assert_eq!(serial_hashes, hashes_8);
+    }
+
+    #[test]
+    fn spherical_poisson_disk_enforces_min_spacing_across_chunk_seams_and_six_hemispheres() {
+        let registry = planets();
+        let planet = registry.get_by_name("start").expect("start planet");
+        let biomes = biomes();
+        let vegetation = vegetation();
+        let terrain_noise = TerrainNoise::new(planet.seed, planet.noise_params);
+        let sea_r = planet.sea_level.expect("starter sea level") as f64;
+
+        let mut total_hemispheres_with_trees = 0usize;
+
+        for dir in six_cardinal_directions() {
+            let base_pos = world_along(planet, dir, planet.radius as f64);
+            let (base_chunk, _) = base_pos.to_chunk_and_local();
+
+            // Sample a 2x2x2 cluster of adjacent chunks straddling chunk seams.
+            let mut per_chunk_anchors = Vec::new();
+            let mut unique_anchors = std::collections::BTreeMap::new();
+            for dz in 0..=1 {
+                for dy in 0..=1 {
+                    for dx in 0..=1 {
+                        let coord = ChunkCoord {
+                            x: base_chunk.x + dx,
+                            y: base_chunk.y + dy,
+                            z: base_chunk.z + dz,
+                        };
+                        let anchors = super::sample_tree_anchors_for_chunk(
+                            planet,
+                            &biomes,
+                            &vegetation,
+                            coord,
+                        );
+                        for anchor in &anchors {
+                            let key = (anchor.world_pos.x, anchor.world_pos.y, anchor.world_pos.z);
+                            if let Some(prev_species) = unique_anchors.insert(key, *anchor) {
+                                assert_eq!(
+                                    prev_species.species.name, anchor.species.name,
+                                    "adjacent chunks must agree on species for shared anchor {key:?}"
+                                );
+                            }
+                        }
+                        per_chunk_anchors.push((coord, anchors));
+                    }
+                }
+            }
+
+            if !unique_anchors.is_empty() {
+                total_hemispheres_with_trees += 1;
+            }
+
+            // Every surviving anchor must lie on the true exterior planetary surface above sea level.
+            let list: Vec<_> = unique_anchors.values().copied().collect();
+            for anchor in &list {
+                let (d, r_hat) = radial_distance_and_unit(planet, anchor.world_pos);
+                let surf_r = surface_radius_from_unit(planet, &terrain_noise, r_hat);
+                assert!(
+                    d <= surf_r + 1e-6 && (surf_r - d) <= 1.5,
+                    "tree anchor at {:?} is not on exterior surface (d={d:.2}, surf_r={surf_r:.2})",
+                    anchor.world_pos
+                );
+                assert!(
+                    surf_r > sea_r,
+                    "tree anchor at {:?} spawned underwater (surf_r={surf_r:.2}, sea_r={sea_r})",
+                    anchor.world_pos
+                );
+            }
+
+            // Pairwise `min_spacing` check across ALL anchors, including pairs across chunk seams.
+            for i in 0..list.len() {
+                for j in (i + 1)..list.len() {
+                    let a = list[i];
+                    let b = list[j];
+                    let req = i64::from(a.species.min_spacing.max(b.species.min_spacing));
+                    let dx = a.world_pos.x - b.world_pos.x;
+                    let dy = a.world_pos.y - b.world_pos.y;
+                    let dz = a.world_pos.z - b.world_pos.z;
+                    let dist_sq = dx * dx + dy * dy + dz * dz;
+                    assert!(
+                        dist_sq >= req * req,
+                        "min_spacing violation across seam along {dir:?}: {:?} ({}) and {:?} ({}) dist={:.2} < {req}",
+                        a.world_pos,
+                        a.species.name,
+                        b.world_pos,
+                        b.species.name,
+                        (dist_sq as f64).sqrt()
+                    );
+                }
+            }
+
+            // Every anchor inside chunk C must also appear in every adjacent chunk that its halo overlaps.
+            for (coord, anchors) in &per_chunk_anchors {
+                for anchor in anchors {
+                    let (owner_chunk, _) = anchor.world_pos.to_chunk_and_local();
+                    if owner_chunk == *coord {
+                        let back = super::sample_tree_anchors_for_chunk(
+                            planet,
+                            &biomes,
+                            &vegetation,
+                            owner_chunk,
+                        );
+                        assert!(
+                            back.iter().any(|a| a.world_pos == anchor.world_pos),
+                            "owner chunk {owner_chunk:?} must agree on its own anchor {:?}",
+                            anchor.world_pos
+                        );
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            total_hemispheres_with_trees, 6,
+            "trees must spawn across all 6 hemispheres (including negative coordinates)"
+        );
+    }
+
+    #[test]
+    fn overhanging_tree_canopies_stamp_seamlessly_across_chunk_boundaries() {
+        let registry = planets();
+        let planet = registry.get_by_name("start").expect("start planet");
+        let biomes = biomes();
+        let vegetation = vegetation();
+        let pois = pois();
+        let terrain_noise = TerrainNoise::new(planet.seed, planet.noise_params);
+
+        // Find a real tree anchor whose L-system + space-colonization skeleton
+        // crosses into a neighbouring chunk across a 0..32 seam.
+        let mut verified_crossings = 0usize;
+
+        'search: for dir in six_cardinal_directions() {
+            let base_pos = world_along(planet, dir, planet.radius as f64);
+            let (base_chunk, _) = base_pos.to_chunk_and_local();
+            for offset in -1..=1 {
+                let coord = ChunkCoord {
+                    x: base_chunk.x + offset,
+                    y: base_chunk.y,
+                    z: base_chunk.z,
+                };
+                let anchors =
+                    super::sample_tree_anchors_for_chunk(planet, &biomes, &vegetation, coord);
+                for anchor in anchors {
+                    let (owner_chunk, _) = anchor.world_pos.to_chunk_and_local();
+                    let skeleton = crate::vegetation::generate_tree_skeleton(
+                        anchor.species,
+                        planet.seed,
+                        anchor.world_pos,
+                    );
+                    let frame = super::radial_tangent_frame(anchor.r_hat);
+
+                    // Check each of the 26 neighbouring chunks for overhanging voxels of this tree.
+                    for dz in -1..=1 {
+                        for dy in -1..=1 {
+                            for dx in -1..=1 {
+                                if dx == 0 && dy == 0 && dz == 0 {
+                                    continue;
+                                }
+                                let neighbor = ChunkCoord {
+                                    x: owner_chunk.x + dx,
+                                    y: owner_chunk.y + dy,
+                                    z: owner_chunk.z + dz,
+                                };
+                                let mut expected_overhang = Vec::new();
+                                crate::vegetation::rasterise_tree_in_chunk(
+                                    &skeleton,
+                                    anchor.world_pos,
+                                    frame,
+                                    anchor.species.trunk_material,
+                                    anchor.species.leaf_material,
+                                    neighbor,
+                                    |local, world, mat, _| {
+                                        let (d, r_hat) = radial_distance_and_unit(planet, world);
+                                        let surf_r =
+                                            surface_radius_from_unit(planet, &terrain_noise, r_hat);
+                                        if d > surf_r + 1.0 {
+                                            expected_overhang.push((local, mat));
+                                        }
+                                    },
+                                );
+                                if expected_overhang.len() < 4 {
+                                    continue;
+                                }
+
+                                let neighbor_chunk =
+                                    generate_chunk(planet, &biomes, &vegetation, &pois, neighbor);
+                                let mut stamped_in_neighbor = 0usize;
+                                for (local, _mat) in &expected_overhang {
+                                    let v = neighbor_chunk.get(*local);
+                                    if v.material == anchor.species.trunk_material
+                                        || v.material == anchor.species.leaf_material
+                                    {
+                                        stamped_in_neighbor += 1;
+                                    }
+                                }
+                                assert!(
+                                    stamped_in_neighbor >= expected_overhang.len() / 2,
+                                    "tree at {:?} ({owner_chunk:?}) sheared across seam into {neighbor:?}: stamped {stamped_in_neighbor} / {} overhanging voxels",
+                                    anchor.world_pos,
+                                    expected_overhang.len()
+                                );
+                                verified_crossings += 1;
+                                if verified_crossings >= 3 {
+                                    break 'search;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(
+            verified_crossings >= 3,
+            "expected at least 3 verified cross-chunk overhanging tree canopies, got {verified_crossings}"
+        );
+    }
+
+    #[test]
+    fn tree_trunks_orient_along_local_radial_normal_not_hardcoded_plus_y() {
+        let registry = planets();
+        let planet = registry.get_by_name("start").expect("start planet");
+        let biomes = biomes();
+        let vegetation = vegetation();
+        let pois = pois();
+
+        // Check +X and -Y poles where local radial normal diverges 90° and 180° from +Y.
+        for dir in [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0]] {
+            let base_pos = world_along(planet, dir, planet.radius as f64);
+            let (base_chunk, _) = base_pos.to_chunk_and_local();
+            let anchors =
+                super::sample_tree_anchors_for_chunk(planet, &biomes, &vegetation, base_chunk);
+            let anchor = anchors
+                .iter()
+                .find(|a| a.world_pos.to_chunk_and_local().0 == base_chunk)
+                .unwrap_or_else(|| panic!("expected a surface tree anchor near {dir:?}"));
+
+            // Inspect 3 metres outward along local +r_hat from the anchor.
+            let outward_probe = WorldPos {
+                x: anchor.world_pos.x + (anchor.r_hat[0] * 3.0).round() as i64,
+                y: anchor.world_pos.y + (anchor.r_hat[1] * 3.0).round() as i64,
+                z: anchor.world_pos.z + (anchor.r_hat[2] * 3.0).round() as i64,
+            };
+            let (probe_chunk, probe_local) = outward_probe.to_chunk_and_local();
+            let chunk = generate_chunk(planet, &biomes, &vegetation, &pois, probe_chunk);
+            let voxel = chunk.get(probe_local);
+            assert_eq!(
+                voxel.material, anchor.species.trunk_material,
+                "tree trunk at {:?} (r_hat={:?}) must grow outward along +r_hat to {outward_probe:?}, got material {}",
+                anchor.world_pos, anchor.r_hat, voxel.material
+            );
+        }
+    }
+
+    #[test]
+    fn trees_never_spawn_inside_underground_caves() {
+        let registry = planets();
+        let planet = registry.get_by_name("start").expect("start planet");
+        let biomes = biomes();
+        let vegetation = vegetation();
+        let terrain_noise = TerrainNoise::new(planet.seed, planet.noise_params);
+
+        for dir in six_cardinal_directions() {
+            // Sample a deep cave chunk well below surface_radius (depth ~ 70 m).
+            let deep_pos = world_along(planet, dir, planet.radius as f64 - 70.0);
+            let (deep_chunk, _) = deep_pos.to_chunk_and_local();
+            let anchors =
+                super::sample_tree_anchors_for_chunk(planet, &biomes, &vegetation, deep_chunk);
+            for anchor in anchors {
+                let (d, r_hat) = radial_distance_and_unit(planet, anchor.world_pos);
+                let surf_r = surface_radius_from_unit(planet, &terrain_noise, r_hat);
+                assert!(
+                    (surf_r - d) <= 1.5,
+                    "tree anchor at {:?} spawned underground inside cave depth {:.2} m",
+                    anchor.world_pos,
+                    surf_r - d
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bsp_ruin_stamps_radially_with_loot_container_block_and_chunk_metadata() {
+        let registry = planets();
+        let planet = registry.get_by_name("start").expect("start planet");
+        let biomes = biomes();
+        let vegetation = vegetation();
+        let pois = pois();
+        let items = cosmos_core::item::ItemRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/items.toml"
+        )))
+        .expect("parse items.toml");
+
+        // Locate a deterministic surface_ruin region on the starter planet.
+        let r_reg = i32::try_from(planet.radius / crate::poi::POI_REGION_SIZE).expect("r_reg");
+        let mut found_ruin = None;
+        'scan: for rz in -12..=12 {
+            for rx in -12..=12 {
+                for ry in (r_reg - 4)..=(r_reg + 2) {
+                    let region = crate::poi::PoiRegionCoord {
+                        x: rx,
+                        y: ry,
+                        z: rz,
+                    };
+                    if let Some(inst) = generate_poi(planet, &pois, region)
+                        && inst.def.name == "surface_ruin"
+                    {
+                        found_ruin = Some(inst);
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        let instance = found_ruin.expect("expected to locate a surface_ruin on starter planet");
+        let plan = crate::poi::generate_bsp_ruin_plan(planet, &instance).expect("bsp ruin plan");
+        assert!(plan.rooms.len() >= 2);
+        assert!(!plan.loot_containers.is_empty());
+        assert!(!plan.guardian_spawns.is_empty());
+
+        let container = &plan.loot_containers[0];
+        let chunk = generate_chunk(planet, &biomes, &vegetation, &pois, container.chunk);
+        assert_eq!(
+            chunk.get(container.local).material,
+            container.material,
+            "stamped chunk must place loot container block at recorded PoiLootContainer coord"
+        );
+
+        let meta = crate::poi::poi_chunk_metadata(planet, &pois, container.chunk);
+        assert!(
+            meta.loot_containers
+                .iter()
+                .any(|c| c.world_pos == container.world_pos),
+            "poi_chunk_metadata must report the ruin's loot container"
+        );
+        let inv = container.to_inventory(&items);
+        assert!(
+            inv.slots().iter().any(|slot| slot.stack.is_some()),
+            "loot container must populate inventory stacks"
+        );
+    }
+
+    #[test]
+    fn volumetric_temperature_anomaly_modifies_3d_volume_and_wrecks_never_stamp_in_atmosphere() {
+        let registry = planets();
+        let desert = registry.get_by_name("desert").expect("desert planet");
+        let start = registry.get_by_name("start").expect("start planet");
+        let biomes = biomes();
+        let vegetation = vegetation();
+        let pois = pois();
+
+        // 1. Verify a volumetric TemperatureExtreme anomaly modifies temperatures
+        //    across multiple vertical/radial offsets (3D volume, not a 1-voxel disc).
+        let zone = crate::poi::AnomalyRegion {
+            poi_name: "thermal_anomaly".to_owned(),
+            region: crate::poi::PoiRegionCoord { x: 0, y: 33, z: 0 },
+            origin: WorldPos {
+                x: desert.center.x,
+                y: desert.center.y + desert.radius,
+                z: desert.center.z,
+            },
+            r_hat: [0.0, 1.0, 0.0],
+            radius_m: 16.0,
+            effect: cosmos_core::poi::AnomalyEffect::TemperatureExtreme { temperature: 620.0 },
+            material: 8,
+        };
+        let (coord, _) = zone.origin.to_chunk_and_local();
+        let mut chunk = ChunkData::new(coord);
+        for i in 0..CHUNK_VOLUME {
+            chunk.set(
+                LocalPos::from_index(i),
+                voxel_si::make_voxel(0, 1, 128, 300.0, 68_000.0),
+            );
+        }
+        super::stamp_volumetric_anomaly(&mut chunk, desert, &zone);
+        let mut heated_y_levels = FxHashSet::default();
+        for i in 0..CHUNK_VOLUME {
+            let local = LocalPos::from_index(i);
+            let v = chunk.get(local);
+            if voxel_si::temperature_kelvin(v) > 500.0 {
+                heated_y_levels.insert(local.y);
+            }
+        }
+        assert!(
+            heated_y_levels.len() >= 8,
+            "TemperatureExtreme anomaly must heat a 3D volume across many vertical layers, got {} layers",
+            heated_y_levels.len()
+        );
+
+        // 2. Verify orbital wrecks NEVER stamp static solid blocks inside the atmosphere.
+        let atmo_mid_r = start.radius as f64 + (start.atmosphere_height as f64 / 3.0);
+        for dir in six_cardinal_directions() {
+            let pos = world_along(start, dir, atmo_mid_r);
+            let (c, _) = pos.to_chunk_and_local();
+            let chunk = generate_chunk(start, &biomes, &vegetation, &pois, c);
+            for i in 0..CHUNK_VOLUME {
+                assert_eq!(
+                    chunk.get(LocalPos::from_index(i)).material,
+                    0,
+                    "mid-atmosphere chunk {c:?} must not contain static stamped orbital wreck blocks"
+                );
+            }
+        }
     }
 
     proptest! {

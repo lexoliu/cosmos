@@ -1,6 +1,6 @@
 [[poi]]
 name = "surface_ruin"
-structure = { Ruin = { footprint = [14, 10], height = 6, material = 1, decay = 0.28 } }
+structure = { Ruin = { footprint = [16, 12], height = 6, material = 1, decay = 0.28 } }
 loot_table = [
   { item = 1, max_count = 6, probability = 0.7 },
   { item = 3, max_count = 2, probability = 0.35 },
@@ -38,6 +38,24 @@ name = "radiation_anomaly"
 structure = { Anomaly = { effect = { Radiation = { intensity = 0.95 } }, material = 3 } }
 loot_table = [
   { item = 3, max_count = 5, probability = 0.8 },
+]
+creature_spawns = []
+min_spacing = 384
+
+[[poi]]
+name = "anti_gravity_anomaly"
+structure = { Anomaly = { effect = { AntiGravity = { radius = 14 } }, material = 8 } }
+loot_table = [
+  { item = 8, max_count = 4, probability = 0.75 },
+]
+creature_spawns = []
+min_spacing = 384
+
+[[poi]]
+name = "thermal_anomaly"
+structure = { Anomaly = { effect = { TemperatureExtreme = { temperature = 620.0 } }, material = 8 } }
+loot_table = [
+  { item = 8, max_count = 6, probability = 0.7 },
 ]
 creature_spawns = []
 min_spacing = 384

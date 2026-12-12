@@ -75,6 +75,8 @@ class AffectedScopeTests(unittest.TestCase):
                 "CLAUDE.md",
                 ".gitignore",
                 "LICENSE",
+                "LICENSE-APACHE",
+                "LICENSE-MIT",
                 "specs/05-rendering-pipeline.md",
                 "specs/10-testing-quality-and-tooling.md",
                 ".github/workflows/nightly.yml",

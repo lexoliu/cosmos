@@ -62,6 +62,8 @@ IGNORED_EXACT_PATHS: frozenset[str] = frozenset(
         "AGENTS.md",
         "CLAUDE.md",
         "LICENSE",
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
         "release-plz.toml",
     }
 )

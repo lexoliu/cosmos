@@ -277,7 +277,7 @@ ChunkAgriData {
 Registered in `ActiveChunks[SimKind::Agriculture]`. Each tick (or every 4 ticks for CPU savings):
 
 1. Read voxel temperature from `ChunkData`.
-2. Compute light: upward ray cast checking obstruction (simplified: check N voxels above for transparency).
+2. Compute light: cast a short ray along local radial `+r_hat` accumulating optical transmittance `Π (1.0 - MaterialDef.optical.opacity)` (so transparent glass greenhouse roofs transmit sunlight while opaque rock blocks it), plus inverse-square irradiance from nearby emissive voxels (`emission > threshold`).
 3. Read `SoilState.moisture` and `.nutrient`.
 4. If all conditions meet `CropStageDef` requirements → `progress += 1`.
 5. If conditions unmet → accumulate deficit (affects yield, does not immediately kill).
@@ -339,11 +339,11 @@ Scripts are not "free." A processing block must have a **compute chip** installe
 | Concurrency / execution slots | Higher tier = more parallel capacity |
 | Infrastructure cost | Higher tier = more power, cooling, physical space |
 
-Runtime mapping:
+Runtime mapping (strictly deterministic, zero wall-clock timers):
 
-- **Wasm** consumes budget through Wasmtime fuel/epoch interrupts.
-- **Python** consumes budget through interpreter step counters, host-call quotas, and allocation limits.
-- For the same chip tier, Wasm is intentionally more budget-efficient than Python, rewarding advanced deployment without hiding Python from beginners.
+- **Wasm** enforces per-tick compute budget via Wasmtime deterministic fuel and enforces `max_memory_bytes` / `max_table_elements` via `wasmtime::Store::limiter`.
+- **Python** enforces per-tick compute budget via deterministic RustPython VM bytecode instruction-step counters (active during both top-level module initialisation and `tick()`) and a custom bounded heap allocator, with dangerous builtins (`eval`, `exec`, `compile`, unrestricted `__import__`) removed. There are **no** wall-clock watchdog threads and **no** AST-rewriting generators.
+- For the same chip tier, Wasm consumes fewer budget units per operation than Python, rewarding advanced deployment without hiding Python from beginners.
 
 Chip tiers:
 
@@ -356,58 +356,37 @@ Chip tiers:
 
 ### Global compute-budget enforcement
 
-The total budget the server is willing to spend on scripts each tick is the `ServerConfig.script_ceiling_us` value (microseconds per tick, default 5 000 µs = 5 ms out of the 50 ms tick). The sum of all installed chips' budgets can exceed this ceiling — scarcity is the gameplay lever, the ceiling is the safety lever.
+The total script compute budget per tick is `ServerConfig.script_fuel_ceiling_per_tick` (a deterministic fuel/step total rather than a wall-clock microsecond timer, calibrated so full saturation stays within ~5 ms on target hardware). Only **currently running** (`running == true`) processors participate in budget allocation — stopped processors consume zero budget.
 
-When `Σ chip_budget > script_ceiling_us`, the server applies a deterministic priority sort and trims excess:
+When `Σ active_chip_budget > script_fuel_ceiling_per_tick`, the engine applies a deterministic priority sort and trims excess:
 
 1. **Priority class**, highest first:
-   - `LifeSupport`: scripts running on processors flagged as life-support critical (oxygen control, pressurisation, thermal regulation).
-   - `Active`: scripts that produced output or actuator changes within the last 200 ticks.
-   - `Idle`: scripts that have been polling without effect.
-2. **Power and cooling state**: a chip whose host processor is brownout-throttled (power satisfaction < 0.5) or overheating (temperature outside chip's operating band) starts at half its nominal budget.
-3. **Region activity**: scripts in chunks with no players within the despawn radius (spec 04b) drop to 10% budget.
+   - `LifeSupport`: processors flagged as life-support critical (oxygen control, pressurisation, thermal regulation).
+   - `Active`: scripts that produced actuator/signal/display effects within the last 200 ticks.
+   - `Idle`: scripts polling without state-changing output.
+2. **Power and cooling state**: a processor under power brownout (`satisfaction < 0.5`) or outside its chip's thermal operating band starts at 50% of its nominal chip budget.
+3. **Region activity**: processors in chunks with no player within 128 chunks drop to 10% budget.
 
-Trimming proceeds from the bottom of the sorted list until total ≤ ceiling. Trimmed scripts get reduced fuel for the tick but are not stopped — they yield earlier and resume next tick from their continuation point.
+Trimming proceeds from the bottom of the sorted list until `Σ granted <= ceiling`.
 
-The same priority sort also drives a **circuit-breaker**: a script that traps three times in 60 seconds is stopped and surfaces a `ScriptError` to the player, preventing pathological loops from monopolising the script thread pool.
+**Overbudget & circuit-breaker semantics**: scripts use an explicit per-tick callback (`tick()`). If a single `tick()` invocation exhausts its granted fuel/step quota, that tick's invocation terminates cleanly, uncommitted actuator effects from the aborted tick are discarded, persistent state in linear memory / globals / `disk` remains intact for the next tick, and a quota trap is recorded. Any script that traps (quota exhaustion, out-of-memory, panic/exception) **three times within 1 200 ticks (60 s)** trips the circuit-breaker: `running` is set to `false` and a `ScriptError` is broadcast to the owner.
 
-### Script runtime
+### Safe local AOT compilation cache
 
-`cosmos-script` provides:
+Wasmtime `Component::deserialize` executes raw native machine code and is **unsafe on untrusted bytes**. Therefore:
 
-- `ScriptHost` / shared capability surface used by both runtimes.
-- `ScriptRuntime` managing `ProcessorInstance` map (WorldPos → running instance).
-- `ScriptLanguage` enum (`Python`, `Wasm`).
-- `ScriptProgram` enum (`Python`, `Wasm`) separating executable payload from editor text.
-- `ComputeChip` enum with tier definitions.
-- `ScriptQuota` with fuel, memory, and table limits per chip tier.
-- `PythonRuntime` using RustPython for interactive execution and debugging.
-- `WasmRuntime` using Wasmtime component execution with WIT bindings.
-- `ScriptValidator` dispatching validation according to runtime target.
+- `ScriptRecord` in `world.redb`, save `.zip` exports, and network packets **never** carry serialized native code — only validated `ScriptProgram::Wasm { component_bytes }` or `ScriptProgram::Python { source }`.
+- Host-side AOT caching is strictly an ephemeral local cache under `dirs::cache_dir()/cosmos/wasm-aot/`, keyed by `blake3(wasmtime_version || engine_precompile_compatibility_hash || component_bytes)` and populated solely by the local process's own `Engine::precompile_component`.
 
-### AOT compilation cache
+### Execution scheduling and non-blocking I/O
 
-Wasmtime compilation has non-trivial startup cost per component. To eliminate this on server restart for Wasm programs:
-
-- When a script is first validated, the compiled component is serialised and cached in redb alongside the component bytes.
-- `ScriptRecord` carries `compiled_cache: Option<Vec<u8>>`.
-- On server restart: the compiled component cache is deserialised and restored in single-digit milliseconds (vs. full recompilation).
-- Cache is invalidated when wasm bytes change (player re-uploads) or wasmtime version changes (compiler ABI mismatch).
-
-### Execution scheduling
-
-- Each physics tick: all active scripts execute in a **dedicated script thread pool** (not shared with simulation).
-- Per-execution budget is runtime-specific but quota-derived:
-  - Wasm: Wasmtime fuel / epoch interrupt.
-  - Python: interpreter step counts, host-call counts, allocation caps.
-- Budget sourced from chip tier and global ceiling logic above.
-- Overbudget → pause, resume at next tick from the saved continuation.
-
-**Async host calls**: blocking API calls (`radio.recv()`, `sensor.radar()`, `disk.read()`) do not block the script pool. Both runtimes may yield on pending host operations and resume on a later tick. From the script's perspective, `data = radio.recv(ch)` appears synchronous; from the runtime's perspective, the program yields and is rescheduled, freeing the worker for other scripts.
+- Each 20 Hz engine tick dispatches active processors across a **dedicated script worker pool** (separate from simulation `rayon` workers; Python interpreters own per-instance `Send` state without `!Send` cross-thread aliasing).
+- Every script exports `tick()`, called once per engine tick. Cross-tick state lives in Python module globals, Wasm linear memory, or persistent `disk` pages — all of which survive chunk unload and server restart (unlike mid-stack call frames).
+- **Non-blocking host I/O**: `radio.recv(channel)` returns `option<list<u8>>` (`None` in Python) immediately when no packet is queued; `disk.read(addr)` / `disk.write(addr, data)` accesses processor-local paged memory synchronously within the tick's step/fuel quota.
 
 ## Processor WIT world
 
-The Wasm side of the unified API is exposed through a single WIT world named `processor`. The Python side mirrors the same names and semantics through RustPython modules so that a script ported from one runtime to the other behaves identically. Below is the first-cut `processor.wit` (full file lives at `assets/wit/processor.wit`):
+The single source of truth for the script API lives at `assets/wit/processor.wit`. Wasm components target this world directly, and the RustPython host bindings expose the exact same modules, parameter orders, relative `s16` block offsets, and SI units (`rad/s`, `m`, `K`, `Pa`, `W`):
 
 ```wit
 package cosmos:processor@0.1.0;
@@ -416,42 +395,51 @@ interface types {
     record vec3 { x: f32, y: f32, z: f32 }
     record world-pos { x: s64, y: s64, z: s64 }
     record orbit-elements {
-        semi-major-axis: f64,
+        semi-major-axis-m: f64,
         eccentricity: f64,
-        inclination: f64,
-        periapsis: f64,
-        apoapsis: f64,
+        inclination-rad: f64,
+        periapsis-m: f64,
+        apoapsis-m: f64,
+    }
+    record hohmann-plan {
+        burn1-dv: f64,
+        burn2-dv: f64,
+        transfer-time-s: f64,
     }
     record radar-contact { id: u64, pos: vec3, velocity: vec3 }
     record creature-info { id: u64, species: string, pos: vec3, health: f32 }
     enum machine-status { idle, working, blocked, unpowered }
+    enum log-level { trace, debug, info, warn, error }
 }
 
 interface sensor {
     use types.{vec3, world-pos, radar-contact, creature-info};
 
     distance: func() -> f32;
-    gps: func() -> vec3;
+    gps: func() -> world-pos;
     velocity: func() -> vec3;
-    temperature: func() -> f32;
-    voxel: func(dx: s8, dy: s8, dz: s8) -> u16;            // material id at relative offset
+    temperature: func() -> f32;                             // kelvin
+    pressure: func() -> f32;                                // pascal
+    voxel: func(dx: s16, dy: s16, dz: s16) -> u16;          // solid MaterialId at relative offset
     radar: func(range-m: f32) -> list<radar-contact>;
     creatures: func(range-m: f32) -> list<creature-info>;
 }
 
 interface actuator {
-    motor-set-speed: func(rpm: f32);
-    piston-set-target: func(extension-m: f32);
+    motor-set-angular-velocity: func(dx: s16, dy: s16, dz: s16, rad-per-s: f32);
+    piston-set-target: func(dx: s16, dy: s16, dz: s16, extension-m: f32);
+    hinge-set-angle: func(dx: s16, dy: s16, dz: s16, angle-rad: f32);
     thruster-set-power: func(fraction: f32);
     weapon-fire: func();
+    weapon-target-nearest-creature: func(range-m: f32);
     weapon-target-creature: func(creature-id: u64);
-    builder-place: func(material-id: u16);
-    builder-remove: func();
+    builder-place: func(dx: s16, dy: s16, dz: s16, material-id: u16);
+    builder-remove: func(dx: s16, dy: s16, dz: s16);
 }
 
 interface radio {
     send: func(channel: u8, payload: list<u8>);
-    recv: func(channel: u8) -> option<list<u8>>;           // yields when no data
+    recv: func(channel: u8) -> option<list<u8>>;            // non-blocking: none when queue is empty
 }
 
 interface disk {
@@ -460,11 +448,10 @@ interface disk {
 }
 
 interface system {
+    use types.{log-level};
     tick: func() -> u64;
     self-id: func() -> u64;
-    yield-tick: func();
     log: func(level: log-level, message: string);
-    enum log-level { trace, debug, info, warn, error }
 }
 
 interface display {
@@ -474,50 +461,50 @@ interface display {
 }
 
 interface agri {
-    soil-moisture: func(dx: s8, dy: s8, dz: s8) -> f32;
-    soil-nutrient: func(dx: s8, dy: s8, dz: s8) -> f32;
-    crop-stage: func(dx: s8, dy: s8, dz: s8) -> u8;
-    crop-harvestable: func(dx: s8, dy: s8, dz: s8) -> bool;
-    harvest: func(dx: s8, dy: s8, dz: s8);
-    plant: func(dx: s8, dy: s8, dz: s8, seed-id: u16);
-    fertilize: func(dx: s8, dy: s8, dz: s8);
+    soil-moisture: func(dx: s16, dy: s16, dz: s16) -> f32;
+    soil-nutrient: func(dx: s16, dy: s16, dz: s16) -> f32;
+    crop-stage: func(dx: s16, dy: s16, dz: s16) -> u8;
+    crop-harvestable: func(dx: s16, dy: s16, dz: s16) -> bool;
+    harvest: func(dx: s16, dy: s16, dz: s16);
+    plant: func(dx: s16, dy: s16, dz: s16, seed-id: u16);
+    fertilize: func(dx: s16, dy: s16, dz: s16);
 }
 
 interface signal-io {
-    read: func(dx: s8, dy: s8, dz: s8, channel: u8) -> u8;
-    write: func(dx: s8, dy: s8, dz: s8, channel: u8, value: u8);
+    read: func(dx: s16, dy: s16, dz: s16, channel: u8) -> u8;
+    write: func(dx: s16, dy: s16, dz: s16, channel: u8, value: u8);
 }
 
 interface logistics-io {
-    container-list: func(dx: s8, dy: s8, dz: s8) -> list<tuple<u16, u16>>;
-    container-insert: func(dx: s8, dy: s8, dz: s8, material-id: u16, count: u16) -> u16;
-    container-extract: func(dx: s8, dy: s8, dz: s8, material-id: u16, count: u16) -> u16;
-    belt-speed: func(dx: s8, dy: s8, dz: s8) -> f32;
-    sorter-set-filter: func(dx: s8, dy: s8, dz: s8, material-id: u16);
+    container-list: func(dx: s16, dy: s16, dz: s16) -> list<tuple<u16, u16>>;
+    container-insert: func(dx: s16, dy: s16, dz: s16, material-id: u16, count: u16) -> u16;
+    container-extract: func(dx: s16, dy: s16, dz: s16, material-id: u16, count: u16) -> u16;
+    belt-speed: func(dx: s16, dy: s16, dz: s16) -> f32;
+    sorter-set-filter: func(dx: s16, dy: s16, dz: s16, material-id: u16);
 }
 
 interface machine-io {
     use types.{machine-status};
-    status: func(dx: s8, dy: s8, dz: s8) -> machine-status;
-    progress: func(dx: s8, dy: s8, dz: s8) -> f32;          // 0..1
-    set-recipe: func(dx: s8, dy: s8, dz: s8, recipe-name: string);
+    status: func(dx: s16, dy: s16, dz: s16) -> machine-status;
+    progress: func(dx: s16, dy: s16, dz: s16) -> f32;      // 0..1
+    set-recipe: func(dx: s16, dy: s16, dz: s16, recipe-name: string);
 }
 
 interface power-io {
-    supply: func(dx: s8, dy: s8, dz: s8) -> f32;
-    demand: func(dx: s8, dy: s8, dz: s8) -> f32;
-    satisfaction: func(dx: s8, dy: s8, dz: s8) -> f32;
+    supply: func(dx: s16, dy: s16, dz: s16) -> f32;         // watts
+    demand: func(dx: s16, dy: s16, dz: s16) -> f32;         // watts
+    satisfaction: func(dx: s16, dy: s16, dz: s16) -> f32;   // 0..1
 }
 
 interface orbit {
-    use types.{orbit-elements};
+    use types.{orbit-elements, hohmann-plan};
     current: func() -> orbit-elements;
-    hohmann: func(target-altitude-m: f64) -> tuple<f64, f64, f64>;   // (dv1, dv2, transfer-time)
+    hohmann: func(target-altitude-m: f64) -> hohmann-plan;
     circularize: func() -> f64;
 }
 
 interface random {
-    /// Deterministic, seeded by (script-instance-id, tick). Same input ⇒ same sequence.
+    /// Deterministic Pcg64 seeded by (world_seed, processor_pos, tick).
     next-u64: func() -> u64;
     next-f32: func() -> f32;
 }
@@ -537,59 +524,36 @@ world processor {
     import orbit;
     import random;
 
-    /// The processor's only export — invoked by the script runtime once per tick batch.
-    export run: func();
+    /// Invoked once per 20 Hz engine tick on active processors.
+    export tick: func();
 }
 ```
 
-The WIT file is the **single source of truth** for the script API. Wasm guests import it directly; the RustPython runtime reads the same WIT file at startup and generates Python module stubs that delegate to the same host implementation. Adding a capability is therefore a one-place edit in `processor.wit` plus a host-side implementation, never two parallel definitions.
+### Python 1:1 module surface
 
-### Python surface
-
-The Python wrappers mirror the WIT names with idiomatic snake-case:
+Python modules mirror the WIT interfaces 1:1 with snake_case identifiers (`sensor`, `actuator`, `radio`, `disk`, `system`, `display`, `agri`, `signal_io`, `logistics_io`, `machine_io`, `power_io`, `orbit`, `random`) and define `def tick():`:
 
 ```python
-# Sensors
-sensor.distance()
-sensor.gps()
-sensor.velocity()
-sensor.temperature()
-sensor.voxel(dx, dy, dz)
-sensor.radar(range_m=100)
-sensor.creatures(range_m=50)
+import actuator
+import orbit
+import radio
+import sensor
+import system
 
-# Actuators
-motor.set_speed(rpm)
-piston.set_target(extension_m)
-thruster.set_power(fraction)
-weapon.fire()
-weapon.target_creature(creature_id)
-builder.place(material_id)
-builder.remove()
+TARGET_ALTITUDE_M = 100_000.0
 
-# Communication
-radio.send(channel, payload)
-data = radio.recv(channel)              # yields current tick if no data ready
+def tick():
+    msg = radio.recv(0)                     # returns bytes or None immediately
+    if msg is not None:
+        system.log("info", f"cmd len={len(msg)}")
 
-# Storage
-disk.read(addr)
-disk.write(addr, data)
-
-# System
-system.tick()
-system.self_id()
-system.yield_tick()
-system.log("info", "hello")
-
-# Agriculture / Signal / Logistics / Machine / Power as in WIT
-# Orbital mechanics
-orbit.current()
-orbit.hohmann(target_altitude_m)
-orbit.circularize()
-
-# Deterministic RNG
-random.next_u64()
-random.next_f32()
+    elements = orbit.current()
+    if elements.apoapsis_m < TARGET_ALTITUDE_M:
+        actuator.thruster_set_power(1.0)
+    elif elements.periapsis_m < TARGET_ALTITUDE_M:
+        actuator.thruster_set_power(0.3)
+    else:
+        actuator.thruster_set_power(0.0)
 ```
 
 A reference autopilot using these calls lives at `assets/scripts/examples/autopilot.py` and is loaded into the script editor as a starter template (referenced from spec 02).

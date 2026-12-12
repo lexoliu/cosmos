@@ -2,12 +2,12 @@
 
 ## Rendering philosophy
 
-The project is built around a compute-first rendering stack. There are no vertex/fragment shaders, no meshes, and no draw calls. Every pixel is produced by compute shader dispatches.
+Cosmos uses a compute-driven 3D rendering stack: every 3D world, ray-tracing, lighting, volumetric, screen-tile-binned particle, and post-processing pass executes in `wgpu` compute shaders with zero scene meshes or scene vertex/fragment shaders. Raster `RenderPass` draw calls exist solely in the final `egui-wgpu` UI overlay pass composited onto the swapchain after upscaling.
 
-Two output modes share the same scene description and shading code:
+Two output modes share the same scene representation, material palette, S64 traversal, and BRDF code:
 
-- **Real-time mode** (default): the full pipeline below — temporal upscaling, ReSTIR direct + indirect illumination, denoising, dynamic resolution scaling. Targets 60 fps at the player's chosen internal resolution.
-- **Path-traced reference mode**: the same scene rendered without temporal accumulation, without upscaling, without denoising — pure offline path tracing with multiple importance sampling and next event estimation. Used for golden-image comparisons in CI (see spec 10) and for in-game screenshots that need to be defensible. The real-time output is judged against this reference; visible deviation is a bug.
+- **Real-time mode** (default): the full compute pipeline below — ReSTIR direct + indirect illumination, temporal-spatial denoising, dynamic resolution scaling (DRS), and temporal upscaling (`ComputeTAAU` or platform-native upscalers). Targets 60 fps within a fixed pre-allocated render-target pool.
+- **Path-traced reference mode**: the same scene rendered without temporal accumulation, without upscaling, and without denoising — unbiased multi-bounce path tracing with multiple importance sampling (BSDF + Next Event Estimation). Exposes both pre-tonemap linear HDR radiance (ground truth for CI lighting/reflection/volumetric/atmosphere regression tests; see spec 10) and AgX-tonemapped PNG screenshots.
 
 All HDR colour intermediates use `rgba16float`. G-buffer attachments use higher-precision integer/float formats specified per attachment below.
 
@@ -23,23 +23,24 @@ A flat array (32³ = 32 768 × u16) costs 64 KB per chunk. Most chunks are unifo
 
 Traditional SVOs have only 8 children per node, requiring 5 levels to cover 32³. Each level requires an indirect memory access.
 
-### S64 design
+### Hybrid `32³` S64 design (`2³ → 4³ → 4³`)
 
-Based on 2024 research by dubiousconst282:
+Because a chunk has edge length `32 = 2 × 4 × 4` (`32³ = 32 768` voxels, whereas three uniform 64-ary `4×4×4` levels would span `64³`), Cosmos uses a 3-level hybrid sparse hierarchy tailored to `32³`:
 
-- Each node has 64 children (4×4×4), covering 32³ in only 3 levels.
-- A `u64` bitmask marks non-empty children; population count computes offsets.
-- Memory: ≈ 0.19 bytes/voxel (uniform regions have near-zero overhead).
-- GPU ray march skips entire 4×4×4 empty blocks, 2-3× faster than per-voxel DDA.
+- **Level 0 (root, `2×2×2` = 8 children of `16³` voxels)**: 8-bit `root_mask` + dominant `MaterialId` summary for the chunk.
+- **Level 1 (branch, `4×4×4` = 64 children of `4³` voxels per `16³` octant; 512 sub-blocks per chunk)**: `u64` child occupancy bitmask + population-count rank offset + per-branch dominant `MaterialId` table for L1 LOD shading.
+- **Level 2 (leaf, `4×4×4` = 64 voxels)**: either a single uniform-leaf descriptor (`UNIFORM_LEAF_FLAG | MaterialId`) when all 64 voxels match, or 16 `u64` words packing 64 `u16` `MaterialId`s.
+- **Memory**: ≈ `0.19–0.5 B/voxel` (`~6–16 KB` per non-trivial terrain chunk; uniform chunks collapse to a handful of words).
+- **Traversal**: GPU ray march skips empty `32³` chunks, empty `16³` octants, and empty `4³` blocks in a single DDA jump.
 
 ### CPU/GPU split
 
-- **CPU side**: flat array (`Box<[MaterialId; CHUNK_VOLUME]>`) for easy modification. Dirty chunks trigger S64 rebuild.
-- **GPU side**: S64 structure for efficient ray marching. Uploaded as compressed tree data.
+- **CPU side**: dense `Box<[MaterialId; CHUNK_VOLUME]>` (64 KB) for `O(1)` simulation reads/writes.
+- **GPU side**: compressed S64 word slices uploaded into a persistent GPU storage arena plus a GPU hash/index table mapping `ChunkCoord → payload_offset` and a dynamic `VoxelBody` OBB/S64 instance table.
 
-S64 rebuild is parallelised: dirty chunks are processed via `rayon::par_iter` (each rebuild is a pure function `&ChunkData → S64`, inherently dependency-free).
+S64 rebuilds run in parallel across `rayon::par_iter`.
 
-**Fine-grained dirty tracking**: dirty state is tracked at L1 granularity (64 sub-nodes of 4×4×4 voxels each) via a `u64` bitmask per chunk. A single-voxel edit sets only the corresponding L1 bit; the S64 rebuild traverses only the flagged L1 subtree branches instead of the full 32 768-voxel array. Point edits (the most common case — player placing/breaking a block) cost up to 1/64th of a full rebuild. Bulk edits (explosions, generation) set all bits and rebuild the entire tree as before.
+**Fine-grained 512-bit L1 dirty tracking**: each chunk tracks a `[u64; 8]` (512-bit) dirty mask — one bit for each of the `8 × 64 = 512` `4×4×4` L2 leaves in the `32³` chunk. A single-voxel edit sets one bit in `[u64; 8]`; the incremental S64 builder re-encodes only the touched `4×4×4` leaf (1/512th of the chunk array) and splices the updated slice into the ring upload buffer. Bulk edits (generation, large explosions) set `[u64::MAX; 8]` for a full chunk build.
 
 The codebase implements S64 in `render/src/s64/mod.rs` with `S64` (containing `data: Box<[u64]>`) and `S64Builder`.
 
@@ -78,14 +79,14 @@ The S64 tree is inherently a multi-level LOD structure. The rendering system exp
 
 ### Distance bands
 
-| Distance | Chunk count (approx.) | S64 level | Per-chunk memory | Total memory | Visual |
+| Distance | Chunk count (approx.) | S64 level | Per-chunk GPU S64 | Total GPU memory | Visual |
 |---|---|---|---|---|---|
-| 0-8 chunks (≤ 256 m) | ~2 200 | L2 (full leaf) | 64 KB | 140 MB | Full voxel precision, per-voxel ray march |
-| 8-32 chunks (≤ 1 km) | ~30 000 | L1 | ~2 KB | 60 MB | 4× resolution reduction; ray steps jump 4 voxels. Indistinguishable at distance. |
-| 32-128 chunks (≤ 4 km) | ~200 000 | L0 | ~64 B | 12 MB | Entire chunk as 64-bit bitmask. Ray steps jump 32 voxels. Mountain silhouettes correct, details blurred. |
-| 128+ chunks | — | Impostor/sphere | 0 | a few MB | No voxel data loaded. Planets rendered as spheres with atmosphere shader. |
+| 0-8 chunks (≤ 256 m) | ~2 200 | L2 (full leaf) | ~8–16 KB (avg sparse/surface) | ~30 MB (140 MB CPU flat pool) | Full 1 m voxel precision + dynamic `VoxelBody` instances |
+| 8-32 chunks (≤ 1 km) | ~30 000 | L1 (`4³` summary + dominant `MaterialId`) | ~2.5 KB | ~75 MB | 4 m macro-voxels shaded with real material optical properties |
+| 32-128 chunks (≤ 4 km) | ~200 000 | L0 (`16³`/chunk mask + dominant `MaterialId`) | ~96 B | ~20 MB | 16–32 m mountain/biome silhouettes shaded with real surface albedo under aerial perspective |
+| 128+ chunks | — | Analytic sphere impostor | 0 | a few MB | Distant planets and moons rendered as spheres with phase lighting and Bruneton atmosphere rim |
 
-**Total**: about **220 MB** of voxel data provides 4 km all-directional view distance with continuous terrain from feet to horizon to sky.
+**Total**: well under **220 MB** of GPU voxel residency provides a 4 km all-directional shaded horizon with continuous terrain from feet to orbit.
 
 ### Why this works visually
 
@@ -105,36 +106,35 @@ When a player approaches, chunks upgrade L0 → L1 → L2. Instantaneous switchi
 
 L1 and L0 data is tiny — 128-chunk view distance adds only ~70 MB of distant data. The real mobile constraint is GPU ray march step count, but distant L0/L1 rays take huge steps (32 voxels per step at L0), making far-field ray march cost negligible — most rays traverse the entire distant range in tens of steps.
 
-### View distance frustum culling
+### Spherical neighbourhood residency vs frustum scheduling
 
-Regardless of LOD level, chunks outside the camera frustum are skipped entirely. Frustum culling checks chunk AABBs against the 6 frustum planes.
-
-**CPU-side culling drives selective GPU upload**: after the frustum test, only chunks in the visible set have their S64 data uploaded (or kept resident) in the GPU storage buffer. The bindless index table is rebuilt per-frame to reference only visible chunks. This bounds GPU storage buffer size to the visible working set rather than the full loaded world, and reduces ray march index-table search space proportionally.
+Ray-traced shadows, reflections, and ReSTIR GI bounce rays routinely strike geometry outside the primary camera frustum (behind-camera sun blockers, rear emissive walls, off-screen reflectors). **GPU chunk residency is therefore spherical around the camera across the L2/L1/L0 LOD bands — never evicted by camera frustum planes.** This keeps off-frustum shadow casters and bounce surfaces intact without lighting pop-in on camera rotation, and preserves the dirty-only ring-buffer upload contract. Camera frustum planes are used strictly to prioritise initial chunk streaming order and cull screen-space particle tiles.
 
 ## Rendering pipeline (real-time mode)
 
-The full compute pipeline processes frames in the following order:
+The compute pipeline executes passes in strict dependency order within pre-allocated max-resolution render targets:
 
 ```
-Ray March (primary rays)
-    → G-buffer (position/depth, normal/material, motion vectors)
-        → Shade (direct lighting via ReSTIR DI, Cook-Torrance GGX BRDF)
-            → Shadow rays (visibility for ReSTIR samples; STBN-jittered sun direction for soft shadows)
-                → Global Illumination (ReSTIR GI, 1 ray per pixel at half resolution)
-                    → Temporal-Spatial Denoise
-                        → Reflections (GGX importance sampling at half resolution)
-                            → Subsurface Scattering (ice, wax, leaves)
-                                → Atmosphere (Bruneton/Hillaire LUT-based)
-                                    → Aerial Perspective (froxel volume)
-                                        → Volumetric Light Shafts
-                                            → Volumetric Clouds (multi-scattered)
-                                                → Bloom (threshold extract + progressive downsample/upsample)
-                                                    → Eye Adaptation (luminance histogram + pupil model)
-                                                        → Tone Mapping (AgX)
-                                                            → Composite + egui overlay → Surface
+Ray March (primary world S64 + dynamic VoxelBody instances, sub-pixel jitter)
+    → G-buffer (position_depth rgba32float, normal_material rgba32uint, motion rg16float)
+        → Water Surface & Refraction Trace (radial Gerstner waves, Fresnel + secondary Snell ray to seabed)
+            → ReSTIR DI & Shadow Visibility (sun + emissive voxel reservoirs, S64 visibility ray)
+                → ReSTIR GI (half-res 1-ray bounce evaluating direct light + shadow + emission, reservoir reuse)
+                    → Temporal-Spatial Denoise (motion-vector reprojection + disocclusion clamp + à-trous)
+                        → Reflections (half-res STBN GGX importance sampling + Kulla-Conty LUT)
+                            → Subsurface Scattering (inward -N S64 thickness + wrap diffuse)
+                                → Direct & Indirect Shade Resolve (Cook-Torrance GGX + voxel AO + water Beer-Lambert)
+                                    → Atmosphere & Aerial Perspective (Bruneton LUT sky + 3D froxel inscatter)
+                                        → Volumetric Clouds (reading CPU weather field) & Volumetric Light Shafts
+                                            → Celestial Background (1024² star cubemap + distant planet spheres)
+                                                → Compute Particles (emit → S64/wind update → screen-tile-binned sorted blend)
+                                                    → Bloom (tier-scaled 4/6-mip 13-tap chain) & Eye Adaptation (64-bin histogram, dt pupil model)
+                                                        → Tone Mapping (AgX to sRGB on LDR surfaces; linear scRGB bypass on Rgba16Float HDR)
+                                                            → Temporal Upscale (ComputeTAAU / MetalFX / DLSS at current DRS RenderScale)
+                                                                → Final egui-wgpu Raster UI Overlay → Swapchain Surface
 ```
 
-All passes are compute shaders. Shader modules are composed via naga-oil `#import` directives.
+All 3D passes are compute shaders composed at compile time.
 
 ### Primary ray march — `raymarch.wgsl`
 
@@ -248,7 +248,7 @@ For ice, wax, leaves, thin stone, and other translucent materials:
 
 ### Water rendering — `water.wgsl`
 
-Water surface height + Gerstner wave normals + Fresnel + Snell refraction + per-metre underwater absorption. Wind speed from weather system modulates Gerstner wave amplitude.
+Water surface height + radial Gerstner wave normals (oriented tangent to `r_hat`) + Fresnel + secondary Snell refraction ray march (`trace_scene` from water entry point to submerged seabed geometry, shading the refracted hit and attenuating along water path length via Beer-Lambert `exp(-d_water · OpticalProps.absorption)`). Wind speed from `cosmos-simulate` modulates Gerstner wave amplitude, while spherical radial equipotentials keep planetary oceans curved smoothly without flat-plane horizon seams.
 
 **Underwater rendering**: when the camera is submerged, the pipeline switches to an underwater mode:
 
@@ -275,8 +275,7 @@ Water surface height + Gerstner wave normals + Fresnel + Snell refraction + per-
 - **Multi-scattering approximation**: octave summation of 3 scattering bounces with decreasing extinction and phase coefficients (Wrenninge 2015 / Hillaire 2016 method) — produces the bright billows interior of cumulus clouds without true multi-bounce path tracing cost.
 - **Scattering**: dual-lobe Henyey-Greenstein phase function (forward + backward scattering → silver lining).
 - **Performance**: half resolution + temporal-spatial reprojection + 4-frame checkerboard.
-- **Wind coupling**: weather map UV offset by wind field → clouds move with wind.
-- **Precipitation linkage**: integrated water column from cloud density feeds the weather subsystem (spec 04) which converts excess to rain/snow voxel fluid + particle emission.
+- **Wind & authoritative weather coupling**: cloud coverage and water-column density are sampled directly from the authoritative CPU weather snapshot produced by `cosmos-simulate` (spec 04) — never fed back from GPU to server, preserving headless server authority and cross-client determinism.
 
 ### Spatiotemporal Blue Noise (STBN)
 
@@ -308,7 +307,7 @@ Particle {
 
 1. **Emit** (`particle_emit.wgsl`): CPU uploads emitter commands (position, type, count) via a small command buffer. Compute shader allocates particles from the free-list and initialises them.
 2. **Update** (`particle_update.wgsl`): each particle advances by `dt`. Gravity, wind (from weather system), drag, and type-specific forces applied. Life decremented. Dead particles return to the free-list. S64 collision: particles that enter solid voxels are killed (or bounce, depending on type).
-3. **Render** (`particle_render.wgsl`): particles are rendered as small quads (billboard-facing camera) into the HDR buffer. Depth-tested against the G-buffer depth. Additive blending for fire/sparks, alpha blending for smoke/dust.
+3. **Tile-binned Render** (`particle_render.wgsl`): because WGSL storage textures lack hardware blending and `rgba16float` atomics, screen space is partitioned into `16×16`-pixel tiles. Alive particles bin into overlapping tiles, sort back-to-front by camera depth in workgroup shared memory (depth-tested against G-buffer `position_depth.w`), and composite deterministically in registers (alpha blend for smoke/dust/snow, additive radiance for fire/sparks/thrusters) before a single conflict-free `textureStore` per pixel into the HDR buffer.
 
 **Particle emitter types**:
 
@@ -401,27 +400,25 @@ Not camera exposure — a pupil model:
 
 **Tone mapping**: AgX (better highlight colour preservation than ACES — flames and lava do not shift orange). WGSL implementation is approximately 20 lines (matrix transform + 1D curve).
 
-**HDR display output**: when surface format is `Rgba16Float`, skip tone mapping and output scRGB linear values directly. When surface is `Bgra8UnormSrgb`, apply tone mapping + sRGB OETF. Controlled by a uniform flag.
+**HDR display output**: when surface format is `Rgba16Float`, bypass LDR `[0, 1]` AgX clamping and emit linear scRGB HDR radiance scaled by physical exposure (without spurious `enable f16;` directives when `SHADER_F16` is absent). When surface format is `Bgra8UnormSrgb` or `Rgba8UnormSrgb`, apply AgX tone mapping + sRGB encoding with channel order matching the negotiated swapchain format (`BGRA` vs `RGBA`).
 
-**HDR surface format negotiation**: `render/src/context.rs` queries `surface.get_capabilities(adapter)` at initialisation, preferring `TextureFormat::Rgba16Float` for HDR display output, with fallback to `Bgra8UnormSrgb`.
+**HDR surface format negotiation**: `render/src/context.rs` queries `surface.get_capabilities(adapter)` at initialisation, preferring `TextureFormat::Rgba16Float` when HDR output is enabled, with distinct handling for `Bgra8UnormSrgb` and `Rgba8UnormSrgb`.
 
 ## Path-traced reference mode
 
-A second renderer entry point reuses the same scene, materials, S64 data, atmosphere LUTs, and BRDF code, but bypasses every real-time approximation:
+A second compute entry point reuses the exact same scene buffer, dynamic `VoxelBody` instances, `MaterialGpu` palette, S64 traversal, Bruneton atmosphere LUTs, and Cook-Torrance/SSS/volumetric BSDFs, bypassing real-time approximations:
 
-- **No upscaling** — render at the requested output resolution directly.
-- **No temporal accumulation** — frames are independent.
-- **No ReSTIR** — uniform light sampling with multiple importance sampling (BSDF + NEE).
-- **Many bounces** — configurable depth, default 8.
-- **Many samples per pixel** — configurable, default 256 spp accumulated within a single render call before display.
-- **No denoise** — output goes straight to AgX tone mapping.
+- **No upscaling or DRS** — render at the requested target resolution directly.
+- **No temporal accumulation or ReSTIR** — frames are stateless, sampling lights and BSDFs via Multiple Importance Sampling (MIS + Next Event Estimation).
+- **Multi-bounce transport** — configurable bounce depth (default 8) and sample count (default 256 spp accumulated before readback).
+- **No spatial denoiser, bloom, or stateful pupil adaptation** — exposes both the raw pre-tonemap **linear HDR radiance buffer** (`rgba32float`) and an AgX-tonemapped PNG image.
 
-This mode is used by:
+This mode serves two roles:
 
-- Spec 10's golden-image pipeline as the ground truth that the real-time renderer is compared against (real-time output that matches reference within a tight pixel tolerance is considered correct; deviation is a bug).
-- An in-game "screenshot mode" (UI button on the pause screen) that pauses the simulation and renders a single high-quality image of the current scene for the player to save.
+- **CI physical transport ground truth** (spec 10): real-time passes (after temporal warmup) compare their pre-post-process linear HDR radiance against the reference linear HDR radiance within tolerance; screen-space post-processing passes (Bloom, Eye Adaptation, DRS/`ComputeTAAU`) have dedicated unit/integration assertions rather than being conflated with path-traced transport.
+- **In-game Screenshot Mode**: pause-menu action that pauses simulation and renders a clean high-spp reference frame to PNG.
 
-The path tracer compiles from the same WGSL source as the real-time pipeline via a `#define REFERENCE_MODE` guard around the temporal/upscale/denoise plumbing — there is no parallel renderer to maintain.
+The reference mode shares WGSL modules with the real-time pipeline through compile-time shader specialization (`REFERENCE_MODE`).
 
 ## Quality philosophy: console-grade unified rendering
 
@@ -439,11 +436,11 @@ This is a deliberate departure from traditional PC quality presets that toggle f
 
 | Setting | Standard | High |
 |---|---|---|
-| Shadows | Soft 4 tap | Soft 16 tap |
-| Reflections | Half res, single bounce | Half res, multi-bounce |
-| Clouds | Half-res volumetric | Full-res volumetric |
-| Denoise | Temporal + spatial 3 pass | Temporal + spatial 5 pass |
-| Bloom | Half-res 4 levels | Full-res 6 levels |
+| Sun soft-shadow / DI spatial taps | 1 visibility ray + 3 spatial reservoir taps | 1 visibility ray + 5 spatial reservoir taps |
+| Reflections | Half res, single bounce | Half res, 2-bounce specular chain |
+| Clouds | Half-res volumetric (32 steps) | Full-res volumetric (64 steps) |
+| Denoise | Temporal + spatial 3-pass à-trous | Temporal + spatial 5-pass à-trous |
+| Bloom | Half-res 4-mip 13-tap chain | Full-res 6-mip 13-tap chain |
 
 Features that are **always on at full quality** regardless of tier: ReSTIR DI, ReSTIR GI (1 ray at ½ res), atmosphere (LUT sky + aerial perspective + froxels), SSS (thickness model), multi-scattered clouds.
 
@@ -468,7 +465,8 @@ If hardware cannot sustain the frame budget at minimum internal resolution (50%)
 Console-grade adaptive resolution is the **primary** mechanism for hardware variance, not quality presets:
 
 - Target frame time: 16.67 ms (60 fps).
-- **GPU time measurement**: prefer `wgpu::QueryType::Timestamp` for GPU-side timing; fall back to CPU frame time when unavailable.
+- **Zero-allocation fixed texture pool**: all G-buffer, lighting, reservoir, history, and HDR intermediate textures are allocated **once** at full swapchain output resolution (reallocated only when the OS window itself resizes). Changing `RenderScale` (`0.5..=1.0`) adjusts active compute dispatch dimensions and sub-rectangle UV bounds within those fixed textures — **never** destroying or reallocating GPU textures on DRS adjustments.
+- **GPU time measurement**: prefer `wgpu::QueryType::Timestamp` (`TIMESTAMP_QUERY` feature negotiated on adapter startup) for true GPU frame timing; fall back to smoothed CPU submission intervals only when hardware timestamps are unsupported.
 - **Unified upscaler/DRS control**: `DynamicResolutionController` outputs not just `RenderScale` but also jitter sequence, history reset, and upscaler sharpen strength, ensuring stable visual quality.
 - **Feedback controller**: GPU time drives smooth control (EMA + PID-like gain limiting), preventing resolution oscillation.
 - On GPU overbudget: progressively lower internal resolution (1.0 → 0.9 → ... → 0.5), simultaneously reduce cloud ray-march steps, volumetric steps, and GI candidate count.
@@ -486,7 +484,7 @@ The lowest hardware the renderer must remain usable on:
 - 8 GB RAM.
 - GPU exposing wgpu's `DOWNLEVEL_DEFAULTS` features plus compute storage textures (essentially any GPU from the last 6 years on Vulkan/Metal/DX12).
 
-On this profile DRS may settle at 50% internal resolution with cloud steps reduced and reflection multi-bounce disabled, but every other feature stays on. The path-traced reference mode is not expected to be interactive on this profile — it remains usable for screenshots.
+On this profile DRS may settle at 50% internal resolution on the `Standard` sampling tier with cloud and volumetric step counts scaled down, while keeping every rendering stage active. The path-traced reference mode is not expected to be interactive on this profile — it remains usable for offline screenshots and CI.
 
 ## Platform capability layer
 
@@ -607,18 +605,8 @@ The performance strategy is layered:
 2. **Capability-based pure-wgpu optimisations**: UMA zero-copy and FP16 are activated via feature detection, no platform-specific code.
 3. **Optional platform integration modules**: behind traits and feature gates, accessed via `wgpu::hal` escape hatches where needed.
 
-**Development order**: phases 1-5 implement the full pure-wgpu baseline (see spec 00 phase roadmap). After stabilisation, `platform/` modules incrementally integrate UMA zero-copy, MetalFX, MetalIntersector, DLSS, DirectSR, Core ML, etc. Each optimisation is independent, disableable, and fallback-safe. No platform-specific logic pollutes the main render graph.
-
-**Design constraint**: the upper render pipeline depends only on trait interfaces (`TemporalUpscaler`, `Denoiser`, `RayTracer`, `FrameInterpolator`). No backend-specific branching in the render graph.
+**Development order**: implement and verify the portable pure-wgpu compute baseline across all passes first, then layer capability-detected optimisations (`MAPPABLE_PRIMARY_BUFFERS`, `SHADER_F16`, `TIMESTAMP_QUERY`) and optional `wgpu::hal` platform modules (`MetalFX`, `MetalIntersector`, `DLSS`, `DirectSR`) behind the traits above. Each backend is fallback-safe so no platform-specific branching enters the render graph.
 
 ## Pinned versions
 
-The renderer pins to the same versions as the workspace `Cargo.toml`:
-
-- `wgpu = "27"`
-- `winit = "0.30"`
-- `naga-oil = "0.22"` (forward-looking; tracked in spec 11)
-- `encase = "0.12"`
-- `egui = "0.33"`, `egui-wgpu = "0.33"`, `egui-winit = "0.33"`
-
-When `Cargo.toml` and this spec disagree on a version, `Cargo.toml` is authoritative and the spec is wrong.
+Dependency versions are governed exclusively by the workspace `Cargo.toml` (`wgpu`, `winit`, `naga`, `encase`, `egui`, `egui-wgpu`, `egui-winit`; see spec 11).

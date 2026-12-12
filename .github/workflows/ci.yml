@@ -34,6 +34,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
@@ -54,6 +56,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -89,6 +93,8 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -109,6 +115,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install build and headless GPU dependencies
@@ -131,6 +139,8 @@ jobs:
         threads: [1, 4, 16]
     steps:
       - uses: actions/checkout@v4
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
@@ -145,6 +155,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev

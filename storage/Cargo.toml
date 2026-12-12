@@ -10,7 +10,8 @@ bitcode.workspace = true
 redb.workspace = true
 zstd.workspace = true
 tokio.workspace = true
-anyhow.workspace = true
+blake3.workspace = true
+rustc-hash.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
 

@@ -1317,11 +1317,12 @@ dependencies = [
 name = "cosmos-storage"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "bitcode",
+ "blake3",
  "cosmos-core",
  "cosmos-voxel",
  "redb",
+ "rustc-hash 2.1.1",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

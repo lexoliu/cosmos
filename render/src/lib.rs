@@ -13,6 +13,7 @@ pub mod platform;
 pub mod present;
 pub mod probe;
 pub mod quality;
+pub mod reference;
 pub mod s64;
 pub mod scene;
 pub mod shader;
@@ -39,6 +40,12 @@ pub use present::{
 };
 pub use probe::{InteractionProbe, ProbeReadback};
 pub use quality::{DynamicResolutionController, QualityTier, RenderScale};
+pub use reference::{
+    DEFAULT_REFERENCE_MAX_BOUNCES, DEFAULT_REFERENCE_SPP, DEFAULT_WARMUP_FRAMES, LinearHdrImage,
+    LinearHdrMetrics, LinearHdrTolerance, ReferenceCamera, ReferenceConfig, ReferenceRenderer,
+    ReferenceSceneBuffers, ReferenceSceneData, SnapshotTest, SnapshotVerdict, agx_tonemap_rgb,
+    compare_linear_hdr, encode_diff_heatmap_png, encode_rgb8_png, luminance,
+};
 pub use s64::{
     ChunkRebuildInput, ChunkRebuildResult, L1_DIRTY_ALL, L1_DIRTY_EMPTY, L1DirtyMask,
     PartialRebuildStats, S64, S64Builder, S64Lod, l1_dirty_count, l1_leaf_index, l1_mark_dirty,

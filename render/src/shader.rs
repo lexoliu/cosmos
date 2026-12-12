@@ -32,9 +32,11 @@ pub mod sources {
         pub const CAMERA_WGSL: &str = shader_source!("common/camera.wgsl");
         pub const SKY_WGSL: &str = shader_source!("common/sky.wgsl");
         pub const TONEMAP_WGSL: &str = shader_source!("common/tonemap.wgsl");
+        pub const BRDF_WGSL: &str = shader_source!("common/brdf.wgsl");
     }
 
     pub const RAYMARCH_WGSL: &str = shader_source!("raymarch.wgsl");
+    pub const REFERENCE_PATHTRACE_WGSL: &str = shader_source!("reference_pathtrace.wgsl");
     pub const SHADE_WGSL: &str = shader_source!("shade.wgsl");
     pub const SHADOW_WGSL: &str = shader_source!("shadow.wgsl");
     pub const GI_WGSL: &str = shader_source!("gi.wgsl");
@@ -65,6 +67,7 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/camera.wgsl", sources::common::CAMERA_WGSL),
     ("common/sky.wgsl", sources::common::SKY_WGSL),
     ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
+    ("common/brdf.wgsl", sources::common::BRDF_WGSL),
 ];
 
 const INCLUDE_PREFIX: &str = "//!include";
@@ -140,6 +143,12 @@ pub fn resolved_source_for(kind: ComputeShaderKind) -> String {
     resolve_includes(source_for(kind))
 }
 
+/// Include-resolved source for the `REFERENCE_MODE` compute path tracer.
+#[must_use]
+pub fn resolved_reference_source() -> String {
+    resolve_includes(sources::REFERENCE_PATHTRACE_WGSL)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -204,6 +213,7 @@ mod tests {
             ("gi", sources::GI_WGSL),
             ("reflect", sources::REFLECT_WGSL),
             ("volumetric", sources::VOLUMETRIC_WGSL),
+            ("reference_pathtrace", sources::REFERENCE_PATHTRACE_WGSL),
         ];
         for (label, source) in traversal_passes {
             assert!(
@@ -230,5 +240,14 @@ mod tests {
                 "{kind:?} still has an unexpanded include"
             );
         }
+        let reference = super::resolved_reference_source();
+        assert!(
+            !reference.contains("//!include"),
+            "reference_pathtrace still has an unexpanded include"
+        );
+        assert!(
+            reference.contains("override REFERENCE_MODE: bool = true;"),
+            "reference_pathtrace must expose the REFERENCE_MODE override"
+        );
     }
 }

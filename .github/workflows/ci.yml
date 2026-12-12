@@ -1,59 +1,117 @@
-# CI for Cosmos, following spec 10.
+# Unified Linux per-change CI gate for Cosmos (spec 10).
 #
-# Spec 10 asks for zero clippy warnings under `-D warnings`. The workspace opts
-# in to `clippy::pedantic`, `clippy::nursery` and `rust.missing_docs`, and does
-# not currently satisfy them: about 1900 warnings, roughly two thirds of which
-# are missing documentation on struct fields. Failing every build on that would
-# mean either turning the lints off — which hides the debt — or blocking all
-# work behind ~1200 doc comments.
+# Every job on the PR and merge-queue path is budgeted under 15 minutes.
+# `scope` computes the exact affected workspace packages and Cargo targets from
+# changed paths, Cargo manifests, `src/lib.rs` module boundaries, and
+# cross-directory `assets/**` / `tests/golden/**` embeddings. Member crate tests
+# (`test-crates`) and root client tests (`test-client`) run in parallel only
+# when their inputs are affected, while `CI result` always runs so required
+# status checks and merge queues never stall on skipped jobs.
 #
-# So the gate is split. `lint` fails the build on the tiers that catch defects,
-# and `lint-strict` reports the aspirational tiers without blocking, so the
-# number stays visible and can be driven down. When it reaches zero, delete
-# `lint` and make `lint-strict` required; nothing else has to change.
+# Longer-running certification checks (the full `cosmos --lib` world-prewarm
+# unit test suite and release-profile benchmark compilation) run in
+# `.github/workflows/nightly.yml`.
 
 name: CI
 
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'specs/**'
-      - 'LICENSE'
   pull_request:
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'specs/**'
-      - 'LICENSE'
+    branches: [main]
+    types: [opened, reopened, synchronize]
+  merge_group:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  RUSTUP_MAX_RETRIES: "10"
+  CARGO_INCREMENTAL: 0
   # audiopus_sys's bundled opus CMakeLists predates CMake 3.5, which CMake 4
   # refuses outright.
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-  # A build failure is more useful than a slow one; keep incremental off so CI
-  # matches a clean build.
-  CARGO_INCREMENTAL: 0
 
 jobs:
-  check:
-    name: Build
+  scope:
+    name: Affected scope
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_fmt: ${{ steps.plan.outputs.run_fmt }}
+      run_lint: ${{ steps.plan.outputs.run_lint }}
+      run_test_crates: ${{ steps.plan.outputs.run_test_crates }}
+      run_test_client: ${{ steps.plan.outputs.run_test_client }}
+      lint_needs_alsa_udev: ${{ steps.plan.outputs.lint_needs_alsa_udev }}
+      crates_needs_alsa_udev: ${{ steps.plan.outputs.crates_needs_alsa_udev }}
+      crates_needs_vulkan: ${{ steps.plan.outputs.crates_needs_vulkan }}
+      client_needs_alsa_udev: ${{ steps.plan.outputs.client_needs_alsa_udev }}
+      client_needs_vulkan: ${{ steps.plan.outputs.client_needs_vulkan }}
+      clippy_cmds: ${{ steps.plan.outputs.clippy_cmds }}
+      crates_nextest_cmds: ${{ steps.plan.outputs.crates_nextest_cmds }}
+      crates_doctest_cmd: ${{ steps.plan.outputs.crates_doctest_cmd }}
+      crates_determinism_cmds: ${{ steps.plan.outputs.crates_determinism_cmds }}
+      client_nextest_cmds: ${{ steps.plan.outputs.client_nextest_cmds }}
+      client_doctest_cmd: ${{ steps.plan.outputs.client_doctest_cmd }}
+      client_determinism_cmds: ${{ steps.plan.outputs.client_determinism_cmds }}
     steps:
       - uses: actions/checkout@v4
-      - name: Reclaim runner disk
-        uses: ./.github/actions/reclaim-runner-disk
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
-      - run: cargo check --workspace --all-targets
+        with:
+          fetch-depth: 1
+
+      - name: Compute affected packages and targets
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "${EVENT_NAME}" in
+            pull_request)
+              BASE_SHA="${PR_BASE_SHA}"
+              ;;
+            merge_group)
+              BASE_SHA="${MG_BASE_SHA}"
+              ;;
+            push)
+              BASE_SHA="${PUSH_BEFORE_SHA}"
+              ;;
+            *)
+              BASE_SHA=""
+              ;;
+          esac
+
+          if [ -n "${BASE_SHA}" ] && [ "${BASE_SHA}" != "0000000000000000000000000000000000000000" ]; then
+            if git fetch --no-tags --depth=1 origin "${BASE_SHA}"; then
+              python3 .github/scripts/affected_scope.py \
+                --base "${BASE_SHA}" \
+                --head HEAD \
+                --diff-mode tree \
+                --github-output "${GITHUB_OUTPUT}" \
+                --github-summary "${GITHUB_STEP_SUMMARY}"
+              exit 0
+            fi
+          fi
+
+          python3 .github/scripts/affected_scope.py \
+            --all \
+            --github-output "${GITHUB_OUTPUT}" \
+            --github-summary "${GITHUB_STEP_SUMMARY}"
 
   format:
     name: Format
     runs-on: ubuntu-latest
+    needs: scope
+    if: needs.scope.outputs.run_fmt == 'true'
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -62,112 +120,211 @@ jobs:
       - run: cargo fmt --all --check
 
   lint:
-    name: Lint (defect tiers)
+    name: Lint
     runs-on: ubuntu-latest
+    needs: scope
+    if: needs.scope.outputs.run_lint == 'true'
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Reclaim runner disk
         uses: ./.github/actions/reclaim-runner-disk
+      - name: Install native audio and input headers
+        if: needs.scope.outputs.lint_needs_alsa_udev == 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
-      # correctness / suspicious / complexity / perf / style, denied.
-      #
-      # The three exceptions are named rather than dropped, so removing one is
-      # a deliberate act and the advisory job below still counts them:
-      #
-      #   dead_code           phases 12 and 12b have scaffolding that is built
-      #                       but not yet wired up. Denying this would mean
-      #                       deleting work in progress or littering allows.
-      #   too_many_arguments  five functions take 8-11 parameters. Each wants a
-      #                       parameter struct, which is a change to make on
-      #                       purpose rather than to satisfy a lint.
-      #   large_enum_variant  three enums carry one oversized variant; boxing
-      #                       it changes public types.
-      - run: >
-          cargo clippy --workspace --all-targets --
-          -A missing_docs
-          -A clippy::pedantic
-          -A clippy::nursery
-          -A clippy::cargo
-          -A dead_code
-          -A clippy::too_many_arguments
-          -A clippy::large_enum_variant
-          -D warnings
-
-  lint-strict:
-    name: Lint (full, advisory)
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-      - name: Reclaim runner disk
-        uses: ./.github/actions/reclaim-runner-disk
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: water-rs/stow@main
         with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
-      - name: Count outstanding warnings
+          shared-key: linux-dev
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
+      - name: Run Clippy on affected scope
+        env:
+          CLIPPY_CMDS: ${{ needs.scope.outputs.clippy_cmds }}
         run: |
-          cargo clippy --workspace --all-targets --message-format short 2>&1 | tee clippy.txt
-          echo "### Outstanding lint debt" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          grep -oE 'warning: .*' clippy.txt | sed 's/warning: //' \
-            | sort | uniq -c | sort -rn | head -20 >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "total: $(grep -c 'warning:' clippy.txt)" >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import json, os, shlex, subprocess
+          for cmd in json.loads(os.environ["CLIPPY_CMDS"]):
+              print("+", shlex.join(cmd), flush=True)
+              subprocess.run(cmd, check=True)
+          PY
 
-  test:
-    name: Test
+  test-crates:
+    name: Test crates
     runs-on: ubuntu-latest
+    needs: scope
+    if: needs.scope.outputs.run_test_crates == 'true'
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Reclaim runner disk
         uses: ./.github/actions/reclaim-runner-disk
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install build and headless GPU dependencies
-        # lavapipe is the software Vulkan device spec 10 names, so the
-        # rendering tests run without a GPU.
+      - name: Install Linux runtime and headless Vulkan packages
+        if: needs.scope.outputs.crates_needs_alsa_udev == 'true' || needs.scope.outputs.crates_needs_vulkan == 'true'
+        env:
+          NEEDS_ALSA_UDEV: ${{ needs.scope.outputs.crates_needs_alsa_udev }}
+          NEEDS_VULKAN: ${{ needs.scope.outputs.crates_needs_vulkan }}
         run: |
+          set -euo pipefail
+          pkgs=()
+          if [ "${NEEDS_ALSA_UDEV}" = "true" ]; then
+            pkgs+=(libasound2-dev libudev-dev)
+          fi
+          if [ "${NEEDS_VULKAN}" = "true" ]; then
+            pkgs+=(mesa-vulkan-drivers libvulkan1)
+          fi
           sudo apt-get update
-          sudo apt-get install -y \
-            libasound2-dev libudev-dev \
-            mesa-vulkan-drivers vulkan-tools libvulkan1
-      - run: cargo test --workspace
+          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - uses: water-rs/stow@main
+        with:
+          shared-key: linux-dev
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
+      - name: Run Nextest on affected member crates
+        if: needs.scope.outputs.crates_nextest_cmds != '[]'
         env:
+          NEXTEST_CMDS: ${{ needs.scope.outputs.crates_nextest_cmds }}
           WGPU_BACKEND: vulkan
-
-  determinism:
-    name: Determinism across thread counts
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        threads: [1, 4, 16]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Reclaim runner disk
-        uses: ./.github/actions/reclaim-runner-disk
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
-      # Spec 10: the same seed must produce the same world however rayon
-      # schedules it. Chunk generation is the parallel step today.
-      - run: cargo test --workspace deterministic
+          RAYON_NUM_THREADS: "1"
+        run: |
+          python3 - <<'PY'
+          import json, os, shlex, subprocess
+          for cmd in json.loads(os.environ["NEXTEST_CMDS"]):
+              print("+", shlex.join(cmd), flush=True)
+              subprocess.run(cmd, check=True)
+          PY
+      - name: Verify determinism across thread counts (1, 4, 16)
+        if: needs.scope.outputs.crates_determinism_cmds != '[]'
         env:
-          RAYON_NUM_THREADS: ${{ matrix.threads }}
+          DETERMINISM_CMDS: ${{ needs.scope.outputs.crates_determinism_cmds }}
+        run: |
+          python3 - <<'PY'
+          import json, os, shlex, subprocess
+          cmds = json.loads(os.environ["DETERMINISM_CMDS"])
+          for threads in ("1", "4", "16"):
+              env = dict(os.environ, RAYON_NUM_THREADS=threads)
+              for cmd in cmds:
+                  print(f"+ RAYON_NUM_THREADS={threads}", shlex.join(cmd), flush=True)
+                  subprocess.run(cmd, env=env, check=True)
+          PY
+      - name: Run doc-tests on affected member libraries
+        if: needs.scope.outputs.crates_doctest_cmd != 'null'
+        env:
+          DOCTEST_CMD: ${{ needs.scope.outputs.crates_doctest_cmd }}
+        run: |
+          python3 - <<'PY'
+          import json, os, shlex, subprocess
+          cmd = json.loads(os.environ["DOCTEST_CMD"])
+          print("+", shlex.join(cmd), flush=True)
+          subprocess.run(cmd, check=True)
+          PY
 
-  benches:
-    name: Benchmarks compile
+  test-client:
+    name: Test client
     runs-on: ubuntu-latest
+    needs: scope
+    if: needs.scope.outputs.run_test_client == 'true'
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Reclaim runner disk
         uses: ./.github/actions/reclaim-runner-disk
+      - name: Install Linux runtime and headless Vulkan packages
+        if: needs.scope.outputs.client_needs_alsa_udev == 'true' || needs.scope.outputs.client_needs_vulkan == 'true'
+        env:
+          NEEDS_ALSA_UDEV: ${{ needs.scope.outputs.client_needs_alsa_udev }}
+          NEEDS_VULKAN: ${{ needs.scope.outputs.client_needs_vulkan }}
+        run: |
+          set -euo pipefail
+          pkgs=()
+          if [ "${NEEDS_ALSA_UDEV}" = "true" ]; then
+            pkgs+=(libasound2-dev libudev-dev)
+          fi
+          if [ "${NEEDS_VULKAN}" = "true" ]; then
+            pkgs+=(mesa-vulkan-drivers libvulkan1)
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
-      - run: cargo bench --workspace --no-run
+      - uses: taiki-e/install-action@nextest
+      - uses: water-rs/stow@main
+        with:
+          shared-key: linux-dev
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
+      - name: Run Nextest on affected client binary and integration targets
+        if: needs.scope.outputs.client_nextest_cmds != '[]'
+        env:
+          NEXTEST_CMDS: ${{ needs.scope.outputs.client_nextest_cmds }}
+          WGPU_BACKEND: vulkan
+          RAYON_NUM_THREADS: "1"
+        run: |
+          python3 - <<'PY'
+          import json, os, shlex, subprocess
+          for cmd in json.loads(os.environ["NEXTEST_CMDS"]):
+              print("+", shlex.join(cmd), flush=True)
+              subprocess.run(cmd, check=True)
+          PY
+      - name: Verify replay determinism across thread counts (1, 4, 16)
+        if: needs.scope.outputs.client_determinism_cmds != '[]'
+        env:
+          DETERMINISM_CMDS: ${{ needs.scope.outputs.client_determinism_cmds }}
+        run: |
+          python3 - <<'PY'
+          import json, os, shlex, subprocess
+          cmds = json.loads(os.environ["DETERMINISM_CMDS"])
+          for threads in ("1", "4", "16"):
+              env = dict(os.environ, RAYON_NUM_THREADS=threads)
+              for cmd in cmds:
+                  print(f"+ RAYON_NUM_THREADS={threads}", shlex.join(cmd), flush=True)
+                  subprocess.run(cmd, env=env, check=True)
+          PY
+      - name: Run doc-tests on root library
+        if: needs.scope.outputs.client_doctest_cmd != 'null'
+        env:
+          DOCTEST_CMD: ${{ needs.scope.outputs.client_doctest_cmd }}
+        run: |
+          python3 - <<'PY'
+          import json, os, shlex, subprocess
+          cmd = json.loads(os.environ["DOCTEST_CMD"])
+          print("+", shlex.join(cmd), flush=True)
+          subprocess.run(cmd, check=True)
+          PY
+
+  ci-result:
+    name: CI result
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [scope, format, lint, test-crates, test-client]
+    timeout-minutes: 5
+    steps:
+      - name: Check upstream job outcomes
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          FORMAT_RESULT: ${{ needs.format.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          TEST_CRATES_RESULT: ${{ needs.test-crates.result }}
+          TEST_CLIENT_RESULT: ${{ needs.test-client.result }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          results = {
+              "scope": os.environ["SCOPE_RESULT"],
+              "format": os.environ["FORMAT_RESULT"],
+              "lint": os.environ["LINT_RESULT"],
+              "test-crates": os.environ["TEST_CRATES_RESULT"],
+              "test-client": os.environ["TEST_CLIENT_RESULT"],
+          }
+          for job, outcome in results.items():
+              print(f"{job}: {outcome}")
+          bad = []
+          if results["scope"] != "success":
+              bad.append(f"scope={results['scope']}")
+          for job in ("format", "lint", "test-crates", "test-client"):
+              if results[job] not in ("success", "skipped"):
+                  bad.append(f"{job}={results[job]}")
+          if bad:
+              print(f"::error::CI failed: {', '.join(bad)}", file=sys.stderr)
+              sys.exit(1)
+          PY

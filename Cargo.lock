@@ -1214,10 +1214,12 @@ dependencies = [
 name = "cosmos-planet"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "cosmos-core",
  "cosmos-simulate",
  "cosmos-voxel",
  "fastnoise-lite",
+ "proptest",
  "rayon",
  "rustc-hash 2.1.1",
  "serde",

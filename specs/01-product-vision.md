@@ -10,7 +10,7 @@ Three properties are co-equal and uncompromising:
 
 1. **Physically accurate.** A voxel is one cubic metre. Temperature is in kelvin, pressure in pascals, energy in joules, mass in kilograms. Heat flows by conduction, convection, and radiation. Fluids conserve volume. Rigid bodies conserve momentum and angular momentum. Orbits follow Kepler. A flame extinguishes in vacuum because the simulation actually tracks oxygen concentration.
 2. **Technically advanced.** Pure compute-shader pipeline; hardware ray tracing where available with a software S64 fallback that stays competitive; ReSTIR direct + indirect illumination; physically-based atmosphere (Bruneton/Hillaire); multi-scattered volumetric clouds; FP16 paths; dynamic resolution scaling; hardware-aware NUMA-friendly memory layout; channel-based actor authority instead of global locks.
-3. **Photorealistic.** A built-in path-traced reference mode renders the same scene without temporal accumulation or upscaling; its output is the ground truth that every shipped frame is compared against in CI. Visible deviation from the reference is a bug.
+3. **Photorealistic.** A built-in path-traced reference mode renders the same scene without temporal accumulation or upscaling; its pre-tonemap linear HDR radiance output is the ground truth that real-time lighting, reflection, volumetric, and atmospheric passes are compared against in CI. Visible deviation from the reference is a bug.
 
 A design choice that wins on one but harms another is rejected by default.
 
@@ -28,10 +28,10 @@ The player fantasy is **not** "Minecraft in space." It is:
 
 Four principles govern every architectural and gameplay decision:
 
-- **Unified voxel space.** The world uses `i64` coordinates, treats planets as dense regions within one shared spatial model, and renders via camera-relative `f32` for shader-side precision. There is no scene graph, no instancing boundary, no level transition. A player flies from one planet's surface to another in the same coordinate space.
-- **Compute-driven rendering.** The renderer is centred on compute shader workflows. There are no vertex/fragment shaders, no meshes, and no draw calls. Every pixel is produced by compute dispatches — ray marching, shading, post-processing, and compositing are all compute passes.
-- **Data-driven behaviour.** Materials, reactions, crops, recipes, machines, achievements, biomes, creatures, and signal behaviour are defined through shared TOML registries and tables. Adding a new material or machine is a data change, not a code change.
-- **Channel-based actor scheduling.** Chunk-scale work is actor-like. Each chunk carries its own active-system bitmask, is owned by a single thread for write operations, and exchanges state with consumers (render, audio, script, network) through typed channels — never through shared `Mutex` or `RwLock` over world state.
+- **Unified voxel space with spherical radial gravity.** The world uses one shared `i64` coordinate space, treats planets as dense spherical regions within that grid, and renders via camera-relative `f32` for shader-side precision. There is no scene graph, no instancing boundary, and no level transition: a player flies from one planet's surface to another in the same coordinate space. Gravity, hydrostatic potential, and local vertical directions are radial relative to the dominant gravitational body — never hardcoded to a Cartesian `+Y` axis.
+- **Compute-driven 3D rendering.** Every 3D scene pass — primary ray marching, direct and indirect lighting, water refraction, volumetrics, tile-binned depth-sorted particles, and post-processing — runs in compute shaders with zero scene meshes or scene vertex/fragment shaders. Raster draw calls exist strictly in the final `egui-wgpu` UI overlay pass.
+- **Data-driven behaviour.** Materials, reactions, crops, recipes, machines, achievements, biomes, creatures, and signal behaviour are defined through shared TOML registries validated fail-fast on startup and localized via string keys. Adding a new material or machine is a data change, not a code change.
+- **Single-owner authoritative engine (`cosmos-engine`).** One headless authoritative runtime crate owns `VoxelWorld` on a single game thread across singleplayer, hosted, and dedicated-server modes. Chunk-scale simulation runs in deterministic parallel batches without shared `Mutex` or `RwLock` over world state, and exchanges immutable snapshots and commands with render, audio, script, persistence, and network workers through bounded typed channels.
 
 ## Gameplay-first design principles
 

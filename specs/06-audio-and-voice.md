@@ -6,23 +6,23 @@ The audio system is built on **kira** for game audio playback, **cpal** for micr
 
 ### Kira integration
 
-`cosmos-audio` wraps kira's `AudioManager` with a game-specific event dispatcher:
+`cosmos-audio` is a **client-only** crate (`cosmos-engine` and headless `cosmos-server` never depend on `cosmos-audio`). It wraps kira's `AudioManager` with a game-specific event dispatcher:
 
 - Main mixer track with sub-tracks for: ambient, effects, UI, voice, music.
-- Spatial audio positioning based on listener (camera) world position.
+- Spatial audio positioning based on listener (camera) world position and velocity.
 - Tween-based smooth volume/pan transitions.
 - Clock system for synchronised audio events.
 
-The audio thread is managed internally by kira. The game thread communicates via the `AudioManager` handle through a flume channel — there is no shared mutable state between the game thread and the audio thread.
+The audio thread is managed internally by kira. The client runtime forwards `AudioSnapshot` updates from `cosmos-engine` over a bounded `flume` channel — there is no shared mutable state between the authoritative game thread and the audio thread.
 
 ## Acoustic ray tracing
 
-Sound propagation is simulated using the same S64 DDA traversal as the rendering pipeline. Reuse keeps the acoustic and visual worlds consistent — anything you can see, you can hear; anything that occludes light also occludes sound.
+Sound propagation reuses the same S64 DDA hierarchy as the rendering pipeline so spatial geometry is shared, while evaluating **acoustic** rather than optical material properties (optically transparent glass blocks sound; opaque thin cloth transmits low frequencies):
 
 - **Source limit**: nearest 16 active sound sources per frame.
 - **Rays per source**: 32 rays cast from each source position.
 - **Update frequency**: every 4-8 frames (amortised cost).
-- **Material interaction**: each ray hit reads `MaterialDef.sound_absorption` coefficients (low/mid/high frequency bands) to attenuate the signal.
+- **Material interaction**: each solid/fluid boundary reads `MaterialDef.sound_absorption` (low/mid/high frequency bands) and density-derived transmission loss to compute reflected vs transmitted energy.
 - **Occlusion**: rays that cannot reach the listener through any path → source is occluded → low-pass filter applied proportional to voxel count traversed.
 - **Reflection**: rays that bounce off hard surfaces contribute to early reflections with appropriate delay.
 
@@ -44,12 +44,12 @@ Room acoustics are estimated via flood fill from the listener position:
 
 The acoustic environment changes based on the voxel medium the listener occupies. All formulas use the SI units defined in spec 03.
 
-| Medium | Effect |
-|---|---|
-| Vacuum (`MaterialId(0)`) | Complete silence — no sound propagation possible. |
-| Underwater (water voxels above the head) | Low-pass filter at ≈ 800 Hz, muffled quality, sound speed ≈ 1 480 m/s. |
-| Thin atmosphere (`P_local < 50 kPa`) | High-frequency attenuation proportional to ambient pressure. |
-| Normal atmosphere | Standard propagation. |
+| Medium | Detection criterion | Effect |
+|---|---|---|
+| Vacuum | `P_local == 0 && fluid_level == 0` (never `material == 0` alone, since open atmosphere has `material == 0` with `P_local > 0`) | Complete silence — no acoustic wave propagation. |
+| Underwater | Liquid voxel (`fluid_level > 128`) at listener head position | Low-pass filter at ≈ 800 Hz, muffled quality, sound speed ≈ 1 480 m/s. |
+| Thin atmosphere | Gas medium with `0 < P_local < 50 kPa` | Gain and high-frequency roll-off scaled by `P_local / 50 kPa`. |
+| Normal atmosphere | Gas medium with `P_local >= 50 kPa` | Standard propagation with local gas `sound_speed`. |
 
 ### Sound speed table (default values in `materials.toml`)
 
@@ -101,35 +101,31 @@ Voice is not mixed and transmitted as a flat audio stream. Instead, player voice
 
 ### Encoding and transport
 
-- **Opus codec**: 48 kHz → Opus frames (20 ms per frame = 50 fps), bitrate 24-64 kbps.
-- **Transport**: QUIC unreliable stream (latency priority — frame loss is tolerable for voice).
-- **Routing**: client → server → server routes to players within spatial range.
+- **Opus codec**: 48 kHz → Opus frames (20 ms per frame = 50 fps), bitrate 24-64 kbps, bounded payload size (`<= 256 B` per 20 ms frame).
+- **Transport**: **RFC 9221 QUIC Unreliable Datagrams** (zero head-of-line blocking against chunk streams or control packets; packet loss is concealed natively by Opus PLC).
+- **Server routing (no server-side audio decoding)**: client → server → server enforces packet-rate and payload-byte caps and forwards undecoded Opus datagrams (attaching authoritative sender `WorldPos` and velocity) strictly to clients within spatial acoustic range. `cosmos-server` never links `cosmos-audio` or `opus`.
 
-### Spatial reception
+### Client-side spatial reception
 
-When the server receives a voice frame, it does **not** perform traditional mixing. Instead:
+Each receiving client decodes incoming `VoiceFrame` Opus packets on its audio worker, applies a per-source peak limiter (preventing volume-spike abuse), and injects the PCM stream as an **in-world point sound source** at the speaker's authoritative position and velocity. The local acoustic engine then applies the exact same physical pipeline as any world sound:
 
-- The voice frame is injected as a point sound source into the acoustic engine at the speaking player's world position.
-- The acoustic engine applies the same processing as any game sound:
-  - Distance attenuation (1/r²).
-  - Acoustic ray tracing → occlusion attenuation (through-wall muffling).
-  - Dynamic reverb (hall echo vs small-room dry sound).
-  - Medium effects (vacuum = no voice propagation; underwater = distorted).
-  - Doppler effect (ships flying past at high speed).
+- Distance attenuation (`1/r²`) + ISO 9613-1 gas absorption.
+- S64 acoustic ray tracing → wall occlusion muffling and early reflections.
+- Flood-fill Sabine dynamic reverb (hall echo vs small-room dry sound).
+- Medium effects (`P_local == 0` vacuum = complete silence; underwater = 800 Hz muffled low-pass).
+- Relative-velocity Doppler shift (ships flying past at high speed).
 
-**Example**: players discussing battle plans inside an enclosed ship are completely inaudible to players outside. A player underwater hears distorted voice. In vacuum, voice does not propagate at all.
+**Result**: players discussing plans inside a sealed ship hull are heavily occluded or inaudible outside; EVA players in vacuum cannot hear unsuited acoustic speech; underwater speech sounds submerged.
 
 ### System audio sharing gameplay
 
-A player places a "music player block" in their base → selects "System Audio" input → other players walking into the base hear the music. The music block's sound goes through the acoustic engine: volume decreases with distance, walls muffle it, underwater distorts it.
-
-**Emergent gameplay**: concert halls (large reverberant buildings), radio stations (long-range signal relay), ambient soundscapes in bases.
+A player links a "music player block" in their base → selects "System Audio" input → nearby clients receive the Opus datagram stream anchored to the block's `WorldPos` and spatialise it locally through room reverb, wall muffling, and distance falloff.
 
 ### Safety and anti-abuse
 
-- **Client-side VAD**: silence suppression — no transmission when not speaking.
-- **Server-side volume limiting**: prevents volume attacks.
-- **Per-player controls**: individual mute/volume adjustment (egui UI).
+- **Client-side VAD**: silence suppression — no datagrams sent while silent.
+- **Server-side rate & byte caps**: drops oversized or >60 Hz datagram floods per client without decoding audio.
+- **Receiver-side peak limiter & per-player mute/gain**: brick-wall loudness clamp before spatial mixing plus per-player mute/volume sliders in `egui`.
 
 ## Audio data structures
 

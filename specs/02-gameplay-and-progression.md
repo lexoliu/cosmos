@@ -13,15 +13,15 @@ Adventure mode honours the design rule "no forced sequences" (see spec 09): ther
 
 ## Survival systems
 
-The player carries five survival dimensions, all in SI units:
+The player carries five survival dimensions coupled directly to SI environmental fields:
 
 ```
 Player state:
-├── Health (HP)         — hit points, 0..100; reduced by injury/fall/attack, restored by food
-├── Hunger              — 0..100; continuously consumed; affects HP recovery
-├── Oxygen (O₂)         — 0..100; consumed in vacuum/underwater; helmet tanks extend supply
-├── Body temperature    — kelvin; environment-dependent; sustained over/under range damages HP
-└── Radiation           — equivalent dose accumulator (Sv), mitigated by shielding equipment
+├── Health (HP)         — normalized physiological integrity, 0..100; reduced by injury/fall/attack, restored by food
+├── Hunger              — normalized caloric reserve, 0..100; continuously consumed; governs HP recovery
+├── Oxygen (O₂)         — normalized blood/suit oxygen reserve, 0..100; gated by ambient pressure (Pa) and suit tank capacity (s)
+├── Body temperature    — core temperature in kelvin (K, homeothermic norm 310.15 K); governed by metabolic balance and insulation
+└── Radiation           — equivalent dose accumulator in sieverts (Sv), mitigated by shielding equipment
 ```
 
 These dimensions drive meaningful base-building, equipment, and exploration decisions. A player on a frozen planet needs insulation and heating; a player on a radiation planet needs shielding and decontamination.
@@ -320,16 +320,23 @@ PlayerStats {
     health: f32,                        // 0-100, death at 0
     hunger: f32,                        // 0-100, starvation at 0
     oxygen: f32,                        // 0-100, suffocation at 0
-    body_temperature_k: f32,            // comfortable range 290-310 K (approx. 17-37 °C)
-    radiation_dose_sv: f32,             // accumulated equivalent dose
+    body_temperature_k: f32,            // core body temperature, norm 310.15 K (37 °C), safe core band 308.0-312.0 K
+    radiation_dose_sv: f32,             // accumulated equivalent dose (Sv)
 }
 ```
 
 **Hunger**: decreases at 0.5 / minute base rate. Sprinting doubles rate. At hunger=0, health drains at 1 HP/second. Eating food restores hunger (amount per food type defined in `items.toml`). Health regeneration requires hunger > 50: regen rate = 0.5 HP/second.
 
-**Oxygen**: in atmosphere with sufficient pressure, oxygen stays at 100 (passive refill). In vacuum, underwater, or thin atmosphere (< 50 kPa), oxygen decreases at 2.0/second base rate. Helmet with oxygen tank reduces rate by tank capacity factor. At oxygen=0, health drains at 5 HP/second.
+**Oxygen**: in breathable gas (`fluid_type` carrying oxygen at partial pressure equivalent to total air pressure `>= 50 kPa` and not submerged), oxygen stays at 100 (passive refill). In vacuum, underwater, or thin/anoxic atmosphere (`< 50 kPa`), oxygen decreases at 2.0/second base rate. Helmet and backpack oxygen tanks scale effective duration by `(1.0 + oxygen_capacity_seconds / 50.0)`. At oxygen=0, health drains at 5 HP/second.
 
-**Body temperature**: converges toward environment temperature at rate `0.1 * (T_env - T_body) * dt` (units: K/s when dt is in seconds), modified by equipment insulation factor. Comfort range 290-310 K. Outside comfort range, health drain = `0.2 * |T_body - T_comfort_edge|` HP/second. Suit insulation widens comfort range.
+**Body temperature (homeothermic metabolic balance)**: resting human metabolism and thermoregulation maintain core body temperature at `T_norm = 310.15 K` (`37 °C`) across an unequipped ambient thermal-neutral band of `283.0–305.0 K` (`10–32 °C`), which comfortably covers the starter planet's `288 K` (`15 °C`) mean surface temperature. Equipped gear widens the tolerable ambient band to:
+
+```
+T_ambient_min = 283.0 - total_insulation_k
+T_ambient_max = 305.0 + 0.5 * total_insulation_k
+```
+
+When local ambient temperature `T_env` stays inside `[T_ambient_min, T_ambient_max]`, core temperature relaxes back toward `310.15 K` at `(310.15 - T_body) / τ_recover` (`τ_recover = 60.0 s`). When `T_env` falls below `T_ambient_min` or exceeds `T_ambient_max` by `ΔT_excess`, core temperature drifts at `(ΔT_excess / τ_body)` K/s (`τ_body = 120.0 s`). Outside the safe core band `308.0–312.0 K` (`35–39 °C`), health drains at `0.5 * |T_body - T_core_edge|` HP/second (severe hypothermia below `301 K`; lethal hyperthermia above `317 K`).
 
 **Radiation**: increases at `radiation_flux * (1.0 - shielding_factor) * dt` (Sv/s) in radiation zones. Decreases at 0.0001 Sv/second outside radiation zones. At dose > 0.5 Sv, periodic damage ticks. At dose = 1.0 Sv, rapid death. Radiation suit provides shielding_factor 0.8-0.95 depending on tier.
 
@@ -353,8 +360,12 @@ Damage is applied to body parts (spec 04b) — directional hit detection determi
 ### Equipment system
 
 ```
-EquipSlot { Helmet, Suit, Backpack, Boots }
+EquipSlot { Helmet, Suit, Legs, Boots, Backpack }
+```
 
+Held tools and weapons occupy the 9-slot `hotbar` rather than an armour `EquipSlot`.
+
+```
 EquipStats {
     armor: f32,                         // damage reduction contribution
     insulation_k: f32,                  // temperature comfort range widening (K)
@@ -415,7 +426,7 @@ The player right-clicks a **control seat** block placed on a VoxelBody → playe
 | Ctrl | Throttle down |
 | Space | Toggle hover mode (if VTOL thrusters present) |
 
-Aerodynamic model: lift proportional to velocity² and wing surface area (counted from wing-material voxels). Drag proportional to cross-sectional area and ambient `pressure × density / standard_density`. Stall below minimum airspeed.
+Aerodynamic model (unified with spec 04 fluid mechanics): local medium density `ρ_medium = P_local * M_gas / (R * T_local)` (kg/m³). Lift `F_lift = 0.5 * ρ_medium * C_L(α) * A_wing * |v|² * lift_dir` (counted from wing-material voxels). Drag `F_drag = -0.5 * ρ_medium * C_d * A_cross * v * |v|`. Wing `C_L(α)` stalls smoothly beyond the critical angle of attack or below minimum dynamic pressure.
 
 **Space flight** (outside atmosphere, no aerodynamics):
 

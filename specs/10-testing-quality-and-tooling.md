@@ -360,18 +360,24 @@ Delivery ordering is tracked in GitHub issues via native sub-issue and blocking 
 ## CI pipeline
 
 ```yaml
-# Unified Linux CI flow (.github/workflows/ci.yml on pull_request, merge_group, and main)
+# Fast per-change Linux CI gate (.github/workflows/ci.yml, <= 15 min per job)
 stages:
   - python3 .github/scripts/affected_scope.py                  # exact package- & target-level affected scope
   - cargo fmt --all --check                                    # runs when Rust/fmt files change
-  - cargo clippy <affected-targets> -- -D warnings             # defect-tier / workspace lint gate via water-rs/stow@main
-  - cargo nextest run <affected-targets>                       # unit, integration, 1/4/16-thread determinism, headless Vulkan lavapipe
+  - cargo clippy <affected-targets> -- -D warnings             # defect-tier / workspace lint gate (covers libs, bins, tests, benches)
+  - cargo nextest run <affected-fast-targets>                  # all affected member crates, root bin & integration tests, 1/4/16 determinism, lavapipe
   - cargo test --doc <affected-lib-packages>                   # library doc-tests
-  - cargo bench <affected-benches> --no-run                    # benchmark compilation gate
   - CI result                                                  # always-running aggregator gate for branch rulesets & merge queue
+
+# Daily full certification (.github/workflows/nightly.yml on main + workflow_dispatch)
+nightly:
+  - cargo clippy --workspace --all-targets                     # full defect-tier gate + lint-debt summary
+  - cargo nextest run --workspace                              # full suite including heavy root --lib world-prewarm tests + 1/4/16 determinism
+  - cargo test --doc --workspace                               # all workspace doc-tests
+  - cargo bench --workspace --no-run                           # release-profile benchmark compilation gate
 ```
 
 CI environment:
 
 - Linux-only hosted runners (`ubuntu-latest`) using `water-rs/stow@main` signed prebuilt and local compilation caches plus `mold`; cross-platform GPU consistency is guaranteed by `wgpu` (verified headlessly on `lavapipe` Vulkan), cross-platform audio by `kira`/`cpal`, and cross-platform system capabilities by `waterkit`.
-- Exact package- and target-level affected-scope resolution (`.github/scripts/affected_scope.py`) mapping Cargo workspace reverse dependencies, `src/lib.rs` vs binary-only modules, and cross-directory `assets/**` / `tests/golden/**` embeddings so unaffected crates, targets, and system package installs are skipped while `CI result` always reports status.
+- Per-change PR and merge-queue CI strictly enforces a 15-minute job timeout (`timeout-minutes: 15`) via exact package- and target-level affected-scope resolution (`.github/scripts/affected_scope.py`); longer-running workspace certification checks (the full root `--lib` world-prewarm unit suite and release-profile benchmark compilation) execute in `.github/workflows/nightly.yml`, which tracks failures on `main` via an auto-closing issue.

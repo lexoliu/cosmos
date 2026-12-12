@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
-"""Exact package- and target-level affected-scope planner for Cosmos CI.
+"""Exact package- and target-level affected-scope planner for Cosmos PR CI.
 
 Reads Cargo workspace manifests (`Cargo.toml` and member `Cargo.toml` files)
 plus `src/lib.rs` module declarations using Python's standard-library
 `tomllib`, maps changed repository paths (including cross-directory `assets/**`
 and `tests/golden/**` embeddings) to affected packages and Cargo targets, and
-emits exact Clippy, Nextest, doc-test, determinism, and benchmark commands.
+emits exact Clippy, Nextest, doc-test, and determinism commands sized to stay
+within the 15-minute PR CI budget.
+
+The root `cosmos --lib` unit test binary (~122 world-prewarm tests) and
+release-profile benchmark linking (`cargo bench --workspace --no-run`) run in
+`.github/workflows/nightly.yml` so per-change CI stays fast; PR CI still
+type-checks and Clippy-lints all affected targets (including `cosmos --lib` and
+`benches/*.rs`) and executes all affected member crate tests, `cosmos --bin
+cosmos` tests, integration tests (`tests/*.rs`), determinism checks, and
+doc-tests.
 
 Any unknown or unmapped path fails closed to the full workspace so newly added
 crates, targets, or assets never silently bypass CI.
@@ -48,6 +57,7 @@ IGNORED_EXACT_PATHS: frozenset[str] = frozenset(
         ".gitignore",
         ".github/CODEOWNERS",
         ".github/workflows/dep-check.yml",
+        ".github/workflows/nightly.yml",
         ".github/workflows/release.yml",
         "AGENTS.md",
         "CLAUDE.md",
@@ -172,20 +182,15 @@ class TargetSelection:
             or self.benches
         )
 
-    def has_any_test_target(self) -> bool:
+    def has_any_test_target(self, *, defer_lib_unit_tests: bool = False) -> bool:
+        include_lib = not defer_lib_unit_tests
         return bool(
             self.all_targets
-            or self.lib_changed
-            or self.lib_unit_tests
+            or (include_lib and (self.lib_changed or self.lib_unit_tests))
             or self.bins
             or self.all_integration_tests
             or self.integration_tests
         )
-
-    def has_any_bench_target(self, pkg: PackageInfo) -> bool:
-        if not pkg.bench_names:
-            return False
-        return bool(self.all_targets or self.all_benches or self.benches)
 
 
 @dataclass(frozen=True)
@@ -558,9 +563,10 @@ def compute_affected_scope(
         for name in selections:
             selections[name].mark_all(lib_changed=True)
 
-    # Assemble minimal, non-overlapping Clippy, Nextest, doc-test, determinism,
-    # and benchmark command lists.
+    # Assemble minimal, non-overlapping Clippy, Nextest, doc-test, and
+    # determinism command lists within the 15-minute PR CI budget.
     ordered_pkgs = sorted(graph.packages)
+    root_pkg = graph.root_package
     whole_pkgs = [p for p in ordered_pkgs if selections[p].all_targets]
     partial_pkgs = [
         p
@@ -590,26 +596,49 @@ def compute_affected_scope(
                     ["cargo", "clippy", "-p", pkg_name, *target_flags, "--", *DEFECT_CLIPPY_ARGS]
                 )
 
+    # Keep PR `Test` strictly within 15 minutes: run all affected member crates
+    # in full, plus root `cosmos` binary tests (`--bins`) and integration tests
+    # (`--tests`). The ~122 heavy world-prewarm unit tests inside `cosmos --lib`
+    # execute in `.github/workflows/nightly.yml` (while `cosmos --lib` still
+    # compiles and passes Clippy + doc-tests + integration tests on every PR).
     nextest_cmds: list[list[str]] = []
     test_involved_pkgs: set[str] = set()
-    if full_workspace:
-        nextest_cmds.append(["cargo", "nextest", "run", "--workspace", "--no-tests", "warn"])
-        test_involved_pkgs.update(ordered_pkgs)
-    else:
-        if whole_pkgs:
-            pkg_flags = [arg for p in whole_pkgs for arg in ("-p", p)]
-            nextest_cmds.append(["cargo", "nextest", "run", *pkg_flags, "--no-tests", "warn"])
-            test_involved_pkgs.update(whole_pkgs)
-        for pkg_name in partial_pkgs:
-            sel = selections[pkg_name]
-            if not sel.has_any_test_target():
-                continue
-            target_flags = _build_nextest_target_flags(sel, graph.packages[pkg_name])
-            if target_flags:
-                nextest_cmds.append(
-                    ["cargo", "nextest", "run", "-p", pkg_name, *target_flags, "--no-tests", "warn"]
-                )
-                test_involved_pkgs.add(pkg_name)
+    whole_member_pkgs = [p for p in whole_pkgs if p != root_pkg]
+    if whole_member_pkgs:
+        pkg_flags = [arg for p in whole_member_pkgs for arg in ("-p", p)]
+        nextest_cmds.append(["cargo", "nextest", "run", *pkg_flags, "--no-tests", "warn"])
+        test_involved_pkgs.update(whole_member_pkgs)
+
+    root_sel = selections[root_pkg]
+    if root_sel.all_targets:
+        nextest_cmds.append(
+            ["cargo", "nextest", "run", "-p", root_pkg, "--bins", "--tests", "--no-tests", "warn"]
+        )
+        test_involved_pkgs.add(root_pkg)
+    elif root_sel.has_any_test_target(defer_lib_unit_tests=True):
+        target_flags = _build_nextest_target_flags(
+            root_sel,
+            graph.packages[root_pkg],
+            defer_lib_unit_tests=True,
+        )
+        if target_flags:
+            nextest_cmds.append(
+                ["cargo", "nextest", "run", "-p", root_pkg, *target_flags, "--no-tests", "warn"]
+            )
+            test_involved_pkgs.add(root_pkg)
+
+    for pkg_name in partial_pkgs:
+        if pkg_name == root_pkg:
+            continue
+        sel = selections[pkg_name]
+        if not sel.has_any_test_target():
+            continue
+        target_flags = _build_nextest_target_flags(sel, graph.packages[pkg_name])
+        if target_flags:
+            nextest_cmds.append(
+                ["cargo", "nextest", "run", "-p", pkg_name, *target_flags, "--no-tests", "warn"]
+            )
+            test_involved_pkgs.add(pkg_name)
 
     doctest_pkgs = [
         p
@@ -644,7 +673,6 @@ def compute_affected_scope(
         )
         test_involved_pkgs.add("cosmos-planet")
 
-    root_sel = selections[graph.root_package]
     if (
         root_sel.all_targets
         or root_sel.all_integration_tests
@@ -656,7 +684,7 @@ def compute_affected_scope(
                 "nextest",
                 "run",
                 "-p",
-                graph.root_package,
+                root_pkg,
                 "--test",
                 "test_harness_foundations",
                 "-E",
@@ -665,31 +693,16 @@ def compute_affected_scope(
                 "fail",
             ]
         )
-        test_involved_pkgs.add(graph.root_package)
-
-    bench_cmds: list[list[str]] = []
-    bench_involved_pkgs: set[str] = set()
-    for pkg_name in ordered_pkgs:
-        pkg_info = graph.packages[pkg_name]
-        sel = selections[pkg_name]
-        if not sel.has_any_bench_target(pkg_info):
-            continue
-        bench_involved_pkgs.add(pkg_name)
-        if sel.all_targets or sel.all_benches:
-            bench_cmds.append(["cargo", "bench", "-p", pkg_name, "--benches", "--no-run"])
-        else:
-            bench_flags = [arg for b in sorted(sel.benches) for arg in ("--bench", b)]
-            bench_cmds.append(["cargo", "bench", "-p", pkg_name, *bench_flags, "--no-run"])
+        test_involved_pkgs.add(root_pkg)
 
     def any_transitively_touches(pkgs: Iterable[str], targets: set[str]) -> bool:
         return any(bool(graph.all_deps_closure[p] & targets) for p in pkgs)
 
-    native_audio_input_Switch = {"cosmos-audio", graph.root_package}
-    gpu_targets = {"cosmos-render", "cosmos-test-harness", graph.root_package}
+    native_audio_input_targets = {"cosmos-audio", root_pkg}
+    gpu_targets = {"cosmos-render", "cosmos-test-harness", root_pkg}
 
     run_test = bool(nextest_cmds or doctest_cmd or determinism_cmds)
     run_lint = bool(clippy_cmds)
-    run_benches = bool(bench_cmds)
 
     return {
         "full_workspace": full_workspace,
@@ -699,27 +712,23 @@ def compute_affected_scope(
         "run_fmt": needs_fmt,
         "run_lint": run_lint,
         "run_test": run_test,
-        "run_benches": run_benches,
         "lint_needs_alsa_udev": run_lint
-        and any_transitively_touches(affected_packages, native_audio_input_Switch),
+        and any_transitively_touches(affected_packages, native_audio_input_targets),
         "test_needs_alsa_udev": run_test
-        and any_transitively_touches(test_involved_pkgs, native_audio_input_Switch),
+        and any_transitively_touches(test_involved_pkgs, native_audio_input_targets),
         "test_needs_vulkan": run_test
         and any_transitively_touches(test_involved_pkgs, gpu_targets),
-        "bench_needs_alsa_udev": run_benches
-        and any_transitively_touches(bench_involved_pkgs, native_audio_input_Switch),
         "clippy_cmds": clippy_cmds,
         "nextest_cmds": nextest_cmds,
         "doctest_cmd": doctest_cmd,
         "determinism_cmds": determinism_cmds,
-        "bench_cmds": bench_cmds,
     }
 
 
 def _build_clippy_target_flags(sel: TargetSelection, pkg: PackageInfo) -> list[str]:
     flags: list[str] = []
     if sel.lib_unit_tests and pkg.has_lib:
-        flags.extend(["--lib", "--tests"] if False else ["--lib"])
+        flags.append("--lib")
     for bin_name in sorted(sel.bins):
         flags.extend(["--bin", bin_name])
     if sel.all_integration_tests:
@@ -732,18 +741,19 @@ def _build_clippy_target_flags(sel: TargetSelection, pkg: PackageInfo) -> list[s
     else:
         for bench_name in sorted(sel.benches):
             flags.extend(["--bench", bench_name])
-    # Notice `cargo clippy --lib` checks library code without `#[cfg(test)]`;
-    # when unit tests inside `src/` are affected (e.g. `assets/reactions.toml`
-    # or `assets/triangle_test.gltf` inside `bin/cosmos`), passing `--profile test`
-    # ensures `#[cfg(test)]` blocks inside `--lib` / `--bin` are linted too.
     if (sel.lib_unit_tests or sel.bins) and "--tests" not in flags:
         flags.extend(["--profile", "test"])
     return flags
 
 
-def _build_nextest_target_flags(sel: TargetSelection, pkg: PackageInfo) -> list[str]:
+def _build_nextest_target_flags(
+    sel: TargetSelection,
+    pkg: PackageInfo,
+    *,
+    defer_lib_unit_tests: bool = False,
+) -> list[str]:
     flags: list[str] = []
-    if sel.lib_unit_tests and pkg.has_lib:
+    if not defer_lib_unit_tests and sel.lib_unit_tests and pkg.has_lib:
         flags.append("--lib")
     for bin_name in sorted(sel.bins):
         flags.extend(["--bin", bin_name])
@@ -788,11 +798,9 @@ def _write_github_output(output_path: Path, plan: dict[str, object]) -> None:
         "run_fmt",
         "run_lint",
         "run_test",
-        "run_benches",
         "lint_needs_alsa_udev",
         "test_needs_alsa_udev",
         "test_needs_vulkan",
-        "bench_needs_alsa_udev",
     )
     json_keys = (
         "affected_packages",
@@ -800,7 +808,6 @@ def _write_github_output(output_path: Path, plan: dict[str, object]) -> None:
         "nextest_cmds",
         "doctest_cmd",
         "determinism_cmds",
-        "bench_cmds",
     )
     lines: list[str] = []
     for key in bool_keys:
@@ -821,7 +828,7 @@ def _write_github_summary(summary_path: Path, plan: dict[str, object]) -> None:
         f"- **Changed files**: {len(plan['changed_files'])}",
         f"- **Affected packages ({len(plan['affected_packages'])})**: {pkgs}",
         f"- **Jobs**: fmt=`{plan['run_fmt']}`, lint=`{plan['run_lint']}`, "
-        f"test=`{plan['run_test']}`, benches=`{plan['run_benches']}`",
+        f"test=`{plan['run_test']}`",
     ]
     if plan["unmapped_files"]:
         unmapped = ", ".join(f"`{p}`" for p in plan["unmapped_files"])

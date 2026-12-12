@@ -3,8 +3,8 @@
 
 Validates that `load_workspace_graph` matches `cargo metadata --no-deps` on the
 live Cosmos workspace and checks package/target scoping across docs, binary UI,
-integration tests, benchmarks, cross-directory assets, mid-tier crates, and
-fail-closed fallback paths.
+integration tests, benchmarks, cross-directory assets, mid-tier crates,
+15-minute PR test budgeting, and fail-closed fallback paths.
 """
 
 from __future__ import annotations
@@ -77,6 +77,7 @@ class AffectedScopeTests(unittest.TestCase):
                 "LICENSE",
                 "specs/05-rendering-pipeline.md",
                 "specs/10-testing-quality-and-tooling.md",
+                ".github/workflows/nightly.yml",
                 ".github/workflows/release.yml",
                 ".github/workflows/dep-check.yml",
             ],
@@ -86,7 +87,6 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertFalse(plan["run_fmt"])
         self.assertFalse(plan["run_lint"])
         self.assertFalse(plan["run_test"])
-        self.assertFalse(plan["run_benches"])
 
     def test_root_binary_only_ui_edit_isolates_to_bin_cosmos(self) -> None:
         plan = affected_scope.compute_affected_scope(
@@ -98,7 +98,6 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertTrue(plan["run_fmt"])
         self.assertTrue(plan["run_lint"])
         self.assertTrue(plan["run_test"])
-        self.assertFalse(plan["run_benches"])
         self.assertIsNone(plan["doctest_cmd"])
         self.assertEqual(plan["determinism_cmds"], [])
         self.assertEqual(
@@ -109,7 +108,6 @@ class AffectedScopeTests(unittest.TestCase):
     def test_single_integration_test_edit_isolates_to_that_test_binary(self) -> None:
         plan = affected_scope.compute_affected_scope(self.graph, ["tests/i18n.rs"])
         self.assertEqual(plan["affected_packages"], ["cosmos"])
-        self.assertFalse(plan["run_benches"])
         self.assertIsNone(plan["doctest_cmd"])
         self.assertEqual(plan["determinism_cmds"], [])
         self.assertEqual(
@@ -117,7 +115,7 @@ class AffectedScopeTests(unittest.TestCase):
             [["cargo", "nextest", "run", "-p", "cosmos", "--test", "i18n", "--no-tests", "warn"]],
         )
 
-    def test_benchmark_only_edit_skips_nextest_and_runs_single_bench_compile(self) -> None:
+    def test_benchmark_only_edit_runs_bench_clippy_and_skips_nextest(self) -> None:
         plan = affected_scope.compute_affected_scope(
             self.graph,
             ["benches/ray_march.rs", "assets/scripts/benchmark_processor.py"],
@@ -126,10 +124,9 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertTrue(plan["run_fmt"])
         self.assertTrue(plan["run_lint"])
         self.assertFalse(plan["run_test"])
-        self.assertTrue(plan["run_benches"])
         self.assertEqual(
-            plan["bench_cmds"],
-            [["cargo", "bench", "-p", "cosmos", "--bench", "ray_march", "--bench", "script_runtime", "--no-run"]],
+            plan["clippy_cmds"][0][:8],
+            ["cargo", "clippy", "-p", "cosmos", "--bench", "ray_march", "--bench", "script_runtime"],
         )
 
     def test_shader_asset_edit_propagates_only_through_render_dependents(self) -> None:
@@ -143,6 +140,23 @@ class AffectedScopeTests(unittest.TestCase):
             ["cosmos", "cosmos-render", "cosmos-test-harness"],
         )
         self.assertTrue(plan["test_needs_vulkan"])
+        self.assertEqual(
+            plan["nextest_cmds"],
+            [
+                [
+                    "cargo",
+                    "nextest",
+                    "run",
+                    "-p",
+                    "cosmos-render",
+                    "-p",
+                    "cosmos-test-harness",
+                    "--no-tests",
+                    "warn",
+                ],
+                ["cargo", "nextest", "run", "-p", "cosmos", "--bins", "--tests", "--no-tests", "warn"],
+            ],
+        )
 
     def test_member_integration_test_edit_does_not_cascade_downstream(self) -> None:
         plan = affected_scope.compute_affected_scope(
@@ -153,7 +167,6 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertFalse(plan["lint_needs_alsa_udev"])
         self.assertFalse(plan["test_needs_alsa_udev"])
         self.assertTrue(plan["test_needs_vulkan"])
-        self.assertFalse(plan["run_benches"])
         self.assertEqual(
             plan["nextest_cmds"],
             [
@@ -181,7 +194,6 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertFalse(plan["lint_needs_alsa_udev"])
         self.assertFalse(plan["test_needs_alsa_udev"])
         self.assertFalse(plan["test_needs_vulkan"])
-        self.assertFalse(plan["run_benches"])
         self.assertIsNone(plan["doctest_cmd"])
 
     def test_planet_edit_triggers_determinism_while_server_edit_only_runs_root_determinism(self) -> None:
@@ -198,7 +210,7 @@ class AffectedScopeTests(unittest.TestCase):
         )
         self.assertEqual(server_plan["affected_packages"], ["cosmos", "cosmos-server"])
 
-    def test_root_manifest_and_unknown_paths_fail_closed_to_full_workspace(self) -> None:
+    def test_full_workspace_defers_heavy_cosmos_lib_unit_tests_to_nightly(self) -> None:
         for path in (
             "Cargo.lock",
             ".cargo/config.toml",
@@ -209,6 +221,14 @@ class AffectedScopeTests(unittest.TestCase):
             plan = affected_scope.compute_affected_scope(self.graph, [path])
             self.assertTrue(plan["full_workspace"], f"{path} must trigger full workspace")
             self.assertEqual(len(plan["affected_packages"]), len(self.graph.packages))
+            self.assertIn(
+                ["cargo", "nextest", "run", "-p", "cosmos", "--bins", "--tests", "--no-tests", "warn"],
+                plan["nextest_cmds"],
+            )
+            self.assertNotIn(
+                ["cargo", "nextest", "run", "--workspace", "--no-tests", "warn"],
+                plan["nextest_cmds"],
+            )
             if path != "assets/unmapped_new_asset.dat":
                 self.assertEqual(plan["unmapped_files"], [], f"{path} must be recognized explicitly")
 

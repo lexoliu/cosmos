@@ -1,10 +1,15 @@
-# Unified Linux CI for Cosmos (spec 10).
+# Unified Linux per-change CI gate for Cosmos (spec 10).
 #
+# Every job on the PR and merge-queue path is budgeted under 15 minutes.
 # `scope` computes the exact affected workspace packages and Cargo targets from
 # changed paths, Cargo manifests, `src/lib.rs` module boundaries, and
 # cross-directory `assets/**` / `tests/golden/**` embeddings. Downstream jobs
 # run only when something they read is affected, while `CI result` always runs
 # so required status checks and merge queues never stall on skipped jobs.
+#
+# Longer-running certification checks (the full `cosmos --lib` world-prewarm
+# unit test suite and release-profile benchmark compilation) run in
+# `.github/workflows/nightly.yml`.
 
 name: CI
 
@@ -12,17 +17,22 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize]
   merge_group:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  RUSTUP_MAX_RETRIES: "10"
+  CARGO_INCREMENTAL: 0
   # audiopus_sys's bundled opus CMakeLists predates CMake 3.5, which CMake 4
   # refuses outright.
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
@@ -36,16 +46,13 @@ jobs:
       run_fmt: ${{ steps.plan.outputs.run_fmt }}
       run_lint: ${{ steps.plan.outputs.run_lint }}
       run_test: ${{ steps.plan.outputs.run_test }}
-      run_benches: ${{ steps.plan.outputs.run_benches }}
       lint_needs_alsa_udev: ${{ steps.plan.outputs.lint_needs_alsa_udev }}
       test_needs_alsa_udev: ${{ steps.plan.outputs.test_needs_alsa_udev }}
       test_needs_vulkan: ${{ steps.plan.outputs.test_needs_vulkan }}
-      bench_needs_alsa_udev: ${{ steps.plan.outputs.bench_needs_alsa_udev }}
       clippy_cmds: ${{ steps.plan.outputs.clippy_cmds }}
       nextest_cmds: ${{ steps.plan.outputs.nextest_cmds }}
       doctest_cmd: ${{ steps.plan.outputs.doctest_cmd }}
       determinism_cmds: ${{ steps.plan.outputs.determinism_cmds }}
-      bench_cmds: ${{ steps.plan.outputs.bench_cmds }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -110,7 +117,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: scope
     if: needs.scope.outputs.run_lint == 'true'
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Reclaim runner disk
@@ -124,6 +131,7 @@ jobs:
       - uses: water-rs/stow@main
         with:
           shared-key: linux-dev
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
       - name: Run Clippy on affected scope
         env:
           CLIPPY_CMDS: ${{ needs.scope.outputs.clippy_cmds }}
@@ -140,7 +148,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: scope
     if: needs.scope.outputs.run_test == 'true'
-    timeout-minutes: 35
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Reclaim runner disk
@@ -166,7 +174,8 @@ jobs:
       - uses: water-rs/stow@main
         with:
           shared-key: linux-dev
-      - name: Run Nextest on affected targets
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
+      - name: Run Nextest on affected fast targets
         if: needs.scope.outputs.nextest_cmds != '[]'
         env:
           NEXTEST_CMDS: ${{ needs.scope.outputs.nextest_cmds }}
@@ -209,39 +218,11 @@ jobs:
           subprocess.run(cmd, check=True)
           PY
 
-  benches:
-    name: Benchmarks compile
-    runs-on: ubuntu-latest
-    needs: scope
-    if: needs.scope.outputs.run_benches == 'true'
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Reclaim runner disk
-        uses: ./.github/actions/reclaim-runner-disk
-      - name: Install native audio and input headers
-        if: needs.scope.outputs.bench_needs_alsa_udev == 'true'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: water-rs/stow@main
-        with:
-          shared-key: linux-bench
-      - name: Compile affected benchmarks
-        env:
-          BENCH_CMDS: ${{ needs.scope.outputs.bench_cmds }}
-        run: |
-          python3 - <<'PY'
-          import json, os, shlex, subprocess
-          for cmd in json.loads(os.environ["BENCH_CMDS"]):
-              print("+", shlex.join(cmd), flush=True)
-              subprocess.run(cmd, check=True)
-          PY
-
   ci-result:
     name: CI result
     runs-on: ubuntu-latest
     if: always()
-    needs: [scope, format, lint, test, benches]
+    needs: [scope, format, lint, test]
     timeout-minutes: 5
     steps:
       - name: Check upstream job outcomes
@@ -250,24 +231,21 @@ jobs:
           FORMAT_RESULT: ${{ needs.format.result }}
           LINT_RESULT: ${{ needs.lint.result }}
           TEST_RESULT: ${{ needs.test.result }}
-          BENCHES_RESULT: ${{ needs.benches.result }}
         run: |
           python3 - <<'PY'
           import os, sys
-          scope = os.environ["SCOPE_RESULT"]
           results = {
-              "scope": scope,
+              "scope": os.environ["SCOPE_RESULT"],
               "format": os.environ["FORMAT_RESULT"],
               "lint": os.environ["LINT_RESULT"],
               "test": os.environ["TEST_RESULT"],
-              "benches": os.environ["BENCHES_RESULT"],
           }
           for job, outcome in results.items():
               print(f"{job}: {outcome}")
           bad = []
-          if scope != "success":
-              bad.append(f"scope={scope}")
-          for job in ("format", "lint", "test", "benches"):
+          if results["scope"] != "success":
+              bad.append(f"scope={results['scope']}")
+          for job in ("format", "lint", "test"):
               if results[job] not in ("success", "skipped"):
                   bad.append(f"{job}={results[job]}")
           if bad:

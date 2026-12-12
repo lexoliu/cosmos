@@ -140,7 +140,6 @@ impl BiomeRegistry {
         self.biomes.is_empty()
     }
 
-    #[must_use]
     pub fn iter(&self) -> impl Iterator<Item = (BiomeId, &BiomeDef)> {
         self.biomes
             .iter()

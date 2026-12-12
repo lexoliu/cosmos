@@ -18,7 +18,7 @@ use cosmos_core::coord::{LocalPos, WorldPos};
 use cosmos_core::direction::Direction;
 use cosmos_core::identity::IdentityCode;
 use cosmos_net::{PlayerId, PlayerPresence, ServerPacket};
-use cosmos_planet::GameWorld;
+use cosmos_planet::{GameWorld, SpawnArea};
 
 #[test]
 fn interaction_brush_and_symmetry_work() {
@@ -368,7 +368,12 @@ fn signal_probe_hud_surfaces_target_machine_diagnostics() {
         .target_diagnostics
         .expect("signal probe should expose diagnostics");
     assert_eq!(diagnostics.title, "Signal Probe");
-    assert!(diagnostics.lines.iter().any(|line| line == "Machine Working"));
+    assert!(
+        diagnostics
+            .lines
+            .iter()
+            .any(|line| line == "Machine Working")
+    );
     assert!(diagnostics.lines.iter().any(|line| line == "Progress 0%"));
     assert!(diagnostics.lines.iter().any(|line| line == "Power 100%"));
 }
@@ -550,7 +555,7 @@ fn session_for_hud() -> InGameSession {
         .expect("missing start planet")
         .clone();
     let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-    world.prewarm_spawn_area(&active_planet, 1);
+    world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
     InGameSession::new(
         world,
         active_planet,

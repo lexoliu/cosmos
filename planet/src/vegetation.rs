@@ -118,7 +118,12 @@ impl VegetationRegistry {
         self.species.len()
     }
 
+    /// Whether this holds nothing at all.
     #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.species.is_empty()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &VegetationSpeciesDef> {
         self.species.iter()
     }

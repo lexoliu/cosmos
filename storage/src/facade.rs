@@ -18,6 +18,17 @@ pub enum StorageCommand {
     AppendChat(ChatRecord),
 }
 
+/// The storage worker is no longer accepting commands.
+///
+/// `tokio`'s own send error hands the whole command back, which for a chunk
+/// write means carrying a full `ChunkRecord` in the error path of every call —
+/// large enough that clippy flags it, and useless to callers besides: once the
+/// worker has stopped there is nowhere to put the command. The only fact worth
+/// reporting is that the queue is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the storage worker has stopped accepting commands")]
+pub struct StorageQueueClosed;
+
 #[derive(Debug, Clone)]
 pub struct StorageFacade {
     tx: mpsc::Sender<StorageCommand>,
@@ -29,37 +40,29 @@ impl StorageFacade {
         Self { tx }
     }
 
-    pub async fn enqueue_dirty_chunk(
-        &self,
-        record: ChunkRecord,
-    ) -> Result<(), mpsc::error::SendError<StorageCommand>> {
-        self.tx
-            .send(StorageCommand::WriteChunk(DirtyChunk { record }))
+    pub async fn enqueue_dirty_chunk(&self, record: ChunkRecord) -> Result<(), StorageQueueClosed> {
+        self.send(StorageCommand::WriteChunk(DirtyChunk { record }))
             .await
     }
 
-    pub async fn enqueue_event(
-        &self,
-        event: Vec<u8>,
-    ) -> Result<(), mpsc::error::SendError<StorageCommand>> {
-        self.tx.send(StorageCommand::WriteEvent(event)).await
+    pub async fn enqueue_event(&self, event: Vec<u8>) -> Result<(), StorageQueueClosed> {
+        self.send(StorageCommand::WriteEvent(event)).await
     }
 
     pub async fn enqueue_script(
         &self,
         key: [u8; WORLD_POS_KEY_LEN],
         record: ScriptRecord,
-    ) -> Result<(), mpsc::error::SendError<StorageCommand>> {
-        self.tx
-            .send(StorageCommand::WriteScript { key, record })
-            .await
+    ) -> Result<(), StorageQueueClosed> {
+        self.send(StorageCommand::WriteScript { key, record }).await
     }
 
-    pub async fn append_chat(
-        &self,
-        record: ChatRecord,
-    ) -> Result<(), mpsc::error::SendError<StorageCommand>> {
-        self.tx.send(StorageCommand::AppendChat(record)).await
+    pub async fn append_chat(&self, record: ChatRecord) -> Result<(), StorageQueueClosed> {
+        self.send(StorageCommand::AppendChat(record)).await
+    }
+
+    async fn send(&self, command: StorageCommand) -> Result<(), StorageQueueClosed> {
+        self.tx.send(command).await.map_err(|_| StorageQueueClosed)
     }
 }
 

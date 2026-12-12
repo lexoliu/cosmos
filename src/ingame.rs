@@ -546,7 +546,7 @@ impl InGameSession {
             stats: Self::initial_stats(game_mode),
             scent_trail: VecDeque::new(),
             machine_panel: None,
-            world_tick: 0,
+            world_tick: crate::world_time::NEW_WORLD_TICK,
             remote_input_tick: 0,
             remote_prediction: PredictionHistory::new(),
             pending_remote_authoritative_ticks: VecDeque::new(),
@@ -910,7 +910,30 @@ impl InGameSession {
         self.extract_from_machine(panel.pos)
     }
 
+    /// Whether this session's world is owned by a remote server.
     #[must_use]
+    pub fn is_remote(&self) -> bool {
+        self.session_mode == SessionMode::Remote
+    }
+
+    /// Place the player at `position`, for the client-side body to drive.
+    ///
+    /// The body integrates a continuous position; gameplay works in whole
+    /// voxels, so once a frame the body reports which voxel it now occupies and
+    /// the actor pose follows. Local sessions only: a remote session's position
+    /// is the server's to decide, and goes through the prediction path instead.
+    pub fn set_player_voxel(&mut self, position: WorldPos) {
+        assert!(
+            !self.is_remote(),
+            "remote player position is server-authoritative"
+        );
+        if self.player.pose.position == position {
+            return;
+        }
+        self.player.pose.position = position;
+        self.record_player_scent(position);
+    }
+
     pub fn player_position(&self) -> WorldPos {
         self.player.pose().position
     }
@@ -1400,23 +1423,21 @@ impl InGameSession {
             return false;
         };
         match command {
-            ChatCommand::Say { content } => {
-                match self.session_mode {
-                    SessionMode::Local => {
-                        self.chat.push(ChatEntry {
-                            sender: sender.to_owned(),
-                            content: content.clone(),
-                            kind: ChatMessageKind::Player,
-                        });
-                        self.pending_packets
-                            .push(ServerPacket::chat_broadcast(sender, content));
-                    }
-                    SessionMode::Remote => {
-                        self.pending_client_packets
-                            .push(ClientPacket::chat(content));
-                    }
+            ChatCommand::Say { content } => match self.session_mode {
+                SessionMode::Local => {
+                    self.chat.push(ChatEntry {
+                        sender: sender.to_owned(),
+                        content: content.clone(),
+                        kind: ChatMessageKind::Player,
+                    });
+                    self.pending_packets
+                        .push(ServerPacket::chat_broadcast(sender, content));
                 }
-            }
+                SessionMode::Remote => {
+                    self.pending_client_packets
+                        .push(ClientPacket::chat(content));
+                }
+            },
             ChatCommand::Whisper { player, content } => {
                 self.chat.push(ChatEntry {
                     sender: sender.to_owned(),
@@ -1534,18 +1555,15 @@ impl InGameSession {
 
     #[must_use]
     pub fn next_hint(&self) -> Option<AchievementId> {
-        for id in [
+        [
             AchievementId::new("lumberjack"),
             AchievementId::new("home_sweet_home"),
             AchievementId::new("alchemist"),
             AchievementId::new("automation_pioneer"),
             AchievementId::new("liftoff"),
-        ] {
-            if !self.progress.is_unlocked(&id) {
-                return Some(id);
-            }
-        }
-        None
+        ]
+        .into_iter()
+        .find(|id| !self.progress.is_unlocked(id))
     }
 
     pub fn select_slot(&mut self, slot: usize) {
@@ -1841,15 +1859,14 @@ impl InGameSession {
                 continue;
             };
             let result = machine.state.tick(&self.recipes, &self.items);
-            if result.produced_outputs {
-                if machine
+            if result.produced_outputs
+                && machine
                     .state
                     .output_buffer
                     .iter()
                     .any(|stack| self.items.material_of(stack.item) == Some(3))
-                {
-                    smelted_iron += 1;
-                }
+            {
+                smelted_iron += 1;
             }
         }
         if smelted_iron > 0 {
@@ -1868,7 +1885,7 @@ impl InGameSession {
     }
 
     pub fn drain_packets(&mut self) -> Vec<ServerPacket> {
-        self.pending_packets.drain(..).collect()
+        std::mem::take(&mut self.pending_packets)
     }
 
     fn clear_remote_block_state(&mut self, pos: WorldPos) {
@@ -1951,7 +1968,10 @@ impl InGameSession {
 
     fn apply_remote_creature_update(&mut self, update: &cosmos_net::CreatureUpdate) {
         let Some(creature) = self.creatures.get_mut(&update.creature_id) else {
-            panic!("remote creature update referenced unknown id {}", update.creature_id);
+            panic!(
+                "remote creature update referenced unknown id {}",
+                update.creature_id
+            );
         };
         let origin = creature.actor.pose().position;
         if origin != update.pose.position {
@@ -1976,7 +1996,10 @@ impl InGameSession {
 
     fn apply_remote_creature_death(&mut self, death: &cosmos_net::CreatureDeath) {
         let Some(creature) = self.creatures.remove(&death.creature_id) else {
-            panic!("remote creature death referenced unknown id {}", death.creature_id);
+            panic!(
+                "remote creature death referenced unknown id {}",
+                death.creature_id
+            );
         };
         assert_eq!(
             creature.actor.pose().position,
@@ -2022,15 +2045,10 @@ impl InGameSession {
         };
         state.processor.compiled_cache = None;
         state.processor.running = script.running;
-        self.machine_blocks.insert(script.pos, state.machine.clone());
-        let _ = self
-            .processor_radios
-            .entry(script.pos)
-            .or_insert_with(FxHashMap::default);
-        let _ = self
-            .processor_disks
-            .entry(script.pos)
-            .or_insert_with(FxHashMap::default);
+        self.machine_blocks
+            .insert(script.pos, state.machine.clone());
+        let _ = self.processor_radios.entry(script.pos).or_default();
+        let _ = self.processor_disks.entry(script.pos).or_default();
         if let Some(editor) = &mut self.script_editor
             && editor.pos == script.pos
         {
@@ -2181,7 +2199,8 @@ impl InGameSession {
                 self.pending_remote_authoritative_ticks.push_back(*tick);
             }
             ServerPacket::EntityUpdate { player, position } => {
-                if self.session_mode == SessionMode::Remote && self.remote_player_id == Some(*player)
+                if self.session_mode == SessionMode::Remote
+                    && self.remote_player_id == Some(*player)
                 {
                     let authoritative_position = WorldPos {
                         x: position.x.round() as i64,
@@ -2198,8 +2217,7 @@ impl InGameSession {
             ServerPacket::Welcome { .. }
             | ServerPacket::AuthChallenge { .. }
             | ServerPacket::Pong { .. }
-            | ServerPacket::VoiceFrame { .. }
-            => {}
+            | ServerPacket::VoiceFrame { .. } => {}
         }
     }
 
@@ -2292,16 +2310,16 @@ impl InGameSession {
             processor.processor.compiled_cache = None;
             processor.processor.running = false;
             let program = match editor.language {
-                ScriptLanguage::Python => cosmos_core::script::ScriptProgram::Python(
-                    cosmos_core::script::PythonSource {
+                ScriptLanguage::Python => {
+                    cosmos_core::script::ScriptProgram::Python(cosmos_core::script::PythonSource {
                         source_text: editor.editor_buffer.clone(),
-                    },
-                ),
-                ScriptLanguage::Wasm => cosmos_core::script::ScriptProgram::Wasm(
-                    cosmos_core::script::WasmComponent {
+                    })
+                }
+                ScriptLanguage::Wasm => {
+                    cosmos_core::script::ScriptProgram::Wasm(cosmos_core::script::WasmComponent {
                         component_bytes: wasm.expect("remote wasm save requires compiled bytes"),
-                    },
-                ),
+                    })
+                }
             };
             self.pending_client_packets.push(ClientPacket::ScriptSave {
                 id: processor.processor.id,
@@ -2536,14 +2554,8 @@ impl InGameSession {
 
     fn ensure_processor_block(&mut self, pos: WorldPos) {
         if self.processor_blocks.contains_key(&pos) {
-            let _ = self
-                .processor_radios
-                .entry(pos)
-                .or_insert_with(FxHashMap::default);
-            let _ = self
-                .processor_disks
-                .entry(pos)
-                .or_insert_with(FxHashMap::default);
+            let _ = self.processor_radios.entry(pos).or_default();
+            let _ = self.processor_disks.entry(pos).or_default();
             return;
         }
         let material = self.world.get_voxel_lazy(pos).material;
@@ -2629,13 +2641,18 @@ impl InGameSession {
         self.machine_panel = None;
         self.script_editor = None;
         self.target = None;
-        self.remote_input_tick = self.world_tick;
+        // A remote session's clock belongs to the server. Carrying the local
+        // start-of-day tick a fresh singleplayer world begins at into the
+        // server's tick space would put client input sequence numbers years
+        // ahead of the ticks they answer, and they never go backwards.
+        self.world_tick = 0;
+        self.remote_input_tick = 0;
         self.remote_prediction = PredictionHistory::new();
         self.pending_remote_authoritative_ticks.clear();
     }
 
     pub fn drain_client_packets(&mut self) -> Vec<ClientPacket> {
-        self.pending_client_packets.drain(..).collect()
+        std::mem::take(&mut self.pending_client_packets)
     }
 
     fn insert_selected_into_machine(&mut self, pos: WorldPos) -> bool {
@@ -2859,10 +2876,7 @@ impl InGameSession {
             && self.can_break_placed_voxel(pos)
     }
 
-    fn target_use_action_kind(
-        &self,
-        target: InteractionTarget,
-    ) -> Option<TargetActionPromptKind> {
+    fn target_use_action_kind(&self, target: InteractionTarget) -> Option<TargetActionPromptKind> {
         if !can_interact_with(&self.player, target.hit) {
             return None;
         }
@@ -3456,7 +3470,9 @@ impl InGameSession {
                     target,
                     seed_material,
                 )
-                .map_err(|error| format!("script agri.plant target {:?} failed: {}", target, error))?;
+                .map_err(|error| {
+                    format!("script agri.plant target {:?} failed: {}", target, error)
+                })?;
                 self.placed_voxels.insert(target);
                 Ok(())
             }
@@ -3530,7 +3546,7 @@ impl InGameSession {
             ScriptEffect::DiskWrite { addr, data } => {
                 self.processor_disks
                     .entry(processor_pos)
-                    .or_insert_with(FxHashMap::default)
+                    .or_default()
                     .insert(addr, data);
                 Ok(())
             }
@@ -3847,7 +3863,7 @@ impl InGameSession {
                         let _ = self
                             .world
                             .set_voxel_lazy(base, cosmos_core::voxel::Voxel::VACUUM);
-                        self.spawn_creature(&def, base);
+                        self.spawn_creature(def, base);
                         return true;
                     }
                     LocomotionType::Flying { .. } => {
@@ -3859,7 +3875,7 @@ impl InGameSession {
                         let _ = self
                             .world
                             .set_voxel_lazy(pos, cosmos_core::voxel::Voxel::VACUUM);
-                        self.spawn_creature(&def, pos);
+                        self.spawn_creature(def, pos);
                         return true;
                     }
                     LocomotionType::Burrowing { .. } => {
@@ -3876,7 +3892,7 @@ impl InGameSession {
                                 ..cosmos_core::voxel::Voxel::VACUUM
                             },
                         );
-                        self.spawn_creature(&def, pos);
+                        self.spawn_creature(def, pos);
                         return true;
                     }
                     LocomotionType::Aquatic { .. } => {
@@ -3896,7 +3912,7 @@ impl InGameSession {
                                 ..cosmos_core::voxel::Voxel::VACUUM
                             },
                         );
-                        self.spawn_creature(&def, pos);
+                        self.spawn_creature(def, pos);
                         return true;
                     }
                 }
@@ -3906,7 +3922,7 @@ impl InGameSession {
     }
 
     fn maintain_creature_population(&mut self) {
-        if self.world_tick % 180 != 0 {
+        if !self.world_tick.is_multiple_of(180) {
             return;
         }
         let mut species = FxHashSet::default();
@@ -4493,7 +4509,7 @@ impl InGameSession {
         match action {
             BehaviorNode::Wander { radius } => {
                 let stride = radius.max(2.0).round() as i64;
-                let sign = if (self.world_tick + id) % 2 == 0 {
+                let sign = if (self.world_tick + id).is_multiple_of(2) {
                     1
                 } else {
                     -1
@@ -4745,8 +4761,7 @@ impl InGameSession {
             &mut self.pending_packets,
             material,
             target,
-        )
-        {
+        ) {
             self.placed_voxels.remove(&origin);
             self.placed_voxels.insert(next);
             robot.traveled_voxels += 1;
@@ -4957,7 +4972,7 @@ mod tests {
     };
     use cosmos_net::{ClientPacket, PlayerId, PlayerPresence, ServerPacket, Tick};
     use cosmos_physics::KeplerOrbit;
-    use cosmos_planet::{GameWorld, PlanetRegistry, VegetationRegistry};
+    use cosmos_planet::{GameWorld, PlanetRegistry, SpawnArea, VegetationRegistry};
     use cosmos_script::SCRIPT_ACTION_RANGE;
     use cosmos_script::runtime::{OrbitContextSample, ThrusterSample};
     use rustc_hash::FxHashMap;
@@ -5110,7 +5125,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5131,7 +5146,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let session = InGameSession::new(
             world,
             active_planet,
@@ -5153,7 +5168,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -5191,7 +5206,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5247,7 +5262,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5287,7 +5302,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5337,7 +5352,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5378,7 +5393,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5436,7 +5451,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5483,7 +5498,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5523,7 +5538,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5586,7 +5601,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let item_registry = items();
         let pickaxe_item = item_id(&item_registry, "stone_pickaxe");
         let mut session = InGameSession::new(
@@ -5647,7 +5662,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -5667,7 +5682,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -5687,7 +5702,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let item_registry = items();
         let probe_item = item_id(&item_registry, "signal_probe");
         let mut session = InGameSession::new(
@@ -5746,7 +5761,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let item_registry = items();
         let probe_item = item_id(&item_registry, "signal_probe");
         let mut session = InGameSession::new(
@@ -5805,7 +5820,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let item_registry = items();
         let probe_item = item_id(&item_registry, "signal_probe");
         let mut session = InGameSession::new(
@@ -5872,7 +5887,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let session = InGameSession::new(
             world,
             active_planet,
@@ -5899,7 +5914,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -5923,7 +5938,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -5944,7 +5959,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let item_registry = items();
         let robot_item = item_id(&item_registry, "service_robot_unit");
         let furnace_item = item_id(&item_registry, "furnace_block");
@@ -6059,7 +6074,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let item_registry = items();
         let furnace_item = item_id(&item_registry, "furnace_block");
         let ore_item = item_id(&item_registry, "iron_ore_block");
@@ -6195,7 +6210,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let item_registry = items();
         let processor_item = item_id(&item_registry, "processor_block");
         let chip_item = item_id(&item_registry, "silicon_control_chip");
@@ -6266,7 +6281,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6317,7 +6332,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6372,7 +6387,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6437,7 +6452,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6491,7 +6506,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6572,7 +6587,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6701,7 +6716,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6801,7 +6816,7 @@ mod tests {
             .agriculture
             .get(&harvest_coord)
             .expect("agriculture chunk should exist");
-        assert!(chunk.crops.get(&harvest_local).is_none());
+        assert!(!chunk.crops.contains_key(&harvest_local));
         let planted = chunk
             .crops
             .get(&plant_local)
@@ -6826,7 +6841,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -6949,7 +6964,7 @@ mod tests {
             .agriculture
             .get(&coord)
             .expect("agriculture chunk should exist");
-        assert!(chunk.crops.get(&harvest_local).is_none());
+        assert!(!chunk.crops.contains_key(&harvest_local));
         let planted = chunk
             .crops
             .get(&plant_local)
@@ -6973,7 +6988,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7053,7 +7068,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7157,7 +7172,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7233,7 +7248,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7336,7 +7351,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7449,7 +7464,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7632,7 +7647,7 @@ mod tests {
             .map(|entry| entry.text.as_str())
             .collect::<Vec<_>>();
         assert!(
-            terminal_entries.iter().any(|entry| *entry == "logi-ok"),
+            terminal_entries.contains(&"logi-ok"),
             "terminal entries: {terminal_entries:?}"
         );
 
@@ -7661,7 +7676,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7729,7 +7744,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7740,7 +7755,21 @@ mod tests {
             recipes(),
             achievements(),
         );
-        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        // Site the processor next to the creature it is going to shoot.
+        //
+        // This used to sit two voxels above the player and assume the seeded
+        // fauna happened to land within weapon range of it — which held only
+        // while the surface under the spawn point happened to be within a
+        // couple of metres of the spawn altitude. Rescaling the planet moved
+        // the noise input and the assumption stopped holding. The subject here
+        // is a script firing a weapon, not where fauna spawn.
+        let (target_id, target_pos) = session
+            .creatures
+            .iter()
+            .map(|(id, creature)| (*id, creature.actor.pose.position))
+            .min_by_key(|(id, _)| *id)
+            .expect("bootstrapped creature");
+        let processor_pos = offset(target_pos, 2, 1, 0);
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
@@ -7750,21 +7779,15 @@ mod tests {
                 ..cosmos_core::voxel::Voxel::VACUUM
             },
         );
-        let (target_id, distance_sq) = session
-            .creatures
-            .iter()
-            .map(|(id, creature)| {
-                let pos = creature.actor.pose.position;
-                let dx = pos.x - processor_pos.x;
-                let dy = pos.y - processor_pos.y;
-                let dz = pos.z - processor_pos.z;
-                (*id, dx * dx + dy * dy + dz * dz)
-            })
-            .min_by_key(|(id, distance_sq)| (*distance_sq, *id))
-            .expect("bootstrapped creature");
+        let distance_sq = {
+            let dx = target_pos.x - processor_pos.x;
+            let dy = target_pos.y - processor_pos.y;
+            let dz = target_pos.z - processor_pos.z;
+            dx * dx + dy * dy + dz * dz
+        };
         assert!(
             distance_sq <= i64::from(SCRIPT_ACTION_RANGE) * i64::from(SCRIPT_ACTION_RANGE),
-            "nearest creature must be in script action range"
+            "the processor must be sited within weapon range of its target"
         );
 
         assert!(session.open_processor_editor(processor_pos));
@@ -7796,7 +7819,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7865,7 +7888,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7891,7 +7914,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7924,7 +7947,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7953,7 +7976,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -7997,7 +8020,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8042,7 +8065,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8069,7 +8092,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8137,7 +8160,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8165,7 +8188,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8196,7 +8219,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8239,7 +8262,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8291,7 +8314,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -8338,7 +8361,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -8392,7 +8415,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8479,7 +8502,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8506,7 +8529,14 @@ mod tests {
             position: cosmos_net::Vec3Wire::new(11.0, 12.0, 13.0),
         });
 
-        assert_eq!(session.player_position(), WorldPos { x: 11, y: 12, z: 13 });
+        assert_eq!(
+            session.player_position(),
+            WorldPos {
+                x: 11,
+                y: 12,
+                z: 13
+            }
+        );
         assert!(!session.tick_world());
     }
 
@@ -8515,7 +8545,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8543,7 +8573,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -8593,7 +8623,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -8625,8 +8655,10 @@ mod tests {
         let _ = session
             .world_mut()
             .set_voxel_lazy(moved_pos, cosmos_core::voxel::Voxel::VACUUM);
-        let material =
-            cosmos_core::creature::creature_display_material_runtime(&def, active_planet.surface_material);
+        let material = cosmos_core::creature::creature_display_material_runtime(
+            &def,
+            active_planet.surface_material,
+        );
 
         session.apply_server_packet(&ServerPacket::CreatureSpawn(cosmos_net::CreatureSpawn {
             creature_id: 88,
@@ -8640,7 +8672,10 @@ mod tests {
             variation: def.body_plan.variation,
             health: 17.0,
         }));
-        assert_eq!(session.world().voxels().get_voxel(spawn_pos).material, material);
+        assert_eq!(
+            session.world().voxels().get_voxel(spawn_pos).material,
+            material
+        );
         assert_eq!(
             session
                 .creatures
@@ -8662,14 +8697,14 @@ mod tests {
             fear: 0.2,
             fatigue: 0.1,
         }));
-        let creature = session
-            .creatures
-            .get(&88)
-            .expect("remote creature updated");
+        let creature = session.creatures.get(&88).expect("remote creature updated");
         assert_eq!(creature.actor.pose.position, moved_pos);
         assert_eq!(creature.health, 15.0);
         assert_eq!(session.world().voxels().get_voxel(spawn_pos).material, 0);
-        assert_eq!(session.world().voxels().get_voxel(moved_pos).material, material);
+        assert_eq!(
+            session.world().voxels().get_voxel(moved_pos).material,
+            material
+        );
         let death_pose = creature.actor.pose;
 
         session.apply_server_packet(&ServerPacket::CreatureDeath(cosmos_net::CreatureDeath {
@@ -8686,7 +8721,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8720,7 +8755,10 @@ mod tests {
         assert_eq!(processor.processor.chip, ComputeChip::SiliconControl);
         assert_eq!(processor.processor.language, ScriptLanguage::Python);
         assert!(processor.processor.running);
-        assert_eq!(session.world().voxels().get_voxel(pos).material, session.processor_material());
+        assert_eq!(
+            session.world().voxels().get_voxel(pos).material,
+            session.processor_material()
+        );
 
         assert!(session.open_processor_editor(pos));
         session.apply_server_packet(&ServerPacket::ScriptOutput {
@@ -8735,13 +8773,17 @@ mod tests {
             pos,
             error: "boom".into(),
         });
-        let editor = session.script_editor().expect("processor editor remains open");
+        let editor = session
+            .script_editor()
+            .expect("processor editor remains open");
         assert!(!editor.running);
         assert!(editor.terminal.iter().any(|entry| entry.text == "hi"));
-        assert!(editor
-            .terminal
-            .iter()
-            .any(|entry| entry.text == "saved processor script at tick 42"));
+        assert!(
+            editor
+                .terminal
+                .iter()
+                .any(|entry| entry.text == "saved processor script at tick 42")
+        );
         assert!(editor.terminal.iter().any(|entry| entry.text == "boom"));
         assert!(
             !session
@@ -8758,7 +8800,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet,
@@ -8776,9 +8818,11 @@ mod tests {
             achievement_id: "lumberjack".into(),
         });
 
-        assert!(session
-            .progress()
-            .is_unlocked(&cosmos_core::achievement::AchievementId::new("lumberjack")));
+        assert!(
+            session
+                .progress()
+                .is_unlocked(&cosmos_core::achievement::AchievementId::new("lumberjack"))
+        );
         assert_eq!(session.drain_toasts().len(), 1);
         assert!(matches!(
             session.chat().history().last(),
@@ -8792,7 +8836,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),
@@ -8847,7 +8891,7 @@ mod tests {
         let registry = registry();
         let active_planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         let mut session = InGameSession::new(
             world,
             active_planet.clone(),

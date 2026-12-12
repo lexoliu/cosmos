@@ -50,7 +50,11 @@ pub fn visible_chat_history_start(chat_message_ages: &[Duration], chat_open: boo
         .iter()
         .position(|elapsed| *elapsed < CHAT_HISTORY_VISIBLE_DURATION)
         .unwrap_or(chat_message_ages.len());
-    recent_start.max(chat_message_ages.len().saturating_sub(CHAT_HISTORY_CLOSED_LIMIT))
+    recent_start.max(
+        chat_message_ages
+            .len()
+            .saturating_sub(CHAT_HISTORY_CLOSED_LIMIT),
+    )
 }
 
 #[cfg(test)]

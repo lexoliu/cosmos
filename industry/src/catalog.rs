@@ -81,6 +81,14 @@ impl MachineRegistry {
         self.machines.len()
     }
 
+    /// Whether the registry is empty. An empty registry means nothing was
+    /// loaded, which callers check for rather than meeting it later as a
+    /// lookup failure.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.machines.is_empty()
+    }
+
     #[must_use]
     pub fn get_by_material(&self, material: MaterialId) -> Option<&MachineDef> {
         self.machines
@@ -88,7 +96,6 @@ impl MachineRegistry {
             .find(|machine| machine.material == material)
     }
 
-    #[must_use]
     pub fn iter(&self) -> impl Iterator<Item = &MachineDef> {
         self.machines.iter()
     }

@@ -744,13 +744,16 @@ fn prompt_text(
     trigger: TargetActionTrigger,
     strings: &HudStrings,
 ) -> Option<String> {
-    prompts.iter().find(|prompt| prompt.trigger == trigger).map(|prompt| {
-        format!(
-            "{} {}",
-            prompt_trigger_label(prompt.trigger, strings),
-            prompt_kind_label(prompt.kind, strings)
-        )
-    })
+    prompts
+        .iter()
+        .find(|prompt| prompt.trigger == trigger)
+        .map(|prompt| {
+            format!(
+                "{} {}",
+                prompt_trigger_label(prompt.trigger, strings),
+                prompt_kind_label(prompt.kind, strings)
+            )
+        })
 }
 
 fn prompt_trigger_label(trigger: TargetActionTrigger, strings: &HudStrings) -> &str {
@@ -983,7 +986,10 @@ impl TargetDiagnosticsViewModel {
                 "{} {}%",
                 strings.machine_progress, machine.progress_percent
             ));
-            lines.push(format!("{} {}%", strings.machine_power, machine.power_percent));
+            lines.push(format!(
+                "{} {}%",
+                strings.machine_power, machine.power_percent
+            ));
             lines.push(format!(
                 "{} {}/{} mW",
                 strings.machine_power,
@@ -1035,7 +1041,10 @@ impl TargetDiagnosticsViewModel {
             }
             if let Some(capacity) = logistics.capacity {
                 let stored = logistics.stored_items.unwrap_or(0);
-                lines.push(format!("{} {}/{}", strings.probe_capacity, stored, capacity));
+                lines.push(format!(
+                    "{} {}/{}",
+                    strings.probe_capacity, stored, capacity
+                ));
             } else if let Some(stored) = logistics.stored_items {
                 lines.push(format!("{} {}", strings.probe_stored, stored));
             }
@@ -1255,7 +1264,7 @@ fn body_part_view_model(health_value: u16, label: &str) -> BodyPartViewModel {
     }
 }
 
-fn brush_shape_label<'a>(shape: BrushShape, strings: &'a HudStrings) -> &'a str {
+fn brush_shape_label(shape: BrushShape, strings: &HudStrings) -> &str {
     match shape {
         BrushShape::Point => &strings.build_brush_point,
         BrushShape::Line => &strings.build_brush_line,
@@ -1282,7 +1291,7 @@ fn build_symmetry_label(symmetry: Option<MirrorPlane>, strings: &HudStrings) -> 
     }
 }
 
-fn machine_status_label<'a>(status: MachineStatus, strings: &'a HudStrings) -> &'a str {
+fn machine_status_label(status: MachineStatus, strings: &HudStrings) -> &str {
     match status {
         MachineStatus::Idle => &strings.machine_status_idle,
         MachineStatus::Working => &strings.machine_status_working,
@@ -1497,7 +1506,7 @@ mod tests {
     use crate::game_mode::GameMode;
     use crate::i18n::{Language, Localizer};
     use crate::ingame::InGameSession;
-    use cosmos_planet::GameWorld;
+    use cosmos_planet::{GameWorld, SpawnArea};
 
     #[test]
     fn line_brush_follows_facing_direction() {
@@ -1729,7 +1738,7 @@ mod tests {
             .expect("missing start planet")
             .clone();
         let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-        world.prewarm_spawn_area(&active_planet, 1);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
         InGameSession::new(
             world,
             active_planet,

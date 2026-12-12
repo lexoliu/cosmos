@@ -175,7 +175,6 @@ impl PoiRegistry {
         self.pois.iter().find(|poi| poi.name == name)
     }
 
-    #[must_use]
     pub fn iter(&self) -> impl Iterator<Item = &PoiDef> {
         self.pois.iter()
     }
@@ -183,6 +182,14 @@ impl PoiRegistry {
     #[must_use]
     pub fn len(&self) -> usize {
         self.pois.len()
+    }
+
+    /// Whether the registry loaded no entries. A registry that parsed but came
+    /// back empty means a truncated or misnamed asset, which callers check for
+    /// rather than discovering later as a lookup failure.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pois.is_empty()
     }
 }
 

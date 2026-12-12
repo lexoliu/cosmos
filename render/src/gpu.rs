@@ -6,7 +6,7 @@ use crate::context::{RenderContext, SurfaceConfig, select_present_mode};
 use crate::error::RenderError;
 use crate::platform::PlatformCapabilities;
 use crate::present::ComputePresenter;
-use crate::quality::RenderScale;
+use crate::quality::{QualityTier, RenderScale};
 
 #[derive(Debug)]
 pub struct GpuContext {
@@ -121,6 +121,10 @@ impl GpuContext {
     pub fn set_render_scale(&mut self, render_scale: RenderScale) {
         self.presenter
             .set_render_scale(&self.device, &self.queue, render_scale);
+    }
+
+    pub fn set_quality(&mut self, quality: QualityTier) {
+        self.presenter.set_quality(quality, &self.queue);
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {

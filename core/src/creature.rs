@@ -378,7 +378,14 @@ impl CreatureRegistry {
         self.creatures.len()
     }
 
+    /// Whether the registry loaded no entries. A registry that parsed but came
+    /// back empty means a truncated or misnamed asset, which callers check for
+    /// rather than discovering later as a lookup failure.
     #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.creatures.is_empty()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &CreatureDef> {
         self.creatures.iter()
     }

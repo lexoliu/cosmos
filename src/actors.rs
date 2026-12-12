@@ -332,7 +332,7 @@ pub fn candidate_directions(origin: WorldPos, target: WorldPos) -> Vec<Direction
     .into_iter()
     .filter_map(|(magnitude, direction)| direction.map(|direction| (magnitude, direction)))
     .collect::<Vec<_>>();
-    ranked.sort_by(|left, right| right.0.cmp(&left.0));
+    ranked.sort_by_key(|(magnitude, _)| std::cmp::Reverse(*magnitude));
     ranked.into_iter().map(|(_, direction)| direction).collect()
 }
 

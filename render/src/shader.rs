@@ -1,3 +1,16 @@
+//! WGSL sources, embedded at compile time, with `//!include` resolution.
+//!
+//! Passes that share logic — above all the voxel scene traversal every ray
+//! march needs — pull it in with a directive rather than each keeping a copy:
+//!
+//! ```wgsl
+//! //!include "common/scene.wgsl"
+//! ```
+//!
+//! Includes are resolved against the fixed table in [`INCLUDES`], so a shader
+//! can only pull in a module that was embedded at compile time; there is no
+//! filesystem access at runtime and no path traversal to worry about.
+
 use crate::pipeline::ComputeShaderKind;
 
 macro_rules! shader_source {
@@ -13,10 +26,12 @@ macro_rules! shader_source {
 pub mod sources {
     pub mod common {
         pub const TYPES_WGSL: &str = shader_source!("common/types.wgsl");
-        pub const MATH_WGSL: &str = shader_source!("common/math.wgsl");
-        pub const COLOR_WGSL: &str = shader_source!("common/color.wgsl");
-        pub const DDA_WGSL: &str = shader_source!("common/dda.wgsl");
         pub const NOISE_WGSL: &str = shader_source!("common/noise.wgsl");
+        pub const SCENE_WGSL: &str = shader_source!("common/scene.wgsl");
+        pub const MATERIAL_WGSL: &str = shader_source!("common/material.wgsl");
+        pub const CAMERA_WGSL: &str = shader_source!("common/camera.wgsl");
+        pub const SKY_WGSL: &str = shader_source!("common/sky.wgsl");
+        pub const TONEMAP_WGSL: &str = shader_source!("common/tonemap.wgsl");
     }
 
     pub const RAYMARCH_WGSL: &str = shader_source!("raymarch.wgsl");
@@ -25,40 +40,194 @@ pub mod sources {
     pub const GI_WGSL: &str = shader_source!("gi.wgsl");
     pub const DENOISE_WGSL: &str = shader_source!("denoise.wgsl");
     pub const REFLECT_WGSL: &str = shader_source!("reflect.wgsl");
-    pub const ATMOSPHERE_LUT_WGSL: &str = shader_source!("atmosphere_lut.wgsl");
     pub const ATMOSPHERE_WGSL: &str = shader_source!("atmosphere.wgsl");
-    pub const AERIAL_PERSPECTIVE_WGSL: &str = shader_source!("aerial_perspective.wgsl");
-    pub const WATER_WGSL: &str = shader_source!("water.wgsl");
-    pub const PROCEDURAL_TEX_WGSL: &str = shader_source!("procedural_tex.wgsl");
     pub const VOLUMETRIC_WGSL: &str = shader_source!("volumetric.wgsl");
-    pub const CLOUDS_WGSL: &str = shader_source!("clouds.wgsl");
-    pub const UPSCALE_WGSL: &str = shader_source!("upscale.wgsl");
     pub const BLOOM_WGSL: &str = shader_source!("bloom.wgsl");
+    pub const BLOOM_DOWNSAMPLE_WGSL: &str = shader_source!("bloom_downsample.wgsl");
+    pub const BLOOM_UPSAMPLE_WGSL: &str = shader_source!("bloom_upsample.wgsl");
     pub const EXPOSURE_WGSL: &str = shader_source!("exposure.wgsl");
-    pub const SSS_WGSL: &str = shader_source!("sss.wgsl");
     pub const COMPOSITE_WGSL: &str = shader_source!("composite.wgsl");
+    pub const COMPOSITE_RGBA16F_WGSL: &str = shader_source!("composite_rgba16f.wgsl");
+    pub const PRESENT_BGRA8_WGSL: &str = shader_source!("present_bgra8.wgsl");
+    pub const PRESENT_RGBA16F_WGSL: &str = shader_source!("present_rgba16f.wgsl");
+    pub const PRESENT_UPSCALE_BGRA8_WGSL: &str = shader_source!("present_upscale_bgra8.wgsl");
+    pub const PRESENT_UPSCALE_RGBA16F_WGSL: &str = shader_source!("present_upscale_rgba16f.wgsl");
+}
+
+/// Include name to embedded source. A directive naming anything outside this
+/// table is a build-time authoring mistake and panics.
+const INCLUDES: &[(&str, &str)] = &[
+    ("common/types.wgsl", sources::common::TYPES_WGSL),
+    ("common/noise.wgsl", sources::common::NOISE_WGSL),
+    ("common/scene.wgsl", sources::common::SCENE_WGSL),
+    ("common/material.wgsl", sources::common::MATERIAL_WGSL),
+    ("common/camera.wgsl", sources::common::CAMERA_WGSL),
+    ("common/sky.wgsl", sources::common::SKY_WGSL),
+    ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
+];
+
+const INCLUDE_PREFIX: &str = "//!include";
+
+/// The include name on a directive line, or `None` for any other line.
+fn include_target(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix(INCLUDE_PREFIX)?;
+    let quoted = rest.trim();
+    quoted
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+}
+
+fn include_source(name: &str) -> &'static str {
+    INCLUDES
+        .iter()
+        .find(|(include, _)| *include == name)
+        .map(|(_, source)| *source)
+        .unwrap_or_else(|| panic!("shader include {name:?} is not a known common module"))
+}
+
+/// Expand every `//!include` directive in `source`.
+///
+/// Includes are expanded once each, in first-seen order, so a module pulled in
+/// by two different passes of the same shader does not produce duplicate WGSL
+/// declarations. Expansion is a single pass: common modules are leaves and do
+/// not themselves include.
+#[must_use]
+pub fn resolve_includes(source: &str) -> String {
+    let mut expanded = Vec::new();
+    let mut out = String::with_capacity(source.len());
+    for line in source.lines() {
+        match include_target(line) {
+            Some(name) => {
+                if expanded.contains(&name) {
+                    continue;
+                }
+                expanded.push(name);
+                out.push_str(include_source(name));
+                out.push('\n');
+            }
+            None => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
 }
 
 #[must_use]
 pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
     match kind {
         ComputeShaderKind::Raymarch => sources::RAYMARCH_WGSL,
-        ComputeShaderKind::Shade => sources::SHADE_WGSL,
         ComputeShaderKind::Shadow => sources::SHADOW_WGSL,
         ComputeShaderKind::Gi => sources::GI_WGSL,
         ComputeShaderKind::Denoise => sources::DENOISE_WGSL,
+        ComputeShaderKind::Shade => sources::SHADE_WGSL,
         ComputeShaderKind::Reflect => sources::REFLECT_WGSL,
-        ComputeShaderKind::AtmosphereLut => sources::ATMOSPHERE_LUT_WGSL,
-        ComputeShaderKind::Atmosphere => sources::ATMOSPHERE_WGSL,
-        ComputeShaderKind::AerialPerspective => sources::AERIAL_PERSPECTIVE_WGSL,
-        ComputeShaderKind::Water => sources::WATER_WGSL,
-        ComputeShaderKind::ProceduralTex => sources::PROCEDURAL_TEX_WGSL,
         ComputeShaderKind::Volumetric => sources::VOLUMETRIC_WGSL,
-        ComputeShaderKind::Clouds => sources::CLOUDS_WGSL,
-        ComputeShaderKind::Upscale => sources::UPSCALE_WGSL,
-        ComputeShaderKind::Bloom => sources::BLOOM_WGSL,
+        ComputeShaderKind::Atmosphere => sources::ATMOSPHERE_WGSL,
+        ComputeShaderKind::BloomExtract => sources::BLOOM_WGSL,
+        ComputeShaderKind::BloomDownsample => sources::BLOOM_DOWNSAMPLE_WGSL,
+        ComputeShaderKind::BloomUpsample => sources::BLOOM_UPSAMPLE_WGSL,
         ComputeShaderKind::Exposure => sources::EXPOSURE_WGSL,
-        ComputeShaderKind::Sss => sources::SSS_WGSL,
         ComputeShaderKind::Composite => sources::COMPOSITE_WGSL,
+    }
+}
+
+/// Include-resolved source for a pass, ready to hand to `create_shader_module`.
+#[must_use]
+pub fn resolved_source_for(kind: ComputeShaderKind) -> String {
+    resolve_includes(source_for(kind))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ComputeShaderKind, INCLUDES, include_target, resolve_includes, resolved_source_for, sources,
+    };
+
+    #[test]
+    fn include_target_reads_quoted_names_only() {
+        assert_eq!(
+            include_target("//!include \"common/scene.wgsl\""),
+            Some("common/scene.wgsl")
+        );
+        assert_eq!(
+            include_target("    //!include \"common/math.wgsl\"  "),
+            Some("common/math.wgsl")
+        );
+        assert_eq!(include_target("// a normal comment"), None);
+        assert_eq!(include_target("fn main() {}"), None);
+        // Unquoted directives are not silently treated as an include.
+        assert_eq!(include_target("//!include common/scene.wgsl"), None);
+    }
+
+    #[test]
+    fn resolve_includes_substitutes_the_module_body() {
+        let resolved = resolve_includes("//!include \"common/scene.wgsl\"\nfn main() {}\n");
+        assert!(resolved.contains("fn sample_scene("));
+        assert!(resolved.contains("fn main() {}"));
+        assert!(!resolved.contains("//!include"));
+    }
+
+    #[test]
+    fn repeated_includes_are_expanded_once() {
+        let resolved = resolve_includes(
+            "//!include \"common/scene.wgsl\"\n//!include \"common/scene.wgsl\"\n",
+        );
+        assert_eq!(resolved.matches("fn sample_scene(").count(), 1);
+    }
+
+    #[test]
+    fn lines_without_directives_pass_through_unchanged() {
+        let source = "struct Params {\n    width: u32,\n}\n";
+        assert_eq!(resolve_includes(source), source);
+    }
+
+    #[test]
+    fn every_include_name_resolves() {
+        for (name, source) in INCLUDES {
+            assert!(!source.is_empty(), "include {name} is empty");
+            let resolved = resolve_includes(&format!("//!include \"{name}\"\n"));
+            assert!(!resolved.trim().is_empty(), "include {name} resolved empty");
+        }
+    }
+
+    /// Every pass that traverses the world must pull in the shared module and
+    /// must not declare its own `scene_words` binding or decode helpers.
+    #[test]
+    fn scene_passes_use_the_shared_traversal_module() {
+        let traversal_passes = [
+            ("raymarch", sources::RAYMARCH_WGSL),
+            ("shade", sources::SHADE_WGSL),
+            ("shadow", sources::SHADOW_WGSL),
+            ("gi", sources::GI_WGSL),
+            ("reflect", sources::REFLECT_WGSL),
+            ("volumetric", sources::VOLUMETRIC_WGSL),
+        ];
+        for (label, source) in traversal_passes {
+            assert!(
+                source.contains("//!include \"common/scene.wgsl\""),
+                "{label}.wgsl does not include the shared scene module"
+            );
+            assert!(
+                !source.contains("var<storage, read> scene_words"),
+                "{label}.wgsl declares scene_words itself instead of using the include"
+            );
+            assert!(
+                !source.contains("fn sample_scene("),
+                "{label}.wgsl carries its own copy of sample_scene"
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_sources_have_no_unexpanded_directives() {
+        for kind in ComputeShaderKind::ALL {
+            let resolved = resolved_source_for(*kind);
+            assert!(
+                !resolved.contains("//!include"),
+                "{kind:?} still has an unexpanded include"
+            );
+        }
     }
 }

@@ -1,7 +1,18 @@
+use crate::ui::visuals::translucent;
 use egui::{Align2, Color32, RichText};
 
 use crate::interaction::SurvivalHudViewModel;
 use crate::ui::frames::compact_panel_frame;
+
+/// Width of the corner survival panel, in points.
+const SURVIVAL_CLUSTER_WIDTH: f32 = 288.0;
+/// How far above the bottom edge the cluster sits.
+///
+/// Both this and the quickbar are anchored to the bottom, and at any ordinary
+/// window width their frames met in the middle. Lifting this one clear of the
+/// quickbar row keeps them apart whatever either ends up measuring, which
+/// matching their widths by hand did not.
+const QUICKBAR_ROW_CLEARANCE: f32 = 108.0;
 
 pub fn draw_survival_cluster(ctx: &egui::Context, hud: &SurvivalHudViewModel, frame_index: u32) {
     let meters = [
@@ -27,9 +38,14 @@ pub fn draw_survival_cluster(ctx: &egui::Context, hud: &SurvivalHudViewModel, fr
         },
     ];
     egui::Area::new("survival_cluster".into())
-        .anchor(Align2::LEFT_BOTTOM, [16.0, -16.0])
+        .anchor(Align2::LEFT_BOTTOM, [16.0, -QUICKBAR_ROW_CLEARANCE])
         .show(ctx, |ui| {
             compact_panel_frame().show(ui, |ui| {
+                // An auto-sized `Area` offers its content the whole window, and
+                // `vertical_centered` takes all of it — so without a width this
+                // corner panel stretched its frame clear across the screen and
+                // dimmed the play area behind it.
+                ui.set_max_width(SURVIVAL_CLUSTER_WIDTH);
                 ui.vertical_centered(|ui| {
                     draw_body_silhouette(ui, &hud.body_silhouette, frame_index);
                 });
@@ -57,7 +73,7 @@ fn draw_body_silhouette(
     let painter = ui.painter_at(rect);
     let center_x = rect.center().x;
     let top = rect.top() + 8.0;
-    let stroke = egui::Stroke::new(1.0, Color32::from_rgba_premultiplied(255, 255, 255, 36));
+    let stroke = egui::Stroke::new(1.0_f32, translucent(255, 255, 255, 36));
 
     let head_center = egui::pos2(center_x, top + 9.0);
     let head_radius = 9.0;
@@ -123,28 +139,40 @@ struct SurvivalMeterRow<'a> {
     value: u16,
 }
 
+/// Width of one meter column. The bar is narrower than this; the column has to
+/// fit the three-digit readout under it, which otherwise spilled into its
+/// neighbours and turned the row into a run of collided digits.
+const METER_COLUMN_WIDTH: f32 = 30.0;
+
 fn draw_vertical_survival_meter(ui: &mut egui::Ui, meter: SurvivalMeterRow<'_>) {
     let bar_size = egui::vec2(16.0, 76.0);
-    ui.vertical_centered(|ui| {
-        let (rect, response) = ui.allocate_exact_size(bar_size, egui::Sense::hover());
-        let painter = ui.painter_at(rect);
-        let fill_height = rect.height() * f32::from(meter.value.min(100)) / 100.0;
-        let fill_rect = egui::Rect::from_min_max(
-            egui::pos2(rect.left(), rect.bottom() - fill_height),
-            rect.right_bottom(),
-        );
-        painter.rect_filled(rect, 4.0, Color32::from_rgba_premultiplied(255, 255, 255, 18));
-        painter.rect_filled(fill_rect, 4.0, survival_meter_color(meter.value));
-        painter.rect_stroke(
-            rect,
-            4.0,
-            egui::Stroke::new(1.0, Color32::from_rgba_premultiplied(255, 255, 255, 32)),
-            egui::StrokeKind::Inside,
-        );
-        response.on_hover_text(format!("{} {}", meter.label, meter.value));
-        ui.add_space(4.0);
-        ui.small(RichText::new(meter.value.to_string()).strong().monospace());
-    });
+    // A sized sub-region per meter. Setting the width on the `ui` passed in
+    // sizes the whole row, not the column, which is why the readouts still ran
+    // into each other; the bar is 16 points wide and "100" is wider than that.
+    ui.allocate_ui_with_layout(
+        egui::vec2(METER_COLUMN_WIDTH, bar_size.y),
+        egui::Layout::top_down(egui::Align::Center),
+        |ui| {
+            let (rect, response) = ui.allocate_exact_size(bar_size, egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            let fill_height = rect.height() * f32::from(meter.value.min(100)) / 100.0;
+            let fill_rect = egui::Rect::from_min_max(
+                egui::pos2(rect.left(), rect.bottom() - fill_height),
+                rect.right_bottom(),
+            );
+            painter.rect_filled(rect, 4.0, translucent(255, 255, 255, 18));
+            painter.rect_filled(fill_rect, 4.0, survival_meter_color(meter.value));
+            painter.rect_stroke(
+                rect,
+                4.0,
+                egui::Stroke::new(1.0_f32, translucent(255, 255, 255, 32)),
+                egui::StrokeKind::Inside,
+            );
+            response.on_hover_text(format!("{} {}", meter.label, meter.value));
+            ui.add_space(4.0);
+            ui.small(RichText::new(meter.value.to_string()).strong().monospace());
+        },
+    );
 }
 
 fn survival_meter_color(value: u16) -> Color32 {

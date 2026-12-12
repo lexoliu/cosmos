@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use cosmos_planet::SpawnArea;
 use cosmos_render::{
-    DEFAULT_CAMERA_FOV_DEGREES, MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, QualityPreset,
+    DEFAULT_CAMERA_FOV_DEGREES, MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, QualityTier,
     RenderScale,
 };
 use serde::{Deserialize, Serialize};
@@ -10,8 +11,9 @@ use winit::keyboard::Key;
 
 use crate::i18n::Language;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum GraphicsQuality {
+    #[default]
     Standard,
     High,
 }
@@ -21,11 +23,19 @@ impl GraphicsQuality {
     pub const fn all() -> [Self; 2] {
         [Self::Standard, Self::High]
     }
-}
 
-impl Default for GraphicsQuality {
-    fn default() -> Self {
-        Self::Standard
+    /// The sampling counts this setting stands for.
+    ///
+    /// The setting existed and drove nothing: it was a radio button that
+    /// changed a saved value and no pixel. Spec 05 defines the two tiers as
+    /// sampling budgets -- shadow rays and denoise iterations -- so this is
+    /// where the setting becomes the render graph's behaviour.
+    #[must_use]
+    pub const fn tier(self) -> QualityTier {
+        match self {
+            Self::Standard => QualityTier::STANDARD,
+            Self::High => QualityTier::HIGH,
+        }
     }
 }
 
@@ -387,11 +397,61 @@ impl InputBindings {
     }
 }
 
+/// How far the world is generated around the player, in chunks.
+///
+/// The client used to hardcode a radius of one chunk: a 3x3x3 box, 96 voxels
+/// on a side, which put the edge of the world roughly 48 voxels from the
+/// player's face in every direction. Terrain simply stopped there, which is the
+/// single biggest reason the scene reads as empty rather than as a world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RenderDistance {
+    Near,
+    #[default]
+    Medium,
+    Far,
+}
+
+impl RenderDistance {
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [Self::Near, Self::Medium, Self::Far]
+    }
+
+    /// Vertical reach stays short at every setting: the player is on a planet
+    /// surface, so chunks far above and below are sky and bedrock.
+    #[must_use]
+    pub const fn spawn_area(self) -> SpawnArea {
+        match self {
+            Self::Near => SpawnArea::new(4, 2),
+            Self::Medium => SpawnArea::new(6, 2),
+            Self::Far => SpawnArea::new(8, 2),
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Near => "Near",
+            Self::Medium => "Medium",
+            Self::Far => "Far",
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub language: Language,
     pub graphics_quality: GraphicsQuality,
     pub render_scale: RenderScale,
+    #[serde(default)]
+    pub render_distance: RenderDistance,
+    /// Let the renderer trade internal resolution for frame rate.
+    #[serde(default = "default_true")]
+    pub dynamic_resolution: bool,
     pub vsync_enabled: bool,
     pub fps_cap: Option<u16>,
     pub audio: AudioLevels,
@@ -407,7 +467,14 @@ impl Default for AppSettings {
         Self {
             language: Language::English,
             graphics_quality: GraphicsQuality::default(),
-            render_scale: QualityPreset::Medium.default_render_scale(),
+            // Above native by default: supersampling is the only
+            // anti-aliasing the renderer has, and dynamic resolution is the
+            // safety net — if the frame budget slips the controller walks the
+            // scale back within a few hundred milliseconds. Spare GPU headroom
+            // becomes image quality rather than idle time.
+            render_scale: RenderScale::new(1.5),
+            render_distance: RenderDistance::default(),
+            dynamic_resolution: true,
             vsync_enabled: true,
             fps_cap: Some(60),
             audio: AudioLevels::default(),
@@ -473,19 +540,22 @@ impl AppSettings {
         if !has_fps_cap {
             self.fps_cap = defaults.fps_cap;
         }
-        if !table.contains_key("render_scale")
-            || (!has_fps_cap
-                && self.graphics_quality == GraphicsQuality::Standard
-                && self.render_scale == RenderScale::full())
-        {
+        // A settings file that predates the key gets the current default. The
+        // clause that used to sit here also pushed anyone at full resolution
+        // down to two thirds, on the theory that a machine missing the frame
+        // budget should render fewer pixels forever. Dynamic resolution now
+        // answers that per frame, so the configured scale is a ceiling and
+        // native is the right ceiling to start from.
+        if !table.contains_key("render_scale") {
             self.render_scale = defaults.render_scale;
         }
         self
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsCategory {
+    #[default]
     Language,
     Identity,
     Graphics,
@@ -505,12 +575,6 @@ impl SettingsCategory {
         Self::Gameplay,
         Self::Accessibility,
     ];
-}
-
-impl Default for SettingsCategory {
-    fn default() -> Self {
-        Self::Language
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -547,7 +611,7 @@ mod tests {
         GraphicsQuality, InputBindings, LookSettings, default_settings_path,
     };
     use crate::i18n::Language;
-    use cosmos_render::{QualityPreset, RenderScale};
+    use cosmos_render::RenderScale;
 
     #[test]
     fn character_binding_matches_case_insensitive_key_input() {
@@ -663,10 +727,16 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// The configured scale is the ceiling dynamic resolution works down from.
+    /// It starts above native so spare headroom supersamples; the default used
+    /// to be two thirds of native, which made every frame soft on hardware
+    /// that never needed it and had nothing to give the quality back.
     #[test]
-    fn default_settings_favor_playable_runtime_budget() {
+    fn default_settings_supersample_with_dynamic_resolution_as_the_safety_net() {
         let settings = AppSettings::default();
-        assert_eq!(settings.render_scale, QualityPreset::Medium.default_render_scale());
+        assert!(settings.render_scale.get() > RenderScale::full().get());
+        assert!(settings.render_scale.get() <= RenderScale::MAX);
+        assert!(settings.dynamic_resolution);
         assert_eq!(settings.fps_cap, Some(60));
     }
 
@@ -688,7 +758,9 @@ mod tests {
         std::fs::write(&path, legacy_source).expect("write legacy settings");
 
         let loaded = AppSettings::load_or_default(&path).expect("load migrated settings");
-        assert_eq!(loaded.render_scale, QualityPreset::Medium.default_render_scale());
+        // The scale the file asked for is honoured; only the missing frame cap
+        // is filled in.
+        assert_eq!(loaded.render_scale, RenderScale::full());
         assert_eq!(loaded.fps_cap, Some(60));
 
         let persisted = std::fs::read_to_string(&path).expect("read migrated settings");

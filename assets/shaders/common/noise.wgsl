@@ -1,3 +1,98 @@
-fn noise_placeholder() -> f32 {
-    return 0.0;
+// Value noise, shared by every pass that breaks up a flat surface.
+//
+// Voxel faces are perfectly planar, so without a detail signal a wall reads as
+// a single flat colour and the scene looks like untextured blocks. These are
+// cheap enough to evaluate per pixel in the shading pass.
+
+fn noise_hash2(p: vec2<f32>) -> f32 {
+    let h = dot(p, vec2<f32>(127.1, 311.7));
+    return fract(sin(h) * 43758.5453);
+}
+
+fn noise_hash3(p: vec3<f32>) -> f32 {
+    return fract(sin(dot(p, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
+}
+
+/// Value noise in [-1, 1], smoothstep-interpolated between lattice points.
+fn value_noise_2d(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = noise_hash2(i);
+    let b = noise_hash2(i + vec2<f32>(1.0, 0.0));
+    let c = noise_hash2(i + vec2<f32>(0.0, 1.0));
+    let d = noise_hash2(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) * 2.0 - 1.0;
+}
+
+/// Two octaves: a fine grain plus a broader variation. Enough structure for
+/// the eye to latch onto without competing with the voxel silhouettes.
+fn surface_detail(uv: vec2<f32>) -> f32 {
+    let high = value_noise_2d(uv * 12.0);
+    let mid = value_noise_2d(uv * 3.5);
+    return high * 0.30 + mid * 0.70;
+}
+
+/// Triplanar-ish UV: project onto whichever plane the face normal points out
+/// of. Voxel normals are axis-aligned, so one plane is always exactly right
+/// and no blending is needed.
+fn surface_uv(world_pos: vec3<f32>, normal: vec3<f32>) -> vec2<f32> {
+    let abs_n = abs(normal);
+    if (abs_n.y >= abs_n.x && abs_n.y >= abs_n.z) {
+        return world_pos.xz;
+    }
+    if (abs_n.x >= abs_n.z) {
+        return world_pos.zy;
+    }
+    return world_pos.xy;
+}
+
+/// Tangent basis for a face normal, matching the plane `surface_uv` picked.
+fn surface_tangents(normal: vec3<f32>) -> mat2x3<f32> {
+    let abs_n = abs(normal);
+    if (abs_n.y >= abs_n.x && abs_n.y >= abs_n.z) {
+        return mat2x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+    }
+    if (abs_n.x >= abs_n.z) {
+        return mat2x3<f32>(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0));
+    }
+    return mat2x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0));
+}
+
+/// Perturb a geometric normal by the analytic gradient of the detail noise, so
+/// the surface catches light unevenly instead of shading as a perfect plane.
+fn perturbed_normal(geometric: vec3<f32>, world_pos: vec3<f32>, amplitude: f32) -> vec3<f32> {
+    let uv = surface_uv(world_pos, geometric);
+    let h = 0.04;
+    let dx = (value_noise_2d(uv + vec2<f32>(h, 0.0))
+        - value_noise_2d(uv - vec2<f32>(h, 0.0))) / (2.0 * h);
+    let dy = (value_noise_2d(uv + vec2<f32>(0.0, h))
+        - value_noise_2d(uv - vec2<f32>(0.0, h))) / (2.0 * h);
+    let basis = surface_tangents(geometric);
+    let perturbed = geometric + basis[0] * (-dx * amplitude) + basis[1] * (-dy * amplitude);
+    return normalize(perturbed);
+}
+
+/// Three decorrelated values in [0, 1) from an integer seed.
+///
+/// Every pass that jitters a sample -- GI's hemisphere direction, the shadow
+/// ray's offset within the sun's disc -- needs the same thing: a per-pixel,
+/// per-frame value that does not band. `sin`-based hashes do band at the
+/// magnitudes pixel coordinates reach, so this mixes the bits instead.
+fn hash3(p: vec3<u32>) -> vec3<f32> {
+    let h = p.xyz ^ (p.yzx >> vec3<u32>(13u, 17u, 5u));
+    let s = h * vec3<u32>(0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+    return vec3<f32>(s & vec3<u32>(0x00FFFFFFu)) / 16777216.0;
+}
+
+/// An orthonormal basis around `n`. Used wherever a direction has to be
+/// perturbed within a cone or hemisphere about it.
+fn basis_around(n: vec3<f32>) -> mat2x3<f32> {
+    let helper = select(
+        vec3<f32>(0.0, 1.0, 0.0),
+        vec3<f32>(1.0, 0.0, 0.0),
+        abs(n.y) > 0.95,
+    );
+    let t = normalize(cross(helper, n));
+    return mat2x3<f32>(t, cross(n, t));
 }

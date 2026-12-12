@@ -2,7 +2,7 @@ pub mod facade;
 pub mod record;
 pub mod worker;
 
-pub use facade::{DirtyChunk, StorageCommand, StorageFacade};
+pub use facade::{DirtyChunk, StorageCommand, StorageFacade, StorageQueueClosed};
 pub use record::{
     CHUNK_KEY_LEN, ChatRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord,
     PlayerAchievementRecord, PlayerBodyPartRecord, PlayerBodyRecord, PlayerRecord,

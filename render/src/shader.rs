@@ -32,6 +32,7 @@ pub mod sources {
         pub const CAMERA_WGSL: &str = shader_source!("common/camera.wgsl");
         pub const SKY_WGSL: &str = shader_source!("common/sky.wgsl");
         pub const TONEMAP_WGSL: &str = shader_source!("common/tonemap.wgsl");
+        pub const STBN_WGSL: &str = shader_source!("common/stbn.wgsl");
     }
 
     pub const RAYMARCH_WGSL: &str = shader_source!("raymarch.wgsl");
@@ -48,6 +49,7 @@ pub mod sources {
     pub const EXPOSURE_WGSL: &str = shader_source!("exposure.wgsl");
     pub const COMPOSITE_WGSL: &str = shader_source!("composite.wgsl");
     pub const COMPOSITE_RGBA16F_WGSL: &str = shader_source!("composite_rgba16f.wgsl");
+    pub const TAAU_WGSL: &str = shader_source!("taau.wgsl");
     pub const PRESENT_BGRA8_WGSL: &str = shader_source!("present_bgra8.wgsl");
     pub const PRESENT_RGBA16F_WGSL: &str = shader_source!("present_rgba16f.wgsl");
     pub const PRESENT_UPSCALE_BGRA8_WGSL: &str = shader_source!("present_upscale_bgra8.wgsl");
@@ -65,6 +67,7 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/camera.wgsl", sources::common::CAMERA_WGSL),
     ("common/sky.wgsl", sources::common::SKY_WGSL),
     ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
+    ("common/stbn.wgsl", sources::common::STBN_WGSL),
 ];
 
 const INCLUDE_PREFIX: &str = "//!include";
@@ -131,6 +134,7 @@ pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
         ComputeShaderKind::BloomUpsample => sources::BLOOM_UPSAMPLE_WGSL,
         ComputeShaderKind::Exposure => sources::EXPOSURE_WGSL,
         ComputeShaderKind::Composite => sources::COMPOSITE_WGSL,
+        ComputeShaderKind::Taau => sources::TAAU_WGSL,
     }
 }
 

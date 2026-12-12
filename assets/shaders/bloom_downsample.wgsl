@@ -1,20 +1,26 @@
-// Generic bloom downsample: halves the input resolution by averaging four
-// source taps. Used to walk down the bloom pyramid (mip0 -> mip1 -> mip2).
-// The shader queries the output storage texture's dimensions so a single
-// pipeline can drive every downsample step.
+// Generic bloom downsample: halves the active DRS input sub-viewport by
+// averaging four source taps. Uses `BloomMipParams` rather than
+// `textureDimensions` so zero-allocation DRS sub-viewports never sample outside
+// the active mip rectangle.
+
+struct BloomMipParams {
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+}
 
 @group(0) @binding(0) var bloom_in: texture_2d<f32>;
 @group(0) @binding(1) var bloom_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var<uniform> mip: BloomMipParams;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let out_size = textureDimensions(bloom_out);
-    if (gid.x >= out_size.x || gid.y >= out_size.y) {
+    if (gid.x >= mip.dst_width || gid.y >= mip.dst_height) {
         return;
     }
-    let in_size = textureDimensions(bloom_in);
-    let max_x = i32(in_size.x) - 1;
-    let max_y = i32(in_size.y) - 1;
+    let max_x = max(i32(mip.src_width) - 1, 0);
+    let max_y = max(i32(mip.src_height) - 1, 0);
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
     let src = vec2<i32>(coord.x * 2, coord.y * 2);
 

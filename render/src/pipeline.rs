@@ -27,6 +27,7 @@ pub enum ComputeShaderKind {
     BloomUpsample,
     Exposure,
     Composite,
+    Taau,
 }
 
 impl ComputeShaderKind {
@@ -45,6 +46,7 @@ impl ComputeShaderKind {
         Self::BloomUpsample,
         Self::Exposure,
         Self::Composite,
+        Self::Taau,
     ];
 
     #[must_use]
@@ -63,6 +65,7 @@ impl ComputeShaderKind {
             Self::BloomUpsample => "bloom_upsample",
             Self::Exposure => "exposure",
             Self::Composite => "composite",
+            Self::Taau => "taau",
         }
     }
 
@@ -71,9 +74,12 @@ impl ComputeShaderKind {
     #[must_use]
     pub const fn scale(self) -> ComputePassScale {
         match self {
-            Self::Raymarch | Self::Shadow | Self::Shade | Self::Atmosphere | Self::Composite => {
-                ComputePassScale::Full
-            }
+            Self::Raymarch
+            | Self::Shadow
+            | Self::Shade
+            | Self::Atmosphere
+            | Self::Composite
+            | Self::Taau => ComputePassScale::Full,
             Self::Gi | Self::Denoise | Self::Reflect | Self::Volumetric => ComputePassScale::Half,
             Self::BloomExtract | Self::BloomDownsample | Self::BloomUpsample => {
                 ComputePassScale::BloomMip

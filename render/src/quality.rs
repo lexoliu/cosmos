@@ -1,5 +1,7 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
 
+use crate::drs::{DrsFrameControl, TimingSource, halton_jitter, sharpen_for_scale};
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderScale(f32);
 
@@ -121,6 +123,8 @@ pub struct DynamicResolutionController {
     ceiling: RenderScale,
     current: RenderScale,
     ema_frame_ms: f32,
+    sampling_budget_scale: f32,
+    last_timing_source: TimingSource,
 }
 
 impl DynamicResolutionController {
@@ -146,6 +150,8 @@ impl DynamicResolutionController {
             ceiling,
             current: ceiling,
             ema_frame_ms: target_frame_ms,
+            sampling_budget_scale: 1.0,
+            last_timing_source: TimingSource::CpuFallback,
         }
     }
 
@@ -157,6 +163,16 @@ impl DynamicResolutionController {
     #[must_use]
     pub fn smoothed_frame_ms(self) -> f32 {
         self.ema_frame_ms
+    }
+
+    #[must_use]
+    pub fn sampling_budget_scale(self) -> f32 {
+        self.sampling_budget_scale
+    }
+
+    #[must_use]
+    pub fn last_timing_source(self) -> TimingSource {
+        self.last_timing_source
     }
 
     /// Re-aim at a new budget and ceiling, keeping the current resolution if it
@@ -187,6 +203,45 @@ impl DynamicResolutionController {
             self.current.get()
         };
         self.current = RenderScale::clamp(next.min(self.ceiling.get()));
+
+        // Spec 05: if hardware remains over budget even at the minimum internal
+        // resolution (0.5), smoothly reduce sampling counts before ever
+        // considering feature removal.
+        if self.current.get() <= RenderScale::MIN + f32::EPSILON
+            && error > Self::SLOWER_THAN_TARGET_MS
+        {
+            self.sampling_budget_scale = (self.sampling_budget_scale - 0.05).max(0.5);
+        } else if error < -Self::FASTER_THAN_TARGET_MS {
+            self.sampling_budget_scale = (self.sampling_budget_scale + 0.05).min(1.0);
+        }
+    }
+
+    /// Drive DRS from real GPU timestamp timing when available, falling back to
+    /// CPU frame duration only when the adapter lacks `TIMESTAMP_QUERY`.
+    /// Returns the unified frame control bundle (scale, Halton jitter, sharpen
+    /// strength, history reset, sampling budget, and timing source).
+    pub fn update_from_gpu_or_cpu_ms(
+        &mut self,
+        gpu_frame_ms: Option<f32>,
+        cpu_frame_ms: f32,
+        frame_index: u32,
+    ) -> DrsFrameControl {
+        let prev_scale = self.current.get();
+        let (timing_source, measured_ms) = match gpu_frame_ms {
+            Some(ms) if ms.is_finite() && ms >= 0.0 => (TimingSource::GpuTimestamp, ms),
+            _ => (TimingSource::CpuFallback, cpu_frame_ms),
+        };
+        self.last_timing_source = timing_source;
+        self.update_from_frame_time(measured_ms);
+        let reset_history = (self.current.get() - prev_scale).abs() > 0.25;
+        DrsFrameControl {
+            render_scale: self.current,
+            jitter_offset: halton_jitter(frame_index, self.current),
+            sharpen_strength: sharpen_for_scale(self.current),
+            reset_history,
+            sampling_budget_scale: self.sampling_budget_scale,
+            timing_source,
+        }
     }
 }
 

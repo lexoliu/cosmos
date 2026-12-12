@@ -43,6 +43,7 @@ pub enum InferenceBackend {
 pub struct PlatformCapabilities {
     pub mappable_primary_buffers: bool,
     pub shader_f16: bool,
+    pub timestamp_query: bool,
     pub apple_family: bool,
     pub upload_path: BufferUploadPath,
     pub ray_tracing: RayTracingBackend,
@@ -59,10 +60,12 @@ impl PlatformCapabilities {
         let apple_family = matches!(info.backend, wgpu::Backend::Metal);
         let mappable_primary_buffers = features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
         let shader_f16 = features.contains(wgpu::Features::SHADER_F16);
+        let timestamp_query = features.contains(wgpu::Features::TIMESTAMP_QUERY);
 
         Self {
             mappable_primary_buffers,
             shader_f16,
+            timestamp_query,
             apple_family,
             upload_path: if mappable_primary_buffers {
                 BufferUploadPath::SharedMappablePrimary
@@ -116,6 +119,7 @@ mod tests {
         let caps = PlatformCapabilities {
             mappable_primary_buffers: true,
             shader_f16: true,
+            timestamp_query: true,
             apple_family: true,
             upload_path: BufferUploadPath::SharedMappablePrimary,
             ray_tracing: RayTracingBackend::MetalIntersector,

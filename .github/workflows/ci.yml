@@ -1,6 +1,7 @@
 # Unified Linux per-change CI gate for Cosmos (spec 10).
 #
-# Every job on the PR and merge-queue path is budgeted under 15 minutes.
+# Lint jobs on the PR and merge-queue path are budgeted under 15 minutes,
+# and `test` allows up to 30 minutes for cold full-workspace builds.
 # `scope` computes the exact affected workspace packages and Cargo targets from
 # changed paths, Cargo manifests, `src/lib.rs` module boundaries, and
 # cross-directory `assets/**` / `tests/golden/**` embeddings. Downstream jobs
@@ -148,7 +149,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: scope
     if: needs.scope.outputs.run_test == 'true'
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Reclaim runner disk

@@ -8,6 +8,7 @@ publish = false
 thiserror.workspace = true
 tracing.workspace = true
 bytemuck.workspace = true
+rayon.workspace = true
 rustc-hash.workspace = true
 flume.workspace = true
 serde.workspace = true

@@ -10,6 +10,9 @@
 use cosmos_core::coord::ChunkCoord;
 use rustc_hash::FxHashMap;
 
+use crate::arena::LodBandConfig;
+use crate::s64::{ChunkRebuildResult, S64, S64Lod};
+
 /// A chunk resident on the GPU, together with the S64 tree that describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkGpu {
@@ -22,6 +25,19 @@ impl ChunkGpu {
     #[must_use]
     pub fn s64_words(&self) -> &[u64] {
         &self.s64_data
+    }
+
+    /// The encoded S64 LOD level of this resident chunk.
+    #[must_use]
+    pub fn lod_level(&self) -> S64Lod {
+        let header = self.s64_data.first().copied().unwrap_or(0);
+        S64Lod::from_bits(((header >> 24) & 0x3) as u8)
+    }
+
+    /// Borrow as an [`S64`] wrapper clone for partial rebuilds.
+    #[must_use]
+    pub fn to_s64(&self) -> S64 {
+        S64::new(self.s64_data.clone())
     }
 }
 
@@ -55,6 +71,38 @@ impl ChunkGpuManager {
                 },
             );
         }
+    }
+
+    /// Apply parallel partial-rebuild outputs directly to the resident set.
+    pub fn apply_rebuilds(&mut self, results: impl IntoIterator<Item = ChunkRebuildResult>) {
+        for result in results {
+            self.chunks.insert(
+                result.coord,
+                ChunkGpu {
+                    coord: result.coord,
+                    s64_data: result.s64.data,
+                },
+            );
+        }
+    }
+
+    /// Drop chunks outside the spherical L0 horizon around `camera_m`, keeping
+    /// all off-frustum neighbourhood chunks inside the sphere resident.
+    pub fn evict_outside_sphere(
+        &mut self,
+        camera_m: [f64; 3],
+        config: &LodBandConfig,
+    ) -> Vec<ChunkCoord> {
+        let evicted: Vec<ChunkCoord> = self
+            .chunks
+            .keys()
+            .copied()
+            .filter(|&coord| config.lod_for_chunk(camera_m, coord).is_none())
+            .collect();
+        for &coord in &evicted {
+            self.chunks.remove(&coord);
+        }
+        evicted
     }
 
     /// Drop a chunk from the resident set, e.g. when it unloads.

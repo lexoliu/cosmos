@@ -51,6 +51,7 @@ pub mod sources {
     pub const PRESENT_BGRA8_WGSL: &str = shader_source!("present_bgra8.wgsl");
     pub const PRESENT_RGBA16F_WGSL: &str = shader_source!("present_rgba16f.wgsl");
     pub const PRESENT_UPSCALE_BGRA8_WGSL: &str = shader_source!("present_upscale_bgra8.wgsl");
+    pub const PRESENT_UPSCALE_RGBA8_WGSL: &str = shader_source!("present_upscale_rgba8.wgsl");
     pub const PRESENT_UPSCALE_RGBA16F_WGSL: &str = shader_source!("present_upscale_rgba16f.wgsl");
 }
 

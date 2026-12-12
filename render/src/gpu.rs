@@ -22,6 +22,44 @@ pub struct GpuContext {
     pub presenter: ComputePresenter,
 }
 
+/// Negotiate optional pure-`wgpu` features supported by `adapter` without
+/// failing on hardware that lacks them.
+#[must_use]
+pub fn optional_device_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & (wgpu::Features::SHADER_F16 | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+}
+
+/// Request a device with negotiated optional features (`SHADER_F16`,
+/// `MAPPABLE_PRIMARY_BUFFERS`), falling back cleanly to `Features::empty()`
+/// if an adapter rejects the optional feature request.
+pub async fn request_device_with_optional_features(
+    adapter: &wgpu::Adapter,
+    label: &str,
+) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
+    let requested_features = optional_device_features(adapter);
+    let descriptor = |required_features| DeviceDescriptor {
+        label: Some(label),
+        required_features,
+        required_limits: Limits::default(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::default(),
+    };
+
+    match adapter
+        .request_device(&descriptor(requested_features))
+        .await
+    {
+        Ok(pair) => Ok(pair),
+        Err(_) if !requested_features.is_empty() => {
+            adapter
+                .request_device(&descriptor(wgpu::Features::empty()))
+                .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 impl GpuContext {
     pub async fn new(window: winit::window::Window) -> Result<Self, RenderError> {
         let instance = wgpu::Instance::new(&InstanceDescriptor {
@@ -49,17 +87,8 @@ impl GpuContext {
         let size = window.inner_size();
         let render_ctx =
             RenderContext::from_capabilities(size.width.max(1), size.height.max(1), &capabilities)?;
-        let requested_features = wgpu::Features::empty();
 
-        let (device, queue) = adapter
-            .request_device(&DeviceDescriptor {
-                label: Some("cosmos device"),
-                required_features: requested_features,
-                required_limits: Limits::default(),
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::default(),
-            })
+        let (device, queue) = request_device_with_optional_features(&adapter, "cosmos device")
             .await
             .expect("request_device failed");
 

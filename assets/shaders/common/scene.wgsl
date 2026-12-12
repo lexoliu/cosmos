@@ -15,6 +15,13 @@
 //   hash table   hash_capacity * 4: [coord.x, coord.y, coord.z, offset + 1]
 //   payload      S64 words, low half then high half
 //
+// S64 header word (vec2<u32>):
+//   x[0..8]      root_mask (8 bits, one per 16^3 octant)
+//   x[8..12]     branch_count (0..=8)
+//   x[12..24]    leaf_count (0..=512)
+//   x[24..26]    stored_lod (0 = L2, 1 = L1, 2 = L0)
+//   y[0..16]     chunk dominant MaterialId
+//
 // WGSL has no 64-bit integers, so S64 words are carried as a vec2<u32> of
 // (low, high) halves and the bit arithmetic is split by hand.
 
@@ -26,14 +33,19 @@ const SCENE_CHUNK_AXIS: i32 = 32;
 const SCENE_NO_CHUNK: u32 = 0xFFFFFFFFu;
 const SCENE_UNIFORM_LEAF_FLAG_HI: u32 = 0x80000000u;
 
+const SCENE_LOD_L2: u32 = 0u;
+const SCENE_LOD_L1: u32 = 1u;
+const SCENE_LOD_L0: u32 = 2u;
+const SCENE_L2_MAX_DISTANCE: f32 = 256.0;
+const SCENE_L1_MAX_DISTANCE: f32 = 1024.0;
+
 const SCENE_HASH_X: u32 = 0x9E3779B1u;
 const SCENE_HASH_Y: u32 = 0x85EBCA6Bu;
 const SCENE_HASH_Z: u32 = 0xC2B2AE35u;
 
-/// Maximum traversal steps. Because empty space is skipped a whole chunk,
-/// root child, or leaf at a time, this bounds a far longer ray than the same
-/// number of single-voxel steps would.
-const SCENE_MAX_STEPS: u32 = 192u;
+/// Maximum traversal steps. Empty chunks skip 32 m and L0/L1 cells skip 16 m /
+/// 4 m, so 512 steps comfortably traverse a 4 km diagonal horizon.
+const SCENE_MAX_STEPS: u32 = 512u;
 
 fn scene_chunk_count() -> u32 {
     return scene_words[0];
@@ -59,6 +71,12 @@ fn scene_payload_base() -> u32 {
 fn s64_word(index: u32) -> vec2<u32> {
     let base = scene_payload_base() + index * 2u;
     return vec2<u32>(scene_words[base], scene_words[base + 1u]);
+}
+
+/// Extract one 16-bit lane (0..4) from a 64-bit word carried as (low, high).
+fn extract_u16_lane(word: vec2<u32>, lane: u32) -> u32 {
+    let half_word = select(word.x, word.y, lane >= 2u);
+    return (half_word >> ((lane & 1u) * 16u)) & 0xFFFFu;
 }
 
 /// Chunk coordinate hash. Must match `chunk_hash` in `render/src/scene.rs`.
@@ -135,6 +153,17 @@ fn scene_chunk_of(world: vec3<i32>) -> vec3<i32> {
     );
 }
 
+/// Distance-driven minimum S64 LOD band (spec 05).
+fn lod_for_distance(distance: f32) -> u32 {
+    if (distance <= SCENE_L2_MAX_DISTANCE) {
+        return SCENE_LOD_L2;
+    }
+    if (distance <= SCENE_L1_MAX_DISTANCE) {
+        return SCENE_LOD_L1;
+    }
+    return SCENE_LOD_L0;
+}
+
 /// A voxel sample: the material (0 = empty) plus the edge length of the empty
 /// aligned cube the position sits in, so the caller can skip it in one step.
 struct SceneSample {
@@ -143,16 +172,9 @@ struct SceneSample {
 }
 
 /// The chunk a ray last resolved.
-///
-/// Traversal used to hash the chunk coordinate and walk an open-addressed
-/// probe on every single step, then re-read the chunk header, even though a
-/// ray crosses far more steps than chunks and the answer cannot change until
-/// it leaves the chunk. This is the inner loop of every pass in the graph.
 struct ChunkCache {
     coord: vec3<i32>,
     offset: u32,
-    /// Zero until the first lookup. `coord` alone cannot mean "nothing cached",
-    /// because every coordinate is a legitimate chunk.
     primed: u32,
 }
 
@@ -172,13 +194,15 @@ fn cached_payload_offset(world: vec3<i32>, cache: ptr<function, ChunkCache>) -> 
     return (*cache).offset;
 }
 
-/// Decode one voxel of a resident chunk. `local` is the position inside it.
-fn sample_chunk(offset: u32, local: vec3<i32>) -> SceneSample {
+/// Decode one sample of a resident chunk at `max(stored_lod, min_lod)`.
+/// Mirrors `SceneView::sample_lod` in `render/src/scene.rs`.
+fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample {
     let header = s64_word(offset);
     let root_mask = header.x & 0xFFu;
-    // branch_count occupies bits 8..31, i.e. the whole top of the low half.
-    let branch_count = header.x >> 8u;
-    let leaf_count = header.y & 0x00FFFFFFu;
+    let branch_count = (header.x >> 8u) & 0xFu;
+    let leaf_count = (header.x >> 12u) & 0xFFFu;
+    let stored_lod = (header.x >> 24u) & 0x3u;
+    let effective_lod = max(stored_lod, min_lod);
 
     let root_index = (local.x / SCENE_ROOT_CHILD_AXIS)
         + (local.y / SCENE_ROOT_CHILD_AXIS) * 2
@@ -186,6 +210,26 @@ fn sample_chunk(offset: u32, local: vec3<i32>) -> SceneSample {
     if ((root_mask & (1u << u32(root_index))) == 0u) {
         return SceneSample(0u, SCENE_ROOT_CHILD_AXIS);
     }
+
+    if (effective_lod >= SCENE_LOD_L0) {
+        var mat = 0u;
+        if (stored_lod == SCENE_LOD_L0) {
+            let word = s64_word(offset + 1u + u32(root_index / 4));
+            mat = extract_u16_lane(word, u32(root_index % 4));
+        } else {
+            var root_prefix = 0u;
+            if (root_index > 0) {
+                root_prefix = (1u << u32(root_index)) - 1u;
+            }
+            let branch_rank = countOneBits(root_mask & root_prefix);
+            mat = s64_word(offset + 1u + branch_rank * 2u + 1u).y & 0xFFFFu;
+        }
+        if (mat == 0u) {
+            return SceneSample(0u, SCENE_ROOT_CHILD_AXIS);
+        }
+        return SceneSample(mat, 1);
+    }
+
     var root_prefix = 0u;
     if (root_index > 0) {
         root_prefix = (1u << u32(root_index)) - 1u;
@@ -203,8 +247,24 @@ fn sample_chunk(offset: u32, local: vec3<i32>) -> SceneSample {
         return SceneSample(0u, SCENE_LEAF_AXIS);
     }
     let leaf_rank = rank64(branch_mask, leaf_index);
-
     let leaves_start = offset + 1u + branch_count * 2u;
+
+    if (effective_lod == SCENE_LOD_L1) {
+        var mat = 0u;
+        if (stored_lod == SCENE_LOD_L1) {
+            let global_leaf = leaf_base + leaf_rank;
+            let word = s64_word(leaves_start + global_leaf / 4u);
+            mat = extract_u16_lane(word, global_leaf % 4u);
+        } else {
+            let descriptor = s64_word(leaves_start + leaf_base + leaf_rank);
+            mat = descriptor.y & 0xFFFFu;
+        }
+        if (mat == 0u) {
+            return SceneSample(0u, SCENE_LEAF_AXIS);
+        }
+        return SceneSample(mat, 1);
+    }
+
     let descriptor = s64_word(leaves_start + leaf_base + leaf_rank);
     if ((descriptor.y & SCENE_UNIFORM_LEAF_FLAG_HI) != 0u) {
         return SceneSample(descriptor.x & 0xFFFFu, 1);
@@ -215,18 +275,24 @@ fn sample_chunk(offset: u32, local: vec3<i32>) -> SceneSample {
         + (local.y % SCENE_LEAF_AXIS) * SCENE_LEAF_AXIS
         + (local.z % SCENE_LEAF_AXIS) * SCENE_LEAF_AXIS * SCENE_LEAF_AXIS;
     let word = s64_word(payload_start + descriptor.x + u32(voxel_index / 4));
-    let shift = u32((voxel_index % 4) * 16);
-    let material = (word.x >> shift) & 0xFFFFu;
+    let material = extract_u16_lane(word, u32(voxel_index % 4));
     if (material == 0u) {
-        // Mixed leaves store their empty voxels too.
         return SceneSample(0u, 1);
     }
     return SceneSample(material, 1);
 }
 
-/// Sample the scene at a world voxel, reusing `cache`. Mirrors
-/// `SceneView::sample`.
-fn sample_scene_cached(world: vec3<i32>, cache: ptr<function, ChunkCache>) -> SceneSample {
+/// Decode one voxel of a resident chunk at its finest stored detail.
+fn sample_chunk(offset: u32, local: vec3<i32>) -> SceneSample {
+    return sample_chunk_lod(offset, local, SCENE_LOD_L2);
+}
+
+/// Sample the scene at a world voxel with LOD floor `min_lod`, reusing `cache`.
+fn sample_scene_cached_lod(
+    world: vec3<i32>,
+    cache: ptr<function, ChunkCache>,
+    min_lod: u32,
+) -> SceneSample {
     if (scene_is_empty()) {
         return SceneSample(0u, SCENE_CHUNK_AXIS);
     }
@@ -234,9 +300,12 @@ fn sample_scene_cached(world: vec3<i32>, cache: ptr<function, ChunkCache>) -> Sc
     if (offset == SCENE_NO_CHUNK) {
         return SceneSample(0u, SCENE_CHUNK_AXIS);
     }
-    // Chunks are 32 wide, so masking the low five bits is the floor remainder
-    // even for negative world coordinates.
-    return sample_chunk(offset, world & vec3<i32>(SCENE_CHUNK_AXIS - 1));
+    return sample_chunk_lod(offset, world & vec3<i32>(SCENE_CHUNK_AXIS - 1), min_lod);
+}
+
+/// Sample the scene at a world voxel, reusing `cache`. Mirrors `SceneView::sample`.
+fn sample_scene_cached(world: vec3<i32>, cache: ptr<function, ChunkCache>) -> SceneSample {
+    return sample_scene_cached_lod(world, cache, SCENE_LOD_L2);
 }
 
 /// Single sample, for callers with no ray to amortise a cache over.
@@ -267,13 +336,8 @@ fn axis_sign(component: f32) -> i32 {
     return 0;
 }
 
-/// Hierarchical ray march.
-///
-/// Each step samples the scene once and then advances to the far face of the
-/// empty aligned cube that sample reported — a whole absent chunk (32), an
-/// empty root child (16), or an empty leaf (4) — instead of stepping one voxel
-/// at a time through air. Every level of the S64 hierarchy is aligned to its
-/// own size in world space, so the containing cube is a bit mask away.
+/// Hierarchical LOD-aware ray march across L2 (<= 256 m), L1 (<= 1 km), and
+/// L0 (<= 4 km) S64 chunks.
 fn trace_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
     if (scene_is_empty()) {
         return scene_ray_miss();
@@ -282,27 +346,20 @@ fn trace_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
     let step_sign = vec3<i32>(axis_sign(dir.x), axis_sign(dir.y), axis_sign(dir.z));
     var t = 0.0;
     var normal = vec3<i32>(0, 0, 0);
-    // One chunk lookup per chunk crossed, rather than one per step. Every step
-    // used to hash the chunk coordinate and walk an open-addressed probe before
-    // it could read a single voxel, and a ray crosses far more steps than
-    // chunks — this is the inner loop of every pass in the graph.
     var cache = empty_chunk_cache();
 
     for (var i = 0u; i < SCENE_MAX_STEPS; i += 1u) {
-        // Sample just inside the cell the ray is entering.
         let probe = origin + dir * (t + 1e-3);
         let voxel = vec3<i32>(floor(probe));
-        let sample = sample_scene_cached(voxel, &cache);
+        let min_lod = lod_for_distance(t);
+        let sample = sample_scene_cached_lod(voxel, &cache, min_lod);
         if (sample.material != 0u) {
             return RayHit(true, voxel, normal, t, sample.material);
         }
 
-        // Aligned min corner of the empty cube. `skip` is always a power of
-        // two, so masking off the low bits floors correctly for negatives.
         let align_mask = ~(sample.skip - 1);
         let cell = vec3<i32>(voxel.x & align_mask, voxel.y & align_mask, voxel.z & align_mask);
 
-        // Distance along the ray to each exit plane of that cube.
         var t_axis = vec3<f32>(1e30, 1e30, 1e30);
         if (abs(dir.x) > 1e-6) {
             let bound = select(f32(cell.x), f32(cell.x + sample.skip), dir.x > 0.0);
@@ -329,8 +386,6 @@ fn trace_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
             t_next = t_axis.z;
         }
 
-        // Guarantee forward progress even if the probe landed exactly on a
-        // boundary, so a degenerate ray burns steps rather than looping.
         t = max(t_next, t + 1e-4);
         if (t > max_distance) {
             break;

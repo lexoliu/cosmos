@@ -27,6 +27,7 @@ use cosmos_core::coord::{CHUNK_SIZE, ChunkCoord, LocalPos};
 use cosmos_core::voxel::MaterialId;
 
 use crate::chunk_gpu::ChunkGpuManager;
+use crate::s64::S64Lod;
 
 /// Header words in front of the hash table.
 pub const SCENE_HEADER_WORDS: usize = 4;
@@ -91,7 +92,7 @@ fn hash_capacity_for(count: usize) -> usize {
 /// Chunk coordinate hash. Must stay identical to `chunk_hash` in
 /// `assets/shaders/common/scene.wgsl`.
 #[must_use]
-fn chunk_hash(coord: ChunkCoord) -> u32 {
+pub(crate) fn chunk_hash(coord: ChunkCoord) -> u32 {
     let x = (coord.x as u32).wrapping_mul(HASH_X);
     let y = (coord.y as u32).wrapping_mul(HASH_Y);
     let z = (coord.z as u32).wrapping_mul(HASH_Z);
@@ -239,12 +240,21 @@ impl<'a> SceneView<'a> {
         NO_CHUNK
     }
 
-    /// Sample the scene at a world voxel position.
+    /// Sample the scene at a world voxel position at full resident detail (`L2`
+    /// where available, or the chunk's stored `L1`/`L0` level).
     ///
     /// Walks the S64 hierarchy and reports, along with the material, how large
     /// an empty aligned cube the position sits in so a ray march can skip it.
     #[must_use]
     pub fn sample(&self, world: [i64; 3]) -> SceneSample {
+        self.sample_lod(world, S64Lod::L2)
+    }
+
+    /// Sample the scene at `world`, coarsening traversal to at least `min_lod`.
+    ///
+    /// Mirrors `sample_chunk_lod` in `assets/shaders/common/scene.wgsl`.
+    #[must_use]
+    pub fn sample_lod(&self, world: [i64; 3], min_lod: S64Lod) -> SceneSample {
         if self.is_empty() {
             return SceneSample::empty(CHUNK_AXIS);
         }
@@ -266,8 +276,10 @@ impl<'a> SceneView<'a> {
 
         let header = self.s64_word(offset);
         let root_mask = (header & 0xFF) as u32;
-        let branch_count = ((header >> 8) & 0x00FF_FFFF) as u32;
-        let leaf_count = ((header >> 32) & 0x00FF_FFFF) as u32;
+        let branch_count = ((header >> 8) & 0xF) as u32;
+        let leaf_count = ((header >> 12) & 0xFFF) as u32;
+        let stored_lod = S64Lod::from_bits(((header >> 24) & 0x3) as u8);
+        let effective_lod = stored_lod.max(min_lod);
 
         let root_index = (local[0] / ROOT_CHILD_AXIS)
             + (local[1] / ROOT_CHILD_AXIS) * 2
@@ -275,11 +287,28 @@ impl<'a> SceneView<'a> {
         if root_mask & (1 << root_index) == 0 {
             return SceneSample::empty(ROOT_CHILD_AXIS);
         }
-        let branch_rank = (root_mask & ((1u32 << root_index) - 1)).count_ones();
 
+        if effective_lod == S64Lod::L0 {
+            let material = if stored_lod == S64Lod::L0 {
+                let word = self.s64_word(offset + 1 + (root_index / 4) as u32);
+                let shift = ((root_index % 4) * 16) as u32;
+                ((word >> shift) & 0xFFFF) as MaterialId
+            } else {
+                let branch_rank = (root_mask & ((1u32 << root_index) - 1)).count_ones();
+                let branch_info = self.s64_word(offset + 1 + branch_rank * 2 + 1);
+                ((branch_info >> 32) & 0xFFFF) as MaterialId
+            };
+            return if material == 0 {
+                SceneSample::empty(ROOT_CHILD_AXIS)
+            } else {
+                SceneSample::solid(material)
+            };
+        }
+
+        let branch_rank = (root_mask & ((1u32 << root_index) - 1)).count_ones();
         let branch_word = offset + 1 + branch_rank * 2;
         let branch_mask = self.s64_word(branch_word);
-        let leaf_base = self.s64_word(branch_word + 1) as u32;
+        let leaf_base = (self.s64_word(branch_word + 1) & 0xFFFF_FFFF) as u32;
 
         let leaf_index = ((local[0] % ROOT_CHILD_AXIS) / LEAF_AXIS)
             + ((local[1] % ROOT_CHILD_AXIS) / LEAF_AXIS) * 4
@@ -295,6 +324,23 @@ impl<'a> SceneView<'a> {
         let leaf_rank = (branch_mask & prefix).count_ones();
 
         let leaves_start = offset + 1 + branch_count * 2;
+        if effective_lod == S64Lod::L1 {
+            let material = if stored_lod == S64Lod::L1 {
+                let global_leaf = leaf_base + leaf_rank;
+                let word = self.s64_word(leaves_start + global_leaf / 4);
+                let shift = (global_leaf % 4) * 16;
+                ((word >> shift) & 0xFFFF) as MaterialId
+            } else {
+                let descriptor = self.s64_word(leaves_start + leaf_base + leaf_rank);
+                ((descriptor >> 32) & 0xFFFF) as MaterialId
+            };
+            return if material == 0 {
+                SceneSample::empty(LEAF_AXIS)
+            } else {
+                SceneSample::solid(material)
+            };
+        }
+
         let descriptor = self.s64_word(leaves_start + leaf_base + leaf_rank);
         if (descriptor >> 32) as u32 & UNIFORM_LEAF_FLAG_HI != 0 {
             return SceneSample::solid((descriptor & 0xFFFF) as MaterialId);

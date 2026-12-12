@@ -217,6 +217,17 @@ impl ThermalState {
         self.prop_caches.remove(&coord);
     }
 
+    /// Removes all cached properties and sparse per-voxel thermal/phase metadata
+    /// for an evicted chunk so streaming eviction does not retain dead chunk entries.
+    pub fn evict_chunk(&mut self, coord: ChunkCoord) {
+        self.prop_caches.remove(&coord);
+        self.sub_kelvin_energy_j.remove(&coord);
+        self.latent_heat_j.remove(&coord);
+        self.vapor_voxels.remove(&coord);
+        self.condensed_voxels.remove(&coord);
+        self.mass_remainder_kg.remove(&coord);
+    }
+
     /// Clears all cached `[ThermalProps; CHUNK_VOLUME]` tables.
     pub fn clear_caches(&mut self) {
         self.prop_caches.clear();

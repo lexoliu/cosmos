@@ -301,6 +301,18 @@ fn soa_thermal_props_cache_reused_across_ticks_and_invalidated_on_material_edit(
     );
     let _ = step_thermal_with_state(&mut world, &mut state, &[coord], &materials, cfg);
     assert_eq!(state.cache_rebuilds(), 2);
+
+    // Evicting the chunk clears its cached properties and sparse per-voxel metadata.
+    let local = LocalPos::new(0, 0, 0);
+    state.set_latent_heat_j(coord, local, 1234.0);
+    state.set_vapor(coord, local, true);
+    state.set_mass_remainder_kg(coord, local, 0.5);
+    state.evict_chunk(coord);
+    assert!(state.chunk_props(coord).is_none());
+    assert_eq!(state.sub_kelvin_energy_j(coord, local), 0.0);
+    assert_eq!(state.latent_heat_j(coord, local), 0.0);
+    assert!(!state.is_vapor(coord, local));
+    assert_eq!(state.mass_remainder_kg(coord, local), 0.0);
 }
 
 #[test]

@@ -34,10 +34,19 @@ pub fn classify_voxel_medium(
     if sample.is_underwater(materials) {
         return AcousticMedium::Underwater;
     }
-    let sound_speed = materials
-        .get(sample.material)
-        .filter(|def| def.phase_at_293k == Phase::Gas && def.sound_speed > 0.0)
-        .map_or(STANDARD_AIR_SOUND_SPEED_MPS, |def| def.sound_speed);
+    let gas_sound_speed = |mat_id| {
+        materials
+            .get(mat_id)
+            .filter(|def| def.phase_at_293k == Phase::Gas && def.sound_speed > 0.0)
+            .map(|def| def.sound_speed)
+    };
+    let sound_speed = if sample.fluid_type != 0 && sample.fluid_level > 0 {
+        gas_sound_speed(sample.fluid_type)
+    } else {
+        None
+    }
+    .or_else(|| gas_sound_speed(sample.material))
+    .unwrap_or(STANDARD_AIR_SOUND_SPEED_MPS);
 
     if sample.pressure_pa < THIN_ATMOSPHERE_MAX_PA {
         let density = (sample.pressure_pa / THIN_ATMOSPHERE_MAX_PA).clamp(0.0, 1.0);
@@ -541,6 +550,68 @@ mod tests {
         assert_eq!(vacuum_medium, AcousticMedium::Vacuum);
         assert_eq!(vacuum_medium.effect().gain, 0.0);
         assert_eq!(vacuum_medium.sound_speed(), 0.0);
+    }
+
+    #[test]
+    fn dense_gas_with_high_fluid_level_is_not_underwater_or_solid() {
+        use cosmos_core::material::{MaterialDef, Phase, StaticMaterialEntry};
+
+        let mut helium_def = MaterialDef::vacuum();
+        helium_def.density = 0.166;
+        helium_def.phase_at_293k = Phase::Gas;
+        helium_def.sound_speed = 1007.0;
+        helium_def.sound_absorption = [0.0, 0.0, 0.0];
+
+        let mut water_def = MaterialDef::vacuum();
+        water_def.density = 1000.0;
+        water_def.phase_at_293k = Phase::Liquid;
+        water_def.sound_speed = 1480.0;
+
+        let entries: &'static [StaticMaterialEntry] = Box::leak(Box::new([
+            StaticMaterialEntry {
+                name: "helium",
+                id: 1,
+                def: helium_def,
+            },
+            StaticMaterialEntry {
+                name: "water",
+                id: 2,
+                def: water_def,
+            },
+        ]));
+        let materials = MaterialRegistry::from_static_entries(entries);
+
+        let dense_helium = AcousticVoxelSample {
+            material: 0,
+            fluid_type: 1,
+            fluid_level: 220,
+            temperature_k: 293.0,
+            pressure_pa: 185_000.0,
+            is_vacuum: false,
+        };
+        assert!(!dense_helium.is_underwater(&materials));
+        assert_eq!(dense_helium.acoustic_material(&materials), None);
+        assert_eq!(
+            classify_voxel_medium(dense_helium, &materials),
+            AcousticMedium::Atmosphere {
+                sound_speed: 1007.0,
+            }
+        );
+
+        let submerged_water = AcousticVoxelSample {
+            material: 0,
+            fluid_type: 2,
+            fluid_level: 200,
+            temperature_k: 293.0,
+            pressure_pa: 101_325.0,
+            is_vacuum: false,
+        };
+        assert!(submerged_water.is_underwater(&materials));
+        assert_eq!(submerged_water.acoustic_material(&materials), Some(2));
+        assert_eq!(
+            classify_voxel_medium(submerged_water, &materials),
+            AcousticMedium::Underwater
+        );
     }
 
     #[test]

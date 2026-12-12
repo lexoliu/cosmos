@@ -77,12 +77,18 @@ impl AcousticVoxelSample {
     /// Returns true if the listener head at this voxel is submerged in liquid.
     #[must_use]
     pub fn is_underwater(self, materials: &MaterialRegistry) -> bool {
-        if self.fluid_level > SUBMERGED_FLUID_LEVEL_THRESHOLD {
+        let fluid_is_liquid = self.fluid_level > SUBMERGED_FLUID_LEVEL_THRESHOLD
+            && self.fluid_type != 0
+            && materials
+                .get(self.fluid_type)
+                .is_some_and(|def| def.phase_at_293k == Phase::Liquid);
+        if fluid_is_liquid {
             return true;
         }
-        materials
-            .get(self.material)
-            .is_some_and(|def| def.phase_at_293k == Phase::Liquid)
+        self.material != 0
+            && materials
+                .get(self.material)
+                .is_some_and(|def| def.phase_at_293k == Phase::Liquid)
     }
 
     /// Returns the acoustic blocking/interface material at this voxel, if solid or submerged liquid.
@@ -94,7 +100,12 @@ impl AcousticVoxelSample {
         {
             return Some(self.material);
         }
-        if self.fluid_level > SUBMERGED_FLUID_LEVEL_THRESHOLD && self.fluid_type != 0 {
+        if self.fluid_level > SUBMERGED_FLUID_LEVEL_THRESHOLD
+            && self.fluid_type != 0
+            && materials
+                .get(self.fluid_type)
+                .is_some_and(|def| def.phase_at_293k == Phase::Liquid)
+        {
             return Some(self.fluid_type);
         }
         None

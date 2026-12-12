@@ -1,7 +1,7 @@
 use std::io::Read;
 
 use bitcode::{Decode, Encode};
-use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
+use cosmos_core::coord::{CHUNK_SIZE, CHUNK_VOLUME, ChunkCoord, LocalPos};
 use cosmos_voxel::{ChunkData, ChunkExtData};
 use rustc_hash::FxHashMap;
 
@@ -453,19 +453,116 @@ pub fn decode_chunk_bundle(record: &ChunkRecord) -> Result<DecodedChunkBundle, C
     let ext = payload.ext.as_ref().map(decode_chunk_ext).transpose()?;
 
     let chunk = ChunkData::from_parts(payload.coord, material, ext);
-    let latent_heat_j: FxHashMap<LocalPos, f32> = payload.latent_heat_j.into_iter().collect();
-    let block_entities = ChunkBlockEntitiesRecord {
-        entities: payload.block_entities.into_iter().collect(),
-    };
-    let agri = ChunkAgriRecord {
-        crops: payload.crops.into_iter().collect(),
-        soils: payload.soils.into_iter().collect(),
-    };
+
+    let mut latent_heat_j = FxHashMap::default();
+    for (pos, joules) in payload.latent_heat_j {
+        validate_local_pos(pos, "latent_heat_j")?;
+        validate_finite(joules, "latent_heat_j")?;
+        if latent_heat_j.insert(pos, joules).is_some() {
+            return Err(CodecError::BitcodeDecode(format!(
+                "duplicate latent_heat_j entry at {pos:?}"
+            )));
+        }
+    }
+
+    let mut entities = FxHashMap::default();
+    for (pos, entity) in payload.block_entities {
+        validate_local_pos(pos, "block_entities")?;
+        validate_block_entity(&entity)?;
+        if entities.insert(pos, entity).is_some() {
+            return Err(CodecError::BitcodeDecode(format!(
+                "duplicate block_entity entry at {pos:?}"
+            )));
+        }
+    }
+
+    let mut crops = FxHashMap::default();
+    for (pos, crop) in payload.crops {
+        validate_local_pos(pos, "agri.crops")?;
+        validate_finite(crop.water_deficit, "crop.water_deficit")?;
+        validate_finite(crop.nutrient_deficit, "crop.nutrient_deficit")?;
+        if crops.insert(pos, crop).is_some() {
+            return Err(CodecError::BitcodeDecode(format!(
+                "duplicate crop entry at {pos:?}"
+            )));
+        }
+    }
+
+    let mut soils = FxHashMap::default();
+    for (pos, soil) in payload.soils {
+        validate_local_pos(pos, "agri.soils")?;
+        validate_finite(soil.moisture, "soil.moisture")?;
+        validate_finite(soil.nutrient, "soil.nutrient")?;
+        if soils.insert(pos, soil).is_some() {
+            return Err(CodecError::BitcodeDecode(format!(
+                "duplicate soil entry at {pos:?}"
+            )));
+        }
+    }
 
     Ok(DecodedChunkBundle {
         chunk,
         latent_heat_j,
-        block_entities,
-        agri,
+        block_entities: ChunkBlockEntitiesRecord { entities },
+        agri: ChunkAgriRecord { crops, soils },
     })
+}
+
+fn validate_local_pos(pos: LocalPos, field: &'static str) -> Result<(), CodecError> {
+    if usize::from(pos.x) >= CHUNK_SIZE
+        || usize::from(pos.y) >= CHUNK_SIZE
+        || usize::from(pos.z) >= CHUNK_SIZE
+    {
+        return Err(CodecError::BitcodeDecode(format!(
+            "out-of-bounds LocalPos {pos:?} in {field}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_finite(value: f32, field: &'static str) -> Result<(), CodecError> {
+    if !value.is_finite() {
+        return Err(CodecError::BitcodeDecode(format!(
+            "non-finite f32 {value} in {field}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_block_entity(entity: &BlockEntityRecord) -> Result<(), CodecError> {
+    match entity {
+        BlockEntityRecord::Machine(m) => validate_finite(m.temperature_k, "machine.temperature_k"),
+        BlockEntityRecord::Mechanical(m) => {
+            validate_finite(m.current_value, "mechanical.current_value")?;
+            validate_finite(m.target_value, "mechanical.target_value")?;
+            match m.kind {
+                crate::record::MechanicalKindRecord::Motor {
+                    max_angular_velocity_rad_per_s,
+                } => validate_finite(
+                    max_angular_velocity_rad_per_s,
+                    "mechanical.max_angular_velocity_rad_per_s",
+                ),
+                crate::record::MechanicalKindRecord::Hinge { max_angle_rad } => {
+                    validate_finite(max_angle_rad, "mechanical.max_angle_rad")
+                }
+                _ => Ok(()),
+            }
+        }
+        BlockEntityRecord::Composite(slots) => {
+            for slot in slots {
+                match &slot.facet {
+                    crate::record::BlockEntityFacetRecord::Machine(m) => {
+                        validate_finite(m.temperature_k, "composite.machine.temperature_k")?;
+                    }
+                    crate::record::BlockEntityFacetRecord::Mechanical(m) => {
+                        validate_finite(m.current_value, "composite.mechanical.current_value")?;
+                        validate_finite(m.target_value, "composite.mechanical.target_value")?;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }

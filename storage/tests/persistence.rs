@@ -527,6 +527,16 @@ fn rle_and_zstd_round_trip_full_chunk_bundle_and_compress_uniform_chunks() {
         }),
         Err(CodecError::Zstd(_))
     ));
+
+    // Reject non-finite f32 in latent_heat_j fail-fast.
+    let mut nan_latent = FxHashMap::default();
+    nan_latent.insert(LocalPos::new(0, 0, 0), f32::NAN);
+    let bad_bundle =
+        encode_chunk_bundle(&uniform, Some(&nan_latent), None, None).expect("encode nan");
+    assert!(matches!(
+        decode_chunk_bundle(&bad_bundle),
+        Err(CodecError::BitcodeDecode(_))
+    ));
 }
 
 #[tokio::test]

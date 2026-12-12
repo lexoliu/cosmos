@@ -139,8 +139,11 @@ pub struct MachineBlockStateRecord {
 pub enum MechanicalKindRecord {
     /// Linear piston with maximum extension in metres.
     Piston { max_extension: u8 },
-    /// Rotary motor with maximum speed in RPM.
-    Motor { max_rpm: f32 },
+    /// Rotary motor with maximum angular velocity in rad/s.
+    Motor {
+        /// Maximum angular velocity in radians per second.
+        max_angular_velocity_rad_per_s: f32,
+    },
     /// Articulated hinge with maximum angle in radians.
     Hinge { max_angle_rad: f32 },
     /// Continuous rotator.

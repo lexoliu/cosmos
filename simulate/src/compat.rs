@@ -5,9 +5,12 @@
 //! defined in specs 03 and 04 so integration after upstream core/voxel PRs land
 //! is confined to this single file.
 
-use cosmos_core::coord::ChunkCoord;
+use cosmos_core::coord::{ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::material::{MaterialDef, MaterialRegistry, Phase};
+use cosmos_core::reaction::Reaction;
 use cosmos_core::voxel::{MaterialId, Voxel};
+
+use crate::active::chunk_morton_code;
 
 /// Standard atmospheric pressure in pascals (1 atm).
 pub const STANDARD_PRESSURE_PA: f32 = 101_325.0;
@@ -27,6 +30,14 @@ pub const MAX_ENCODABLE_PRESSURE_PA: f32 = 1_048_560.0;
 pub enum SimSalt {
     /// Thermal radial buoyancy convection sampling.
     Convection = 0x434F_4E56_4543_5401,
+    /// Sub-quantum liquid viscosity cadence and unbiased tie-breaking.
+    FluidFlow = 0x464C_5549_4446_4C02,
+    /// Granular diagonal radial-tangent slide tie-breaking.
+    GranularSlide = 0x4752_414E_534C_4903,
+    /// Combustion spread and ignition tie-breaking.
+    CombustionSpread = 0x434F_4D42_5350_5204,
+    /// CPU-authoritative weather precipitation column selection.
+    WeatherPrecipitation = 0x5745_4154_5052_4505,
 }
 
 impl SimSalt {
@@ -187,4 +198,67 @@ pub fn material_molar_mass(def: &MaterialDef, id: MaterialId, materials: &Materi
 #[must_use]
 pub const fn material_latent_heat_vaporisation(def: &MaterialDef) -> f32 {
     def.latent_heat_vaporization
+}
+
+/// Resolves the granular angle of repose in radians.
+///
+/// Post-#15 SI `materials.toml` stores `slide_angle` directly in radians (`0..=π/2`).
+/// Pre-#15 `assets/materials.toml` stores legacy degrees (`34.0`, `45.0`, `90.0`).
+/// Replaced by `def.slide_angle` directly once #15 lands.
+#[must_use]
+pub fn material_slide_angle_rad(def: &MaterialDef) -> f32 {
+    let raw = def.slide_angle;
+    if raw <= 0.0 || !raw.is_finite() {
+        0.0
+    } else if raw > std::f32::consts::PI {
+        raw.to_radians()
+    } else {
+        raw
+    }
+}
+
+/// Resolves signed reaction enthalpy per voxel pair (`J`, positive = exothermic, negative = endothermic).
+///
+/// Replaced by `f64::from(reaction.enthalpy_per_voxel_j)` once #15 lands.
+#[must_use]
+pub fn reaction_enthalpy_per_voxel_j(reaction: &Reaction) -> f64 {
+    f64::from(reaction.heat_delta)
+}
+
+/// Resolves reaction minimum activation temperature in kelvin.
+///
+/// Replaced by `reaction.min_temp_k` once #15 lands.
+#[must_use]
+pub fn reaction_min_temp_k(reaction: &Reaction) -> f32 {
+    f32::from(reaction.min_temp)
+}
+
+/// Computes the exact 111-bit sign-biased 3D Morton key for a `WorldPos`.
+///
+/// Combines the 96-bit sign-biased [`ChunkCoord`] Morton code with the 15-bit
+/// [`LocalPos`] Morton code so spatial ordering increases monotonically across
+/// negative and positive world coordinates without losing precision.
+#[must_use]
+pub fn world_pos_morton_code(pos: WorldPos) -> (u128, u16) {
+    let (coord, local) = pos.to_chunk_and_local();
+    (chunk_morton_code(coord), local_morton_code(local))
+}
+
+/// Computes the 15-bit 3D Morton code for a chunk-local coordinate (`0..32` per axis).
+#[must_use]
+pub const fn local_morton_code(local: LocalPos) -> u16 {
+    spread_bits_5_to_15(local.x)
+        | (spread_bits_5_to_15(local.y) << 1)
+        | (spread_bits_5_to_15(local.z) << 2)
+}
+
+const fn spread_bits_5_to_15(v: u8) -> u16 {
+    let x = (v & 0x1F) as u16;
+    let mut out = 0u16;
+    let mut bit = 0u32;
+    while bit < 5 {
+        out |= ((x >> bit) & 1) << (bit * 3);
+        bit += 1;
+    }
+    out
 }

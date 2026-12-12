@@ -13,10 +13,21 @@ pub use active::{
     checkerboard_groups_from_slice, chunk_morton_code, dispatch_checkerboard_par,
     sort_chunks_morton,
 };
-pub use burning::{BurningStepConfig, BurningStepStats, step_burning};
-pub use chemistry::{ChemistryStepStats, step_chemistry};
-pub use fluid::{FluidStepConfig, FluidStepStats, step_fluid};
-pub use granular::{GranularStepStats, step_granular};
+pub use burning::{
+    AIR_OXYGEN_MASS_FRACTION, AIR_OXYGEN_MOLE_FRACTION, BurningState, BurningStepConfig,
+    BurningStepStats, CO2_MOLAR_MASS_KG_PER_MOL, DEFAULT_COMBUSTION_ENTHALPY_J_PER_KG,
+    DEFAULT_MIN_OXYGEN_PARTIAL_PRESSURE_PA, DEFAULT_STOICH_O2_PER_FUEL_MASS,
+    OXYGEN_MOLAR_MASS_KG_PER_MOL, step_burning, step_burning_with_state,
+};
+pub use chemistry::{ChemistryStepStats, step_chemistry, step_chemistry_with_materials};
+pub use fluid::{
+    FLUID_FLOW_COEFF, FLUID_KINEMATIC_VISCOSITY_REF_M2_S, FluidStepConfig, FluidStepStats,
+    RADIAL_SHELL_HALF_WIDTH_M, fluid_transfer_rate, hydrostatic_potential_m, ideal_gas_pressure_pa,
+    local_gravity_m_s2, radial_altitude_m, step_fluid, update_gas_pressure,
+};
+pub use granular::{
+    GranularStepConfig, GranularStepStats, step_granular, step_granular_with_config,
+};
 pub use phase::{
     ClausiusClapeyronTable, MOLAR_GAS_CONSTANT, PhaseChangeStats, exact_clausius_clapeyron_k,
     melt_solid_with_overflow, step_phase_change, step_phase_change_with_state,
@@ -29,7 +40,12 @@ pub use thermal::{
     step_thermal_with_state, thermal_diffusivity_m2_s, thermal_props_for_voxel, total_mass_kg,
     total_thermal_and_latent_energy_j, voxel_exact_temperature_k, voxel_mass_kg,
 };
-pub use weather::{WeatherState, WeatherStepConfig, step_weather};
+pub use weather::{
+    DEFAULT_CLOUD_LAT_BINS, DEFAULT_CLOUD_LON_BINS, DEFAULT_WEATHER_UPDATE_INTERVAL_TICKS,
+    FREEZING_POINT_WATER_K, PrecipitationEvent, PrecipitationKind, WeatherPlanetParams,
+    WeatherSnapshot, WeatherState, WeatherStepConfig, WeatherStepStats, planetary_circulation_wind,
+    step_weather, step_weather_world,
+};
 
 #[cfg(test)]
 mod tests {

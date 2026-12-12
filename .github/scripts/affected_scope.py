@@ -624,33 +624,19 @@ def compute_affected_scope(
                     ["cargo", "clippy", "-p", pkg_name, *target_flags, "--", *DEFECT_CLIPPY_ARGS]
                 )
 
-    # Keep PR `Test` strictly within 15 minutes: run all affected member crates
-    # in full, plus root `cosmos` binary tests (`--bins`) and explicit
-    # integration tests (`--test <name>`). Do NOT pass `--tests` on `cosmos`,
-    # because Cargo's `--tests` selects every `test = true` target including
-    # `cosmos --lib`, whose heavy world-prewarm unit tests execute in
-    # `.github/workflows/nightly.yml` (while `cosmos --lib` still compiles and
-    # passes Clippy + doc-tests + integration tests on every PR).
-    nextest_cmds: list[list[str]] = []
-    test_involved_pkgs: set[str] = set()
+    # Keep PR CI strictly within 15 minutes by running affected member crates
+    # (`test-crates`) and root client targets (`test-client`) in parallel, and
+    # enumerating root `--bins` + explicit `--test <name>` targets rather than
+    # `--tests` (which in Cargo includes `cosmos --lib`). Heavy `cosmos --lib`
+    # unit tests execute in `.github/workflows/nightly.yml` while `cosmos --lib`
+    # still compiles and passes Clippy, doc-tests, and integration tests on PRs.
+    crates_nextest_cmds: list[list[str]] = []
+    crates_involved_pkgs: set[str] = set()
     whole_member_pkgs = [p for p in whole_pkgs if p != root_pkg]
     if whole_member_pkgs:
         pkg_flags = [arg for p in whole_member_pkgs for arg in ("-p", p)]
-        nextest_cmds.append(["cargo", "nextest", "run", *pkg_flags, "--no-tests", "warn"])
-        test_involved_pkgs.update(whole_member_pkgs)
-
-    root_sel = selections[root_pkg]
-    if root_sel.all_targets or root_sel.has_any_test_target(defer_lib_unit_tests=True):
-        target_flags = _build_nextest_target_flags(
-            root_sel,
-            graph.packages[root_pkg],
-            defer_lib_unit_tests=True,
-        )
-        if target_flags:
-            nextest_cmds.append(
-                ["cargo", "nextest", "run", "-p", root_pkg, *target_flags, "--no-tests", "warn"]
-            )
-            test_involved_pkgs.add(root_pkg)
+        crates_nextest_cmds.append(["cargo", "nextest", "run", *pkg_flags, "--no-tests", "warn"])
+        crates_involved_pkgs.update(whole_member_pkgs)
 
     for pkg_name in partial_pkgs:
         if pkg_name == root_pkg:
@@ -660,29 +646,46 @@ def compute_affected_scope(
             continue
         target_flags = _build_nextest_target_flags(sel, graph.packages[pkg_name])
         if target_flags:
-            nextest_cmds.append(
+            crates_nextest_cmds.append(
                 ["cargo", "nextest", "run", "-p", pkg_name, *target_flags, "--no-tests", "warn"]
             )
-            test_involved_pkgs.add(pkg_name)
+            crates_involved_pkgs.add(pkg_name)
 
-    doctest_pkgs = [
+    client_nextest_cmds: list[list[str]] = []
+    client_involved_pkgs: set[str] = set()
+    root_sel = selections[root_pkg]
+    if root_sel.all_targets or root_sel.has_any_test_target(defer_lib_unit_tests=True):
+        target_flags = _build_nextest_target_flags(
+            root_sel,
+            graph.packages[root_pkg],
+            defer_lib_unit_tests=True,
+        )
+        if target_flags:
+            client_nextest_cmds.append(
+                ["cargo", "nextest", "run", "-p", root_pkg, *target_flags, "--no-tests", "warn"]
+            )
+            client_involved_pkgs.add(root_pkg)
+
+    crates_doctest_pkgs = [
         p
         for p in ordered_pkgs
-        if selections[p].lib_changed and graph.packages[p].doctest_enabled
+        if p != root_pkg and selections[p].lib_changed and graph.packages[p].doctest_enabled
     ]
-    doctest_cmd: list[str] | None = None
-    if full_workspace:
-        doctest_cmd = ["cargo", "test", "--doc", "--workspace"]
-        test_involved_pkgs.update(doctest_pkgs)
-    elif doctest_pkgs:
-        pkg_flags = [arg for p in doctest_pkgs for arg in ("-p", p)]
-        doctest_cmd = ["cargo", "test", "--doc", *pkg_flags]
-        test_involved_pkgs.update(doctest_pkgs)
+    crates_doctest_cmd: list[str] | None = None
+    if crates_doctest_pkgs:
+        pkg_flags = [arg for p in crates_doctest_pkgs for arg in ("-p", p)]
+        crates_doctest_cmd = ["cargo", "test", "--doc", *pkg_flags]
+        crates_involved_pkgs.update(crates_doctest_pkgs)
 
-    determinism_cmds: list[list[str]] = []
+    client_doctest_cmd: list[str] | None = None
+    if root_sel.lib_changed and graph.packages[root_pkg].doctest_enabled:
+        client_doctest_cmd = ["cargo", "test", "--doc", "-p", root_pkg]
+        client_involved_pkgs.add(root_pkg)
+
+    crates_determinism_cmds: list[list[str]] = []
     planet_sel = selections.get("cosmos-planet")
     if planet_sel and (planet_sel.all_targets or planet_sel.lib_changed or planet_sel.lib_unit_tests):
-        determinism_cmds.append(
+        crates_determinism_cmds.append(
             [
                 "cargo",
                 "nextest",
@@ -696,14 +699,15 @@ def compute_affected_scope(
                 "fail",
             ]
         )
-        test_involved_pkgs.add("cosmos-planet")
+        crates_involved_pkgs.add("cosmos-planet")
 
+    client_determinism_cmds: list[list[str]] = []
     if (
         root_sel.all_targets
         or root_sel.all_integration_tests
         or "test_harness_foundations" in root_sel.integration_tests
     ):
-        determinism_cmds.append(
+        client_determinism_cmds.append(
             [
                 "cargo",
                 "nextest",
@@ -718,7 +722,7 @@ def compute_affected_scope(
                 "fail",
             ]
         )
-        test_involved_pkgs.add(root_pkg)
+        client_involved_pkgs.add(root_pkg)
 
     def any_transitively_touches(pkgs: Iterable[str], targets: set[str]) -> bool:
         return any(bool(graph.all_deps_closure[p] & targets) for p in pkgs)
@@ -726,8 +730,9 @@ def compute_affected_scope(
     native_audio_input_targets = {"cosmos-audio", root_pkg}
     gpu_targets = {"cosmos-render", "cosmos-test-harness", root_pkg}
 
-    run_test = bool(nextest_cmds or doctest_cmd or determinism_cmds)
     run_lint = bool(clippy_cmds)
+    run_test_crates = bool(crates_nextest_cmds or crates_doctest_cmd or crates_determinism_cmds)
+    run_test_client = bool(client_nextest_cmds or client_doctest_cmd or client_determinism_cmds)
 
     return {
         "full_workspace": full_workspace,
@@ -736,17 +741,25 @@ def compute_affected_scope(
         "affected_packages": affected_packages,
         "run_fmt": needs_fmt,
         "run_lint": run_lint,
-        "run_test": run_test,
+        "run_test_crates": run_test_crates,
+        "run_test_client": run_test_client,
         "lint_needs_alsa_udev": run_lint
         and any_transitively_touches(affected_packages, native_audio_input_targets),
-        "test_needs_alsa_udev": run_test
-        and any_transitively_touches(test_involved_pkgs, native_audio_input_targets),
-        "test_needs_vulkan": run_test
-        and any_transitively_touches(test_involved_pkgs, gpu_targets),
+        "crates_needs_alsa_udev": run_test_crates
+        and any_transitively_touches(crates_involved_pkgs, native_audio_input_targets),
+        "crates_needs_vulkan": run_test_crates
+        and any_transitively_touches(crates_involved_pkgs, gpu_targets),
+        "client_needs_alsa_udev": run_test_client
+        and any_transitively_touches(client_involved_pkgs, native_audio_input_targets),
+        "client_needs_vulkan": run_test_client
+        and any_transitively_touches(client_involved_pkgs, gpu_targets),
         "clippy_cmds": clippy_cmds,
-        "nextest_cmds": nextest_cmds,
-        "doctest_cmd": doctest_cmd,
-        "determinism_cmds": determinism_cmds,
+        "crates_nextest_cmds": crates_nextest_cmds,
+        "crates_doctest_cmd": crates_doctest_cmd,
+        "crates_determinism_cmds": crates_determinism_cmds,
+        "client_nextest_cmds": client_nextest_cmds,
+        "client_doctest_cmd": client_doctest_cmd,
+        "client_determinism_cmds": client_determinism_cmds,
     }
 
 
@@ -834,17 +847,23 @@ def _write_github_output(output_path: Path, plan: dict[str, object]) -> None:
         "full_workspace",
         "run_fmt",
         "run_lint",
-        "run_test",
+        "run_test_crates",
+        "run_test_client",
         "lint_needs_alsa_udev",
-        "test_needs_alsa_udev",
-        "test_needs_vulkan",
+        "crates_needs_alsa_udev",
+        "crates_needs_vulkan",
+        "client_needs_alsa_udev",
+        "client_needs_vulkan",
     )
     json_keys = (
         "affected_packages",
         "clippy_cmds",
-        "nextest_cmds",
-        "doctest_cmd",
-        "determinism_cmds",
+        "crates_nextest_cmds",
+        "crates_doctest_cmd",
+        "crates_determinism_cmds",
+        "client_nextest_cmds",
+        "client_doctest_cmd",
+        "client_determinism_cmds",
     )
     lines: list[str] = []
     for key in bool_keys:
@@ -865,7 +884,7 @@ def _write_github_summary(summary_path: Path, plan: dict[str, object]) -> None:
         f"- **Changed files**: {len(plan['changed_files'])}",
         f"- **Affected packages ({len(plan['affected_packages'])})**: {pkgs}",
         f"- **Jobs**: fmt=`{plan['run_fmt']}`, lint=`{plan['run_lint']}`, "
-        f"test=`{plan['run_test']}`",
+        f"test-crates=`{plan['run_test_crates']}`, test-client=`{plan['run_test_client']}`",
     ]
     if plan["unmapped_files"]:
         unmapped = ", ".join(f"`{p}`" for p in plan["unmapped_files"])

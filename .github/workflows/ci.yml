@@ -1,12 +1,12 @@
 # Unified Linux per-change CI gate for Cosmos (spec 10).
 #
-# Lint jobs on the PR and merge-queue path are budgeted under 15 minutes,
-# and `test` allows up to 30 minutes for cold full-workspace builds.
+# Every job on the PR and merge-queue path is budgeted under 15 minutes.
 # `scope` computes the exact affected workspace packages and Cargo targets from
 # changed paths, Cargo manifests, `src/lib.rs` module boundaries, and
-# cross-directory `assets/**` / `tests/golden/**` embeddings. Downstream jobs
-# run only when something they read is affected, while `CI result` always runs
-# so required status checks and merge queues never stall on skipped jobs.
+# cross-directory `assets/**` / `tests/golden/**` embeddings. Member crate tests
+# (`test-crates`) and root client tests (`test-client`) run in parallel only
+# when their inputs are affected, while `CI result` always runs so required
+# status checks and merge queues never stall on skipped jobs.
 #
 # Longer-running certification checks (the full `cosmos --lib` world-prewarm
 # unit test suite and release-profile benchmark compilation) run in
@@ -46,14 +46,20 @@ jobs:
     outputs:
       run_fmt: ${{ steps.plan.outputs.run_fmt }}
       run_lint: ${{ steps.plan.outputs.run_lint }}
-      run_test: ${{ steps.plan.outputs.run_test }}
+      run_test_crates: ${{ steps.plan.outputs.run_test_crates }}
+      run_test_client: ${{ steps.plan.outputs.run_test_client }}
       lint_needs_alsa_udev: ${{ steps.plan.outputs.lint_needs_alsa_udev }}
-      test_needs_alsa_udev: ${{ steps.plan.outputs.test_needs_alsa_udev }}
-      test_needs_vulkan: ${{ steps.plan.outputs.test_needs_vulkan }}
+      crates_needs_alsa_udev: ${{ steps.plan.outputs.crates_needs_alsa_udev }}
+      crates_needs_vulkan: ${{ steps.plan.outputs.crates_needs_vulkan }}
+      client_needs_alsa_udev: ${{ steps.plan.outputs.client_needs_alsa_udev }}
+      client_needs_vulkan: ${{ steps.plan.outputs.client_needs_vulkan }}
       clippy_cmds: ${{ steps.plan.outputs.clippy_cmds }}
-      nextest_cmds: ${{ steps.plan.outputs.nextest_cmds }}
-      doctest_cmd: ${{ steps.plan.outputs.doctest_cmd }}
-      determinism_cmds: ${{ steps.plan.outputs.determinism_cmds }}
+      crates_nextest_cmds: ${{ steps.plan.outputs.crates_nextest_cmds }}
+      crates_doctest_cmd: ${{ steps.plan.outputs.crates_doctest_cmd }}
+      crates_determinism_cmds: ${{ steps.plan.outputs.crates_determinism_cmds }}
+      client_nextest_cmds: ${{ steps.plan.outputs.client_nextest_cmds }}
+      client_doctest_cmd: ${{ steps.plan.outputs.client_doctest_cmd }}
+      client_determinism_cmds: ${{ steps.plan.outputs.client_determinism_cmds }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -144,21 +150,21 @@ jobs:
               subprocess.run(cmd, check=True)
           PY
 
-  test:
-    name: Test
+  test-crates:
+    name: Test crates
     runs-on: ubuntu-latest
     needs: scope
-    if: needs.scope.outputs.run_test == 'true'
-    timeout-minutes: 30
+    if: needs.scope.outputs.run_test_crates == 'true'
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Reclaim runner disk
         uses: ./.github/actions/reclaim-runner-disk
       - name: Install Linux runtime and headless Vulkan packages
-        if: needs.scope.outputs.test_needs_alsa_udev == 'true' || needs.scope.outputs.test_needs_vulkan == 'true'
+        if: needs.scope.outputs.crates_needs_alsa_udev == 'true' || needs.scope.outputs.crates_needs_vulkan == 'true'
         env:
-          NEEDS_ALSA_UDEV: ${{ needs.scope.outputs.test_needs_alsa_udev }}
-          NEEDS_VULKAN: ${{ needs.scope.outputs.test_needs_vulkan }}
+          NEEDS_ALSA_UDEV: ${{ needs.scope.outputs.crates_needs_alsa_udev }}
+          NEEDS_VULKAN: ${{ needs.scope.outputs.crates_needs_vulkan }}
         run: |
           set -euo pipefail
           pkgs=()
@@ -176,15 +182,11 @@ jobs:
         with:
           shared-key: linux-dev
           save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
-      - name: Run Nextest on affected fast targets
-        if: needs.scope.outputs.nextest_cmds != '[]'
+      - name: Run Nextest on affected member crates
+        if: needs.scope.outputs.crates_nextest_cmds != '[]'
         env:
-          NEXTEST_CMDS: ${{ needs.scope.outputs.nextest_cmds }}
+          NEXTEST_CMDS: ${{ needs.scope.outputs.crates_nextest_cmds }}
           WGPU_BACKEND: vulkan
-          # Nextest already parallelizes across all runner vCPUs at the process
-          # level; capping each test process's Rayon pool to 1 avoids N*N thread
-          # contention during chunk prewarming while cross-thread determinism is
-          # verified explicitly below.
           RAYON_NUM_THREADS: "1"
         run: |
           python3 - <<'PY'
@@ -194,9 +196,9 @@ jobs:
               subprocess.run(cmd, check=True)
           PY
       - name: Verify determinism across thread counts (1, 4, 16)
-        if: needs.scope.outputs.determinism_cmds != '[]'
+        if: needs.scope.outputs.crates_determinism_cmds != '[]'
         env:
-          DETERMINISM_CMDS: ${{ needs.scope.outputs.determinism_cmds }}
+          DETERMINISM_CMDS: ${{ needs.scope.outputs.crates_determinism_cmds }}
         run: |
           python3 - <<'PY'
           import json, os, shlex, subprocess
@@ -207,10 +209,81 @@ jobs:
                   print(f"+ RAYON_NUM_THREADS={threads}", shlex.join(cmd), flush=True)
                   subprocess.run(cmd, env=env, check=True)
           PY
-      - name: Run doc-tests on affected libraries
-        if: needs.scope.outputs.doctest_cmd != 'null'
+      - name: Run doc-tests on affected member libraries
+        if: needs.scope.outputs.crates_doctest_cmd != 'null'
         env:
-          DOCTEST_CMD: ${{ needs.scope.outputs.doctest_cmd }}
+          DOCTEST_CMD: ${{ needs.scope.outputs.crates_doctest_cmd }}
+        run: |
+          python3 - <<'PY'
+          import json, os, shlex, subprocess
+          cmd = json.loads(os.environ["DOCTEST_CMD"])
+          print("+", shlex.join(cmd), flush=True)
+          subprocess.run(cmd, check=True)
+          PY
+
+  test-client:
+    name: Test client
+    runs-on: ubuntu-latest
+    needs: scope
+    if: needs.scope.outputs.run_test_client == 'true'
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
+      - name: Install Linux runtime and headless Vulkan packages
+        if: needs.scope.outputs.client_needs_alsa_udev == 'true' || needs.scope.outputs.client_needs_vulkan == 'true'
+        env:
+          NEEDS_ALSA_UDEV: ${{ needs.scope.outputs.client_needs_alsa_udev }}
+          NEEDS_VULKAN: ${{ needs.scope.outputs.client_needs_vulkan }}
+        run: |
+          set -euo pipefail
+          pkgs=()
+          if [ "${NEEDS_ALSA_UDEV}" = "true" ]; then
+            pkgs+=(libasound2-dev libudev-dev)
+          fi
+          if [ "${NEEDS_VULKAN}" = "true" ]; then
+            pkgs+=(mesa-vulkan-drivers libvulkan1)
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - uses: water-rs/stow@main
+        with:
+          shared-key: linux-dev
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
+      - name: Run Nextest on affected client binary and integration targets
+        if: needs.scope.outputs.client_nextest_cmds != '[]'
+        env:
+          NEXTEST_CMDS: ${{ needs.scope.outputs.client_nextest_cmds }}
+          WGPU_BACKEND: vulkan
+          RAYON_NUM_THREADS: "1"
+        run: |
+          python3 - <<'PY'
+          import json, os, shlex, subprocess
+          for cmd in json.loads(os.environ["NEXTEST_CMDS"]):
+              print("+", shlex.join(cmd), flush=True)
+              subprocess.run(cmd, check=True)
+          PY
+      - name: Verify replay determinism across thread counts (1, 4, 16)
+        if: needs.scope.outputs.client_determinism_cmds != '[]'
+        env:
+          DETERMINISM_CMDS: ${{ needs.scope.outputs.client_determinism_cmds }}
+        run: |
+          python3 - <<'PY'
+          import json, os, shlex, subprocess
+          cmds = json.loads(os.environ["DETERMINISM_CMDS"])
+          for threads in ("1", "4", "16"):
+              env = dict(os.environ, RAYON_NUM_THREADS=threads)
+              for cmd in cmds:
+                  print(f"+ RAYON_NUM_THREADS={threads}", shlex.join(cmd), flush=True)
+                  subprocess.run(cmd, env=env, check=True)
+          PY
+      - name: Run doc-tests on root library
+        if: needs.scope.outputs.client_doctest_cmd != 'null'
+        env:
+          DOCTEST_CMD: ${{ needs.scope.outputs.client_doctest_cmd }}
         run: |
           python3 - <<'PY'
           import json, os, shlex, subprocess
@@ -223,7 +296,7 @@ jobs:
     name: CI result
     runs-on: ubuntu-latest
     if: always()
-    needs: [scope, format, lint, test]
+    needs: [scope, format, lint, test-crates, test-client]
     timeout-minutes: 5
     steps:
       - name: Check upstream job outcomes
@@ -231,7 +304,8 @@ jobs:
           SCOPE_RESULT: ${{ needs.scope.result }}
           FORMAT_RESULT: ${{ needs.format.result }}
           LINT_RESULT: ${{ needs.lint.result }}
-          TEST_RESULT: ${{ needs.test.result }}
+          TEST_CRATES_RESULT: ${{ needs.test-crates.result }}
+          TEST_CLIENT_RESULT: ${{ needs.test-client.result }}
         run: |
           python3 - <<'PY'
           import os, sys
@@ -239,14 +313,15 @@ jobs:
               "scope": os.environ["SCOPE_RESULT"],
               "format": os.environ["FORMAT_RESULT"],
               "lint": os.environ["LINT_RESULT"],
-              "test": os.environ["TEST_RESULT"],
+              "test-crates": os.environ["TEST_CRATES_RESULT"],
+              "test-client": os.environ["TEST_CLIENT_RESULT"],
           }
           for job, outcome in results.items():
               print(f"{job}: {outcome}")
           bad = []
           if results["scope"] != "success":
               bad.append(f"scope={results['scope']}")
-          for job in ("format", "lint", "test"):
+          for job in ("format", "lint", "test-crates", "test-client"):
               if results[job] not in ("success", "skipped"):
                   bad.append(f"{job}={results[job]}")
           if bad:

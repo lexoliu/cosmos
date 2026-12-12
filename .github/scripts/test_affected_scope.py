@@ -90,7 +90,7 @@ class AffectedScopeTests(unittest.TestCase):
         return ["cargo", "nextest", "run", "-p", "cosmos", *flags, "--no-tests", "warn"]
 
     def _assert_no_cosmos_lib_leak(self, plan: dict[str, object]) -> None:
-        for cmd in plan["nextest_cmds"]:
+        for cmd in (*plan["crates_nextest_cmds"], *plan["client_nextest_cmds"]):
             if "-p" in cmd and "cosmos" in cmd:
                 # Cargo's `--tests` flag includes `[lib]` (`test = true`), so
                 # root `cosmos` fast nextest commands must enumerate `--test`
@@ -124,7 +124,8 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertEqual(plan["affected_packages"], [])
         self.assertFalse(plan["run_fmt"])
         self.assertFalse(plan["run_lint"])
-        self.assertFalse(plan["run_test"])
+        self.assertFalse(plan["run_test_crates"])
+        self.assertFalse(plan["run_test_client"])
 
     def test_root_binary_only_ui_edit_isolates_to_bin_cosmos(self) -> None:
         plan = affected_scope.compute_affected_scope(
@@ -135,21 +136,24 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertEqual(plan["affected_packages"], ["cosmos"])
         self.assertTrue(plan["run_fmt"])
         self.assertTrue(plan["run_lint"])
-        self.assertTrue(plan["run_test"])
-        self.assertIsNone(plan["doctest_cmd"])
-        self.assertEqual(plan["determinism_cmds"], [])
+        self.assertFalse(plan["run_test_crates"])
+        self.assertTrue(plan["run_test_client"])
+        self.assertIsNone(plan["client_doctest_cmd"])
+        self.assertEqual(plan["client_determinism_cmds"], [])
         self.assertEqual(
-            plan["nextest_cmds"],
+            plan["client_nextest_cmds"],
             [["cargo", "nextest", "run", "-p", "cosmos", "--bin", "cosmos", "--no-tests", "warn"]],
         )
 
     def test_single_integration_test_edit_isolates_to_that_test_binary(self) -> None:
         plan = affected_scope.compute_affected_scope(self.graph, ["tests/i18n.rs"])
         self.assertEqual(plan["affected_packages"], ["cosmos"])
-        self.assertIsNone(plan["doctest_cmd"])
-        self.assertEqual(plan["determinism_cmds"], [])
+        self.assertFalse(plan["run_test_crates"])
+        self.assertTrue(plan["run_test_client"])
+        self.assertIsNone(plan["client_doctest_cmd"])
+        self.assertEqual(plan["client_determinism_cmds"], [])
         self.assertEqual(
-            plan["nextest_cmds"],
+            plan["client_nextest_cmds"],
             [["cargo", "nextest", "run", "-p", "cosmos", "--test", "i18n", "--no-tests", "warn"]],
         )
 
@@ -161,7 +165,8 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertEqual(plan["affected_packages"], ["cosmos"])
         self.assertTrue(plan["run_fmt"])
         self.assertTrue(plan["run_lint"])
-        self.assertFalse(plan["run_test"])
+        self.assertFalse(plan["run_test_crates"])
+        self.assertFalse(plan["run_test_client"])
         self.assertEqual(
             plan["clippy_cmds"][0][:8],
             ["cargo", "clippy", "-p", "cosmos", "--bench", "ray_march", "--bench", "script_runtime"],
@@ -177,10 +182,11 @@ class AffectedScopeTests(unittest.TestCase):
             plan["affected_packages"],
             ["cosmos", "cosmos-render", "cosmos-test-harness"],
         )
-        self.assertTrue(plan["test_needs_vulkan"])
+        self.assertTrue(plan["crates_needs_vulkan"])
+        self.assertTrue(plan["client_needs_vulkan"])
         self._assert_no_cosmos_lib_leak(plan)
         self.assertEqual(
-            plan["nextest_cmds"],
+            plan["crates_nextest_cmds"],
             [
                 [
                     "cargo",
@@ -192,9 +198,12 @@ class AffectedScopeTests(unittest.TestCase):
                     "cosmos-test-harness",
                     "--no-tests",
                     "warn",
-                ],
-                self._expected_root_fast_nextest_cmd(),
+                ]
             ],
+        )
+        self.assertEqual(
+            plan["client_nextest_cmds"],
+            [self._expected_root_fast_nextest_cmd()],
         )
 
     def test_member_integration_test_edit_does_not_cascade_downstream(self) -> None:
@@ -204,10 +213,12 @@ class AffectedScopeTests(unittest.TestCase):
         )
         self.assertEqual(plan["affected_packages"], ["cosmos-render"])
         self.assertFalse(plan["lint_needs_alsa_udev"])
-        self.assertFalse(plan["test_needs_alsa_udev"])
-        self.assertTrue(plan["test_needs_vulkan"])
+        self.assertFalse(plan["crates_needs_alsa_udev"])
+        self.assertTrue(plan["crates_needs_vulkan"])
+        self.assertTrue(plan["run_test_crates"])
+        self.assertFalse(plan["run_test_client"])
         self.assertEqual(
-            plan["nextest_cmds"],
+            plan["crates_nextest_cmds"],
             [
                 [
                     "cargo",
@@ -231,17 +242,20 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertFalse(plan["run_fmt"])
         self.assertEqual(plan["affected_packages"], ["cosmos-core", "cosmos-simulate"])
         self.assertFalse(plan["lint_needs_alsa_udev"])
-        self.assertFalse(plan["test_needs_alsa_udev"])
-        self.assertFalse(plan["test_needs_vulkan"])
-        self.assertIsNone(plan["doctest_cmd"])
+        self.assertFalse(plan["crates_needs_alsa_udev"])
+        self.assertFalse(plan["crates_needs_vulkan"])
+        self.assertTrue(plan["run_test_crates"])
+        self.assertFalse(plan["run_test_client"])
+        self.assertIsNone(plan["crates_doctest_cmd"])
 
-    def test_planet_edit_triggers_determinism_while_server_edit_only_runs_root_determinism(self) -> None:
+    def test_planet_edit_triggers_determinism_on_both_test_jobs(self) -> None:
         planet_plan = affected_scope.compute_affected_scope(
             self.graph,
             ["planet/src/generator.rs"],
         )
         self.assertIn("cosmos-planet", planet_plan["affected_packages"])
-        self.assertEqual(len(planet_plan["determinism_cmds"]), 2)
+        self.assertEqual(len(planet_plan["crates_determinism_cmds"]), 1)
+        self.assertEqual(len(planet_plan["client_determinism_cmds"]), 1)
 
         server_plan = affected_scope.compute_affected_scope(
             self.graph,
@@ -265,11 +279,13 @@ class AffectedScopeTests(unittest.TestCase):
             if path not in {"src/lib.rs"}:
                 self.assertTrue(plan["full_workspace"], f"{path} must trigger full workspace")
                 self.assertEqual(len(plan["affected_packages"]), len(self.graph.packages))
+                self.assertTrue(plan["run_test_crates"])
+            self.assertTrue(plan["run_test_client"])
             self._assert_no_cosmos_lib_leak(plan)
-            self.assertIn(expected_root_cmd, plan["nextest_cmds"])
+            self.assertEqual(plan["client_nextest_cmds"], [expected_root_cmd])
             self.assertNotIn(
                 ["cargo", "nextest", "run", "--workspace", "--no-tests", "warn"],
-                plan["nextest_cmds"],
+                plan["crates_nextest_cmds"],
             )
             if path != "assets/unmapped_new_asset.dat":
                 self.assertEqual(plan["unmapped_files"], [], f"{path} must be recognized explicitly")
@@ -278,14 +294,16 @@ class AffectedScopeTests(unittest.TestCase):
         plan = affected_scope.compute_affected_scope(self.graph, ["tests/common/mod.rs"])
         self.assertFalse(plan["full_workspace"])
         self.assertEqual(plan["affected_packages"], ["cosmos"])
-        self.assertIsNone(plan["doctest_cmd"])
+        self.assertFalse(plan["run_test_crates"])
+        self.assertTrue(plan["run_test_client"])
+        self.assertIsNone(plan["client_doctest_cmd"])
         self._assert_no_cosmos_lib_leak(plan)
         self.assertEqual(
-            plan["nextest_cmds"],
+            plan["client_nextest_cmds"],
             [self._expected_root_fast_nextest_cmd(include_bins=False)],
         )
         self.assertEqual(
-            plan["determinism_cmds"],
+            plan["client_determinism_cmds"],
             [
                 [
                     "cargo",

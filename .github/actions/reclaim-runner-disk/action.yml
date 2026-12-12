@@ -1,14 +1,19 @@
 name: Reclaim runner disk
-description: Remove unused preinstalled SDK blobs in parallel so full workspace links fit comfortably on hosted Linux runners.
+description: Reclaim disk space on Linux runners only when free space drops below 30 GB.
 runs:
   using: composite
   steps:
-    # Skip /usr/local/share/boost (hundreds of thousands of tiny header inodes
-    # take >2 minutes to unlink for ~1 GB); removing the large Android, .NET,
-    # and GHC blobs in parallel reclaims ~15 GB in a few seconds.
     - shell: bash
       run: |
-        for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc "$AGENT_TOOLSDIRECTORY"; do
+        set -euo pipefail
+        avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+        echo "Free disk on /: ${avail_gb}G"
+        if [ "${avail_gb:-0}" -ge 30 ]; then
+          exit 0
+        fi
+        # Only remove the large SDK directories; avoid multi-minute inode sweeps
+        # of /usr/local/share/boost or $AGENT_TOOLSDIRECTORY.
+        for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc; do
           if [ -e "$dir" ]; then
             sudo rm -rf "$dir" &
           fi

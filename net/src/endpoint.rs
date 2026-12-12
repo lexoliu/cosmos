@@ -34,7 +34,7 @@ pub struct ClientEndpoint {
 impl ServerEndpoint {
     pub fn bind(bind_addr: SocketAddr) -> Result<Self, EndpointError> {
         let certified = generate_simple_self_signed(vec!["localhost".to_owned()])?;
-        let cert_chain = vec![CertificateDer::from(certified.cert.der().clone())];
+        let cert_chain = vec![certified.cert.der().clone()];
         let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
         let server_config = quinn::ServerConfig::with_single_cert(cert_chain, key.into())?;
         let endpoint = quinn::Endpoint::server(server_config, bind_addr)?;

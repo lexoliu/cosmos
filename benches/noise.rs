@@ -4,7 +4,7 @@ mod common;
 
 use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::coord::ChunkCoord;
-use cosmos_planet::generate_chunks;
+use cosmos_planet::generate_chunks_parallel;
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 
@@ -32,8 +32,13 @@ fn bench_noise(c: &mut Criterion) {
 
     group.bench_function("generate_chunk_batch_32", |b| {
         b.iter(|| {
-            let chunks = generate_chunks(&planet, &biomes, &vegetation, &pois, batch_coords.iter().copied())
-                .collect::<Vec<_>>();
+            let chunks = generate_chunks_parallel(
+                &planet,
+                &biomes,
+                &vegetation,
+                &pois,
+                batch_coords.clone(),
+            );
             black_box(chunks);
         });
     });

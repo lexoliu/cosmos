@@ -2,13 +2,23 @@ use std::borrow::Cow;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
 
-use crate::{GpuContext, RenderScale};
+use crate::material_gpu::MaterialGpu;
+use crate::probe::{InteractionProbe, ProbeReadback};
+use crate::shader::{resolve_includes, sources};
+use wgpu::util::DeviceExt as _;
+
+use crate::{GpuContext, QualityTier, RenderScale};
 
 pub const MIN_CAMERA_FOV_DEGREES: f32 = 60.0;
 pub const MAX_CAMERA_FOV_DEGREES: f32 = 120.0;
 pub const DEFAULT_CAMERA_FOV_DEGREES: f32 = 2.0 * 0.95 * 180.0 / std::f32::consts::PI;
 
 const IN_GAME_PRESET: u32 = 1;
+
+/// Iterations the a-trous filter is allocated for. The highest tier's count --
+/// buffers are made once at this size so a quality change is a uniform write
+/// rather than an allocation.
+const MAX_DENOISE_PASSES: u32 = QualityTier::HIGH.denoise_passes;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -17,14 +27,21 @@ struct Params {
     height: u32,
     preset: u32,
     frame_index: u32,
-    overlay_value: u32,
-    overlay_max: u32,
     exposure: f32,
-    _pad0: f32,
+    shadow_taps: u32,
+    denoise_passes: u32,
+    _pad0: u32,
     camera_x: i32,
     camera_y: i32,
     camera_z: i32,
     _pad1: u32,
+    /// Sub-voxel eye offset from the voxel above. Kept separate from the
+    /// integer part so precision does not decay with distance from the origin:
+    /// an f32 world position is metre-accurate at best a few kilometres out.
+    camera_frac_x: f32,
+    camera_frac_y: f32,
+    camera_frac_z: f32,
+    _pad4: u32,
     camera_yaw: f32,
     camera_pitch: f32,
     camera_fov_degrees: f32,
@@ -33,6 +50,26 @@ struct Params {
     sun_dir_y: f32,
     sun_dir_z: f32,
     _pad3: u32,
+}
+
+/// One a-trous iteration's tap stride. Mirrors `DenoiseParams` in
+/// `denoise.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct DenoiseParams {
+    stride: i32,
+    _pad: [u32; 3],
+}
+
+impl DenoiseParams {
+    /// Stride for iteration `pass`. A-trous doubles the gap each time, so the
+    /// filter reaches twice as far for the same tap count.
+    const fn for_pass(pass: u32) -> Self {
+        Self {
+            stride: 1 << (pass + 1),
+            _pad: [0; 3],
+        }
+    }
 }
 
 #[repr(C)]
@@ -44,21 +81,6 @@ struct UpscaleParams {
     output_height: u32,
     output_bytes_per_row: u32,
     _padding: [u32; 3],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct InteractionProbe {
-    pub hit_x: i32,
-    pub hit_y: i32,
-    pub hit_z: i32,
-    pub place_x: i32,
-    pub place_y: i32,
-    pub place_z: i32,
-    pub face: u32,
-    pub material: u32,
-    pub has_hit: u32,
-    pub _padding: [u32; 3],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,8 +137,14 @@ struct GraphTextures {
     bloom_mip1_extent: (u32, u32),
     bloom_mip2_extent: (u32, u32),
     gi_view: wgpu::TextureView,
+    /// Denoised GI. Kept separate from `gi_view` because the filter reads a
+    /// neighbourhood of its input, so it cannot write in place.
+    gi_denoised_view: wgpu::TextureView,
     gi_extent: (u32, u32),
     reflect_view: wgpu::TextureView,
+    /// Denoised reflections. Same reason as `gi_denoised_view`: the filter
+    /// reads a neighbourhood of its input and cannot write in place.
+    reflect_denoised_view: wgpu::TextureView,
     reflect_extent: (u32, u32),
     vol_view: wgpu::TextureView,
     vol_extent: (u32, u32),
@@ -130,48 +158,70 @@ struct GraphTextures {
     _bloom_mip2: wgpu::Texture,
     _bloom_up1: wgpu::Texture,
     _bloom_up0: wgpu::Texture,
-    _gi: wgpu::Texture,
+    gi: wgpu::Texture,
+    gi_denoised: wgpu::Texture,
     _reflect: wgpu::Texture,
+    _reflect_denoised: wgpu::Texture,
     _vol: wgpu::Texture,
 }
 
 impl GraphTextures {
     fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
-        let storage_sampled =
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
-        let make =
-            |label: &str, format: wgpu::TextureFormat, w: u32, h: u32| {
-                let tex = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: w.max(1),
-                        height: h.max(1),
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: storage_sampled,
-                    view_formats: &[],
-                });
-                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-                (tex, view)
-            };
-        let (pos_depth, pos_depth_view) =
-            make("graph pos_depth", wgpu::TextureFormat::Rgba32Float, width, height);
+        // COPY_* is for the a-trous ping-pong: with an even iteration count
+        // the last write lands in the buffer the graph does not read from, and
+        // one copy is cheaper than an extra filter pass to move it.
+        let storage_sampled = wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST;
+        let make = |label: &str, format: wgpu::TextureFormat, w: u32, h: u32| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: storage_sampled,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let (pos_depth, pos_depth_view) = make(
+            "graph pos_depth",
+            wgpu::TextureFormat::Rgba32Float,
+            width,
+            height,
+        );
         let (normal_material, normal_material_view) = make(
             "graph normal_material",
             wgpu::TextureFormat::Rgba32Uint,
             width,
             height,
         );
-        let (shadow_mask, shadow_mask_view) =
-            make("graph shadow_mask", wgpu::TextureFormat::R32Float, width, height);
-        let (hdr_a, hdr_a_view) =
-            make("graph hdr_a", wgpu::TextureFormat::Rgba16Float, width, height);
-        let (hdr_b, hdr_b_view) =
-            make("graph hdr_b", wgpu::TextureFormat::Rgba16Float, width, height);
+        let (shadow_mask, shadow_mask_view) = make(
+            "graph shadow_mask",
+            wgpu::TextureFormat::R32Float,
+            width,
+            height,
+        );
+        let (hdr_a, hdr_a_view) = make(
+            "graph hdr_a",
+            wgpu::TextureFormat::Rgba16Float,
+            width,
+            height,
+        );
+        let (hdr_b, hdr_b_view) = make(
+            "graph hdr_b",
+            wgpu::TextureFormat::Rgba16Float,
+            width,
+            height,
+        );
         let mip0_w = (width / 2).max(1);
         let mip0_h = (height / 2).max(1);
         let mip1_w = (mip0_w / 2).max(1);
@@ -208,14 +258,21 @@ impl GraphTextures {
             mip0_w,
             mip0_h,
         );
-        let (gi, gi_view) = make(
-            "graph gi",
+        let (gi, gi_view) = make("graph gi", wgpu::TextureFormat::Rgba16Float, mip0_w, mip0_h);
+        let (gi_denoised, gi_denoised_view) = make(
+            "graph gi denoised",
             wgpu::TextureFormat::Rgba16Float,
             mip0_w,
             mip0_h,
         );
         let (reflect_tex, reflect_view) = make(
             "graph reflect",
+            wgpu::TextureFormat::Rgba16Float,
+            mip0_w,
+            mip0_h,
+        );
+        let (reflect_denoised, reflect_denoised_view) = make(
+            "graph reflect denoised",
             wgpu::TextureFormat::Rgba16Float,
             mip0_w,
             mip0_h,
@@ -241,8 +298,10 @@ impl GraphTextures {
             bloom_mip1_extent: (mip1_w, mip1_h),
             bloom_mip2_extent: (mip2_w, mip2_h),
             gi_view,
+            gi_denoised_view,
             gi_extent: (mip0_w, mip0_h),
             reflect_view,
+            reflect_denoised_view,
             reflect_extent: (mip0_w, mip0_h),
             vol_view,
             vol_extent: (mip0_w, mip0_h),
@@ -256,8 +315,10 @@ impl GraphTextures {
             _bloom_mip2: bloom_mip2,
             _bloom_up1: bloom_up1,
             _bloom_up0: bloom_up0,
-            _gi: gi,
+            gi,
+            gi_denoised,
             _reflect: reflect_tex,
+            _reflect_denoised: reflect_denoised,
             _vol: vol,
         }
     }
@@ -273,6 +334,8 @@ struct GraphPipelines {
     shade_layout: wgpu::BindGroupLayout,
     gi: wgpu::ComputePipeline,
     gi_layout: wgpu::BindGroupLayout,
+    denoise: wgpu::ComputePipeline,
+    denoise_layout: wgpu::BindGroupLayout,
     reflect: wgpu::ComputePipeline,
     reflect_layout: wgpu::BindGroupLayout,
     volumetric: wgpu::ComputePipeline,
@@ -293,109 +356,30 @@ struct GraphPipelines {
 
 impl GraphPipelines {
     fn new(device: &wgpu::Device, format_kind: FormatKind) -> Self {
-        let raymarch_shader = make_shader(
-            device,
-            "raymarch.wgsl",
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/shaders/raymarch.wgsl"
-            )),
-        );
-        let shadow_shader = make_shader(
-            device,
-            "shadow.wgsl",
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/shaders/shadow.wgsl"
-            )),
-        );
-        let shade_shader = make_shader(
-            device,
-            "shade.wgsl",
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/shaders/shade.wgsl"
-            )),
-        );
-        let gi_shader = make_shader(
-            device,
-            "gi.wgsl",
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/shaders/gi.wgsl"
-            )),
-        );
-        let reflect_shader = make_shader(
-            device,
-            "reflect.wgsl",
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/shaders/reflect.wgsl"
-            )),
-        );
-        let volumetric_shader = make_shader(
-            device,
-            "volumetric.wgsl",
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/shaders/volumetric.wgsl"
-            )),
-        );
-        let atmosphere_shader = make_shader(
-            device,
-            "atmosphere.wgsl",
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/shaders/atmosphere.wgsl"
-            )),
-        );
-        let bloom_extract_shader = make_shader(
-            device,
-            "bloom.wgsl",
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/shaders/bloom.wgsl"
-            )),
-        );
+        // Sources go through `shader::resolve_includes` so the `//!include`
+        // directives that share the scene traversal, camera, sky and material
+        // modules are expanded. Reading the files directly here would hand
+        // naga the raw directive lines.
+        let raymarch_shader = make_shader(device, "raymarch.wgsl", sources::RAYMARCH_WGSL);
+        let shadow_shader = make_shader(device, "shadow.wgsl", sources::SHADOW_WGSL);
+        let shade_shader = make_shader(device, "shade.wgsl", sources::SHADE_WGSL);
+        let gi_shader = make_shader(device, "gi.wgsl", sources::GI_WGSL);
+        let denoise_shader = make_shader(device, "denoise.wgsl", sources::DENOISE_WGSL);
+        let reflect_shader = make_shader(device, "reflect.wgsl", sources::REFLECT_WGSL);
+        let volumetric_shader = make_shader(device, "volumetric.wgsl", sources::VOLUMETRIC_WGSL);
+        let atmosphere_shader = make_shader(device, "atmosphere.wgsl", sources::ATMOSPHERE_WGSL);
+        let bloom_extract_shader = make_shader(device, "bloom.wgsl", sources::BLOOM_WGSL);
         let bloom_downsample_shader = make_shader(
             device,
             "bloom_downsample.wgsl",
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/shaders/bloom_downsample.wgsl"
-            )),
+            sources::BLOOM_DOWNSAMPLE_WGSL,
         );
-        let bloom_upsample_shader = make_shader(
-            device,
-            "bloom_upsample.wgsl",
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/shaders/bloom_upsample.wgsl"
-            )),
-        );
-        let exposure_shader = make_shader(
-            device,
-            "exposure.wgsl",
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../assets/shaders/exposure.wgsl"
-            )),
-        );
+        let bloom_upsample_shader =
+            make_shader(device, "bloom_upsample.wgsl", sources::BLOOM_UPSAMPLE_WGSL);
+        let exposure_shader = make_shader(device, "exposure.wgsl", sources::EXPOSURE_WGSL);
         let (composite_label, composite_src) = match format_kind {
-            FormatKind::Bgra8Srgb => (
-                "composite.wgsl",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../assets/shaders/composite.wgsl"
-                )),
-            ),
-            FormatKind::Rgba16Float => (
-                "composite_rgba16f.wgsl",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../assets/shaders/composite_rgba16f.wgsl"
-                )),
-            ),
+            FormatKind::Bgra8Srgb => ("composite.wgsl", sources::COMPOSITE_WGSL),
+            FormatKind::Rgba16Float => ("composite_rgba16f.wgsl", sources::COMPOSITE_RGBA16F_WGSL),
         };
         let composite_shader = make_shader(device, composite_label, composite_src);
 
@@ -409,12 +393,7 @@ impl GraphPipelines {
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba32Uint),
             ],
         });
-        let raymarch = make_pipeline(
-            device,
-            "graph raymarch",
-            &raymarch_layout,
-            &raymarch_shader,
-        );
+        let raymarch = make_pipeline(device, "graph raymarch", &raymarch_layout, &raymarch_shader);
 
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph shadow bgl"),
@@ -423,9 +402,23 @@ impl GraphPipelines {
                 storage_buffer_entry(1, true),
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_texture_entry(3, wgpu::TextureFormat::R32Float),
+                texture_entry(4, wgpu::TextureSampleType::Uint),
             ],
         });
         let shadow = make_pipeline(device, "graph shadow", &shadow_layout, &shadow_shader);
+
+        let denoise_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("graph denoise bgl"),
+            entries: &[
+                uniform_buffer_entry(0),
+                texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(3, wgpu::TextureSampleType::Uint),
+                storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
+                uniform_buffer_entry(5),
+            ],
+        });
+        let denoise = make_pipeline(device, "graph denoise", &denoise_layout, &denoise_shader);
 
         let shade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph shade bgl"),
@@ -438,6 +431,7 @@ impl GraphPipelines {
                 texture_entry(5, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(6, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_texture_entry(7, wgpu::TextureFormat::Rgba16Float),
+                storage_buffer_entry(15, true),
             ],
         });
         let shade = make_pipeline(device, "graph shade", &shade_layout, &shade_shader);
@@ -450,6 +444,7 @@ impl GraphPipelines {
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(3, wgpu::TextureSampleType::Uint),
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
+                storage_buffer_entry(15, true),
             ],
         });
         let gi = make_pipeline(device, "graph gi", &gi_layout, &gi_shader);
@@ -462,6 +457,7 @@ impl GraphPipelines {
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(3, wgpu::TextureSampleType::Uint),
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
+                storage_buffer_entry(15, true),
             ],
         });
         let reflect = make_pipeline(device, "graph reflect", &reflect_layout, &reflect_shader);
@@ -553,12 +549,7 @@ impl GraphPipelines {
                 storage_buffer_entry(2, false),
             ],
         });
-        let exposure = make_pipeline(
-            device,
-            "graph exposure",
-            &exposure_layout,
-            &exposure_shader,
-        );
+        let exposure = make_pipeline(device, "graph exposure", &exposure_layout, &exposure_shader);
 
         let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph composite bgl"),
@@ -587,6 +578,8 @@ impl GraphPipelines {
             shade_layout,
             gi,
             gi_layout,
+            denoise,
+            denoise_layout,
             reflect,
             reflect_layout,
             volumetric,
@@ -607,14 +600,11 @@ impl GraphPipelines {
     }
 }
 
-fn make_shader(
-    device: &wgpu::Device,
-    label: &'static str,
-    src: &'static str,
-) -> wgpu::ShaderModule {
+/// Build a shader module from an embedded source, expanding its includes.
+fn make_shader(device: &wgpu::Device, label: &str, src: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(src)),
+        source: wgpu::ShaderSource::Wgsl(Cow::Owned(resolve_includes(src))),
     })
 }
 
@@ -665,10 +655,7 @@ fn storage_buffer_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutE
     }
 }
 
-fn storage_texture_entry(
-    binding: u32,
-    format: wgpu::TextureFormat,
-) -> wgpu::BindGroupLayoutEntry {
+fn storage_texture_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -701,6 +688,7 @@ pub struct ComputePresenter {
     overlay_pipeline: wgpu::ComputePipeline,
     overlay_bind_group_layout: wgpu::BindGroupLayout,
     overlay_params: wgpu::Buffer,
+    denoise_strides: Vec<wgpu::Buffer>,
 
     graph_pipelines: GraphPipelines,
     graph_textures: GraphTextures,
@@ -710,8 +698,9 @@ pub struct ComputePresenter {
     upscale_params: wgpu::Buffer,
 
     scene_words: wgpu::Buffer,
+    material_palette: wgpu::Buffer,
     probe: wgpu::Buffer,
-    probe_readback: wgpu::Buffer,
+    probe_readback: ProbeReadback,
     exposure_state: wgpu::Buffer,
     render_target: wgpu::Texture,
     render_target_view: wgpu::TextureView,
@@ -722,11 +711,11 @@ pub struct ComputePresenter {
     render_width: u32,
     render_height: u32,
     render_scale: RenderScale,
+    quality: QualityTier,
     preset: u32,
     frame_index: u32,
-    overlay_value: u32,
-    overlay_max: u32,
     camera_origin: [i32; 3],
+    camera_offset: [f32; 3],
     camera_angles: [f32; 2],
     camera_fov_degrees: f32,
     sun_dir: [f32; 3],
@@ -881,6 +870,20 @@ impl ComputePresenter {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // One buffer per a-trous iteration, holding that iteration's stride.
+        // Allocated for the largest tier so changing quality is a bind-group
+        // choice rather than an allocation, and uploaded at creation because
+        // the strides are fixed by the algorithm and never change.
+        let denoise_strides = (0..MAX_DENOISE_PASSES)
+            .map(|pass| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("graph denoise stride"),
+                    contents: bytemuck::bytes_of(&DenoiseParams::for_pass(pass)),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                })
+            })
+            .collect::<Vec<_>>();
+
         let upscale_params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("present upscale params"),
             size: std::mem::size_of::<UpscaleParams>() as u64,
@@ -895,6 +898,16 @@ impl ComputePresenter {
             mapped_at_creation: false,
         });
 
+        // Sized for one entry until the client uploads the real palette; the
+        // shader clamps against `arrayLength`, so a frame drawn before then
+        // shades as the empty material rather than reading out of bounds.
+        let material_palette = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("present material palette"),
+            size: std::mem::size_of::<MaterialGpu>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let probe_size = std::mem::size_of::<InteractionProbe>() as u64;
         let probe = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("present interaction probe"),
@@ -904,12 +917,7 @@ impl ComputePresenter {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let probe_readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("present interaction probe readback"),
-            size: probe_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let probe_readback = ProbeReadback::new(device);
 
         let exposure_state = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("graph exposure state"),
@@ -929,12 +937,14 @@ impl ComputePresenter {
             overlay_pipeline,
             overlay_bind_group_layout,
             overlay_params,
+            denoise_strides,
             graph_pipelines,
             graph_textures,
             upscale_pipeline,
             upscale_bind_group_layout,
             upscale_params,
             scene_words,
+            material_palette,
             probe,
             probe_readback,
             exposure_state,
@@ -947,11 +957,12 @@ impl ComputePresenter {
             render_width,
             render_height,
             render_scale,
+            quality: QualityTier::default(),
             preset: 0,
             frame_index: 0,
-            overlay_value: 0,
-            overlay_max: 1,
             camera_origin: [0, 0, 0],
+            // Voxel centre in x/z at standing eye height, the old hardcoded default.
+            camera_offset: [0.5, 1.62, 0.5],
             camera_angles: [0.0, 0.0],
             camera_fov_degrees: DEFAULT_CAMERA_FOV_DEGREES,
             sun_dir: [0.45, 0.80, 0.35],
@@ -968,14 +979,18 @@ impl ComputePresenter {
             height: self.render_height,
             preset: self.preset,
             frame_index: self.frame_index,
-            overlay_value: self.overlay_value,
-            overlay_max: self.overlay_max,
             exposure: self.exposure,
-            _pad0: 0.0,
+            shadow_taps: self.quality.shadow_taps,
+            denoise_passes: self.quality.denoise_passes,
+            _pad0: 0,
             camera_x: self.camera_origin[0],
             camera_y: self.camera_origin[1],
             camera_z: self.camera_origin[2],
             _pad1: 0,
+            camera_frac_x: self.camera_offset[0],
+            camera_frac_y: self.camera_offset[1],
+            camera_frac_z: self.camera_offset[2],
+            _pad4: 0,
             camera_yaw: self.camera_angles[0],
             camera_pitch: self.camera_angles[1],
             camera_fov_degrees: self.camera_fov_degrees,
@@ -1026,6 +1041,24 @@ impl ComputePresenter {
         self.write_upscale_params(Some(queue));
     }
 
+    /// Set the sampling budget the graph runs at.
+    ///
+    /// Separate from `set_render_scale`, which dynamic resolution drives per
+    /// frame: this is the player's setting and changes only when they change
+    /// it.
+    pub fn set_quality(&mut self, quality: QualityTier, queue: &wgpu::Queue) {
+        if self.quality == quality {
+            return;
+        }
+        self.quality = quality;
+        self.write_overlay_params(Some(queue));
+    }
+
+    #[must_use]
+    pub const fn quality(&self) -> QualityTier {
+        self.quality
+    }
+
     pub fn set_render_scale(
         &mut self,
         device: &wgpu::Device,
@@ -1049,15 +1082,19 @@ impl ComputePresenter {
         self.write_upscale_params(Some(queue));
     }
 
-    pub fn set_overlay_state(&mut self, frame_index: u32, overlay_value: u32, overlay_max: u32) {
-        assert!(overlay_max > 0, "overlay_max must be greater than zero");
-        assert!(
-            overlay_value <= overlay_max,
-            "overlay_value exceeded overlay_max"
-        );
+    /// Advance the frame counter the sampling passes seed their noise from.
+    pub fn set_frame_index(&mut self, frame_index: u32) {
         self.frame_index = frame_index;
-        self.overlay_value = overlay_value;
-        self.overlay_max = overlay_max;
+    }
+
+    /// Sub-voxel eye offset, in voxels, from the origin set by
+    /// [`Self::set_camera_origin`]. Each component must be finite.
+    pub fn set_camera_offset(&mut self, x: f32, y: f32, z: f32) {
+        assert!(
+            x.is_finite() && y.is_finite() && z.is_finite(),
+            "camera offset must be finite, got ({x}, {y}, {z})"
+        );
+        self.camera_offset = [x, y, z];
     }
 
     pub fn set_camera_origin(&mut self, x: i32, y: i32, z: i32) {
@@ -1100,8 +1137,36 @@ impl ComputePresenter {
                 mapped_at_creation: false,
             });
         }
-        let data: &[u32] = if scene_words.is_empty() { &[0] } else { scene_words };
+        let data: &[u32] = if scene_words.is_empty() {
+            &[0]
+        } else {
+            scene_words
+        };
         queue.write_buffer(&self.scene_words, 0, cast_slice(data));
+    }
+
+    /// Upload the material palette. The registry is fixed for a session, so
+    /// the client calls this once at startup rather than per frame.
+    pub fn upload_material_palette(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        palette: &[MaterialGpu],
+    ) {
+        assert!(
+            !palette.is_empty(),
+            "material palette must have at least the empty material"
+        );
+        let size = std::mem::size_of_val(palette) as u64;
+        if self.material_palette.size() != size {
+            self.material_palette = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("present material palette"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        queue.write_buffer(&self.material_palette, 0, cast_slice(palette));
     }
 
     fn dispatch_render_xy(&self, cpass: &mut wgpu::ComputePass<'_>) {
@@ -1110,16 +1175,6 @@ impl ComputePresenter {
             self.render_height.div_ceil(8),
             1,
         );
-    }
-
-    fn dispatch_half_xy(&self, cpass: &mut wgpu::ComputePass<'_>) {
-        let half_w = (self.render_width / 2).max(1);
-        let half_h = (self.render_height / 2).max(1);
-        cpass.dispatch_workgroups(half_w.div_ceil(8), half_h.div_ceil(8), 1);
-    }
-
-    fn dispatch_single(&self, cpass: &mut wgpu::ComputePass<'_>) {
-        cpass.dispatch_workgroups(1, 1, 1);
     }
 
     fn encode_game_graph(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
@@ -1177,6 +1232,12 @@ impl ComputePresenter {
                         &self.graph_textures.shadow_mask_view,
                     ),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.normal_material_view,
+                    ),
+                },
             ],
         });
         let gi_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1207,8 +1268,105 @@ impl ComputePresenter {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(&self.graph_textures.gi_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: self.material_palette.as_entire_binding(),
+                },
             ],
         });
+        // One bind group per a-trous iteration, alternating which of the two
+        // GI buffers is read and which is written -- a storage texture cannot
+        // be both in the same dispatch.
+        let denoise_pass_bg = |pass: u32| {
+            let (source, destination) = if pass.is_multiple_of(2) {
+                (
+                    &self.graph_textures.gi_view,
+                    &self.graph_textures.gi_denoised_view,
+                )
+            } else {
+                (
+                    &self.graph_textures.gi_denoised_view,
+                    &self.graph_textures.gi_view,
+                )
+            };
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("graph denoise bg"),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.overlay_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(source),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.graph_textures.pos_depth_view,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.graph_textures.normal_material_view,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(destination),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: self.denoise_strides[pass as usize].as_entire_binding(),
+                    },
+                ],
+                layout: &self.graph_pipelines.denoise_layout,
+            })
+        };
+        let denoise_passes = self.quality.denoise_passes.clamp(1, MAX_DENOISE_PASSES);
+        let denoise_bgs = (0..denoise_passes).map(denoise_pass_bg).collect::<Vec<_>>();
+
+        let reflect_denoise_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph reflect denoise bg"),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.overlay_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.reflect_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.pos_depth_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.normal_material_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.reflect_denoised_view,
+                    ),
+                },
+                // Reflections take one iteration whatever the tier: they are
+                // already importance-sampled, so the wide passes that make
+                // sense for a 1-spp GI estimate would only over-blur them.
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.denoise_strides[0].as_entire_binding(),
+                },
+            ],
+            layout: &self.graph_pipelines.denoise_layout,
+        });
+
         let shade_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph shade bg"),
             layout: &self.graph_pipelines.shade_layout,
@@ -1241,17 +1399,23 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.gi_view),
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.gi_denoised_view,
+                    ),
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.reflect_view,
+                        &self.graph_textures.reflect_denoised_view,
                     ),
                 },
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_a_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: self.material_palette.as_entire_binding(),
                 },
             ],
         });
@@ -1281,9 +1445,11 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.reflect_view,
-                    ),
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.reflect_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: self.material_palette.as_entire_binding(),
                 },
             ],
         });
@@ -1504,7 +1670,7 @@ impl ComputePresenter {
         }
         let render_extent = (self.render_width, self.render_height);
         let single = (1, 1);
-        let steps: [Step<'_>; 13] = [
+        let steps: Vec<Step<'_>> = vec![
             Step {
                 label: "raymarch",
                 pipeline: &self.graph_pipelines.raymarch,
@@ -1523,10 +1689,25 @@ impl ComputePresenter {
                 bind_group: &gi_bg,
                 extent: gi_extent,
             },
+        ]
+        .into_iter()
+        .chain(denoise_bgs.iter().map(|bind_group| Step {
+            label: "denoise_gi",
+            pipeline: &self.graph_pipelines.denoise,
+            bind_group,
+            extent: gi_extent,
+        }))
+        .chain(vec![
             Step {
                 label: "reflect",
                 pipeline: &self.graph_pipelines.reflect,
                 bind_group: &reflect_bg,
+                extent: reflect_extent,
+            },
+            Step {
+                label: "denoise_reflect",
+                pipeline: &self.graph_pipelines.denoise,
+                bind_group: &reflect_denoise_bg,
                 extent: reflect_extent,
             },
             Step {
@@ -1583,7 +1764,8 @@ impl ComputePresenter {
                 bind_group: &bloom_upsample_10_bg,
                 extent: mip0,
             },
-        ];
+        ])
+        .collect();
         for step in &steps {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(step.label),
@@ -1592,6 +1774,19 @@ impl ComputePresenter {
             cpass.set_pipeline(step.pipeline);
             cpass.set_bind_group(0, step.bind_group, &[]);
             cpass.dispatch_workgroups(step.extent.0.div_ceil(8), step.extent.1.div_ceil(8), 1);
+        }
+        if denoise_passes.is_multiple_of(2) {
+            // Iterations alternate, so an even count leaves the result in the
+            // raw GI buffer while `shade` reads the denoised one.
+            encoder.copy_texture_to_texture(
+                self.graph_textures.gi.as_image_copy(),
+                self.graph_textures.gi_denoised.as_image_copy(),
+                wgpu::Extent3d {
+                    width: gi_extent.0,
+                    height: gi_extent.1,
+                    depth_or_array_layers: 1,
+                },
+            );
         }
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1661,19 +1856,11 @@ impl ComputePresenter {
     }
 
     fn clear_probe(&self, queue: &wgpu::Queue) {
-        let zeroed = InteractionProbe {
-            hit_x: 0,
-            hit_y: 0,
-            hit_z: 0,
-            place_x: 0,
-            place_y: 0,
-            place_z: 0,
-            face: 0,
-            material: 0,
-            has_hit: 0,
-            _padding: [0; 3],
-        };
-        queue.write_buffer(&self.probe, 0, bytemuck::bytes_of(&zeroed));
+        queue.write_buffer(
+            &self.probe,
+            0,
+            bytemuck::bytes_of(&InteractionProbe::empty()),
+        );
     }
 
     pub fn encode_compute_only(
@@ -1729,15 +1916,11 @@ impl ComputePresenter {
                 depth_or_array_layers: 1,
             },
         );
-        encoder.copy_buffer_to_buffer(
-            &self.probe,
-            0,
-            &self.probe_readback,
-            0,
-            std::mem::size_of::<InteractionProbe>() as u64,
-        );
+        self.probe_readback.encode(&mut encoder, &self.probe);
 
         queue.submit(Some(encoder.finish()));
+        // Queued behind the submission above, so it observes this frame's copy.
+        self.probe_readback.start_mapping();
     }
 }
 
@@ -1787,7 +1970,7 @@ impl ComputePresenter {
         for y in 0..self.output_height {
             let row_start = (y * self.output_bytes_per_row) as usize;
             let row = &bytes[row_start..row_start + (self.output_width * 4) as usize];
-            for px in row.chunks_exact(4) {
+            for px in row.as_chunks::<4>().0 {
                 rgb.extend_from_slice(&[px[2], px[1], px[0]]);
             }
         }
@@ -1801,27 +1984,16 @@ impl ComputePresenter {
         }
     }
 
-    pub fn read_interaction_probe(&self, device: &wgpu::Device) -> Option<InteractionProbe> {
-        let slice = self.probe_readback.slice(..);
-        let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let mapped_clone = mapped.clone();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            *mapped_clone
-                .lock()
-                .expect("interaction probe callback lock poisoned") = Some(result);
-        });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let result = mapped
-            .lock()
-            .expect("interaction probe result lock poisoned")
-            .take()
-            .expect("interaction probe callback did not run");
-        result.expect("interaction probe readback failed");
-        let bytes = slice.get_mapped_range();
-        let probe = *bytemuck::from_bytes::<InteractionProbe>(&bytes);
-        drop(bytes);
-        self.probe_readback.unmap();
-        Some(probe)
+    /// The freshest interaction probe the GPU has handed back, without waiting
+    /// for the frame in flight. See [`ProbeReadback`] for why this never blocks.
+    pub fn collect_interaction_probe(&mut self, device: &wgpu::Device) -> InteractionProbe {
+        self.probe_readback.poll(device)
+    }
+
+    /// Drop the retained target when leaving a session, so the next one does
+    /// not start out pointing at a voxel from the previous world.
+    pub fn forget_interaction_probe(&mut self) {
+        self.probe_readback.reset_latest();
     }
 }
 
@@ -1830,16 +2002,16 @@ impl GpuContext {
         &mut self,
         frame: &wgpu::SurfaceTexture,
         preset: u32,
-    ) -> Option<InteractionProbe> {
+    ) -> InteractionProbe {
         self.presenter
             .encode_and_present(&self.device, &self.queue, frame, preset);
-        self.presenter.read_interaction_probe(&self.device)
+        self.presenter.collect_interaction_probe(&self.device)
     }
 
     pub fn present_compute(&mut self, preset: u32) -> Option<InteractionProbe> {
         let frame = self.acquire_surface_frame()?;
         let probe = self.render_compute_to_surface(&frame, preset);
         frame.present();
-        probe
+        Some(probe)
     }
 }

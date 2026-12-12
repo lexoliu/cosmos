@@ -123,7 +123,6 @@ impl CropRegistry {
         self.crops.is_empty()
     }
 
-    #[must_use]
     pub fn iter(&self) -> impl Iterator<Item = (CropId, &CropDef)> {
         self.crops.iter().enumerate().map(|(id, crop)| {
             (

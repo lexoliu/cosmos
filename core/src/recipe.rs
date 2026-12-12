@@ -95,6 +95,14 @@ impl RecipeRegistry {
         self.recipes.len()
     }
 
+    /// Whether the registry loaded no entries. A registry that parsed but came
+    /// back empty means a truncated or misnamed asset, which callers check for
+    /// rather than discovering later as a lookup failure.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.recipes.is_empty()
+    }
+
     #[must_use]
     pub fn first_for_machine_material(&self, machine_material: MaterialId) -> Option<RecipeId> {
         self.recipes
@@ -103,7 +111,6 @@ impl RecipeRegistry {
             .and_then(|index| u16::try_from(index).ok())
     }
 
-    #[must_use]
     pub fn for_machine_material(
         &self,
         machine_material: MaterialId,
@@ -119,7 +126,6 @@ impl RecipeRegistry {
             })
     }
 
-    #[must_use]
     pub fn iter(&self) -> impl Iterator<Item = &RecipeDef> {
         self.recipes.iter()
     }

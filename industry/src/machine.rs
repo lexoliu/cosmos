@@ -84,10 +84,10 @@ impl MachineState {
                 ..MachineTickResult::default()
             };
         }
-        if let Some(min_temperature) = recipe.min_temperature {
-            if self.temperature < min_temperature {
-                return MachineTickResult::default();
-            }
+        if let Some(min_temperature) = recipe.min_temperature
+            && self.temperature < min_temperature
+        {
+            return MachineTickResult::default();
         }
         if !self.has_inputs(recipe, items) {
             self.progress = 0;

@@ -1,4 +1,4 @@
-use cosmos_render::{ALL_COMPUTE_PIPELINES, shader};
+use cosmos_render::ComputeShaderKind;
 
 #[test]
 fn all_registered_compute_shaders_compile() {
@@ -7,12 +7,12 @@ fn all_registered_compute_shaders_compile() {
         .block_on(cosmos_test_harness::headless_gpu::HeadlessGpu::new())
         .expect("headless gpu");
 
-    for pipeline in ALL_COMPUTE_PIPELINES {
-        let source = shader::source_for(pipeline.kind);
+    for kind in ComputeShaderKind::ALL {
+        let source = cosmos_render::shader::resolved_source_for(*kind);
         let module = gpu
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(pipeline.label),
+                label: Some(kind.label()),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             });
         let info = rt.block_on(module.get_compilation_info());
@@ -21,7 +21,7 @@ fn all_registered_compute_shaders_compile() {
                 .iter()
                 .all(|message| message.message_type != wgpu::CompilationMessageType::Error),
             "shader {} failed compilation: {:?}",
-            pipeline.label,
+            kind.label(),
             info.messages
         );
     }

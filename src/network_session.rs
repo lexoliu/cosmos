@@ -89,14 +89,12 @@ pub struct RemoteSessionController {
 }
 
 impl RemoteSessionController {
-    pub fn spawn(
-        identity_secret: [u8; 32],
-        launch: RemoteSessionLaunch,
-    ) -> Result<Self, String> {
+    pub fn spawn(identity_secret: [u8; 32], launch: RemoteSessionLaunch) -> Result<Self, String> {
         let hosted_server = match &launch {
-            RemoteSessionLaunch::Host(config) => {
-                Some(start_host_server(config.storage_path.clone(), config.bind_addr)?)
-            }
+            RemoteSessionLaunch::Host(config) => Some(start_host_server(
+                config.storage_path.clone(),
+                config.bind_addr,
+            )?),
             RemoteSessionLaunch::Join(_) => None,
         };
         let server_addr = match (&launch, &hosted_server) {
@@ -132,16 +130,16 @@ impl RemoteSessionController {
                 .expect("build remote session runtime");
             runtime.block_on(async move {
                 let identity = LocalIdentity::from_secret_bytes(identity_secret);
-                let mut client = match RemoteClient::connect_insecure(&identity, remote_config).await
-                {
-                    Ok(client) => client,
-                    Err(error) => {
-                        events_tx
-                            .send(RemoteEvent::Failed(error.to_string()))
-                            .expect("send remote connect failure");
-                        return;
-                    }
-                };
+                let mut client =
+                    match RemoteClient::connect_insecure(&identity, remote_config).await {
+                        Ok(client) => client,
+                        Err(error) => {
+                            events_tx
+                                .send(RemoteEvent::Failed(error.to_string()))
+                                .expect("send remote connect failure");
+                            return;
+                        }
+                    };
                 if let Err(error) = client.subscribe_region(region).await {
                     events_tx
                         .send(RemoteEvent::Failed(error.to_string()))
@@ -250,7 +248,9 @@ fn start_host_server(storage_path: PathBuf, bind_addr: SocketAddr) -> Result<Hos
             .expect("build hosted server runtime")
             .block_on(async move {
                 let mut server = Server::with_config(storage_path, ServerConfig::new(1));
-                ready_tx.send(server_addr).expect("signal hosted server ready");
+                ready_tx
+                    .send(server_addr)
+                    .expect("signal hosted server ready");
                 server
                     .run_with_endpoint(endpoint, None, Some(shutdown_rx))
                     .await

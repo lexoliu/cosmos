@@ -1,4 +1,5 @@
-use egui::{Align2, Color32, RichText, Vec2};
+use crate::ui::visuals::translucent;
+use egui::{Align2, RichText, Vec2};
 
 use crate::i18n::Localizer;
 use crate::ui::hud::HudOverlayState;
@@ -27,11 +28,7 @@ pub fn draw_pause_menu(
         egui::Order::Middle,
         egui::Id::new("pause_menu_scrim"),
     ));
-    scrim_painter.rect_filled(
-        screen_rect,
-        0.0,
-        Color32::from_rgba_premultiplied(0, 0, 0, 140),
-    );
+    scrim_painter.rect_filled(screen_rect, 0.0, translucent(0, 0, 0, 140));
 
     let mut action = PauseMenuAction::None;
 

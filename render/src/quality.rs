@@ -5,7 +5,12 @@ pub struct RenderScale(f32);
 
 impl RenderScale {
     pub const MIN: f32 = 0.5;
-    pub const MAX: f32 = 1.0;
+    /// Above 1.0 the graph renders more pixels than the window has and the
+    /// present pass resolves them down — plain supersampling. It is the only
+    /// anti-aliasing the renderer has: everything is one sample per pixel with
+    /// hard voxel silhouettes, and without a previous-frame camera to
+    /// reproject from there is no temporal resolve to lean on instead.
+    pub const MAX: f32 = 2.0;
 
     #[must_use]
     pub fn new(value: f32) -> Self {
@@ -18,9 +23,10 @@ impl RenderScale {
         Self(value)
     }
 
+    /// Native resolution: one rendered pixel per window pixel.
     #[must_use]
     pub const fn full() -> Self {
-        Self(Self::MAX)
+        Self(1.0)
     }
 
     #[must_use]
@@ -60,66 +66,86 @@ impl<'de> Deserialize<'de> for RenderScale {
     }
 }
 
+/// The sampling budget one frame runs at.
+///
+/// Spec 05 is explicit that tiers never toggle features: every player gets the
+/// same ray tracing, GI, reflections and atmosphere, and the tiers differ only
+/// in how many samples those passes take. So this is a set of counts, not a
+/// set of switches -- there is deliberately no variant here that turns
+/// anything off, and dynamic resolution rather than this is what absorbs a
+/// machine that cannot hold the frame budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QualityPreset {
-    Low,
-    Medium,
-    High,
-    Ultra,
+pub struct QualityTier {
+    /// Rays cast toward the sun's disc per pixel. One gives a binary,
+    /// aliased shadow edge; more resolve the penumbra.
+    pub shadow_taps: u32,
+    /// A-trous iterations over the half-resolution GI buffer. Each doubles
+    /// the filter's reach for the same 25 taps.
+    pub denoise_passes: u32,
 }
 
-impl QualityPreset {
-    #[must_use]
-    pub const fn default_render_scale(self) -> RenderScale {
-        match self {
-            Self::Low => RenderScale(0.5),
-            Self::Medium => RenderScale(0.67),
-            Self::High | Self::Ultra => RenderScale(1.0),
-        }
-    }
+impl QualityTier {
+    /// Spec 05: soft 4 tap shadows, spatial 3 pass denoise.
+    pub const STANDARD: Self = Self {
+        shadow_taps: 4,
+        denoise_passes: 3,
+    };
 
-    #[must_use]
-    pub const fn gi_enabled(self) -> bool {
-        !matches!(self, Self::Low)
-    }
+    /// Spec 05: soft 16 tap shadows, spatial 5 pass denoise. The default --
+    /// the spec names High as the default and leaves DRS to give resolution
+    /// back if the frame budget slips.
+    pub const HIGH: Self = Self {
+        shadow_taps: 16,
+        denoise_passes: 5,
+    };
+}
 
-    #[must_use]
-    pub const fn reflections_enabled(self) -> bool {
-        !matches!(self, Self::Low)
-    }
-
-    #[must_use]
-    pub const fn clouds_enabled(self) -> bool {
-        !matches!(self, Self::Low)
-    }
-
-    #[must_use]
-    pub const fn half_res_effects(self) -> bool {
-        matches!(self, Self::Medium | Self::High | Self::Ultra)
+impl Default for QualityTier {
+    fn default() -> Self {
+        Self::HIGH
     }
 }
 
+/// Scales the internal render resolution to hold a frame-time budget.
+///
+/// This has existed and been unit-tested since the phase-5 work and was wired
+/// to nothing: the runtime set the internal resolution from a static setting,
+/// so a machine that could not hold the target simply ran slow. Spec 05 lists
+/// DRS settling under load as an acceptance criterion.
+///
+/// The player's configured render scale is the *ceiling*, not a fixed value —
+/// the controller only ever gives back resolution it has taken away.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DynamicResolutionController {
     target_frame_ms: f32,
+    ceiling: RenderScale,
     current: RenderScale,
     ema_frame_ms: f32,
-    preset: QualityPreset,
 }
 
 impl DynamicResolutionController {
-    #[must_use]
-    pub fn new(target_frame_ms: f32) -> Self {
-        Self::with_preset(target_frame_ms, QualityPreset::Ultra)
-    }
+    /// How much of the scale one frame may move, so the resolution drifts
+    /// rather than visibly stepping.
+    const ADJUST_STEP: f32 = 0.02;
+    /// Weight of the newest frame in the smoothed frame time. A single long
+    /// frame — a chunk upload, a window drag — must not drop the resolution.
+    const SMOOTHING: f32 = 0.1;
+    /// Dead band around the target, in milliseconds, so the controller settles
+    /// instead of oscillating around the budget.
+    const SLOWER_THAN_TARGET_MS: f32 = 0.5;
+    const FASTER_THAN_TARGET_MS: f32 = 1.5;
 
     #[must_use]
-    pub fn with_preset(target_frame_ms: f32, preset: QualityPreset) -> Self {
+    pub fn new(target_frame_ms: f32, ceiling: RenderScale) -> Self {
+        assert!(
+            target_frame_ms > 0.0 && target_frame_ms.is_finite(),
+            "target frame time must be positive, got {target_frame_ms}"
+        );
         Self {
             target_frame_ms,
-            current: preset.default_render_scale(),
+            ceiling,
+            current: ceiling,
             ema_frame_ms: target_frame_ms,
-            preset,
         }
     }
 
@@ -129,47 +155,120 @@ impl DynamicResolutionController {
     }
 
     #[must_use]
-    pub fn preset(self) -> QualityPreset {
-        self.preset
+    pub fn smoothed_frame_ms(self) -> f32 {
+        self.ema_frame_ms
     }
 
-    pub fn set_preset(&mut self, preset: QualityPreset) {
-        self.preset = preset;
-        self.current = preset.default_render_scale();
-        self.ema_frame_ms = self.target_frame_ms;
+    /// Re-aim at a new budget and ceiling, keeping the current resolution if it
+    /// still fits under the ceiling.
+    pub fn retarget(&mut self, target_frame_ms: f32, ceiling: RenderScale) {
+        assert!(
+            target_frame_ms > 0.0 && target_frame_ms.is_finite(),
+            "target frame time must be positive, got {target_frame_ms}"
+        );
+        self.target_frame_ms = target_frame_ms;
+        self.ceiling = ceiling;
+        self.current = RenderScale::clamp(self.current.get().min(ceiling.get()));
     }
 
     pub fn update_from_frame_time(&mut self, frame_ms: f32) {
-        self.ema_frame_ms = self.ema_frame_ms * 0.8 + frame_ms * 0.2;
+        assert!(
+            frame_ms >= 0.0 && frame_ms.is_finite(),
+            "frame time must be finite, got {frame_ms}"
+        );
+        self.ema_frame_ms =
+            self.ema_frame_ms * (1.0 - Self::SMOOTHING) + frame_ms * Self::SMOOTHING;
         let error = self.ema_frame_ms - self.target_frame_ms;
-        let next = if error > 0.5 {
-            self.current.get() - 0.05
-        } else if error < -1.0 {
-            self.current.get() + 0.05
+        let next = if error > Self::SLOWER_THAN_TARGET_MS {
+            self.current.get() - Self::ADJUST_STEP
+        } else if error < -Self::FASTER_THAN_TARGET_MS {
+            self.current.get() + Self::ADJUST_STEP
         } else {
             self.current.get()
         };
-        self.current = RenderScale::clamp(next);
+        self.current = RenderScale::clamp(next.min(self.ceiling.get()));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DynamicResolutionController, QualityPreset, RenderScale};
+    use super::{DynamicResolutionController, QualityTier, RenderScale};
 
+    /// Spec 05's tier table, pinned. The numbers are the whole content of the
+    /// tier -- if they drift the setting stops meaning what the spec says it
+    /// means, and nothing else would notice.
     #[test]
-    fn preset_defaults_match_plan() {
-        assert_eq!(QualityPreset::Low.default_render_scale().get(), 0.5);
-        assert_eq!(QualityPreset::Medium.default_render_scale().get(), 0.67);
-        assert_eq!(QualityPreset::High.default_render_scale().get(), 1.0);
-        assert!(QualityPreset::Ultra.gi_enabled());
-        assert!(!QualityPreset::Low.gi_enabled());
+    fn the_tiers_match_the_sampling_counts_spec_05_lists() {
+        assert_eq!(QualityTier::STANDARD.shadow_taps, 4);
+        assert_eq!(QualityTier::STANDARD.denoise_passes, 3);
+        assert_eq!(QualityTier::HIGH.shadow_taps, 16);
+        assert_eq!(QualityTier::HIGH.denoise_passes, 5);
+        assert_eq!(
+            QualityTier::default(),
+            QualityTier::HIGH,
+            "spec 05 names High as the default"
+        );
+    }
+
+    /// Every tier runs the whole pipeline; the only difference is how many
+    /// samples it takes. A tier that reached zero would be a feature toggle,
+    /// which the spec rules out.
+    #[test]
+    fn no_tier_can_switch_a_pass_off() {
+        for tier in [QualityTier::STANDARD, QualityTier::HIGH] {
+            assert!(tier.shadow_taps >= 1, "{tier:?} disables shadow tracing");
+            assert!(tier.denoise_passes >= 1, "{tier:?} disables denoising");
+        }
+    }
+
+    fn run(controller: &mut DynamicResolutionController, frame_ms: f32, frames: usize) {
+        for _ in 0..frames {
+            controller.update_from_frame_time(frame_ms);
+        }
     }
 
     #[test]
-    fn dynamic_resolution_reacts_to_budget_pressure() {
-        let mut controller = DynamicResolutionController::with_preset(16.6, QualityPreset::Ultra);
-        controller.update_from_frame_time(25.0);
-        assert!(controller.render_scale().get() < RenderScale::MAX);
+    fn a_frame_budget_miss_lowers_the_resolution() {
+        let mut controller = DynamicResolutionController::new(16.6, RenderScale::full());
+        run(&mut controller, 33.0, 60);
+        assert!(controller.render_scale().get() < RenderScale::full().get());
+    }
+
+    /// The point of the controller: it must actually reach the floor under
+    /// sustained load rather than creeping.
+    #[test]
+    fn sustained_overload_settles_at_the_floor() {
+        let mut controller = DynamicResolutionController::new(16.6, RenderScale::full());
+        run(&mut controller, 100.0, 400);
+        assert_eq!(controller.render_scale().get(), RenderScale::MIN);
+    }
+
+    #[test]
+    fn headroom_gives_resolution_back_up_to_the_ceiling() {
+        let mut controller = DynamicResolutionController::new(16.6, RenderScale::new(0.8));
+        run(&mut controller, 100.0, 400);
+        assert_eq!(controller.render_scale().get(), RenderScale::MIN);
+        run(&mut controller, 2.0, 400);
+        assert_eq!(
+            controller.render_scale().get(),
+            0.8,
+            "ceiling not respected"
+        );
+    }
+
+    /// A frame time inside the dead band must not move the resolution, or the
+    /// image would shimmer as the controller hunted.
+    #[test]
+    fn a_frame_time_on_budget_holds_steady() {
+        let mut controller = DynamicResolutionController::new(16.6, RenderScale::full());
+        run(&mut controller, 16.6, 120);
+        assert_eq!(controller.render_scale(), RenderScale::full());
+    }
+
+    #[test]
+    fn retargeting_clamps_the_current_scale_under_the_new_ceiling() {
+        let mut controller = DynamicResolutionController::new(16.6, RenderScale::full());
+        controller.retarget(16.6, RenderScale::new(0.6));
+        assert_eq!(controller.render_scale().get(), 0.6);
     }
 }

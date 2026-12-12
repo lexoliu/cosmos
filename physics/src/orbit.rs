@@ -31,15 +31,12 @@ impl KeplerOrbit {
     #[must_use]
     pub fn circularize_delta_v(&self, mu: f64, current_radius: f64) -> f64 {
         let circular_velocity = (mu / current_radius).sqrt();
-        let apoapsis = self.semi_major_axis * (1.0 + self.eccentricity);
-        let periapsis = self.semi_major_axis * (1.0 - self.eccentricity);
-        let a = self.semi_major_axis;
-        let current_velocity =
-            if (current_radius - apoapsis).abs() < (current_radius - periapsis).abs() {
-                (mu * (2.0 / current_radius - 1.0 / a)).sqrt()
-            } else {
-                (mu * (2.0 / current_radius - 1.0 / a)).sqrt()
-            };
+        // Vis-viva. This used to sit behind an `if` on whether the current
+        // radius was nearer apoapsis or periapsis, with both branches computing
+        // exactly this — the speed at a radius does not depend on which side of
+        // the orbit you are approaching it from, so the branch and the apsides
+        // it tested were doing nothing.
+        let current_velocity = (mu * (2.0 / current_radius - 1.0 / self.semi_major_axis)).sqrt();
         (circular_velocity - current_velocity).abs()
     }
 

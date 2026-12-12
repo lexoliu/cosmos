@@ -8,7 +8,7 @@ use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 use crate::app::{AppScreen, CosmosApp};
 use crate::camera::{CameraMove, CameraState};
@@ -17,15 +17,18 @@ use crate::i18n::Language;
 use crate::interaction::AchievementToastViewModel;
 use crate::loading::LoadingPhase;
 use crate::network_session::{RemoteEvent, RemoteSessionController};
+use crate::player::{MoveIntent, PlayerBody};
 use crate::render_bridge::RenderBridge;
 use crate::save;
 use crate::settings::{
-    BindingAction, CharacterBinding, GamepadBindingAction, GamepadButtonBinding, PendingBinding,
+    BindingAction, CharacterBinding, GamepadBindingAction, GamepadButtonBinding, InputBindings,
+    PendingBinding,
 };
+use crate::streaming::ChunkStreamer;
 use crate::ui::fade::{TOAST_VISIBLE_DURATION, toast_alpha};
 use crate::ui::fonts::load_japanese_font;
 use crate::ui::{HudOverlayState, PauseMenuAction, VisibleToast, draw_screen_ui};
-use cosmos_render::GpuContext;
+use cosmos_render::{DynamicResolutionController, GpuContext, RenderScale, build_material_palette};
 
 struct ActiveToast {
     toast: AchievementToastViewModel,
@@ -49,28 +52,18 @@ fn fps_cap_interval(fps_cap: Option<u16>) -> Option<Duration> {
     fps_cap.map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps)))
 }
 
-const DAY_LENGTH_TICKS: u64 = 24_000;
-const PLANET_AXIAL_TILT_RADIANS: f32 = 0.39; // ~22.4 degrees, close to Earth.
+/// Simulation rate, independent of how fast frames are drawn.
+const WORLD_TICK_RATE_HZ: u32 = 20;
+const WORLD_TICK_INTERVAL: Duration =
+    Duration::from_nanos(1_000_000_000 / WORLD_TICK_RATE_HZ as u64);
+/// Most simulation time one frame will ever try to make up. After a long stall
+/// — a breakpoint, a window drag, a slow chunk load — the backlog is dropped
+/// instead of running hundreds of ticks and stalling again.
+const MAX_WORLD_TICK_CATCH_UP: Duration = Duration::from_millis(250);
 
-/// Map a world tick to the unit sun direction. The sun rotates in the X-Y
-/// plane with an offset for axial tilt so it doesn't pass exactly through the
-/// zenith every noon. y > 0 means above the horizon (daytime); y < 0 means
-/// below (night).
-fn sun_direction_from_tick(world_tick: u64) -> [f32; 3] {
-    let phase = (world_tick % DAY_LENGTH_TICKS) as f32 / DAY_LENGTH_TICKS as f32;
-    let angle = phase * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2; // sunrise at phase 0.25
-    let cos_a = angle.cos();
-    let sin_a = angle.sin();
-    let tilt_cos = PLANET_AXIAL_TILT_RADIANS.cos();
-    let tilt_sin = PLANET_AXIAL_TILT_RADIANS.sin();
-    // Rotate the basic (cos, sin, 0) sun position around the X axis by the
-    // axial tilt so the sun arcs across the sky instead of across the equator.
-    let x = cos_a;
-    let y = sin_a * tilt_cos;
-    let z = sin_a * tilt_sin;
-    let length = (x * x + y * y + z * z).sqrt().max(1e-4);
-    [x / length, y / length, z / length]
-}
+/// Default window size, in logical pixels.
+const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
+const DEFAULT_WINDOW_HEIGHT: f64 = 720.0;
 
 pub struct ClientRuntime {
     app: CosmosApp,
@@ -87,12 +80,133 @@ pub struct ClientRuntime {
     save_thumbnail: Option<SaveThumbnailTexture>,
     frame_index: u32,
     scene_uploaded: bool,
+    /// Generation of the scene the presenter currently holds; `None` means it
+    /// holds nothing yet, so the next frame must upload whatever the bridge has.
+    uploaded_scene_generation: Option<u64>,
+    /// When the last simulation tick was accounted for; `None` outside a session.
+    world_tick_clock: Option<Instant>,
+    /// Continuous player body. Local sessions only; a remote session's
+    /// position is the server's.
+    player_body: Option<PlayerBody>,
+    held_movement: HeldMovement,
+    cursor_grabbed: bool,
+    /// Wall time the previous frame took, for integrating the player body.
+    last_frame_seconds: f32,
+    /// Trades internal resolution for frame rate when the budget is missed.
+    /// `None` while the player has dynamic resolution turned off.
+    dynamic_resolution: Option<DynamicResolutionController>,
+    /// Keeps terrain generated around the player. Local sessions only; a
+    /// remote session's chunks arrive from the server.
+    chunk_streamer: Option<ChunkStreamer>,
     next_redraw_at: Option<Instant>,
     debug_overlay_visible: bool,
     hud_overlay: HudOverlayState,
     pause_menu_visible: bool,
     last_frame_started_at: Option<Instant>,
     smoothed_fps: f32,
+}
+
+/// Movement keys held down right now.
+///
+/// Movement used to be driven from key-press *events*, so walking ran at the
+/// operating system's key-repeat rate: a step, a pause, then a stutter. A body
+/// integrated once per frame needs to know what is held, not what was pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct HeldMovement {
+    forward: bool,
+    backward: bool,
+    left: bool,
+    right: bool,
+    jump: bool,
+}
+
+impl HeldMovement {
+    fn slot(&mut self, slot: MovementSlot) -> &mut bool {
+        match slot {
+            MovementSlot::Forward => &mut self.forward,
+            MovementSlot::Backward => &mut self.backward,
+            MovementSlot::Left => &mut self.left,
+            MovementSlot::Right => &mut self.right,
+            MovementSlot::Jump => &mut self.jump,
+        }
+    }
+
+    fn intent(self, yaw: f32) -> MoveIntent {
+        MoveIntent {
+            forward: f32::from(u8::from(self.forward)) - f32::from(u8::from(self.backward)),
+            right: f32::from(u8::from(self.right)) - f32::from(u8::from(self.left)),
+            jump: self.jump,
+            yaw,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MovementSlot {
+    Forward,
+    Backward,
+    Left,
+    Right,
+    Jump,
+}
+
+/// Which movement slot a key drives, if any.
+///
+/// Jump is on Space rather than a rebindable binding because
+/// `CharacterBinding` only accepts ASCII alphanumerics; it sits with the other
+/// fixed named-key controls (Escape, F1-F5) until that widens.
+fn movement_slot(bindings: &InputBindings, key: &Key) -> Option<MovementSlot> {
+    if *key == Key::Named(NamedKey::Space) {
+        return Some(MovementSlot::Jump);
+    }
+    [
+        (BindingAction::MoveForward, MovementSlot::Forward),
+        (BindingAction::MoveBackward, MovementSlot::Backward),
+        (BindingAction::MoveLeft, MovementSlot::Left),
+        (BindingAction::MoveRight, MovementSlot::Right),
+    ]
+    .into_iter()
+    .find_map(|(action, slot)| bindings.binding(action).matches(key).then_some(slot))
+}
+
+/// What the interface is doing that would justify taking input from the game.
+///
+/// This decision used to be egui's: every window event went to
+/// `State::on_window_event` first and whatever it reported as `consumed` was
+/// withheld from the game. Two separate faults came out of that. egui reports
+/// the keyboard consumed whenever *any* widget holds focus, and focus persists
+/// until something takes it away, so one stray click on a text field silently
+/// swallowed WASD for the rest of the session. And it reports the pointer
+/// consumed from hover state -- but a locked cursor never moves, so it went on
+/// hovering whatever HUD panel sat under the frozen position and claimed every
+/// click, which is why breaking and placing blocks did nothing.
+///
+/// The game's own state is the honest answer, and it is a pure function of
+/// four flags, so it can be tested without a window or a GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InterfaceState {
+    in_session: bool,
+    pause_menu_visible: bool,
+    chat_open: bool,
+    script_editor_open: bool,
+}
+
+impl InterfaceState {
+    /// Outside a session, behind the pause menu, or with a text surface open,
+    /// the interface owns input. Otherwise the player does.
+    const fn owns_input(self) -> bool {
+        !self.in_session || self.pause_menu_visible || self.chat_open || self.script_editor_open
+    }
+
+    /// Whether egui should be shown this event at all.
+    ///
+    /// Withheld rather than merely overruled: egui updates its hover state
+    /// from pointer events it is shown, so letting them through and ignoring
+    /// the verdict would still leave it hovering a panel it cannot see the
+    /// cursor leave.
+    const fn egui_should_see(self, pointer_event: bool) -> bool {
+        !pointer_event || self.owns_input()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +249,14 @@ impl ClientRuntime {
             save_thumbnail: None,
             frame_index: 0,
             scene_uploaded: false,
+            uploaded_scene_generation: None,
+            world_tick_clock: None,
+            player_body: None,
+            held_movement: HeldMovement::default(),
+            cursor_grabbed: false,
+            last_frame_seconds: 0.0,
+            dynamic_resolution: None,
+            chunk_streamer: None,
             next_redraw_at: None,
             debug_overlay_visible: false,
             hud_overlay: HudOverlayState::default(),
@@ -332,20 +454,17 @@ impl ClientRuntime {
         let Some(movement) = movement else {
             return;
         };
-        if self.frame_index % 8 != 0 {
+        if !self.frame_index.is_multiple_of(8) {
             return;
         }
         let direction = camera.direction(movement);
         let _ = session.move_player(direction);
-        self.render_bridge.sync_world(session.world().voxels());
+        self.render_bridge
+            .sync_world(session.world_mut().voxels_mut());
         camera.set_position(session.player_position());
     }
 
-    fn apply_pause_menu_action(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        action: PauseMenuAction,
-    ) {
+    fn apply_pause_menu_action(&mut self, event_loop: &ActiveEventLoop, action: PauseMenuAction) {
         match action {
             PauseMenuAction::None => {}
             PauseMenuAction::Resume => {
@@ -368,6 +487,28 @@ impl ClientRuntime {
 
     fn in_game_inputs_locked(&self) -> bool {
         self.pause_menu_visible
+    }
+
+    /// Whether the interface, rather than the game, should receive input.
+    fn interface_owns_input(&self) -> bool {
+        self.interface_state().owns_input()
+    }
+
+    fn interface_state(&self) -> InterfaceState {
+        match &self.app.screen {
+            AppScreen::InGame(session) => InterfaceState {
+                in_session: true,
+                pause_menu_visible: self.pause_menu_visible,
+                chat_open: session.chat().is_open(),
+                script_editor_open: session.script_editor().is_some(),
+            },
+            _ => InterfaceState {
+                in_session: false,
+                pause_menu_visible: self.pause_menu_visible,
+                chat_open: false,
+                script_editor_open: false,
+            },
+        }
     }
 
     fn apply_input_action(&mut self, event_loop: &ActiveEventLoop, action: InputAction) {
@@ -440,7 +581,14 @@ impl ClientRuntime {
                 }
             }
             InputAction::Move(movement) => {
+                // Remote only. A local session walks its continuous body from
+                // held-key state in `advance_player_body`; going through this
+                // path as well would fight it, snapping the player back onto
+                // the voxel lattice one cardinal step at a time.
                 if let AppScreen::InGame(session) = &mut self.app.screen {
+                    if !session.is_remote() {
+                        return;
+                    }
                     let direction = self
                         .camera
                         .map(|camera| camera.direction(movement))
@@ -448,7 +596,8 @@ impl ClientRuntime {
                             CameraState::from_spawn(session.player_position()).direction(movement)
                         });
                     let _ = session.move_player(direction);
-                    self.render_bridge.sync_world(session.world().voxels());
+                    self.render_bridge
+                        .sync_world(session.world_mut().voxels_mut());
                 }
                 if let (Some(camera), AppScreen::InGame(session)) =
                     (&mut self.camera, &self.app.screen)
@@ -474,13 +623,15 @@ impl ClientRuntime {
             InputAction::BreakTarget => {
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     let _ = session.break_target();
-                    self.render_bridge.sync_world(session.world().voxels());
+                    self.render_bridge
+                        .sync_world(session.world_mut().voxels_mut());
                 }
             }
             InputAction::InteractTarget => {
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     let _ = session.interact_target();
-                    self.render_bridge.sync_world(session.world().voxels());
+                    self.render_bridge
+                        .sync_world(session.world_mut().voxels_mut());
                 }
             }
             InputAction::TogglePauseMenu => {
@@ -614,6 +765,10 @@ impl ClientRuntime {
         self.camera = None;
         self.save_thumbnail = None;
         self.scene_uploaded = false;
+        self.uploaded_scene_generation = None;
+        self.player_body = None;
+        self.held_movement = HeldMovement::default();
+        self.chunk_streamer = None;
         self.pause_menu_visible = false;
     }
 
@@ -645,7 +800,8 @@ impl ClientRuntime {
             session.apply_server_packet(&routed.packet);
         }
         session.finalize_remote_frame();
-        self.render_bridge.sync_world(session.world().voxels());
+        self.render_bridge
+            .sync_world(session.world_mut().voxels_mut());
         let position = session.player_position();
         if let Some(camera) = &mut self.camera {
             camera.set_position(position);
@@ -678,12 +834,16 @@ impl ClientRuntime {
                 RemoteSessionController::spawn(self.app.local_identity.secret_bytes(), launch)
                     .unwrap_or_else(|error| panic!("spawn remote session controller: {error}"));
             self.remote_session = Some(remote_session);
-            self.app.set_remote_loading_phase(LoadingPhase::ConnectServer);
+            self.app
+                .set_remote_loading_phase(LoadingPhase::ConnectServer);
             self.update_window_title();
         }
 
         loop {
-            let event = self.remote_session.as_ref().and_then(RemoteSessionController::try_recv);
+            let event = self
+                .remote_session
+                .as_ref()
+                .and_then(RemoteSessionController::try_recv);
             let Some(event) = event else {
                 break;
             };
@@ -760,8 +920,9 @@ impl ClientRuntime {
         if self.scene_uploaded {
             return;
         }
-        if let AppScreen::InGame(session) = &self.app.screen {
-            self.render_bridge.sync_world(session.world().voxels());
+        if let AppScreen::InGame(session) = &mut self.app.screen {
+            self.render_bridge
+                .sync_world(session.world_mut().voxels_mut());
             self.camera = Some(CameraState::from_spawn(session.player_position()));
             self.scene_uploaded = true;
         }
@@ -784,7 +945,7 @@ impl ClientRuntime {
             320,
             180,
         );
-        presenter.set_overlay_state(self.frame_index, 0, 1);
+        presenter.set_frame_index(self.frame_index);
         presenter.set_camera_origin(
             i32::try_from(camera.position.x).expect("camera x overflowed i32"),
             i32::try_from(camera.position.y).expect("camera y overflowed i32"),
@@ -1035,27 +1196,175 @@ impl ClientRuntime {
         self.apply_input_action(event_loop, action);
     }
 
-    fn shell_metrics(&self) -> (u32, u32) {
-        match &self.app.screen {
-            AppScreen::StartMenu(menu) => {
-                (menu.selected() as u32, crate::menu::StartMenuState::ITEMS.len() as u32)
-            }
-            AppScreen::Loading(session) => {
-                let state = session.state();
-                (state.completed_steps() as u32, state.total_steps() as u32)
-            }
-            AppScreen::RemoteLoading(state) => {
-                let loading = state.state();
-                (loading.completed_steps() as u32, loading.total_steps() as u32)
-            }
-            AppScreen::Settings(_) => match self.app.localizer.language() {
-                Language::English => (0, 4),
-                Language::Japanese => (1, 4),
-                Language::SimplifiedChinese => (2, 4),
-                Language::Korean => (3, 4),
-            },
-            AppScreen::InGame(_) | AppScreen::Exiting => (0, 1),
+    /// Hold the pointer inside the window while the player is looking around.
+    ///
+    /// Without this the OS cursor wanders off the window during mouse-look and
+    /// can click straight through to whatever is behind the game.
+    fn sync_cursor_grab(&mut self) {
+        let want_grab = matches!(self.app.screen, AppScreen::InGame(_))
+            && !self.pause_menu_visible
+            && !self.in_game_inputs_locked();
+        if want_grab == self.cursor_grabbed {
+            return;
         }
+        let Some(window) = &self.window else {
+            return;
+        };
+        if want_grab {
+            // Locked is the right mode and is what macOS supports; Confined is
+            // the fallback on platforms that only offer that.
+            if let Err(error) = window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+            {
+                tracing::warn!(%error, "cursor grab refused; the pointer will stay visible");
+                return;
+            }
+        } else {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            self.held_movement = HeldMovement::default();
+        }
+        window.set_cursor_visible(!want_grab);
+        self.cursor_grabbed = want_grab;
+    }
+
+    /// Integrate the player body and let gameplay follow it.
+    fn advance_player_body(&mut self, frame_seconds: f32) {
+        // Read before taking the mutable borrow of the screen below.
+        let inputs_locked = self.in_game_inputs_locked();
+        let AppScreen::InGame(session) = &mut self.app.screen else {
+            self.player_body = None;
+            return;
+        };
+        if session.is_remote() {
+            // Remote positions are server-authoritative and still travel
+            // through the prediction path, one voxel per input.
+            self.player_body = None;
+            return;
+        }
+        let body = self.player_body.get_or_insert_with(|| {
+            PlayerBody::spawn_on_surface(session.world().voxels(), session.player_position())
+        });
+
+        let yaw = self.camera.map_or(0.0, |camera| camera.yaw_radians);
+        let intent = if inputs_locked || session.chat().is_open() {
+            MoveIntent {
+                yaw,
+                ..MoveIntent::default()
+            }
+        } else {
+            self.held_movement.intent(yaw)
+        };
+        body.step(session.world().voxels(), intent, frame_seconds);
+        session.set_player_voxel(body.voxel());
+
+        let (voxel, eye) = body.eye();
+        let camera = self
+            .camera
+            .get_or_insert_with(|| CameraState::from_spawn(voxel));
+        camera.set_position(voxel);
+        camera.set_eye_offset(eye.x, eye.y, eye.z);
+    }
+
+    /// Internal resolution for this frame.
+    ///
+    /// The player's render scale is the ceiling. With dynamic resolution on,
+    /// the controller lowers the internal resolution when frames run long and
+    /// hands it back when they do not — which is what lets a machine that
+    /// cannot hold the target stay responsive instead of just running slow.
+    fn resolve_render_scale(&mut self) -> RenderScale {
+        let ceiling = self.app.settings.render_scale;
+        if !self.app.settings.dynamic_resolution {
+            self.dynamic_resolution = None;
+            return ceiling;
+        }
+        // Aim at the frame cap when there is one, otherwise at 60 Hz.
+        let target_ms = self
+            .frame_interval()
+            .map_or(1000.0 / 60.0, |interval| interval.as_secs_f32() * 1000.0);
+        let controller = match &mut self.dynamic_resolution {
+            Some(controller) => {
+                controller.retarget(target_ms, ceiling);
+                controller
+            }
+            slot => slot.insert(DynamicResolutionController::new(target_ms, ceiling)),
+        };
+        if self.last_frame_seconds > 0.0 {
+            controller.update_from_frame_time(self.last_frame_seconds * 1000.0);
+        }
+        controller.render_scale()
+    }
+
+    /// Keep terrain generated around the player.
+    ///
+    /// Without this the world was whatever the loading screen produced and
+    /// never changed: walk past its edge and there was nothing under you.
+    fn stream_chunks_around_player(&mut self) {
+        let render_distance = self.app.settings.render_distance;
+        let AppScreen::InGame(session) = &mut self.app.screen else {
+            self.chunk_streamer = None;
+            return;
+        };
+        if session.is_remote() {
+            self.chunk_streamer = None;
+            return;
+        }
+        let (centre, _) = session.player_position().to_chunk_and_local();
+        let streamer = match &mut self.chunk_streamer {
+            Some(streamer) => streamer,
+            slot => {
+                let world = session.world();
+                slot.insert(ChunkStreamer::new(
+                    session.active_planet().clone(),
+                    world.biomes().clone(),
+                    world.vegetation().clone(),
+                    world.pois().clone(),
+                    render_distance.spawn_area(),
+                ))
+            }
+        };
+        streamer.set_area(render_distance.spawn_area());
+        if streamer.update(session.world_mut(), centre) {
+            // Newly resident or evicted chunks are dirty, so the incremental
+            // sync picks up exactly what changed.
+            self.render_bridge
+                .sync_world(session.world_mut().voxels_mut());
+        }
+    }
+
+    /// Advance the world on its own fixed clock.
+    ///
+    /// This used to tick exactly once per rendered frame, so the simulation ran
+    /// at whatever rate the GPU happened to deliver: day length, crop growth,
+    /// machine throughput and creature behaviour all sped up on a fast machine
+    /// and crawled on a slow one. Ticks are now metered against wall time.
+    fn advance_world_simulation(&mut self, now: Instant) {
+        if !matches!(self.app.screen, AppScreen::InGame(_)) {
+            self.world_tick_clock = None;
+            return;
+        }
+        let last = *self.world_tick_clock.get_or_insert(now);
+        let elapsed = now
+            .saturating_duration_since(last)
+            .min(MAX_WORLD_TICK_CATCH_UP);
+        let ticks = u32::try_from(elapsed.as_nanos() / WORLD_TICK_INTERVAL.as_nanos())
+            .expect("world tick backlog is bounded by MAX_WORLD_TICK_CATCH_UP");
+        if ticks == 0 {
+            return;
+        }
+        self.world_tick_clock = Some(last + WORLD_TICK_INTERVAL * ticks);
+
+        let AppScreen::InGame(session) = &mut self.app.screen else {
+            unreachable!("screen checked above");
+        };
+        for _ in 0..ticks {
+            session.tick_world();
+        }
+        // Unconditional: the world's dirty set decides whether there is any
+        // work, and it catches voxel edits from agriculture, machines and
+        // scripts that `tick_world`'s return value never reported.
+        self.render_bridge
+            .sync_world(session.world_mut().voxels_mut());
     }
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
@@ -1064,6 +1373,7 @@ impl ClientRuntime {
             let frame_time = frame_started_at
                 .duration_since(last_frame_started_at)
                 .as_secs_f32();
+            self.last_frame_seconds = frame_time;
             if frame_time > 0.0 {
                 let instantaneous_fps = 1.0 / frame_time;
                 self.smoothed_fps = if self.smoothed_fps == 0.0 {
@@ -1091,6 +1401,14 @@ impl ClientRuntime {
         self.push_session_toasts(frame_started_at);
         self.prune_toasts(frame_started_at);
         self.sync_chat_message_times(frame_started_at);
+        // Simulate before drawing so the frame shows the state it just computed.
+        let frame_seconds = self
+            .last_frame_seconds
+            .clamp(0.0, MAX_WORLD_TICK_CATCH_UP.as_secs_f32());
+        self.sync_cursor_grab();
+        self.advance_player_body(frame_seconds);
+        self.stream_chunks_around_player();
+        self.advance_world_simulation(frame_started_at);
         if let Some(thumbnail_ctx) = self
             .egui
             .as_ref()
@@ -1116,29 +1434,35 @@ impl ClientRuntime {
             }
         };
 
-        let (value, value_max) = self.shell_metrics();
-        let scene_words = if matches!(self.app.screen, AppScreen::InGame(_)) {
-            self.render_bridge.payload_words().to_vec()
-        } else {
-            Vec::new()
-        };
+        let in_game = matches!(self.app.screen, AppScreen::InGame(_));
+        let render_scale = self.resolve_render_scale();
 
         let Some(gpu) = &mut self.gpu else {
             return;
         };
         gpu.set_vsync_enabled(self.app.settings.vsync_enabled)
             .expect("reconfigure present mode from app settings");
-        gpu.set_render_scale(self.app.settings.render_scale);
-        gpu.presenter
-            .set_overlay_state(self.frame_index, value, value_max);
+        gpu.set_render_scale(render_scale);
+        gpu.set_quality(self.app.settings.graphics_quality.tier());
+        gpu.presenter.set_frame_index(self.frame_index);
         if let (Some(camera), AppScreen::InGame(session)) = (&mut self.camera, &self.app.screen) {
-            camera.set_position(session.player_position());
+            // Local sessions get their camera from the player body, which has
+            // sub-voxel precision; only a remote session's position comes from
+            // the session itself.
+            if session.is_remote() {
+                camera.set_position(session.player_position());
+            }
         }
         if let Some(camera) = self.camera {
             gpu.presenter.set_camera_origin(
                 i32::try_from(camera.position.x).expect("camera x overflowed i32"),
                 i32::try_from(camera.position.y).expect("camera y overflowed i32"),
                 i32::try_from(camera.position.z).expect("camera z overflowed i32"),
+            );
+            gpu.presenter.set_camera_offset(
+                camera.eye_offset[0],
+                camera.eye_offset[1],
+                camera.eye_offset[2],
             );
             gpu.presenter
                 .set_camera_angles(camera.yaw_radians, camera.pitch_radians);
@@ -1149,11 +1473,23 @@ impl ClientRuntime {
             AppScreen::InGame(session) => session.world_tick(),
             _ => 0,
         };
-        let sun_dir = sun_direction_from_tick(world_tick);
+        let sun_dir = crate::world_time::sun_direction(world_tick);
         gpu.presenter
             .set_sun_direction(sun_dir[0], sun_dir[1], sun_dir[2]);
-        gpu.presenter
-            .upload_scene_words(&gpu.device, &gpu.queue, &scene_words);
+        // The scene buffer is megabytes; re-sending it every frame was pure
+        // bus traffic. The bridge stamps a generation on each change, so an
+        // unchanged world costs nothing.
+        let wanted_generation = in_game.then(|| self.render_bridge.generation());
+        if self.uploaded_scene_generation != wanted_generation {
+            let words: &[u32] = if in_game {
+                self.render_bridge.payload_words()
+            } else {
+                &[]
+            };
+            gpu.presenter
+                .upload_scene_words(&gpu.device, &gpu.queue, words);
+            self.uploaded_scene_generation = wanted_generation;
+        }
 
         let Some(frame) = gpu.acquire_surface_frame() else {
             return;
@@ -1161,9 +1497,6 @@ impl ClientRuntime {
         let probe = gpu.render_compute_to_surface(&frame, preset);
         if let AppScreen::InGame(session) = &mut self.app.screen {
             session.apply_probe(self.render_bridge.decode_probe(probe));
-            if session.tick_world() {
-                self.render_bridge.sync_world(session.world().voxels());
-            }
         }
 
         let mut pause_action = PauseMenuAction::None;
@@ -1313,17 +1646,36 @@ impl ApplicationHandler for ClientRuntime {
 
         self.app.set_language(Language::English);
 
-        let attrs =
-            WindowAttributes::default().with_title(self.app.localizer.strings().menu.title.clone());
+        // The HUD lays its clusters out against fixed offsets sized for a
+        // normal game window; at winit's small default the chat area, the
+        // quickbar cluster and the survival panel overlapped into one
+        // translucent slab across the lower half of the screen.
+        let attrs = WindowAttributes::default()
+            .with_title(self.app.localizer.strings().menu.title.clone())
+            .with_inner_size(winit::dpi::LogicalSize::new(
+                DEFAULT_WINDOW_WIDTH,
+                DEFAULT_WINDOW_HEIGHT,
+            ));
         let window = event_loop
             .create_window(attrs)
             .expect("failed to create window");
         let window_id = window.id();
 
-        let gpu = self
+        let mut gpu = self
             .runtime
             .block_on(GpuContext::new(window))
             .expect("failed to initialize gpu context");
+
+        // The material palette is fixed for the session, so it is uploaded once
+        // here. Nothing uploaded it at all before, which left every shading
+        // pass reading an all-zero entry for every material: the world rendered
+        // pure black and the only thing visible in frame was atmospheric haze
+        // over the top of it.
+        gpu.presenter.upload_material_palette(
+            &gpu.device,
+            &gpu.queue,
+            &build_material_palette(&self.app.materials),
+        );
 
         let egui_ctx = egui::Context::default();
         if let Some(japanese_font) = load_japanese_font() {
@@ -1386,16 +1738,36 @@ impl ApplicationHandler for ClientRuntime {
             return;
         }
 
-        let egui_response =
-            if let (Some(window), Some(egui_runtime)) = (&self.window, &mut self.egui) {
-                let response = egui_runtime.state.on_window_event(window, &event);
-                if response.repaint {
-                    window.request_redraw();
-                }
-                response.consumed
-            } else {
-                false
-            };
+        // While the cursor is locked for mouse-look the game owns the pointer.
+        //
+        // A locked cursor stops moving, so egui goes on reporting a hover over
+        // whatever HUD panel happened to be under it and claims every click as
+        // consumed — which is why breaking and placing blocks did nothing. Its
+        // hover state must not be updated from a pointer that is not really
+        // there, so those events are withheld from it entirely rather than
+        // just having their verdict ignored. This keys off the game's own
+        // state rather than whether the platform honoured the grab request,
+        // so a refused grab degrades to a visible cursor rather than to
+        // unusable controls.
+        let pointer_event = matches!(
+            event,
+            WindowEvent::MouseInput { .. }
+                | WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::CursorLeft { .. }
+                | WindowEvent::CursorEntered { .. }
+        );
+        let egui_response = if !self.interface_state().egui_should_see(pointer_event) {
+            false
+        } else if let (Some(window), Some(egui_runtime)) = (&self.window, &mut self.egui) {
+            let response = egui_runtime.state.on_window_event(window, &event);
+            if response.repaint {
+                window.request_redraw();
+            }
+            response.consumed
+        } else {
+            false
+        };
 
         match event {
             WindowEvent::CloseRequested => {
@@ -1407,6 +1779,11 @@ impl ApplicationHandler for ClientRuntime {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
                 }
+            }
+            WindowEvent::Focused(false) => {
+                // Keys released while the window is not focused never arrive,
+                // so the player would keep walking after alt-tabbing back.
+                self.held_movement = HeldMovement::default();
             }
             WindowEvent::MouseWheel { delta, .. } if !egui_response => {
                 if self.in_game_inputs_locked() {
@@ -1429,7 +1806,20 @@ impl ApplicationHandler for ClientRuntime {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed && !egui_response {
+                // Movement is held-state, not an event stream, so releases
+                // matter as much as presses. A release is always honoured even
+                // when egui consumed the event, or a key held while a panel
+                // opens would stay stuck down.
+                let interface_owns_input = self.interface_owns_input();
+                if let Some(slot) = movement_slot(&self.app.settings.controls, &event.logical_key) {
+                    let pressed = event.state == ElementState::Pressed;
+                    *self.held_movement.slot(slot) = pressed && !interface_owns_input;
+                }
+                // Escape and the panel toggles still have to reach the game
+                // while the interface has the keyboard, or there would be no
+                // way to close the thing holding it.
+                if event.state == ElementState::Pressed && !(egui_response && interface_owns_input)
+                {
                     self.handle_pressed_key(event_loop, &event.logical_key);
                 }
             }
@@ -1448,11 +1838,13 @@ impl ApplicationHandler for ClientRuntime {
                     match button {
                         MouseButton::Left => {
                             let _ = session.break_target();
-                            self.render_bridge.sync_world(session.world().voxels());
+                            self.render_bridge
+                                .sync_world(session.world_mut().voxels_mut());
                         }
                         MouseButton::Right => {
                             let _ = session.interact_target();
-                            self.render_bridge.sync_world(session.world().voxels());
+                            self.render_bridge
+                                .sync_world(session.world_mut().voxels_mut());
                         }
                         _ => {}
                     }
@@ -1482,7 +1874,128 @@ impl ApplicationHandler for ClientRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::fps_cap_interval;
+    use super::{HeldMovement, InterfaceState, MovementSlot, fps_cap_interval, movement_slot};
+    use crate::settings::InputBindings;
+    use winit::keyboard::{Key, NamedKey};
+
+    /// Playing: the game gets everything. This is the case both faults broke
+    /// -- egui claimed the keyboard from a focused widget and the pointer from
+    /// a hover that a locked cursor could never leave.
+    #[test]
+    fn during_play_the_game_owns_input_and_egui_never_sees_the_pointer() {
+        let playing = InterfaceState {
+            in_session: true,
+            pause_menu_visible: false,
+            chat_open: false,
+            script_editor_open: false,
+        };
+        assert!(!playing.owns_input());
+        assert!(
+            !playing.egui_should_see(true),
+            "a locked cursor's events must be withheld from egui, not merely overruled"
+        );
+        assert!(
+            playing.egui_should_see(false),
+            "keyboard events still reach egui so panel toggles keep working"
+        );
+    }
+
+    #[test]
+    fn every_interface_surface_takes_input_back() {
+        let playing = InterfaceState {
+            in_session: true,
+            pause_menu_visible: false,
+            chat_open: false,
+            script_editor_open: false,
+        };
+        for (name, state) in [
+            (
+                "pause menu",
+                InterfaceState {
+                    pause_menu_visible: true,
+                    ..playing
+                },
+            ),
+            (
+                "chat",
+                InterfaceState {
+                    chat_open: true,
+                    ..playing
+                },
+            ),
+            (
+                "script editor",
+                InterfaceState {
+                    script_editor_open: true,
+                    ..playing
+                },
+            ),
+            (
+                "no session",
+                InterfaceState {
+                    in_session: false,
+                    ..playing
+                },
+            ),
+        ] {
+            assert!(state.owns_input(), "{name} must take input back");
+            assert!(
+                state.egui_should_see(true),
+                "{name} must be clickable, so egui has to see the pointer"
+            );
+        }
+    }
+
+    /// The whole reason movement exists as held state: the default bindings
+    /// have to resolve to slots, or nothing downstream ever runs.
+    #[test]
+    fn the_default_bindings_map_to_movement_slots() {
+        let bindings = InputBindings::default();
+        for (character, expected) in [
+            ('w', MovementSlot::Forward),
+            ('s', MovementSlot::Backward),
+            ('a', MovementSlot::Left),
+            ('d', MovementSlot::Right),
+        ] {
+            let key = Key::Character(character.to_string().into());
+            assert_eq!(
+                movement_slot(&bindings, &key),
+                Some(expected),
+                "'{character}' did not map to {expected:?}"
+            );
+        }
+        assert_eq!(
+            movement_slot(&bindings, &Key::Named(NamedKey::Space)),
+            Some(MovementSlot::Jump)
+        );
+        assert_eq!(
+            movement_slot(&bindings, &Key::Named(NamedKey::Escape)),
+            None,
+            "escape must stay available to the pause menu"
+        );
+    }
+
+    #[test]
+    fn opposing_keys_cancel_and_a_single_key_drives_one_axis() {
+        let mut held = HeldMovement::default();
+        assert_eq!(held.intent(0.0).forward, 0.0);
+
+        *held.slot(MovementSlot::Forward) = true;
+        assert_eq!(held.intent(0.0).forward, 1.0);
+
+        *held.slot(MovementSlot::Backward) = true;
+        assert_eq!(
+            held.intent(0.0).forward,
+            0.0,
+            "holding both directions must cancel, not pick one"
+        );
+
+        *held.slot(MovementSlot::Right) = true;
+        let intent = held.intent(0.0);
+        assert_eq!(intent.right, 1.0);
+        assert_eq!(intent.forward, 0.0);
+    }
+
     use std::time::Duration;
 
     #[test]

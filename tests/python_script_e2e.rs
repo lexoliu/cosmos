@@ -6,7 +6,7 @@ use cosmos_core::coord::WorldPos;
 use cosmos_core::direction::Direction;
 use cosmos_core::voxel::Voxel;
 use cosmos_net::ServerPacket;
-use cosmos_planet::GameWorld;
+use cosmos_planet::{GameWorld, SpawnArea};
 
 fn session() -> InGameSession {
     let planets = compiled_assets::planets();
@@ -17,7 +17,7 @@ fn session() -> InGameSession {
     let behaviors = compiled_assets::behaviors();
     let active_planet = planets.get_by_name("start").expect("start planet").clone();
     let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-    world.prewarm_spawn_area(&active_planet, 1);
+    world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
     InGameSession::new(
         world,
         active_planet,

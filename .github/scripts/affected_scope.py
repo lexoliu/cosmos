@@ -8,9 +8,9 @@ and `tests/golden/**` embeddings) to affected packages and Cargo targets, and
 emits exact Clippy, Nextest, doc-test, and determinism commands sized to stay
 within the 15-minute PR CI budget.
 
-The root `cosmos --lib` unit test binary (~122 world-prewarm tests) and
-release-profile benchmark linking (`cargo bench --workspace --no-run`) run in
-`.github/workflows/nightly.yml` so per-change CI stays fast; PR CI still
+The root `cosmos --lib` unit test binary (including the heavy world-prewarm
+tests) and release-profile benchmark linking (`cargo bench --workspace --no-run`)
+run in `.github/workflows/nightly.yml` so per-change CI stays fast; PR CI still
 type-checks and Clippy-lints all affected targets (including `cosmos --lib` and
 `benches/*.rs`) and executes all affected member crate tests, `cosmos --bin
 cosmos` tests, integration tests (`tests/*.rs`), determinism checks, and
@@ -151,6 +151,7 @@ class PackageInfo:
     has_lib: bool
     doctest_enabled: bool
     bin_names: tuple[str, ...]
+    test_names: tuple[str, ...]
     bench_names: tuple[str, ...]
     runtime_deps: frozenset[str]
     dev_deps: frozenset[str]
@@ -248,6 +249,30 @@ def _discover_bins(pkg_dir: Path, manifest: dict[str, object], pkg_name: str) ->
     return tuple(sorted(bins))
 
 
+def _discover_tests(pkg_dir: Path, manifest: dict[str, object]) -> tuple[str, ...]:
+    tests: set[str] = set()
+    explicit_paths: set[Path] = set()
+    raw_tests = manifest.get("test")
+    if isinstance(raw_tests, list):
+        for entry in raw_tests:
+            if isinstance(entry, dict) and "name" in entry:
+                if entry.get("test", True) is not False:
+                    tests.add(str(entry["name"]))
+                if "path" in entry:
+                    explicit_paths.add((pkg_dir / str(entry["path"])).resolve())
+    if manifest.get("package", {}).get("autotests", True) is not False:
+        tests_dir = pkg_dir / "tests"
+        if tests_dir.is_dir():
+            for child in sorted(tests_dir.iterdir()):
+                if child.is_file() and child.suffix == ".rs":
+                    if child.resolve() not in explicit_paths:
+                        tests.add(child.stem)
+                elif child.is_dir() and (child / "main.rs").is_file():
+                    if (child / "main.rs").resolve() not in explicit_paths:
+                        tests.add(child.name)
+    return tuple(sorted(tests))
+
+
 def _discover_benches(pkg_dir: Path, manifest: dict[str, object]) -> tuple[str, ...]:
     benches: set[str] = set()
     raw_benches = manifest.get("bench")
@@ -332,6 +357,7 @@ def load_workspace_graph(repo_root: Path) -> WorkspaceGraph:
             has_lib=has_lib,
             doctest_enabled=doctest_enabled,
             bin_names=_discover_bins(pkg_dir, manifest, name),
+            test_names=_discover_tests(pkg_dir, manifest),
             bench_names=_discover_benches(pkg_dir, manifest),
             runtime_deps=frozenset(runtime_deps),
             dev_deps=frozenset(dev_deps),
@@ -599,10 +625,12 @@ def compute_affected_scope(
                 )
 
     # Keep PR `Test` strictly within 15 minutes: run all affected member crates
-    # in full, plus root `cosmos` binary tests (`--bins`) and integration tests
-    # (`--tests`). The ~122 heavy world-prewarm unit tests inside `cosmos --lib`
-    # execute in `.github/workflows/nightly.yml` (while `cosmos --lib` still
-    # compiles and passes Clippy + doc-tests + integration tests on every PR).
+    # in full, plus root `cosmos` binary tests (`--bins`) and explicit
+    # integration tests (`--test <name>`). Do NOT pass `--tests` on `cosmos`,
+    # because Cargo's `--tests` selects every `test = true` target including
+    # `cosmos --lib`, whose heavy world-prewarm unit tests execute in
+    # `.github/workflows/nightly.yml` (while `cosmos --lib` still compiles and
+    # passes Clippy + doc-tests + integration tests on every PR).
     nextest_cmds: list[list[str]] = []
     test_involved_pkgs: set[str] = set()
     whole_member_pkgs = [p for p in whole_pkgs if p != root_pkg]
@@ -612,12 +640,7 @@ def compute_affected_scope(
         test_involved_pkgs.update(whole_member_pkgs)
 
     root_sel = selections[root_pkg]
-    if root_sel.all_targets:
-        nextest_cmds.append(
-            ["cargo", "nextest", "run", "-p", root_pkg, "--bins", "--tests", "--no-tests", "warn"]
-        )
-        test_involved_pkgs.add(root_pkg)
-    elif root_sel.has_any_test_target(defer_lib_unit_tests=True):
+    if root_sel.all_targets or root_sel.has_any_test_target(defer_lib_unit_tests=True):
         target_flags = _build_nextest_target_flags(
             root_sel,
             graph.packages[root_pkg],
@@ -754,13 +777,25 @@ def _build_nextest_target_flags(
     *,
     defer_lib_unit_tests: bool = False,
 ) -> list[str]:
-    flags: list[str] = []
+    if sel.all_targets and defer_lib_unit_tests:
+        flags: list[str] = []
+        if pkg.bin_names:
+            flags.append("--bins")
+        for test_name in pkg.test_names:
+            flags.extend(["--test", test_name])
+        return flags
+
+    flags = []
     if not defer_lib_unit_tests and sel.lib_unit_tests and pkg.has_lib:
         flags.append("--lib")
     for bin_name in sorted(sel.bins):
         flags.extend(["--bin", bin_name])
     if sel.all_integration_tests:
-        flags.append("--tests")
+        if defer_lib_unit_tests:
+            for test_name in pkg.test_names:
+                flags.extend(["--test", test_name])
+        else:
+            flags.append("--tests")
     else:
         for test_name in sorted(sel.integration_tests):
             flags.extend(["--test", test_name])

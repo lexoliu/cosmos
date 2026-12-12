@@ -67,6 +67,42 @@ class AffectedScopeTests(unittest.TestCase):
             self.assertEqual(set(info.runtime_deps), expected_runtime, f"runtime deps mismatch for {name}")
             self.assertEqual(set(info.dev_deps), expected_dev, f"dev deps mismatch for {name}")
 
+            expected_bins = sorted(
+                t["name"] for t in pkg["targets"] if t.get("kind") == ["bin"]
+            )
+            expected_tests = sorted(
+                t["name"]
+                for t in pkg["targets"]
+                if t.get("kind") == ["test"] and t.get("test", True) is not False
+            )
+            expected_benches = sorted(
+                t["name"] for t in pkg["targets"] if t.get("kind") == ["bench"]
+            )
+            self.assertEqual(list(info.bin_names), expected_bins, f"bin targets mismatch for {name}")
+            self.assertEqual(list(info.test_names), expected_tests, f"test targets mismatch for {name}")
+            self.assertEqual(list(info.bench_names), expected_benches, f"bench targets mismatch for {name}")
+
+    def _expected_root_fast_nextest_cmd(self, *, include_bins: bool = True) -> list[str]:
+        cosmos = self.graph.packages["cosmos"]
+        flags: list[str] = ["--bins"] if include_bins and cosmos.bin_names else []
+        for test_name in cosmos.test_names:
+            flags.extend(["--test", test_name])
+        return ["cargo", "nextest", "run", "-p", "cosmos", *flags, "--no-tests", "warn"]
+
+    def _assert_no_cosmos_lib_leak(self, plan: dict[str, object]) -> None:
+        for cmd in plan["nextest_cmds"]:
+            if "-p" in cmd and "cosmos" in cmd:
+                # Cargo's `--tests` flag includes `[lib]` (`test = true`), so
+                # root `cosmos` fast nextest commands must enumerate `--test`
+                # targets explicitly instead of passing `--tests` or `--lib`.
+                self.assertNotIn("--tests", cmd)
+                self.assertNotIn("--lib", cmd)
+                self.assertNotIn("--all-targets", cmd)
+                self.assertTrue(
+                    any(flag in cmd for flag in ("--bins", "--bin", "--test")),
+                    f"bare `-p cosmos` would run `--lib`: {cmd}",
+                )
+
     def test_docs_and_specs_skip_all_jobs(self) -> None:
         plan = affected_scope.compute_affected_scope(
             self.graph,
@@ -142,6 +178,7 @@ class AffectedScopeTests(unittest.TestCase):
             ["cosmos", "cosmos-render", "cosmos-test-harness"],
         )
         self.assertTrue(plan["test_needs_vulkan"])
+        self._assert_no_cosmos_lib_leak(plan)
         self.assertEqual(
             plan["nextest_cmds"],
             [
@@ -156,7 +193,7 @@ class AffectedScopeTests(unittest.TestCase):
                     "--no-tests",
                     "warn",
                 ],
-                ["cargo", "nextest", "run", "-p", "cosmos", "--bins", "--tests", "--no-tests", "warn"],
+                self._expected_root_fast_nextest_cmd(),
             ],
         )
 
@@ -213,26 +250,58 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertEqual(server_plan["affected_packages"], ["cosmos", "cosmos-server"])
 
     def test_full_workspace_defers_heavy_cosmos_lib_unit_tests_to_nightly(self) -> None:
+        expected_root_cmd = self._expected_root_fast_nextest_cmd()
+        self.assertGreater(len(self.graph.packages["cosmos"].test_names), 0)
         for path in (
             "Cargo.lock",
             ".cargo/config.toml",
             ".rustfmt.toml",
             ".github/workflows/ci.yml",
+            ".github/scripts/affected_scope.py",
+            "src/lib.rs",
             "assets/unmapped_new_asset.dat",
         ):
             plan = affected_scope.compute_affected_scope(self.graph, [path])
-            self.assertTrue(plan["full_workspace"], f"{path} must trigger full workspace")
-            self.assertEqual(len(plan["affected_packages"]), len(self.graph.packages))
-            self.assertIn(
-                ["cargo", "nextest", "run", "-p", "cosmos", "--bins", "--tests", "--no-tests", "warn"],
-                plan["nextest_cmds"],
-            )
+            if path not in {"src/lib.rs"}:
+                self.assertTrue(plan["full_workspace"], f"{path} must trigger full workspace")
+                self.assertEqual(len(plan["affected_packages"]), len(self.graph.packages))
+            self._assert_no_cosmos_lib_leak(plan)
+            self.assertIn(expected_root_cmd, plan["nextest_cmds"])
             self.assertNotIn(
                 ["cargo", "nextest", "run", "--workspace", "--no-tests", "warn"],
                 plan["nextest_cmds"],
             )
             if path != "assets/unmapped_new_asset.dat":
                 self.assertEqual(plan["unmapped_files"], [], f"{path} must be recognized explicitly")
+
+    def test_root_shared_integration_test_helper_does_not_leak_cosmos_lib(self) -> None:
+        plan = affected_scope.compute_affected_scope(self.graph, ["tests/common/mod.rs"])
+        self.assertFalse(plan["full_workspace"])
+        self.assertEqual(plan["affected_packages"], ["cosmos"])
+        self.assertIsNone(plan["doctest_cmd"])
+        self._assert_no_cosmos_lib_leak(plan)
+        self.assertEqual(
+            plan["nextest_cmds"],
+            [self._expected_root_fast_nextest_cmd(include_bins=False)],
+        )
+        self.assertEqual(
+            plan["determinism_cmds"],
+            [
+                [
+                    "cargo",
+                    "nextest",
+                    "run",
+                    "-p",
+                    "cosmos",
+                    "--test",
+                    "test_harness_foundations",
+                    "-E",
+                    "test(/deterministic/)",
+                    "--no-tests",
+                    "fail",
+                ]
+            ],
+        )
 
 
 if __name__ == "__main__":

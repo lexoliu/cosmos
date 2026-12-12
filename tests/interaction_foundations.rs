@@ -121,7 +121,9 @@ fn hud_view_model_respects_gameplay_settings() {
         visible
             .quickbar
             .iter()
-            .any(|slot| slot.label == "stone_pickaxe" && slot.durability_percent == Some(100))
+            .any(|slot| slot.item_id == "stone_pickaxe"
+                && slot.label == "Stone Pickaxe"
+                && slot.durability_percent == Some(100))
     );
     assert!(visible.warning_overlay.entries.is_empty());
 
@@ -170,14 +172,20 @@ fn debug_overlay_reports_world_snapshot() {
     let mut session = session_for_hud();
     let localizer = Localizer::load(Language::English);
 
-    let debug = DebugOverlayViewModel::from_session(&mut session, 120, &localizer.strings().hud);
+    let debug = DebugOverlayViewModel::from_session(&mut session, 120, &localizer);
 
     assert_eq!(debug.title, "Debug");
     assert!(
         debug
             .lines
             .iter()
-            .any(|line| line.contains("Planet: start"))
+            .any(|line| line.contains("Planet: Terra"))
+    );
+    assert!(
+        debug
+            .lines
+            .iter()
+            .any(|line| line.contains("Pressure:") && line.contains("kPa"))
     );
     assert!(debug.lines.iter().any(|line| line.contains("FPS: 120")));
 }
@@ -194,7 +202,7 @@ fn warning_overlay_reports_critical_states() {
             radiation: SurvivalMeter::new(75),
         },
         240.0,
-        &localizer.strings().hud,
+        &localizer,
     );
 
     assert!(warnings.entries.iter().any(|entry| {
@@ -228,11 +236,7 @@ fn warning_overlay_reports_critical_states() {
 #[test]
 fn warning_overlay_detects_overheating() {
     let localizer = Localizer::load(Language::English);
-    let warnings = WarningOverlayViewModel::from_state(
-        SurvivalStats::default(),
-        360.0,
-        &localizer.strings().hud,
-    );
+    let warnings = WarningOverlayViewModel::from_state(SurvivalStats::default(), 360.0, &localizer);
 
     assert!(warnings.entries.iter().any(|entry| {
         entry.kind == WarningOverlayKind::Overheating
@@ -271,7 +275,7 @@ fn body_silhouette_reports_part_health() {
                 material: 6,
             },
         },
-        &localizer.strings().hud,
+        &localizer,
     );
 
     assert_eq!(silhouette.head.label, "Head");
@@ -308,8 +312,8 @@ fn machine_panel_view_model_reports_live_machine_state() {
     assert!(!machine.recipes.is_empty());
     assert_eq!(machine.progress_percent, 0);
 
-    let panel = MachinePanelViewModel::from_session(&mut session, &localizer.strings().hud)
-        .expect("machine panel");
+    let panel =
+        MachinePanelViewModel::from_session(&mut session, &localizer).expect("machine panel");
     assert_eq!(panel.recipe_label, "Recipe");
     assert_eq!(panel.status_value, "Working");
     assert_eq!(panel.input_label, "Input");

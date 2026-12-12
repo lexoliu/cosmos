@@ -1,14 +1,32 @@
+use std::sync::Arc;
+
+use chrono::{DateTime, FixedOffset, Local};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+const EN_TOML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/i18n/en.toml"));
+const JA_TOML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/i18n/ja.toml"));
+const ZH_CN_TOML: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/i18n/zh-CN.toml"
+));
+const KO_TOML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/i18n/ko.toml"));
+
+/// Supported client display languages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Language {
+    /// English (`en`).
     English,
+    /// Japanese (`ja`).
     Japanese,
+    /// Simplified Chinese (`zh-CN`).
     SimplifiedChinese,
+    /// Korean (`ko`).
     Korean,
 }
 
 impl Language {
+    /// Returns every supported language in menu display order.
     #[must_use]
     pub const fn all() -> [Self; 4] {
         [
@@ -19,6 +37,7 @@ impl Language {
         ]
     }
 
+    /// Cycles to the next supported language.
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
@@ -28,361 +47,324 @@ impl Language {
             Self::Korean => Self::English,
         }
     }
+
+    /// Returns the BCP-47 locale tag matching the file name under `assets/i18n/`.
+    #[must_use]
+    pub const fn locale_code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Japanese => "ja",
+            Self::SimplifiedChinese => "zh-CN",
+            Self::Korean => "ko",
+        }
+    }
+
+    /// Parses a locale tag into a supported [`Language`].
+    #[must_use]
+    pub fn from_locale_code(code: &str) -> Option<Self> {
+        match code.trim() {
+            "en" => Some(Self::English),
+            "ja" => Some(Self::Japanese),
+            "zh-CN" | "zh_CN" | "zh" => Some(Self::SimplifiedChinese),
+            "ko" => Some(Self::Korean),
+            _ => None,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct MenuStrings {
-    pub title: String,
-    pub new_game: String,
-    pub continue_game: String,
-    pub host_game: String,
-    pub join_server: String,
-    pub continue_unavailable: String,
-    pub saves_title: String,
-    pub no_saves: String,
-    pub save_name: String,
-    pub last_played: String,
-    pub play_time: String,
-    pub load_save: String,
-    pub export_save: String,
-    pub import_save: String,
-    pub rename_save: String,
-    pub delete_save: String,
-    pub thumbnail_unavailable: String,
-    pub game_mode: String,
-    pub player_name: String,
-    pub host_port: String,
-    pub server_address: String,
-    pub start_host: String,
-    pub connect_server: String,
-    pub network_error: String,
-    pub settings: String,
-    pub exit: String,
+/// Errors produced when loading or flattening a localization TOML bundle.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum LocalizationLoadError {
+    /// The localization TOML could not be parsed.
+    #[error("failed to parse localization TOML: {0}")]
+    Toml(String),
+    /// A leaf entry in a localization TOML was not a string or table.
+    #[error("localization key `{key}` must map to a string value")]
+    NonStringValue {
+        /// Dotted key whose value was not a string.
+        key: String,
+    },
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct GameModeStrings {
-    pub survival: String,
-    pub creative: String,
-    pub educational: String,
-    pub adventure: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct LoadingStrings {
-    pub title: String,
-    pub generate_world: String,
-    pub open_host: String,
-    pub connect_server: String,
-    pub sync_world: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SettingsStrings {
-    pub title: String,
-    pub language: String,
-    pub identity: String,
-    pub identity_code: String,
-    pub friends: String,
-    pub friend_code: String,
-    pub friend_count: String,
-    pub add_friend: String,
-    pub remove_friend: String,
-    pub graphics: String,
-    pub quality: String,
-    pub render_scale: String,
-    pub render_distance: String,
-    pub dynamic_resolution: String,
-    pub render_distance_chunks: String,
-    pub render_distance_reach: String,
-    pub vsync: String,
-    pub fps_cap: String,
-    pub uncapped: String,
-    pub quality_standard: String,
-    pub quality_high: String,
-    pub audio: String,
-    pub master_volume: String,
-    pub music_volume: String,
-    pub effects_volume: String,
-    pub voice_volume: String,
-    pub ambient_volume: String,
-    pub controls: String,
-    pub mouse_sensitivity: String,
-    pub invert_y: String,
-    pub move_forward: String,
-    pub move_backward: String,
-    pub move_left: String,
-    pub move_right: String,
-    pub open_chat: String,
-    pub toggle_script_editor: String,
-    pub gamepad: String,
-    pub interact_target: String,
-    pub break_target: String,
-    pub quickbar_previous: String,
-    pub quickbar_next: String,
-    pub press_button: String,
-    pub gameplay: String,
-    pub hints_enabled: String,
-    pub coordinates_visible: String,
-    pub camera_fov: String,
-    pub crosshair_style: String,
-    pub crosshair_plus: String,
-    pub crosshair_dot: String,
-    pub crosshair_ring: String,
-    pub accessibility: String,
-    pub ui_scale: String,
-    pub press_key: String,
-    pub english: String,
-    pub japanese: String,
-    pub simplified_chinese: String,
-    pub korean: String,
-    pub back: String,
-    pub friend_added: String,
-    pub friend_removed: String,
-    pub friend_already_added: String,
-    pub friend_missing: String,
-    pub friend_invalid: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct HudStrings {
-    pub compass: String,
-    pub north: String,
-    pub east: String,
-    pub south: String,
-    pub west: String,
-    pub spawn: String,
-    pub debug: String,
-    pub planet: String,
-    pub biome: String,
-    pub light: String,
-    pub temperature: String,
-    pub fps: String,
-    pub entities: String,
-    pub health: String,
-    pub hunger: String,
-    pub oxygen: String,
-    pub body_temperature: String,
-    pub radiation: String,
-    pub warning_low_health: String,
-    pub warning_freezing: String,
-    pub warning_overheating: String,
-    pub warning_low_oxygen: String,
-    pub warning_radiation: String,
-    pub head: String,
-    pub torso: String,
-    pub left_arm: String,
-    pub right_arm: String,
-    pub left_leg: String,
-    pub right_leg: String,
-    pub quickbar: String,
-    pub selected: String,
-    pub build_tools: String,
-    pub build_brush: String,
-    pub build_size: String,
-    pub build_secondary: String,
-    pub build_symmetry: String,
-    pub build_symmetry_off: String,
-    pub build_brush_point: String,
-    pub build_brush_line: String,
-    pub build_brush_plane: String,
-    pub build_brush_box: String,
-    pub build_brush_sphere: String,
-    pub build_brush_cylinder: String,
-    pub blueprint_name: String,
-    pub blueprint_selection: String,
-    pub blueprint_active: String,
-    pub blueprint_none: String,
-    pub blueprint_start: String,
-    pub blueprint_end: String,
-    pub blueprint_clear: String,
-    pub blueprint_capture: String,
-    pub blueprint_save: String,
-    pub blueprint_load: String,
-    pub blueprint_stamp: String,
-    pub blueprint_export: String,
-    pub blueprint_import: String,
-    pub machine_recipe: String,
-    pub machine_no_recipe: String,
-    pub machine_status: String,
-    pub machine_status_idle: String,
-    pub machine_status_working: String,
-    pub machine_status_blocked: String,
-    pub machine_status_unpowered: String,
-    pub machine_progress: String,
-    pub machine_power: String,
-    pub machine_temperature: String,
-    pub machine_input: String,
-    pub machine_output: String,
-    pub machine_empty: String,
-    pub machine_insert_selected: String,
-    pub machine_extract_output: String,
-    pub target: String,
-    pub mouse_left: String,
-    pub mouse_right: String,
-    pub action_break: String,
-    pub action_harvest: String,
-    pub action_place: String,
-    pub action_open: String,
-    pub action_program: String,
-    pub action_install_chip: String,
-    pub action_toggle_mode: String,
-    pub probe_title: String,
-    pub probe_signal: String,
-    pub probe_channel: String,
-    pub probe_machine: String,
-    pub probe_logistics: String,
-    pub probe_direction: String,
-    pub probe_speed: String,
-    pub probe_filter: String,
-    pub probe_capacity: String,
-    pub probe_stored: String,
-    pub probe_powered: String,
-    pub probe_fluid_only: String,
-    pub probe_on: String,
-    pub probe_off: String,
-    pub probe_yes: String,
-    pub probe_no: String,
-    pub probe_belt: String,
-    pub probe_sorter: String,
-    pub probe_container: String,
-    pub probe_pipe: String,
-    pub probe_pump: String,
-    pub probe_hopper: String,
-    pub next_hint: String,
-    pub players: String,
-    pub player_badge_you: String,
-    pub player_badge_friend: String,
-    pub chat_hint: String,
-    pub chat_action_whisper: String,
-    pub chat_action_mute: String,
-    pub chat_action_unmute: String,
-    pub achievements: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct HintStrings {
-    pub find_trees: String,
-    pub build_shelter: String,
-    pub smelt_ingot: String,
-    pub automate_line: String,
-    pub launch_ship: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ScriptEditorStrings {
-    pub title: String,
-    pub runtime: String,
-    pub chip: String,
-    pub power: String,
-    pub running: String,
-    pub fuel_per_tick: String,
-    pub memory: String,
-    pub on: String,
-    pub off: String,
-    pub target: String,
-    pub python: String,
-    pub wasm: String,
-    pub python_help: String,
-    pub wasm_help: String,
-    pub save: String,
-    pub run: String,
-    pub stop: String,
-    pub reset: String,
-    pub close: String,
-    pub terminal: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SystemStrings {
-    pub blueprint_saved: String,
-    pub blueprint_save_failed: String,
-    pub blueprint_loaded: String,
-    pub blueprint_load_failed: String,
-    pub blueprint_exported: String,
-    pub blueprint_export_failed: String,
-    pub blueprint_imported: String,
-    pub blueprint_import_failed: String,
-    pub blueprint_stamped: String,
-    pub blueprint_stamp_failed: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct PauseMenuStrings {
-    pub title: String,
-    pub resume: String,
-    pub achievements: String,
-    pub players: String,
-    pub build_tools: String,
-    pub host_game: String,
-    pub return_to_menu: String,
-    pub exit_game: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct Strings {
-    pub menu: MenuStrings,
-    pub game_mode: GameModeStrings,
-    pub loading: LoadingStrings,
-    pub settings: SettingsStrings,
-    pub hud: HudStrings,
-    pub hints: HintStrings,
-    pub script_editor: ScriptEditorStrings,
-    pub system: SystemStrings,
-    pub pause_menu: PauseMenuStrings,
-}
-
+/// Runtime key-driven localizer backed by `FxHashMap<String, String>` with
+/// `selected -> en -> key` fallback and single-pass `{param}` interpolation.
 #[derive(Debug, Clone)]
 pub struct Localizer {
     language: Language,
-    strings: std::sync::Arc<Strings>,
+    current_locale: String,
+    strings: Arc<FxHashMap<String, String>>,
+    fallback_strings: Arc<FxHashMap<String, String>>,
 }
 
 impl Localizer {
+    /// Loads the built-in locale bundle for `language` with English fallback.
     #[must_use]
     pub fn load(language: Language) -> Self {
         let source = match language {
-            Language::English => {
-                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/i18n/en.toml"))
-            }
-            Language::Japanese => {
-                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/i18n/ja.toml"))
-            }
-            Language::SimplifiedChinese => {
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/assets/i18n/zh-CN.toml"
-                ))
-            }
-            Language::Korean => {
-                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/i18n/ko.toml"))
-            }
+            Language::English => EN_TOML,
+            Language::Japanese => JA_TOML,
+            Language::SimplifiedChinese => ZH_CN_TOML,
+            Language::Korean => KO_TOML,
         };
-        let strings: Strings = toml::from_str(source).expect("failed to parse localization file");
-        Self {
-            language,
-            strings: std::sync::Arc::new(strings),
-        }
+        Self::from_toml_sources(language, source, EN_TOML)
+            .expect("built-in localization files must parse cleanly")
     }
 
+    /// Parses `selected_toml` and `fallback_en_toml` into flattened key maps.
+    pub fn from_toml_sources(
+        language: Language,
+        selected_toml: &str,
+        fallback_en_toml: &str,
+    ) -> Result<Self, LocalizationLoadError> {
+        let fallback = Arc::new(parse_locale_map(fallback_en_toml)?);
+        let strings = if language == Language::English && selected_toml == fallback_en_toml {
+            Arc::clone(&fallback)
+        } else {
+            Arc::new(parse_locale_map(selected_toml)?)
+        };
+        Ok(Self {
+            language,
+            current_locale: language.locale_code().to_owned(),
+            strings,
+            fallback_strings: fallback,
+        })
+    }
+
+    /// Returns the active [`Language`] enum variant.
     #[must_use]
-    pub fn language(&self) -> Language {
+    pub const fn language(&self) -> Language {
         self.language
     }
 
+    /// Returns the active locale tag (for example `"en"` or `"zh-CN"`).
     #[must_use]
-    pub fn strings(&self) -> &Strings {
+    pub fn current_locale(&self) -> &str {
+        &self.current_locale
+    }
+
+    /// Resolves `key` through `selected -> en -> key` fallback.
+    #[must_use]
+    pub fn get<'a>(&'a self, key: &'a str) -> &'a str {
+        self.strings
+            .get(key)
+            .or_else(|| self.fallback_strings.get(key))
+            .map_or(key, String::as_str)
+    }
+
+    /// Returns `Some(&str)` if `key` exists in either the active or fallback table.
+    #[must_use]
+    pub fn get_optional(&self, key: &str) -> Option<&str> {
+        self.strings
+            .get(key)
+            .or_else(|| self.fallback_strings.get(key))
+            .map(String::as_str)
+    }
+
+    /// Returns the underlying active locale string table.
+    #[must_use]
+    pub fn strings(&self) -> &FxHashMap<String, String> {
         &self.strings
     }
 
+    /// Iterates every key defined in the English fallback bundle.
+    pub fn fallback_keys(&self) -> impl Iterator<Item = &str> {
+        self.fallback_strings.keys().map(String::as_str)
+    }
+
+    /// Resolves `key` and substitutes `{name}` placeholders in a single pass.
+    #[must_use]
+    pub fn format(&self, key: &str, params: &[(&str, &str)]) -> String {
+        let template = self.get(key);
+        interpolate_template(template, params)
+    }
+
+    /// Formats a server-originated `(locale_key, params)` notification in the
+    /// client's active language.
+    #[must_use]
+    pub fn format_server_message(&self, locale_key: &str, params: &[(String, String)]) -> String {
+        let borrowed = params
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect::<Vec<_>>();
+        self.format(locale_key, &borrowed)
+    }
+
+    /// Returns the native display label for `language`.
     #[must_use]
     pub fn language_label(&self, language: Language) -> &str {
-        let settings = &self.strings.settings;
-        match language {
-            Language::English => &settings.english,
-            Language::Japanese => &settings.japanese,
-            Language::SimplifiedChinese => &settings.simplified_chinese,
-            Language::Korean => &settings.korean,
+        let key = match language {
+            Language::English => "settings.english",
+            Language::Japanese => "settings.japanese",
+            Language::SimplifiedChinese => "settings.simplified_chinese",
+            Language::Korean => "settings.korean",
+        };
+        self.get(key)
+    }
+}
+
+/// Parses a localization TOML document and flattens nested tables into dotted keys.
+pub fn parse_locale_map(source: &str) -> Result<FxHashMap<String, String>, LocalizationLoadError> {
+    let parsed: toml::Value =
+        toml::from_str(source).map_err(|error| LocalizationLoadError::Toml(error.to_string()))?;
+    let mut map = FxHashMap::default();
+    flatten_toml_value("", &parsed, &mut map)?;
+    Ok(map)
+}
+
+fn flatten_toml_value(
+    prefix: &str,
+    value: &toml::Value,
+    out: &mut FxHashMap<String, String>,
+) -> Result<(), LocalizationLoadError> {
+    match value {
+        toml::Value::Table(table) => {
+            for (key, child) in table {
+                let next_prefix = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                flatten_toml_value(&next_prefix, child, out)?;
+            }
+            Ok(())
         }
+        toml::Value::String(text) => {
+            out.insert(prefix.to_owned(), text.clone());
+            Ok(())
+        }
+        _ => Err(LocalizationLoadError::NonStringValue {
+            key: prefix.to_owned(),
+        }),
+    }
+}
+
+fn interpolate_template(template: &str, params: &[(&str, &str)]) -> String {
+    if params.is_empty() || !template.contains('{') {
+        return template.to_owned();
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open_idx) = rest.find('{') {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + 1..];
+        let Some(close_idx) = after_open.find('}') else {
+            out.push('{');
+            out.push_str(after_open);
+            return out;
+        };
+        let placeholder = &after_open[..close_idx];
+        if let Some((_, value)) = params.iter().find(|(key, _)| *key == placeholder) {
+            out.push_str(value);
+        } else {
+            out.push('{');
+            out.push_str(placeholder);
+            out.push('}');
+        }
+        rest = &after_open[close_idx + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Formats a Unix timestamp in the player's local wall-clock time without a
+/// `"UTC"` suffix.
+#[must_use]
+pub fn format_local_timestamp(timestamp: u64) -> String {
+    let secs = i64::try_from(timestamp).expect("timestamp overflowed i64");
+    let utc = DateTime::from_timestamp(secs, 0).expect("invalid unix timestamp");
+    utc.with_timezone(&Local)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+/// Formats a Unix timestamp with an explicit fixed UTC offset in seconds (for
+/// deterministic tests across host time zones) without a `"UTC"` suffix.
+#[must_use]
+pub fn format_timestamp_with_offset(timestamp: u64, offset_seconds: i32) -> String {
+    let secs = i64::try_from(timestamp).expect("timestamp overflowed i64");
+    let utc = DateTime::from_timestamp(secs, 0).expect("invalid unix timestamp");
+    let offset = FixedOffset::east_opt(offset_seconds).expect("invalid fixed timezone offset");
+    utc.with_timezone(&offset)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Language, Localizer, format_local_timestamp, format_timestamp_with_offset, parse_locale_map,
+    };
+
+    #[test]
+    fn missing_key_falls_back_through_english_to_raw_key() {
+        let partial_ja = r#"
+[menu]
+title = "Cosmos"
+"#;
+        let fallback_en = r#"
+[menu]
+title = "Cosmos"
+new_game = "New Game"
+"#;
+        let localizer =
+            Localizer::from_toml_sources(Language::Japanese, partial_ja, fallback_en).unwrap();
+        assert_eq!(localizer.get("menu.title"), "Cosmos");
+        assert_eq!(localizer.get("menu.new_game"), "New Game");
+        assert_eq!(
+            localizer.get("material.unobtainium"),
+            "material.unobtainium"
+        );
+    }
+
+    #[test]
+    fn single_pass_interpolation_replaces_placeholders_safely() {
+        let localizer = Localizer::load(Language::English);
+        let msg = localizer.format(
+            "server.player_given",
+            &[
+                ("player", "{item}"),
+                ("count", "4"),
+                ("item", "Stone Block"),
+            ],
+        );
+        assert_eq!(msg, "Gave 4x Stone Block to {item}");
+    }
+
+    #[test]
+    fn all_four_locale_files_have_identical_key_coverage() {
+        let en = Localizer::load(Language::English);
+        for lang in Language::all() {
+            let loc = Localizer::load(lang);
+            for key in en.fallback_keys() {
+                assert!(
+                    loc.strings().contains_key(key),
+                    "locale {} is missing key `{key}`",
+                    lang.locale_code()
+                );
+            }
+            for key in loc.strings().keys() {
+                assert!(
+                    en.strings().contains_key(key),
+                    "locale {} has extra key `{key}` absent from en.toml",
+                    lang.locale_code()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_string_toml_value_fails_fast() {
+        let err = parse_locale_map("[menu]\ncount = 42\n").expect_err("non-string must fail");
+        assert!(err.to_string().contains("menu.count"));
+    }
+
+    #[test]
+    fn local_wall_time_formatter_omits_utc_suffix() {
+        let formatted = format_local_timestamp(1_700_000_000);
+        assert!(!formatted.contains("UTC"));
+        assert_eq!(formatted.len(), 16);
+
+        let tokyo = format_timestamp_with_offset(1_700_000_000, 9 * 3600);
+        assert_eq!(tokyo, "2023-11-15 07:13");
     }
 }

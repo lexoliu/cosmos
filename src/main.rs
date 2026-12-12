@@ -1,5 +1,6 @@
 mod actors;
 mod app;
+mod blueprint;
 mod camera;
 mod game_mode;
 mod i18n;

@@ -80,6 +80,9 @@ proptest = "1"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 data-encoding = "2"
+bip39 = { version = "3.0", default-features = false, features = ["std"] }
+qrcode = { version = "0.15", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 [dependencies]
 cosmos-core = { path = "core" }
 cosmos-voxel = { path = "voxel" }
@@ -123,9 +126,14 @@ rand_core.workspace = true
 data-encoding.workspace = true
 gilrs.workspace = true
 thiserror.workspace = true
+bitcode.workspace = true
+bip39.workspace = true
+qrcode.workspace = true
+chrono.workspace = true
+zstd.workspace = true
 rfd = "0.15"
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [dev-dependencies]
 cosmos-test-harness = { path = "test-harness" }

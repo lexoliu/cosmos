@@ -20,6 +20,8 @@ game_mode = "게임 모드"
 player_name = "플레이어 이름"
 host_port = "호스트 포트"
 server_address = "서버 주소"
+invitation_code = "초대 코드"
+invitation_code_hint = "선택 사항 (초대 전용 서버)"
 start_host = "호스트 시작"
 connect_server = "연결"
 network_error = "네트워크 오류"
@@ -44,6 +46,20 @@ title = "설정"
 language = "언어"
 identity = "신원"
 identity_code = "신원 코드"
+export_mnemonic = "니모닉 시드 내보내기"
+import_mnemonic = "니모닉 시드 가져오기"
+export_keyfile = "키 파일 내보내기"
+import_keyfile = "키 파일 가져오기"
+mnemonic_phrase = "24단어 복구 구문 (한 번만 표시되며 디스크에 저장되지 않습니다)"
+mnemonic_warning = "이 24단어 구문을 비밀로 유지하세요. 가진 사람은 누구든 이 신원을 제어할 수 있습니다."
+mnemonic_input = "24단어 니모닉"
+mnemonic_exported = "니모닉이 생성되었습니다. 오프라인에 안전하게 보관하세요."
+mnemonic_imported = "니모닉에서 신원을 복구했습니다"
+mnemonic_invalid = "올바르지 않은 24단어 BIP-39 니모닉입니다"
+keyfile_exported = "키 파일을 내보냈습니다"
+keyfile_imported = "키 파일을 가져왔습니다 (이전 키 백업됨)"
+keyfile_invalid = "올바르지 않은 신원 키 파일입니다"
+backup_created = "백업 저장 위치: {path}"
 friends = "친구"
 friend_code = "친구 코드"
 friend_count = "친구 수"
@@ -53,14 +69,19 @@ graphics = "그래픽"
 quality = "품질"
 render_scale = "렌더 스케일"
 render_distance = "렌더 거리"
+render_distance_near = "가깝게"
+render_distance_medium = "보통"
+render_distance_far = "멀리"
 render_distance_chunks = "불러온 청크"
 render_distance_reach = "지형 도달 범위 (복셀)"
 dynamic_resolution = "동적 해상도"
+hdr_enabled = "HDR 출력"
 vsync = "수직 동기화"
 fps_cap = "FPS 제한"
 uncapped = "제한 없음"
 quality_standard = "표준"
 quality_high = "높음"
+screenshot_reference = "레퍼런스 스크린샷 (경로 추적)"
 audio = "오디오"
 master_volume = "마스터 볼륨"
 music_volume = "음악 볼륨"
@@ -74,8 +95,25 @@ move_forward = "앞으로 이동"
 move_backward = "뒤로 이동"
 move_left = "왼쪽 이동"
 move_right = "오른쪽 이동"
+jump = "점프"
+crouch = "앉기"
+sprint = "달리기"
 open_chat = "채팅 열기"
 toggle_script_editor = "스크립트 편집기 전환"
+toggle_build_tools = "건설 도구 전환"
+toggle_inventory = "인벤토리 전환"
+toggle_debug_overlay = "디버그 오버레이 전환"
+toggle_minimal_hud = "최소 HUD 전환"
+toggle_achievements = "업적 창 전환"
+toggle_players = "플레이어 목록 전환"
+primary_action = "주 동작"
+secondary_action = "보조 동작"
+pause_menu = "일시 정지 메뉴"
+reset_bindings = "기본 바인딩 초기화"
+press_key_or_button = "키 또는 마우스 버튼을 누르세요..."
+mouse_button_left = "마우스 왼쪽"
+mouse_button_right = "마우스 오른쪽"
+mouse_button_middle = "마우스 가운데"
 gamepad = "게임패드"
 interact_target = "상호작용 / 사용"
 break_target = "대상 파괴"
@@ -92,6 +130,12 @@ crosshair_dot = "점"
 crosshair_ring = "링"
 accessibility = "접근성"
 ui_scale = "UI 크기"
+subtitle_size = "자막 크기"
+colorblind_mode = "색각 보정 모드"
+colorblind_none = "끔"
+colorblind_protanopia = "적색맹"
+colorblind_deuteranopia = "녹색맹"
+colorblind_tritanopia = "청색맹"
 press_key = "키를 누르세요..."
 english = "English"
 japanese = "日本語"
@@ -111,13 +155,22 @@ east = "동"
 south = "남"
 west = "서"
 spawn = "스폰"
+waypoint_spawn = "스폰"
+waypoint_bed = "침대"
+waypoint_death = "사망 지점"
+waypoint_custom = "웨이포인트"
+planet_looking_at = "바라보는 행성: {planet}"
 debug = "디버그"
 planet = "행성"
 biome = "생물군계"
 light = "광량"
 temperature = "온도"
+pressure = "기압"
 fps = "FPS"
 entities = "엔티티"
+kelvin_unit = "K"
+sievert_unit = "Sv"
+kilopascal_unit = "kPa"
 health = "체력"
 hunger = "허기"
 oxygen = "산소"
@@ -161,6 +214,11 @@ blueprint_load = "불러오기"
 blueprint_stamp = "배치"
 blueprint_export = "내보내기"
 blueprint_import = "가져오기"
+blueprint_qr = "QR 공유"
+blueprint_qr_ready = "QR 준비됨 ({bytes} B)"
+blueprint_qr_too_large = "QR 크기 초과 ({bytes}/{max} B)"
+blueprint_author = "작성자"
+blueprint_minimum_age = "최소 기술 시대"
 machine_recipe = "제작법"
 machine_no_recipe = "제작법 없음"
 machine_status = "상태"
@@ -208,6 +266,9 @@ probe_container = "컨테이너"
 probe_pipe = "파이프"
 probe_pump = "펌프"
 probe_hopper = "호퍼"
+signal_overlay = "신호 그리드"
+power_overlay = "전력망"
+logistics_overlay = "물류 흐름"
 next_hint = "힌트"
 players = "플레이어"
 player_badge_you = "나"
@@ -216,6 +277,8 @@ chat_hint = "T 키로 채팅"
 chat_action_whisper = "귓속말"
 chat_action_mute = "음소거"
 chat_action_unmute = "음소거 해제"
+muted_player = "{player} 음소거됨"
+unmuted_player = "{player} 음소거 해제됨"
 achievements = "업적"
 
 [hints]
@@ -258,13 +321,260 @@ blueprint_imported = "청사진 가져오기 완료"
 blueprint_import_failed = "청사진 가져오기 실패"
 blueprint_stamped = "활성 청사진 배치 완료"
 blueprint_stamp_failed = "청사진 배치에는 유효한 대상과 재료가 필요합니다"
+reference_screenshot_saved = "레퍼런스 스크린샷 저장됨: {path}"
+reference_screenshot_failed = "레퍼런스 스크린샷 저장 실패: {error}"
 
 [pause_menu]
 title = "일시 정지"
 resume = "계속하기"
+settings = "설정"
+reference_screenshot = "레퍼런스 스크린샷"
 achievements = "업적"
 players = "플레이어"
 build_tools = "건설 도구"
 host_game = "로컬 게임 호스트"
 return_to_menu = "메인 메뉴로 돌아가기"
 exit_game = "게임 종료"
+
+[material]
+vacuum = "진공"
+air = "공기"
+stone = "돌"
+dirt = "흙"
+iron = "철"
+water = "물"
+wood = "목재"
+furnace = "용광로"
+pump = "펌프"
+iron_ore = "철광석"
+service_robot = "서비스 로봇"
+processor_block = "프로세서 블록"
+oxygen = "산소"
+carbon_dioxide = "이산화탄소"
+hydrogen = "수소"
+ash = "재"
+ice = "얼음"
+snow = "눈"
+lava = "용암"
+grass = "잔디"
+sand = "모래"
+gravel = "자갈"
+clay = "점토"
+farmland = "경작지"
+leaves = "나뭇잎"
+glass = "유리"
+coal = "석탄"
+copper_ore = "구리광석"
+copper = "구리"
+steel = "강철"
+oil = "원유"
+acid = "산성 액체"
+flesh = "살점"
+bone = "뼈"
+chitin = "키틴"
+scale = "비늘"
+bioluminescent_fungi = "생물발광 균류"
+solar_plasma = "태양 플라스마"
+
+[item]
+empty = "비어 있음"
+stone_block = "돌 블록"
+dirt_block = "흙 블록"
+iron_block = "철 블록"
+water_block = "물 셀"
+wood_block = "목재 블록"
+furnace_block = "용광로"
+pump_block = "펌프"
+iron_ore_block = "철광석"
+service_robot_unit = "서비스 로봇"
+processor_block = "프로세서 블록"
+stone_logic_chip = "석재 논리 칩"
+silicon_control_chip = "실리콘 제어 칩"
+signal_probe = "신호 프로브"
+cryo_compute_chip = "극저온 연산 칩"
+radiation_hardened_ai_chip = "내방사선 AI 칩"
+stone_pickaxe = "돌 곡괭이"
+iron_pickaxe = "철 곡괭이"
+backpack_mk1 = "백팩 Mk.I"
+berry_ration = "베리 전투식량"
+coal_chunk = "석탄 덩어리"
+furnace_core = "용광로 코어"
+steam_engine_parts = "증기 기관 부품"
+
+[biome]
+desert = "사막"
+savanna = "사바나"
+tropical_forest = "열대우림"
+grassland = "초원"
+temperate_forest = "온대림"
+swamp = "늪지"
+tundra = "툰드라"
+boreal_forest = "아한대림"
+snow_forest = "설원 숲"
+ice_desert = "얼음 사막"
+taiga = "타이가"
+glacier = "빙하"
+
+[planet]
+start = "테라"
+desert = "아리디아"
+frozen = "글라시우스"
+volcanic = "파이로스"
+radiation = "아이소토프"
+gas_giant = "제피루스"
+asteroid_belt = "베스타 소행성대"
+
+[creature]
+wolf = "늑대"
+boar = "멧돼지"
+sand_worm = "모래벌레"
+ice_bear = "얼음곰"
+
+[machine]
+furnace = "용광로"
+pump = "펌프"
+processor = "프로세서"
+
+[recipe]
+iron_ingot = "철 주괴"
+steam_water = "증기수"
+
+[crop]
+wheat = "밀"
+
+[achievement.lumberjack]
+name = "벌목꾼"
+description = "첫 번째 목재 블록을 획득하세요."
+
+[achievement.stonemason]
+name = "석공"
+description = "돌 도구를 제작하세요."
+
+[achievement.home_sweet_home]
+name = "즐거운 나의 집"
+description = "밀폐된 공기 부피가 27복셀 이상인 피난처를 지으세요."
+
+[achievement.fire_starter]
+name = "불씨"
+description = "첫 번째 모닥불을 피우세요."
+
+[achievement.alchemist]
+name = "연금술사"
+description = "용광로에서 첫 번째 금속 주괴를 제련하세요."
+
+[achievement.iron_age]
+name = "철기 시대"
+description = "철 도구를 제작하세요."
+
+[achievement.master_builder]
+name = "건축의 달인"
+description = "1000복셀이 넘는 구조물을 건설하세요."
+
+[achievement.industrial_revolution]
+name = "산업 혁명"
+description = "첫 번째 증기 기관을 건설하세요."
+
+[achievement.automation_pioneer]
+name = "자동화 개척자"
+description = "첫 번째 자동화 생산 라인을 완성하세요."
+
+[achievement.pipe_master]
+name = "파이프 달인"
+description = "10개 이상의 파이프를 연결하세요."
+
+[achievement.hello_world]
+name = "Hello World"
+description = "첫 번째 Python 자동화 스크립트를 실행하세요."
+
+[achievement.robot_engineer]
+name = "로봇 공학자"
+description = "스크립트로 로봇을 100복셀 이동시키세요."
+
+[achievement.assembly_line_king]
+name = "조립 라인의 왕"
+description = "자동화 공장에서 아이템 1000개를 생산하세요."
+
+[achievement.programmer]
+name = "프로그래머"
+description = "100줄 이상의 스크립트를 작성하세요."
+
+[achievement.liftoff]
+name = "이륙!"
+description = "처음으로 시작 행성의 대기권을 벗어나세요."
+
+[achievement.one_small_step]
+name = "작은 한 걸음"
+description = "두 번째 행성에 착륙하세요."
+
+[achievement.interstellar_traveler]
+name = "성간 여행자"
+description = "다섯 개의 서로 다른 행성을 방문하세요."
+
+[achievement.station_commander]
+name = "정거장 사령관"
+description = "궤도 정거장을 건설하세요."
+
+[achievement.spelunker]
+name = "동굴 탐험가"
+description = "지하 동굴을 발견하세요."
+
+[achievement.archaeologist]
+name = "고고학자"
+description = "유적을 발견하고 블루프린트를 획득하세요."
+
+[achievement.deep_diver]
+name = "심해 다이버"
+description = "바다 바닥에 도달하세요."
+
+[achievement.void_traveler]
+name = "공허의 여행자"
+description = "우주에서 10000복셀을 비행하세요."
+
+[achievement.hunger_games]
+name = "헝거 게임"
+description = "허기가 0이 된 후에도 살아남으세요."
+
+[achievement.ice_and_fire]
+name = "얼음과 불"
+description = "얼어붙은 행성과 화산 행성 모두에서 생존하세요."
+
+[achievement.brink_of_suffocation]
+name = "질식 직전"
+description = "산소가 고갈된 후 1초 이내에 산소를 보충하세요."
+
+[achievement.immortal]
+name = "불멸자"
+description = "누적 1000 HP를 회복하세요."
+
+[achievement.encounter]
+name = "조우"
+description = "처음으로 다른 플레이어를 만나세요."
+
+[achievement.trader]
+name = "상인"
+description = "첫 번째 거래를 완료하세요."
+
+[achievement.in_the_same_boat]
+name = "같은 배"
+description = "다른 플레이어와 같은 함선에 탑승하세요."
+
+[achievement.city_founder]
+name = "도시 건설자"
+description = "길드원을 10명 초과로 늘리세요."
+
+[server]
+auth_rejected_banned = "연결 거부됨: 이 서버에서 차단된 신원입니다."
+auth_rejected_whitelist = "연결 거부됨: 서버 화이트리스트에 등록되지 않은 신원입니다."
+auth_rejected_invite_required = "연결 거부됨: 이 서버는 유효한 초대 코드가 필요합니다."
+auth_rejected_invite_invalid = "연결 거부됨: 초대 코드가 잘못되었거나 만료되었습니다."
+auth_rejected_server_full = "연결 거부됨: 서버가 가득 찼습니다 ({current}/{max})."
+auth_rejected_signature = "연결 거부됨: 신원 서명 검증에 실패했습니다."
+auth_rejected_protocol = "연결 거부됨: 프로토콜 버전이 일치하지 않습니다 (서버 {server}, 클라이언트 {client})."
+player_joined = "{player} 님이 서버에 참가했습니다"
+player_left = "{player} 님이 서버에서 나갔습니다"
+player_kicked = "{player} 님을 추방했습니다"
+player_banned = "{player} ({code}) 님을 차단했습니다"
+player_teleported = "{player} 님을 ({x}, {y}, {z}) 위치로 순간이동했습니다"
+player_given = "{player} 님에게 {item} x{count} 을(를) 지급했습니다"
+backup_complete = "월드 백업이 완료되었습니다"
+invite_created = "초대 코드: {code}"

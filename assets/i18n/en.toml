@@ -20,6 +20,8 @@ game_mode = "Game Mode"
 player_name = "Player Name"
 host_port = "Host Port"
 server_address = "Server Address"
+invitation_code = "Invitation Code"
+invitation_code_hint = "Optional (invite-only servers)"
 start_host = "Start Host"
 connect_server = "Connect"
 network_error = "Network Error"
@@ -44,6 +46,20 @@ title = "Settings"
 language = "Language"
 identity = "Identity"
 identity_code = "Identity Code"
+export_mnemonic = "Export Mnemonic Seed"
+import_mnemonic = "Import Mnemonic Seed"
+export_keyfile = "Export Key File"
+import_keyfile = "Import Key File"
+mnemonic_phrase = "24-Word Recovery Phrase (write down once; not stored on disk)"
+mnemonic_warning = "Keep this 24-word phrase secret. Anyone with it controls your identity."
+mnemonic_input = "24-Word Mnemonic"
+mnemonic_exported = "Mnemonic generated. Save it securely offline."
+mnemonic_imported = "Identity restored from mnemonic"
+mnemonic_invalid = "Invalid 24-word BIP-39 mnemonic"
+keyfile_exported = "Exported key file"
+keyfile_imported = "Imported key file (previous key backed up)"
+keyfile_invalid = "Invalid identity key file"
+backup_created = "Backup saved at {path}"
 friends = "Friends"
 friend_code = "Friend Code"
 friend_count = "Friend Count"
@@ -53,14 +69,19 @@ graphics = "Graphics"
 quality = "Quality"
 render_scale = "Render Scale"
 render_distance = "Render Distance"
+render_distance_near = "Near"
+render_distance_medium = "Medium"
+render_distance_far = "Far"
 render_distance_chunks = "Chunks Loaded"
 render_distance_reach = "Terrain Reach (voxels)"
 dynamic_resolution = "Dynamic Resolution"
+hdr_enabled = "HDR Output"
 vsync = "VSync"
 fps_cap = "FPS Cap"
 uncapped = "Uncapped"
 quality_standard = "Standard"
 quality_high = "High"
+screenshot_reference = "Reference Screenshot (Path-Traced)"
 audio = "Audio"
 master_volume = "Master Volume"
 music_volume = "Music Volume"
@@ -74,8 +95,25 @@ move_forward = "Move Forward"
 move_backward = "Move Backward"
 move_left = "Move Left"
 move_right = "Move Right"
+jump = "Jump"
+crouch = "Crouch"
+sprint = "Sprint"
 open_chat = "Open Chat"
 toggle_script_editor = "Toggle Script Editor"
+toggle_build_tools = "Toggle Build Tools"
+toggle_inventory = "Toggle Inventory"
+toggle_debug_overlay = "Toggle Debug Overlay"
+toggle_minimal_hud = "Toggle Minimal HUD"
+toggle_achievements = "Toggle Achievements"
+toggle_players = "Toggle Player List"
+primary_action = "Primary Action"
+secondary_action = "Secondary Action"
+pause_menu = "Pause Menu"
+reset_bindings = "Reset Default Bindings"
+press_key_or_button = "Press a key or mouse button..."
+mouse_button_left = "Mouse Left"
+mouse_button_right = "Mouse Right"
+mouse_button_middle = "Mouse Middle"
 gamepad = "Gamepad"
 interact_target = "Interact / Use"
 break_target = "Break Target"
@@ -92,6 +130,12 @@ crosshair_dot = "Dot"
 crosshair_ring = "Ring"
 accessibility = "Accessibility"
 ui_scale = "UI Scale"
+subtitle_size = "Subtitle Size"
+colorblind_mode = "Colorblind Mode"
+colorblind_none = "Off"
+colorblind_protanopia = "Protanopia"
+colorblind_deuteranopia = "Deuteranopia"
+colorblind_tritanopia = "Tritanopia"
 press_key = "Press a key..."
 english = "English"
 japanese = "日本語"
@@ -111,13 +155,22 @@ east = "E"
 south = "S"
 west = "W"
 spawn = "Spawn"
+waypoint_spawn = "Spawn"
+waypoint_bed = "Bed"
+waypoint_death = "Death"
+waypoint_custom = "Waypoint"
+planet_looking_at = "Looking at {planet}"
 debug = "Debug"
 planet = "Planet"
 biome = "Biome"
 light = "Light"
 temperature = "Temperature"
+pressure = "Pressure"
 fps = "FPS"
 entities = "Entities"
+kelvin_unit = "K"
+sievert_unit = "Sv"
+kilopascal_unit = "kPa"
 health = "Health"
 hunger = "Hunger"
 oxygen = "Oxygen"
@@ -161,6 +214,11 @@ blueprint_load = "Load"
 blueprint_stamp = "Stamp"
 blueprint_export = "Export"
 blueprint_import = "Import"
+blueprint_qr = "Share QR"
+blueprint_qr_ready = "QR Ready ({bytes} B)"
+blueprint_qr_too_large = "Too large for QR ({bytes}/{max} B)"
+blueprint_author = "Author"
+blueprint_minimum_age = "Minimum Age"
 machine_recipe = "Recipe"
 machine_no_recipe = "No Recipe"
 machine_status = "Status"
@@ -208,6 +266,9 @@ probe_container = "Container"
 probe_pipe = "Pipe"
 probe_pump = "Pump"
 probe_hopper = "Hopper"
+signal_overlay = "Signal Grid"
+power_overlay = "Power Network"
+logistics_overlay = "Logistics Flow"
 next_hint = "Hint"
 players = "Players"
 player_badge_you = "You"
@@ -216,6 +277,8 @@ chat_hint = "Press T to chat"
 chat_action_whisper = "Whisper"
 chat_action_mute = "Mute"
 chat_action_unmute = "Unmute"
+muted_player = "Muted {player}"
+unmuted_player = "Unmuted {player}"
 achievements = "Achievements"
 
 [hints]
@@ -258,13 +321,260 @@ blueprint_imported = "Imported blueprint from"
 blueprint_import_failed = "Failed to import blueprint"
 blueprint_stamped = "Stamped active blueprint"
 blueprint_stamp_failed = "Blueprint stamp requires a valid target and materials"
+reference_screenshot_saved = "Saved reference screenshot to {path}"
+reference_screenshot_failed = "Failed to capture reference screenshot: {error}"
 
 [pause_menu]
 title = "Paused"
 resume = "Resume"
+settings = "Settings"
+reference_screenshot = "Reference Screenshot"
 achievements = "Achievements"
 players = "Players"
 build_tools = "Build Tools"
 host_game = "Host Local Game"
 return_to_menu = "Return to Main Menu"
 exit_game = "Exit Game"
+
+[material]
+vacuum = "Vacuum"
+air = "Air"
+stone = "Stone"
+dirt = "Dirt"
+iron = "Iron"
+water = "Water"
+wood = "Wood"
+furnace = "Furnace"
+pump = "Pump"
+iron_ore = "Iron Ore"
+service_robot = "Service Robot"
+processor_block = "Processor Block"
+oxygen = "Oxygen"
+carbon_dioxide = "Carbon Dioxide"
+hydrogen = "Hydrogen"
+ash = "Ash"
+ice = "Ice"
+snow = "Snow"
+lava = "Lava"
+grass = "Grass"
+sand = "Sand"
+gravel = "Gravel"
+clay = "Clay"
+farmland = "Farmland"
+leaves = "Leaves"
+glass = "Glass"
+coal = "Coal"
+copper_ore = "Copper Ore"
+copper = "Copper"
+steel = "Steel"
+oil = "Oil"
+acid = "Acid"
+flesh = "Flesh"
+bone = "Bone"
+chitin = "Chitin"
+scale = "Scale"
+bioluminescent_fungi = "Bioluminescent Fungi"
+solar_plasma = "Solar Plasma"
+
+[item]
+empty = "Empty"
+stone_block = "Stone Block"
+dirt_block = "Dirt Block"
+iron_block = "Iron Block"
+water_block = "Water Cell"
+wood_block = "Wood Block"
+furnace_block = "Furnace"
+pump_block = "Pump"
+iron_ore_block = "Iron Ore"
+service_robot_unit = "Service Robot"
+processor_block = "Processor Block"
+stone_logic_chip = "Stone Logic Chip"
+silicon_control_chip = "Silicon Control Chip"
+signal_probe = "Signal Probe"
+cryo_compute_chip = "Cryo Compute Chip"
+radiation_hardened_ai_chip = "Radiation-Hardened AI Chip"
+stone_pickaxe = "Stone Pickaxe"
+iron_pickaxe = "Iron Pickaxe"
+backpack_mk1 = "Backpack Mk.I"
+berry_ration = "Berry Ration"
+coal_chunk = "Coal Chunk"
+furnace_core = "Furnace Core"
+steam_engine_parts = "Steam Engine Parts"
+
+[biome]
+desert = "Desert"
+savanna = "Savanna"
+tropical_forest = "Tropical Forest"
+grassland = "Grassland"
+temperate_forest = "Temperate Forest"
+swamp = "Swamp"
+tundra = "Tundra"
+boreal_forest = "Boreal Forest"
+snow_forest = "Snow Forest"
+ice_desert = "Ice Desert"
+taiga = "Taiga"
+glacier = "Glacier"
+
+[planet]
+start = "Terra"
+desert = "Aridia"
+frozen = "Glacius"
+volcanic = "Pyros"
+radiation = "Isotope"
+gas_giant = "Zephyrus"
+asteroid_belt = "Vesta Belt"
+
+[creature]
+wolf = "Wolf"
+boar = "Boar"
+sand_worm = "Sand Worm"
+ice_bear = "Ice Bear"
+
+[machine]
+furnace = "Furnace"
+pump = "Pump"
+processor = "Processor"
+
+[recipe]
+iron_ingot = "Iron Ingot"
+steam_water = "Steam Water"
+
+[crop]
+wheat = "Wheat"
+
+[achievement.lumberjack]
+name = "Lumberjack"
+description = "Obtain the first wood block."
+
+[achievement.stonemason]
+name = "Stonemason"
+description = "Craft stone tools."
+
+[achievement.home_sweet_home]
+name = "Home Sweet Home"
+description = "Build shelter with an enclosed air volume of at least 27 voxels."
+
+[achievement.fire_starter]
+name = "Fire Starter"
+description = "Light the first campfire."
+
+[achievement.alchemist]
+name = "Alchemist"
+description = "Smelt the first metal ingot in a furnace."
+
+[achievement.iron_age]
+name = "Iron Age"
+description = "Craft iron tools."
+
+[achievement.master_builder]
+name = "Master Builder"
+description = "Build a structure with more than 1000 voxels."
+
+[achievement.industrial_revolution]
+name = "Industrial Revolution"
+description = "Build the first steam engine."
+
+[achievement.automation_pioneer]
+name = "Automation Pioneer"
+description = "Complete the first automated production line."
+
+[achievement.pipe_master]
+name = "Pipe Master"
+description = "Connect 10 or more pipes."
+
+[achievement.hello_world]
+name = "Hello World"
+description = "Run the first Python-facing automation script."
+
+[achievement.robot_engineer]
+name = "Robot Engineer"
+description = "Script-control a robot to move 100 voxels."
+
+[achievement.assembly_line_king]
+name = "Assembly Line King"
+description = "Produce 1000 items from an automated factory."
+
+[achievement.programmer]
+name = "Programmer"
+description = "Write more than 100 lines of script."
+
+[achievement.liftoff]
+name = "Liftoff!"
+description = "Leave the starter planet atmosphere for the first time."
+
+[achievement.one_small_step]
+name = "One Small Step"
+description = "Land on a second planet."
+
+[achievement.interstellar_traveler]
+name = "Interstellar Traveler"
+description = "Visit five different planets."
+
+[achievement.station_commander]
+name = "Station Commander"
+description = "Build an orbital station."
+
+[achievement.spelunker]
+name = "Spelunker"
+description = "Discover an underground cave."
+
+[achievement.archaeologist]
+name = "Archaeologist"
+description = "Discover ruins and obtain a blueprint."
+
+[achievement.deep_diver]
+name = "Deep Diver"
+description = "Reach the ocean floor."
+
+[achievement.void_traveler]
+name = "Void Traveler"
+description = "Fly 10000 voxels in space."
+
+[achievement.hunger_games]
+name = "Hunger Games"
+description = "Survive after hunger reaches zero."
+
+[achievement.ice_and_fire]
+name = "Ice and Fire"
+description = "Survive on both frozen and volcanic planets."
+
+[achievement.brink_of_suffocation]
+name = "Brink of Suffocation"
+description = "Replenish oxygen within one second of depletion."
+
+[achievement.immortal]
+name = "Immortal"
+description = "Recover 1000 cumulative HP."
+
+[achievement.encounter]
+name = "Encounter"
+description = "Meet another player for the first time."
+
+[achievement.trader]
+name = "Trader"
+description = "Complete the first trade."
+
+[achievement.in_the_same_boat]
+name = "In The Same Boat"
+description = "Ride the same ship with another player."
+
+[achievement.city_founder]
+name = "City Founder"
+description = "Grow guild membership beyond 10 players."
+
+[server]
+auth_rejected_banned = "Connection rejected: your identity is banned from this server."
+auth_rejected_whitelist = "Connection rejected: your identity is not on the server whitelist."
+auth_rejected_invite_required = "Connection rejected: this server requires a valid invitation code."
+auth_rejected_invite_invalid = "Connection rejected: invitation code is invalid or expired."
+auth_rejected_server_full = "Connection rejected: server is full ({current}/{max})."
+auth_rejected_signature = "Connection rejected: identity signature verification failed."
+auth_rejected_protocol = "Connection rejected: protocol version mismatch (server {server}, client {client})."
+player_joined = "{player} joined the server"
+player_left = "{player} left the server"
+player_kicked = "Kicked {player}"
+player_banned = "Banned {player} ({code})"
+player_teleported = "Teleported {player} to ({x}, {y}, {z})"
+player_given = "Gave {count}x {item} to {player}"
+backup_complete = "World backup complete"
+invite_created = "Invitation code: {code}"

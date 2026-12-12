@@ -9,8 +9,10 @@ thiserror.workspace = true
 glam.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
+enum-map = { version = "3.1", default-features = false, features = ["derive"] }
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
 
 [dev-dependencies]
+blake3.workspace = true
 proptest.workspace = true

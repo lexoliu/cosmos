@@ -1,85 +1,35 @@
 pub mod active;
 pub mod burning;
 pub mod chemistry;
+pub(crate) mod compat;
 pub mod fluid;
 pub mod granular;
+pub mod phase;
 pub mod thermal;
 pub mod weather;
 
-pub use active::{ActiveChunks, SimKind};
+pub use active::{
+    ActiveChunks, CHECKERBOARD_COLORS, DEFAULT_IDLE_SLEEP_TICKS, SimKind, checkerboard_color,
+    checkerboard_groups_from_slice, chunk_morton_code, dispatch_checkerboard_par,
+    sort_chunks_morton,
+};
 pub use burning::{BurningStepConfig, BurningStepStats, step_burning};
 pub use chemistry::{ChemistryStepStats, step_chemistry};
 pub use fluid::{FluidStepConfig, FluidStepStats, step_fluid};
 pub use granular::{GranularStepStats, step_granular};
-pub use thermal::{ThermalStepConfig, ThermalStepStats, step_thermal};
+pub use phase::{
+    ClausiusClapeyronTable, MOLAR_GAS_CONSTANT, PhaseChangeStats, exact_clausius_clapeyron_k,
+    melt_solid_with_overflow, step_phase_change, step_phase_change_with_state,
+};
+pub use thermal::{
+    ChunkThermalCache, DEFAULT_AMBIENT_TEMPERATURE_K, GRAVITATIONAL_CONSTANT, GravityField,
+    MICROGRAVITY_THRESHOLD_M_S2, STEFAN_BOLTZMANN_SIGMA, ThermalProps, ThermalState,
+    ThermalStepConfig, ThermalStepStats, VoxelPhase, chunk_radial_gravity, effective_voxel_phase,
+    gas_band_absorptivity, harmonic_mean_conductivity, rayleigh_swap_probability, step_thermal,
+    step_thermal_with_state, thermal_diffusivity_m2_s, thermal_props_for_voxel, total_mass_kg,
+    total_thermal_and_latent_energy_j, voxel_exact_temperature_k, voxel_mass_kg,
+};
 pub use weather::{WeatherState, WeatherStepConfig, step_weather};
-
-use cosmos_core::coord::{ChunkCoord, LocalPos};
-use cosmos_core::material::{MaterialRegistry, Phase};
-use cosmos_voxel::VoxelWorld;
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct PhaseChangeStats {
-    pub changed_voxels: usize,
-}
-
-pub fn step_phase_change(
-    world: &mut VoxelWorld,
-    active: &[ChunkCoord],
-    materials: &MaterialRegistry,
-) -> PhaseChangeStats {
-    let mut changed_voxels = 0usize;
-    for &coord in active {
-        let Some(chunk) = world.get_chunk(coord) else {
-            continue;
-        };
-        let mut updates = Vec::new();
-        for index in 0..cosmos_core::coord::CHUNK_VOLUME {
-            let local = LocalPos::from_index(index);
-            let voxel = chunk.get(local);
-            if voxel.material == 0 {
-                continue;
-            }
-            let props = &materials[voxel.material];
-            let next = match props.phase_at_293k {
-                Phase::Solid => {
-                    if f32::from(voxel.temperature) > props.melting_point {
-                        Some(((voxel.material as u8).max(1), u8::MAX))
-                    } else {
-                        None
-                    }
-                }
-                Phase::Liquid => {
-                    if f32::from(voxel.temperature) > props.boiling_point {
-                        Some(((voxel.material as u8).max(1), u8::MAX / 4))
-                    } else if f32::from(voxel.temperature) < props.melting_point {
-                        Some((0, 0))
-                    } else {
-                        None
-                    }
-                }
-                Phase::Gas => {
-                    if f32::from(voxel.temperature) < props.boiling_point {
-                        Some(((voxel.material as u8).max(1), u8::MAX / 2))
-                    } else {
-                        None
-                    }
-                }
-            };
-            if let Some((fluid_type, fluid_level)) = next {
-                updates.push((coord.to_world_pos(local), fluid_type, fluid_level));
-            }
-        }
-        for (world_pos, fluid_type, fluid_level) in updates {
-            let mut voxel = world.get_voxel(world_pos);
-            voxel.fluid_type = fluid_type;
-            voxel.fluid_level = fluid_level;
-            let _ = world.set_voxel(world_pos, voxel);
-            changed_voxels += 1;
-        }
-    }
-    PhaseChangeStats { changed_voxels }
-}
 
 #[cfg(test)]
 mod tests {

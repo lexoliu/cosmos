@@ -7,12 +7,12 @@ The simulation crate (`cosmos-simulate`) is structured around explicit subsystem
 Determinism is an iron law (spec 10). Every probabilistic decision in this crate uses a seeded RNG derived from a stable key, never a global thread-local generator:
 
 ```
-fn chunk_rng(coord: ChunkCoord, tick: u64, salt: &'static str) -> Pcg64 {
-    Pcg64::seeded_from(planet.seed, coord, tick, hash(salt))
+fn chunk_rng(world_seed: u64, coord: ChunkCoord, tick: u64, salt: SimSalt) -> Pcg64 {
+    Pcg64::seeded_from(world_seed, coord, tick, salt.as_u64())
 }
 ```
 
-Salt strings are fixed at compile time and live in a single `core::sim::salts` module — `"convection"`, `"granular_slide"`, `"combustion_spread"`, etc. Two replays of the same input from the same world snapshot must produce bitwise-identical world hashes at every checkpoint tick. Any subsystem that needs randomness without a stable key is rejected at design review.
+`SimSalt` variants are fixed at compile time in `cosmos_core::sim` (`Convection`, `GranularSlide`, `CombustionSpread`, `CaveDecor`, `TreePlacement`, `LSystem`, `CreatureSpawn`, `CreatureVariation`, etc.). Passing `world_seed` explicitly works identically on planetary surfaces and in deep space outside any planet's SOI. Two replays of the same input from the same world snapshot must produce identical `blake3` world hashes at every checkpoint tick across any thread count.
 
 ## Active chunk tracking
 
@@ -57,19 +57,25 @@ The inner conduction loop needs `thermal_conductivity`, `specific_heat`, `densit
 
 ### Conduction (Fourier law)
 
-For each voxel pair across a face of area 1 m²:
+For each 6-connected voxel pair across an interface of area `1 m²` and centre spacing `L = 1 m`:
 
 ```
-q  = k_eff · (T_neighbour - T_self)         // heat flux density, W/m²
-ΔT = q · dt / (ρ · c_p · L)                  // L = 1 m voxel edge
+q     = k_eff · (T_neighbour - T_self) / L          // heat flux density, W/m²
+ΔT    = q · dt_sub / (ρ · c_p · L)                  // K
 k_eff = 2 · k_self · k_neighbour / (k_self + k_neighbour)   // harmonic mean across the interface
 ```
 
-Stability: `dt` is clamped per material so the discrete update never overshoots equilibrium (`dt ≤ 0.5 · ρ · c_p · L² / k_max`). The thermal pass therefore subdivides the 50 ms tick into substeps when high-conductivity materials demand it.
+Stability: on a **3D 6-neighbour** Cartesian grid, explicit FTCS stability requires `dt_sub ≤ (1/6) · ρ · c_p · L² / k_max` (the 1D `0.5` bound diverges by 3× in 3D). The thermal pass computes the minimum stable timestep across active materials in the chunk (clamped with a 0.9 safety factor, `dt_sub ≤ 0.15 · min(ρ · c_p) · L² / k_max`) and subdivides the 50 ms tick into `ceil(0.05 / dt_sub)` substeps whenever high-conductivity metals demand it, accumulating sub-kelvin fractional energy before writing fixed-point `temperature` so small gradients neither stall nor drift in total energy.
 
-### Convection (fluid voxels)
+### Convection (radial buoyancy in fluids)
 
-A vertically adjacent fluid pair, same fluid type, lower voxel hotter than the upper by more than a temperature-threshold equivalent to the buoyancy crossing point: swap with probability proportional to `ΔT / (ρ · g · L / c_p)`. Probability is sampled with `chunk_rng(coord, tick, "convection")` so the result is reproducible.
+Along the chunk's dominant radial gravity axis `g_dir: Direction` (derived from `planet.center - chunk_center`; skipped in microgravity where `g_local < 0.05 m/s²`), a pair of fluid voxels sharing the same `fluid_type` where the lower-potential cell (closer to `planet.center`) is hotter than the higher-potential cell by `ΔT > ΔT_crit` swaps with dimensionless buoyancy probability:
+
+```
+p_swap = clamp((ΔT / T_mean) · sqrt(g_local · L) · dt / (L + ν_kinematic / sqrt(g_local · L)), 0.0, 1.0)
+```
+
+where `ν_kinematic = viscosity / density` (`m²/s`) and `T_mean = 0.5 · (T_low + T_high)`. Sampling uses `chunk_rng(world_seed, coord, tick, SimSalt::Convection)` in deterministic checkerboard order.
 
 ### Radiation (Stefan-Boltzmann)
 
@@ -84,33 +90,36 @@ This ensures lava and furnaces dissipate heat correctly even without conduction 
 
 ## Phase change
 
-Executed after the thermal pass:
+Executed after the thermal pass, exchanging mass and enthalpy cleanly between structural solids (`material`) and mobile fluids/gases (`fluid_type`, `fluid_level`):
 
-- `T > boiling_point(P_local)` → liquid → gas, consuming `latent_heat_vaporisation` (J/kg)
-- `T > melting_point` → solid → liquid, consuming `latent_heat_fusion`
-- `T < melting_point` → liquid → solid, releasing `latent_heat_fusion`
+- **Melting** (`material != 0`, `T > melting_point`): thermal energy above `melting_point` transfers into the chunk's sparse `latent_heat_j[local_pos]` accumulator (`J`), clamping `T` at `melting_point`. Once `latent_heat_j >= m_solid · latent_heat_fusion` (`m_solid = ρ_solid · 1 m³`), `material` transitions to `0` and `fluid_type` becomes the melted material ID with mass-conserving `fluid_level` (overflowing excess liquid volume into adjacent open cells if `ρ_solid > ρ_liquid`), carrying any residual enthalpy back into sensible temperature.
+- **Freezing / solidification** (`material == 0 && fluid_type != 0`, `Phase == Liquid`, `T < melting_point`): thermal deficit accumulates negatively in `latent_heat_j[local_pos]`, releasing latent heat at `melting_point`; once enough mass solidifies (`|latent_heat_j| >= m_fluid · latent_heat_fusion`), `fluid_type`/`fluid_level` clear to `0` and `material` becomes the solid `MaterialId`.
+- **Boiling & condensation** (`T > boiling_point(P_local)` or gas cooling below `boiling_point(P_local)`): exchanges mass between liquid `fluid_level` and gas `fluid_level` / `pressure`, consuming or releasing `m · latent_heat_vaporisation`.
 
-Boiling point is pressure-dependent via Clausius-Clapeyron:
+Boiling point is pressure-dependent via molar Clausius-Clapeyron (`ΔH_vap_mol = latent_heat_vaporisation · molar_mass`, in `J/mol`, matching `R = 8.314 462 6 J/(mol·K)`):
 
 ```
-ln(P / P0) = -ΔH_vap / R · (1/T_boil - 1/T_boil_ref)
+ln(P / P0) = -(latent_heat_vaporisation · molar_mass / R) · (1 / T_boil - 1 / T_boil_ref)
 ```
 
-The Clausius-Clapeyron integral is precomputed per material into a small lookup table sampled at runtime. Phase change modifies `fluid_type` and `fluid_level` but does not change `MaterialId` — solid material identity is preserved through transitions. Energy is conserved across transitions to within 1e-6 (verified by spec 10's conservation tests).
+The Clausius-Clapeyron curve is precomputed per material into a compact lookup table at startup. Tracking sub-transition enthalpy in `latent_heat_j` avoids `0.0625 K` fixed-point quantization loss, conserving both mass and total thermal + latent energy to within `1e-6`.
 
 ## Unified fluid system
 
-A single fluid simulation handles water, lava, acid, oil, and any future fluid type:
+A single radial fluid solver handles water, lava, acid, oil, and gases across spherical planets and microgravity:
 
 ```
-transfer_rate = (1.0 / viscosity).min(1.0)
+ν_kinematic   = viscosity / density                                     // m²/s
+transfer_rate = clamp(C_flow · sqrt(max(g_local, 0.1) · L) · dt / (1.0 + ν_kinematic / ν_ref), 0.0, 1.0)
 ```
 
-Priority order: downward flow (gravity) → horizontal equalisation → density sorting (lighter fluids float).
+where `ν_ref = 1.0e-4 m²/s` and `C_flow = 0.5` are dimensionless/kinematic scaling constants — low-viscosity water (`ν ≈ 1e-6 m²/s`) flows briskly while viscous lava (`ν ≈ 1e-1 m²/s`) creeps orders of magnitude slower, and `viscosity == 0.0` never divides by zero.
 
-**Pressure equalisation sub-step**: after level-based flow, BFS flood-fill connects same-type same-height fluid bodies → computes average level → redistributes. This eliminates "staircase water surface" artefacts. Runs every 4 ticks to amortise cost.
+**Radial hydrostatic potential**: inside a planet's SOI, every voxel's gravitational head is radial: `Φ(pos) = |pos - planet.center| + (fluid_level / 255.0) · L`. Priority order: flow toward neighbours with strictly lower radial distance `|pos - planet.center|` → lateral equalisation across neighbours in the same radial shell (`||pos_n - center| - |pos - center|| <= 0.5 m`), splitting outflow evenly across all eligible lower-head neighbours so no Cartesian axis is favoured → buoyancy density sorting along `r_hat` (lighter immiscible fluids rise radially above denser fluids).
 
-**Real-gas pressure**: gas voxels (fluid_type with `phase_at_293k = Gas`) compute pressure via the ideal gas law `P = n · R · T / V` where `n` is derived from `fluid_level` and the gas's `molar_mass`. This couples thermal expansion directly to pressure — heating a sealed room raises pressure, cooling it lowers pressure, and the `pressure` voxel field is the same value the renderer reads for atmospheric scattering.
+**Equipotential surface sub-step**: every 4 ticks, BFS flood-fill connects contiguous same-type liquid cells within the same radial shell band → averages `Φ` → redistributes `fluid_level`, settling planetary oceans and lakes onto smooth spherical equipotentials without staircase artefacts.
+
+**Real-gas pressure**: gas voxels (`fluid_type` whose material is in the gas phase at `(T, P)`) fill the entire `V = 1 m³` cell volume; `fluid_level` encodes gas mass `m_gas = (fluid_level / 128.0) · ρ_ref · 1 m³`, yielding molar count `n = m_gas / molar_mass` and pressure via the ideal-gas law `P = n · R · T / V`. Heating a sealed room raises `pressure` proportionally; breaching a wall into vacuum drives mass flux down the pressure gradient until `P → 0`.
 
 **Upgrade path note**: the current cellular automata model is sufficient for large-scale fluid. A future upgrade can apply GPU Lattice Boltzmann Method (LBM) to a subset of camera-nearby "detail water" chunks for wave and splash effects. The data layout already supports a tile being marked `LbmTile` and switched to a finer-grained solver without disturbing surrounding cellular tiles.
 
@@ -122,32 +131,30 @@ Simulates sand, gravel, and other particulate materials.
 
 A bottom-to-top sweep prevents double-movement within a single tick, but it conflicts with rayon parallelisation. The granular pass therefore uses a **two-stage scheme** per tick:
 
-1. **Stage A (parallel)**: each chunk independently produces a list of proposed moves (source → destination). Moves crossing chunk boundaries are recorded with the destination chunk.
-2. **Stage B (sequential merge)**: a single thread walks the propose-buffer in spatial order, applying compatible moves and rejecting conflicts. The order is bottom-to-top, then by Morton code, so the result is identical regardless of how Stage A was scheduled.
+1. **Stage A (parallel)**: each chunk independently proposes moves (`source → destination`) toward radial inward neighbours (`-r_hat`) or diagonal radial-tangent neighbours exceeding `MaterialDef.slide_angle` (in radians).
+2. **Stage B (sequential deterministic merge)**: proposals are sorted by `(radial_shell_index_ascending, sign_biased_morton_code)` — radial inner shells first (generalising bottom-to-top traversal to spherical planets), then Morton order — applying compatible moves and rejecting destination conflicts across all granular species.
 
-Diagonal slides use `chunk_rng(coord, tick, "granular_slide")` so the same world snapshot tick replays identically.
+Diagonal slide tie-breaking uses `chunk_rng(world_seed, coord, tick, SimSalt::GranularSlide)` so replays match bitwise.
 
 ## Combustion
 
-Conditions: `T > ignition_point` and adjacent oxygen present (oxygen is tracked in the gas voxel's `fluid_type = MaterialId(O₂)` and `fluid_level`).
+Conditions: `material != 0`, `ignition_point.is_some_and(|T_ig| T >= T_ig)`, and an adjacent open voxel carrying oxygen (`fluid_type == oxygen` or breathable `air` with sufficient oxygen partial pressure `P_O2 >= P_min_combustion`).
 
-Effects: releases `combustion_enthalpy_per_voxel_j` of heat → consumes the burning material → reduces neighbour oxygen level by stoichiometric amount → produces ash (`MaterialId(ash)`) and CO₂ (`MaterialId(co₂)`) in proportions defined by the reaction registry. Heat propagates via conduction → may ignite neighbours, enabling fire spread.
+Effects: injects stoichiometric reaction enthalpy (J) into the burning voxel and adjacent gas scaled by volumetric heat capacity `ρ · c_p` → decrements neighbour oxygen mass / partial pressure and emits `CO₂` gas (`MaterialId(carbon_dioxide)`) → consumes the burning solid voxel itself once its combustion progress reaches full voxel mass, replacing `material` with granular `ash` (`MaterialId(ash)`). In vacuum (`P_O2 == 0`), flames extinguish immediately. Heat propagates via conduction and wind-biased convection to ignite neighbouring fuel.
 
-`ash` and `co₂` are first-class entries in `materials.toml` with realistic properties: ash is granular, low density, no flammability; CO₂ is a gas with its own absorption spectrum that affects atmospheric rendering inside enclosed burning rooms.
+`ash` and `carbon_dioxide` are first-class SI entries in `materials.toml`: `ash` is granular, low density, non-flammable; `carbon_dioxide` is a dense non-breathable gas with its own optical absorption spectrum.
 
 ## Chemistry
 
-Traverses all active chunks, checks adjacent voxel pairs against the reaction registry (brute-force matching — the reaction table is only tens of entries). Matching pairs apply the product transformation and inject `enthalpy_per_voxel_j` into both voxels' temperature according to their heat capacities.
+Traverses active chunks and evaluates each 6-connected interface pair **once** (owning chunk evaluates `+X, +Y, +Z` internal/active pairs plus `-X, -Y, -Z` boundary faces whose neighbour chunk is not in `ActiveChunks[SimKind::Chemistry]`) against `ReactionRegistry`. Matching pairs transform reactant materials into products and partition `enthalpy_per_voxel_j` across the two voxels according to `ΔT_i = (0.5 · enthalpy_per_voxel_j) / (ρ_i · c_p_i · 1 m³)`.
 
-## Wind and weather
+## Wind and weather (CPU-authoritative)
 
 `simulate/src/weather.rs`:
 
-- **Wind field**: per-chunk 3D wind vector (sparse `FxHashMap` — wind is macroscopic, not per-voxel).
-- **Thermally driven**: inter-chunk temperature gradients drive wind direction. `wind_delta = -gradient(T_field) · convection_constant`.
-- **Update frequency**: every 20 ticks (1 s at 20 Hz), not every tick.
-- **Planetary base wind**: `PlanetDef` defines planet-level wind patterns (trade winds, polar circulation) derived from `axial_tilt` and `rotation_period`; thermal effects add local perturbation.
-- **Precipitation**: clouds (rendered volumetrically in spec 05) carry an integrated water column. When the column exceeds saturation for a chunk and the cloud-base temperature is above freezing, the weather subsystem injects water-fluid voxels into the top cell of the column (rain). Below freezing it injects snow material. Hail forms when convective updraft exceeds a threshold. The particle system in spec 05 reads the same precipitation events to spawn rain/snow particles — there is one source of truth.
+- **Wind field**: per-chunk 3D tangent wind vector (`FxHashMap<ChunkCoord, Vec3>`, in m/s).
+- **Planetary + thermal forcing**: combines Coriolis/latitudinal circulation derived from `PlanetDef.axial_tilt_rad` and `rotation_period_seconds` with local inter-chunk thermal pressure gradients (`-gradient(T_field) · convection_gain`), updated every 20 ticks (1 s at 20 Hz).
+- **Authoritative CPU cloud water column & precipitation**: `WeatherState` maintains a deterministic CPU 2D spherical-shell moisture/cloud water-column map advected by the wind field (never read back from GPU shaders, keeping headless servers and clients bitwise-identical). When a column exceeds saturation above freezing, the weather pass injects liquid `water` into the top atmosphere cell (`rain`); below `273.15 K` it deposits `snow`; strong convective updraft injects `ice` hail. Client `clouds.wgsl` and GPU precipitation particles read snapshots of this same CPU weather field.
 - **Gameplay coupling**:
   - Particle trajectories drift with wind.
   - Water surface: wind speed modulates Gerstner wave amplitude in `water.wgsl`.
@@ -188,44 +195,54 @@ VoxelBody {
 
 ### Mass property computation
 
+For occupied solid voxels (edge `L = 1 m`) ordered deterministically by sign-biased Morton code:
+
 ```
-mass = Σ density_i · 1 m³                                // kg
-center_of_mass = Σ (pos_i · mass_i) / total_mass          // m
-inertia_tensor = Σ m_i · (|r_i|² · I₃ - r_i ⊗ r_i)         // kg·m²
+mass           = Σ (ρ_i · 1 m³)                                            // kg
+center_of_mass = Σ (pos_i · m_i) / mass                                    // m (body-local)
+I_voxel_self_i = (1 / 6) · m_i · L² · I₃                                   // intrinsic inertia of a 1 m³ cube
+I_body         = Σ (I_voxel_self_i + m_i · (|r_i|² · I₃ - r_i ⊗ r_i))      // kg·m², r_i = pos_i - center_of_mass
 ```
 
-Computed via `rayon::par_iter` over all chunks. Results are cached and recomputed only when voxels change (dirty flag).
+Including `I_voxel_self_i` ensures even a single-voxel projectile or debris block has a symmetric positive-definite invertible inertia tensor (`(1/6) m I₃`). When computed in two passes per chunk via `rayon`, each chunk's tensor about its chunk CoM `c_k` is shifted to `center_of_mass` using Steiner's parallel-axis theorem `M_k · (|d_k|² · I₃ - d_k ⊗ d_k)` (`d_k = c_k - center_of_mass`) and summed in deterministic chunk Morton order. Results are cached behind a dirty flag set on voxel edits.
 
 ### Rigid body integration
 
-60 Hz fixed timestep, semi-implicit Euler:
+60 Hz fixed timestep (`dt = 1/60 s`), semi-implicit Euler about `center_of_mass`:
 
-- Gravity: `F = -G · M_planet · m_body / r² · r̂` (G = 6.674 30 × 10⁻¹¹ N·m²/kg², iterates over all planets within SOI).
-- Linear: `v += (F/m) · dt`, `pos += v · dt`.
-- Rotational: `ω += I⁻¹ · τ · dt`, `q += 0.5 · ω_quat · q · dt`, normalise.
+- Spherical gravity: `F_grav = Σ_{planet ∈ SOI} -G · M_planet · mass / |r|² · r̂` (`G = 6.674 30 × 10⁻¹¹ N·m²/kg²`, `r = world_com - planet.center`).
+- Linear: `v += (F_total / mass) · dt`, `world_com += v · dt`.
+- Rotational (Euler equations with world-space inertia transform and gyroscopic torque):
+  ```
+  R           = mat3_from_quat(rotation)
+  I_world     = R · I_body · Rᵀ
+  I_world_inv = R · I_body⁻¹ · Rᵀ
+  ω          += I_world_inv · (τ_total - ω × (I_world · ω)) · dt
+  rotation    = normalize(rotation + 0.5 · DQuat::from_xyzw(ω.x, ω.y, ω.z, 0.0) * rotation · dt)
+  ```
 
-Multiple VoxelBody integrations are independent → `rayon::par_iter` parallelism. Collision broadphase is also parallelised; narrowphase executes sequentially per interaction pair to keep results deterministic.
+Multiple `VoxelBody` integrations run in parallel via `rayon::par_iter`. Collision broadphase (rotated world-space OBBs) runs in parallel; narrowphase executes in deterministic `(min_id, max_id)` pair order.
 
 ### Collision detection
 
-- VoxelBody vs world: surface voxels of the body are world-transformed → query against world voxels.
-- VoxelBody vs VoxelBody: AABB broadphase → voxel-level narrowphase.
-- Collision response: penetration normal + impulse separation conserving momentum and angular momentum.
+- `VoxelBody` vs world: body surface voxels (or coarse S64 occupied nodes) transform by `(world_com, rotation)` into world space and test against `VoxelWorld` S64 occupancy.
+- `VoxelBody` vs `VoxelBody`: rotated OBB broadphase → S64 hierarchical cull → voxel-level narrowphase respecting both bodies' rotations.
+- Collision response: mass- and inertia-weighted impulse at contact point `p_c` (`r_a = p_c - com_a`, `r_b = p_c - com_b`) conserving total linear momentum and total angular momentum, plus Baumgarte/split-impulse positional depenetration inversely weighted by mass.
 
 ### Structural connectivity and fracture
 
-When voxels are destroyed:
+When voxels are destroyed on a `VoxelBody`:
 
-1. `petgraph::UnionFind` checks connectivity of the remaining structure.
-2. Disconnected components → split into new `VoxelBody` instances.
-3. New bodies inherit velocity + angular velocity contribution from the parent.
-4. Large structure flood fill runs asynchronously via `tokio::spawn_blocking`.
+1. `petgraph::UnionFind` evaluates 6-face adjacency across all **occupied voxels** of the body (spanning cross-chunk faces — never mere `ChunkCoord` key adjacency).
+2. Disconnected voxel components split into new `VoxelBody` instances with recomputed mass properties.
+3. Each child body inherits linear velocity `v_child = v_parent + ω_parent × (com_child - com_parent)` and angular velocity `ω_child = ω_parent`, conserving momentum and angular momentum across the split.
+4. Multi-chunk structure flood-fill offloads via `rayon` worker tasks when voxel count exceeds an inline threshold.
 
 ### Buoyancy and fluid drag
 
 ```
-buoyancy = Σ ρ_fluid · g · V_voxel · UP                  // per submerged voxel
-drag     = -0.5 · ρ_medium · C_d · A · v · |v|            // ρ_medium pulled from local fluid_type / pressure
+F_buoyancy = Σ ρ_fluid · (fluid_level / 255.0) · g_local · 1 m³ · r_hat   // radial outward per submerged voxel
+F_drag     = -0.5 · ρ_medium · C_d · A_projected · v_rel · |v_rel|        // ρ_medium from local liquid or ideal gas
 ```
 
 ### Orbital mechanics
@@ -251,40 +268,14 @@ KeplerOrbit {
 
 **Hohmann transfer helper**: given current and target orbits, computes two-impulse burns. Exposed to scripting through the orbit capability (see spec 08).
 
-## Actor model
+## Chunk scheduling (in `cosmos-engine` / `cosmos-simulate`)
 
-Chunk actors remain part of the architecture, but the active interpretation is local rather than distributed.
+Chunk-level task scheduling is strictly local to the authoritative engine — never placed in `cosmos-net`:
 
-### ChunkActor
-
-```
-ChunkActor {
-    coord: ChunkCoord,
-    data: ChunkData,
-    active_systems: SimKindMask,    // bitmask over SimKind variants
-    mailbox: flume channel,         // explicitly process-local, not networked
-}
-```
-
-### Message system
-
-```
-ChunkMessage {
-    FluidFlow,
-    HeatTransfer,
-    QueryVoxel(oneshot),
-}
-```
-
-Messages are process-internal scheduling signals only. High-frequency neighbour reads use shared-memory direct access; messages are for scheduling, invalidation, async queries, and low-frequency control flow.
-
-### Local scheduler
-
-- `petgraph` DAG topological sort + rayon parallel dispatch of dependency-free tasks.
-- **Adaptive tick rate**: high-activity regions prioritised, low-activity regions reduced to every 2-4 ticks.
-- **Budget control**: per-tick CPU time budget, overflow defers low-priority chunks.
-- **Checkerboard parallel**: spatial even/odd grouping ensures no direct boundary write conflicts within a group.
-- **Fine-grained pipeline**: individual chunks progress through thermal → phase change → fluid immediately after completion, without global barriers.
+- `petgraph` DAG topological sort + `rayon` parallel dispatch of dependency-free subsystem passes.
+- **Sign-biased Morton ordering**: `ChunkCoord` (`i32`) components add `0x8000_0000u32` (`coord ^ i32::MIN`) before 3D bit interleaving so spatial monotonicity holds smoothly across negative and positive coordinates.
+- **Checkerboard parallel**: `(x & 1, y & 1, z & 1)` 8-colour spatial grouping guarantees zero cross-boundary write races within a parallel dispatch.
+- **Adaptive tick cadence & deterministic budgeting**: distant low-activity chunks step at fixed power-of-two tick divisors (`tick % 4 == 0`), determined purely by tick number and spatial band — never by wall-clock CPU timers that would break cross-machine replay determinism.
 
 ## Memory locality and NUMA
 

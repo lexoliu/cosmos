@@ -85,12 +85,12 @@ density = 2700.0
 
 The `name` field in all registry definitions is an i18n key. Display code calls `localizer.get(def.name)` to obtain the localised string. Adding a new language requires only a new locale TOML file — no changes to material/item/creature definitions.
 
-### Runtime switching
+### Runtime switching & CJK typography
 
-- Language can be changed at any time via settings menu.
-- Changing language reloads the locale file and updates all displayed strings immediately.
-- Window title updates via `winit::Window::set_title`.
-- No application restart required.
+- Selected language persists in `settings.toml` across restarts (startup never resets the user's saved locale).
+- Language can be changed at any time via the start menu or settings menu, reloading the `FxHashMap` locale table and updating `winit::Window::set_title` immediately without restart.
+- Font fallback resolves cross-platform CJK proportional glyphs and preserves a true monospace family for the script editor and debug HUD across macOS, Linux, and Windows.
+- Server-originated notifications, system broadcasts, and rejection errors transmit `(locale_key, params)` pairs rather than pre-formatted English strings so every connected client renders messages in its own active language.
 
 ### Fallback
 
@@ -247,7 +247,7 @@ BlueprintMetadata {
 
 The palette indirection means a blueprint is portable across worlds — when the receiver's MaterialRegistry uses different IDs for the same named material, the loader rewrites palette entries by name lookup. Unknown materials cause a typed `BlueprintLoadError::UnknownMaterial { name }` so the player learns immediately what is missing rather than getting a silently-degraded stamp.
 
-Blueprints are saved to `dirs::data_dir()/cosmos/blueprints/` and can be shared as files or QR codes.
+Blueprints are saved to `dirs::data_dir()/cosmos/blueprints/` and shared as `.cosmosbp` files; compact blueprints whose compressed `.cosmosbp` payload fits within `<= 2 048` bytes can also be exported as QR codes.
 
 ## Achievement UI
 
@@ -300,21 +300,21 @@ The design philosophy is Minecraft-style discovery: the world teaches through co
 ```
 SaveMeta {
     name: String,
-    schema_version: u32,                // matches storage schema version
+    schema_version: u32,                // matches storage META_TABLE schema_version
     created_unix: u64,
     last_played_unix: u64,
     play_time_seconds: u64,
     world_seed: u64,
     game_mode: GameMode,
-    thumbnail: Option<Vec<u8>>,         // screenshot at last save (JPEG, 320×180)
 }
 ```
 
 Save data is stored in `dirs::data_dir()/cosmos/saves/<save_name>/`:
 
 - `world.redb` — the redb database (chunks, scripts, players, events).
-- `meta.toml` — save metadata.
-- `thumbnail.jpg` — last screenshot.
+- `meta.toml` — lightweight TOML metadata (never embeds raw JPEG bytes).
+- `thumbnail.jpg` — last screenshot (`320×180`), loaded alongside `meta.toml` when present.
+- UI displays `last_played_unix` formatted in the player's local wall-clock time without `"UTC"` suffixes.
 
 ### Save list UI
 
@@ -386,8 +386,10 @@ game_mode = "survival"
 [access]
 whitelist_enabled = false             # open server by default
 invite_only = false                   # optional invitation system, default off
-admins = ["COSMOS-A3F7-BK9X"]         # admin public key short codes
+# Full 32-byte Ed25519 public keys (64-char hex) — never truncated short codes
+admins = ["8f4b2e9c1a7d3065b4c8e2f190a3d7c5e1b8f4a29c0d6e3f7a1b5c9d2e4f8a01"]
 banned = []
+whitelist = []
 
 [world]
 seed = 42
@@ -396,9 +398,9 @@ backup_count = 5
 
 [performance]
 max_creatures = 500
-creature_view_distance_chunks = 64
+creature_view_distance_chunks = 128
 pathfinding_budget_per_tick = 50000
-script_ceiling_us_per_tick = 5000
+script_fuel_ceiling_per_tick = 1000000
 ```
 
 ## Player identity and authentication
@@ -421,16 +423,16 @@ On first launch, the client generates an ed25519 key pair:
 - Public key derived from private key.
 - The public key **is** the player identity — globally unique, unforgeable.
 
-### Short codes
+### Display short codes vs full-key authorization
 
-Public keys are represented as human-readable short codes for friend sharing and server administration:
+For friend sharing and in-game UI badges, a player's public key formats as a 13-character RFC 4648 Base32 short code encoding the first 8 bytes (64 bits, zero-padded to 65 bits):
 
 ```
-COSMOS-<first 8 bytes of public key, base32 encoded>
-Example: COSMOS-A3F7-BK9X
+COSMOS-<first 8 bytes of public key, RFC 4648 Base32 without padding = 13 chars>
+Example: COSMOS-R5FS5HA2PUI2W
 ```
 
-Short codes can also be shared as QR codes for in-person exchange.
+Short codes are **display and client-side friend-hint identifiers only**. Every security boundary — `PLAYER_TABLE` keys, `ServerConfig.admins`, `banned`, `whitelist`, territory ACLs, and `AuthRequest` handshakes — compares the **full 32-byte Ed25519 public key**, preventing GPU prefix-collision impersonation or ban evasion.
 
 ### Identity export and recovery
 

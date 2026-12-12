@@ -6,23 +6,25 @@ The root crate is the client application. The repository is a Rust workspace con
 
 ```
 cosmos/
+├── AGENTS.md               # repository architectural invariants
 ├── Cargo.toml              # workspace root AND client crate [package]
-├── src/                    # client entry (src/main.rs)
+├── src/                    # client presentation, prediction & UI shell (src/main.rs)
 ├── core/                   # cosmos-core
 ├── voxel/                  # cosmos-voxel
 ├── simulate/               # cosmos-simulate
 ├── physics/                # cosmos-physics
-├── render/                 # cosmos-render
-├── audio/                  # cosmos-audio
-├── net/                    # cosmos-net
-├── script/                 # cosmos-script
-├── storage/                # cosmos-storage
 ├── planet/                 # cosmos-planet
 ├── industry/               # cosmos-industry
-├── asset-macros/           # cosmos-asset-macros — proc-macro support for compile-time asset embedding
-├── compiled-assets/        # cosmos-compiled-assets — binary blobs precompiled into the executable (shaders, voxel templates, etc.)
+├── script/                 # cosmos-script
+├── storage/                # cosmos-storage
+├── net/                    # cosmos-net
+├── engine/                 # cosmos-engine — single-thread authoritative headless world runtime
+├── render/                 # cosmos-render (client-only)
+├── audio/                  # cosmos-audio (client-only)
+├── asset-macros/           # cosmos-asset-macros — proc-macro compile-time asset validation/embedding
+├── compiled-assets/        # cosmos-compiled-assets — precompiled registry/asset tables
 ├── test-harness/           # cosmos-test-harness (dev-dependency)
-├── server/                 # headless dedicated server binary
+├── server/                 # thin headless dedicated server binary wrapping cosmos-engine + cosmos-net
 ├── assets/
 │   ├── achievements.toml
 │   ├── behavior_trees.toml
@@ -90,62 +92,71 @@ cosmos/
 └── specs/                  # this documentation directory
 ```
 
-## Client binary = full engine
+## Client binary embeds `cosmos-engine`
 
-The root crate (`cosmos`) is the **client binary**. It contains the complete rendering engine, the complete server engine (`EmbeddedServer`), and the network layer. This enables three runtime modes (see spec 07):
+The root crate (`cosmos`) is the **client binary**. It embeds `cosmos-render`, `cosmos-audio`, `egui`, `cosmos-net`, and `cosmos-engine`, enabling all three runtime modes without duplicating world authority (see spec 07):
 
 ```rust
 pub enum ServerMode {
-    Singleplayer { server: EmbeddedServer },
-    Host         { server: EmbeddedServer, listener: quinn::Endpoint },
+    Singleplayer { engine: EngineHandle },
+    Host         { engine: EngineHandle, listener: quinn::Endpoint },
     Client       { endpoint: quinn::Endpoint },
 }
 ```
 
-There is no shared `Arc<RwLock<VoxelWorld>>` or `Arc<Mutex<VoxelWorld>>` anywhere. The `EmbeddedServer` owns the world on its game thread; the local client is one of its snapshot consumers. See spec 07 for the channel-based architecture.
+There is no shared `Arc<RwLock<VoxelWorld>>` or `Arc<Mutex<VoxelWorld>>` anywhere. `cosmos-engine` owns the world on its authoritative game thread; the local client is one of its bounded-channel snapshot consumers.
 
 ## Dedicated server binary
 
-The `server/` crate exists for **headless dedicated server** deployment — 24/7 cloud servers. It excludes rendering, audio, and egui, producing a smaller binary with lower resource usage. The game logic, simulation, physics, scripting, and networking are identical to the embedded server in the client.
+The `server/` crate is a thin **headless dedicated server** binary wrapping `cosmos-engine`, `cosmos-net`, and `cosmos-storage`. It never depends on `cosmos-render`, `cosmos-audio`, or `egui`, producing a lean cloud-deployable binary that executes the exact same authoritative `cosmos-engine` tick as singleplayer and hosted games.
 
 ## Crate responsibility summary
 
 | Crate | Purpose |
 |---|---|
-| `cosmos-core` | Coordinates, materials, voxel types, reactions, crops, recipes, signals, directions, constants, creature/vegetation definitions, behaviour DAG types, item types. Depended on by every other crate. |
-| `cosmos-voxel` | ChunkData, ChunkExtData, VoxelWorld, S64 builder, dirty tracking |
-| `cosmos-simulate` | Thermal, fluid, granular, burning, chemistry, weather, EnumMap-backed `ActiveChunks`, vegetation growth, creature AI/spawning/needs |
-| `cosmos-physics` | VoxelBody, mass properties, rigid body integration, collision, fracture (UnionFind), Kepler orbit + SOI patching |
-| `cosmos-render` | wgpu context, compute pipeline, S64 GPU upload, ray march, shading, ReSTIR DI/GI, all post-processing, path-traced reference renderer, camera, input, quality, platform capabilities, DRS |
-| `cosmos-audio` | kira integration, acoustic ray tracing, ISO 9613 absorption, dynamic reverb, medium effects, voice capture/codec pipeline, audio budget controller |
-| `cosmos-net` | QUIC transport (quinn), protocol types, packet enums, prediction history, interest management, snapshot channel infrastructure |
-| `cosmos-script` | Unified script host, RustPython runtime, Wasmtime component runtime, processor WIT bindings, script validator, compute chip/quota management, processor instance map, global budget enforcement |
-| `cosmos-storage` | redb persistence facade, schema versioning + migrations, chunk/script/chat/event tables, storage worker, batch write orchestration |
-| `cosmos-planet` | PlanetDef, PlanetRegistry, deterministic chunk generation (fastnoise-lite), biome parameters, VegetationRegistry, L-system evaluator, vegetation placement |
-| `cosmos-industry` | Agriculture overlays, signal network, logistics, machines, mechanical components, power networks |
-| `cosmos-asset-macros` | Proc-macro support for compile-time asset embedding |
-| `cosmos-compiled-assets` | Binary blobs and structures precompiled into the executable (shaders, voxel templates, registry sources) |
-| `cosmos-test-harness` | Headless GPU setup, snapshot comparison, path-traced reference renderer harness, deterministic replay framework, world builder DSL |
+| `cosmos-core` | SI coordinates, fixed-point `Voxel` accessors, materials, reactions, crops, recipes, signals, directions, creature/vegetation/POI types, behaviour DAG traits, item/equipment types, seeded `SimSalt` RNG. Depended on by every other crate. |
+| `cosmos-voxel` | `ChunkData`, `ChunkExtData`, sparse `ChunkBlockEntities`, `ChunkPool` recycling, 512-bit render dirty masks, `VoxelWorld` |
+| `cosmos-planet` | `PlanetDef`, `PlanetRegistry`, 3D radial spherical terrain/ocean/atmosphere generation, `domain_warp_3d` caves, cross-chunk radial L-system vegetation, BSP ruins & orbital wrecks |
+| `cosmos-simulate` | `EnumMap`-backed `ActiveChunks`, 3D substepped thermal conduction/convection/radiation, enthalpy-conserving phase change, radial fluid & ideal-gas solver, two-stage granular, combustion/chemistry, authoritative CPU weather, sapling growth & fauna simulation |
+| `cosmos-physics` | `VoxelBody`, cube self-inertia + parallel-axis mass properties, spherical SOI gravity, gyroscopic rotational integration, rotated OBB/voxel collision, 6-connected voxel `UnionFind` fracture, radial buoyancy/drag, Kepler orbit propagation & SOI patching |
+| `cosmos-industry` | 16-channel signal BFS, `UnionFind` brownout power grids, belt/sorter/hopper/pipe logistics, recipe machines, mechanical `VoxelBody` joints, greenhouse agriculture overlays & offline catch-up |
+| `cosmos-script` | Canonical `processor.wit` host capabilities, deterministic step-counted RustPython & fuel/limiter-bounded Wasmtime component runtimes, `ComputeChip` priority budgets & circuit-breaker |
+| `cosmos-storage` | `redb` persistence, `META_TABLE` schema migrations, 32-byte pubkey player keys, monotonic chat/event sequences, RLE+`zstd` chunk records, async `spawn_blocking` worker & WAL crash recovery |
+| `cosmos-net` | QUIC transport (`quinn`: Stream 0 control, per-chunk unidirectional streams, RFC 9221 Datagrams), bounded frame decoders, Ed25519 challenge-response handshake, 60 Hz `PredictionHistory` |
+| `cosmos-engine` | Single-thread 20 Hz authoritative world runtime orchestrating `voxel`, `planet`, `simulate`, `physics`, `industry`, `script`, and `storage`, emitting immutable CoW `RenderSnapshot` / `AudioSnapshot` / `OutboundNetBatch` channels |
+| `cosmos-render` | Client-only `wgpu` compute pipeline, `32³` hybrid S64 GPU arena & 4 km shaded LOD, ReSTIR DI/GI, temporal-spatial denoiser, Bruneton LUTs, clouds, water refraction, tile-binned compute particles, path-traced reference renderer, zero-allocation DRS & `ComputeTAAU` |
+| `cosmos-audio` | Client-only `kira` mixer, S64 acoustic ray tracing, `AudioBudgetController`, flood-fill Sabine reverb, ISO 9613-1 absorption, Doppler, `cpal`/`opus` capture & client-side spatial voice |
+| `cosmos-asset-macros` | Hygiene-safe proc-macro compile-time registry validation and embedding |
+| `cosmos-compiled-assets` | Precompiled static data tables embedded into engine binaries |
+| `cosmos-test-harness` | Headless GPU harness, linear-HDR vs path-traced reference comparison, `blake3` 1/4/16-thread deterministic replay runner, world builder DSL |
 
 ## Crate dependency DAG
 
-```
-cosmos-core                    (depended on by all crates)
-  ↑
-cosmos-voxel                   ← cosmos-core
-  ↑
-├── cosmos-planet              ← cosmos-core, cosmos-voxel
-├── cosmos-simulate            ← cosmos-core, cosmos-voxel
-├── cosmos-physics             ← cosmos-core, cosmos-voxel
-├── cosmos-render              ← cosmos-core, cosmos-voxel (+ egui/wgpu)
-├── cosmos-audio               ← cosmos-core, cosmos-voxel (+ kira)
-├── cosmos-script              ← cosmos-core, cosmos-voxel (+ wasmtime)
-├── cosmos-net                 ← cosmos-core, cosmos-voxel, cosmos-physics (+ quinn)
-├── cosmos-storage             ← cosmos-core, cosmos-voxel (+ redb)
-└── cosmos-industry            ← cosmos-core, cosmos-voxel, cosmos-simulate
+Every workspace member crate declares `[lints] workspace = true`. Dependency edges are strictly acyclic:
 
-cosmos (root/client)           ← all of the above + cosmos-asset-macros + cosmos-compiled-assets
-server                         ← all except cosmos-render, cosmos-audio
+```
+cosmos-core
+  ↑
+  ├── cosmos-asset-macros
+  ├── cosmos-compiled-assets     ← cosmos-core, cosmos-asset-macros
+  └── cosmos-voxel               ← cosmos-core
+        ↑
+        ├── cosmos-planet        ← cosmos-core, cosmos-voxel
+        ├── cosmos-simulate      ← cosmos-core, cosmos-voxel
+        ├── cosmos-physics       ← cosmos-core, cosmos-voxel
+        ├── cosmos-industry      ← cosmos-core, cosmos-voxel, cosmos-simulate, cosmos-physics
+        ├── cosmos-script        ← cosmos-core, cosmos-physics
+        ├── cosmos-storage       ← cosmos-core, cosmos-voxel
+        ├── cosmos-net           ← cosmos-core, cosmos-voxel, cosmos-physics
+        ├── cosmos-render        ← cosmos-core, cosmos-voxel                        (client-only)
+        └── cosmos-audio         ← cosmos-core, cosmos-voxel                        (client-only)
+
+cosmos-engine                    ← cosmos-core, cosmos-compiled-assets, cosmos-voxel,
+                                   cosmos-planet, cosmos-simulate, cosmos-physics,
+                                   cosmos-industry, cosmos-script, cosmos-storage, cosmos-net
+
+cosmos-server (binary)           ← cosmos-engine, cosmos-net, cosmos-storage        (NO render, NO audio, NO egui)
+cosmos        (root client bin)  ← cosmos-engine, cosmos-render, cosmos-audio, cosmos-net, egui/winit
 ```
 
 ## Why this split matters
@@ -187,18 +198,22 @@ Adding a new material, recipe, crop, or achievement is a data change — modify 
 
 The version column matches the workspace `Cargo.toml`. When the spec and `Cargo.toml` disagree, **`Cargo.toml` is authoritative**. Forward-looking versions are explicitly marked `(target)`.
 
-### Rendering
+### Rendering & UI
 
 | Crate | Version | Purpose |
 |---|---|---|
-| `wgpu` | 27 | GPU abstraction, all compute shader pipelines. Cross-platform (Vulkan/Metal/DX12/WebGPU) |
-| `winit` | 0.30 | Cross-platform windowing and input. `ApplicationHandler` trait API |
-| `naga_oil` | 0.21 | Shader modularity — `#define_import_path` / `#import` for composable shader files |
-| `encase` | 0.12 | Rust struct → GPU buffer WGSL-aligned layout, automatic padding |
-| `bytemuck` | 1 | `Pod`/`Zeroable` derive, zero-copy cast to `&[u8]` for GPU upload |
-| `egui` | 0.33 | Immediate mode GUI: debug overlay, script editor, building UI, HUD |
-| `egui-wgpu` | 0.33 | egui → wgpu render backend (direct integration, no eframe) |
-| `egui-winit` | 0.33 | egui ← winit input event bridge |
+| `wgpu` | 27 | GPU abstraction for all 3D compute shader pipelines (Vulkan/Metal/DX12) |
+| `winit` | 0.30 | Cross-platform windowing and input (`ApplicationHandler` API) |
+| `naga` | 27 | WGSL shader parsing and capability validation |
+| `naga_oil` (target) | 0.21 | Optional `#import` / `#ifdef REFERENCE_MODE` shader specialization |
+| `encase` | 0.12 | Rust struct → WGSL-aligned GPU buffer layout |
+| `bytemuck` | 1 | `Pod`/`Zeroable` zero-copy byte casts for GPU uploads |
+| `egui` | 0.33 | Immediate-mode UI widgets (HUD, menus, script editor) |
+| `egui-wgpu` | 0.33 | Final-pass raster UI overlay integration on `wgpu` |
+| `egui-winit` | 0.33 | `winit` input bridge for `egui` |
+| `fontdb` | 0.23 | Cross-platform CJK and monospace system/bundled font discovery |
+| `rfd` | 0.15 | Native file dialogs for blueprint and identity key import/export |
+| `image` | 0.25 | Lossless PNG/JPEG image encoding for screenshots and golden diffs |
 
 ### Math
 
@@ -220,7 +235,11 @@ The version column matches the workspace `Cargo.toml`. When the spec and `Cargo.
 | `smallvec` | 1.13 | Stack-allocated small vectors for short lists (active_systems, buffers) |
 | `rustc-hash` | 2 | `FxHashMap` — 2-3× faster than SipHash for integer keys (ChunkCoord) |
 | `petgraph` | 0.8 | `UnionFind` for structural connectivity (fracture), DAG topological sort for scheduling |
-| `bumpalo` | 3 | Bump allocator for per-frame temporary allocations (ray results, simulation intermediates) |
+| `blake3` | 1 | Portable cryptographic hashing for deterministic replay world digests and AOT cache keys |
+| `data-encoding` | 2 | RFC 4648 Base32 encoding for display short codes and invitation tokens |
+| `zip` | 0.6 | Singleplayer save-slot export/import archives |
+| `rand_core` | 0.6 | Seeded RNG trait foundation |
+| `rand_pcg` (target) | 0.3 | Deterministic `Pcg64` generator backing `chunk_rng` |
 | `enum-map` (target) | 3 | EnumMap-backed `ActiveChunks` registry (spec 04) |
 | `strum` (target) | 0.27 | Enum iteration / count derives for `BodyPart`, `SimKind` |
 
@@ -269,11 +288,11 @@ The version column matches the workspace `Cargo.toml`. When the spec and `Cargo.
 
 | Crate | Version | Purpose |
 |---|---|---|
-| `wasmtime` | `*` (workspace tracks latest stable) | Wasm component runtime (JIT/AOT), game script execution engine |
-| `wit-parser` | 0.244 | Processor WIT world parsing and validation support |
-| `wit-component` | 0.244 | Embeds WIT metadata and encodes deployable Wasm components |
-| `wat` | 1 | Text-format Wasm helper for editor-side and test-side module authoring |
-| `rustpython-vm` (target) | 0.4 | Python interpreter for the player-facing scripting front-end |
+| `wasmtime` | pinned release (never `"*"`) | Sandboxed Wasm component runtime with deterministic fuel and `Store::limiter` |
+| `wit-parser` | 0.244 | `processor.wit` parsing and validation |
+| `wit-component` | 0.244 | WIT metadata embedding and Wasm component encoding |
+| `wat` | 1 | Text-format Wasm helper for tests and authoring |
+| `rustpython-vm` | 0.4 | Embedded Python VM with deterministic bytecode step and memory quotas |
 
 ### 3D model import
 
@@ -302,8 +321,10 @@ The version column matches the workspace `Cargo.toml`. When the spec and `Cargo.
 | `tracing` | 0.1 | Structured logging + span-based performance tracing (replaces println) |
 | `tracing-subscriber` | 0.3 | Terminal/file output for tracing |
 | `clap` | 4 | CLI argument parsing for server and tooling |
-| `dirs` | 6 | Cross-platform standard directories (config/cache/data) for save paths |
-| `puffin` | 0.20 | Frame-level profiler with GUI viewer |
+| `dirs` | 6 | Cross-platform standard directories (config/cache/data) for save and local AOT cache paths |
+| `time` | 0.3 | Local wall-clock timestamp formatting for saves and logs |
+| `quote` / `proc-macro2` | 1 | Token generation for `cosmos-asset-macros` |
+| `tempfile` | 3 | Isolated temporary directories for storage and crash-recovery tests |
 
 ### Testing
 
@@ -328,9 +349,9 @@ The `specs/` directory follows these maintenance rules:
 
 - Markdown only.
 - English only.
-- Faithful to the project's `CLAUDE.md` rules and the active workspace `Cargo.toml`.
+- Faithful to [`AGENTS.md`](../AGENTS.md) invariants and the active workspace `Cargo.toml`.
 - No invented implementation claims — describes the **target** design.
-- No separate "completed vs planned" split — describes the system as a coherent whole.
+- No phase numbers or status checklists — delivery sequencing lives in GitHub issues.
 - Forward-looking dependency versions are marked `(target)`.
 
 ## Shared source of truth

@@ -1,7 +1,7 @@
 use cosmos_core::coord::WorldPos;
 use cosmos_core::direction::Direction;
 use cosmos_core::voxel::MaterialId;
-use cosmos_render::{ChunkGpuManager, ChunkUpload, InteractionProbe, S64Builder};
+use cosmos_render::{ChunkGpuManager, ChunkUpload, InteractionProbe, S64Builder, pack_scene_words};
 use cosmos_voxel::VoxelWorld;
 
 use crate::ingame::{InteractionProbeResult, InteractionTarget};
@@ -11,6 +11,7 @@ pub struct RenderBridge {
     s64_builder: S64Builder,
     chunk_gpu: ChunkGpuManager,
     scene_words: Vec<u32>,
+    generation: u64,
 }
 
 fn decode_direction(face: u32) -> Direction {
@@ -25,50 +26,64 @@ fn decode_direction(face: u32) -> Direction {
     }
 }
 
-fn pack_scene_words(chunk_gpu: &ChunkGpuManager) -> Vec<u32> {
-    let mut chunks = chunk_gpu
-        .iter()
-        .map(|(_, chunk)| *chunk)
-        .collect::<Vec<_>>();
-    chunks.sort_by_key(|chunk| chunk.s64_offset_bytes);
-
-    let mut words = Vec::with_capacity(1 + chunks.len() * 5 + chunk_gpu.payload_words().len());
-    words.push(u32::try_from(chunks.len()).expect("chunk count overflowed u32"));
-    for chunk in chunks {
-        words.push(chunk.coord.x as u32);
-        words.push(chunk.coord.y as u32);
-        words.push(chunk.coord.z as u32);
-        words.push(u32::try_from(chunk.s64_offset_bytes / 8).expect("chunk offset overflowed u32"));
-        words.push(chunk.s64_words);
-    }
-    for word in chunk_gpu.payload_words() {
-        words.push(*word as u32);
-    }
-    words
-}
-
 impl RenderBridge {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn sync_world(&mut self, world: &VoxelWorld) {
-        let uploads = world.iter_chunks().map(|(coord, chunk)| {
-            let s64 = self.s64_builder.build_for_chunk_material(&chunk.material);
-            ChunkUpload {
-                coord: *coord,
-                s64_words: u32::try_from(s64.data.len()).expect("s64 word count overflowed u32"),
-                s64_data: s64.data,
+    /// Rebuild the S64 trees of the chunks that actually changed and re-pack
+    /// the scene buffer.
+    ///
+    /// This used to rebuild every resident chunk on every call, and it is
+    /// called after each player step, block break and world tick — so walking
+    /// forward re-encoded the entire world even though no voxel had moved.
+    /// The world's dirty set already records exactly which chunks were handed
+    /// out mutably, so that is what gets rebuilt here.
+    ///
+    /// Returns whether anything changed.
+    pub fn sync_world(&mut self, world: &mut VoxelWorld) -> bool {
+        let dirty = world.dirty_chunks().collect::<Vec<_>>();
+        if dirty.is_empty() {
+            return false;
+        }
+
+        let mut uploads = Vec::with_capacity(dirty.len());
+        for coord in dirty {
+            match world.get_chunk(coord) {
+                Some(chunk) => {
+                    let s64 = self.s64_builder.build_for_chunk_material(&chunk.material);
+                    uploads.push(ChunkUpload {
+                        coord,
+                        s64_data: s64.data,
+                    });
+                }
+                // Dirtied and then gone: the chunk unloaded, so it must leave
+                // the resident set or it would keep rendering as a ghost.
+                None => {
+                    self.chunk_gpu.remove(coord);
+                }
             }
-        });
+        }
         self.chunk_gpu.apply_uploads(uploads);
+        world.clear_dirty();
+
         self.scene_words = pack_scene_words(&self.chunk_gpu);
+        self.generation += 1;
+        true
+    }
+
+    /// Identifies the current contents of [`Self::payload_words`]. Every change
+    /// bumps it, so a consumer that remembers the last value it uploaded can
+    /// skip re-sending a scene the GPU already holds.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     #[must_use]
     pub fn uploaded_chunk_count(&self) -> usize {
-        self.chunk_gpu.iter().count()
+        self.chunk_gpu.len()
     }
 
     #[must_use]
@@ -82,14 +97,12 @@ impl RenderBridge {
     }
 
     #[must_use]
-    pub fn decode_probe(&self, probe: Option<InteractionProbe>) -> InteractionProbeResult {
-        let Some(probe) = probe else {
-            return InteractionProbeResult { hit: None };
-        };
+    pub fn decode_probe(&self, probe: InteractionProbe) -> InteractionProbeResult {
         if probe.has_hit == 0 {
             return InteractionProbeResult { hit: None };
         }
-        let material = MaterialId::try_from(probe.material).expect("interaction material overflowed u16");
+        let material =
+            MaterialId::try_from(probe.material).expect("interaction material overflowed u16");
         InteractionProbeResult {
             hit: Some(InteractionTarget {
                 hit: WorldPos {

@@ -1,6 +1,6 @@
 use tokio::sync::mpsc;
 
-use crate::record::{ChatRecord, ChunkRecord, ScriptRecord};
+use crate::record::{ChatRecord, ChunkRecord, ScriptRecord, WORLD_POS_KEY_LEN};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirtyChunk {
@@ -11,9 +11,23 @@ pub struct DirtyChunk {
 pub enum StorageCommand {
     WriteChunk(DirtyChunk),
     WriteEvent(Vec<u8>),
-    WriteScript { key: [u8; 12], record: ScriptRecord },
+    WriteScript {
+        key: [u8; WORLD_POS_KEY_LEN],
+        record: ScriptRecord,
+    },
     AppendChat(ChatRecord),
 }
+
+/// The storage worker is no longer accepting commands.
+///
+/// `tokio`'s own send error hands the whole command back, which for a chunk
+/// write means carrying a full `ChunkRecord` in the error path of every call —
+/// large enough that clippy flags it, and useless to callers besides: once the
+/// worker has stopped there is nowhere to put the command. The only fact worth
+/// reporting is that the queue is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the storage worker has stopped accepting commands")]
+pub struct StorageQueueClosed;
 
 #[derive(Debug, Clone)]
 pub struct StorageFacade {
@@ -26,52 +40,77 @@ impl StorageFacade {
         Self { tx }
     }
 
-    pub async fn enqueue_dirty_chunk(
-        &self,
-        record: ChunkRecord,
-    ) -> Result<(), mpsc::error::SendError<StorageCommand>> {
-        self.tx
-            .send(StorageCommand::WriteChunk(DirtyChunk { record }))
+    pub async fn enqueue_dirty_chunk(&self, record: ChunkRecord) -> Result<(), StorageQueueClosed> {
+        self.send(StorageCommand::WriteChunk(DirtyChunk { record }))
             .await
     }
 
-    pub async fn enqueue_event(
-        &self,
-        event: Vec<u8>,
-    ) -> Result<(), mpsc::error::SendError<StorageCommand>> {
-        self.tx.send(StorageCommand::WriteEvent(event)).await
+    pub async fn enqueue_event(&self, event: Vec<u8>) -> Result<(), StorageQueueClosed> {
+        self.send(StorageCommand::WriteEvent(event)).await
     }
 
     pub async fn enqueue_script(
         &self,
-        key: [u8; 12],
+        key: [u8; WORLD_POS_KEY_LEN],
         record: ScriptRecord,
-    ) -> Result<(), mpsc::error::SendError<StorageCommand>> {
-        self.tx
-            .send(StorageCommand::WriteScript { key, record })
-            .await
+    ) -> Result<(), StorageQueueClosed> {
+        self.send(StorageCommand::WriteScript { key, record }).await
     }
 
-    pub async fn append_chat(
-        &self,
-        record: ChatRecord,
-    ) -> Result<(), mpsc::error::SendError<StorageCommand>> {
-        self.tx.send(StorageCommand::AppendChat(record)).await
+    pub async fn append_chat(&self, record: ChatRecord) -> Result<(), StorageQueueClosed> {
+        self.send(StorageCommand::AppendChat(record)).await
+    }
+
+    async fn send(&self, command: StorageCommand) -> Result<(), StorageQueueClosed> {
+        self.tx.send(command).await.map_err(|_| StorageQueueClosed)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use cosmos_core::coord::WorldPos;
+    use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram, WasmComponent};
     use tempfile::tempdir;
     use tokio::sync::mpsc;
 
     use crate::facade::{StorageCommand, StorageFacade};
-    use crate::record::{ChatRecord, ChunkRecord, ScriptRecord};
+    use crate::record::{ChatRecord, ChunkRecord, ScriptRecord, WORLD_POS_KEY_LEN};
     use crate::worker::{StorageBatchPolicy, StorageDatabase, StorageWorker};
+
+    fn make_wasm_script_record() -> ScriptRecord {
+        ScriptRecord {
+            id: 9,
+            pos: WorldPos { x: 1, y: 2, z: 3 },
+            chip: ComputeChip::SiliconControl,
+            editor_buffer: b"(module)".to_vec(),
+            program: ScriptProgram::Wasm(WasmComponent {
+                component_bytes: b"wasm".to_vec(),
+            }),
+            compiled_cache: Some(b"cache".to_vec()),
+            disk_pages: Vec::new(),
+            running: false,
+        }
+    }
+
+    fn make_python_script_record() -> ScriptRecord {
+        let source = "def tick():\n    return 0\n";
+        ScriptRecord {
+            id: 11,
+            pos: WorldPos { x: -5, y: 4, z: 19 },
+            chip: ComputeChip::SiliconControl,
+            editor_buffer: source.as_bytes().to_vec(),
+            program: ScriptProgram::Python(PythonSource {
+                source_text: source.into(),
+            }),
+            compiled_cache: None,
+            disk_pages: Vec::new(),
+            running: true,
+        }
+    }
 
     #[tokio::test]
     async fn enqueue_commands_reach_channel() {
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, mut rx) = mpsc::channel(5);
         let facade = StorageFacade::new(tx);
 
         facade
@@ -96,18 +135,33 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let script = ScriptRecord {
-            source_code: b"src".to_vec(),
-            wasm_bytes: b"wasm".to_vec(),
-        };
+        let script = make_wasm_script_record();
         facade
-            .enqueue_script([0; 12], script.clone())
+            .enqueue_script([0; WORLD_POS_KEY_LEN], script.clone())
             .await
             .expect("enqueue script");
         match rx.recv().await.expect("receive script") {
             StorageCommand::WriteScript { key, record } => {
-                assert_eq!(key, [0; 12]);
+                assert_eq!(key, [0; WORLD_POS_KEY_LEN]);
                 assert_eq!(record, script);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let python_script = make_python_script_record();
+        facade
+            .enqueue_script([1; WORLD_POS_KEY_LEN], python_script.clone())
+            .await
+            .expect("enqueue python script");
+        match rx.recv().await.expect("receive python script") {
+            StorageCommand::WriteScript { key, record } => {
+                assert_eq!(key, [1; WORLD_POS_KEY_LEN]);
+                assert_eq!(record, python_script);
+                assert!(matches!(
+                    record.program,
+                    ScriptProgram::Python(PythonSource { source_text })
+                    if source_text == "def tick():\n    return 0\n"
+                ));
             }
             other => panic!("unexpected command: {other:?}"),
         }

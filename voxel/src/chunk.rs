@@ -126,10 +126,10 @@ impl ChunkData {
 
     pub fn fill_material(&mut self, material: MaterialId) {
         self.material.fill(material);
-        if let Some(ext) = self.ext.as_deref() {
-            if !ext.is_all_default() {
-                panic!("fill_material called but ext contains non-default values");
-            }
+        if let Some(ext) = self.ext.as_deref()
+            && !ext.is_all_default()
+        {
+            panic!("fill_material called but ext contains non-default values");
         }
         self.ext = None;
     }

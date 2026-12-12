@@ -1,0 +1,17 @@
+[package]
+name = "cosmos-asset-macros"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+proc-macro = true
+
+[dependencies]
+cosmos-core = { path = "../core" }
+cosmos-industry = { path = "../industry" }
+cosmos-planet = { path = "../planet" }
+proc-macro2.workspace = true
+quote.workspace = true
+syn = { version = "2", default-features = false, features = ["parsing"] }
+toml.workspace = true

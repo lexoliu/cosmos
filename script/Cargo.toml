@@ -10,9 +10,19 @@ anyhow.workspace = true
 serde.workspace = true
 bitcode.workspace = true
 wasmtime.workspace = true
-wasmtime-wasi.workspace = true
-wit-bindgen.workspace = true
+wit-component.workspace = true
+wit-parser.workspace = true
+wat.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
+blake3.workspace = true
+rustpython-vm.workspace = true
+rustpython-ast = "0.4.0"
+rustpython-compiler = "0.4.0"
+rustpython-parser = "0.4.0"
 cosmos-core = { path = "../core" }
+cosmos-physics = { path = "../physics" }
 cosmos-voxel = { path = "../voxel" }
+
+[dev-dependencies]
+proptest.workspace = true

@@ -1,3 +1,71 @@
-struct PlaceholderVertex {
-    position: vec4<f32>,
-};
+// Types shared by every compute pass.
+//
+// `Params` is the one uniform block the whole graph reads, and it was
+// previously copied verbatim into thirteen shaders — a field added in one place
+// and missed in another is a silently misread uniform buffer, so it lives here
+// instead. The layout must stay in step with `Params` in
+// `render/src/present.rs`.
+//
+// Only the struct is declared here, not the binding: most passes bind it at 0
+// but the present passes bind it at 1, so each shader declares its own
+// `var<uniform> params: Params`.
+
+struct Params {
+    width: u32,
+    height: u32,
+    preset: u32,
+    frame_index: u32,
+    exposure: f32,
+    /// Rays cast toward the sun's disc per pixel: spec 05's quality tier.
+    shadow_taps: u32,
+    /// A-trous iterations run over the GI buffer, likewise tier-driven.
+    denoise_passes: u32,
+    _pad0: u32,
+    camera_x: i32,
+    camera_y: i32,
+    camera_z: i32,
+    _pad1: u32,
+    camera_frac_x: f32,
+    camera_frac_y: f32,
+    camera_frac_z: f32,
+    _pad4: u32,
+    camera_yaw: f32,
+    camera_pitch: f32,
+    camera_fov_degrees: f32,
+    _pad2: u32,
+    sun_dir_x: f32,
+    sun_dir_y: f32,
+    sun_dir_z: f32,
+    _pad3: u32,
+}
+
+/// Centre-pixel pick result, read back by the client to drive block targeting.
+/// Mirrors `InteractionProbe` in `render/src/present.rs`.
+struct InteractionProbe {
+    hit_x: i32,
+    hit_y: i32,
+    hit_z: i32,
+    place_x: i32,
+    place_y: i32,
+    place_z: i32,
+    face: u32,
+    material: u32,
+    has_hit: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+/// Voxel face normals are axis-aligned, so the G-buffer stores each component
+/// as {0, 1, 2} in an unsigned channel and shifts it back to {-1, 0, 1} here.
+fn encode_normal(normal: vec3<i32>) -> vec3<u32> {
+    return vec3<u32>(u32(normal.x + 1), u32(normal.y + 1), u32(normal.z + 1));
+}
+
+fn decode_normal(encoded: vec3<u32>) -> vec3<f32> {
+    return vec3<f32>(
+        f32(i32(encoded.x) - 1),
+        f32(i32(encoded.y) - 1),
+        f32(i32(encoded.z) - 1),
+    );
+}

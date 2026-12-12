@@ -11,3 +11,6 @@ rayon.workspace = true
 rustc-hash.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
+
+[dev-dependencies]
+proptest.workspace = true

@@ -1,25 +1,47 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::achievement::AchievementRegistry;
+use cosmos_core::behavior::BehaviorTreeRegistry;
 use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::WorldPos;
+use cosmos_core::creature::CreatureRegistry;
+use cosmos_core::identity::{DisplayName, IdentityCode};
 use cosmos_core::item::ItemRegistry;
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::poi::PoiRegistry;
 use cosmos_core::recipe::RecipeRegistry;
 use cosmos_industry::MachineRegistry;
-use cosmos_planet::{GameWorld, PlanetDef, PlanetRegistry, VegetationRegistry, generate_chunk};
+use cosmos_planet::{
+    GameWorld, PlanetDef, PlanetRegistry, SpawnArea, VegetationRegistry, generate_chunks_parallel,
+};
 
 use crate::game_mode::GameMode;
 use crate::i18n::{Language, Localizer};
+use crate::identity::{FriendList, LocalIdentity, default_friends_path, default_identity_path};
 use crate::ingame::InGameSession;
 use crate::loading::{LoadingPhase, LoadingState};
-use crate::menu::{StartMenuAction, StartMenuState};
+use crate::menu::{DEFAULT_HOST_PORT, StartMenuAction, StartMenuState};
+use crate::network_session::{
+    HostSessionLaunch, JoinSessionLaunch, RemoteSessionLaunch, subscribe_region_from_center,
+};
+use crate::save::{self, ResumeSnapshot};
+use crate::settings::{
+    AppSettings, BindingAction, CharacterBinding, GamepadBindingAction, GamepadButtonBinding,
+    SettingsScreenState, default_settings_path,
+};
 
 #[derive(Debug)]
 pub enum AppScreen {
     StartMenu(StartMenuState),
     Loading(LoadingSession),
+    RemoteLoading(RemoteLoadingState),
     InGame(InGameSession),
-    Settings,
+    Settings(SettingsScreenState),
     Exiting,
 }
 
@@ -30,7 +52,51 @@ pub struct LoadingSession {
     active_planet: PlanetDef,
     game_mode: GameMode,
     remaining_chunks: Vec<cosmos_core::coord::ChunkCoord>,
+    resume: Option<ResumeSnapshot>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteLoadingState {
+    state: LoadingState,
+    launch: RemoteSessionLaunch,
+}
+
+impl RemoteLoadingState {
+    #[must_use]
+    pub fn new(launch: RemoteSessionLaunch, phase: LoadingPhase) -> Self {
+        Self {
+            state: LoadingState::with_total(phase, 1),
+            launch,
+        }
+    }
+
+    #[must_use]
+    pub fn state(&self) -> &LoadingState {
+        &self.state
+    }
+
+    #[must_use]
+    pub fn launch(&self) -> &RemoteSessionLaunch {
+        &self.launch
+    }
+
+    pub fn set_phase(&mut self, phase: LoadingPhase) {
+        self.state = LoadingState::with_total(phase, 1);
+    }
+
+    pub fn mark_complete(&mut self) {
+        self.state.set_completed_steps(1);
+    }
+}
+
+/// Chunks generated per loading frame.
+///
+/// Generation runs across the rayon pool, so the batch has to be big enough to
+/// fill every core — advancing one chunk per frame left the pool idle and made
+/// a several-hundred-chunk spawn area take a quarter of a minute to load. A
+/// batch of this size is roughly one frame of work on a typical machine, which
+/// keeps the loading screen animating while still saturating the cores.
+const LOADING_CHUNKS_PER_FRAME: usize = 32;
 
 impl LoadingSession {
     #[must_use]
@@ -39,11 +105,14 @@ impl LoadingSession {
         biomes: &BiomeRegistry,
         vegetation: &VegetationRegistry,
         pois: &PoiRegistry,
+        creatures: &CreatureRegistry,
+        behaviors: &BehaviorTreeRegistry,
         active_planet: PlanetDef,
         game_mode: GameMode,
-        radius_chunks: i32,
+        spawn_area: SpawnArea,
+        resume: Option<ResumeSnapshot>,
     ) -> Self {
-        let remaining_chunks = GameWorld::spawn_area_chunk_coords(&active_planet, radius_chunks);
+        let remaining_chunks = GameWorld::spawn_area_chunk_coords(&active_planet, spawn_area);
         let total_steps = remaining_chunks.len();
         assert!(total_steps > 0, "spawn area chunk list must not be empty");
         Self {
@@ -53,10 +122,13 @@ impl LoadingSession {
                 biomes.clone(),
                 vegetation.clone(),
                 pois.clone(),
+                creatures.clone(),
+                behaviors.clone(),
             ),
             active_planet,
             game_mode,
             remaining_chunks,
+            resume,
         }
     }
 
@@ -65,20 +137,25 @@ impl LoadingSession {
         self.state.advance();
         let step_count = steps.min(self.remaining_chunks.len());
         let total = self.state.total_steps();
-        for _ in 0..step_count {
-            let coord = self
-                .remaining_chunks
-                .pop()
-                .expect("loading progress exceeded queued chunks");
-            let chunk = generate_chunk(
-                &self.active_planet,
-                self.world.biomes(),
-                self.world.vegetation(),
-                self.world.pois(),
-                coord,
-            );
+
+        // Coordinates are queued farthest-first, so popping off the end builds
+        // outwards from the player. The batch generates across the rayon pool:
+        // a chunk costs several milliseconds of noise sampling, and loading
+        // them one per frame on the main thread is what made "new game" crawl.
+        let batch = self
+            .remaining_chunks
+            .split_off(self.remaining_chunks.len() - step_count);
+        let generated = generate_chunks_parallel(
+            &self.active_planet,
+            self.world.biomes(),
+            self.world.vegetation(),
+            self.world.pois(),
+            batch,
+        );
+        for chunk in generated {
             self.world.insert_generated_chunk(chunk);
         }
+
         self.state
             .set_completed_steps(total - self.remaining_chunks.len());
     }
@@ -94,12 +171,12 @@ impl LoadingSession {
     }
 
     #[must_use]
-    pub fn into_game(self) -> (GameWorld, PlanetDef, GameMode) {
+    pub fn into_game(self) -> (GameWorld, PlanetDef, GameMode, Option<ResumeSnapshot>) {
         assert!(
             self.is_complete(),
             "cannot enter game before loading completes"
         );
-        (self.world, self.active_planet, self.game_mode)
+        (self.world, self.active_planet, self.game_mode, self.resume)
     }
 }
 
@@ -115,59 +192,46 @@ pub struct CosmosApp {
     pub machines: MachineRegistry,
     pub recipes: RecipeRegistry,
     pub achievements: AchievementRegistry,
+    pub creatures: CreatureRegistry,
+    pub behaviors: BehaviorTreeRegistry,
     pub localizer: Localizer,
+    pub save_dir: PathBuf,
+    pub settings: AppSettings,
+    settings_path: PathBuf,
+    pub local_identity: LocalIdentity,
+    pub friends: FriendList,
+    friends_path: PathBuf,
+    session_started_at: Option<Instant>,
+    remote_session_active: bool,
+    pending_remote_launch: Option<RemoteSessionLaunch>,
+    in_game_remote_loading_phase: Option<LoadingPhase>,
 }
 
 impl CosmosApp {
     #[must_use]
     pub fn bootstrap() -> Self {
-        let planets = PlanetRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/planets.toml"
-        )))
-        .expect("failed to parse assets/planets.toml");
-        let biomes = BiomeRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/biomes.toml"
-        )))
-        .expect("failed to parse assets/biomes.toml");
-        let vegetation = VegetationRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/vegetation.toml"
-        )))
-        .expect("failed to parse assets/vegetation.toml");
-        let pois = PoiRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/pois.toml"
-        )))
-        .expect("failed to parse assets/pois.toml");
-        let items = ItemRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/items.toml"
-        )))
-        .expect("failed to parse assets/items.toml");
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/materials.toml"
-        )))
-        .expect("failed to parse assets/materials.toml");
-        let machines = MachineRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/machines.toml"
-        )))
-        .expect("failed to parse assets/machines.toml");
-        let recipes = RecipeRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/recipes.toml"
-        )))
-        .expect("failed to parse assets/recipes.toml");
-        let achievements = AchievementRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/achievements.toml"
-        )))
-        .expect("failed to parse assets/achievements.toml");
-        Self {
-            screen: AppScreen::StartMenu(StartMenuState::default()),
+        let planets = compiled_assets::planets();
+        let biomes = compiled_assets::biomes();
+        let vegetation = compiled_assets::vegetation();
+        let pois = compiled_assets::pois();
+        let items = compiled_assets::items();
+        let materials = compiled_assets::materials();
+        let machines = compiled_assets::machines();
+        let recipes = compiled_assets::recipes();
+        let achievements = compiled_assets::achievements();
+        let creatures = compiled_assets::creatures();
+        let behaviors = compiled_assets::behaviors();
+        let save_dir = save::default_singleplayer_save_dir();
+        let settings_path = default_settings_path();
+        let settings = AppSettings::load_or_default(&settings_path).expect("load app settings");
+        let identity_path = default_identity_path();
+        let local_identity =
+            LocalIdentity::load_or_generate(&identity_path).expect("load local identity");
+        let friends_path = default_friends_path();
+        let friends = FriendList::load_or_default(&friends_path).expect("load friend list");
+        let menu = StartMenuState::default();
+        let mut app = Self {
+            screen: AppScreen::StartMenu(menu),
             planets,
             biomes,
             vegetation,
@@ -177,8 +241,25 @@ impl CosmosApp {
             machines,
             recipes,
             achievements,
-            localizer: Localizer::load(Language::English),
+            creatures,
+            behaviors,
+            localizer: Localizer::load(settings.language),
+            save_dir,
+            settings,
+            settings_path,
+            local_identity,
+            friends,
+            friends_path,
+            session_started_at: None,
+            remote_session_active: false,
+            pending_remote_launch: None,
+            in_game_remote_loading_phase: None,
+        };
+        if let AppScreen::StartMenu(menu) = &mut app.screen {
+            menu.set_default_player_name(app.local_identity.code().to_string());
         }
+        app.refresh_start_menu_saves();
+        app
     }
 
     #[must_use]
@@ -187,7 +268,8 @@ impl CosmosApp {
             AppScreen::InGame(session) => session.active_planet().spawn_point,
             AppScreen::StartMenu(_)
             | AppScreen::Loading(_)
-            | AppScreen::Settings
+            | AppScreen::RemoteLoading(_)
+            | AppScreen::Settings(_)
             | AppScreen::Exiting => None,
         }
     }
@@ -197,14 +279,19 @@ impl CosmosApp {
         match &mut self.screen {
             AppScreen::StartMenu(_) => 0,
             AppScreen::Loading(session) => {
-                session.advance(1);
+                session.advance(LOADING_CHUNKS_PER_FRAME);
                 if session.is_complete() {
-                    let (world, active_planet, game_mode) =
+                    let (mut world, active_planet, game_mode, resume) =
                         match std::mem::replace(&mut self.screen, AppScreen::Exiting) {
                             AppScreen::Loading(session) => session.into_game(),
                             _ => unreachable!("loading screen swapped during loading completion"),
                         };
-                    self.screen = AppScreen::InGame(InGameSession::new(
+                    if let Some(snapshot) = &resume {
+                        snapshot
+                            .restore_world(&mut world)
+                            .expect("restore saved world state");
+                    }
+                    let mut session = InGameSession::new(
                         world,
                         active_planet,
                         game_mode,
@@ -213,39 +300,105 @@ impl CosmosApp {
                         self.machines.clone(),
                         self.recipes.clone(),
                         self.achievements.clone(),
-                    ));
+                    );
+                    if let Some(snapshot) = resume {
+                        snapshot.restore_session(&mut session);
+                    }
+                    self.session_started_at = Some(Instant::now());
+                    self.screen = AppScreen::InGame(session);
                 }
                 0
             }
+            AppScreen::RemoteLoading(_) => 0,
             AppScreen::InGame(session) => {
                 let voxel = session
                     .world_mut()
                     .get_voxel_lazy(WorldPos { x: 0, y: 0, z: 0 });
                 if voxel.material != 0 { 1 } else { 0 }
             }
-            AppScreen::Settings | AppScreen::Exiting => 0,
+            AppScreen::Settings(_) | AppScreen::Exiting => 0,
         }
     }
 
+    /// Start a new singleplayer world immediately, as if the player had
+    /// picked the mode and pressed New Game.
+    ///
+    /// Exists so the client can be launched straight into a world — for a
+    /// smoke test, a screenshot, or a developer skipping the menu — without
+    /// anything having to synthesise key events.
+    pub fn start_new_game(&mut self, mode: GameMode) {
+        let AppScreen::StartMenu(menu) = &mut self.screen else {
+            panic!("a new game can only be started from the start menu");
+        };
+        menu.select_mode(mode);
+        menu.select(StartMenuAction::NewGame);
+        self.activate_menu_selection();
+    }
+
     pub fn activate_menu_selection(&mut self) {
-        let (selected, continue_available, selected_mode) = match &self.screen {
-            AppScreen::StartMenu(menu) => (
-                menu.selected(),
-                menu.continue_available(),
-                menu.selected_mode(),
-            ),
+        let (selected, selected_mode) = match &self.screen {
+            AppScreen::StartMenu(menu) => (menu.selected(), menu.selected_mode()),
             AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
             | AppScreen::InGame(_)
-            | AppScreen::Settings
+            | AppScreen::Settings(_)
             | AppScreen::Exiting => return,
         };
 
-        if selected == StartMenuAction::Continue && !continue_available {
-            return;
-        }
-
         self.screen = match selected {
             StartMenuAction::NewGame => {
+                let active_planet = self
+                    .planets
+                    .get_by_name("start")
+                    .expect("missing start planet definition")
+                    .clone();
+                let save_name = match &self.screen {
+                    AppScreen::StartMenu(menu) => save::next_default_save_name(menu.save_slots()),
+                    AppScreen::Loading(_)
+                    | AppScreen::RemoteLoading(_)
+                    | AppScreen::InGame(_)
+                    | AppScreen::Settings(_)
+                    | AppScreen::Exiting => unreachable!("new game can only start from menu"),
+                };
+                self.save_dir =
+                    save::create_save_slot(&save_name, active_planet.seed, selected_mode)
+                        .expect("create save slot");
+                AppScreen::Loading(LoadingSession::new(
+                    &self.planets,
+                    &self.biomes,
+                    &self.vegetation,
+                    &self.pois,
+                    &self.creatures,
+                    &self.behaviors,
+                    active_planet,
+                    selected_mode,
+                    self.settings.render_distance.spawn_area(),
+                    None,
+                ))
+            }
+            StartMenuAction::Continue => {
+                let selected_save_dir = match &mut self.screen {
+                    AppScreen::StartMenu(menu) if !menu.save_browser_open() => {
+                        menu.open_save_browser();
+                        return;
+                    }
+                    AppScreen::StartMenu(menu) if !menu.continue_available() => {
+                        return;
+                    }
+                    AppScreen::StartMenu(menu) => menu
+                        .selected_save()
+                        .map(|save| save.save_dir.clone())
+                        .expect("continue selected without a highlighted save"),
+                    AppScreen::Loading(_)
+                    | AppScreen::RemoteLoading(_)
+                    | AppScreen::InGame(_)
+                    | AppScreen::Settings(_)
+                    | AppScreen::Exiting => unreachable!("continue can only start from menu"),
+                };
+                self.save_dir = selected_save_dir;
+                let snapshot = save::load_singleplayer_snapshot(&self.save_dir)
+                    .expect("load singleplayer save snapshot")
+                    .expect("continue selected without save data");
                 let active_planet = self
                     .planets
                     .get_by_name("start")
@@ -256,27 +409,611 @@ impl CosmosApp {
                     &self.biomes,
                     &self.vegetation,
                     &self.pois,
+                    &self.creatures,
+                    &self.behaviors,
                     active_planet,
                     selected_mode,
-                    1,
+                    self.settings.render_distance.spawn_area(),
+                    Some(snapshot),
                 ))
             }
-            StartMenuAction::Continue => AppScreen::StartMenu(StartMenuState::default()),
-            StartMenuAction::Settings => AppScreen::Settings,
+            StartMenuAction::HostGame => {
+                let (display_name, port) = match &mut self.screen {
+                    AppScreen::StartMenu(menu) => {
+                        let display_name = match DisplayName::new(menu.player_name_buffer()) {
+                            Ok(display_name) => display_name,
+                            Err(error) => {
+                                menu.set_network_error(error.to_string());
+                                return;
+                            }
+                        };
+                        let port = match menu.host_port_buffer().parse::<u16>() {
+                            Ok(port) => port,
+                            Err(error) => {
+                                menu.set_network_error(error.to_string());
+                                return;
+                            }
+                        };
+                        (display_name, port)
+                    }
+                    AppScreen::Loading(_)
+                    | AppScreen::RemoteLoading(_)
+                    | AppScreen::InGame(_)
+                    | AppScreen::Settings(_)
+                    | AppScreen::Exiting => unreachable!("host can only start from menu"),
+                };
+                let active_planet = self
+                    .planets
+                    .get_by_name("start")
+                    .expect("missing start planet definition")
+                    .clone();
+                let launch = self.host_launch(
+                    display_name,
+                    port,
+                    save::world_database_path(&self.save_dir),
+                    subscribe_region_from_center(
+                        active_planet
+                            .spawn_point
+                            .expect("start planet spawn point missing")
+                            .to_chunk_and_local()
+                            .0,
+                        1,
+                    ),
+                );
+                AppScreen::RemoteLoading(RemoteLoadingState::new(launch, LoadingPhase::OpenHost))
+            }
+            StartMenuAction::JoinServer => {
+                let (display_name, server_addr) = match &mut self.screen {
+                    AppScreen::StartMenu(menu) => {
+                        let display_name = match DisplayName::new(menu.player_name_buffer()) {
+                            Ok(display_name) => display_name,
+                            Err(error) => {
+                                menu.set_network_error(error.to_string());
+                                return;
+                            }
+                        };
+                        let server_addr = match SocketAddr::from_str(menu.server_addr_buffer()) {
+                            Ok(server_addr) => server_addr,
+                            Err(error) => {
+                                menu.set_network_error(error.to_string());
+                                return;
+                            }
+                        };
+                        (display_name, server_addr)
+                    }
+                    AppScreen::Loading(_)
+                    | AppScreen::RemoteLoading(_)
+                    | AppScreen::InGame(_)
+                    | AppScreen::Settings(_)
+                    | AppScreen::Exiting => unreachable!("join can only start from menu"),
+                };
+                AppScreen::RemoteLoading(RemoteLoadingState::new(
+                    RemoteSessionLaunch::Join(JoinSessionLaunch {
+                        server_addr,
+                        player_name: display_name,
+                        session: next_session_id(),
+                        protocol: cosmos_server::ServerConfig::CURRENT_PROTOCOL,
+                        region: subscribe_region_from_center(
+                            cosmos_core::coord::ChunkCoord { x: 0, y: 0, z: 0 },
+                            1,
+                        ),
+                    }),
+                    LoadingPhase::ConnectServer,
+                ))
+            }
+            StartMenuAction::Settings => AppScreen::Settings(SettingsScreenState::default()),
             StartMenuAction::Exit => AppScreen::Exiting,
         };
     }
 
     pub fn return_to_start_menu(&mut self) {
-        self.screen = AppScreen::StartMenu(StartMenuState::default());
+        self.return_to_start_menu_with_thumbnail(None);
+    }
+
+    pub fn return_to_start_menu_with_thumbnail(&mut self, thumbnail_jpeg: Option<&[u8]>) {
+        let elapsed = self.elapsed_session_time();
+        let saved = if let AppScreen::InGame(session) = &self.screen {
+            if self.remote_session_active {
+                false
+            } else {
+                save::save_singleplayer_session(&self.save_dir, session, elapsed)
+                    .expect("save singleplayer session");
+                if let Some(thumbnail_jpeg) = thumbnail_jpeg {
+                    save::save_thumbnail_jpeg(&self.save_dir, thumbnail_jpeg)
+                        .expect("save singleplayer thumbnail");
+                }
+                true
+            }
+        } else {
+            false
+        };
+        let mut menu = StartMenuState::default();
+        let _ = saved;
+        self.session_started_at = None;
+        menu.set_default_player_name(self.local_identity.code().to_string());
+        menu.replace_saves(save::list_save_slots().expect("list save slots"));
+        self.screen = AppScreen::StartMenu(menu);
+        self.remote_session_active = false;
+        self.pending_remote_launch = None;
+        self.in_game_remote_loading_phase = None;
+    }
+
+    pub fn prepare_exit(&mut self) {
+        self.prepare_exit_with_thumbnail(None);
+    }
+
+    pub fn prepare_exit_with_thumbnail(&mut self, thumbnail_jpeg: Option<&[u8]>) {
+        let elapsed = self.elapsed_session_time();
+        if let AppScreen::InGame(session) = &self.screen {
+            if !self.remote_session_active {
+                save::save_singleplayer_session(&self.save_dir, session, elapsed)
+                    .expect("save singleplayer session");
+                if let Some(thumbnail_jpeg) = thumbnail_jpeg {
+                    save::save_thumbnail_jpeg(&self.save_dir, thumbnail_jpeg)
+                        .expect("save singleplayer thumbnail");
+                }
+            }
+            self.session_started_at = None;
+        }
+        self.screen = AppScreen::Exiting;
+        self.remote_session_active = false;
+        self.pending_remote_launch = None;
+        self.in_game_remote_loading_phase = None;
     }
 
     pub fn set_language(&mut self, language: Language) {
+        self.settings.language = language;
         self.localizer = Localizer::load(language);
+        self.persist_settings();
     }
 
     pub fn cycle_language(&mut self) {
         let next = self.localizer.language().next();
         self.set_language(next);
+    }
+
+    pub fn apply_settings(&mut self, settings: AppSettings) {
+        settings.validate();
+        self.localizer = Localizer::load(settings.language);
+        self.settings = settings;
+        self.persist_settings();
+    }
+
+    pub fn rebind_control(&mut self, action: BindingAction, binding: CharacterBinding) {
+        self.settings.controls.set_binding(action, binding);
+        self.persist_settings();
+    }
+
+    pub fn rebind_gamepad_control(
+        &mut self,
+        action: GamepadBindingAction,
+        binding: GamepadButtonBinding,
+    ) {
+        self.settings.gamepad.set_binding(action, binding);
+        self.persist_settings();
+    }
+
+    fn persist_settings(&self) {
+        self.settings
+            .save(&self.settings_path)
+            .expect("persist app settings");
+    }
+
+    fn persist_friends(&self) {
+        self.friends
+            .save(&self.friends_path)
+            .expect("persist friends");
+    }
+
+    #[must_use]
+    pub fn identity_code_text(&self) -> String {
+        self.local_identity.code().to_string()
+    }
+
+    #[must_use]
+    pub fn friend_count(&self) -> usize {
+        self.friends.len()
+    }
+
+    #[must_use]
+    pub fn friend_code_texts(&self) -> Vec<String> {
+        self.friends.iter().map(ToString::to_string).collect()
+    }
+
+    pub fn add_friend_code(&mut self, code_text: &str) -> Result<(), String> {
+        let code = IdentityCode::from_str(code_text.trim()).map_err(|error| error.to_string())?;
+        if !self.friends.insert(code) {
+            return Err("friend-already-added".to_owned());
+        }
+        self.persist_friends();
+        Ok(())
+    }
+
+    pub fn remove_friend_code(&mut self, code_text: &str) -> Result<(), String> {
+        let code = IdentityCode::from_str(code_text.trim()).map_err(|error| error.to_string())?;
+        if !self.friends.remove(&code) {
+            return Err("friend-missing".to_owned());
+        }
+        self.persist_friends();
+        Ok(())
+    }
+
+    fn elapsed_session_time(&self) -> Duration {
+        self.session_started_at
+            .map_or(Duration::ZERO, |started_at| started_at.elapsed())
+    }
+
+    pub fn load_selected_save(&mut self) {
+        self.activate_menu_selection();
+    }
+
+    pub fn rename_selected_save(&mut self) {
+        let (save_dir, requested_name) = match &self.screen {
+            AppScreen::StartMenu(menu) => (
+                menu.selected_save()
+                    .map(|save| save.save_dir.clone())
+                    .expect("rename requested without a selected save"),
+                menu.rename_buffer().to_owned(),
+            ),
+            AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => unreachable!("rename only available from start menu"),
+        };
+        let renamed_dir =
+            save::rename_save_slot(&save_dir, &requested_name).expect("rename save slot");
+        if self.save_dir == save_dir {
+            self.save_dir = renamed_dir;
+        }
+        self.refresh_start_menu_saves();
+    }
+
+    pub fn delete_selected_save(&mut self) {
+        let save_dir = match &self.screen {
+            AppScreen::StartMenu(menu) => menu
+                .selected_save()
+                .map(|save| save.save_dir.clone())
+                .expect("delete requested without a selected save"),
+            AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => unreachable!("delete only available from start menu"),
+        };
+        save::delete_save_slot(&save_dir).expect("delete save slot");
+        self.refresh_start_menu_saves();
+    }
+
+    pub fn export_selected_save(&mut self) {
+        let (save_dir, default_name) = match &self.screen {
+            AppScreen::StartMenu(menu) => {
+                let save = menu
+                    .selected_save()
+                    .expect("export requested without a selected save");
+                (
+                    save.save_dir.clone(),
+                    save::archive_file_name(&save.directory_name),
+                )
+            }
+            AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => unreachable!("export only available from start menu"),
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Cosmos save archive", &["zip"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        let path = save::normalize_archive_path(path);
+        save::export_save_slot(&save_dir, &path).expect("export save slot");
+    }
+
+    pub fn import_save_archive(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Cosmos save archive", &["zip"])
+            .pick_file()
+        else {
+            return;
+        };
+        let imported_dir = save::import_save_slot(&path).expect("import save slot");
+        self.refresh_start_menu_saves();
+        if let AppScreen::StartMenu(menu) = &mut self.screen {
+            menu.select(StartMenuAction::Continue);
+            menu.open_save_browser();
+            let index = menu
+                .save_slots()
+                .iter()
+                .position(|save| save.save_dir == imported_dir)
+                .expect("imported save is missing from refreshed start menu");
+            menu.select_save(index);
+        }
+    }
+
+    #[must_use]
+    pub fn remote_loading_launch(&self) -> Option<RemoteSessionLaunch> {
+        match &self.screen {
+            AppScreen::InGame(_) => self.pending_remote_launch.clone(),
+            AppScreen::RemoteLoading(state) => Some(state.launch().clone()),
+            AppScreen::StartMenu(_)
+            | AppScreen::Loading(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => None,
+        }
+    }
+
+    pub fn set_remote_loading_phase(&mut self, phase: LoadingPhase) {
+        match &mut self.screen {
+            AppScreen::InGame(_) if self.pending_remote_launch.is_some() => {
+                self.in_game_remote_loading_phase = Some(phase);
+            }
+            AppScreen::InGame(_) => {
+                panic!("remote loading phase can only update during remote loading")
+            }
+            AppScreen::RemoteLoading(state) => state.set_phase(phase),
+            AppScreen::StartMenu(_)
+            | AppScreen::Loading(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => {
+                panic!("remote loading phase can only update during remote loading")
+            }
+        }
+    }
+
+    pub fn enter_remote_game(&mut self, game_mode: GameMode) {
+        let active_planet = self
+            .planets
+            .get_by_name("start")
+            .expect("missing start planet definition")
+            .clone();
+        let world = GameWorld::new(
+            self.planets.clone(),
+            self.biomes.clone(),
+            self.vegetation.clone(),
+            self.pois.clone(),
+            self.creatures.clone(),
+            self.behaviors.clone(),
+        );
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            game_mode,
+            self.items.clone(),
+            self.materials.clone(),
+            self.machines.clone(),
+            self.recipes.clone(),
+            self.achievements.clone(),
+        );
+        session.configure_as_remote_client(self.local_identity.code());
+        self.remote_session_active = true;
+        self.session_started_at = Some(Instant::now());
+        self.pending_remote_launch = None;
+        self.in_game_remote_loading_phase = None;
+        self.screen = AppScreen::InGame(session);
+    }
+
+    #[must_use]
+    pub fn can_host_current_session(&self) -> bool {
+        matches!(self.screen, AppScreen::InGame(_)) && !self.remote_session_active
+    }
+
+    pub fn host_current_session(&mut self) {
+        assert!(
+            self.can_host_current_session(),
+            "host current session requires a local in-game session"
+        );
+        let elapsed = self.elapsed_session_time();
+        let player_position = match &self.screen {
+            AppScreen::InGame(session) => {
+                save::save_singleplayer_session(&self.save_dir, session, elapsed)
+                    .expect("save current singleplayer session before opening host");
+                session.player_position()
+            }
+            AppScreen::StartMenu(_)
+            | AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => panic!("host current session requires in-game screen"),
+        };
+        let launch = self.host_launch(
+            DisplayName::new(self.local_identity.code().to_string())
+                .expect("identity code must remain a valid host display name"),
+            DEFAULT_HOST_PORT,
+            save::world_database_path(&self.save_dir),
+            subscribe_region_from_center(player_position.to_chunk_and_local().0, 1),
+        );
+        let AppScreen::InGame(session) = &mut self.screen else {
+            panic!("host current session requires in-game screen")
+        };
+        session.configure_as_remote_client(self.local_identity.code());
+        self.pending_remote_launch = Some(launch);
+        self.in_game_remote_loading_phase = Some(LoadingPhase::OpenHost);
+        self.remote_session_active = true;
+    }
+
+    pub fn complete_remote_loading(&mut self) {
+        self.pending_remote_launch = None;
+        self.in_game_remote_loading_phase = None;
+    }
+
+    #[must_use]
+    pub fn in_game_remote_loading_phase(&self) -> Option<LoadingPhase> {
+        self.in_game_remote_loading_phase
+    }
+
+    #[must_use]
+    pub fn remote_session_active(&self) -> bool {
+        self.remote_session_active
+    }
+
+    fn refresh_start_menu_saves(&mut self) {
+        let saves = save::list_save_slots().expect("list save slots");
+        if let AppScreen::StartMenu(menu) = &mut self.screen {
+            menu.replace_saves(saves);
+        }
+    }
+
+    fn host_launch(
+        &self,
+        player_name: DisplayName,
+        port: u16,
+        storage_path: PathBuf,
+        region: cosmos_net::SubscribeRegion,
+    ) -> RemoteSessionLaunch {
+        RemoteSessionLaunch::Host(HostSessionLaunch {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            storage_path,
+            player_name,
+            session: next_session_id(),
+            protocol: cosmos_server::ServerConfig::CURRENT_PROTOCOL,
+            region,
+        })
+    }
+}
+
+fn next_session_id() -> cosmos_net::SessionId {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is before unix epoch")
+        .as_millis();
+    cosmos_net::SessionId(u64::try_from(millis).expect("unix epoch milliseconds overflowed u64"))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::{AppScreen, CosmosApp};
+    use crate::game_mode::GameMode;
+    use crate::i18n::{Language, Localizer};
+    use crate::identity::{FriendList, LocalIdentity};
+    use crate::ingame::InGameSession;
+    use crate::loading::LoadingPhase;
+    use crate::menu::{DEFAULT_HOST_PORT, StartMenuAction, StartMenuState};
+    use crate::network_session::RemoteSessionLaunch;
+    use crate::save;
+    use crate::settings::AppSettings;
+    use cosmos_compiled_assets as compiled_assets;
+    use cosmos_planet::{GameWorld, SpawnArea};
+
+    fn test_app(save_dir: std::path::PathBuf) -> CosmosApp {
+        let planets = compiled_assets::planets();
+        let biomes = compiled_assets::biomes();
+        let vegetation = compiled_assets::vegetation();
+        let pois = compiled_assets::pois();
+        let items = compiled_assets::items();
+        let materials = compiled_assets::materials();
+        let machines = compiled_assets::machines();
+        let recipes = compiled_assets::recipes();
+        let achievements = compiled_assets::achievements();
+        let creatures = compiled_assets::creatures();
+        let behaviors = compiled_assets::behaviors();
+        let settings = AppSettings::default();
+        let mut menu = StartMenuState::default();
+        let local_identity = LocalIdentity::from_secret_bytes([3; 32]);
+        menu.set_default_player_name(local_identity.code().to_string());
+        CosmosApp {
+            screen: AppScreen::StartMenu(menu),
+            planets,
+            biomes,
+            vegetation,
+            pois,
+            items,
+            materials,
+            machines,
+            recipes,
+            achievements,
+            creatures,
+            behaviors,
+            localizer: Localizer::load(Language::English),
+            save_dir,
+            settings,
+            settings_path: std::path::PathBuf::from("settings.toml"),
+            local_identity,
+            friends: FriendList::default(),
+            friends_path: std::path::PathBuf::from("friends.toml"),
+            session_started_at: None,
+            remote_session_active: false,
+            pending_remote_launch: None,
+            in_game_remote_loading_phase: None,
+        }
+    }
+
+    fn test_session(app: &CosmosApp) -> InGameSession {
+        let active_planet = app
+            .planets
+            .get_by_name("start")
+            .expect("start planet definition")
+            .clone();
+        let mut world = GameWorld::new(
+            app.planets.clone(),
+            app.biomes.clone(),
+            app.vegetation.clone(),
+            app.pois.clone(),
+            app.creatures.clone(),
+            app.behaviors.clone(),
+        );
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
+        InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            app.items.clone(),
+            app.materials.clone(),
+            app.machines.clone(),
+            app.recipes.clone(),
+            app.achievements.clone(),
+        )
+    }
+
+    #[test]
+    fn host_current_session_uses_current_save_database() {
+        let tempdir = TempDir::new().expect("create tempdir");
+        let save_dir = tempdir.path().join("slot");
+        let mut app = test_app(save_dir.clone());
+        app.screen = AppScreen::InGame(test_session(&app));
+
+        app.host_current_session();
+
+        assert!(matches!(app.screen, AppScreen::InGame(_)));
+        let Some(RemoteSessionLaunch::Host(config)) = app.remote_loading_launch() else {
+            panic!("hosting current session must queue host launch");
+        };
+        assert_eq!(config.storage_path, save::world_database_path(&save_dir));
+        assert_eq!(
+            config.bind_addr,
+            std::net::SocketAddr::from(([127, 0, 0, 1], DEFAULT_HOST_PORT))
+        );
+        assert!(save::world_database_path(&save_dir).exists());
+        assert_eq!(
+            app.in_game_remote_loading_phase(),
+            Some(LoadingPhase::OpenHost)
+        );
+    }
+
+    #[test]
+    fn menu_host_game_uses_current_save_database() {
+        let tempdir = TempDir::new().expect("create tempdir");
+        let save_dir = tempdir.path().join("slot");
+        let mut app = test_app(save_dir.clone());
+        let AppScreen::StartMenu(menu) = &mut app.screen else {
+            panic!("test app must start on start menu");
+        };
+        menu.select(StartMenuAction::HostGame);
+        menu.player_name_buffer_mut().push_str("hoster");
+
+        app.activate_menu_selection();
+
+        let AppScreen::RemoteLoading(state) = &app.screen else {
+            panic!("menu host action must enter remote loading");
+        };
+        let RemoteSessionLaunch::Host(config) = state.launch() else {
+            panic!("menu host action must create host launch");
+        };
+        assert_eq!(config.storage_path, save::world_database_path(&save_dir));
     }
 }

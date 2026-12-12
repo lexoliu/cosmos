@@ -8,6 +8,7 @@ use crate::chunk::ChunkData;
 pub struct VoxelWorld {
     chunks: FxHashMap<ChunkCoord, ChunkData>,
     dirty: FxHashSet<ChunkCoord>,
+    edited: FxHashSet<ChunkCoord>,
 }
 
 impl VoxelWorld {
@@ -34,11 +35,13 @@ impl VoxelWorld {
     pub fn get_chunk_mut(&mut self, coord: ChunkCoord) -> Option<&mut ChunkData> {
         let chunk = self.chunks.get_mut(&coord)?;
         self.dirty.insert(coord);
+        self.edited.insert(coord);
         Some(chunk)
     }
 
     pub fn get_or_create_chunk(&mut self, coord: ChunkCoord) -> &mut ChunkData {
         self.dirty.insert(coord);
+        self.edited.insert(coord);
         self.chunks
             .entry(coord)
             .or_insert_with(|| ChunkData::new(coord))
@@ -52,7 +55,24 @@ impl VoxelWorld {
 
     pub fn remove_chunk(&mut self, coord: ChunkCoord) -> Option<ChunkData> {
         self.dirty.insert(coord);
+        self.edited.remove(&coord);
         self.chunks.remove(&coord)
+    }
+
+    /// Whether anything has reached into this chunk since it was generated.
+    ///
+    /// Terrain is a deterministic function of the planet and the coordinate,
+    /// so an untouched chunk can be dropped and regenerated identically later.
+    /// A chunk somebody has built in cannot: unloading it would throw the
+    /// player's work away. Generation itself does not set this — only the
+    /// paths that hand out `&mut ChunkData`.
+    #[must_use]
+    pub fn is_edited(&self, coord: ChunkCoord) -> bool {
+        self.edited.contains(&coord)
+    }
+
+    pub fn edited_chunks(&self) -> impl Iterator<Item = ChunkCoord> + '_ {
+        self.edited.iter().copied()
     }
 
     #[must_use]
@@ -68,7 +88,6 @@ impl VoxelWorld {
         self.get_or_create_chunk(chunk_coord).set(local_pos, voxel)
     }
 
-    #[must_use]
     pub fn dirty_chunks(&self) -> impl Iterator<Item = ChunkCoord> + '_ {
         self.dirty.iter().copied()
     }

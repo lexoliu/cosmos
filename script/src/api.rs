@@ -1,7 +1,7 @@
 use bitcode::{Decode, Encode};
 use cosmos_core::voxel::MaterialId;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode)]
 pub struct CellOffset {
     pub dx: i16,
     pub dy: i16,
@@ -31,12 +31,16 @@ pub struct AgricultureSensorRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 pub enum AgricultureActuator {
-    Harvest { offset: CellOffset },
+    Harvest {
+        offset: CellOffset,
+    },
     Plant {
         offset: CellOffset,
         seed_material: MaterialId,
     },
-    Fertilize { offset: CellOffset },
+    Fertilize {
+        offset: CellOffset,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
@@ -54,7 +58,9 @@ pub enum SignalIoRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 pub enum ContainerRequest {
-    List { offset: CellOffset },
+    List {
+        offset: CellOffset,
+    },
     Insert {
         offset: CellOffset,
         material: MaterialId,
@@ -80,10 +86,21 @@ pub enum SorterRequest {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub enum MachineRequest {
-    Status { offset: CellOffset },
-    Progress { offset: CellOffset },
+    Status {
+        offset: CellOffset,
+    },
+    Recipe {
+        offset: CellOffset,
+    },
+    Progress {
+        offset: CellOffset,
+    },
+    SetRecipe {
+        offset: CellOffset,
+        recipe_name: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
@@ -93,7 +110,7 @@ pub enum PowerRequest {
     Satisfaction { offset: CellOffset },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub enum ScriptApiRequest {
     AgricultureSensor(AgricultureSensorRequest),
     AgricultureActuator(AgricultureActuator),
@@ -109,7 +126,7 @@ pub enum ScriptApiRequest {
 mod tests {
     use super::{
         AgricultureActuator, AgricultureSensorKind, AgricultureSensorRequest, CellOffset,
-        ScriptApiRequest,
+        MachineRequest, ScriptApiRequest,
     };
 
     #[test]
@@ -122,7 +139,11 @@ mod tests {
             sensor,
             ScriptApiRequest::AgricultureSensor(AgricultureSensorRequest {
                 kind: AgricultureSensorKind::CropHarvestable,
-                offset: CellOffset { dx: 1, dy: 0, dz: -1 },
+                offset: CellOffset {
+                    dx: 1,
+                    dy: 0,
+                    dz: -1
+                },
             })
         ));
 
@@ -136,6 +157,25 @@ mod tests {
                 seed_material: 7,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn machine_requests_preserve_recipe_name_payload() {
+        let request = ScriptApiRequest::Machine(MachineRequest::SetRecipe {
+            offset: CellOffset::new(1, 0, 0),
+            recipe_name: "iron_ingot".to_owned(),
+        });
+        assert!(matches!(
+            request,
+            ScriptApiRequest::Machine(MachineRequest::SetRecipe {
+                offset: CellOffset {
+                    dx: 1,
+                    dy: 0,
+                    dz: 0
+                },
+                recipe_name
+            }) if recipe_name == "iron_ingot"
         ));
     }
 }

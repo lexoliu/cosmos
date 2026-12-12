@@ -1,0 +1,12 @@
+name: Reclaim runner disk
+description: Remove unused preinstalled toolchains so workspace artifacts fit on hosted runners.
+runs:
+  using: composite
+  steps:
+    # A hosted runner has ~14 GB free; this workspace's dependency graph
+    # overflows it.
+    - shell: bash
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                    /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+        df -h /

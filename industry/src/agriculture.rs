@@ -1,13 +1,17 @@
+use std::fmt::{Display, Formatter};
+
 use rustc_hash::FxHashMap;
 
-use cosmos_core::coord::{ChunkCoord, LocalPos};
+use cosmos_core::coord::{ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::crop::{CropId, CropRegistry};
 use cosmos_core::material::MaterialRegistry;
+use cosmos_core::voxel::MaterialId;
 use cosmos_voxel::VoxelWorld;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CropState {
     pub crop_id: CropId,
+    pub resting_material: MaterialId,
     pub stage: u8,
     pub progress: u32,
     pub water_deficit: f32,
@@ -55,6 +59,135 @@ pub struct AgricultureStepStats {
     pub harvestable_crops: usize,
     pub irrigated_soils: usize,
     pub stressed_crops: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgricultureActionError {
+    MissingSoil,
+    CropAlreadyPresent,
+    MissingCrop,
+    CropNotHarvestable,
+    UnknownSeedMaterial(MaterialId),
+}
+
+impl Display for AgricultureActionError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingSoil => f.write_str("target is missing soil overlay"),
+            Self::CropAlreadyPresent => f.write_str("target already contains a crop"),
+            Self::MissingCrop => f.write_str("target is missing crop overlay"),
+            Self::CropNotHarvestable => f.write_str("target crop is not harvestable"),
+            Self::UnknownSeedMaterial(material) => {
+                write!(f, "seed material {material} does not map to any crop")
+            }
+        }
+    }
+}
+
+#[must_use]
+pub fn crop_for_seed_material(crops: &CropRegistry, seed_material: MaterialId) -> Option<CropId> {
+    crops
+        .iter()
+        .find_map(|(crop_id, crop)| (crop.seed_material == seed_material).then_some(crop_id))
+}
+
+pub fn plant_crop(
+    world: &mut VoxelWorld,
+    agriculture: &mut FxHashMap<ChunkCoord, ChunkAgriData>,
+    crops: &CropRegistry,
+    pos: WorldPos,
+    seed_material: MaterialId,
+) -> Result<(), AgricultureActionError> {
+    let (coord, local) = pos.to_chunk_and_local();
+    let chunk_agri = agriculture
+        .get_mut(&coord)
+        .ok_or(AgricultureActionError::MissingSoil)?;
+    if !chunk_agri.soils.contains_key(&local) {
+        return Err(AgricultureActionError::MissingSoil);
+    }
+    if chunk_agri.crops.contains_key(&local) {
+        return Err(AgricultureActionError::CropAlreadyPresent);
+    }
+    let crop_id = crop_for_seed_material(crops, seed_material)
+        .ok_or(AgricultureActionError::UnknownSeedMaterial(seed_material))?;
+    let crop_def = crops
+        .get(crop_id)
+        .unwrap_or_else(|| panic!("missing crop definition {crop_id}"));
+    let stage = crop_def.stage(0);
+    let resting_material = world.get_voxel(pos).material;
+    let mut voxel = world.get_voxel(pos);
+    voxel.material = stage.model_material;
+    let _ = world.set_voxel(pos, voxel);
+    chunk_agri.crops.insert(
+        local,
+        CropState {
+            crop_id,
+            resting_material,
+            stage: 0,
+            progress: 0,
+            water_deficit: 0.0,
+            nutrient_deficit: 0.0,
+            harvestable: false,
+        },
+    );
+    Ok(())
+}
+
+pub fn fertilize_crop(
+    agriculture: &mut FxHashMap<ChunkCoord, ChunkAgriData>,
+    pos: WorldPos,
+) -> Result<(), AgricultureActionError> {
+    let (coord, local) = pos.to_chunk_and_local();
+    let chunk_agri = agriculture
+        .get_mut(&coord)
+        .ok_or(AgricultureActionError::MissingSoil)?;
+    let soil = chunk_agri
+        .soils
+        .get_mut(&local)
+        .ok_or(AgricultureActionError::MissingSoil)?;
+    soil.nutrient = 1.0;
+    Ok(())
+}
+
+pub fn harvest_crop(
+    world: &mut VoxelWorld,
+    agriculture: &mut FxHashMap<ChunkCoord, ChunkAgriData>,
+    crops: &CropRegistry,
+    pos: WorldPos,
+) -> Result<(), AgricultureActionError> {
+    let (coord, local) = pos.to_chunk_and_local();
+    let chunk_agri = agriculture
+        .get_mut(&coord)
+        .ok_or(AgricultureActionError::MissingCrop)?;
+    let crop = chunk_agri
+        .crops
+        .get_mut(&local)
+        .ok_or(AgricultureActionError::MissingCrop)?;
+    if !crop.harvestable {
+        return Err(AgricultureActionError::CropNotHarvestable);
+    }
+    let crop_def = crops
+        .get(crop.crop_id)
+        .unwrap_or_else(|| panic!("missing crop definition {}", crop.crop_id));
+    let next_material;
+    if crop_def.can_ratoon {
+        crop.stage = 0;
+        crop.progress = 0;
+        crop.water_deficit = 0.0;
+        crop.nutrient_deficit = 0.0;
+        crop.harvestable = false;
+        next_material = crop_def.stage(0).model_material;
+    } else {
+        next_material = crop.resting_material;
+        chunk_agri
+            .crops
+            .remove(&local)
+            .expect("harvested crop must still exist");
+    }
+    let mut voxel = world.get_voxel(pos);
+    voxel.material = next_material;
+    let _ = world.set_voxel(pos, voxel);
+    Ok(())
 }
 
 pub fn step_agriculture(
@@ -211,11 +344,17 @@ mod tests {
     use cosmos_core::voxel::Voxel;
     use cosmos_voxel::VoxelWorld;
 
-    use super::{AgricultureConfig, ChunkAgriData, CropState, SoilState, step_agriculture};
+    use super::{
+        AgricultureConfig, ChunkAgriData, CropState, SoilState, fertilize_crop, harvest_crop,
+        plant_crop, step_agriculture,
+    };
 
     fn wheat_registry() -> CropRegistry {
-        CropRegistry::from_toml_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/crops.toml")))
-            .expect("parse crops.toml")
+        CropRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/crops.toml"
+        )))
+        .expect("parse crops.toml")
     }
 
     fn materials() -> MaterialRegistry {
@@ -248,6 +387,7 @@ mod tests {
                     local,
                     CropState {
                         crop_id: 0,
+                        resting_material: 2,
                         stage: 0,
                         progress: 1,
                         water_deficit: 0.0,
@@ -356,6 +496,7 @@ mod tests {
                     local,
                     CropState {
                         crop_id: 0,
+                        resting_material: 2,
                         stage: 0,
                         progress: 0,
                         water_deficit: 0.0,
@@ -386,5 +527,125 @@ mod tests {
         let crop = &agriculture[&coord].crops[&local];
         assert!(crop.water_deficit > 0.0);
         assert!(crop.nutrient_deficit > 0.0);
+    }
+
+    #[test]
+    fn planting_crop_consumes_seed_mapping_and_updates_voxel() {
+        let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+        let local = LocalPos::new(1, 1, 1);
+        let pos = coord.to_world_pos(local);
+        let mut world = VoxelWorld::new();
+        let _ = world.set_voxel(
+            pos,
+            Voxel {
+                material: 2,
+                temperature: 293,
+                ..Voxel::VACUUM
+            },
+        );
+        let mut agriculture = FxHashMap::from_iter([(
+            coord,
+            ChunkAgriData {
+                crops: FxHashMap::default(),
+                soils: FxHashMap::from_iter([(
+                    local,
+                    SoilState {
+                        moisture: 0.8,
+                        nutrient: 0.8,
+                    },
+                )]),
+            },
+        )]);
+
+        plant_crop(&mut world, &mut agriculture, &wheat_registry(), pos, 2).expect("plant crop");
+
+        let crop = agriculture
+            .get(&coord)
+            .and_then(|chunk| chunk.crops.get(&local))
+            .expect("crop should exist after planting");
+        assert_eq!(crop.crop_id, 0);
+        assert_eq!(crop.resting_material, 2);
+        assert_eq!(world.get_voxel(pos).material, 2);
+    }
+
+    #[test]
+    fn fertilizing_crop_restores_full_soil_nutrient() {
+        let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+        let local = LocalPos::new(1, 1, 1);
+        let pos = coord.to_world_pos(local);
+        let mut agriculture = FxHashMap::from_iter([(
+            coord,
+            ChunkAgriData {
+                crops: FxHashMap::default(),
+                soils: FxHashMap::from_iter([(
+                    local,
+                    SoilState {
+                        moisture: 0.4,
+                        nutrient: 0.1,
+                    },
+                )]),
+            },
+        )]);
+
+        fertilize_crop(&mut agriculture, pos).expect("fertilize crop");
+
+        assert_eq!(
+            agriculture
+                .get(&coord)
+                .and_then(|chunk| chunk.soils.get(&local))
+                .expect("soil should exist after fertilize")
+                .nutrient,
+            1.0
+        );
+    }
+
+    #[test]
+    fn harvesting_crop_restores_resting_material() {
+        let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+        let local = LocalPos::new(1, 1, 1);
+        let pos = coord.to_world_pos(local);
+        let mut world = VoxelWorld::new();
+        let _ = world.set_voxel(
+            pos,
+            Voxel {
+                material: 3,
+                temperature: 293,
+                ..Voxel::VACUUM
+            },
+        );
+        let mut agriculture = FxHashMap::from_iter([(
+            coord,
+            ChunkAgriData {
+                crops: FxHashMap::from_iter([(
+                    local,
+                    CropState {
+                        crop_id: 0,
+                        resting_material: 2,
+                        stage: 1,
+                        progress: 0,
+                        water_deficit: 0.0,
+                        nutrient_deficit: 0.0,
+                        harvestable: true,
+                    },
+                )]),
+                soils: FxHashMap::from_iter([(
+                    local,
+                    SoilState {
+                        moisture: 0.8,
+                        nutrient: 0.8,
+                    },
+                )]),
+            },
+        )]);
+
+        harvest_crop(&mut world, &mut agriculture, &wheat_registry(), pos).expect("harvest crop");
+
+        assert_eq!(world.get_voxel(pos).material, 2);
+        assert!(
+            agriculture
+                .get(&coord)
+                .and_then(|chunk| chunk.crops.get(&local))
+                .is_none()
+        );
     }
 }

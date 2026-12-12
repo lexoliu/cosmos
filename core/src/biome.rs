@@ -17,10 +17,23 @@ pub struct BiomeDef {
     pub precipitation: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BiomeOreWeight {
     pub material: MaterialId,
     pub weight: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaticBiomeDef {
+    pub name: &'static str,
+    pub surface_material: MaterialId,
+    pub subsurface_material: MaterialId,
+    pub vegetation_density: f32,
+    pub tree_species: &'static [&'static str],
+    pub creature_species: &'static [&'static str],
+    pub ore_weights: &'static [BiomeOreWeight],
+    pub base_temperature: f32,
+    pub precipitation: f32,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -29,6 +42,34 @@ pub struct BiomeRegistry {
 }
 
 impl BiomeRegistry {
+    #[must_use]
+    pub fn from_static_biomes(biomes: &'static [StaticBiomeDef]) -> Self {
+        Self::new(
+            biomes
+                .iter()
+                .map(|biome| BiomeDef {
+                    name: biome.name.to_owned(),
+                    surface_material: biome.surface_material,
+                    subsurface_material: biome.subsurface_material,
+                    vegetation_density: biome.vegetation_density,
+                    tree_species: biome
+                        .tree_species
+                        .iter()
+                        .map(|species| (*species).to_owned())
+                        .collect(),
+                    creature_species: biome
+                        .creature_species
+                        .iter()
+                        .map(|species| (*species).to_owned())
+                        .collect(),
+                    ore_weights: biome.ore_weights.to_vec(),
+                    base_temperature: biome.base_temperature,
+                    precipitation: biome.precipitation,
+                })
+                .collect(),
+        )
+    }
+
     #[must_use]
     pub fn new(biomes: Vec<BiomeDef>) -> Self {
         for biome in &biomes {
@@ -99,7 +140,6 @@ impl BiomeRegistry {
         self.biomes.is_empty()
     }
 
-    #[must_use]
     pub fn iter(&self) -> impl Iterator<Item = (BiomeId, &BiomeDef)> {
         self.biomes
             .iter()

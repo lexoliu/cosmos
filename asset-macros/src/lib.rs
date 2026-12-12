@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use cosmos_core::achievement::{AchievementRegistry, StaticAchievementCriteria};
+use cosmos_core::achievement::{AchievementCriteria, AchievementRegistry};
 use cosmos_core::behavior::{BehaviorNode, BehaviorTreeRegistry};
 use cosmos_core::biome::{BiomeDef, BiomeOreWeight, BiomeRegistry};
 use cosmos_core::creature::{CreatureDef, CreatureRegistry};
@@ -20,41 +20,45 @@ use quote::quote;
 
 #[proc_macro]
 pub fn cosmos_asset(input: TokenStream) -> TokenStream {
-    let spec = parse_spec(input);
+    let spec = match syn::parse2::<AssetSpec>(input.into()) {
+        Ok(spec) => spec,
+        Err(error) => return error.into_compile_error().into(),
+    };
     match expand_asset(&spec) {
         Ok(tokens) => tokens.into(),
-        Err(error) => quote!(compile_error!(#error);).into(),
+        Err(error) => error.into_compile_error().into(),
     }
 }
 
 struct AssetSpec {
-    kind: String,
-    path: String,
+    kind: syn::LitStr,
+    path: syn::LitStr,
 }
 
-fn parse_spec(input: TokenStream) -> AssetSpec {
-    let input = input.to_string();
-    let mut parts = input.split(',').map(str::trim);
-    let kind = parts
-        .next()
-        .expect("asset kind")
-        .trim_matches('"')
-        .to_owned();
-    let path = parts
-        .next()
-        .expect("asset path")
-        .trim_matches('"')
-        .to_owned();
-    AssetSpec { kind, path }
+impl syn::parse::Parse for AssetSpec {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let kind: syn::LitStr = input.parse()?;
+        let _comma: syn::Token![,] = input.parse()?;
+        let path: syn::LitStr = input.parse()?;
+        if input.peek(syn::Token![,]) {
+            let _trailing: syn::Token![,] = input.parse()?;
+        }
+        if !input.is_empty() {
+            return Err(input.error("expected `cosmos_asset!(\"kind\", \"path\")`"));
+        }
+        Ok(Self { kind, path })
+    }
 }
 
-fn expand_asset(spec: &AssetSpec) -> Result<proc_macro2::TokenStream, String> {
+fn expand_asset(spec: &AssetSpec) -> Result<proc_macro2::TokenStream, syn::Error> {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
-        .map_err(|error| error.to_string())?;
-    let asset_path = manifest_dir.join(&spec.path);
-    let source = fs::read_to_string(&asset_path).map_err(|error| error.to_string())?;
-    match spec.kind.as_str() {
+        .map_err(|error| syn::Error::new(Span::call_site(), error.to_string()))?;
+    let asset_path = manifest_dir.join(spec.path.value());
+    let source = fs::read_to_string(&asset_path)
+        .map_err(|error| syn::Error::new(spec.path.span(), error.to_string()))?;
+    let kind = spec.kind.value();
+    let expanded = match kind.as_str() {
         "materials" => expand_materials(&source),
         "items" => expand_items(&source),
         "machines" => expand_machines(&source),
@@ -67,8 +71,14 @@ fn expand_asset(spec: &AssetSpec) -> Result<proc_macro2::TokenStream, String> {
         "pois" => expand_pois(&source),
         "creatures" => expand_creatures(&source),
         "behavior_trees" => expand_behavior_trees(&source),
-        other => Err(format!("unsupported cosmos_asset kind: {other}")),
-    }
+        other => {
+            return Err(syn::Error::new(
+                spec.kind.span(),
+                format!("unsupported cosmos_asset kind: {other}"),
+            ));
+        }
+    };
+    expanded.map_err(|error| syn::Error::new(spec.path.span(), error))
 }
 
 fn expand_materials(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -276,10 +286,7 @@ fn expand_achievements(source: &str) -> Result<proc_macro2::TokenStream, String>
         let description = syn::LitStr::new(&achievement.description, Span::call_site());
         let parent = option_lit_str(achievement.parent.as_ref().map(|parent| parent.as_str()));
         let hidden = achievement.hidden;
-        let criteria = expand_achievement_criteria(&StaticAchievementCriteria {
-            event: Box::leak(achievement.criteria.event.clone().into_boxed_str()),
-            target: achievement.criteria.target,
-        });
+        let criteria = expand_achievement_criteria(&achievement.criteria);
         entries.push(quote! {
             cosmos_core::achievement::StaticAchievementDef {
                 id: #id,
@@ -847,8 +854,8 @@ fn expand_recipe_slots(slots: &[RecipeSlot]) -> proc_macro2::TokenStream {
     quote! { &[#(#entries),*] }
 }
 
-fn expand_achievement_criteria(criteria: &StaticAchievementCriteria) -> proc_macro2::TokenStream {
-    let event = syn::LitStr::new(criteria.event, Span::call_site());
+fn expand_achievement_criteria(criteria: &AchievementCriteria) -> proc_macro2::TokenStream {
+    let event = syn::LitStr::new(&criteria.event, Span::call_site());
     let target = criteria.target;
     quote! {
         cosmos_core::achievement::StaticAchievementCriteria {
@@ -1285,5 +1292,33 @@ fn option_lit_str(value: Option<&str>) -> proc_macro2::TokenStream {
             quote!(Some(#value))
         }
         None => quote!(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AssetSpec;
+
+    #[test]
+    fn parses_asset_spec_with_and_without_trailing_comma() {
+        let parsed: AssetSpec = syn::parse2(quote::quote!("materials", "../assets/materials.toml"))
+            .expect("basic spec should parse");
+        assert_eq!(parsed.kind.value(), "materials");
+        assert_eq!(parsed.path.value(), "../assets/materials.toml");
+
+        let with_comma: AssetSpec =
+            syn::parse2(quote::quote!("creatures", "assets/creatures.toml",))
+                .expect("trailing comma spec should parse");
+        assert_eq!(with_comma.kind.value(), "creatures");
+        assert_eq!(with_comma.path.value(), "assets/creatures.toml");
+    }
+
+    #[test]
+    fn rejects_malformed_asset_spec() {
+        assert!(
+            syn::parse2::<AssetSpec>(quote::quote!(materials, "assets/materials.toml")).is_err()
+        );
+        assert!(syn::parse2::<AssetSpec>(quote::quote!("materials")).is_err());
+        assert!(syn::parse2::<AssetSpec>(quote::quote!("materials", "a.toml", "extra")).is_err());
     }
 }

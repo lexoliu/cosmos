@@ -1274,7 +1274,6 @@ dependencies = [
  "anyhow",
  "bitcode",
  "clap",
- "cosmos-audio",
  "cosmos-compiled-assets",
  "cosmos-core",
  "cosmos-industry",

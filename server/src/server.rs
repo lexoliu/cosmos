@@ -7,10 +7,6 @@ use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
-use cosmos_audio::{
-    AcousticMedium, AudioListenerState, STANDARD_AIR_SOUND_SPEED_MPS, VoiceListenerTarget,
-    VoiceRouting, VoiceSenderState,
-};
 use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
 use cosmos_core::actor::{
@@ -75,8 +71,6 @@ use tracing::{info, warn};
 pub const SERVER_TICK_MILLIS: u64 = 50;
 pub const CREATURE_RESPAWN_INTERVAL_TICKS: u64 = 180;
 pub const DIRTY_FLUSH_INTERVAL_TICKS: u64 = 100;
-const STANDARD_ATMOSPHERE_PRESSURE_KPA: f32 = 101.3;
-const THIN_ATMOSPHERE_DENSITY_CUTOFF: f32 = 0.75;
 const INVITE_CODE_PREFIX: &str = "INV";
 const INVITE_ID_BYTES: usize = 8;
 const INVITE_ID_ENCODED_LEN: usize = 13;
@@ -322,6 +316,32 @@ impl Default for ServerWorldConfig {
             auto_save_interval_seconds: 300,
             backup_count: 5,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VoiceRouting {
+    max_distance_voxels: u32,
+    server_gain_limit: f32,
+}
+
+impl Default for VoiceRouting {
+    fn default() -> Self {
+        Self {
+            max_distance_voxels: 256,
+            server_gain_limit: 1.0,
+        }
+    }
+}
+
+impl VoiceRouting {
+    fn within_range(self, a: WorldPos, b: WorldPos) -> bool {
+        let dx = (a.x - b.x) as f64;
+        let dy = (a.y - b.y) as f64;
+        let dz = (a.z - b.z) as f64;
+        let distance_sq = dx.mul_add(dx, dy.mul_add(dy, dz * dz));
+        let max_distance_sq = f64::from(self.max_distance_voxels).powi(2);
+        distance_sq <= max_distance_sq
     }
 }
 
@@ -1526,12 +1546,11 @@ impl Server {
         opus_data: Vec<u8>,
     ) -> Vec<SessionPacket> {
         let sender = self.player_for_session(session).clone();
-        let sender_state = VoiceSenderState {
-            sender_id: sender.player.0,
-            position: sender.position,
-            medium: self.voice_medium_at(sender.position),
-            emission_gain: 1.0,
-        };
+        if self.config.voice_routing.server_gain_limit <= 0.0
+            || !self.voice_medium_carries_sound(sender.position)
+        {
+            return Vec::new();
+        }
         let position = player_position_wire(sender.position);
         let mut packets = Vec::new();
         for client in self.clients.clone() {
@@ -1544,18 +1563,11 @@ impl Server {
                 .find(|state| state.player == client.player)
                 .expect("connected client missing player state")
                 .clone();
-            let target = VoiceListenerTarget::new(
-                listener.player.0,
-                AudioListenerState {
-                    position: listener.position,
-                    medium: self.voice_medium_at(listener.position),
-                },
-            );
-            if self
+            if !self
                 .config
                 .voice_routing
-                .delivery(sender_state, target)
-                .is_none()
+                .within_range(sender.position, listener.position)
+                || !self.voice_medium_carries_sound(listener.position)
             {
                 continue;
             }
@@ -2501,31 +2513,13 @@ impl Server {
         }
     }
 
-    fn voice_medium_at(&mut self, position: WorldPos) -> AcousticMedium {
+    fn voice_medium_carries_sound(&mut self, position: WorldPos) -> bool {
         let water = self
             .materials
             .id_of("water")
             .expect("materials.toml must define water");
         let voxel = self.world.get_voxel_lazy(position);
-        if voxel.material == water {
-            return AcousticMedium::Underwater;
-        }
-        if voxel.pressure == 0 {
-            return AcousticMedium::Vacuum;
-        }
-
-        let density =
-            (f32::from(voxel.pressure) / STANDARD_ATMOSPHERE_PRESSURE_KPA).clamp(0.0, 1.0);
-        if density < THIN_ATMOSPHERE_DENSITY_CUTOFF {
-            AcousticMedium::ThinAtmosphere {
-                density,
-                sound_speed: STANDARD_AIR_SOUND_SPEED_MPS,
-            }
-        } else {
-            AcousticMedium::Atmosphere {
-                sound_speed: STANDARD_AIR_SOUND_SPEED_MPS,
-            }
-        }
+        voxel.material == water || voxel.pressure != 0
     }
 
     fn robot_material(&self) -> MaterialId {
@@ -4509,9 +4503,8 @@ mod tests {
 
     use super::{
         CREATURE_RESPAWN_INTERVAL_TICKS, DisconnectRequest, PacketOutcome, Server, ServerConfig,
-        ServerPlayerMode, ServerWeatherKind, read_message_bytes, write_message_bytes,
+        ServerPlayerMode, ServerWeatherKind, VoiceRouting, read_message_bytes, write_message_bytes,
     };
-    use cosmos_audio::VoiceRouting;
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::direction::Direction;
     use cosmos_core::identity::DisplayName;

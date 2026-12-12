@@ -1,0 +1,72 @@
+//! Every WGSL source must parse and validate.
+//!
+//! Shader modules are built at runtime, so before this test a typo in a
+//! compute pass only surfaced as a device error after launching the game —
+//! and only on the machine that had a GPU. Running naga's front end and
+//! validator over the include-resolved sources catches the same errors in
+//! `cargo test`, headless, on any machine.
+
+use cosmos_render::ComputeShaderKind;
+use cosmos_render::shader::{resolve_includes, source_for, sources};
+use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+/// Sources that are not graph passes: the surface-format variants the
+/// presenter picks between at runtime. Graph passes come from
+/// [`ComputeShaderKind::ALL`] so this list cannot drift out of step with the
+/// pipeline inventory the way a second hand-maintained copy did.
+const PRESENT_SHADERS: &[(&str, &str)] = &[
+    ("composite_rgba16f.wgsl", sources::COMPOSITE_RGBA16F_WGSL),
+    ("present_bgra8.wgsl", sources::PRESENT_BGRA8_WGSL),
+    ("present_rgba16f.wgsl", sources::PRESENT_RGBA16F_WGSL),
+    (
+        "present_upscale_bgra8.wgsl",
+        sources::PRESENT_UPSCALE_BGRA8_WGSL,
+    ),
+    (
+        "present_upscale_rgba16f.wgsl",
+        sources::PRESENT_UPSCALE_RGBA16F_WGSL,
+    ),
+];
+
+fn all_shaders() -> Vec<(&'static str, &'static str)> {
+    ComputeShaderKind::ALL
+        .iter()
+        .map(|kind| (kind.label(), source_for(*kind)))
+        .chain(PRESENT_SHADERS.iter().copied())
+        .collect()
+}
+
+#[test]
+fn every_shader_parses_and_validates() {
+    for (label, source) in all_shaders() {
+        let resolved = resolve_includes(source);
+        let module = naga::front::wgsl::parse_str(&resolved).unwrap_or_else(|error| {
+            panic!(
+                "{label} failed to parse:\n{}",
+                error.emit_to_string(&resolved)
+            )
+        });
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{label} failed validation:\n{error:?}"));
+    }
+}
+
+/// The graph binds one `Params` uniform for every pass, so a pass that drifted
+/// to its own copy of the struct would read the buffer with a stale layout.
+#[test]
+fn passes_share_the_params_struct_rather_than_redeclaring_it() {
+    for (label, source) in all_shaders() {
+        if !source.contains("params: Params") {
+            continue;
+        }
+        assert!(
+            source.contains("//!include \"common/types.wgsl\""),
+            "{label} uses Params without including common/types.wgsl"
+        );
+        assert!(
+            !source.contains("struct Params {"),
+            "{label} declares its own Params instead of the shared one"
+        );
+    }
+}

@@ -1,30 +1,37 @@
 # 04b. Vegetation, Fauna, and Player Body
 
+This spec is a continuation of 04 — kept separate purely for length. All formulas use the SI units defined in spec 03 and obey the determinism rule defined in spec 04.
+
 ## Player body
 
-The player is a voxel entity — a small `VoxelBody` occupying roughly 1×2×1 voxels (width × height × depth). The game is **first-person only**: the local player never sees their own body model. Other players' bodies are fully visible and physically interact with the world.
+The player is a voxel entity — a small `VoxelBody` occupying roughly 1×2×1 voxels (1 m × 2 m × 1 m). The game is **first-person only**: the local player never sees their own body model. Other players' bodies are fully visible and physically interact with the world.
 
 ### Body structure
 
 ```
 PlayerBody {
-    body: VoxelBody,                    // reuses existing rigid body system
+    body: VoxelBody,                    // reuses the existing rigid body system
     parts: PlayerBodyParts,
     stats: PlayerStats,
     equipment: EquipmentSlots,
     movement: MovementState,
 }
 
-PlayerBodyParts {
-    head: BodyPartState,                // perception center (camera origin)
-    torso: BodyPartState,               // core HP pool
-    left_arm: BodyPartState,            // tool use speed
-    right_arm: BodyPartState,           // tool use speed
-    left_leg: BodyPartState,            // movement speed
-    right_leg: BodyPartState,           // movement speed
+#[derive(EnumIter, EnumCount, Eq, PartialEq, Hash, Copy, Clone)]
+enum BodyPart {
+    Head,
+    Torso,
+    LeftArm,
+    RightArm,
+    LeftLeg,
+    RightLeg,
 }
 
-BodyPartState {
+struct PlayerBodyParts {
+    state: EnumMap<BodyPart, BodyPartState>,
+}
+
+struct BodyPartState {
     health: f32,                        // 0.0 = destroyed
     material: MaterialId,               // flesh, bone, cybernetic (far-future)
 }
@@ -35,7 +42,7 @@ BodyPartState {
 Body part damage directly affects capability:
 
 | Part | Degradation effect |
-|------|--------------------|
+|---|---|
 | Head | Perception range reduced, screen blur overlay |
 | Torso | Maximum HP reduced proportionally |
 | Arm (either) | Tool swing speed reduced, accuracy reduced |
@@ -55,167 +62,162 @@ MovementState {
 }
 ```
 
-- **Walking**: voxel surface traversal, auto-step up 1-voxel ledges
-- **Jumping**: impulse applied to VoxelBody, height depends on leg health
-- **Swimming**: buoyancy from fluid system, oxygen consumption from survival stats
-- **Climbing**: adjacent vertical surface with climbable material → upward movement
-- **Zero-G EVA**: in vacuum outside gravity wells, jetpack thruster (consumes fuel)
-- **Fall damage**: velocity at ground impact → damage proportional to impact speed, applied to legs first
+- **Spherical radial alignment**: the player's local `up` vector aligns continuously to the active planet's radial unit normal `r_hat = normalize(pos - planet.center)` (smoothly unlocking to full 6-DoF roll/pitch/yaw outside planetary SOIs).
+- **Walking**: tangent-plane surface traversal with radial gravity `g = -G·M/r² · r_hat` and automatic step-up over 1-voxel (`1 m`) radial ledges so mid-latitude spherical voxel staircases traverse smoothly without snagging.
+- **Jumping**: radial outward impulse along `+r_hat`, peak height scaled by leg health.
+- **Swimming**: radial buoyancy proportional to submerged `fluid_level / 255.0`, oxygen consumption from survival stats.
+- **Climbing**: adjacent surface along tangent face with climbable material → radial upward movement.
+- **Zero-G EVA**: in microgravity outside atmospheres, backpack jetpack thrusters apply 6-DoF translation/stabilisation forces (consuming `jetpack_fuel`).
+- **Fall damage**: radial impact speed above safe landing threshold applies damage to `LeftLeg` / `RightLeg` first, spilling excess into `Torso`.
 
 ### Equipment as voxel overlay
 
-Equipment modifies the player's voxel body:
+Equipment occupies the five armour/utility slots defined in spec 02 (held tools and weapons live in the 9-slot `hotbar` and render on the right arm):
 
 ```
 EquipmentSlots {
-    helmet: Option<EquipmentDef>,       // radiation/temperature protection, oxygen supply
-    suit: Option<EquipmentDef>,         // pressure suit, thermal insulation, armor
-    backpack: Option<EquipmentDef>,     // inventory capacity, oxygen tank, jetpack fuel
-    tool: Option<EquipmentDef>,         // held tool/weapon (affects arm voxels visually)
+    helmet: Option<ItemStack>,          // head armour, radiation/thermal protection, O₂ feed
+    suit: Option<ItemStack>,            // torso pressure seal, thermal insulation, armour
+    legs: Option<ItemStack>,            // leg armour, thermal/radiation shielding
+    boots: Option<ItemStack>,           // foot armour, impact/traction modifiers
+    backpack: Option<ItemStack>,        // inventory slot bonus, O₂ tank seconds, EVA jetpack fuel
 }
 ```
 
-Equipment provides stat modifiers: temperature tolerance, radiation resistance, oxygen capacity, armor (damage reduction), inventory slots. Equipment is crafted from materials and wears down over use.
+Equipment provides stat modifiers: temperature tolerance, radiation resistance, oxygen capacity, armour (damage reduction), inventory slots. Equipment is crafted from materials and wears down over use.
 
 ### First-person rendering
 
-- The camera is positioned at the head body part's world position
-- The local player's body voxels are excluded from ray march (no self-intersection)
-- Other players' bodies are standard VoxelBody instances rendered through the normal S64 pipeline
-- Held tool/weapon renders as a small voxel model in the lower-right viewport (traditional FPS weapon view)
+- The camera is positioned at the head body part's world position.
+- The local player's body voxels are excluded from ray march (no self-intersection).
+- Other players' bodies are standard VoxelBody instances rendered through the normal S64 pipeline.
+- Held tool/weapon renders as a small voxel model in the lower-right viewport (traditional FPS weapon view).
 
 ### Death
 
 On death:
-- The player body becomes an inert VoxelBody (lootable debris containing inventory)
-- The player respawns at their set respawn point (bed/sleeping bag) with a fresh body and empty inventory
-- The corpse debris persists for a configurable duration before despawning
+
+- The player body becomes an inert VoxelBody (lootable debris containing inventory).
+- The player respawns at their set respawn point (bed/sleeping bag) with a fresh body and empty inventory.
+- The corpse debris persists for a configurable duration before despawning.
 
 ### Network
 
-Player body state is part of the existing `EntityUpdate` server packet. The server is authoritative over body part health, equipment, and position. Client prediction handles movement (already defined in spec 07).
+Player body part health is transmitted as a fixed-position array indexed by `BodyPart::iter()` order — never as an unordered `Vec`. The packet definition lives in spec 07.
 
 ## Vegetation system
 
-Vegetation is generated as voxel structures during chunk generation and grows dynamically through the simulation system.
+Vegetation is generated as voxel structures during chunk generation **or** grown dynamically through the simulation system. The two paths have a strict, non-overlapping responsibility split:
+
+| Path | Trigger | Result | Active in `SimKind::Vegetation`? |
+|---|---|---|---|
+| Procedural placement (spec 03) | Chunk first generated by `cosmos-planet` | Fully-mature trees stamped into the chunk in their final L-system iteration | No |
+| Player-planted growth (this spec) | Player places a sapling block | Sapling block entity registered → grows through stages → final stage rebuilds tree voxels | Yes, until mature |
+
+A chunk can therefore contain both kinds of trees, but no individual tree is ever in both states. A mature procedural tree that the player chops down does not "grow back" — replanting requires placing a sapling, which then enters the growth path.
 
 ### Vegetation types
 
 | Type | Scale | Generation method | Harvestable |
-|------|-------|-------------------|-------------|
-| Tree | 5-30 voxels tall | L-system + space colonization | Wood (trunk), leaves, fruit |
-| Bush | 1-3 voxels tall | Small L-system | Berries, sticks |
-| Grass | Surface decoration | Single-voxel placement on soil | Fiber |
-| Flower | Surface decoration | Single-voxel, material color variants | Dye materials |
-| Fungi | Underground, 1-3 voxels | Cluster placement | Food, bioluminescent material |
-| Aquatic plant | Underwater, 1-8 voxels | Vertical column in fluid voxels | Fiber, food |
-| Cactus | 3-10 voxels, columnar | Simplified L-system (no branching) | Water (internal), needles |
+|---|---|---|---|
+| Tree | 5-30 m tall | L-system + space colonisation | Wood (trunk), leaves, fruit |
+| Bush | 1-3 m tall | Small L-system | Berries, sticks |
+| Grass | Surface decoration | Single-voxel placement on soil | Fibre |
+| Flower | Surface decoration | Single-voxel, material colour variants | Dye materials |
+| Fungi | Underground, 1-3 m | Cluster placement | Food, bioluminescent material |
+| Aquatic plant | Underwater, 1-8 m | Vertical column in fluid voxels | Fibre, food |
+| Cactus | 3-10 m, columnar | Simplified L-system (no branching) | Water (internal), needles |
 
 ### Procedural tree generation
 
-Trees are voxel structures generated by L-system rules. Each tree species defines an L-system grammar:
+Trees are voxel structures generated by L-system rules in the local tangent basis aligned to radial `r_hat`. Each species defines an L-system grammar:
 
 ```
-TreeSpeciesDef {
-    name: String,
-    trunk_material: MaterialId,         // wood type
-    leaf_material: MaterialId,          // leaf type (subsurface > 0 for SSS)
+VegetationSpeciesDef {
+    name: String,                       // i18n key
+    trunk_material: MaterialId,
+    leaf_material: MaterialId,
     lsystem: LSystemDef,
-    canopy_algorithm: CanopyAlgorithm,  // space colonization parameters
+    canopy_algorithm: CanopyAlgorithm,
     growth_stages: Vec<TreeGrowthStage>,
-    biomes: Vec<BiomeId>,
-    min_spacing: u8,                    // minimum distance between trees of this species
+    biomes: Vec<BiomeId>,               // validated fail-fast against assets/biomes.toml
+    min_spacing_m: u8,
 }
 
 LSystemDef {
     axiom: String,                      // e.g. "FA"
     rules: Vec<(char, String)>,         // e.g. ('A', "F[+FA][-FA]FA")
     iterations: u8,                     // recursion depth (2-5)
-    segment_length: u8,                 // voxels per 'F' segment
-    branch_angle: f32,                  // degrees
-    trunk_radius: u8,                   // voxels
-    randomness: f32,                    // angle/length jitter (0.0-1.0)
+    segment_length_m: u8,
+    branch_angle_rad: f32,
+    trunk_radius_m: u8,
+    randomness: f32,                    // angle/length jitter (0..1)
 }
 
 CanopyAlgorithm {
-    attraction_points: u16,             // space colonization point count
-    influence_radius: f32,              // attraction point influence distance
-    kill_distance: f32,                 // point removal distance
-    leaf_radius: u8,                    // leaf sphere radius around branch tips
+    attraction_points: u16,
+    influence_radius_m: f32,
+    kill_distance_m: f32,
+    leaf_radius_m: u8,
 }
 ```
 
-The generation pipeline:
+Generation pipeline:
 
-1. L-system string expansion (pure function, deterministic with seed)
-2. Turtle interpretation → 3D branch skeleton (list of segments with position, direction, radius)
-3. Space colonization refines canopy branch tips toward attraction points
-4. Voxelization: segments → cylinder voxels (trunk material), branch tips → sphere voxels (leaf material)
-5. Stamp voxel structure into chunk data
+1. L-system string expansion (pure function, deterministic; RNG seeded by `(planet.seed, chunk_coord, tree_index, "lsystem")`).
+2. Turtle interpretation → 3D branch skeleton (list of segments with position, direction, radius).
+3. Space colonisation refines canopy branch tips toward attraction points.
+4. Voxelisation: segments → cylinder voxels (trunk material), branch tips → sphere voxels (leaf material).
+5. Stamp voxel structure into chunk data.
 
 ### Tree species and biomes
 
 | Biome | Species | Trunk height | Canopy shape | Notes |
-|-------|---------|-------------|--------------|-------|
-| Temperate forest | Oak | 8-15 | Broad spherical | Dense canopy, wide spacing |
-| Temperate forest | Birch | 10-18 | Narrow columnar | White bark material, close spacing |
-| Boreal / cold | Pine | 12-25 | Conical | Evergreen, snow accumulation on branches |
-| Desert | Cactus | 3-8 | None (columnar) | No leaf material, stores water |
-| Frozen planet | Frost pine | 8-15 | Conical, sparse | Ice crystal leaf material (high subsurface, blue tint) |
-| Volcanic planet | Petrified tree | 5-12 | None | Stone trunk material, no leaves, purely structural |
-| Swamp / ocean edge | Mangrove | 5-10 | Broad, root stilts | Root structures extend into water |
-| Underground (all) | Giant mushroom | 4-12 | Cap (hemisphere) | Bioluminescent cap material (emission > 0) |
+|---|---|---|---|---|
+| Temperate forest | Oak | 8-15 m | Broad spherical | Dense canopy, wide spacing |
+| Temperate forest | Birch | 10-18 m | Narrow columnar | White bark material, close spacing |
+| Boreal / cold | Pine | 12-25 m | Conical | Evergreen, snow accumulation on branches |
+| Desert | Cactus | 3-8 m | None (columnar) | No leaf material, stores water |
+| Frozen planet | Frost pine | 8-15 m | Conical, sparse | Ice-crystal leaf material (high subsurface, blue tint) |
+| Volcanic planet | Petrified tree | 5-12 m | None | Stone trunk material, no leaves, purely structural |
+| Swamp / ocean edge | Mangrove | 5-10 m | Broad, root stilts | Root structures extend into water |
+| Underground (all) | Giant mushroom | 4-12 m | Cap (hemisphere) | Bioluminescent cap material (emission > 0) |
 
-### Vegetation in chunk generation
+### Sapling growth simulation
 
-Vegetation placement is part of the deterministic chunk generation pipeline in `cosmos-planet`:
-
-1. After terrain layer fill, identify surface voxels (solid below, air above)
-2. Biome noise layer (separate from terrain noise) selects biome type per surface position
-3. Vegetation density noise determines tree/bush/grass probability per surface voxel
-4. Tree positions: Poisson disk sampling (enforces `min_spacing`) seeded by chunk coordinate
-5. For each tree position: select species from biome table → evaluate L-system → stamp voxels
-6. Grass/flower: surface voxels matching soil material → probabilistic single-voxel placement
-
-This is a pure function of `(PlanetDef, ChunkCoord)` — fully deterministic, parallelizable.
-
-### Growth simulation
-
-Trees can also grow dynamically when a player plants a sapling:
+A planted sapling registers its chunk into `ActiveChunks[SimKind::Vegetation]`. Each growth tick:
 
 ```
 TreeGrowthStage {
     duration_ticks: u32,
-    trunk_height: u8,
-    canopy_radius: u8,
+    trunk_height_m: u8,
+    canopy_radius_m: u8,
     lsystem_iterations: u8,            // fewer iterations = younger tree
     min_light: f32,
-    min_temperature: u16,
+    min_temperature_k: f32,            // SI kelvin
     water_per_tick: f32,
 }
 ```
 
-Growth uses the same `ActiveChunks` system as agriculture. A planted sapling registers its chunk into `ActiveChunks.vegetation`. Each growth tick:
-
-1. Check light (upward ray cast), temperature (voxel thermal state), water (adjacent fluid)
-2. If conditions met → progress increment
-3. Stage transition → rebuild tree voxel structure with more L-system iterations (larger tree)
-4. Mature tree: remove from active set (no further growth ticks)
+1. Check light (radial `+r_hat` ray cast accumulating `1.0 - opacity` transmittance through glass/leaves, plus nearby emissive voxel radiance), temperature (`Voxel::temperature_kelvin()`), and water (adjacent liquid `water` or `SoilState.moisture`).
+2. If conditions met → `progress += 1`.
+3. Stage transition → rebuild tree voxel structure with more L-system iterations (larger tree).
+4. Mature stage → unregister from `SimKind::Vegetation` (no further growth ticks).
 
 ### Simulation coupling
 
-- **Fire**: leaf and wood materials define `ignition_point`. Fire spreads through canopy via combustion system (spec 04). Burning trees collapse when structural connectivity is lost.
+- **Fire**: leaf and wood materials define `ignition_point`. Fire spreads through canopy via combustion (spec 04). Burning trees collapse when structural connectivity is lost.
 - **Structural integrity**: trunk destruction → `UnionFind` connectivity check on remaining voxels → disconnected canopy becomes a falling `VoxelBody` (existing fracture system).
-- **Wind**: leaf voxels near tree surfaces produce rustling particle effects scaled by wind speed from the weather system. Purely cosmetic (spec 04 weather).
+- **Wind**: leaf voxels near tree surfaces produce rustling particle effects scaled by wind speed from the weather system. Purely cosmetic.
 - **Temperature**: trees on frozen planets accumulate ice material on leaf surfaces when temperature drops below freezing and moisture is present.
 
 ### Data file
 
-`assets/vegetation.toml` defines all tree species, bush types, and biome-vegetation mappings. Adding a new tree species is a data change.
+`assets/vegetation.toml` defines all tree species, bush types, and biome–vegetation mappings. Adding a new tree species is a data change.
 
 ## Fauna system
 
-Creatures are voxel entities with behavior trees, needs-driven AI, and voxel-native perception and pathfinding. They are `VoxelBody` instances that interact with the world through the same physics as player bodies and ships.
+Creatures are voxel entities with behaviour DAGs, needs-driven AI, and voxel-native perception and pathfinding. They are `VoxelBody` instances that interact with the world through the same physics as player bodies and ships.
 
 ### CreatureDef
 
@@ -225,7 +227,7 @@ CreatureDef {
     body_plan: BodyPlan,
     locomotion: LocomotionType,
     senses: CreatureSenses,
-    behavior: String,                   // reference to named behavior tree template
+    behaviour: String,                  // reference to a named behaviour DAG template
     stats: CreatureStats,
     spawn_conditions: SpawnConditions,
     drops: Vec<DropEntry>,
@@ -234,14 +236,14 @@ CreatureDef {
 CreatureStats {
     max_health: f32,
     damage: f32,
-    speed: f32,                         // voxels per second
+    speed_m_per_s: f32,
     armor: f32,                         // damage reduction factor
 }
 
 DropEntry {
     material: MaterialId,
     count: u8,
-    chance: f32,                        // 0.0-1.0, default 1.0
+    chance: f32,                        // 0..1
 }
 ```
 
@@ -253,7 +255,7 @@ Creatures are small voxel structures. A `BodyPlan` defines the voxel template an
 
 ```
 BodyPlan {
-    size: (u8, u8, u8),                 // bounding box in voxels (e.g. 8×8×8, 16×16×16)
+    size_m: (u8, u8, u8),               // bounding box in metres
     template: String,                   // reference to voxel template file
     parts: Vec<BodyPartDef>,
     variation: BodyVariation,
@@ -273,25 +275,25 @@ PartFunction {
 }
 
 BodyVariation {
-    color_jitter: f32,                  // albedo random offset range
-    size_scale: (f32, f32),             // min/max scale multiplier (e.g. 0.8-1.2)
+    color_jitter: f32,
+    size_scale: (f32, f32),             // min/max scale multiplier
 }
 ```
 
-**Voxel template files**: stored as small binary voxel grids in `assets/creatures/` (e.g. `wolf.vox`, `cave_worm.vox`). Each voxel in the template references a `MaterialId` — creature-specific materials like `flesh`, `chitin`, `bone`, `scale` are defined in `materials.toml` with appropriate optical properties (subsurface for flesh, metallic for chitin).
+Voxel template files are stored as small binary voxel grids in `assets/creatures/` (e.g. `wolf.vox`, `cave_worm.vox`). Creature-specific materials like `flesh`, `chitin`, `bone`, and `scale` are defined in `materials.toml` with appropriate optical properties (subsurface for flesh, metallic for chitin).
 
 **Partial destruction**: creature bodies use the existing `VoxelBody` fracture system. Destroying voxels in a body part region degrades that part's function. When a part's voxel count drops below 50% of its template count, the associated capability is halved. At 0%, the capability is lost entirely. Disconnected parts (e.g., a severed leg) become independent falling `VoxelBody` debris.
 
-**Procedural variation**: when a creature spawns, its template is instantiated with random color jitter (albedo offset within species range) and size scaling. This ensures individuals of the same species are visually distinguishable without requiring multiple templates.
+**Procedural variation**: when a creature spawns, its template is instantiated with random colour jitter and size scaling. Variation is sampled with `chunk_rng(spawn_chunk, spawn_tick, "creature_variation")` so a replay produces identical individuals.
 
 ### Locomotion
 
 ```
 LocomotionType {
-    Walking { jump_height: u8, can_swim: bool },
-    Flying { max_altitude: f32 },
+    Walking { jump_height_m: u8, can_swim: bool },
+    Flying { max_altitude_m: f32 },
     Burrowing { max_hardness: f32 },
-    Climbing { max_angle: f32 },
+    Climbing { max_angle_rad: f32 },
     Aquatic { surface_ok: bool },
 }
 ```
@@ -299,35 +301,35 @@ LocomotionType {
 Locomotion rules interact with the voxel world:
 
 | Type | Movement rules |
-|------|---------------|
-| Walking | Traverse solid surfaces, auto-step 1-voxel ledges, fall with gravity, optional swimming |
+|---|---|
+| Walking | Traverse solid surfaces, auto-step 1 m ledges, fall with gravity, optional swimming |
 | Flying | Navigate air voxels only, avoid solid, ignore gravity, altitude ceiling |
 | Burrowing | Destroy voxels below `max_hardness` to create tunnels, move through created paths |
-| Climbing | Traverse vertical solid surfaces up to `max_angle` from vertical |
+| Climbing | Traverse vertical solid surfaces up to `max_angle_rad` from vertical |
 | Aquatic | Navigate fluid voxels, optional surface movement, ignore gravity in fluid |
 
 ### Perception system
 
 ```
 CreatureSenses {
-    sight_range: f32,
-    sight_fov: f32,                     // field of view in degrees
-    hearing_range: f32,
-    smell_range: f32,
-    light_sensitivity: f32,            // 0.0 = indifferent, 1.0 = strongly photophobic
-    temperature_preference: (f32, f32), // comfortable temperature range
+    sight_range_m: f32,
+    sight_fov_rad: f32,
+    hearing_range_m: f32,
+    smell_range_m: f32,
+    light_sensitivity: f32,             // 0 = indifferent, 1 = strongly photophobic
+    temperature_preference_k: (f32, f32),
 }
 ```
 
-**Sight**: CPU-side S64 ray cast from the creature's head position toward the target. Reuses the same `S64` query logic as the rendering ray march, but executed on the server with no GPU involvement. A ray blocked by solid voxels → target not visible. Multiple rays (center + jittered) determine partial visibility. Evaluation frequency: every 4 ticks for distant creatures, every tick for nearby.
+**Sight**: CPU-side S64 ray cast from the creature's head position toward the target. Reuses the same `S64` query logic as the rendering ray march, but executed on the server with no GPU involvement. A ray blocked by solid voxels → target not visible. Multiple rays (centre + jittered) determine partial visibility. Evaluation frequency: every 4 ticks for distant creatures, every tick for nearby.
 
-**Hearing**: the creature detects sound events (player footsteps, block breaking, explosions) within `hearing_range`. Range is attenuated by intervening solid voxels using `MaterialDef.sound_absorption` — a creature behind a thick stone wall hears far less than one in open air. This reuses the same acoustic material data as the audio system (spec 06).
+**Hearing**: the creature detects sound events (player footsteps, block breaking, explosions) within `hearing_range_m`. Range is attenuated by intervening solid voxels using `MaterialDef.sound_absorption` — a creature behind a thick stone wall hears far less than one in open air. Reuses the same acoustic data as spec 06.
 
-**Smell**: trail-based. Players leave an invisible "scent trail" (a sparse `VecDeque<WorldPos>` of recent positions, decaying over time). Creatures with `smell_range > 0` detect and follow this trail. Rain (fluid from above) accelerates trail decay. Wind direction biases smell detection range.
+**Smell**: trail-based. Players leave an invisible "scent trail" (a sparse `VecDeque<WorldPos>` of recent positions, decaying over time). Creatures with `smell_range_m > 0` detect and follow this trail. Rain (fluid from above) accelerates trail decay. Wind direction biases smell detection range.
 
 **Light sensitivity**: creatures with high `light_sensitivity` avoid voxels with light level above a threshold. Light level is estimated by upward ray cast (same as agriculture light check) plus nearby emissive voxel detection. Torches and campfires repel photophobic creatures.
 
-**Temperature awareness**: creatures avoid temperatures outside their `temperature_preference` range. Volcanic creatures tolerate high temperatures; arctic creatures flee from heat sources.
+**Temperature awareness**: creatures avoid temperatures outside their `temperature_preference_k` range. Volcanic creatures tolerate high temperatures; arctic creatures flee from heat sources.
 
 ### Voxel-native pathfinding
 
@@ -335,67 +337,56 @@ Traditional navmesh pathfinding is incompatible with a dynamic voxel world where
 
 **Coarse level (chunk graph)**:
 
-- Each chunk maintains a connectivity summary: which faces (±X, ±Y, ±Z) have traversable paths to which other faces
-- Connectivity is recomputed incrementally when chunk voxels change (not from scratch — only affected face pairs are rechecked)
-- Coarse A* searches the chunk graph: each chunk is a node, edges are face-to-face connections, heuristic is Euclidean distance
-- Result: ordered list of chunks forming the coarse path
-- Typical search space: tens to low hundreds of nodes — negligible cost
+- Each chunk maintains a connectivity summary: which faces (±X, ±Y, ±Z) have traversable paths to which other faces.
+- Connectivity is recomputed incrementally when chunk voxels change (not from scratch — only affected face pairs are rechecked).
+- Coarse A* searches the chunk graph: each chunk is a node, edges are face-to-face connections, heuristic is Euclidean distance.
+- Result: ordered list of chunks forming the coarse path.
+- Typical search space: tens to low hundreds of nodes — negligible cost.
 
 **Fine level (voxel A*)**:
 
-- Within each chunk pair along the coarse path, voxel-level A* finds the exact traversal path
-- Jump Point Search (JPS) optimization: skips uniform regions, reducing node expansion
-- Search is bounded: maximum 4,096 node expansions per fine-level segment (hard cap prevents pathological cases)
-- Locomotion type constrains the neighbor function: walking creatures expand only air voxels above solid, flying creatures expand any air voxel, burrowing creatures also expand soft solid voxels
+- Within each chunk pair along the coarse path, voxel-level A* finds the exact traversal path.
+- Jump Point Search (JPS) optimisation: skips uniform regions, reducing node expansion.
+- Search is bounded: maximum 4 096 node expansions per fine-level segment (hard cap prevents pathological cases).
+- Locomotion type constrains the neighbour function: walking creatures expand only air voxels above solid, flying creatures expand any air voxel, burrowing creatures also expand soft solid voxels.
 
-**Global pathfinding budget**: the server enforces a per-tick total step budget across all creatures (e.g., 50,000 node expansions per tick). Creatures that exhaust their share continue pathfinding next tick from their frontier. This prevents pathfinding from consuming unbounded CPU time regardless of creature count.
+**Global pathfinding budget**: the server enforces a per-tick total step budget across all creatures (default: 50 000 node expansions per tick, configurable in `server.toml`). Budget is allocated round-robin so no creature monopolises the pool; creatures that exhaust their share continue from their frontier next tick.
 
 **Path caching**: computed paths are cached until the creature reaches the destination or a voxel change invalidates a path segment. Invalidation is chunk-level: any voxel modification in a chunk that the path traverses triggers re-pathfinding for creatures using that chunk.
 
-### Behavior tree
+### Behaviour DAG
+
+`BehaviourNode` uses a trait-based design rather than a sealed enum, so new conditions and actions can be added without modifying core. The node graph is itself a DAG (not a tree) so subgraphs can be reused — a "flee" subgraph is referenced from multiple species.
 
 ```
-BehaviorNode {
-    // Conditions (return success/failure)
-    CanSeeTarget,
-    CanHearTarget,
-    CanSmellTrail,
-    HealthBelow(f32),
-    HungerAbove(f32),
-    IsNighttime,
-    LightLevelBelow(f32),
-    TemperatureInRange,
-    NearNest,
-    AlliesNearby(u8),
+trait BehaviourCondition {
+    fn evaluate(&self, ctx: &BehaviourContext) -> ConditionResult;
+}
 
-    // Actions (execute over multiple ticks, return running/success/failure)
-    Wander { radius: f32 },
-    Patrol { waypoints: Vec<WorldPos> },
-    ChaseTarget,
-    FleeFromTarget,
-    AttackMelee { damage: f32, range: f32 },
-    AttackRanged { projectile: MaterialId, range: f32 },
-    ReturnToNest { pos: WorldPos },
-    Eat { target_material: MaterialId },
-    Drink,
-    Dig { direction: Direction },
-    Sleep,
-    CallAllies { radius: f32 },
-    Hide,
+trait BehaviourAction {
+    fn step(&self, ctx: &mut BehaviourContext, dt: f32) -> ActionStatus;
+}
 
-    // Composites
-    Sequence(Vec<BehaviorNode>),        // execute in order, fail on first failure
-    Selector(Vec<BehaviorNode>),        // try in order, succeed on first success
-    Parallel(Vec<BehaviorNode>),        // execute all simultaneously
-    RepeatUntilFail(Box<BehaviorNode>),
-    Inverter(Box<BehaviorNode>),
+enum CompositeNode {
+    Sequence(Vec<NodeRef>),
+    Selector(Vec<NodeRef>),
+    Parallel(Vec<NodeRef>),
+    RepeatUntilFail(NodeRef),
+    Inverter(NodeRef),
 }
 ```
 
-**Pre-defined behavior tree templates** (referenced by name in `creatures.toml`):
+Built-in conditions and actions cover the common case:
+
+- Conditions: `CanSeeTarget`, `CanHearTarget`, `CanSmellTrail`, `HealthBelow`, `HungerAbove`, `IsNighttime`, `LightLevelBelow`, `TemperatureInRange`, `NearNest`, `AlliesNearby`.
+- Actions: `Wander`, `Patrol`, `ChaseTarget`, `FleeFromTarget`, `AttackMelee`, `AttackRanged`, `ReturnToNest`, `Eat`, `Drink`, `Dig`, `Sleep`, `CallAllies`, `Hide`.
+
+Mods or future expansions register additional `BehaviourCondition`/`BehaviourAction` implementors with the registry.
+
+**Pre-defined behaviour DAG templates** (referenced by name in `creatures.toml`, defined in `assets/behavior_trees.toml`):
 
 | Template | Root structure | Typical species |
-|----------|---------------|-----------------|
+|---|---|---|
 | `passive_herbivore` | Selector: flee if threat → drink if thirsty → eat vegetation → wander | Deer, rabbit, penguin |
 | `aggressive_herbivore` | Selector: attack if cornered (health < 30%) → flee if threat → eat → wander | Boar, buffalo |
 | `ambush_predator` | Selector: hide if no target → attack if target in range → chase if can see → sleep | Spider, cave worm |
@@ -409,14 +400,14 @@ BehaviorNode {
 
 ```
 CreatureNeeds {
-    hunger: f32,                        // 0.0 = full, 1.0 = starving
-    thirst: f32,                        // 0.0 = hydrated, 1.0 = dehydrated
-    fear: f32,                          // 0.0 = calm, 1.0 = panicked
-    fatigue: f32,                       // 0.0 = rested, 1.0 = exhausted
+    hunger: f32,                        // 0 = full, 1 = starving
+    thirst: f32,                        // 0 = hydrated, 1 = dehydrated
+    fear: f32,                          // 0 = calm, 1 = panicked
+    fatigue: f32,                       // 0 = rested, 1 = exhausted
 }
 ```
 
-Needs decay at species-defined rates each tick. The behavior tree reads needs as conditions — `HungerAbove(0.7)` triggers foraging, `fear > 0.5` triggers fleeing. This creates emergent behavior: a wolf pack that just fed ignores the player, but a starving pack attacks aggressively.
+Needs decay at species-defined rates each tick. The behaviour DAG reads needs as conditions — `HungerAbove(0.7)` triggers foraging, `fear > 0.5` triggers fleeing. This creates emergent behaviour: a wolf pack that just fed ignores the player, but a starving pack attacks aggressively.
 
 **Food chain**: herbivores consume vegetation voxels (leaf, grass, berry materials). Carnivores kill and consume other creatures (reducing hunger on successful kill). This produces a simple population dynamic — if herbivores are over-hunted by players, predators become more desperate and aggressive.
 
@@ -424,26 +415,26 @@ Needs decay at species-defined rates each tick. The behavior tree reads needs as
 
 ```
 SpawnConditions {
-    planet_types: Vec<String>,          // planet type names
-    light_range: (f32, f32),            // light level range for spawn eligibility
-    altitude_range: (i64, i64),         // relative to planet surface
-    temperature_range: (f32, f32),      // temperature at spawn location
+    planet_types: Vec<String>,
+    light_range: (f32, f32),
+    altitude_range_m: (i64, i64),
+    temperature_range_k: (f32, f32),
     max_per_chunk: u8,
-    group_size: (u8, u8),               // min/max individuals per spawn event
-    spawn_interval_ticks: u32,          // minimum ticks between spawn attempts in a chunk
+    group_size: (u8, u8),
+    spawn_interval_ticks: u32,
 }
 ```
 
-**Spawn manager**: runs per-chunk for chunks within player view distance. Each eligible chunk checks spawn conditions per creature species at `spawn_interval_ticks` frequency. Spawn position: random valid surface/underground voxel matching locomotion requirements.
+**Spawn manager**: runs per-chunk for chunks within player view distance. Each eligible chunk checks spawn conditions per creature species at `spawn_interval_ticks` frequency. Spawn position: surface or underground voxel sampled with `chunk_rng(coord, tick, "creature_spawn")` so identical worlds re-spawn identical creatures.
 
-**Despawn**: creatures beyond a configurable distance from all players (e.g., 128 chunks) are frozen — their `CreatureState` is serialized and stored, VoxelBody is deallocated, behavior tree is suspended. When a player approaches, the creature is restored from its frozen state.
+**Despawn / freeze radius**: creatures beyond a configurable distance from all players (default: 128 chunks ≈ 4 km) are frozen — `CreatureState` is serialised into `CREATURE_TABLE`, the VoxelBody is deallocated, and behaviour evaluation is suspended. When a player approaches, the creature is restored from its frozen state. The same 128-chunk threshold drives the LOD table below — there is no separate "frozen creatures" radius.
 
-**Dynamic population cap**: the server maintains a global creature count. When approaching the cap (configurable, default 500), spawn rates are throttled. When CPU budget for creature AI exceeds its allocation, the cap is dynamically lowered.
+**Dynamic population cap**: the server maintains a global creature count. When approaching the cap (default 500), spawn rates are throttled. When CPU budget for creature AI exceeds its allocation, the cap is dynamically lowered.
 
 ### Planet-specific fauna
 
 | Planet type | Surface creatures | Underground creatures | Aquatic creatures |
-|-------------|-------------------|----------------------|-------------------|
+|---|---|---|---|
 | Starter (temperate) | Wolves, boars, deer, birds, insects | Cave spiders, bats | Fish, crabs |
 | Desert | Sand worms, scorpions, vultures | Rock beetles | — |
 | Frozen | Ice bears, frost spiders, penguins | Ice worms | Abyssal fish (under-ice ocean) |
@@ -451,16 +442,16 @@ SpawnConditions {
 | Radiation | Mutant creatures (larger, glowing) | Crystal spiders | Radioactive jellyfish |
 | Gas giant (orbital) | — | — | Gas jellyfish (atmospheric) |
 
-Each planet type defines a creature roster in `creatures.toml`. Creature materials (hide, chitin, bone) inherit planet-specific properties — ice bear hide provides cold resistance when crafted into armor, fire salamander scales provide heat resistance.
+Each planet type defines a creature roster in `creatures.toml`. Creature materials (hide, chitin, bone) inherit planet-specific properties — ice bear hide provides cold resistance when crafted into armour, fire salamander scales provide heat resistance.
 
 ### Sound integration
 
 Creatures produce sound events processed through the acoustic engine (spec 06):
 
-- **Ambient sounds**: idle calls, breathing — low volume, species-specific
-- **Alert sounds**: growl, hiss — medium volume, triggered on target detection
-- **Attack sounds**: roar, screech — high volume, triggered on attack action
-- **Movement sounds**: footsteps, wing beats, burrowing rumble — volume proportional to creature size and speed
+- **Ambient sounds**: idle calls, breathing — low volume, species-specific.
+- **Alert sounds**: growl, hiss — medium volume, triggered on target detection.
+- **Attack sounds**: roar, screech — high volume, triggered on attack action.
+- **Movement sounds**: footsteps, wing beats, burrowing rumble — volume proportional to creature size and speed.
 
 All creature sounds are point sources at the creature's head position, processed through the existing acoustic ray tracing and reverb system. A player underground hears a distant rumbling from a burrowing worm — the sound is attenuated by rock voxels, frequency-shifted by material absorption. Directional audio provides threat awareness without visual contact.
 
@@ -482,43 +473,43 @@ Creature animation is voxel-based: body parts (legs, wings, jaws) are attached s
 
 **LOD tiers**:
 
-| Distance from player | AI tick rate | Physics | Rendering |
-|----------------------|-------------|---------|-----------|
-| 0-4 chunks | Every tick (20 Hz) | Full VoxelBody collision | Full S64 |
-| 4-16 chunks | Every 4 ticks (5 Hz) | Simplified AABB | S64 L1 |
-| 16-64 chunks | Every 16 ticks (~1 Hz) | Position-only (no collision) | S64 L0 |
-| 64+ chunks | Frozen (0 Hz) | None (despawned) | None |
+| Distance from nearest player | AI tick rate | Physics | Rendering |
+|---|---|---|---|
+| 0-4 chunks (≤ 128 m) | Every tick (20 Hz) | Full VoxelBody collision | Full S64 |
+| 4-16 chunks (≤ 512 m) | Every 4 ticks (5 Hz) | Simplified AABB | S64 L1 |
+| 16-128 chunks (≤ 4 km) | Every 16 ticks (≈ 1 Hz) | Position-only (no collision) | S64 L0 |
+| 128+ chunks | Frozen → serialised to `CREATURE_TABLE` | None | None |
 
-**Pathfinding budget**: 50,000 total A* node expansions per tick across all creatures. Creatures share this budget fairly (round-robin allocation).
+The freeze threshold (128 chunks) matches the despawn/freeze radius defined above, so the LOD table and the spawning section give the same boundary.
 
-**Behavior tree evaluation**: negligible cost per creature (tree traversal is tens of comparisons). The expensive operations are perception (ray casts) and pathfinding (A* expansion), which are budgeted separately.
+**Pathfinding budget**: 50 000 total A* node expansions per tick across all creatures (configurable). Creatures share this budget round-robin.
+
+**Behaviour DAG evaluation**: negligible cost per creature (DAG traversal is tens of comparisons). The expensive operations are perception (ray casts) and pathfinding (A* expansion), which are budgeted separately.
 
 **Parallelism**: creature AI ticks are independent per creature → `rayon::par_iter` over the active creature list. Perception ray casts read from `VoxelWorld` (read-only, no write conflicts). Pathfinding reads from chunk connectivity cache (read-only). Only creature position/state writes are per-creature (no shared write conflicts).
 
 ### Script API extensions
 
-The Python scripting API (spec 08) gains creature-related functions:
+The unified scripting API (spec 08) gains creature-related capabilities mirrored in both Python and the Wasm processor WIT world:
 
 ```python
-# Creature detection
-sensor.creatures(range)                 # returns list of {id, type, pos, health}
-sensor.creature_type(id)                # species name
-sensor.creature_health(id)              # health percentage
+# Creature detection (returns list of creature_info: {id, species, pos, health})
+sensor.creatures(range_m)
 
-# Turret/defense integration
-weapon.target_nearest_creature(range)   # auto-aim at nearest hostile creature
-weapon.target_creature(id)              # aim at specific creature
+# Turret/defence integration
+actuator.weapon_target_nearest_creature(range_m)
+actuator.weapon_target_creature(id)
 ```
 
-This enables scripted defense systems: automated turrets that detect and engage creatures, perimeter alarm systems, and selective targeting logic.
+This enables scripted defence systems: automated turrets that detect and engage creatures, perimeter alarm systems, and selective targeting logic.
 
 ### Storage
 
 `CREATURE_TABLE` in redb (spec 07):
 
 | Key | Value | Purpose |
-|-----|-------|---------|
-| `u64` (creature id) | `Vec<u8>` (bitcode CreatureState) | Creature position, health, needs, behavior state |
+|---|---|---|
+| `u64` (creature id) | `Vec<u8>` (bitcode `CreatureState`) | Position, health, needs, behaviour state |
 
 Creature state is persisted when chunks are saved or creatures are despawned. On server restart, creatures in loaded chunks are restored from the table.
 
@@ -526,29 +517,29 @@ Creature state is persisted when chunks are saved or creatures are despawned. On
 
 The architecture supports a future taming system:
 
-- Repeated feeding of a specific food item → trust counter increment
-- Trust threshold → creature switches behavior tree root to `tamed` template
-- Tamed behavior: follow owner, attack owner's target, return to designated area
-- Tamed creatures are persisted in `PLAYER_TABLE` alongside owner data
+- Repeated feeding of a specific food item → trust counter increment.
+- Trust threshold → creature switches behaviour DAG root to a `tamed` template.
+- Tamed behaviour: follow owner, attack owner's target, return to designated area.
+- Tamed creatures are persisted in `PLAYER_TABLE` alongside owner data.
 
 This is a gameplay extension, not a current implementation target.
 
 ## Data files
 
 | File | Content | Loaded by |
-|------|---------|-----------|
+|---|---|---|
 | `assets/vegetation.toml` | Tree species definitions (L-system rules, canopy parameters, biome mappings, growth stages) | `VegetationRegistry` in `cosmos-planet` |
-| `assets/creatures.toml` | Creature definitions (body plan, locomotion, senses, behavior template, stats, spawn conditions, drops) | `CreatureRegistry` in `cosmos-core` |
+| `assets/creatures.toml` | Creature definitions (body plan, locomotion, senses, behaviour template, stats, spawn conditions, drops) | `CreatureRegistry` in `cosmos-core` |
 | `assets/creatures/*.vox` | Voxel body templates for each creature species | `BodyPlan` loader in `cosmos-core` |
-| `assets/behavior_trees.toml` | Named behavior tree templates (reusable across species) | `BehaviorTreeRegistry` in `cosmos-core` |
+| `assets/behavior_trees.toml` | Named behaviour DAG templates (reusable across species) | `BehaviourRegistry` in `cosmos-core` |
 
-## Crate organization
+## Crate organisation
 
 | Crate | Additions |
-|-------|-----------|
-| `cosmos-core` | `CreatureDef`, `CreatureRegistry`, `BodyPlan`, `LocomotionType`, `CreatureSenses`, `BehaviorNode`, `BehaviorTreeRegistry`, `VegetationSpeciesDef` (shared types) |
+|---|---|
+| `cosmos-core` | `CreatureDef`, `CreatureRegistry`, `BodyPlan`, `LocomotionType`, `CreatureSenses`, `BehaviourCondition`/`BehaviourAction` traits, `BehaviourRegistry`, `VegetationSpeciesDef`, `BodyPart` enum |
 | `cosmos-planet` | `VegetationRegistry`, L-system evaluator, vegetation placement in chunk generation pipeline |
-| `cosmos-simulate` | `ActiveChunks.vegetation` (tree growth ticks), `ActiveChunks.fauna` (creature AI ticks), creature spawn manager, needs decay |
+| `cosmos-simulate` | `SimKind::Vegetation` (sapling growth ticks), `SimKind::Fauna` (creature AI ticks), creature spawn manager, needs decay |
 | `cosmos-physics` | Creature `VoxelBody` instances, body part damage mapping, locomotion physics |
 | `cosmos-render` | No changes — creatures and vegetation render through existing S64 pipeline |
 | `cosmos-audio` | No changes — creature sounds are standard point sources through existing acoustic engine |

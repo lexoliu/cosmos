@@ -1,0 +1,1289 @@
+use std::fs;
+use std::path::PathBuf;
+
+use cosmos_core::achievement::{AchievementRegistry, StaticAchievementCriteria};
+use cosmos_core::behavior::{BehaviorNode, BehaviorTreeRegistry};
+use cosmos_core::biome::{BiomeDef, BiomeOreWeight, BiomeRegistry};
+use cosmos_core::creature::{CreatureDef, CreatureRegistry};
+use cosmos_core::crop::CropRegistry;
+use cosmos_core::item::{ConsumableEffect, EquipSlot, ItemKind, ItemRegistry, ToolType};
+use cosmos_core::material::{MaterialDef, MaterialRegistry, OpticalProps, Phase};
+use cosmos_core::poi::{AnomalyEffect, PoiRegistry, PoiStructure};
+use cosmos_core::recipe::{RecipeRegistry, RecipeSlot};
+use cosmos_core::signal::SignalBehavior;
+use cosmos_core::vegetation::{CanopyAlgorithm, TreeGrowthStage};
+use cosmos_industry::MachineRegistry;
+use cosmos_planet::{CaveParams, NoiseParams, PlanetKind, PlanetRegistry, VegetationRegistry};
+use proc_macro::TokenStream;
+use proc_macro2::Span;
+use quote::quote;
+
+#[proc_macro]
+pub fn cosmos_asset(input: TokenStream) -> TokenStream {
+    let spec = parse_spec(input);
+    match expand_asset(&spec) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => quote!(compile_error!(#error);).into(),
+    }
+}
+
+struct AssetSpec {
+    kind: String,
+    path: String,
+}
+
+fn parse_spec(input: TokenStream) -> AssetSpec {
+    let input = input.to_string();
+    let mut parts = input.split(',').map(str::trim);
+    let kind = parts
+        .next()
+        .expect("asset kind")
+        .trim_matches('"')
+        .to_owned();
+    let path = parts
+        .next()
+        .expect("asset path")
+        .trim_matches('"')
+        .to_owned();
+    AssetSpec { kind, path }
+}
+
+fn expand_asset(spec: &AssetSpec) -> Result<proc_macro2::TokenStream, String> {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .map_err(|error| error.to_string())?;
+    let asset_path = manifest_dir.join(&spec.path);
+    let source = fs::read_to_string(&asset_path).map_err(|error| error.to_string())?;
+    match spec.kind.as_str() {
+        "materials" => expand_materials(&source),
+        "items" => expand_items(&source),
+        "machines" => expand_machines(&source),
+        "recipes" => expand_recipes(&source),
+        "crops" => expand_crops(&source),
+        "achievements" => expand_achievements(&source),
+        "biomes" => expand_biomes(&source),
+        "planets" => expand_planets(&source),
+        "vegetation" => expand_vegetation(&source),
+        "pois" => expand_pois(&source),
+        "creatures" => expand_creatures(&source),
+        "behavior_trees" => expand_behavior_trees(&source),
+        other => Err(format!("unsupported cosmos_asset kind: {other}")),
+    }
+}
+
+fn expand_materials(source: &str) -> Result<proc_macro2::TokenStream, String> {
+    let registry = MaterialRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
+    let mut entries = Vec::new();
+    for id in 1..registry_len_materials(&registry) {
+        let material_id = u16::try_from(id).map_err(|error| error.to_string())?;
+        let name = registry
+            .name_of(material_id)
+            .ok_or_else(|| format!("missing material name for id {material_id}"))?;
+        let def = registry[material_id].clone();
+        let name_lit = syn::LitStr::new(name, Span::call_site());
+        let def_tokens = expand_material_def(&def)?;
+        entries.push(quote! {
+            cosmos_core::material::StaticMaterialEntry {
+                name: #name_lit,
+                id: #material_id,
+                def: #def_tokens,
+            }
+        });
+    }
+    Ok(quote! { &[#(#entries),*] })
+}
+
+fn registry_len_materials(registry: &MaterialRegistry) -> usize {
+    let mut len = 1usize;
+    while registry
+        .get(u16::try_from(len).expect("material registry length overflowed u16"))
+        .is_some()
+    {
+        len += 1;
+    }
+    len
+}
+
+fn expand_material_def(def: &MaterialDef) -> Result<proc_macro2::TokenStream, String> {
+    let phase = expand_phase(def.phase_at_293k);
+    let ignition_point = option_f32(def.ignition_point);
+    let signal = expand_signal(def.signal)?;
+    let optical = expand_optical(def.optical);
+    let density = def.density;
+    let melting_point = def.melting_point;
+    let boiling_point = def.boiling_point;
+    let thermal_conductivity = def.thermal_conductivity;
+    let specific_heat = def.specific_heat;
+    let latent_heat_fusion = def.latent_heat_fusion;
+    let latent_heat_vaporization = def.latent_heat_vaporization;
+    let viscosity = def.viscosity;
+    let hardness = def.hardness;
+    let tensile_strength = def.tensile_strength;
+    let compressive_strength = def.compressive_strength;
+    let slide_angle = def.slide_angle;
+    let sound_absorption = def.sound_absorption;
+    let sound_speed = def.sound_speed;
+    let granular = def.granular;
+    let is_soil = def.is_soil;
+    let is_farmland = def.is_farmland;
+    Ok(quote! {
+        cosmos_core::material::MaterialDef {
+            density: #density,
+            phase_at_293k: #phase,
+            melting_point: #melting_point,
+            boiling_point: #boiling_point,
+            ignition_point: #ignition_point,
+            thermal_conductivity: #thermal_conductivity,
+            specific_heat: #specific_heat,
+            latent_heat_fusion: #latent_heat_fusion,
+            latent_heat_vaporization: #latent_heat_vaporization,
+            viscosity: #viscosity,
+            hardness: #hardness,
+            tensile_strength: #tensile_strength,
+            compressive_strength: #compressive_strength,
+            slide_angle: #slide_angle,
+            sound_absorption: [#(#sound_absorption),*],
+            sound_speed: #sound_speed,
+            optical: #optical,
+            granular: #granular,
+            signal: #signal,
+            is_soil: #is_soil,
+            is_farmland: #is_farmland,
+        }
+    })
+}
+
+fn expand_items(source: &str) -> Result<proc_macro2::TokenStream, String> {
+    let registry = ItemRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
+    let mut entries = Vec::new();
+    let mut index = 0usize;
+    while let Some(item) = registry.get(u16::try_from(index).map_err(|error| error.to_string())?) {
+        let name = syn::LitStr::new(item.name.as_ref(), Span::call_site());
+        let kind = expand_item_kind(&item.kind)?;
+        let max_stack = item.max_stack;
+        let material = option_u16(item.material);
+        entries.push(quote! {
+            cosmos_core::item::StaticItemDef {
+                name: #name,
+                kind: #kind,
+                max_stack: #max_stack,
+                material: #material,
+            }
+        });
+        index += 1;
+    }
+    Ok(quote! { &[#(#entries),*] })
+}
+
+fn expand_machines(source: &str) -> Result<proc_macro2::TokenStream, String> {
+    let registry = MachineRegistry::from_toml_str(source)
+        .map_err(|error: toml::de::Error| error.to_string())?;
+    let mut entries = Vec::new();
+    for machine in registry.iter() {
+        let name = syn::LitStr::new(machine.name.as_ref(), Span::call_site());
+        let material = machine.material;
+        let max_input_slots = machine.max_input_slots;
+        let max_output_slots = machine.max_output_slots;
+        let base_power_watts = machine.base_power_watts;
+        entries.push(quote! {
+            cosmos_industry::StaticMachineDef {
+                name: #name,
+                material: #material,
+                max_input_slots: #max_input_slots,
+                max_output_slots: #max_output_slots,
+                base_power_watts: #base_power_watts,
+            }
+        });
+    }
+    Ok(quote! { &[#(#entries),*] })
+}
+
+fn expand_recipes(source: &str) -> Result<proc_macro2::TokenStream, String> {
+    let registry = RecipeRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
+    let mut entries = Vec::new();
+    for recipe in registry.iter() {
+        let name = syn::LitStr::new(recipe.name.as_ref(), Span::call_site());
+        let machine_material = recipe.machine_material;
+        let inputs = expand_recipe_slots(&recipe.inputs);
+        let outputs = expand_recipe_slots(&recipe.outputs);
+        let duration_ticks = recipe.duration_ticks;
+        let energy_per_tick = recipe.energy_per_tick;
+        let min_temperature = option_u16(recipe.min_temperature);
+        entries.push(quote! {
+            cosmos_core::recipe::StaticRecipeDef {
+                name: #name,
+                machine_material: #machine_material,
+                inputs: #inputs,
+                outputs: #outputs,
+                duration_ticks: #duration_ticks,
+                energy_per_tick: #energy_per_tick,
+                min_temperature: #min_temperature,
+            }
+        });
+    }
+    Ok(quote! { &[#(#entries),*] })
+}
+
+fn expand_crops(source: &str) -> Result<proc_macro2::TokenStream, String> {
+    let registry = CropRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
+    let mut entries = Vec::new();
+    for (_, crop) in registry.iter() {
+        let name = syn::LitStr::new(&crop.name, Span::call_site());
+        let stages = crop.stages.iter().map(|stage| {
+            let duration_ticks = stage.duration_ticks;
+            let model_material = stage.model_material;
+            let min_light = stage.min_light;
+            let min_temperature = stage.min_temperature;
+            let max_temperature = stage.max_temperature;
+            let water_per_tick = stage.water_per_tick;
+            let nutrient_per_tick = stage.nutrient_per_tick;
+            quote! {
+                cosmos_core::crop::StaticCropStageDef {
+                    duration_ticks: #duration_ticks,
+                    model_material: #model_material,
+                    min_light: #min_light,
+                    min_temperature: #min_temperature,
+                    max_temperature: #max_temperature,
+                    water_per_tick: #water_per_tick,
+                    nutrient_per_tick: #nutrient_per_tick,
+                }
+            }
+        });
+        let yield_material = crop.yield_material;
+        let yield_count = crop.yield_count;
+        let seed_material = crop.seed_material;
+        let can_ratoon = crop.can_ratoon;
+        entries.push(quote! {
+            cosmos_core::crop::StaticCropDef {
+                name: #name,
+                stages: &[#(#stages),*],
+                yield_material: #yield_material,
+                yield_count: #yield_count,
+                seed_material: #seed_material,
+                can_ratoon: #can_ratoon,
+            }
+        });
+    }
+    Ok(quote! { &[#(#entries),*] })
+}
+
+fn expand_achievements(source: &str) -> Result<proc_macro2::TokenStream, String> {
+    let registry = AchievementRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
+    let mut entries = Vec::new();
+    for achievement in registry.iter() {
+        let id = syn::LitStr::new(achievement.id.as_str(), Span::call_site());
+        let name = syn::LitStr::new(&achievement.name, Span::call_site());
+        let description = syn::LitStr::new(&achievement.description, Span::call_site());
+        let parent = option_lit_str(achievement.parent.as_ref().map(|parent| parent.as_str()));
+        let hidden = achievement.hidden;
+        let criteria = expand_achievement_criteria(&StaticAchievementCriteria {
+            event: Box::leak(achievement.criteria.event.clone().into_boxed_str()),
+            target: achievement.criteria.target,
+        });
+        entries.push(quote! {
+            cosmos_core::achievement::StaticAchievementDef {
+                id: #id,
+                name: #name,
+                description: #description,
+                parent: #parent,
+                hidden: #hidden,
+                criteria: #criteria,
+            }
+        });
+    }
+    Ok(quote! { &[#(#entries),*] })
+}
+
+fn expand_biomes(source: &str) -> Result<proc_macro2::TokenStream, String> {
+    let registry = BiomeRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
+    let mut entries = Vec::new();
+    for (_, biome) in registry.iter() {
+        entries.push(expand_static_biome(biome)?);
+    }
+    Ok(quote! { &[#(#entries),*] })
+}
+
+fn expand_planets(source: &str) -> Result<proc_macro2::TokenStream, String> {
+    let registry = PlanetRegistry::from_toml_str(source)
+        .map_err(|error: toml::de::Error| error.to_string())?;
+    let mut entries = Vec::new();
+    for planet in registry.iter() {
+        entries.push(expand_static_planet(planet)?);
+    }
+    Ok(quote! { &[#(#entries),*] })
+}
+
+fn expand_vegetation(source: &str) -> Result<proc_macro2::TokenStream, String> {
+    let registry = VegetationRegistry::from_toml_str(source)
+        .map_err(|error: toml::de::Error| error.to_string())?;
+    let mut entries = Vec::new();
+    for species in registry.iter() {
+        entries.push(expand_static_species(species)?);
+    }
+    Ok(quote! { &[#(#entries),*] })
+}
+
+fn expand_pois(source: &str) -> Result<proc_macro2::TokenStream, String> {
+    let registry = PoiRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
+    let mut entries = Vec::new();
+    for poi in registry.iter() {
+        entries.push(expand_static_poi(poi)?);
+    }
+    Ok(quote! { &[#(#entries),*] })
+}
+
+fn expand_creatures(source: &str) -> Result<proc_macro2::TokenStream, String> {
+    let registry = CreatureRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
+    let mut entries = Vec::new();
+    for creature in registry.iter() {
+        entries.push(expand_static_creature(creature)?);
+    }
+    Ok(quote! { &[#(#entries),*] })
+}
+
+fn expand_behavior_trees(source: &str) -> Result<proc_macro2::TokenStream, String> {
+    let registry =
+        BehaviorTreeRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
+    let mut entries = Vec::new();
+    for tree in registry.iter() {
+        entries.push(expand_static_behavior_tree(tree)?);
+    }
+    Ok(quote! { &[#(#entries),*] })
+}
+
+fn expand_static_biome(biome: &BiomeDef) -> Result<proc_macro2::TokenStream, String> {
+    let name = syn::LitStr::new(&biome.name, Span::call_site());
+    let surface_material = biome.surface_material;
+    let subsurface_material = biome.subsurface_material;
+    let vegetation_density = biome.vegetation_density;
+    let tree_species = expand_str_slice(&biome.tree_species);
+    let creature_species = expand_str_slice(&biome.creature_species);
+    let ore_weights = expand_biome_ore_weights(&biome.ore_weights);
+    let base_temperature = biome.base_temperature;
+    let precipitation = biome.precipitation;
+    Ok(quote! {
+        cosmos_core::biome::StaticBiomeDef {
+            name: #name,
+            surface_material: #surface_material,
+            subsurface_material: #subsurface_material,
+            vegetation_density: #vegetation_density,
+            tree_species: #tree_species,
+            creature_species: #creature_species,
+            ore_weights: #ore_weights,
+            base_temperature: #base_temperature,
+            precipitation: #precipitation,
+        }
+    })
+}
+
+fn expand_static_planet(
+    planet: &cosmos_planet::PlanetDef,
+) -> Result<proc_macro2::TokenStream, String> {
+    let name = syn::LitStr::new(&planet.name, Span::call_site());
+    let planet_kind = expand_planet_kind(planet.planet_kind);
+    let center = expand_world_pos(planet.center);
+    let radius = planet.radius;
+    let seed = planet.seed;
+    let surface_material = planet.surface_material;
+    let subsurface_material = planet.subsurface_material;
+    let core_material = planet.core_material;
+    let has_atmosphere = planet.has_atmosphere;
+    let atmosphere_height = planet.atmosphere_height;
+    let sea_level = option_i64(planet.sea_level);
+    let sea_material = planet.sea_material;
+    let noise_params = expand_noise_params(planet.noise_params);
+    let biome_table = expand_str_slice(&planet.biome_table);
+    let cave_params = expand_cave_params(planet.cave_params);
+    let spawn_column = option_spawn_column(planet.spawn_column);
+    Ok(quote! {
+        cosmos_planet::StaticPlanetDef {
+            name: #name,
+            planet_kind: #planet_kind,
+            center: #center,
+            radius: #radius,
+            seed: #seed,
+            surface_material: #surface_material,
+            subsurface_material: #subsurface_material,
+            core_material: #core_material,
+            has_atmosphere: #has_atmosphere,
+            atmosphere_height: #atmosphere_height,
+            sea_level: #sea_level,
+            sea_material: #sea_material,
+            noise_params: #noise_params,
+            biome_table: #biome_table,
+            cave_params: #cave_params,
+            spawn_column: #spawn_column,
+        }
+    })
+}
+
+fn expand_static_species(
+    species: &cosmos_core::vegetation::VegetationSpeciesDef,
+) -> Result<proc_macro2::TokenStream, String> {
+    let name = syn::LitStr::new(&species.name, Span::call_site());
+    let trunk_material = species.trunk_material;
+    let leaf_material = species.leaf_material;
+    let lsystem = expand_lsystem_def(&species.lsystem);
+    let canopy_algorithm = expand_canopy_algorithm(&species.canopy_algorithm);
+    let growth_stages = expand_growth_stages(&species.growth_stages);
+    let biomes = expand_str_slice(&species.biomes);
+    let min_spacing = species.min_spacing;
+    Ok(quote! {
+        cosmos_planet::StaticVegetationSpeciesDef {
+            name: #name,
+            trunk_material: #trunk_material,
+            leaf_material: #leaf_material,
+            lsystem: #lsystem,
+            canopy_algorithm: #canopy_algorithm,
+            growth_stages: #growth_stages,
+            biomes: #biomes,
+            min_spacing: #min_spacing,
+        }
+    })
+}
+
+fn expand_static_poi(poi: &cosmos_core::poi::PoiDef) -> Result<proc_macro2::TokenStream, String> {
+    let name = syn::LitStr::new(&poi.name, Span::call_site());
+    let structure = expand_poi_structure(&poi.structure);
+    let loot_table = expand_poi_loot_entries(&poi.loot_table);
+    let creature_spawns = expand_poi_creature_spawns(&poi.creature_spawns);
+    let min_spacing = poi.min_spacing;
+    Ok(quote! {
+        cosmos_core::poi::StaticPoiDef {
+            name: #name,
+            structure: #structure,
+            loot_table: #loot_table,
+            creature_spawns: #creature_spawns,
+            min_spacing: #min_spacing,
+        }
+    })
+}
+
+fn expand_static_creature(creature: &CreatureDef) -> Result<proc_macro2::TokenStream, String> {
+    let name = syn::LitStr::new(&creature.name, Span::call_site());
+    let body_plan = expand_static_body_plan(&creature.body_plan)?;
+    let locomotion = expand_locomotion(creature.locomotion);
+    let senses = expand_creature_senses(creature.senses);
+    let behavior = syn::LitStr::new(&creature.behavior, Span::call_site());
+    let stats = expand_creature_stats(creature.stats);
+    let spawn_conditions = expand_static_spawn_conditions(&creature.spawn_conditions);
+    let drops = expand_creature_drops(&creature.drops);
+    let sounds = expand_static_creature_sounds(&creature.sounds);
+    Ok(quote! {
+        cosmos_core::creature::StaticCreatureDef {
+            name: #name,
+            body_plan: #body_plan,
+            locomotion: #locomotion,
+            senses: #senses,
+            behavior: #behavior,
+            stats: #stats,
+            spawn_conditions: #spawn_conditions,
+            drops: #drops,
+            sounds: #sounds,
+        }
+    })
+}
+
+fn expand_static_body_plan(
+    plan: &cosmos_core::creature::BodyPlan,
+) -> Result<proc_macro2::TokenStream, String> {
+    let size = plan.size;
+    let template = syn::LitStr::new(&plan.template, Span::call_site());
+    let parts = expand_static_body_parts(&plan.parts);
+    let variation = expand_body_variation(plan.variation);
+    Ok(quote! {
+        cosmos_core::creature::StaticBodyPlan {
+            size: [#(#size),*],
+            template: #template,
+            parts: #parts,
+            variation: #variation,
+        }
+    })
+}
+
+fn expand_static_body_parts(
+    parts: &[cosmos_core::creature::BodyPartDef],
+) -> proc_macro2::TokenStream {
+    let tokens = parts.iter().map(|part| {
+        let name = syn::LitStr::new(&part.name, Span::call_site());
+        let min = part.region.min;
+        let max = part.region.max;
+        let function = expand_part_function(part.function);
+        quote! {
+            cosmos_core::creature::StaticBodyPartDef {
+                name: #name,
+                region: cosmos_core::creature::AabbRegion {
+                    min: [#(#min),*],
+                    max: [#(#max),*],
+                },
+                function: #function,
+            }
+        }
+    });
+    quote! { &[#(#tokens),*] }
+}
+
+fn expand_part_function(function: cosmos_core::creature::PartFunction) -> proc_macro2::TokenStream {
+    match function {
+        cosmos_core::creature::PartFunction::Perception { range_factor } => {
+            quote!(cosmos_core::creature::PartFunction::Perception { range_factor: #range_factor })
+        }
+        cosmos_core::creature::PartFunction::Core => {
+            quote!(cosmos_core::creature::PartFunction::Core)
+        }
+        cosmos_core::creature::PartFunction::Locomotion { speed_factor } => {
+            quote!(cosmos_core::creature::PartFunction::Locomotion { speed_factor: #speed_factor })
+        }
+        cosmos_core::creature::PartFunction::Attack { damage_factor } => {
+            quote!(cosmos_core::creature::PartFunction::Attack { damage_factor: #damage_factor })
+        }
+    }
+}
+
+fn expand_body_variation(
+    variation: cosmos_core::creature::BodyVariation,
+) -> proc_macro2::TokenStream {
+    let color_jitter = variation.color_jitter;
+    let size_scale = variation.size_scale;
+    quote! {
+        cosmos_core::creature::BodyVariation {
+            color_jitter: #color_jitter,
+            size_scale: [#(#size_scale),*],
+        }
+    }
+}
+
+fn expand_locomotion(
+    locomotion: cosmos_core::creature::LocomotionType,
+) -> proc_macro2::TokenStream {
+    match locomotion {
+        cosmos_core::creature::LocomotionType::Walking {
+            jump_height,
+            can_swim,
+        } => quote! {
+            cosmos_core::creature::LocomotionType::Walking {
+                jump_height: #jump_height,
+                can_swim: #can_swim,
+            }
+        },
+        cosmos_core::creature::LocomotionType::Flying { max_altitude } => quote! {
+            cosmos_core::creature::LocomotionType::Flying { max_altitude: #max_altitude }
+        },
+        cosmos_core::creature::LocomotionType::Burrowing { max_hardness } => quote! {
+            cosmos_core::creature::LocomotionType::Burrowing { max_hardness: #max_hardness }
+        },
+        cosmos_core::creature::LocomotionType::Climbing { max_angle } => quote! {
+            cosmos_core::creature::LocomotionType::Climbing { max_angle: #max_angle }
+        },
+        cosmos_core::creature::LocomotionType::Aquatic { surface_ok } => quote! {
+            cosmos_core::creature::LocomotionType::Aquatic { surface_ok: #surface_ok }
+        },
+    }
+}
+
+fn expand_creature_senses(
+    senses: cosmos_core::creature::CreatureSenses,
+) -> proc_macro2::TokenStream {
+    let sight_range = senses.sight_range;
+    let sight_fov = senses.sight_fov;
+    let hearing_range = senses.hearing_range;
+    let smell_range = senses.smell_range;
+    let light_sensitivity = senses.light_sensitivity;
+    let temperature_preference = senses.temperature_preference;
+    quote! {
+        cosmos_core::creature::CreatureSenses {
+            sight_range: #sight_range,
+            sight_fov: #sight_fov,
+            hearing_range: #hearing_range,
+            smell_range: #smell_range,
+            light_sensitivity: #light_sensitivity,
+            temperature_preference: [#(#temperature_preference),*],
+        }
+    }
+}
+
+fn expand_creature_stats(stats: cosmos_core::creature::CreatureStats) -> proc_macro2::TokenStream {
+    let max_health = stats.max_health;
+    let damage = stats.damage;
+    let speed = stats.speed;
+    let armor = stats.armor;
+    quote! {
+        cosmos_core::creature::CreatureStats {
+            max_health: #max_health,
+            damage: #damage,
+            speed: #speed,
+            armor: #armor,
+        }
+    }
+}
+
+fn expand_static_spawn_conditions(
+    conditions: &cosmos_core::creature::SpawnConditions,
+) -> proc_macro2::TokenStream {
+    let planet_types = expand_str_slice(&conditions.planet_types);
+    let light_range = conditions.light_range;
+    let altitude_range = conditions.altitude_range;
+    let temperature_range = conditions.temperature_range;
+    let max_per_chunk = conditions.max_per_chunk;
+    let group_size = conditions.group_size;
+    let spawn_interval_ticks = conditions.spawn_interval_ticks;
+    quote! {
+        cosmos_core::creature::StaticSpawnConditions {
+            planet_types: #planet_types,
+            light_range: [#(#light_range),*],
+            altitude_range: [#(#altitude_range),*],
+            temperature_range: [#(#temperature_range),*],
+            max_per_chunk: #max_per_chunk,
+            group_size: [#(#group_size),*],
+            spawn_interval_ticks: #spawn_interval_ticks,
+        }
+    }
+}
+
+fn expand_creature_drops(drops: &[cosmos_core::creature::DropEntry]) -> proc_macro2::TokenStream {
+    let tokens = drops.iter().map(|drop| {
+        let material = drop.material;
+        let count = drop.count;
+        let chance = drop.chance;
+        quote! {
+            cosmos_core::creature::DropEntry {
+                material: #material,
+                count: #count,
+                chance: #chance,
+            }
+        }
+    });
+    quote! { &[#(#tokens),*] }
+}
+
+fn expand_static_creature_sounds(
+    sounds: &cosmos_core::creature::CreatureSoundSet,
+) -> proc_macro2::TokenStream {
+    let sound_idle = syn::LitStr::new(&sounds.sound_idle, Span::call_site());
+    let sound_alert = syn::LitStr::new(&sounds.sound_alert, Span::call_site());
+    let sound_attack = syn::LitStr::new(&sounds.sound_attack, Span::call_site());
+    let sound_hurt = syn::LitStr::new(&sounds.sound_hurt, Span::call_site());
+    let sound_death = syn::LitStr::new(&sounds.sound_death, Span::call_site());
+    let sound_footstep = syn::LitStr::new(&sounds.sound_footstep, Span::call_site());
+    quote! {
+        cosmos_core::creature::StaticCreatureSoundSet {
+            sound_idle: #sound_idle,
+            sound_alert: #sound_alert,
+            sound_attack: #sound_attack,
+            sound_hurt: #sound_hurt,
+            sound_death: #sound_death,
+            sound_footstep: #sound_footstep,
+        }
+    }
+}
+
+fn expand_static_behavior_tree(
+    tree: &cosmos_core::behavior::BehaviorTreeDef,
+) -> Result<proc_macro2::TokenStream, String> {
+    let name = syn::LitStr::new(&tree.name, Span::call_site());
+    let root = expand_static_behavior_node(&tree.root)?;
+    Ok(quote! {
+        cosmos_core::behavior::StaticBehaviorTreeDef {
+            name: #name,
+            root: #root,
+        }
+    })
+}
+
+fn expand_static_behavior_node(node: &BehaviorNode) -> Result<proc_macro2::TokenStream, String> {
+    Ok(match node {
+        BehaviorNode::CanSeeTarget => {
+            quote!(cosmos_core::behavior::StaticBehaviorNode::CanSeeTarget)
+        }
+        BehaviorNode::CanHearTarget => {
+            quote!(cosmos_core::behavior::StaticBehaviorNode::CanHearTarget)
+        }
+        BehaviorNode::CanSmellTrail => {
+            quote!(cosmos_core::behavior::StaticBehaviorNode::CanSmellTrail)
+        }
+        BehaviorNode::HealthBelow(value) => {
+            quote!(cosmos_core::behavior::StaticBehaviorNode::HealthBelow(#value))
+        }
+        BehaviorNode::HungerAbove(value) => {
+            quote!(cosmos_core::behavior::StaticBehaviorNode::HungerAbove(#value))
+        }
+        BehaviorNode::IsNighttime => quote!(cosmos_core::behavior::StaticBehaviorNode::IsNighttime),
+        BehaviorNode::LightLevelBelow(value) => {
+            quote!(cosmos_core::behavior::StaticBehaviorNode::LightLevelBelow(#value))
+        }
+        BehaviorNode::TemperatureInRange => {
+            quote!(cosmos_core::behavior::StaticBehaviorNode::TemperatureInRange)
+        }
+        BehaviorNode::NearNest => quote!(cosmos_core::behavior::StaticBehaviorNode::NearNest),
+        BehaviorNode::AlliesNearby(count) => {
+            quote!(cosmos_core::behavior::StaticBehaviorNode::AlliesNearby(#count))
+        }
+        BehaviorNode::Wander { radius } => {
+            quote!(cosmos_core::behavior::StaticBehaviorNode::Wander { radius: #radius })
+        }
+        BehaviorNode::Patrol { waypoints } => {
+            let waypoints = expand_world_pos_slice(waypoints);
+            quote!(cosmos_core::behavior::StaticBehaviorNode::Patrol { waypoints: #waypoints })
+        }
+        BehaviorNode::ChaseTarget => quote!(cosmos_core::behavior::StaticBehaviorNode::ChaseTarget),
+        BehaviorNode::FleeFromTarget => {
+            quote!(cosmos_core::behavior::StaticBehaviorNode::FleeFromTarget)
+        }
+        BehaviorNode::AttackMelee { damage, range } => quote! {
+            cosmos_core::behavior::StaticBehaviorNode::AttackMelee { damage: #damage, range: #range }
+        },
+        BehaviorNode::AttackRanged { projectile, range } => quote! {
+            cosmos_core::behavior::StaticBehaviorNode::AttackRanged { projectile: #projectile, range: #range }
+        },
+        BehaviorNode::ReturnToNest { pos } => {
+            let pos = expand_world_pos(*pos);
+            quote!(cosmos_core::behavior::StaticBehaviorNode::ReturnToNest { pos: #pos })
+        }
+        BehaviorNode::Eat { target_material } => quote! {
+            cosmos_core::behavior::StaticBehaviorNode::Eat { target_material: #target_material }
+        },
+        BehaviorNode::Drink => quote!(cosmos_core::behavior::StaticBehaviorNode::Drink),
+        BehaviorNode::Dig { direction } => {
+            let direction = expand_direction(*direction);
+            quote!(cosmos_core::behavior::StaticBehaviorNode::Dig { direction: #direction })
+        }
+        BehaviorNode::Sleep => quote!(cosmos_core::behavior::StaticBehaviorNode::Sleep),
+        BehaviorNode::CallAllies { radius } => quote! {
+            cosmos_core::behavior::StaticBehaviorNode::CallAllies { radius: #radius }
+        },
+        BehaviorNode::Hide => quote!(cosmos_core::behavior::StaticBehaviorNode::Hide),
+        BehaviorNode::Sequence(children) => {
+            let children = expand_behavior_children(children)?;
+            quote!(cosmos_core::behavior::StaticBehaviorNode::Sequence(#children))
+        }
+        BehaviorNode::Selector(children) => {
+            let children = expand_behavior_children(children)?;
+            quote!(cosmos_core::behavior::StaticBehaviorNode::Selector(#children))
+        }
+        BehaviorNode::Parallel(children) => {
+            let children = expand_behavior_children(children)?;
+            quote!(cosmos_core::behavior::StaticBehaviorNode::Parallel(#children))
+        }
+        BehaviorNode::RepeatUntilFail(child) => {
+            let child = expand_static_behavior_node(child)?;
+            quote!(cosmos_core::behavior::StaticBehaviorNode::RepeatUntilFail(&(#child)))
+        }
+        BehaviorNode::Inverter(child) => {
+            let child = expand_static_behavior_node(child)?;
+            quote!(cosmos_core::behavior::StaticBehaviorNode::Inverter(&(#child)))
+        }
+    })
+}
+
+fn expand_behavior_children(children: &[BehaviorNode]) -> Result<proc_macro2::TokenStream, String> {
+    let mut tokens = Vec::with_capacity(children.len());
+    for child in children {
+        tokens.push(expand_static_behavior_node(child)?);
+    }
+    Ok(quote! { &[#(#tokens),*] })
+}
+
+fn expand_world_pos_slice(positions: &[cosmos_core::coord::WorldPos]) -> proc_macro2::TokenStream {
+    let tokens = positions.iter().copied().map(expand_world_pos);
+    quote! { &[#(#tokens),*] }
+}
+
+fn expand_item_kind(kind: &ItemKind) -> Result<proc_macro2::TokenStream, String> {
+    match kind {
+        ItemKind::Block { material } => {
+            Ok(quote!(cosmos_core::item::ItemKind::Block { material: #material }))
+        }
+        ItemKind::Tool {
+            tool_type,
+            tier,
+            durability,
+            efficiency,
+        } => {
+            let tool_type = expand_tool_type(*tool_type);
+            Ok(quote! {
+                cosmos_core::item::ItemKind::Tool {
+                    tool_type: #tool_type,
+                    tier: #tier,
+                    durability: #durability,
+                    efficiency: #efficiency,
+                }
+            })
+        }
+        ItemKind::Equipment { slot, stats } => {
+            let slot = expand_equip_slot(*slot);
+            let armor = stats.armor;
+            let radiation_resistance = stats.radiation_resistance;
+            let oxygen_bonus = stats.oxygen_bonus;
+            let inventory_bonus_slots = stats.inventory_bonus_slots;
+            Ok(quote! {
+                cosmos_core::item::ItemKind::Equipment {
+                    slot: #slot,
+                    stats: cosmos_core::item::EquipStats {
+                        armor: #armor,
+                        radiation_resistance: #radiation_resistance,
+                        oxygen_bonus: #oxygen_bonus,
+                        inventory_bonus_slots: #inventory_bonus_slots,
+                    },
+                }
+            })
+        }
+        ItemKind::Consumable { effect } => {
+            let effect = expand_consumable_effect(*effect);
+            Ok(quote!(cosmos_core::item::ItemKind::Consumable { effect: #effect }))
+        }
+        ItemKind::Component => Ok(quote!(cosmos_core::item::ItemKind::Component)),
+        ItemKind::Fuel { energy_per_unit } => {
+            Ok(quote!(cosmos_core::item::ItemKind::Fuel { energy_per_unit: #energy_per_unit }))
+        }
+    }
+}
+
+fn expand_recipe_slots(slots: &[RecipeSlot]) -> proc_macro2::TokenStream {
+    let entries = slots.iter().map(|slot| {
+        let material = slot.material;
+        let count = slot.count;
+        quote! { cosmos_core::recipe::RecipeSlot { material: #material, count: #count } }
+    });
+    quote! { &[#(#entries),*] }
+}
+
+fn expand_achievement_criteria(criteria: &StaticAchievementCriteria) -> proc_macro2::TokenStream {
+    let event = syn::LitStr::new(criteria.event, Span::call_site());
+    let target = criteria.target;
+    quote! {
+        cosmos_core::achievement::StaticAchievementCriteria {
+            event: #event,
+            target: #target,
+        }
+    }
+}
+
+fn expand_biome_ore_weights(weights: &[BiomeOreWeight]) -> proc_macro2::TokenStream {
+    let entries = weights.iter().map(|weight| {
+        let material = weight.material;
+        let value = weight.weight;
+        quote! { cosmos_core::biome::BiomeOreWeight { material: #material, weight: #value } }
+    });
+    quote! { &[#(#entries),*] }
+}
+
+fn expand_planet_kind(kind: PlanetKind) -> proc_macro2::TokenStream {
+    match kind {
+        PlanetKind::Starter => quote!(cosmos_planet::PlanetKind::Starter),
+        PlanetKind::Desert => quote!(cosmos_planet::PlanetKind::Desert),
+        PlanetKind::Frozen => quote!(cosmos_planet::PlanetKind::Frozen),
+        PlanetKind::Volcanic => quote!(cosmos_planet::PlanetKind::Volcanic),
+        PlanetKind::GasGiant => quote!(cosmos_planet::PlanetKind::GasGiant),
+        PlanetKind::AsteroidBelt => quote!(cosmos_planet::PlanetKind::AsteroidBelt),
+        PlanetKind::Radiation => quote!(cosmos_planet::PlanetKind::Radiation),
+    }
+}
+
+fn expand_world_pos(pos: cosmos_core::coord::WorldPos) -> proc_macro2::TokenStream {
+    let x = pos.x;
+    let y = pos.y;
+    let z = pos.z;
+    quote! { cosmos_core::coord::WorldPos { x: #x, y: #y, z: #z } }
+}
+
+fn option_spawn_column(column: Option<cosmos_planet::SpawnColumn>) -> proc_macro2::TokenStream {
+    match column {
+        Some(column) => {
+            let x = column.x;
+            let z = column.z;
+            quote!(Some(cosmos_planet::SpawnColumn { x: #x, z: #z }))
+        }
+        None => quote!(None),
+    }
+}
+
+fn expand_noise_params(params: NoiseParams) -> proc_macro2::TokenStream {
+    let frequency = params.frequency;
+    let amplitude = params.amplitude;
+    let octaves = params.octaves;
+    let lacunarity = params.lacunarity;
+    let gain = params.gain;
+    quote! {
+        cosmos_planet::NoiseParams {
+            frequency: #frequency,
+            amplitude: #amplitude,
+            octaves: #octaves,
+            lacunarity: #lacunarity,
+            gain: #gain,
+        }
+    }
+}
+
+fn expand_cave_params(params: CaveParams) -> proc_macro2::TokenStream {
+    let frequency = params.frequency;
+    let threshold = params.threshold;
+    let warp_amplitude = params.warp_amplitude;
+    let min_depth = params.min_depth;
+    let max_depth = params.max_depth;
+    let lake_chance = params.lake_chance;
+    let crystal_chance = params.crystal_chance;
+    let mushroom_chance = params.mushroom_chance;
+    quote! {
+        cosmos_planet::CaveParams {
+            frequency: #frequency,
+            threshold: #threshold,
+            warp_amplitude: #warp_amplitude,
+            min_depth: #min_depth,
+            max_depth: #max_depth,
+            lake_chance: #lake_chance,
+            crystal_chance: #crystal_chance,
+            mushroom_chance: #mushroom_chance,
+        }
+    }
+}
+
+fn expand_lsystem_def(def: &cosmos_core::vegetation::LSystemDef) -> proc_macro2::TokenStream {
+    let axiom = syn::LitStr::new(&def.axiom, Span::call_site());
+    let rules = def.rules.iter().map(|rule| {
+        let symbol = rule.symbol;
+        let expansion = syn::LitStr::new(&rule.expansion, Span::call_site());
+        quote! {
+            cosmos_planet::StaticLSystemRule {
+                symbol: #symbol,
+                expansion: #expansion,
+            }
+        }
+    });
+    let iterations = def.iterations;
+    let segment_length = def.segment_length;
+    let branch_angle = def.branch_angle;
+    let trunk_radius = def.trunk_radius;
+    let randomness = def.randomness;
+    quote! {
+        cosmos_planet::StaticLSystemDef {
+            axiom: #axiom,
+            rules: &[#(#rules),*],
+            iterations: #iterations,
+            segment_length: #segment_length,
+            branch_angle: #branch_angle,
+            trunk_radius: #trunk_radius,
+            randomness: #randomness,
+        }
+    }
+}
+
+fn expand_canopy_algorithm(algorithm: &CanopyAlgorithm) -> proc_macro2::TokenStream {
+    let attraction_points = algorithm.attraction_points;
+    let influence_radius = algorithm.influence_radius;
+    let kill_distance = algorithm.kill_distance;
+    let leaf_radius = algorithm.leaf_radius;
+    quote! {
+        cosmos_core::vegetation::CanopyAlgorithm {
+            attraction_points: #attraction_points,
+            influence_radius: #influence_radius,
+            kill_distance: #kill_distance,
+            leaf_radius: #leaf_radius,
+        }
+    }
+}
+
+fn expand_growth_stages(stages: &[TreeGrowthStage]) -> proc_macro2::TokenStream {
+    let entries = stages.iter().map(|stage| {
+        let duration_ticks = stage.duration_ticks;
+        let trunk_height = stage.trunk_height;
+        let canopy_radius = stage.canopy_radius;
+        let lsystem_iterations = stage.lsystem_iterations;
+        let min_light = stage.min_light;
+        let min_temperature = stage.min_temperature;
+        let water_per_tick = stage.water_per_tick;
+        quote! {
+            cosmos_core::vegetation::TreeGrowthStage {
+                duration_ticks: #duration_ticks,
+                trunk_height: #trunk_height,
+                canopy_radius: #canopy_radius,
+                lsystem_iterations: #lsystem_iterations,
+                min_light: #min_light,
+                min_temperature: #min_temperature,
+                water_per_tick: #water_per_tick,
+            }
+        }
+    });
+    quote! { &[#(#entries),*] }
+}
+
+fn expand_poi_structure(structure: &PoiStructure) -> proc_macro2::TokenStream {
+    match structure {
+        PoiStructure::Ruin {
+            footprint,
+            height,
+            material,
+            decay,
+        } => quote! {
+            cosmos_core::poi::PoiStructure::Ruin {
+                footprint: [#(#footprint),*],
+                height: #height,
+                material: #material,
+                decay: #decay,
+            }
+        },
+        PoiStructure::Cave {
+            room_count,
+            corridor_width,
+        } => quote! {
+            cosmos_core::poi::PoiStructure::Cave {
+                room_count: #room_count,
+                corridor_width: #corridor_width,
+            }
+        },
+        PoiStructure::Wreck {
+            footprint,
+            height,
+            material,
+        } => quote! {
+            cosmos_core::poi::PoiStructure::Wreck {
+                footprint: [#(#footprint),*],
+                height: #height,
+                material: #material,
+            }
+        },
+        PoiStructure::Anomaly { effect, material } => {
+            let effect = expand_anomaly_effect(effect);
+            quote! {
+                cosmos_core::poi::PoiStructure::Anomaly {
+                    effect: #effect,
+                    material: #material,
+                }
+            }
+        }
+    }
+}
+
+fn expand_anomaly_effect(effect: &AnomalyEffect) -> proc_macro2::TokenStream {
+    match effect {
+        AnomalyEffect::AntiGravity { radius } => {
+            quote!(cosmos_core::poi::AnomalyEffect::AntiGravity { radius: #radius })
+        }
+        AnomalyEffect::Radiation { intensity } => {
+            quote!(cosmos_core::poi::AnomalyEffect::Radiation { intensity: #intensity })
+        }
+        AnomalyEffect::TemperatureExtreme { temperature } => {
+            quote!(cosmos_core::poi::AnomalyEffect::TemperatureExtreme { temperature: #temperature })
+        }
+    }
+}
+
+fn expand_poi_loot_entries(entries: &[cosmos_core::poi::PoiLootEntry]) -> proc_macro2::TokenStream {
+    let tokens = entries.iter().map(|entry| {
+        let item = entry.item;
+        let max_count = entry.max_count;
+        let probability = entry.probability;
+        quote! {
+            cosmos_core::poi::PoiLootEntry {
+                item: #item,
+                max_count: #max_count,
+                probability: #probability,
+            }
+        }
+    });
+    quote! { &[#(#tokens),*] }
+}
+
+fn expand_poi_creature_spawns(
+    entries: &[cosmos_core::poi::PoiCreatureSpawn],
+) -> proc_macro2::TokenStream {
+    let tokens = entries.iter().map(|entry| {
+        let species = syn::LitStr::new(&entry.species, Span::call_site());
+        let count = entry.count;
+        quote! {
+            cosmos_core::poi::StaticPoiCreatureSpawn {
+                species: #species,
+                count: #count,
+            }
+        }
+    });
+    quote! { &[#(#tokens),*] }
+}
+
+fn expand_phase(phase: Phase) -> proc_macro2::TokenStream {
+    match phase {
+        Phase::Solid => quote!(cosmos_core::material::Phase::Solid),
+        Phase::Liquid => quote!(cosmos_core::material::Phase::Liquid),
+        Phase::Gas => quote!(cosmos_core::material::Phase::Gas),
+    }
+}
+
+fn expand_signal(signal: SignalBehavior) -> Result<proc_macro2::TokenStream, String> {
+    match signal {
+        SignalBehavior::None => Ok(quote!(cosmos_core::signal::SignalBehavior::None)),
+        SignalBehavior::Wire { max_channels } => {
+            Ok(quote!(cosmos_core::signal::SignalBehavior::Wire { max_channels: #max_channels }))
+        }
+        SignalBehavior::Source { strength } => {
+            Ok(quote!(cosmos_core::signal::SignalBehavior::Source { strength: #strength }))
+        }
+        SignalBehavior::Gate(kind) => {
+            let kind = match kind {
+                cosmos_core::signal::GateKind::And => quote!(cosmos_core::signal::GateKind::And),
+                cosmos_core::signal::GateKind::Or => quote!(cosmos_core::signal::GateKind::Or),
+                cosmos_core::signal::GateKind::Not => quote!(cosmos_core::signal::GateKind::Not),
+                cosmos_core::signal::GateKind::Xor => quote!(cosmos_core::signal::GateKind::Xor),
+                cosmos_core::signal::GateKind::Latch => {
+                    quote!(cosmos_core::signal::GateKind::Latch)
+                }
+                cosmos_core::signal::GateKind::Comparator => {
+                    quote!(cosmos_core::signal::GateKind::Comparator)
+                }
+            };
+            Ok(quote!(cosmos_core::signal::SignalBehavior::Gate(#kind)))
+        }
+        SignalBehavior::Sensor(kind) => {
+            let kind = match kind {
+                cosmos_core::signal::SensorKind::Temperature => {
+                    quote!(cosmos_core::signal::SensorKind::Temperature)
+                }
+                cosmos_core::signal::SensorKind::Light => {
+                    quote!(cosmos_core::signal::SensorKind::Light)
+                }
+                cosmos_core::signal::SensorKind::Pressure => {
+                    quote!(cosmos_core::signal::SensorKind::Pressure)
+                }
+                cosmos_core::signal::SensorKind::EntityDetect => {
+                    quote!(cosmos_core::signal::SensorKind::EntityDetect)
+                }
+                cosmos_core::signal::SensorKind::ItemDetect => {
+                    quote!(cosmos_core::signal::SensorKind::ItemDetect)
+                }
+            };
+            Ok(quote!(cosmos_core::signal::SignalBehavior::Sensor(#kind)))
+        }
+        SignalBehavior::Actuator(kind) => {
+            let kind = match kind {
+                cosmos_core::signal::ActuatorKind::Piston => {
+                    quote!(cosmos_core::signal::ActuatorKind::Piston)
+                }
+                cosmos_core::signal::ActuatorKind::Motor => {
+                    quote!(cosmos_core::signal::ActuatorKind::Motor)
+                }
+                cosmos_core::signal::ActuatorKind::Valve => {
+                    quote!(cosmos_core::signal::ActuatorKind::Valve)
+                }
+                cosmos_core::signal::ActuatorKind::Lamp => {
+                    quote!(cosmos_core::signal::ActuatorKind::Lamp)
+                }
+                cosmos_core::signal::ActuatorKind::Dispenser => {
+                    quote!(cosmos_core::signal::ActuatorKind::Dispenser)
+                }
+            };
+            Ok(quote!(cosmos_core::signal::SignalBehavior::Actuator(#kind)))
+        }
+        SignalBehavior::Timer { period_ticks } => {
+            Ok(quote!(cosmos_core::signal::SignalBehavior::Timer { period_ticks: #period_ticks }))
+        }
+    }
+}
+
+fn expand_optical(optical: OpticalProps) -> proc_macro2::TokenStream {
+    let albedo = optical.albedo;
+    let roughness = optical.roughness;
+    let metallic = optical.metallic;
+    let emission = optical.emission;
+    let ior = optical.ior;
+    let opacity = optical.opacity;
+    let absorption = optical.absorption;
+    let subsurface = optical.subsurface;
+    let subsurface_color = optical.subsurface_color;
+    let padding = optical._padding;
+    quote! {
+        cosmos_core::material::OpticalProps {
+            albedo: [#(#albedo),*],
+            roughness: #roughness,
+            metallic: #metallic,
+            emission: #emission,
+            ior: #ior,
+            opacity: #opacity,
+            absorption: [#(#absorption),*],
+            subsurface: #subsurface,
+            subsurface_color: [#(#subsurface_color),*],
+            _padding: #padding,
+        }
+    }
+}
+
+fn expand_tool_type(tool_type: ToolType) -> proc_macro2::TokenStream {
+    match tool_type {
+        ToolType::Pickaxe => quote!(cosmos_core::item::ToolType::Pickaxe),
+        ToolType::Axe => quote!(cosmos_core::item::ToolType::Axe),
+        ToolType::Shovel => quote!(cosmos_core::item::ToolType::Shovel),
+        ToolType::Sword => quote!(cosmos_core::item::ToolType::Sword),
+        ToolType::Hammer => quote!(cosmos_core::item::ToolType::Hammer),
+        ToolType::Wrench => quote!(cosmos_core::item::ToolType::Wrench),
+    }
+}
+
+fn expand_equip_slot(slot: EquipSlot) -> proc_macro2::TokenStream {
+    match slot {
+        EquipSlot::Head => quote!(cosmos_core::item::EquipSlot::Head),
+        EquipSlot::Chest => quote!(cosmos_core::item::EquipSlot::Chest),
+        EquipSlot::Legs => quote!(cosmos_core::item::EquipSlot::Legs),
+        EquipSlot::Feet => quote!(cosmos_core::item::EquipSlot::Feet),
+        EquipSlot::Backpack => quote!(cosmos_core::item::EquipSlot::Backpack),
+    }
+}
+
+fn expand_consumable_effect(effect: ConsumableEffect) -> proc_macro2::TokenStream {
+    match effect {
+        ConsumableEffect::RestoreHealth(amount) => {
+            quote!(cosmos_core::item::ConsumableEffect::RestoreHealth(#amount))
+        }
+        ConsumableEffect::RestoreHunger(amount) => {
+            quote!(cosmos_core::item::ConsumableEffect::RestoreHunger(#amount))
+        }
+        ConsumableEffect::RestoreOxygen(amount) => {
+            quote!(cosmos_core::item::ConsumableEffect::RestoreOxygen(#amount))
+        }
+    }
+}
+
+fn expand_direction(direction: cosmos_core::direction::Direction) -> proc_macro2::TokenStream {
+    match direction {
+        cosmos_core::direction::Direction::PosX => quote!(cosmos_core::direction::Direction::PosX),
+        cosmos_core::direction::Direction::NegX => quote!(cosmos_core::direction::Direction::NegX),
+        cosmos_core::direction::Direction::PosY => quote!(cosmos_core::direction::Direction::PosY),
+        cosmos_core::direction::Direction::NegY => quote!(cosmos_core::direction::Direction::NegY),
+        cosmos_core::direction::Direction::PosZ => quote!(cosmos_core::direction::Direction::PosZ),
+        cosmos_core::direction::Direction::NegZ => quote!(cosmos_core::direction::Direction::NegZ),
+    }
+}
+
+fn expand_str_slice(values: &[String]) -> proc_macro2::TokenStream {
+    let values = values
+        .iter()
+        .map(|value| syn::LitStr::new(value, Span::call_site()));
+    quote! { &[#(#values),*] }
+}
+
+fn option_f32(value: Option<f32>) -> proc_macro2::TokenStream {
+    match value {
+        Some(value) => quote!(Some(#value)),
+        None => quote!(None),
+    }
+}
+
+fn option_u16(value: Option<u16>) -> proc_macro2::TokenStream {
+    match value {
+        Some(value) => quote!(Some(#value)),
+        None => quote!(None),
+    }
+}
+
+fn option_i64(value: Option<i64>) -> proc_macro2::TokenStream {
+    match value {
+        Some(value) => quote!(Some(#value)),
+        None => quote!(None),
+    }
+}
+
+fn option_lit_str(value: Option<&str>) -> proc_macro2::TokenStream {
+    match value {
+        Some(value) => {
+            let value = syn::LitStr::new(value, Span::call_site());
+            quote!(Some(#value))
+        }
+        None => quote!(None),
+    }
+}

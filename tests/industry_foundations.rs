@@ -33,6 +33,7 @@ fn crop_and_soil_overlay_store_sparse_positions() {
         LocalPos::new(1, 2, 3),
         CropState {
             crop_id: 0,
+            resting_material: 1,
             stage: 1,
             progress: 20,
             water_deficit: 0.0,

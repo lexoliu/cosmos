@@ -1,0 +1,14 @@
+[package]
+name = "cosmos-compiled-assets"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+cosmos-core = { path = "../core" }
+cosmos-planet = { path = "../planet" }
+cosmos-industry = { path = "../industry" }
+cosmos-asset-macros = { path = "../asset-macros" }
+
+[lints]
+workspace = true

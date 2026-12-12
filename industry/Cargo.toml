@@ -14,3 +14,6 @@ smallvec.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
 cosmos-simulate = { path = "../simulate" }
+
+[dev-dependencies]
+proptest.workspace = true

@@ -64,7 +64,6 @@ impl ActiveChunks {
         }
     }
 
-    #[must_use]
     pub fn iter(&self, kind: SimKind) -> impl Iterator<Item = ChunkCoord> + '_ {
         self.set(kind).iter().copied()
     }

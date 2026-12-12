@@ -4,37 +4,106 @@ use anyhow::Context;
 
 use crate::headless_gpu::HeadlessGpu;
 use crate::preset::ScenePreset;
+use cosmos_core::behavior::BehaviorTreeRegistry;
 use cosmos_core::biome::BiomeRegistry;
+use cosmos_core::coord::WorldPos;
+use cosmos_core::creature::CreatureRegistry;
 use cosmos_core::poi::PoiRegistry;
 use cosmos_planet::VegetationRegistry;
-use cosmos_planet::{GameWorld, PlanetRegistry};
-use cosmos_render::{ComputePresenter, S64Builder};
+use cosmos_planet::{GameWorld, PlanetRegistry, SpawnArea};
+use cosmos_render::{
+    ChunkGpuManager, ChunkUpload, ComputePresenter, DEFAULT_CAMERA_FOV_DEGREES, PresentedRgbFrame,
+    QualityTier, RenderScale, S64Builder, SCENE_HEADER_WORDS, build_material_palette,
+    pack_scene_words,
+};
 
-fn align_to(value: u32, alignment: u32) -> u32 {
-    let rem = value % alignment;
-    if rem == 0 {
-        value
-    } else {
-        value + (alignment - rem)
+/// Frames rendered before capture so eye adaptation reaches steady state.
+/// The exposure pass moves 40% of the way to its target per frame when
+/// brightening and 6% when darkening, so darkening is what sets this count.
+const ADAPTATION_SETTLE_FRAMES: usize = 64;
+
+/// The standing position above the topmost solid voxel in `column`.
+fn camera_on_surface(world: &GameWorld, column: WorldPos) -> WorldPos {
+    /// How far above and below the declared spawn to look for ground.
+    const SEARCH_RANGE: i64 = 64;
+    /// Eye clearance above the surface, in voxels.
+    const STAND_HEIGHT: i64 = 2;
+
+    for offset in (-SEARCH_RANGE..=SEARCH_RANGE).rev() {
+        let probe = WorldPos {
+            y: column.y + offset,
+            ..column
+        };
+        if world.voxels().get_voxel(probe).material != 0 {
+            return WorldPos {
+                y: probe.y + STAND_HEIGHT,
+                ..column
+            };
+        }
+    }
+    panic!("no ground within {SEARCH_RANGE} voxels of the spawn column at {column:?}");
+}
+
+/// What to render.
+///
+/// These arrived as five positional parameters, which is a shape that invites
+/// a caller to transpose two of them silently -- `width` and `height` are both
+/// `u32`, and a golden test that renders 360x640 fails in a way that looks
+/// like a rendering bug. Named fields, and a `Default` that is the golden
+/// baseline, so a test states only what it is varying.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameRequest {
+    pub width: u32,
+    pub height: u32,
+    pub preset: ScenePreset,
+    pub camera_fov_degrees: f32,
+    pub render_scale: RenderScale,
+    pub quality: QualityTier,
+    /// Where the sun is. Worth varying: with the sun high over a small loaded
+    /// region almost nothing is in shadow, so a frame rendered that way cannot
+    /// tell a soft shadow from a hard one.
+    pub sun_direction: [f32; 3],
+}
+
+impl Default for FrameRequest {
+    fn default() -> Self {
+        Self {
+            width: 640,
+            height: 360,
+            preset: ScenePreset::FirstVoxel,
+            camera_fov_degrees: DEFAULT_CAMERA_FOV_DEGREES,
+            render_scale: RenderScale::full(),
+            quality: QualityTier::default(),
+            sun_direction: [0.45, 0.80, 0.35],
+        }
     }
 }
 
-pub async fn render_present_shader_to_jpeg(
-    out_path: impl AsRef<Path>,
-    width: u32,
-    height: u32,
-    preset: ScenePreset,
-) -> anyhow::Result<()> {
-    let gpu = HeadlessGpu::new().await?;
-    let bytes_per_row = align_to(width * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let out_size = u64::from(bytes_per_row) * u64::from(height);
+impl FrameRequest {
+    /// The sun low over the horizon, so terrain throws shadows long enough to
+    /// land inside the loaded region instead of running off the edge of it.
+    #[must_use]
+    pub fn with_low_sun(self) -> Self {
+        Self {
+            sun_direction: [0.82, 0.16, 0.55],
+            ..self
+        }
+    }
+}
 
-    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("present readback"),
-        size: out_size,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+pub async fn render_present_shader_to_frame(
+    request: FrameRequest,
+) -> anyhow::Result<PresentedRgbFrame> {
+    let FrameRequest {
+        width,
+        height,
+        preset,
+        camera_fov_degrees,
+        render_scale,
+        quality,
+        sun_direction,
+    } = request;
+    let gpu = HeadlessGpu::new().await?;
 
     let planets = PlanetRegistry::from_toml_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -56,28 +125,55 @@ pub async fn render_present_shader_to_jpeg(
         "/../assets/pois.toml"
     )))
     .expect("parse pois.toml");
+    let creatures = CreatureRegistry::from_toml_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/creatures.toml"
+    )))
+    .expect("parse creatures.toml");
+    let behaviors = BehaviorTreeRegistry::from_toml_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/behavior_trees.toml"
+    )))
+    .expect("parse behavior_trees.toml");
+    let materials = cosmos_core::material::MaterialRegistry::from_toml_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/materials.toml"
+    )))
+    .expect("parse materials.toml");
     let active_planet = planets.get_by_name("start").expect("start planet").clone();
-    let mut world = GameWorld::new(planets, biomes, vegetation, pois);
-    world.prewarm_spawn_area(&active_planet, 1);
+    let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
+    world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 2));
+    // Stand the camera on the ground rather than at the planet's declared
+    // spawn altitude. That altitude is fixed while the terrain under it moves
+    // with the noise, so depending on the seed it lands inside rock or well
+    // above it — and a golden image of the inside of a rock proves nothing.
+    let camera_origin = camera_on_surface(
+        &world,
+        active_planet.spawn_point.expect("start planet spawn point"),
+    );
 
+    // The scene must be packed by the same code the client uses. This harness
+    // used to open-code a flat `[count, (x, y, z, offset, len).., payload]`
+    // array, which the shader stopped understanding when the layout became
+    // hash-indexed: it reads word 1 as the hash capacity, and word 1 here was
+    // the first chunk's X coordinate. Every ray missed, so the golden images
+    // that gate the whole renderer were pictures of an empty world.
     let mut builder = S64Builder::new();
-    let mut payload = Vec::new();
-    let chunks = world.voxels().iter_chunks().collect::<Vec<_>>();
-    let mut scene_words = Vec::with_capacity(1 + chunks.len() * 5 + chunks.len() * 1024);
-    scene_words.push(u32::try_from(chunks.len()).expect("chunk count overflowed u32"));
-    for (coord, chunk) in chunks {
-        let s64 = builder.build_for_chunk_material(&chunk.material);
-        scene_words.push(coord.x as u32);
-        scene_words.push(coord.y as u32);
-        scene_words.push(coord.z as u32);
-        scene_words.push(u32::try_from(payload.len()).expect("payload offset overflowed u32"));
-        scene_words.push(u32::try_from(s64.data.len() * 2).expect("payload length overflowed u32"));
-        for word in s64.data.iter() {
-            payload.push(*word as u32);
-            payload.push((word >> 32) as u32);
-        }
-    }
-    scene_words.extend(payload);
+    let mut chunk_gpu = ChunkGpuManager::new();
+    chunk_gpu.apply_uploads(
+        world
+            .voxels()
+            .iter_chunks()
+            .map(|(coord, chunk)| ChunkUpload {
+                coord: *coord,
+                s64_data: builder.build_for_chunk_material(&chunk.material).data,
+            }),
+    );
+    let scene_words = pack_scene_words(&chunk_gpu);
+    anyhow::ensure!(
+        !chunk_gpu.is_empty() && scene_words.len() > SCENE_HEADER_WORDS,
+        "golden-image scene is empty; the render would not be measuring anything"
+    );
 
     let mut presenter = ComputePresenter::new(
         &gpu.device,
@@ -85,50 +181,61 @@ pub async fn render_present_shader_to_jpeg(
         width,
         height,
     );
-    presenter.set_overlay_state(0, 0, 1);
-    presenter.set_camera_origin(0, 236, 0);
+    presenter.set_render_scale(&gpu.device, &gpu.queue, render_scale);
+    presenter.set_quality(quality, &gpu.queue);
+    presenter.set_frame_index(0);
+    presenter.set_camera_origin(
+        i32::try_from(camera_origin.x).expect("camera x overflowed i32"),
+        i32::try_from(camera_origin.y).expect("camera y overflowed i32"),
+        i32::try_from(camera_origin.z).expect("camera z overflowed i32"),
+    );
+    presenter.set_camera_angles(0.35, -0.18);
+    presenter.set_sun_direction(sun_direction[0], sun_direction[1], sun_direction[2]);
+    presenter.set_camera_fov_degrees(camera_fov_degrees);
     presenter.upload_scene_words(&gpu.device, &gpu.queue, &scene_words);
+    // Without this every material shades with an all-zero palette entry, so the
+    // whole world is pure black and the only thing left in frame is
+    // atmospheric haze. Nothing uploaded it before, in the harness or the
+    // client.
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &build_material_palette(&materials));
 
-    let mut encoder = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("present test encoder"),
-        });
-    presenter.encode_compute_only(&gpu.device, &gpu.queue, &mut encoder, preset.as_u32());
-    encoder.copy_buffer_to_buffer(&presenter.out, 0, &readback, 0, out_size);
-    gpu.queue.submit(Some(encoder.finish()));
-
-    let slice = readback.slice(..);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = tx.send(result);
-    });
-    gpu.device.poll(wgpu::PollType::Wait {
-        submission_index: None,
-        timeout: None,
-    })?;
-    rx.await.context("map_async dropped")??;
-
-    let data = slice.get_mapped_range();
-    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
-    for y in 0..height {
-        let row_start = (y * bytes_per_row) as usize;
-        let row = &data[row_start..row_start + (width * 4) as usize];
-        for px in row.chunks_exact(4) {
-            let b = px[0];
-            let g = px[1];
-            let r = px[2];
-            rgb.extend_from_slice(&[r, g, b]);
-        }
+    // Eye adaptation is temporal: the exposure buffer lerps toward the target
+    // by a fraction each frame. A single-frame capture is therefore a picture
+    // of a transient, and its brightness depends on how far one lerp happens to
+    // get — useless as a regression baseline. Settle first, then capture.
+    for _ in 0..ADAPTATION_SETTLE_FRAMES {
+        let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, preset.as_u32());
     }
+    Ok(presenter.render_to_rgb(&gpu.device, &gpu.queue, preset.as_u32()))
+}
 
-    drop(data);
-    readback.unmap();
+pub async fn render_present_shader_to_jpeg(
+    out_path: impl AsRef<Path>,
+    width: u32,
+    height: u32,
+    preset: ScenePreset,
+) -> anyhow::Result<()> {
+    let frame = render_present_shader_to_frame(FrameRequest {
+        width,
+        height,
+        preset,
+        ..FrameRequest::default()
+    })
+    .await?;
+    write_rgb_jpeg(out_path, &frame)
+}
 
+/// Write a presented frame out as a JPEG.
+pub fn write_rgb_jpeg(out_path: impl AsRef<Path>, frame: &PresentedRgbFrame) -> anyhow::Result<()> {
     let file = std::fs::File::create(out_path.as_ref()).context("create jpeg file")?;
     let mut encoder = image::codecs::jpeg::JpegEncoder::new(file);
     encoder
-        .encode(&rgb, width, height, image::ColorType::Rgb8.into())
+        .encode(
+            &frame.rgb,
+            frame.width,
+            frame.height,
+            image::ColorType::Rgb8.into(),
+        )
         .context("encode jpeg")?;
     Ok(())
 }

@@ -1,28 +1,31 @@
+use bitcode::{Decode, Encode};
+use serde::{Deserialize, Serialize};
+
 use crate::coord::WorldPos;
 use crate::direction::Direction;
 use crate::voxel::Voxel;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct ActorPose {
     pub position: WorldPos,
     pub facing: Direction,
     pub eye_height: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct MovementProfile {
     pub speed: f32,
     pub can_translate: bool,
     pub can_step_over_solids: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct SensorProfile {
     pub sight_range: f32,
     pub interaction_range: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct ActorProfile {
     pub movement: MovementProfile,
     pub sensors: SensorProfile,
@@ -141,7 +144,7 @@ mod tests {
     use rustc_hash::FxHashMap;
 
     use super::{
-        ActorPose, ActorProfile, MovementProfile, MoveOutcome, SensorProfile, VoxelView,
+        ActorPose, ActorProfile, MoveOutcome, MovementProfile, SensorProfile, VoxelView,
         WorldActor, can_interact_with, can_see_target, try_move_actor,
     };
     use crate::coord::WorldPos;
@@ -222,7 +225,10 @@ mod tests {
             try_move_actor(&mut creature, &world, Direction::PosX),
             MoveOutcome::Moved(WorldPos { x: 1, y: 0, z: 0 })
         );
-        assert_eq!(try_move_actor(&mut machine, &world, Direction::PosX), MoveOutcome::Immobile);
+        assert_eq!(
+            try_move_actor(&mut machine, &world, Direction::PosX),
+            MoveOutcome::Immobile
+        );
         assert!(can_interact_with(&player, WorldPos { x: 2, y: 0, z: 0 }));
         assert!(can_see_target(&machine, &world, WorldPos { x: 2, y: 0, z: 0 }).visible);
         assert!(!can_see_target(&player, &world, WorldPos { x: 5, y: 0, z: 0 }).visible);

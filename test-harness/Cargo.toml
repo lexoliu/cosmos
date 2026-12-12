@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+bitcode.workspace = true
 bytemuck.workspace = true
 clap.workspace = true
 tokio.workspace = true
@@ -13,4 +14,7 @@ wgpu.workspace = true
 glam.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
+cosmos-planet = { path = "../planet" }
+cosmos-render = { path = "../render" }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+tempfile = "3"

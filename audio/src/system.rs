@@ -142,7 +142,10 @@ impl AcousticMedium {
                 low_pass_hz: Some(UNDERWATER_LOW_PASS_HZ),
                 pitch_ratio: 0.96,
             },
-            Self::ThinAtmosphere { density, sound_speed } => MediumEffect {
+            Self::ThinAtmosphere {
+                density,
+                sound_speed,
+            } => MediumEffect {
                 gain: density.clamp(0.0, 1.0),
                 low_pass_hz: Some((800.0 + density.clamp(0.0, 1.0) * 7_200.0) as u16),
                 pitch_ratio: sound_speed / STANDARD_AIR_SOUND_SPEED_MPS,

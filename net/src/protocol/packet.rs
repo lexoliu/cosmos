@@ -1,20 +1,24 @@
 use crate::protocol::{
     PacketKind, ProtocolError,
     types::{
-        ChunkDataPacket, PlayerId, ScriptData, ScriptId, SessionId, SubscribeRegion, Tick,
-        Vec3Wire, VoxelChange,
+        AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, CreatureDeath, CreatureSpawn,
+        CreatureUpdate, PlayerId, PlayerPresence, ScriptData, ScriptId, SessionId, SubscribeRegion,
+        Tick, Vec3Wire, VoxelChange,
     },
 };
 use crate::transport::{StreamChannel, StreamRoute};
 use bitcode::{Decode, Encode};
 use cosmos_core::coord::WorldPos;
+use cosmos_core::direction::Direction;
+use cosmos_core::script::ScriptProgram;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub enum ClientPacket {
     Hello {
         session: SessionId,
         protocol: u32,
+        auth: AuthRequest,
     },
     Ping {
         at: Tick,
@@ -24,6 +28,7 @@ pub enum ClientPacket {
     },
     Input {
         tick: Tick,
+        direction: Direction,
     },
     PlaceVoxel {
         pos: WorldPos,
@@ -38,8 +43,8 @@ pub enum ClientPacket {
     ScriptSave {
         id: ScriptId,
         pos: WorldPos,
-        source_code: String,
-        wasm_bytes: Vec<u8>,
+        editor_buffer: String,
+        program: ScriptProgram,
     },
     ScriptRun {
         pos: WorldPos,
@@ -54,8 +59,12 @@ pub enum ClientPacket {
 
 impl ClientPacket {
     #[must_use]
-    pub const fn hello(session: SessionId, protocol: u32) -> Self {
-        Self::Hello { session, protocol }
+    pub fn hello(session: SessionId, protocol: u32, auth: AuthRequest) -> Self {
+        Self::Hello {
+            session,
+            protocol,
+            auth,
+        }
     }
 
     #[must_use]
@@ -71,10 +80,13 @@ impl ClientPacket {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub enum ServerPacket {
     Welcome {
         protocol: u32,
+    },
+    AuthChallenge {
+        nonce: [u8; AUTH_CHALLENGE_BYTES],
     },
     Pong {
         at: Tick,
@@ -87,12 +99,18 @@ pub enum ServerPacket {
         player: PlayerId,
         position: Vec3Wire,
     },
+    CreatureSpawn(CreatureSpawn),
+    CreatureUpdate(CreatureUpdate),
+    CreatureDeath(CreatureDeath),
     VoxelChange(VoxelChange),
     PlayerJoined {
-        player: PlayerId,
+        player: PlayerPresence,
     },
     PlayerLeft {
-        player: PlayerId,
+        player: PlayerPresence,
+    },
+    PlayerRoster {
+        players: Vec<PlayerPresence>,
     },
     ChatBroadcast {
         sender_name: String,
@@ -130,6 +148,11 @@ impl ServerPacket {
     #[must_use]
     pub const fn welcome(protocol: u32) -> Self {
         Self::Welcome { protocol }
+    }
+
+    #[must_use]
+    pub const fn auth_challenge(nonce: [u8; AUTH_CHALLENGE_BYTES]) -> Self {
+        Self::AuthChallenge { nonce }
     }
 
     #[must_use]
@@ -200,8 +223,10 @@ impl ServerPacket {
     pub const fn route(&self) -> StreamRoute {
         match self {
             Self::Welcome { .. }
+            | Self::AuthChallenge { .. }
             | Self::Pong { .. }
             | Self::Ack { .. }
+            | Self::PlayerRoster { .. }
             | Self::PlayerJoined { .. }
             | Self::PlayerLeft { .. }
             | Self::ChatBroadcast { .. }
@@ -210,11 +235,12 @@ impl ServerPacket {
             | Self::ScriptOutput { .. }
             | Self::ScriptError { .. }
             | Self::ScriptData { .. } => StreamRoute::for_channel(StreamChannel::Scripts),
-            Self::AchievementUnlock { .. } => {
-                StreamRoute::for_channel(StreamChannel::Achievements)
-            }
+            Self::AchievementUnlock { .. } => StreamRoute::for_channel(StreamChannel::Achievements),
             Self::ChunkData(_) => StreamRoute::for_channel(StreamChannel::ChunkData),
-            Self::EntityUpdate { .. } => StreamRoute::for_channel(StreamChannel::EntityState),
+            Self::EntityUpdate { .. }
+            | Self::CreatureSpawn(_)
+            | Self::CreatureUpdate(_)
+            | Self::CreatureDeath(_) => StreamRoute::for_channel(StreamChannel::EntityState),
             Self::VoxelChange(_) => StreamRoute::for_channel(StreamChannel::VoxelOps),
             Self::VoiceFrame { .. } => StreamRoute::for_channel(StreamChannel::Voice),
         }
@@ -240,12 +266,22 @@ impl ServerPacket {
 
 #[cfg(test)]
 mod tests {
-    use crate::{ClientPacket, ServerPacket, SessionId, Tick};
+    use crate::{AUTH_CHALLENGE_BYTES, AuthRequest, ClientPacket, ServerPacket, SessionId, Tick};
+    use cosmos_core::identity::DisplayName;
+    use ed25519_dalek::SigningKey;
+    use proptest::prelude::*;
 
     #[test]
     fn packet_constructors_build_expected_variants() {
+        let auth = AuthRequest::signed(
+            &SigningKey::from_bytes(&[1; 32]),
+            DisplayName::new("player-1").expect("display name"),
+            [0; AUTH_CHALLENGE_BYTES],
+            7,
+            None,
+        );
         assert!(matches!(
-            ClientPacket::hello(SessionId(1), 2),
+            ClientPacket::hello(SessionId(1), 2, auth),
             ClientPacket::Hello { .. }
         ));
         assert!(matches!(
@@ -257,8 +293,37 @@ mod tests {
             ServerPacket::Welcome { .. }
         ));
         assert!(matches!(
+            ServerPacket::auth_challenge([0; AUTH_CHALLENGE_BYTES]),
+            ServerPacket::AuthChallenge { .. }
+        ));
+        assert!(matches!(
             ServerPacket::pong(Tick(8)),
             ServerPacket::Pong { .. }
         ));
+    }
+
+    fn text_strategy() -> impl Strategy<Value = String> {
+        proptest::string::string_regex("[ -~]{0,32}").expect("packet text regex must compile")
+    }
+
+    proptest! {
+        #[test]
+        fn client_chat_packet_round_trips(content in text_strategy()) {
+            let packet = ClientPacket::chat(content);
+            let encoded = packet.encode();
+            let decoded = ClientPacket::decode(&encoded).expect("decode client packet");
+            prop_assert_eq!(decoded, packet);
+        }
+
+        #[test]
+        fn server_chat_packet_round_trips(
+            sender_name in text_strategy(),
+            content in text_strategy(),
+        ) {
+            let packet = ServerPacket::chat_broadcast(sender_name, content);
+            let encoded = packet.encode();
+            let decoded = ServerPacket::decode(&encoded).expect("decode server packet");
+            prop_assert_eq!(decoded, packet);
+        }
     }
 }

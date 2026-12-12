@@ -40,6 +40,14 @@ impl BodyRegistry {
         self.bodies.len()
     }
 
+    /// Whether the registry is empty. An empty registry means nothing was
+    /// loaded, which callers check for rather than meeting it later as a
+    /// lookup failure.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bodies.is_empty()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&u64, &VoxelBody)> {
         self.bodies.iter()
     }

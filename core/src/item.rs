@@ -1,6 +1,8 @@
+use bitcode::{Decode, Encode};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+use crate::text::GameStr;
 use crate::voxel::MaterialId;
 
 pub type ItemId = u16;
@@ -68,25 +70,25 @@ pub enum ItemKind {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ItemDef {
-    pub name: String,
+    pub name: GameStr,
     pub kind: ItemKind,
     pub max_stack: u16,
     pub material: Option<MaterialId>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub struct ItemStack {
     pub item: ItemId,
     pub count: u16,
     pub durability: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub struct ItemSlot {
     pub stack: Option<ItemStack>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub struct Inventory {
     slots: Vec<ItemSlot>,
     hotbar: [usize; HOTBAR_SIZE],
@@ -99,14 +101,40 @@ pub struct ItemRegistry {
     by_name: FxHashMap<String, ItemId>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticItemDef {
+    pub name: &'static str,
+    pub kind: ItemKind,
+    pub max_stack: u16,
+    pub material: Option<MaterialId>,
+}
+
 impl ItemRegistry {
+    #[must_use]
+    pub fn from_static_items(items: &'static [StaticItemDef]) -> Self {
+        let owned = items
+            .iter()
+            .map(|item| ItemDef {
+                name: GameStr::Borrowed(item.name),
+                kind: item.kind.clone(),
+                max_stack: item.max_stack,
+                material: item.material,
+            })
+            .collect();
+        Self::new(owned)
+    }
+
     #[must_use]
     pub fn new(items: Vec<ItemDef>) -> Self {
         let mut by_name = FxHashMap::default();
         for (index, item) in items.iter().enumerate() {
             let id = u16::try_from(index).expect("item registry index overflowed ItemId");
             assert!(!item.name.is_empty(), "item name must not be empty");
-            assert!(item.max_stack > 0, "item {} max_stack must be positive", item.name);
+            assert!(
+                item.max_stack > 0,
+                "item {} max_stack must be positive",
+                item.name
+            );
             match item.kind {
                 ItemKind::Block { material } => {
                     assert_eq!(
@@ -122,7 +150,11 @@ impl ItemRegistry {
                         "tool item {} must have max_stack = 1",
                         item.name
                     );
-                    assert!(durability > 0, "tool {} durability must be positive", item.name);
+                    assert!(
+                        durability > 0,
+                        "tool {} durability must be positive",
+                        item.name
+                    );
                 }
                 ItemKind::Equipment { .. } => {
                     assert_eq!(
@@ -134,7 +166,7 @@ impl ItemRegistry {
                 ItemKind::Consumable { .. } | ItemKind::Component | ItemKind::Fuel { .. } => {}
             }
             assert!(
-                by_name.insert(item.name.clone(), id).is_none(),
+                by_name.insert(item.name.to_string(), id).is_none(),
                 "duplicate item name {}",
                 item.name
             );
@@ -178,7 +210,7 @@ impl ItemRegistry {
 
     #[must_use]
     pub fn name_of(&self, item: ItemId) -> Option<&str> {
-        self.get(item).map(|def| def.name.as_str())
+        self.get(item).map(|def| def.name.as_ref())
     }
 }
 
@@ -216,7 +248,10 @@ impl ItemDef {
 impl Inventory {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
-        assert!(capacity >= HOTBAR_SIZE, "inventory capacity must fit hotbar");
+        assert!(
+            capacity >= HOTBAR_SIZE,
+            "inventory capacity must fit hotbar"
+        );
         let mut slots = Vec::with_capacity(capacity);
         slots.resize_with(capacity, || ItemSlot { stack: None });
         let hotbar = std::array::from_fn(|index| index);
@@ -394,6 +429,24 @@ impl Inventory {
         }
         extracted
     }
+
+    pub fn spend_hotbar_durability(&mut self, hotbar_index: usize, amount: u32) -> Option<u32> {
+        assert!(amount > 0, "durability spend amount must be positive");
+        let slot_index = self.hotbar[hotbar_index];
+        let slot = self
+            .slots
+            .get_mut(slot_index)
+            .unwrap_or_else(|| panic!("hotbar slot index out of bounds: {slot_index}"));
+        let stack = slot.stack.as_mut()?;
+        let durability = stack.durability?;
+        if durability <= amount {
+            slot.stack = None;
+            return Some(0);
+        }
+        let remaining = durability - amount;
+        stack.durability = Some(remaining);
+        Some(remaining)
+    }
 }
 
 #[cfg(test)]
@@ -421,16 +474,18 @@ mod tests {
         .expect("parse items.toml");
         let (wood_id, _) = items.get_by_name("wood_block").expect("wood item");
         let mut inventory = Inventory::default_player();
-        assert!(inventory
-            .insert_stack(
-                &items,
-                super::ItemStack {
-                    item: wood_id,
-                    count: 40,
-                    durability: None,
-                },
-            )
-            .is_none());
+        assert!(
+            inventory
+                .insert_stack(
+                    &items,
+                    super::ItemStack {
+                        item: wood_id,
+                        count: 40,
+                        durability: None,
+                    },
+                )
+                .is_none()
+        );
         assert_eq!(inventory.count_item(wood_id), 40);
         assert_eq!(inventory.count_material(&items, 5), 40);
     }
@@ -449,16 +504,57 @@ mod tests {
             material: None,
         }]);
         let mut inventory = Inventory::default_player();
-        assert!(inventory
-            .insert_stack(
-                &registry,
-                super::ItemStack {
-                    item: 0,
-                    count: 1,
-                    durability: None,
-                },
-            )
-            .is_none());
-        assert_eq!(inventory.slots()[0].stack.expect("tool stack").durability, Some(64));
+        assert!(
+            inventory
+                .insert_stack(
+                    &registry,
+                    super::ItemStack {
+                        item: 0,
+                        count: 1,
+                        durability: None,
+                    },
+                )
+                .is_none()
+        );
+        assert_eq!(
+            inventory.slots()[0].stack.expect("tool stack").durability,
+            Some(64)
+        );
+    }
+
+    #[test]
+    fn spending_hotbar_durability_decrements_and_breaks_tools() {
+        let registry = ItemRegistry::new(vec![super::ItemDef {
+            name: "stone_pickaxe".into(),
+            kind: ItemKind::Tool {
+                tool_type: ToolType::Pickaxe,
+                tier: 1,
+                durability: 4,
+                efficiency: 1.0,
+            },
+            max_stack: 1,
+            material: None,
+        }]);
+        let mut inventory = Inventory::default_player();
+        assert!(
+            inventory
+                .insert_stack(
+                    &registry,
+                    super::ItemStack {
+                        item: 0,
+                        count: 1,
+                        durability: None,
+                    },
+                )
+                .is_none()
+        );
+
+        assert_eq!(inventory.spend_hotbar_durability(0, 1), Some(3));
+        assert_eq!(
+            inventory.slots()[0].stack.expect("tool stack").durability,
+            Some(3)
+        );
+        assert_eq!(inventory.spend_hotbar_durability(0, 3), Some(0));
+        assert!(inventory.slots()[0].stack.is_none());
     }
 }

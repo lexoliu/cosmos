@@ -1,27 +1,38 @@
-use egui::{Align2, Color32, FontData, FontDefinitions, FontFamily, RichText};
+use egui::{FontData, FontDefinitions, FontFamily, TextureHandle};
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
+use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
+use image::codecs::jpeg::JpegEncoder;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 use crate::app::{AppScreen, CosmosApp};
 use crate::camera::{CameraMove, CameraState};
 use crate::game_mode::GameMode;
 use crate::i18n::Language;
-use crate::interaction::{
-    AchievementMenuViewModel, AchievementToastViewModel, ChatMessageKind, SurvivalHudViewModel,
-};
-use crate::menu_view::{LoadingViewModel, StartMenuItemViewModel, StartMenuViewModel};
+use crate::interaction::AchievementToastViewModel;
+use crate::loading::LoadingPhase;
+use crate::network_session::{RemoteEvent, RemoteSessionController};
+use crate::player::{MoveIntent, PlayerBody};
 use crate::render_bridge::RenderBridge;
-use cosmos_core::coord::WorldPos;
-use cosmos_render::GpuContext;
+use crate::save;
+use crate::settings::{
+    BindingAction, CharacterBinding, GamepadBindingAction, GamepadButtonBinding, InputBindings,
+    PendingBinding,
+};
+use crate::streaming::ChunkStreamer;
+use crate::ui::fade::{TOAST_VISIBLE_DURATION, toast_alpha};
+use crate::ui::fonts::load_japanese_font;
+use crate::ui::{HudOverlayState, PauseMenuAction, VisibleToast, draw_screen_ui};
+use cosmos_render::{DynamicResolutionController, GpuContext, RenderScale, build_material_palette};
 
 struct ActiveToast {
     toast: AchievementToastViewModel,
-    created_frame: u32,
+    created_at: Instant,
 }
 
 struct EguiRuntime {
@@ -29,19 +40,173 @@ struct EguiRuntime {
     state: EguiState,
     renderer: Renderer,
     toasts: Vec<ActiveToast>,
+    chat_message_times: Vec<Instant>,
 }
+
+struct SaveThumbnailTexture {
+    path: std::path::PathBuf,
+    texture: TextureHandle,
+}
+
+fn fps_cap_interval(fps_cap: Option<u16>) -> Option<Duration> {
+    fps_cap.map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps)))
+}
+
+/// Simulation rate, independent of how fast frames are drawn.
+const WORLD_TICK_RATE_HZ: u32 = 20;
+const WORLD_TICK_INTERVAL: Duration =
+    Duration::from_nanos(1_000_000_000 / WORLD_TICK_RATE_HZ as u64);
+/// Most simulation time one frame will ever try to make up. After a long stall
+/// — a breakpoint, a window drag, a slow chunk load — the backlog is dropped
+/// instead of running hundreds of ticks and stalling again.
+const MAX_WORLD_TICK_CATCH_UP: Duration = Duration::from_millis(250);
+
+/// Default window size, in logical pixels.
+const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
+const DEFAULT_WINDOW_HEIGHT: f64 = 720.0;
 
 pub struct ClientRuntime {
     app: CosmosApp,
+    gilrs: Gilrs,
+    active_gamepad: Option<GamepadId>,
     runtime: tokio::runtime::Runtime,
     window: Option<std::sync::Arc<Window>>,
     window_id: Option<WindowId>,
     gpu: Option<GpuContext>,
     egui: Option<EguiRuntime>,
     render_bridge: RenderBridge,
+    remote_session: Option<RemoteSessionController>,
     camera: Option<CameraState>,
+    save_thumbnail: Option<SaveThumbnailTexture>,
     frame_index: u32,
     scene_uploaded: bool,
+    /// Generation of the scene the presenter currently holds; `None` means it
+    /// holds nothing yet, so the next frame must upload whatever the bridge has.
+    uploaded_scene_generation: Option<u64>,
+    /// When the last simulation tick was accounted for; `None` outside a session.
+    world_tick_clock: Option<Instant>,
+    /// Continuous player body. Local sessions only; a remote session's
+    /// position is the server's.
+    player_body: Option<PlayerBody>,
+    held_movement: HeldMovement,
+    cursor_grabbed: bool,
+    /// Wall time the previous frame took, for integrating the player body.
+    last_frame_seconds: f32,
+    /// Trades internal resolution for frame rate when the budget is missed.
+    /// `None` while the player has dynamic resolution turned off.
+    dynamic_resolution: Option<DynamicResolutionController>,
+    /// Keeps terrain generated around the player. Local sessions only; a
+    /// remote session's chunks arrive from the server.
+    chunk_streamer: Option<ChunkStreamer>,
+    next_redraw_at: Option<Instant>,
+    debug_overlay_visible: bool,
+    hud_overlay: HudOverlayState,
+    pause_menu_visible: bool,
+    last_frame_started_at: Option<Instant>,
+    smoothed_fps: f32,
+}
+
+/// Movement keys held down right now.
+///
+/// Movement used to be driven from key-press *events*, so walking ran at the
+/// operating system's key-repeat rate: a step, a pause, then a stutter. A body
+/// integrated once per frame needs to know what is held, not what was pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct HeldMovement {
+    forward: bool,
+    backward: bool,
+    left: bool,
+    right: bool,
+    jump: bool,
+}
+
+impl HeldMovement {
+    fn slot(&mut self, slot: MovementSlot) -> &mut bool {
+        match slot {
+            MovementSlot::Forward => &mut self.forward,
+            MovementSlot::Backward => &mut self.backward,
+            MovementSlot::Left => &mut self.left,
+            MovementSlot::Right => &mut self.right,
+            MovementSlot::Jump => &mut self.jump,
+        }
+    }
+
+    fn intent(self, yaw: f32) -> MoveIntent {
+        MoveIntent {
+            forward: f32::from(u8::from(self.forward)) - f32::from(u8::from(self.backward)),
+            right: f32::from(u8::from(self.right)) - f32::from(u8::from(self.left)),
+            jump: self.jump,
+            yaw,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MovementSlot {
+    Forward,
+    Backward,
+    Left,
+    Right,
+    Jump,
+}
+
+/// Which movement slot a key drives, if any.
+///
+/// Jump is on Space rather than a rebindable binding because
+/// `CharacterBinding` only accepts ASCII alphanumerics; it sits with the other
+/// fixed named-key controls (Escape, F1-F5) until that widens.
+fn movement_slot(bindings: &InputBindings, key: &Key) -> Option<MovementSlot> {
+    if *key == Key::Named(NamedKey::Space) {
+        return Some(MovementSlot::Jump);
+    }
+    [
+        (BindingAction::MoveForward, MovementSlot::Forward),
+        (BindingAction::MoveBackward, MovementSlot::Backward),
+        (BindingAction::MoveLeft, MovementSlot::Left),
+        (BindingAction::MoveRight, MovementSlot::Right),
+    ]
+    .into_iter()
+    .find_map(|(action, slot)| bindings.binding(action).matches(key).then_some(slot))
+}
+
+/// What the interface is doing that would justify taking input from the game.
+///
+/// This decision used to be egui's: every window event went to
+/// `State::on_window_event` first and whatever it reported as `consumed` was
+/// withheld from the game. Two separate faults came out of that. egui reports
+/// the keyboard consumed whenever *any* widget holds focus, and focus persists
+/// until something takes it away, so one stray click on a text field silently
+/// swallowed WASD for the rest of the session. And it reports the pointer
+/// consumed from hover state -- but a locked cursor never moves, so it went on
+/// hovering whatever HUD panel sat under the frozen position and claimed every
+/// click, which is why breaking and placing blocks did nothing.
+///
+/// The game's own state is the honest answer, and it is a pure function of
+/// four flags, so it can be tested without a window or a GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InterfaceState {
+    in_session: bool,
+    pause_menu_visible: bool,
+    chat_open: bool,
+    script_editor_open: bool,
+}
+
+impl InterfaceState {
+    /// Outside a session, behind the pause menu, or with a text surface open,
+    /// the interface owns input. Otherwise the player does.
+    const fn owns_input(self) -> bool {
+        !self.in_session || self.pause_menu_visible || self.chat_open || self.script_editor_open
+    }
+
+    /// Whether egui should be shown this event at all.
+    ///
+    /// Withheld rather than merely overruled: egui updates its hover state
+    /// from pointer events it is shown, so letting them through and ignoring
+    /// the verdict would still leave it hovering a panel it cannot see the
+    /// cursor leave.
+    const fn egui_should_see(self, pointer_event: bool) -> bool {
+        !pointer_event || self.owns_input()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,224 +218,319 @@ enum InputAction {
     MenuModePrev,
     Activate,
     OpenChat,
+    ToggleScriptEditor,
+    TogglePauseMenu,
     Move(CameraMove),
     SelectQuickbar(usize),
     ReturnToMenu,
     Exit,
+    BreakTarget,
+    InteractTarget,
+    QuickbarPrevious,
+    QuickbarNext,
 }
 
 impl ClientRuntime {
     pub fn new(app: CosmosApp) -> Self {
         let runtime = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+        let gilrs = Gilrs::new().expect("failed to initialize gamepad input");
         Self {
             app,
+            gilrs,
+            active_gamepad: None,
             runtime,
             window: None,
             window_id: None,
             gpu: None,
             egui: None,
             render_bridge: RenderBridge::new(),
+            remote_session: None,
             camera: None,
+            save_thumbnail: None,
             frame_index: 0,
             scene_uploaded: false,
+            uploaded_scene_generation: None,
+            world_tick_clock: None,
+            player_body: None,
+            held_movement: HeldMovement::default(),
+            cursor_grabbed: false,
+            last_frame_seconds: 0.0,
+            dynamic_resolution: None,
+            chunk_streamer: None,
+            next_redraw_at: None,
+            debug_overlay_visible: false,
+            hud_overlay: HudOverlayState::default(),
+            pause_menu_visible: false,
+            last_frame_started_at: None,
+            smoothed_fps: 0.0,
         }
     }
 
-    pub fn run(self) -> Result<(), winit::error::EventLoopError> {
-        let event_loop = EventLoop::new()?;
-        event_loop.set_control_flow(ControlFlow::Poll);
-        let mut runtime = self;
-        event_loop.run_app(&mut runtime)
+    fn map_gamepad_button(button: Button) -> Option<GamepadButtonBinding> {
+        match button {
+            Button::South => Some(GamepadButtonBinding::South),
+            Button::East => Some(GamepadButtonBinding::East),
+            Button::North => Some(GamepadButtonBinding::North),
+            Button::West => Some(GamepadButtonBinding::West),
+            Button::LeftTrigger => Some(GamepadButtonBinding::LeftTrigger),
+            Button::RightTrigger => Some(GamepadButtonBinding::RightTrigger),
+            Button::LeftTrigger2 => Some(GamepadButtonBinding::LeftTrigger2),
+            Button::RightTrigger2 => Some(GamepadButtonBinding::RightTrigger2),
+            Button::Select => Some(GamepadButtonBinding::Select),
+            Button::Start => Some(GamepadButtonBinding::Start),
+            Button::DPadUp => Some(GamepadButtonBinding::DPadUp),
+            Button::DPadDown => Some(GamepadButtonBinding::DPadDown),
+            Button::DPadLeft => Some(GamepadButtonBinding::DPadLeft),
+            Button::DPadRight => Some(GamepadButtonBinding::DPadRight),
+            _ => None,
+        }
     }
 
-    fn update_window_title(&self) {
-        let Some(window) = &self.window else {
-            return;
-        };
-
-        let title = match &self.app.screen {
-            AppScreen::StartMenu(menu) => {
-                let strings = &self.app.localizer.strings().menu;
-                let language_label = self.current_language_label();
-                format!(
-                    "{} — {} — {} — {}",
-                    strings.title,
-                    menu.selected().label(strings),
-                    menu.selected_mode()
-                        .label(&self.app.localizer.strings().game_mode),
-                    language_label
-                )
+    fn poll_gamepad(&mut self, event_loop: &ActiveEventLoop) {
+        while let Some(event) = self.gilrs.next_event() {
+            self.active_gamepad = Some(event.id);
+            match event.event {
+                EventType::Connected => {
+                    self.active_gamepad = Some(event.id);
+                }
+                EventType::Disconnected => {
+                    if self.active_gamepad == Some(event.id) {
+                        self.active_gamepad = self.gilrs.gamepads().next().map(|(id, _)| id);
+                    }
+                }
+                EventType::ButtonPressed(button, _) => {
+                    if let Some(binding) = Self::map_gamepad_button(button) {
+                        self.handle_gamepad_button_pressed(event_loop, binding);
+                    }
+                }
+                _ => {}
             }
-            AppScreen::Loading(session) => {
-                let strings = &self.app.localizer.strings().loading;
-                let state = session.state();
-                format!(
-                    "{} — {} {}/{}",
-                    strings.title,
-                    state.label(&strings.generate_world),
-                    state.completed_steps(),
-                    state.total_steps()
-                )
-            }
-            AppScreen::InGame(session) => {
-                format!(
-                    "{} — {} — {}",
-                    self.app.localizer.strings().menu.title,
-                    session.active_planet().name,
-                    session
-                        .game_mode()
-                        .label(&self.app.localizer.strings().game_mode),
-                )
-            }
-            AppScreen::Settings => {
-                let strings = &self.app.localizer.strings().settings;
-                format!("{} — {}", strings.title, self.current_language_label())
-            }
-            AppScreen::Exiting => self.app.localizer.strings().menu.title.clone(),
+        }
+        self.apply_gamepad_axes();
+    }
+
+    fn handle_gamepad_button_pressed(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        binding: GamepadButtonBinding,
+    ) {
+        let pending_binding = match &self.app.screen {
+            AppScreen::Settings(state) => state.awaiting_binding,
+            AppScreen::StartMenu(_)
+            | AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Exiting => None,
         };
-        window.set_title(&title);
-    }
-
-    fn current_language_label(&self) -> &str {
-        let settings = &self.app.localizer.strings().settings;
-        match self.app.localizer.language() {
-            Language::English => &settings.english,
-            Language::Japanese => &settings.japanese,
-        }
-    }
-
-    fn reset_scene_upload(&mut self) {
-        self.render_bridge = RenderBridge::new();
-        self.camera = None;
-        self.scene_uploaded = false;
-    }
-
-    fn push_session_toasts(&mut self) {
-        let Some(egui) = &mut self.egui else {
-            return;
-        };
-        let AppScreen::InGame(session) = &mut self.app.screen else {
-            return;
-        };
-        for toast in session.drain_toasts() {
-            egui.toasts.push(ActiveToast {
-                toast,
-                created_frame: self.frame_index,
-            });
-        }
-    }
-
-    fn prune_toasts(&mut self) {
-        let Some(egui) = &mut self.egui else {
-            return;
-        };
-        egui.toasts
-            .retain(|toast| self.frame_index.saturating_sub(toast.created_frame) <= 300);
-    }
-
-    fn sync_ingame_state(&mut self) {
-        if !matches!(self.app.screen, AppScreen::InGame(_)) {
-            if self.scene_uploaded {
-                self.reset_scene_upload();
+        if let Some(PendingBinding::Gamepad(action)) = pending_binding {
+            self.app.rebind_gamepad_control(action, binding);
+            if let AppScreen::Settings(state) = &mut self.app.screen {
+                state.awaiting_binding = None;
             }
+            self.update_window_title();
             return;
         }
-        if self.scene_uploaded {
+        if pending_binding.is_some() {
             return;
         }
-        if let AppScreen::InGame(session) = &self.app.screen {
-            self.render_bridge.sync_world(session.world().voxels());
-            let spawn = session
-                .active_planet()
-                .spawn_point
-                .expect("active planet must have spawn point once in game");
-            self.camera = Some(CameraState::from_spawn(WorldPos {
-                x: spawn.x,
-                y: spawn.y - 24,
-                z: spawn.z,
-            }));
-            self.scene_uploaded = true;
-        }
-    }
-
-    fn handle_pressed_key(&mut self, event_loop: &ActiveEventLoop, key: &Key) {
         let action = match &self.app.screen {
-            AppScreen::StartMenu(_) => match key {
-                Key::Named(NamedKey::ArrowDown) => InputAction::MenuNext,
-                Key::Named(NamedKey::ArrowUp) => InputAction::MenuPrev,
-                Key::Named(NamedKey::ArrowRight) => InputAction::MenuModeNext,
-                Key::Named(NamedKey::ArrowLeft) => InputAction::MenuModePrev,
-                Key::Named(NamedKey::Enter) => InputAction::Activate,
-                Key::Named(NamedKey::Escape) => InputAction::Exit,
+            AppScreen::StartMenu(_) => match binding {
+                GamepadButtonBinding::DPadDown => InputAction::MenuNext,
+                GamepadButtonBinding::DPadUp => InputAction::MenuPrev,
+                GamepadButtonBinding::DPadRight => InputAction::MenuModeNext,
+                GamepadButtonBinding::DPadLeft => InputAction::MenuModePrev,
+                GamepadButtonBinding::South => InputAction::Activate,
+                GamepadButtonBinding::East | GamepadButtonBinding::Start => InputAction::Exit,
                 _ => InputAction::None,
             },
-            AppScreen::Loading(_) => InputAction::None,
-            AppScreen::InGame(session) => match key {
-                Key::Named(NamedKey::Escape) if session.chat().is_open() => InputAction::Activate,
-                Key::Named(NamedKey::Escape) => InputAction::ReturnToMenu,
-                Key::Character(text)
-                    if (text == "t" || text == "T") && !session.chat().is_open() =>
+            AppScreen::Loading(_) | AppScreen::RemoteLoading(_) => InputAction::None,
+            AppScreen::InGame(session) => {
+                if session.chat().is_open() {
+                    match binding {
+                        GamepadButtonBinding::East => InputAction::Activate,
+                        _ => InputAction::None,
+                    }
+                } else if self
+                    .app
+                    .settings
+                    .gamepad
+                    .binding(GamepadBindingAction::OpenChat)
+                    == binding
                 {
                     InputAction::OpenChat
-                }
-                Key::Character(text)
-                    if !session.chat().is_open() && (text == "w" || text == "W") =>
+                } else if self
+                    .app
+                    .settings
+                    .gamepad
+                    .binding(GamepadBindingAction::ToggleScriptEditor)
+                    == binding
                 {
-                    InputAction::Move(CameraMove::Forward)
-                }
-                Key::Character(text)
-                    if !session.chat().is_open() && (text == "s" || text == "S") =>
+                    InputAction::ToggleScriptEditor
+                } else if self
+                    .app
+                    .settings
+                    .gamepad
+                    .binding(GamepadBindingAction::InteractTarget)
+                    == binding
                 {
-                    InputAction::Move(CameraMove::Backward)
-                }
-                Key::Character(text)
-                    if !session.chat().is_open() && (text == "a" || text == "A") =>
+                    InputAction::InteractTarget
+                } else if self
+                    .app
+                    .settings
+                    .gamepad
+                    .binding(GamepadBindingAction::BreakTarget)
+                    == binding
                 {
-                    InputAction::Move(CameraMove::Left)
-                }
-                Key::Character(text)
-                    if !session.chat().is_open() && (text == "d" || text == "D") =>
+                    InputAction::BreakTarget
+                } else if self
+                    .app
+                    .settings
+                    .gamepad
+                    .binding(GamepadBindingAction::QuickbarPrevious)
+                    == binding
                 {
-                    InputAction::Move(CameraMove::Right)
+                    InputAction::QuickbarPrevious
+                } else if self
+                    .app
+                    .settings
+                    .gamepad
+                    .binding(GamepadBindingAction::QuickbarNext)
+                    == binding
+                {
+                    InputAction::QuickbarNext
+                } else if binding == GamepadButtonBinding::Start {
+                    InputAction::ReturnToMenu
+                } else {
+                    InputAction::None
                 }
-                Key::Character(text) if !session.chat().is_open() && text == "1" => {
-                    InputAction::SelectQuickbar(0)
-                }
-                Key::Character(text) if !session.chat().is_open() && text == "2" => {
-                    InputAction::SelectQuickbar(1)
-                }
-                Key::Character(text) if !session.chat().is_open() && text == "3" => {
-                    InputAction::SelectQuickbar(2)
-                }
-                Key::Character(text) if !session.chat().is_open() && text == "4" => {
-                    InputAction::SelectQuickbar(3)
-                }
-                Key::Character(text) if !session.chat().is_open() && text == "5" => {
-                    InputAction::SelectQuickbar(4)
-                }
-                Key::Character(text) if !session.chat().is_open() && text == "6" => {
-                    InputAction::SelectQuickbar(5)
-                }
-                Key::Character(text) if !session.chat().is_open() && text == "7" => {
-                    InputAction::SelectQuickbar(6)
-                }
-                Key::Character(text) if !session.chat().is_open() && text == "8" => {
-                    InputAction::SelectQuickbar(7)
-                }
-                Key::Character(text) if !session.chat().is_open() && text == "9" => {
-                    InputAction::SelectQuickbar(8)
-                }
-                _ => InputAction::None,
-            },
-            AppScreen::Settings => match key {
-                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape) => {
+            }
+            AppScreen::Settings(_) => match binding {
+                GamepadButtonBinding::East | GamepadButtonBinding::Start => {
                     InputAction::ReturnToMenu
                 }
                 _ => InputAction::None,
             },
             AppScreen::Exiting => InputAction::Exit,
         };
+        self.apply_input_action(event_loop, action);
+    }
 
+    fn apply_gamepad_axes(&mut self) {
+        let Some(gamepad_id) = self.active_gamepad else {
+            return;
+        };
+        if self.in_game_inputs_locked() {
+            return;
+        }
+        let Some(camera) = &mut self.camera else {
+            return;
+        };
+        let AppScreen::InGame(session) = &mut self.app.screen else {
+            return;
+        };
+        if session.chat().is_open() {
+            return;
+        }
+        let gamepad = self.gilrs.gamepad(gamepad_id);
+        let turn_x = gamepad.value(Axis::RightStickX);
+        let turn_y = gamepad.value(Axis::RightStickY);
+        if turn_x.abs() >= 0.2 || turn_y.abs() >= 0.2 {
+            camera.turn(f64::from(turn_x) * 6.0, f64::from(turn_y) * 6.0);
+        }
+
+        let move_x = gamepad.value(Axis::LeftStickX);
+        let move_y = gamepad.value(Axis::LeftStickY);
+        let movement = if move_y <= -0.6 {
+            Some(CameraMove::Forward)
+        } else if move_y >= 0.6 {
+            Some(CameraMove::Backward)
+        } else if move_x <= -0.6 {
+            Some(CameraMove::Left)
+        } else if move_x >= 0.6 {
+            Some(CameraMove::Right)
+        } else {
+            None
+        };
+        let Some(movement) = movement else {
+            return;
+        };
+        if !self.frame_index.is_multiple_of(8) {
+            return;
+        }
+        let direction = camera.direction(movement);
+        let _ = session.move_player(direction);
+        self.render_bridge
+            .sync_world(session.world_mut().voxels_mut());
+        camera.set_position(session.player_position());
+    }
+
+    fn apply_pause_menu_action(&mut self, event_loop: &ActiveEventLoop, action: PauseMenuAction) {
+        match action {
+            PauseMenuAction::None => {}
+            PauseMenuAction::Resume => {
+                self.pause_menu_visible = false;
+            }
+            PauseMenuAction::HostGame => {
+                self.app.host_current_session();
+                self.pause_menu_visible = false;
+            }
+            PauseMenuAction::ReturnToMenu => {
+                self.pause_menu_visible = false;
+                self.apply_input_action(event_loop, InputAction::ReturnToMenu);
+            }
+            PauseMenuAction::ExitGame => {
+                self.pause_menu_visible = false;
+                self.apply_input_action(event_loop, InputAction::Exit);
+            }
+        }
+    }
+
+    fn in_game_inputs_locked(&self) -> bool {
+        self.pause_menu_visible
+    }
+
+    /// Whether the interface, rather than the game, should receive input.
+    fn interface_owns_input(&self) -> bool {
+        self.interface_state().owns_input()
+    }
+
+    fn interface_state(&self) -> InterfaceState {
+        match &self.app.screen {
+            AppScreen::InGame(session) => InterfaceState {
+                in_session: true,
+                pause_menu_visible: self.pause_menu_visible,
+                chat_open: session.chat().is_open(),
+                script_editor_open: session.script_editor().is_some(),
+            },
+            _ => InterfaceState {
+                in_session: false,
+                pause_menu_visible: self.pause_menu_visible,
+                chat_open: false,
+                script_editor_open: false,
+            },
+        }
+    }
+
+    fn apply_input_action(&mut self, event_loop: &ActiveEventLoop, action: InputAction) {
+        if self.pause_menu_visible {
+            match action {
+                InputAction::TogglePauseMenu
+                | InputAction::None
+                | InputAction::Activate
+                | InputAction::Exit
+                | InputAction::MenuNext
+                | InputAction::MenuPrev => {}
+                InputAction::Move(_)
+                | InputAction::BreakTarget
+                | InputAction::InteractTarget
+                | InputAction::SelectQuickbar(_)
+                | InputAction::QuickbarNext
+                | InputAction::QuickbarPrevious
+                | InputAction::OpenChat
+                | InputAction::ToggleScriptEditor => return,
+                _ => {}
+            }
+        }
         match action {
             InputAction::None => return,
             InputAction::MenuNext => {
@@ -306,9 +566,43 @@ impl ClientRuntime {
                     session.open_chat();
                 }
             }
+            InputAction::ToggleScriptEditor => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    if session.script_editor().is_some() {
+                        session.close_script_editor();
+                    } else if let Some(target) = session.target() {
+                        let _ = session.interact_target();
+                        if session.target() != Some(target) && session.script_editor().is_none() {
+                            session.apply_probe(crate::ingame::InteractionProbeResult {
+                                hit: Some(target),
+                            });
+                        }
+                    }
+                }
+            }
             InputAction::Move(movement) => {
-                if let Some(camera) = &mut self.camera {
-                    camera.step(movement);
+                // Remote only. A local session walks its continuous body from
+                // held-key state in `advance_player_body`; going through this
+                // path as well would fight it, snapping the player back onto
+                // the voxel lattice one cardinal step at a time.
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    if !session.is_remote() {
+                        return;
+                    }
+                    let direction = self
+                        .camera
+                        .map(|camera| camera.direction(movement))
+                        .unwrap_or_else(|| {
+                            CameraState::from_spawn(session.player_position()).direction(movement)
+                        });
+                    let _ = session.move_player(direction);
+                    self.render_bridge
+                        .sync_world(session.world_mut().voxels_mut());
+                }
+                if let (Some(camera), AppScreen::InGame(session)) =
+                    (&mut self.camera, &self.app.screen)
+                {
+                    camera.set_position(session.player_position());
                 }
             }
             InputAction::SelectQuickbar(slot) => {
@@ -316,48 +610,816 @@ impl ClientRuntime {
                     session.select_slot(slot);
                 }
             }
+            InputAction::QuickbarPrevious => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    session.cycle_slot(-1);
+                }
+            }
+            InputAction::QuickbarNext => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    session.cycle_slot(1);
+                }
+            }
+            InputAction::BreakTarget => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    let _ = session.break_target();
+                    self.render_bridge
+                        .sync_world(session.world_mut().voxels_mut());
+                }
+            }
+            InputAction::InteractTarget => {
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    let _ = session.interact_target();
+                    self.render_bridge
+                        .sync_world(session.world_mut().voxels_mut());
+                }
+            }
+            InputAction::TogglePauseMenu => {
+                if matches!(self.app.screen, AppScreen::InGame(_)) {
+                    self.pause_menu_visible = !self.pause_menu_visible;
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
             InputAction::ReturnToMenu => {
-                self.app.return_to_start_menu();
+                self.close_remote_session();
+                let thumbnail = self.capture_save_thumbnail();
+                self.app
+                    .return_to_start_menu_with_thumbnail(thumbnail.as_deref());
                 self.reset_scene_upload();
             }
             InputAction::Exit => {
-                self.app.screen = AppScreen::Exiting;
+                self.close_remote_session();
+                let thumbnail = self.capture_save_thumbnail();
+                self.app.prepare_exit_with_thumbnail(thumbnail.as_deref());
                 event_loop.exit();
             }
         }
         self.update_window_title();
     }
 
-    fn shell_metrics(&self) -> (u32, u32) {
-        match &self.app.screen {
-            AppScreen::StartMenu(menu) => (menu.selected() as u32, 4),
-            AppScreen::Loading(session) => {
-                let state = session.state();
-                (state.completed_steps() as u32, state.total_steps() as u32)
+    pub fn run(self) -> Result<(), winit::error::EventLoopError> {
+        let event_loop = EventLoop::new()?;
+        event_loop.set_control_flow(ControlFlow::Poll);
+        let mut runtime = self;
+        event_loop.run_app(&mut runtime)
+    }
+
+    fn update_window_title(&self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+
+        let title = match &self.app.screen {
+            AppScreen::StartMenu(menu) => {
+                let strings = &self.app.localizer.strings().menu;
+                let language_label = self.current_language_label();
+                format!(
+                    "{} — {} — {} — {}",
+                    strings.title,
+                    menu.selected().label(strings),
+                    menu.selected_mode()
+                        .label(&self.app.localizer.strings().game_mode),
+                    language_label
+                )
             }
-            AppScreen::Settings => match self.app.localizer.language() {
-                Language::English => (0, 2),
-                Language::Japanese => (1, 2),
-            },
-            AppScreen::InGame(_) | AppScreen::Exiting => (0, 1),
+            AppScreen::Loading(session) => {
+                let strings = &self.app.localizer.strings().loading;
+                let state = session.state();
+                format!(
+                    "{} — {} {}/{}",
+                    strings.title,
+                    state.label(
+                        &strings.generate_world,
+                        &strings.open_host,
+                        &strings.connect_server,
+                        &strings.sync_world,
+                    ),
+                    state.completed_steps(),
+                    state.total_steps()
+                )
+            }
+            AppScreen::RemoteLoading(state) => {
+                let strings = &self.app.localizer.strings().loading;
+                let loading = state.state();
+                format!(
+                    "{} — {} {}/{}",
+                    strings.title,
+                    loading.label(
+                        &strings.generate_world,
+                        &strings.open_host,
+                        &strings.connect_server,
+                        &strings.sync_world,
+                    ),
+                    loading.completed_steps(),
+                    loading.total_steps()
+                )
+            }
+            AppScreen::InGame(session) => {
+                format!(
+                    "{} — {} — {}",
+                    self.app.localizer.strings().menu.title,
+                    session.active_planet().name,
+                    session
+                        .game_mode()
+                        .label(&self.app.localizer.strings().game_mode),
+                )
+            }
+            AppScreen::Settings(_) => {
+                let strings = &self.app.localizer.strings().settings;
+                format!("{} — {}", strings.title, self.current_language_label())
+            }
+            AppScreen::Exiting => self.app.localizer.strings().menu.title.clone(),
+        };
+        window.set_title(&title);
+    }
+
+    fn current_language_label(&self) -> &str {
+        self.app
+            .localizer
+            .language_label(self.app.localizer.language())
+    }
+
+    fn frame_interval(&self) -> Option<Duration> {
+        fps_cap_interval(self.app.settings.fps_cap)
+    }
+
+    fn schedule_next_redraw(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        if let Some(frame_interval) = self.frame_interval() {
+            let next_redraw_at = Instant::now() + frame_interval;
+            self.next_redraw_at = Some(next_redraw_at);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next_redraw_at));
+            return;
+        }
+        self.next_redraw_at = None;
+        event_loop.set_control_flow(ControlFlow::Poll);
+        window.request_redraw();
+    }
+
+    fn reset_scene_upload(&mut self) {
+        self.render_bridge = RenderBridge::new();
+        self.camera = None;
+        self.save_thumbnail = None;
+        self.scene_uploaded = false;
+        self.uploaded_scene_generation = None;
+        self.player_body = None;
+        self.held_movement = HeldMovement::default();
+        self.chunk_streamer = None;
+        self.pause_menu_visible = false;
+    }
+
+    fn close_remote_session(&mut self) {
+        if let Some(remote_session) = self.remote_session.take() {
+            remote_session.close();
         }
     }
 
-    fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
-        self.frame_index = self.frame_index.wrapping_add(1);
+    fn return_to_menu_with_network_error(&mut self, message: String) {
+        self.close_remote_session();
+        self.app.return_to_start_menu();
+        self.reset_scene_upload();
+        if let AppScreen::StartMenu(menu) = &mut self.app.screen {
+            menu.set_network_error(message);
+        }
+    }
 
-        if matches!(self.app.screen, AppScreen::Loading(_)) {
+    fn apply_remote_frame(&mut self, frame: cosmos_net::ServerFrame) {
+        if !matches!(self.app.screen, AppScreen::InGame(_)) {
+            self.app.enter_remote_game(GameMode::Survival);
+            self.reset_scene_upload();
+        }
+        let AppScreen::InGame(session) = &mut self.app.screen else {
+            panic!("remote frame requires in-game session");
+        };
+        session.set_world_tick(frame.tick.0);
+        for routed in frame.into_routed_packets() {
+            session.apply_server_packet(&routed.packet);
+        }
+        session.finalize_remote_frame();
+        self.render_bridge
+            .sync_world(session.world_mut().voxels_mut());
+        let position = session.player_position();
+        if let Some(camera) = &mut self.camera {
+            camera.set_position(position);
+        } else {
+            self.camera = Some(CameraState::from_spawn(position));
+        }
+        self.app.complete_remote_loading();
+        self.scene_uploaded = true;
+    }
+
+    fn flush_remote_client_packets(&mut self) {
+        let Some(remote_session) = self.remote_session.as_ref() else {
+            return;
+        };
+        let AppScreen::InGame(session) = &mut self.app.screen else {
+            return;
+        };
+        for packet in session.drain_client_packets() {
+            remote_session.send(packet);
+        }
+    }
+
+    fn poll_remote_session(&mut self) {
+        if self.app.remote_loading_launch().is_some() && self.remote_session.is_none() {
+            let launch = self
+                .app
+                .remote_loading_launch()
+                .expect("remote loading screen requires launch config");
+            let remote_session =
+                RemoteSessionController::spawn(self.app.local_identity.secret_bytes(), launch)
+                    .unwrap_or_else(|error| panic!("spawn remote session controller: {error}"));
+            self.remote_session = Some(remote_session);
+            self.app
+                .set_remote_loading_phase(LoadingPhase::ConnectServer);
+            self.update_window_title();
+        }
+
+        loop {
+            let event = self
+                .remote_session
+                .as_ref()
+                .and_then(RemoteSessionController::try_recv);
+            let Some(event) = event else {
+                break;
+            };
+            match event {
+                RemoteEvent::Connected => {
+                    self.app.set_remote_loading_phase(LoadingPhase::SyncWorld);
+                }
+                RemoteEvent::Frame(frame) => self.apply_remote_frame(frame),
+                RemoteEvent::Failed(message) => {
+                    self.return_to_menu_with_network_error(message);
+                    break;
+                }
+                RemoteEvent::Closed => {
+                    self.return_to_menu_with_network_error("connection closed".to_owned());
+                    break;
+                }
+            }
+        }
+
+        if self.app.remote_session_active() {
+            self.flush_remote_client_packets();
+        } else if !matches!(self.app.screen, AppScreen::RemoteLoading(_)) {
+            self.close_remote_session();
+        }
+    }
+
+    fn push_session_toasts(&mut self, now: Instant) {
+        let Some(egui) = &mut self.egui else {
+            return;
+        };
+        let AppScreen::InGame(session) = &mut self.app.screen else {
+            return;
+        };
+        for toast in session.drain_toasts() {
+            egui.toasts.push(ActiveToast {
+                toast,
+                created_at: now,
+            });
+        }
+    }
+
+    fn prune_toasts(&mut self, now: Instant) {
+        let Some(egui) = &mut self.egui else {
+            return;
+        };
+        egui.toasts
+            .retain(|toast| now.duration_since(toast.created_at) < TOAST_VISIBLE_DURATION);
+    }
+
+    fn sync_chat_message_times(&mut self, now: Instant) {
+        let Some(egui) = &mut self.egui else {
+            return;
+        };
+        let history_len = match &self.app.screen {
+            AppScreen::InGame(session) => session.chat().history().len(),
+            _ => {
+                egui.chat_message_times.clear();
+                return;
+            }
+        };
+        egui.chat_message_times.truncate(history_len);
+        if egui.chat_message_times.len() < history_len {
+            egui.chat_message_times.resize(history_len, now);
+        }
+    }
+
+    fn sync_ingame_state(&mut self) {
+        if !matches!(self.app.screen, AppScreen::InGame(_)) {
+            if self.scene_uploaded {
+                self.reset_scene_upload();
+            }
+            return;
+        }
+        if self.scene_uploaded {
+            return;
+        }
+        if let AppScreen::InGame(session) = &mut self.app.screen {
+            self.render_bridge
+                .sync_world(session.world_mut().voxels_mut());
+            self.camera = Some(CameraState::from_spawn(session.player_position()));
+            self.scene_uploaded = true;
+        }
+    }
+
+    fn capture_save_thumbnail(&mut self) -> Option<Vec<u8>> {
+        let AppScreen::InGame(session) = &self.app.screen else {
+            return None;
+        };
+        let gpu = self
+            .gpu
+            .as_ref()
+            .expect("in-game thumbnail capture requires an initialized GPU");
+        let camera = self
+            .camera
+            .unwrap_or_else(|| CameraState::from_spawn(session.player_position()));
+        let mut presenter = cosmos_render::ComputePresenter::new(
+            &gpu.device,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            320,
+            180,
+        );
+        presenter.set_frame_index(self.frame_index);
+        presenter.set_camera_origin(
+            i32::try_from(camera.position.x).expect("camera x overflowed i32"),
+            i32::try_from(camera.position.y).expect("camera y overflowed i32"),
+            i32::try_from(camera.position.z).expect("camera z overflowed i32"),
+        );
+        presenter.set_camera_angles(camera.yaw_radians, camera.pitch_radians);
+        presenter.set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
+        presenter.upload_scene_words(&gpu.device, &gpu.queue, self.render_bridge.payload_words());
+        let preset = if self.render_bridge.uploaded_chunk_count() > 0
+            && self.render_bridge.uploaded_word_count() > 0
+        {
+            1
+        } else {
+            0
+        };
+        let frame = presenter.render_to_rgb(&gpu.device, &gpu.queue, preset);
+        let mut jpeg = Vec::new();
+        let mut encoder = JpegEncoder::new(&mut jpeg);
+        encoder
+            .encode(
+                &frame.rgb,
+                frame.width,
+                frame.height,
+                image::ColorType::Rgb8.into(),
+            )
+            .expect("encode save thumbnail");
+        Some(jpeg)
+    }
+
+    fn sync_save_thumbnail_texture(&mut self, ctx: &egui::Context) {
+        let selected_thumbnail_path = match &self.app.screen {
+            AppScreen::StartMenu(menu) => menu
+                .selected_save()
+                .map(|save| save::save_thumbnail_path(&save.save_dir)),
+            AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => None,
+        };
+        let Some(path) = selected_thumbnail_path else {
+            self.save_thumbnail = None;
+            return;
+        };
+        if !path.exists() {
+            self.save_thumbnail = None;
+            return;
+        }
+        if self
+            .save_thumbnail
+            .as_ref()
+            .is_some_and(|thumbnail| thumbnail.path == path)
+        {
+            return;
+        }
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|error| panic!("read save thumbnail {}: {error}", path.display()));
+        let image = image::load_from_memory(&bytes)
+            .unwrap_or_else(|error| panic!("decode save thumbnail {}: {error}", path.display()))
+            .to_rgba8();
+        let size = [image.width() as usize, image.height() as usize];
+        let texture = ctx.load_texture(
+            "save-thumbnail",
+            egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
+            egui::TextureOptions::LINEAR,
+        );
+        self.save_thumbnail = Some(SaveThumbnailTexture { path, texture });
+    }
+
+    fn handle_pressed_key(&mut self, event_loop: &ActiveEventLoop, key: &Key) {
+        let pending_binding = match &self.app.screen {
+            AppScreen::Settings(state) => state.awaiting_binding,
+            AppScreen::StartMenu(_)
+            | AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Exiting => None,
+        };
+        if let Some(PendingBinding::Keyboard(action)) = pending_binding {
+            match key {
+                Key::Named(NamedKey::Escape) => {
+                    if let AppScreen::Settings(state) = &mut self.app.screen {
+                        state.awaiting_binding = None;
+                    }
+                }
+                _ => {
+                    if let Some(binding) = CharacterBinding::from_key(key) {
+                        self.app.rebind_control(action, binding);
+                        if let AppScreen::Settings(state) = &mut self.app.screen {
+                            state.awaiting_binding = None;
+                        }
+                    }
+                }
+            }
+            self.update_window_title();
+            return;
+        }
+        if pending_binding.is_some() {
+            return;
+        }
+        if matches!(self.app.screen, AppScreen::InGame(_)) && *key == Key::Named(NamedKey::F3) {
+            self.debug_overlay_visible = !self.debug_overlay_visible;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return;
+        }
+        if matches!(self.app.screen, AppScreen::InGame(_)) {
+            let handled = match key {
+                Key::Named(NamedKey::F1) => {
+                    self.hud_overlay.toggle_minimal_hud();
+                    true
+                }
+                Key::Named(NamedKey::F2) => {
+                    self.hud_overlay.toggle_build_tools();
+                    true
+                }
+                Key::Named(NamedKey::F4) => {
+                    self.hud_overlay.toggle_achievements();
+                    true
+                }
+                Key::Named(NamedKey::F5) => {
+                    self.hud_overlay.toggle_players();
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                return;
+            }
+        }
+
+        let action = match &self.app.screen {
+            AppScreen::StartMenu(_) => match key {
+                Key::Named(NamedKey::ArrowDown) => InputAction::MenuNext,
+                Key::Named(NamedKey::ArrowUp) => InputAction::MenuPrev,
+                Key::Named(NamedKey::ArrowRight) => InputAction::MenuModeNext,
+                Key::Named(NamedKey::ArrowLeft) => InputAction::MenuModePrev,
+                Key::Named(NamedKey::Enter) => InputAction::Activate,
+                Key::Named(NamedKey::Escape) => InputAction::Exit,
+                _ => InputAction::None,
+            },
+            AppScreen::Loading(_) | AppScreen::RemoteLoading(_) => InputAction::None,
+            AppScreen::InGame(session) => match key {
+                Key::Named(NamedKey::Escape) if session.chat().is_open() => InputAction::Activate,
+                Key::Named(NamedKey::Escape) => InputAction::TogglePauseMenu,
+                _ if self
+                    .app
+                    .settings
+                    .controls
+                    .binding(BindingAction::OpenChat)
+                    .matches(key)
+                    && !session.chat().is_open() =>
+                {
+                    InputAction::OpenChat
+                }
+                _ if self
+                    .app
+                    .settings
+                    .controls
+                    .binding(BindingAction::ToggleScriptEditor)
+                    .matches(key)
+                    && !session.chat().is_open() =>
+                {
+                    InputAction::ToggleScriptEditor
+                }
+                _ if self
+                    .app
+                    .settings
+                    .controls
+                    .binding(BindingAction::MoveForward)
+                    .matches(key)
+                    && !session.chat().is_open() =>
+                {
+                    InputAction::Move(CameraMove::Forward)
+                }
+                _ if self
+                    .app
+                    .settings
+                    .controls
+                    .binding(BindingAction::MoveBackward)
+                    .matches(key)
+                    && !session.chat().is_open() =>
+                {
+                    InputAction::Move(CameraMove::Backward)
+                }
+                _ if self
+                    .app
+                    .settings
+                    .controls
+                    .binding(BindingAction::MoveLeft)
+                    .matches(key)
+                    && !session.chat().is_open() =>
+                {
+                    InputAction::Move(CameraMove::Left)
+                }
+                _ if self
+                    .app
+                    .settings
+                    .controls
+                    .binding(BindingAction::MoveRight)
+                    .matches(key)
+                    && !session.chat().is_open() =>
+                {
+                    InputAction::Move(CameraMove::Right)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "1" => {
+                    InputAction::SelectQuickbar(0)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "2" => {
+                    InputAction::SelectQuickbar(1)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "3" => {
+                    InputAction::SelectQuickbar(2)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "4" => {
+                    InputAction::SelectQuickbar(3)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "5" => {
+                    InputAction::SelectQuickbar(4)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "6" => {
+                    InputAction::SelectQuickbar(5)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "7" => {
+                    InputAction::SelectQuickbar(6)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "8" => {
+                    InputAction::SelectQuickbar(7)
+                }
+                Key::Character(text) if !session.chat().is_open() && text == "9" => {
+                    InputAction::SelectQuickbar(8)
+                }
+                _ => InputAction::None,
+            },
+            AppScreen::Settings(_) => match key {
+                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape) => {
+                    InputAction::ReturnToMenu
+                }
+                _ => InputAction::None,
+            },
+            AppScreen::Exiting => InputAction::Exit,
+        };
+
+        self.apply_input_action(event_loop, action);
+    }
+
+    /// Hold the pointer inside the window while the player is looking around.
+    ///
+    /// Without this the OS cursor wanders off the window during mouse-look and
+    /// can click straight through to whatever is behind the game.
+    fn sync_cursor_grab(&mut self) {
+        let want_grab = matches!(self.app.screen, AppScreen::InGame(_))
+            && !self.pause_menu_visible
+            && !self.in_game_inputs_locked();
+        if want_grab == self.cursor_grabbed {
+            return;
+        }
+        let Some(window) = &self.window else {
+            return;
+        };
+        if want_grab {
+            // Locked is the right mode and is what macOS supports; Confined is
+            // the fallback on platforms that only offer that.
+            if let Err(error) = window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+            {
+                tracing::warn!(%error, "cursor grab refused; the pointer will stay visible");
+                return;
+            }
+        } else {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            self.held_movement = HeldMovement::default();
+        }
+        window.set_cursor_visible(!want_grab);
+        self.cursor_grabbed = want_grab;
+    }
+
+    /// Integrate the player body and let gameplay follow it.
+    fn advance_player_body(&mut self, frame_seconds: f32) {
+        // Read before taking the mutable borrow of the screen below.
+        let inputs_locked = self.in_game_inputs_locked();
+        let AppScreen::InGame(session) = &mut self.app.screen else {
+            self.player_body = None;
+            return;
+        };
+        if session.is_remote() {
+            // Remote positions are server-authoritative and still travel
+            // through the prediction path, one voxel per input.
+            self.player_body = None;
+            return;
+        }
+        let body = self.player_body.get_or_insert_with(|| {
+            PlayerBody::spawn_on_surface(session.world().voxels(), session.player_position())
+        });
+
+        let yaw = self.camera.map_or(0.0, |camera| camera.yaw_radians);
+        let intent = if inputs_locked || session.chat().is_open() {
+            MoveIntent {
+                yaw,
+                ..MoveIntent::default()
+            }
+        } else {
+            self.held_movement.intent(yaw)
+        };
+        body.step(session.world().voxels(), intent, frame_seconds);
+        session.set_player_voxel(body.voxel());
+
+        let (voxel, eye) = body.eye();
+        let camera = self
+            .camera
+            .get_or_insert_with(|| CameraState::from_spawn(voxel));
+        camera.set_position(voxel);
+        camera.set_eye_offset(eye.x, eye.y, eye.z);
+    }
+
+    /// Internal resolution for this frame.
+    ///
+    /// The player's render scale is the ceiling. With dynamic resolution on,
+    /// the controller lowers the internal resolution when frames run long and
+    /// hands it back when they do not — which is what lets a machine that
+    /// cannot hold the target stay responsive instead of just running slow.
+    fn resolve_render_scale(&mut self) -> RenderScale {
+        let ceiling = self.app.settings.render_scale;
+        if !self.app.settings.dynamic_resolution {
+            self.dynamic_resolution = None;
+            return ceiling;
+        }
+        // Aim at the frame cap when there is one, otherwise at 60 Hz.
+        let target_ms = self
+            .frame_interval()
+            .map_or(1000.0 / 60.0, |interval| interval.as_secs_f32() * 1000.0);
+        let controller = match &mut self.dynamic_resolution {
+            Some(controller) => {
+                controller.retarget(target_ms, ceiling);
+                controller
+            }
+            slot => slot.insert(DynamicResolutionController::new(target_ms, ceiling)),
+        };
+        if self.last_frame_seconds > 0.0 {
+            controller.update_from_frame_time(self.last_frame_seconds * 1000.0);
+        }
+        controller.render_scale()
+    }
+
+    /// Keep terrain generated around the player.
+    ///
+    /// Without this the world was whatever the loading screen produced and
+    /// never changed: walk past its edge and there was nothing under you.
+    fn stream_chunks_around_player(&mut self) {
+        let render_distance = self.app.settings.render_distance;
+        let AppScreen::InGame(session) = &mut self.app.screen else {
+            self.chunk_streamer = None;
+            return;
+        };
+        if session.is_remote() {
+            self.chunk_streamer = None;
+            return;
+        }
+        let (centre, _) = session.player_position().to_chunk_and_local();
+        let streamer = match &mut self.chunk_streamer {
+            Some(streamer) => streamer,
+            slot => {
+                let world = session.world();
+                slot.insert(ChunkStreamer::new(
+                    session.active_planet().clone(),
+                    world.biomes().clone(),
+                    world.vegetation().clone(),
+                    world.pois().clone(),
+                    render_distance.spawn_area(),
+                ))
+            }
+        };
+        streamer.set_area(render_distance.spawn_area());
+        if streamer.update(session.world_mut(), centre) {
+            // Newly resident or evicted chunks are dirty, so the incremental
+            // sync picks up exactly what changed.
+            self.render_bridge
+                .sync_world(session.world_mut().voxels_mut());
+        }
+    }
+
+    /// Advance the world on its own fixed clock.
+    ///
+    /// This used to tick exactly once per rendered frame, so the simulation ran
+    /// at whatever rate the GPU happened to deliver: day length, crop growth,
+    /// machine throughput and creature behaviour all sped up on a fast machine
+    /// and crawled on a slow one. Ticks are now metered against wall time.
+    fn advance_world_simulation(&mut self, now: Instant) {
+        if !matches!(self.app.screen, AppScreen::InGame(_)) {
+            self.world_tick_clock = None;
+            return;
+        }
+        let last = *self.world_tick_clock.get_or_insert(now);
+        let elapsed = now
+            .saturating_duration_since(last)
+            .min(MAX_WORLD_TICK_CATCH_UP);
+        let ticks = u32::try_from(elapsed.as_nanos() / WORLD_TICK_INTERVAL.as_nanos())
+            .expect("world tick backlog is bounded by MAX_WORLD_TICK_CATCH_UP");
+        if ticks == 0 {
+            return;
+        }
+        self.world_tick_clock = Some(last + WORLD_TICK_INTERVAL * ticks);
+
+        let AppScreen::InGame(session) = &mut self.app.screen else {
+            unreachable!("screen checked above");
+        };
+        for _ in 0..ticks {
+            session.tick_world();
+        }
+        // Unconditional: the world's dirty set decides whether there is any
+        // work, and it catches voxel edits from agriculture, machines and
+        // scripts that `tick_world`'s return value never reported.
+        self.render_bridge
+            .sync_world(session.world_mut().voxels_mut());
+    }
+
+    fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
+        let frame_started_at = Instant::now();
+        if let Some(last_frame_started_at) = self.last_frame_started_at {
+            let frame_time = frame_started_at
+                .duration_since(last_frame_started_at)
+                .as_secs_f32();
+            self.last_frame_seconds = frame_time;
+            if frame_time > 0.0 {
+                let instantaneous_fps = 1.0 / frame_time;
+                self.smoothed_fps = if self.smoothed_fps == 0.0 {
+                    instantaneous_fps
+                } else {
+                    self.smoothed_fps.mul_add(0.9, instantaneous_fps * 0.1)
+                };
+            }
+        }
+        self.last_frame_started_at = Some(frame_started_at);
+        self.frame_index = self.frame_index.wrapping_add(1);
+        self.poll_gamepad(event_loop);
+
+        self.poll_remote_session();
+
+        if matches!(
+            self.app.screen,
+            AppScreen::Loading(_) | AppScreen::RemoteLoading(_)
+        ) {
             let _ = self.app.render_preset();
             self.sync_ingame_state();
             self.update_window_title();
         }
 
-        self.push_session_toasts();
-        self.prune_toasts();
+        self.push_session_toasts(frame_started_at);
+        self.prune_toasts(frame_started_at);
+        self.sync_chat_message_times(frame_started_at);
+        // Simulate before drawing so the frame shows the state it just computed.
+        let frame_seconds = self
+            .last_frame_seconds
+            .clamp(0.0, MAX_WORLD_TICK_CATCH_UP.as_secs_f32());
+        self.sync_cursor_grab();
+        self.advance_player_body(frame_seconds);
+        self.stream_chunks_around_player();
+        self.advance_world_simulation(frame_started_at);
+        if let Some(thumbnail_ctx) = self
+            .egui
+            .as_ref()
+            .map(|egui_runtime| egui_runtime.ctx.clone())
+        {
+            self.sync_save_thumbnail_texture(&thumbnail_ctx);
+        }
 
         let preset = match &mut self.app.screen {
             AppScreen::StartMenu(_) => 3,
-            AppScreen::Loading(_) => 4,
+            AppScreen::Loading(_) | AppScreen::RemoteLoading(_) => 4,
             AppScreen::InGame(_)
                 if self.render_bridge.uploaded_chunk_count() > 0
                     && self.render_bridge.uploaded_word_count() > 0 =>
@@ -365,34 +1427,69 @@ impl ClientRuntime {
                 1
             }
             AppScreen::InGame(_) => 0,
-            AppScreen::Settings => 5,
+            AppScreen::Settings(_) => 5,
             AppScreen::Exiting => {
                 event_loop.exit();
                 0
             }
         };
 
-        let (value, value_max) = self.shell_metrics();
-        let scene_words = if matches!(self.app.screen, AppScreen::InGame(_)) {
-            self.render_bridge.payload_words().to_vec()
-        } else {
-            Vec::new()
-        };
+        let in_game = matches!(self.app.screen, AppScreen::InGame(_));
+        let render_scale = self.resolve_render_scale();
 
         let Some(gpu) = &mut self.gpu else {
             return;
         };
-        gpu.presenter
-            .set_overlay_state(self.frame_index, value, value_max);
+        gpu.set_vsync_enabled(self.app.settings.vsync_enabled)
+            .expect("reconfigure present mode from app settings");
+        gpu.set_render_scale(render_scale);
+        gpu.set_quality(self.app.settings.graphics_quality.tier());
+        gpu.presenter.set_frame_index(self.frame_index);
+        if let (Some(camera), AppScreen::InGame(session)) = (&mut self.camera, &self.app.screen) {
+            // Local sessions get their camera from the player body, which has
+            // sub-voxel precision; only a remote session's position comes from
+            // the session itself.
+            if session.is_remote() {
+                camera.set_position(session.player_position());
+            }
+        }
         if let Some(camera) = self.camera {
             gpu.presenter.set_camera_origin(
                 i32::try_from(camera.position.x).expect("camera x overflowed i32"),
                 i32::try_from(camera.position.y).expect("camera y overflowed i32"),
                 i32::try_from(camera.position.z).expect("camera z overflowed i32"),
             );
+            gpu.presenter.set_camera_offset(
+                camera.eye_offset[0],
+                camera.eye_offset[1],
+                camera.eye_offset[2],
+            );
+            gpu.presenter
+                .set_camera_angles(camera.yaw_radians, camera.pitch_radians);
         }
         gpu.presenter
-            .upload_scene_words(&gpu.device, &gpu.queue, &scene_words);
+            .set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
+        let world_tick = match &self.app.screen {
+            AppScreen::InGame(session) => session.world_tick(),
+            _ => 0,
+        };
+        let sun_dir = crate::world_time::sun_direction(world_tick);
+        gpu.presenter
+            .set_sun_direction(sun_dir[0], sun_dir[1], sun_dir[2]);
+        // The scene buffer is megabytes; re-sending it every frame was pure
+        // bus traffic. The bridge stamps a generation on each change, so an
+        // unchanged world costs nothing.
+        let wanted_generation = in_game.then(|| self.render_bridge.generation());
+        if self.uploaded_scene_generation != wanted_generation {
+            let words: &[u32] = if in_game {
+                self.render_bridge.payload_words()
+            } else {
+                &[]
+            };
+            gpu.presenter
+                .upload_scene_words(&gpu.device, &gpu.queue, words);
+            self.uploaded_scene_generation = wanted_generation;
+        }
 
         let Some(frame) = gpu.acquire_surface_frame() else {
             return;
@@ -400,21 +1497,52 @@ impl ClientRuntime {
         let probe = gpu.render_compute_to_surface(&frame, preset);
         if let AppScreen::InGame(session) = &mut self.app.screen {
             session.apply_probe(self.render_bridge.decode_probe(probe));
-            session.tick_machines();
         }
 
+        let mut pause_action = PauseMenuAction::None;
         if let (Some(window), Some(egui_runtime)) = (&self.window, &mut self.egui) {
             let raw_input = egui_runtime.state.take_egui_input(window);
             let visible_toasts = egui_runtime
                 .toasts
                 .iter()
-                .map(|toast| toast.toast.clone())
+                .map(|toast| VisibleToast {
+                    toast: toast.toast.clone(),
+                    alpha: toast_alpha(frame_started_at.duration_since(toast.created_at)),
+                })
+                .collect::<Vec<_>>();
+            let chat_message_ages = egui_runtime
+                .chat_message_times
+                .iter()
+                .map(|created_at| frame_started_at.duration_since(*created_at))
                 .collect::<Vec<_>>();
             let full_output = {
                 let app = &mut self.app;
+                let hud_overlay = &mut self.hud_overlay;
+                let camera = self.camera;
+                let pause_menu_visible = self.pause_menu_visible;
                 let frame_index = self.frame_index;
+                let debug_overlay_visible = self.debug_overlay_visible;
+                let smoothed_fps = self.smoothed_fps;
+                let save_thumbnail = self
+                    .save_thumbnail
+                    .as_ref()
+                    .map(|thumbnail| thumbnail.texture.clone());
+                let pause_action_slot = &mut pause_action;
                 egui_runtime.ctx.run(raw_input, |ctx| {
-                    draw_screen_ui(ctx, app, &visible_toasts, frame_index);
+                    let outcome = draw_screen_ui(
+                        ctx,
+                        app,
+                        camera,
+                        debug_overlay_visible,
+                        hud_overlay,
+                        pause_menu_visible,
+                        smoothed_fps,
+                        &visible_toasts,
+                        &chat_message_ages,
+                        frame_index,
+                        save_thumbnail.as_ref(),
+                    );
+                    *pause_action_slot = outcome.pause_action;
                 })
             };
             let clipped_primitives = egui_runtime
@@ -479,280 +1607,38 @@ impl ClientRuntime {
         }
 
         frame.present();
+        self.apply_pause_menu_action(event_loop, pause_action);
         self.update_window_title();
     }
 }
-
-fn load_japanese_font() -> Option<Vec<u8>> {
-    let mut db = fontdb::Database::new();
-    db.load_system_fonts();
-    let face_id = db.query(&fontdb::Query {
-        families: &[fontdb::Family::Name("Hiragino Sans GB")],
-        weight: fontdb::Weight::NORMAL,
-        stretch: fontdb::Stretch::Normal,
-        style: fontdb::Style::Normal,
-    })?;
-    db.with_face_data(face_id, |data: &[u8], _| data.to_vec())
-}
-
-fn chat_color(kind: &ChatMessageKind) -> Color32 {
-    match kind {
-        ChatMessageKind::Player => Color32::WHITE,
-        ChatMessageKind::Whisper { .. } => Color32::from_rgb(180, 140, 255),
-        ChatMessageKind::PlayerJoined => Color32::from_rgb(120, 220, 160),
-        ChatMessageKind::PlayerLeft => Color32::from_rgb(220, 170, 120),
-        ChatMessageKind::Death => Color32::from_rgb(255, 110, 110),
-        ChatMessageKind::AchievementUnlock => Color32::from_rgb(255, 220, 90),
-    }
-}
-
-fn draw_screen_ui(
-    ctx: &egui::Context,
-    app: &mut CosmosApp,
-    visible_toasts: &[AchievementToastViewModel],
-    frame_index: u32,
-) {
-    let localizer = app.localizer.clone();
-    match &mut app.screen {
-        AppScreen::StartMenu(menu) => {
-            let model = StartMenuViewModel::from_state(menu, &localizer);
-            let mut activate = None;
-            let mut selected_mode = model.selected_mode;
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(80.0);
-                    ui.heading(&model.title);
-                    ui.add_space(16.0);
-                    ui.label(format!(
-                        "{}: {}",
-                        model.game_mode_label, model.selected_mode_label
-                    ));
-                    ui.horizontal(|ui| {
-                        for mode in GameMode::ALL {
-                            if ui
-                                .radio_value(
-                                    &mut selected_mode,
-                                    mode,
-                                    mode.label(&localizer.strings().game_mode),
-                                )
-                                .clicked()
-                            {
-                                menu.select_mode(mode);
-                            }
-                        }
-                    });
-                    if let Some(continue_hint) = &model.continue_hint {
-                        ui.small(continue_hint);
-                    }
-                    ui.add_space(12.0);
-                    for StartMenuItemViewModel {
-                        action,
-                        label,
-                        enabled,
-                    } in &model.items
-                    {
-                        let response = ui.add_enabled(
-                            *enabled,
-                            egui::Button::new(label).selected(*action == model.selected),
-                        );
-                        if response.clicked() {
-                            activate = Some(*action);
-                        }
-                    }
-                });
-            });
-            if selected_mode != model.selected_mode {
-                menu.select_mode(selected_mode);
-            }
-            if let Some(action) = activate {
-                menu.select(action);
-                app.activate_menu_selection();
-            }
-        }
-        AppScreen::Loading(session) => {
-            let model = LoadingViewModel::from_state(session.state(), &localizer);
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(80.0);
-                    ui.heading(model.title);
-                    ui.label(model.label);
-                    ui.label(model.progress_text);
-                    ui.add(
-                        egui::ProgressBar::new(model.progress_fraction)
-                            .text(model.spinner.to_string())
-                            .desired_width(320.0),
-                    );
-                });
-            });
-        }
-        AppScreen::Settings => {
-            let settings = &localizer.strings().settings;
-            let mut selected_language = app.localizer.language();
-            let mut go_back = false;
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(60.0);
-                    ui.heading(&settings.title);
-                    ui.add_space(12.0);
-                    ui.label(&settings.language);
-                    ui.horizontal(|ui| {
-                        ui.radio_value(
-                            &mut selected_language,
-                            Language::English,
-                            &settings.english,
-                        );
-                        ui.radio_value(
-                            &mut selected_language,
-                            Language::Japanese,
-                            &settings.japanese,
-                        );
-                    });
-                    ui.add_space(12.0);
-                    if ui.button(&settings.back).clicked() {
-                        go_back = true;
-                    }
-                });
-            });
-            if selected_language != app.localizer.language() {
-                app.set_language(selected_language);
-            }
-            if go_back {
-                app.return_to_start_menu();
-            }
-        }
-        AppScreen::InGame(session) => {
-            let hud =
-                SurvivalHudViewModel::from_session(session, visible_toasts.to_vec(), &localizer);
-            let achievements =
-                AchievementMenuViewModel::from_progress(session.achievements(), session.progress());
-
-            egui::Area::new("crosshair".into())
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(RichText::new("+").size(24.0).strong());
-                });
-
-            egui::TopBottomPanel::top("hud_top")
-                .exact_height(64.0)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{} {}", hud.health_label, hud.health_value));
-                        ui.separator();
-                        ui.label(format!("{} {}", hud.hunger_label, hud.hunger_value));
-                        ui.separator();
-                        ui.label(format!("{} {}", hud.oxygen_label, hud.oxygen_value));
-                        ui.separator();
-                        ui.label(format!(
-                            "{} {}",
-                            hud.body_temperature_label, hud.body_temperature_value
-                        ));
-                        ui.separator();
-                        ui.label(format!("{} {}", hud.radiation_label, hud.radiation_value));
-                    });
-                    ui.small(format!("{}: {}", hud.target.title, hud.target.description));
-                    if let Some(next_hint) = &hud.next_hint {
-                        ui.small(format!("{}: {}", hud.next_hint_label, next_hint));
-                    }
-                });
-
-            egui::TopBottomPanel::bottom("hud_bottom")
-                .exact_height(if session.chat().is_open() {
-                    180.0
-                } else {
-                    92.0
-                })
-                .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(&hud.quickbar_label);
-                        for slot in &hud.quickbar {
-                            let label =
-                                format!("{}:{} x{}", slot.index + 1, slot.label, slot.count);
-                            if ui.selectable_label(slot.selected, label).clicked() {
-                                session.select_slot(slot.index);
-                            }
-                        }
-                    });
-                    ui.small(format!("{}: {}", hud.selected_label, hud.selected_item_name));
-                    ui.small(&hud.chat_hint);
-                });
-
-            egui::Area::new("chat_area".into())
-                .anchor(Align2::LEFT_BOTTOM, [16.0, -100.0])
-                .show(ctx, |ui| {
-                    egui::Frame::window(ui.style()).show(ui, |ui| {
-                        ui.set_min_width(360.0);
-                        let history = session.chat().history();
-                        let start = history.len().saturating_sub(if session.chat().is_open() {
-                            10
-                        } else {
-                            4
-                        });
-                        for entry in &history[start..] {
-                            ui.colored_label(
-                                chat_color(&entry.kind),
-                                format!("{}: {}", entry.sender, entry.content),
-                            );
-                        }
-                        if session.chat().is_open() {
-                            ui.separator();
-                            let response = ui.add(
-                                egui::TextEdit::singleline(session.chat_mut().draft_mut())
-                                    .hint_text("")
-                                    .desired_width(320.0),
-                            );
-                            response.request_focus();
-                            if response.lost_focus()
-                                && ctx.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
-                                let _ = session.submit_chat("player-local");
-                            }
-                        }
-                    });
-                });
-
-            egui::SidePanel::right("achievement_panel")
-                .exact_width(180.0)
-                .show(ctx, |ui| {
-                    ui.heading(&hud.achievement_title);
-                    ui.separator();
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for entry in &achievements.entries {
-                            let indent = "  ".repeat(entry.depth);
-                            let prefix = if entry.unlocked { "[x]" } else { "[ ]" };
-                            ui.small(format!(
-                                "{}{} {} {}/{}",
-                                indent, prefix, entry.name, entry.progress, entry.target
-                            ));
-                            if entry.revealed {
-                                ui.small(format!("{}{}", indent, entry.description));
-                            }
-                            ui.add_space(4.0);
-                        }
-                    });
-                });
-
-            egui::Area::new("toast_area".into())
-                .anchor(Align2::RIGHT_TOP, [-196.0, 16.0])
-                .show(ctx, |ui| {
-                    for toast in visible_toasts {
-                        egui::Frame::window(ui.style()).show(ui, |ui| {
-                            ui.set_min_width(220.0);
-                            ui.label(RichText::new(&toast.title).strong());
-                            ui.small(&toast.description);
-                        });
-                        ui.add_space(8.0);
-                    }
-                });
-
-            if frame_index % 600 == 0 {
-                ctx.request_repaint();
-            }
-        }
-        AppScreen::Exiting => {}
-    }
-}
-
 impl ApplicationHandler for ClientRuntime {
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: DeviceEvent,
+    ) {
+        let DeviceEvent::MouseMotion { delta } = event else {
+            return;
+        };
+        if self.in_game_inputs_locked() {
+            return;
+        }
+        let (Some(camera), AppScreen::InGame(session)) = (&mut self.camera, &mut self.app.screen)
+        else {
+            return;
+        };
+        if session.chat().is_open() {
+            return;
+        }
+        camera.turn_with_profile(
+            delta.0,
+            delta.1,
+            self.app.settings.look.mouse_sensitivity,
+            self.app.settings.look.invert_y,
+        );
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -760,17 +1646,36 @@ impl ApplicationHandler for ClientRuntime {
 
         self.app.set_language(Language::English);
 
-        let attrs =
-            WindowAttributes::default().with_title(self.app.localizer.strings().menu.title.clone());
+        // The HUD lays its clusters out against fixed offsets sized for a
+        // normal game window; at winit's small default the chat area, the
+        // quickbar cluster and the survival panel overlapped into one
+        // translucent slab across the lower half of the screen.
+        let attrs = WindowAttributes::default()
+            .with_title(self.app.localizer.strings().menu.title.clone())
+            .with_inner_size(winit::dpi::LogicalSize::new(
+                DEFAULT_WINDOW_WIDTH,
+                DEFAULT_WINDOW_HEIGHT,
+            ));
         let window = event_loop
             .create_window(attrs)
             .expect("failed to create window");
         let window_id = window.id();
 
-        let gpu = self
+        let mut gpu = self
             .runtime
             .block_on(GpuContext::new(window))
             .expect("failed to initialize gpu context");
+
+        // The material palette is fixed for the session, so it is uploaded once
+        // here. Nothing uploaded it at all before, which left every shading
+        // pass reading an all-zero entry for every material: the world rendered
+        // pure black and the only thing visible in frame was atmospheric haze
+        // over the top of it.
+        gpu.presenter.upload_material_palette(
+            &gpu.device,
+            &gpu.queue,
+            &build_material_palette(&self.app.materials),
+        );
 
         let egui_ctx = egui::Context::default();
         if let Some(japanese_font) = load_japanese_font() {
@@ -791,6 +1696,7 @@ impl ApplicationHandler for ClientRuntime {
                 .insert(0, "japanese-ui".into());
             egui_ctx.set_fonts(fonts);
         }
+        crate::ui::visuals::apply_game_theme(&egui_ctx);
         let egui_state = EguiState::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -813,6 +1719,7 @@ impl ApplicationHandler for ClientRuntime {
             state: egui_state,
             renderer: egui_renderer,
             toasts: Vec::new(),
+            chat_message_times: Vec::new(),
         });
         self.window = Some(window);
         self.update_window_title();
@@ -831,25 +1738,57 @@ impl ApplicationHandler for ClientRuntime {
             return;
         }
 
-        let egui_response =
-            if let (Some(window), Some(egui_runtime)) = (&self.window, &mut self.egui) {
-                let response = egui_runtime.state.on_window_event(window, &event);
-                if response.repaint {
-                    window.request_redraw();
-                }
-                response.consumed
-            } else {
-                false
-            };
+        // While the cursor is locked for mouse-look the game owns the pointer.
+        //
+        // A locked cursor stops moving, so egui goes on reporting a hover over
+        // whatever HUD panel happened to be under it and claims every click as
+        // consumed — which is why breaking and placing blocks did nothing. Its
+        // hover state must not be updated from a pointer that is not really
+        // there, so those events are withheld from it entirely rather than
+        // just having their verdict ignored. This keys off the game's own
+        // state rather than whether the platform honoured the grab request,
+        // so a refused grab degrades to a visible cursor rather than to
+        // unusable controls.
+        let pointer_event = matches!(
+            event,
+            WindowEvent::MouseInput { .. }
+                | WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::CursorLeft { .. }
+                | WindowEvent::CursorEntered { .. }
+        );
+        let egui_response = if !self.interface_state().egui_should_see(pointer_event) {
+            false
+        } else if let (Some(window), Some(egui_runtime)) = (&self.window, &mut self.egui) {
+            let response = egui_runtime.state.on_window_event(window, &event);
+            if response.repaint {
+                window.request_redraw();
+            }
+            response.consumed
+        } else {
+            false
+        };
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                let thumbnail = self.capture_save_thumbnail();
+                self.app.prepare_exit_with_thumbnail(thumbnail.as_deref());
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
                 }
             }
+            WindowEvent::Focused(false) => {
+                // Keys released while the window is not focused never arrive,
+                // so the player would keep walking after alt-tabbing back.
+                self.held_movement = HeldMovement::default();
+            }
             WindowEvent::MouseWheel { delta, .. } if !egui_response => {
+                if self.in_game_inputs_locked() {
+                    return;
+                }
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     if session.chat().is_open() {
                         return;
@@ -867,7 +1806,20 @@ impl ApplicationHandler for ClientRuntime {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed && !egui_response {
+                // Movement is held-state, not an event stream, so releases
+                // matter as much as presses. A release is always honoured even
+                // when egui consumed the event, or a key held while a panel
+                // opens would stay stuck down.
+                let interface_owns_input = self.interface_owns_input();
+                if let Some(slot) = movement_slot(&self.app.settings.controls, &event.logical_key) {
+                    let pressed = event.state == ElementState::Pressed;
+                    *self.held_movement.slot(slot) = pressed && !interface_owns_input;
+                }
+                // Escape and the panel toggles still have to reach the game
+                // while the interface has the keyboard, or there would be no
+                // way to close the thing holding it.
+                if event.state == ElementState::Pressed && !(egui_response && interface_owns_input)
+                {
                     self.handle_pressed_key(event_loop, &event.logical_key);
                 }
             }
@@ -876,6 +1828,9 @@ impl ApplicationHandler for ClientRuntime {
                 button,
                 ..
             } if !egui_response => {
+                if self.in_game_inputs_locked() {
+                    return;
+                }
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     if session.chat().is_open() {
                         return;
@@ -883,11 +1838,13 @@ impl ApplicationHandler for ClientRuntime {
                     match button {
                         MouseButton::Left => {
                             let _ = session.break_target();
-                            self.render_bridge.sync_world(session.world().voxels());
+                            self.render_bridge
+                                .sync_world(session.world_mut().voxels_mut());
                         }
                         MouseButton::Right => {
                             let _ = session.interact_target();
-                            self.render_bridge.sync_world(session.world().voxels());
+                            self.render_bridge
+                                .sync_world(session.world_mut().voxels_mut());
                         }
                         _ => {}
                     }
@@ -895,11 +1852,166 @@ impl ApplicationHandler for ClientRuntime {
             }
             WindowEvent::RedrawRequested => {
                 self.render_frame(event_loop);
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.schedule_next_redraw(event_loop);
             }
             _ => {}
         }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        let Some(next_redraw_at) = self.next_redraw_at else {
+            return;
+        };
+        if Instant::now() < next_redraw_at {
+            return;
+        }
+        self.next_redraw_at = None;
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HeldMovement, InterfaceState, MovementSlot, fps_cap_interval, movement_slot};
+    use crate::settings::InputBindings;
+    use winit::keyboard::{Key, NamedKey};
+
+    /// Playing: the game gets everything. This is the case both faults broke
+    /// -- egui claimed the keyboard from a focused widget and the pointer from
+    /// a hover that a locked cursor could never leave.
+    #[test]
+    fn during_play_the_game_owns_input_and_egui_never_sees_the_pointer() {
+        let playing = InterfaceState {
+            in_session: true,
+            pause_menu_visible: false,
+            chat_open: false,
+            script_editor_open: false,
+        };
+        assert!(!playing.owns_input());
+        assert!(
+            !playing.egui_should_see(true),
+            "a locked cursor's events must be withheld from egui, not merely overruled"
+        );
+        assert!(
+            playing.egui_should_see(false),
+            "keyboard events still reach egui so panel toggles keep working"
+        );
+    }
+
+    #[test]
+    fn every_interface_surface_takes_input_back() {
+        let playing = InterfaceState {
+            in_session: true,
+            pause_menu_visible: false,
+            chat_open: false,
+            script_editor_open: false,
+        };
+        for (name, state) in [
+            (
+                "pause menu",
+                InterfaceState {
+                    pause_menu_visible: true,
+                    ..playing
+                },
+            ),
+            (
+                "chat",
+                InterfaceState {
+                    chat_open: true,
+                    ..playing
+                },
+            ),
+            (
+                "script editor",
+                InterfaceState {
+                    script_editor_open: true,
+                    ..playing
+                },
+            ),
+            (
+                "no session",
+                InterfaceState {
+                    in_session: false,
+                    ..playing
+                },
+            ),
+        ] {
+            assert!(state.owns_input(), "{name} must take input back");
+            assert!(
+                state.egui_should_see(true),
+                "{name} must be clickable, so egui has to see the pointer"
+            );
+        }
+    }
+
+    /// The whole reason movement exists as held state: the default bindings
+    /// have to resolve to slots, or nothing downstream ever runs.
+    #[test]
+    fn the_default_bindings_map_to_movement_slots() {
+        let bindings = InputBindings::default();
+        for (character, expected) in [
+            ('w', MovementSlot::Forward),
+            ('s', MovementSlot::Backward),
+            ('a', MovementSlot::Left),
+            ('d', MovementSlot::Right),
+        ] {
+            let key = Key::Character(character.to_string().into());
+            assert_eq!(
+                movement_slot(&bindings, &key),
+                Some(expected),
+                "'{character}' did not map to {expected:?}"
+            );
+        }
+        assert_eq!(
+            movement_slot(&bindings, &Key::Named(NamedKey::Space)),
+            Some(MovementSlot::Jump)
+        );
+        assert_eq!(
+            movement_slot(&bindings, &Key::Named(NamedKey::Escape)),
+            None,
+            "escape must stay available to the pause menu"
+        );
+    }
+
+    #[test]
+    fn opposing_keys_cancel_and_a_single_key_drives_one_axis() {
+        let mut held = HeldMovement::default();
+        assert_eq!(held.intent(0.0).forward, 0.0);
+
+        *held.slot(MovementSlot::Forward) = true;
+        assert_eq!(held.intent(0.0).forward, 1.0);
+
+        *held.slot(MovementSlot::Backward) = true;
+        assert_eq!(
+            held.intent(0.0).forward,
+            0.0,
+            "holding both directions must cancel, not pick one"
+        );
+
+        *held.slot(MovementSlot::Right) = true;
+        let intent = held.intent(0.0);
+        assert_eq!(intent.right, 1.0);
+        assert_eq!(intent.forward, 0.0);
+    }
+
+    use std::time::Duration;
+
+    #[test]
+    fn fps_cap_interval_is_none_when_uncapped() {
+        assert_eq!(fps_cap_interval(None), None);
+    }
+
+    #[test]
+    fn fps_cap_interval_matches_requested_rate() {
+        assert_eq!(
+            fps_cap_interval(Some(60)),
+            Some(Duration::from_secs_f64(1.0 / 60.0))
+        );
+        assert_eq!(
+            fps_cap_interval(Some(120)),
+            Some(Duration::from_secs_f64(1.0 / 120.0))
+        );
     }
 }

@@ -6,33 +6,226 @@ hidden = false
 criteria = { event = "gather_wood", target = 1 }
 
 [[achievement]]
+id = "stonemason"
+name = "Stonemason"
+description = "Craft stone tools."
+parent = "lumberjack"
+hidden = true
+criteria = { event = "craft_stone_tool", target = 1 }
+
+[[achievement]]
 id = "home_sweet_home"
 name = "Home Sweet Home"
-description = "Build the first enclosed shelter."
+description = "Build shelter with an enclosed air volume of at least 27 voxels."
 parent = "lumberjack"
-hidden = false
+hidden = true
 criteria = { event = "build_shelter", target = 1 }
+
+[[achievement]]
+id = "fire_starter"
+name = "Fire Starter"
+description = "Light the first campfire."
+parent = "lumberjack"
+hidden = true
+criteria = { event = "light_campfire", target = 1 }
 
 [[achievement]]
 id = "alchemist"
 name = "Alchemist"
-description = "Smelt the first metal ingot."
-parent = "home_sweet_home"
+description = "Smelt the first metal ingot in a furnace."
 hidden = false
 criteria = { event = "smelt_ingot", target = 1 }
+
+[[achievement]]
+id = "iron_age"
+name = "Iron Age"
+description = "Craft iron tools."
+parent = "alchemist"
+hidden = true
+criteria = { event = "craft_iron_tool", target = 1 }
+
+[[achievement]]
+id = "master_builder"
+name = "Master Builder"
+description = "Build a structure with more than 1000 voxels."
+parent = "alchemist"
+hidden = true
+criteria = { event = "place_structure_voxel", target = 1000 }
+
+[[achievement]]
+id = "industrial_revolution"
+name = "Industrial Revolution"
+description = "Build the first steam engine."
+hidden = false
+criteria = { event = "build_steam_engine", target = 1 }
 
 [[achievement]]
 id = "automation_pioneer"
 name = "Automation Pioneer"
 description = "Complete the first automated production line."
-parent = "alchemist"
-hidden = false
+parent = "industrial_revolution"
+hidden = true
 criteria = { event = "automation_line", target = 1 }
+
+[[achievement]]
+id = "pipe_master"
+name = "Pipe Master"
+description = "Connect 10 or more pipes."
+parent = "industrial_revolution"
+hidden = true
+criteria = { event = "connect_pipe", target = 10 }
+
+[[achievement]]
+id = "hello_world"
+name = "Hello World"
+description = "Run the first Python-facing automation script."
+hidden = false
+criteria = { event = "run_script", target = 1 }
+
+[[achievement]]
+id = "robot_engineer"
+name = "Robot Engineer"
+description = "Script-control a robot to move 100 voxels."
+parent = "hello_world"
+hidden = true
+criteria = { event = "robot_move_voxel", target = 100 }
+
+[[achievement]]
+id = "assembly_line_king"
+name = "Assembly Line King"
+description = "Produce 1000 items from an automated factory."
+parent = "hello_world"
+hidden = true
+criteria = { event = "factory_output", target = 1000 }
+
+[[achievement]]
+id = "programmer"
+name = "Programmer"
+description = "Write more than 100 lines of script."
+parent = "hello_world"
+hidden = true
+criteria = { event = "script_line_written", target = 100 }
+
+[[achievement]]
+id = "liftoff"
+name = "Liftoff!"
+description = "Leave the starter planet atmosphere for the first time."
+hidden = false
+criteria = { event = "leave_atmosphere", target = 1 }
+
+[[achievement]]
+id = "one_small_step"
+name = "One Small Step"
+description = "Land on a second planet."
+parent = "liftoff"
+hidden = true
+criteria = { event = "land_on_second_planet", target = 1 }
 
 [[achievement]]
 id = "interstellar_traveler"
 name = "Interstellar Traveler"
 description = "Visit five different planets."
-parent = "automation_pioneer"
-hidden = false
+parent = "liftoff"
+hidden = true
 criteria = { event = "visit_planet", target = 5 }
+
+[[achievement]]
+id = "station_commander"
+name = "Station Commander"
+description = "Build an orbital station."
+parent = "liftoff"
+hidden = true
+criteria = { event = "build_orbital_station", target = 1 }
+
+[[achievement]]
+id = "spelunker"
+name = "Spelunker"
+description = "Discover an underground cave."
+hidden = false
+criteria = { event = "discover_cave", target = 1 }
+
+[[achievement]]
+id = "archaeologist"
+name = "Archaeologist"
+description = "Discover ruins and obtain a blueprint."
+parent = "spelunker"
+hidden = true
+criteria = { event = "obtain_blueprint", target = 1 }
+
+[[achievement]]
+id = "deep_diver"
+name = "Deep Diver"
+description = "Reach the ocean floor."
+parent = "spelunker"
+hidden = true
+criteria = { event = "reach_ocean_floor", target = 1 }
+
+[[achievement]]
+id = "void_traveler"
+name = "Void Traveler"
+description = "Fly 10000 voxels in space."
+parent = "spelunker"
+hidden = true
+criteria = { event = "travel_in_space", target = 10000 }
+
+[[achievement]]
+id = "hunger_games"
+name = "Hunger Games"
+description = "Survive after hunger reaches zero."
+hidden = false
+criteria = { event = "survive_starvation", target = 1 }
+
+[[achievement]]
+id = "ice_and_fire"
+name = "Ice and Fire"
+description = "Survive on both frozen and volcanic planets."
+parent = "hunger_games"
+hidden = true
+criteria = { event = "survive_extreme_planets", target = 2 }
+
+[[achievement]]
+id = "brink_of_suffocation"
+name = "Brink of Suffocation"
+description = "Replenish oxygen within one second of depletion."
+parent = "hunger_games"
+hidden = true
+criteria = { event = "oxygen_last_second", target = 1 }
+
+[[achievement]]
+id = "immortal"
+name = "Immortal"
+description = "Recover 1000 cumulative HP."
+parent = "hunger_games"
+hidden = true
+criteria = { event = "recover_hp", target = 1000 }
+
+[[achievement]]
+id = "encounter"
+name = "Encounter"
+description = "Meet another player for the first time."
+hidden = false
+criteria = { event = "meet_player", target = 1 }
+
+[[achievement]]
+id = "trader"
+name = "Trader"
+description = "Complete the first trade."
+parent = "encounter"
+hidden = true
+criteria = { event = "complete_trade", target = 1 }
+
+[[achievement]]
+id = "in_the_same_boat"
+name = "In The Same Boat"
+description = "Ride the same ship with another player."
+parent = "encounter"
+hidden = true
+criteria = { event = "shared_ship_ride", target = 1 }
+
+[[achievement]]
+id = "city_founder"
+name = "City Founder"
+description = "Grow guild membership beyond 10 players."
+parent = "encounter"
+hidden = true
+criteria = { event = "guild_size", target = 10 }

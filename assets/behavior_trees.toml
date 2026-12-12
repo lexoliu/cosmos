@@ -31,9 +31,23 @@ root = { Selector = [
 [[behavior_tree]]
 name = "flying_scout"
 root = { Selector = [
+  { Sequence = [ { HealthBelow = 0.35 }, "FleeFromTarget" ] },
   { Sequence = [ "CanSeeTarget", "ChaseTarget", { AttackRanged = { projectile = 3, range = 18.0 } } ] },
   { Patrol = { waypoints = [
     { x = 0, y = 80, z = 0 },
     { x = 32, y = 96, z = 32 },
   ] } },
+] }
+
+[[behavior_tree]]
+name = "territorial_guardian"
+root = { Selector = [
+  { Sequence = [ "CanSeeTarget", { AttackMelee = { damage = 18.0, range = 2.5 } } ] },
+  { Patrol = { waypoints = [
+    { x = -8, y = 0, z = -8 },
+    { x = 8, y = 0, z = -8 },
+    { x = 8, y = 0, z = 8 },
+    { x = -8, y = 0, z = 8 },
+  ] } },
+  "Sleep",
 ] }

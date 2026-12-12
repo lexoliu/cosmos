@@ -2,15 +2,16 @@
 
 ## Testing philosophy
 
-The project is tested as an engineered simulation/game system, not as a loose prototype. Every subsystem has automated tests. The rendering pipeline has visual regression tests. Simulation correctness is verified through conservation law checks.
+The project is tested as an engineered simulation and rendering engine, not as a loose prototype. Every subsystem has automated tests. Visual verification separates **physical light transport** — comparing pre-tonemap linear HDR radiance from the real-time pipeline against the **path-traced reference renderer** (spec 05) — from **screen-space post-processing** assertions (bloom, pupil adaptation, and temporal upscaling). Simulation correctness is verified through SI conservation law checks, and determinism is enforced by cross-thread `blake3` world-checksum replay.
 
 ### Key principles
 
-1. **Every PR must include tests**: new features and fixes require corresponding tests
-2. **Zero clippy warnings**: enforced via `-D warnings`
-3. **Simulation determinism is an iron law**: any change that breaks determinism must be caught by replay tests
-4. **Golden image updates require human review**: reference images are never auto-updated; PRs must include screenshot comparisons
-5. **Performance must not regress**: criterion benchmarks flag significant regressions (>10%) for explanation
+1. **Every PR must include tests**. New features and fixes require corresponding automated tests.
+2. **Zero lint warnings across every crate**. Every member crate inherits `[lints] workspace = true`, enforced in CI via `cargo clippy --workspace --all-targets -- -D warnings`.
+3. **Simulation determinism is an iron law**. Any change that breaks deterministic replay across thread counts is rejected.
+4. **Linear-HDR reference verification**. Real-time lighting, reflection, volumetric, and atmosphere passes are compared in linear HDR radiance space against the built-in path-traced reference renderer on both local GPUs and Linux CI `lavapipe`.
+5. **Performance must not regress**. `criterion` benchmarks track critical paths; regressions `> 10%` require investigation.
+6. **All probabilistic simulation is seeded by `(world_seed, chunk_coord, tick, salt)`** (spec 04). Deterministic replay runs the exact same scenario under 1-, 4-, and 16-thread `rayon` pools in a single test and asserts identical `blake3` world digests.
 
 ## Test infrastructure
 
@@ -18,12 +19,13 @@ The project is tested as an engineered simulation/game system, not as a loose pr
 
 ```
 cosmos/
-├── test-harness/                    # cosmos-test-harness — shared test infrastructure crate
+├── test-harness/                    # cosmos-test-harness — shared test infrastructure
 │   ├── src/
 │   │   ├── lib.rs
 │   │   ├── headless_gpu.rs          # headless wgpu device creation (CI-compatible)
 │   │   ├── world_builder.rs         # test world quick-construction DSL
 │   │   ├── snapshot.rs              # render screenshot + pixel-level comparison
+│   │   ├── reference.rs             # path-traced reference renderer harness
 │   │   └── deterministic.rs         # deterministic simulation replay framework
 │   └── Cargo.toml
 ├── tests/
@@ -42,13 +44,13 @@ cosmos/
 
 ```rust
 pub fn create_headless_device() -> (wgpu::Device, wgpu::Queue) {
-    // wgpu supports headless mode — no window required
-    // CI: software renderer (lavapipe / swiftshader)
-    // Local: actual GPU
+    // wgpu supports headless mode — no window required.
+    // CI: software renderer (lavapipe / swiftshader).
+    // Local: actual GPU.
 }
 ```
 
-### Snapshot testing
+### Snapshot and reference testing
 
 `cosmos-test-harness::snapshot`:
 
@@ -57,34 +59,34 @@ pub struct SnapshotTest {
     pub name: &'static str,
     pub world_setup: fn(&mut VoxelWorld),
     pub camera: Camera,
-    pub render_passes: Vec<RenderPassKind>,
-    pub tolerance: f32,           // pixel difference tolerance (0.0 = exact, default 0.02)
+    pub warmup_frames: u32,       // temporal ReSTIR / denoise / froxel convergence frames (default 32)
+    pub reference_spp: u32,       // path-traced reference samples per pixel (default 256)
+    pub linear_hdr_tolerance: f32,// RMSE / relative radiance tolerance before post-processing
 }
 
 pub enum SnapshotVerdict {
     Match,
-    Mismatch { diff_percentage: f32, diff_image_path: PathBuf },
+    Mismatch { relative_rmse: f32, diff_image_path: PathBuf },
 }
 ```
+
+For light-transport scenes, the harness warms up the real-time pipeline for `warmup_frames` frames, reads back the **pre-post-processing linear HDR radiance buffer**, renders the identical scene through the stateless `REFERENCE_MODE` path tracer at `reference_spp`, and compares both linear HDR buffers against each other and against lossless committed reference baselines on every OS (no macOS-only `#[cfg]` gates and no lossy `.jpg` goldens). Screen-space post-processing stages (Bloom, Eye Adaptation, `ComputeTAAU`, HDR scRGB output) are verified by dedicated post-processing tests with synthetic HDR inputs.
 
 ### Deterministic replay
 
 `cosmos-test-harness::deterministic`:
 
 ```rust
-pub struct DeterministicReplay {
-    pub seed: u64,
+pub struct DeterministicReplay<I> {
+    pub world_seed: u64,
     pub initial_world: WorldSnapshot,
-    pub inputs: Vec<(u64, GameInput)>,              // (tick, input)
-    pub expected_checksums: Vec<(u64, u64)>,         // (tick, world_hash)
+    pub inputs: Vec<(u64, I)>,                      // (tick, input)
+    pub expected_blake3_digests: Vec<(u64, [u8; 32])>, // (tick, blake3 world digest)
 }
 ```
 
-- **Record mode**: normal execution, compute world hash every N ticks → write `.replay` file
-- **Replay mode**: load `.replay`, replay all inputs, compare hash at each checkpoint tick
-- **Purpose**: detect simulation non-determinism bugs (multi-thread races, floating-point ordering)
-- **Constraint**: rayon parallel simulation must use deterministic scheduling (fixed chunk processing order)
-- **CI**: every commit replays known replay files; hashes must match exactly
+- **Portable hashing**: `WorldSnapshot` hashes chunks sorted by `ChunkCoord` using `blake3` (never `std::collections::hash_map::DefaultHasher`).
+- **In-process cross-thread-count assertion**: each deterministic replay test builds three isolated `rayon::ThreadPoolBuilder` pools (`num_threads = 1`, `4`, `16`), runs the full simulation/physics/industry/script tick sequence on each pool, and asserts `digest_1 == digest_4 == digest_16 == expected`.
 
 ## Test layers
 
@@ -92,19 +94,21 @@ pub struct DeterministicReplay {
 
 Cover all pure logic functions. Key areas:
 
-- **cosmos-core**: coordinate conversions (`WorldPos ↔ ChunkCoord + LocalPos`), index mapping, direction offsets, material loading/querying, reaction table matching
-- **cosmos-voxel**: ChunkData get/set correctness, is_uniform detection, dirty marking, VoxelWorld hash table operations, S64 tree build/query consistency
-- **cosmos-simulate**: single-chunk thermal convergence, phase change energy conservation, fluid volume conservation
-- **cosmos-physics**: mass property computation, inertia tensor symmetry, Euler integration accuracy, connectivity detection
-- **cosmos-net**: protocol serialization/deserialization round-trip, compression/decompression correctness
-- **cosmos-script**: sandbox safety (forbidden modules cannot be imported), quota enforcement, API return value correctness
-- **cosmos-industry**: signal BFS propagation attenuation correctness, logic gate truth tables, recipe matching, power network Union-Find connectivity, conveyor item movement, crop growth stage transitions, soil moisture evaporation/absorption
+- **cosmos-core**: coordinate conversions (`WorldPos ↔ ChunkCoord + LocalPos`), index mapping, direction offsets, material loading/querying, reaction table matching, voxel temperature/pressure encoding round-trip.
+- **cosmos-voxel**: ChunkData get/set correctness, is_uniform detection, dirty marking, VoxelWorld hash table operations, S64 tree build/query consistency.
+- **cosmos-simulate**: single-chunk thermal convergence, phase change energy conservation, fluid volume conservation, seeded RNG reproducibility.
+- **cosmos-physics**: mass property computation, inertia tensor symmetry, Euler integration accuracy, connectivity detection.
+- **cosmos-net**: protocol serialisation/deserialisation round-trip, compression/decompression correctness, `BodyPart`-indexed `part_health` array round-trip.
+- **cosmos-script**: sandbox safety (forbidden modules cannot be imported), quota enforcement, API parity between Python and Wasm runtimes for every WIT method.
+- **cosmos-industry**: signal BFS propagation attenuation correctness, logic gate truth tables, recipe matching, power network Union-Find connectivity, conveyor item movement, crop growth stage transitions, soil moisture evaporation/absorption.
+- **cosmos-storage**: schema versioning round-trip, migration chain end-to-end, refusal to open a database with `version > current`.
 
 ### 2. Property tests (proptest)
 
-Verify invariants with randomly generated inputs:
+Verify invariants with randomly generated inputs.
 
 **Coordinate round-trip**:
+
 ```rust
 proptest! {
     #[test]
@@ -118,6 +122,7 @@ proptest! {
 ```
 
 **S64 consistency**:
+
 ```rust
 proptest! {
     #[test]
@@ -133,6 +138,7 @@ proptest! {
 ```
 
 **Fluid volume conservation**:
+
 ```rust
 proptest! {
     #[test]
@@ -147,14 +153,15 @@ proptest! {
 
 **Key properties tested**:
 
-- Coordinate conversion round-trip identity
-- S64 query matches flat array for all positions
-- Serialization/deserialization round-trip (bitcode/zstd/lz4)
-- Fluid simulation volume conservation
-- Thermal conduction energy conservation (closed system total energy invariant)
-- Phase change mass conservation
-- Physics integration: momentum conservation (no external force), angular momentum conservation
-- Connectivity: UnionFind result matches BFS result
+- Coordinate conversion round-trip identity.
+- S64 query matches flat array for all positions.
+- Serialisation/deserialisation round-trip (bitcode/zstd/lz4).
+- Fluid simulation volume conservation.
+- Thermal conduction energy conservation (closed system total energy invariant).
+- Phase change mass + energy conservation.
+- Physics integration: momentum and angular momentum conservation.
+- Connectivity: UnionFind result matches BFS result.
+- Blueprint palette indirection: round-trip across mismatched MaterialRegistries by name.
 
 ### 3. Simulation conservation tests
 
@@ -162,55 +169,61 @@ Dedicated tests verifying physical/chemical conservation laws:
 
 ```rust
 fn test_energy_conservation() {
-    let mut world = TestWorld::sealed_box(size: 8, materials: [STONE, WATER]);
-    world.set_temperature_gradient(300.0..600.0);
-    let initial_energy = world.total_thermal_energy();
+    let mut world = TestWorld::sealed_box(size_m: 8, materials: [STONE, WATER]);
+    world.set_temperature_gradient_k(300.0..600.0);
+    let initial_energy_j = world.total_thermal_energy();
     for _ in 0..1000 { world.tick_thermal(); }
-    let final_energy = world.total_thermal_energy();
-    assert!((initial_energy - final_energy).abs() / initial_energy < 1e-6);
+    let final_energy_j = world.total_thermal_energy();
+    assert!((initial_energy_j - final_energy_j).abs() / initial_energy_j < 1e-6);
 }
 
-fn test_fluid_volume_conservation() { /* sealed box, fluid redistribution */ }
-fn test_mass_conservation_across_phase_change() { /* melt + freeze cycle */ }
-fn test_momentum_conservation_collision() { /* two-body elastic collision */ }
+fn test_fluid_volume_conservation()              { /* sealed box, fluid redistribution */ }
+fn test_mass_conservation_across_phase_change()  { /* melt + freeze cycle */ }
+fn test_momentum_conservation_collision()        { /* two-body elastic collision */ }
+fn test_angular_momentum_conservation()          { /* spinning body without external torque */ }
+fn test_charge_conservation_signal_network()     { /* signal sources sum equals signal consumed */ }
 ```
 
-### 4. Rendering visual regression tests (golden image)
+### 4. Rendering visual regression tests
 
-Each rendering pass is tested independently against reference images:
+#### 4a. Physical transport scenes (real-time linear HDR vs path-traced reference)
 
 | Test scene | World construction | Verification target |
-|------------|-------------------|---------------------|
-| `shade_basic` | Single stone block + sunlight | Cook-Torrance BRDF correct, AO darkens corners |
-| `shade_emission` | Emissive block | Emission correctly written to output |
-| `shadow_directional` | Block + occluder | Shadow region correct, soft edge transition |
-| `shadow_self` | L-shaped structure | Self-shadowing correct |
-| `gi_cornell_box` | Enclosed room + colored walls | Color bleeding (red wall tints adjacent white wall) |
-| `gi_outdoor` | Open terrain | Sky light illuminates shadow areas |
-| `atmosphere_noon` | Planet surface, sun overhead | Blue sky |
-| `atmosphere_sunset` | Planet surface, sun at horizon | Orange-red gradient |
-| `atmosphere_space` | View of planet from space | Atmospheric rim glow |
-| `water_flat` | Water surface + reflected object | Fresnel reflection correct |
-| `water_depth` | Underwater viewpoint | Absorption coloring correct |
-| `procedural_tex_stone` | Multiple stone types | Texture variation, triplanar seam elimination |
-| `volumetric_shaft` | Opening + particulate atmosphere | Light shaft visible |
-| `clouds_cumulus` | Cloud layer above planet | Volumetric shape + lighting + silver lining |
-| `sss_ice_backlit` | Thin ice + backlight | Translucent blue-white glow |
-| `sss_leaves` | Leaf layer + sunlight | Leaf light transmission |
-| `bloom_emission` | Emissive block (emission=10) + dark environment | Bloom glow diffusion |
-| `eye_adapt_cave` | Cave looking toward exit | Exit not overexposed, cave interior visible |
-| `reflect_metal` | Metal block | GGX specular reflection + environment mapping |
-| `reflect_rough` | Rough metal block | Blurry reflection (roughness=0.5) |
-| `composite_hdr` | High-brightness areas | AgX tone mapping prevents overexposure |
+|---|---|---|
+| `shade_basic` | Single stone block + sunlight | Cook-Torrance BRDF + corner AO match linear-HDR reference |
+| `shade_emission` | Emissive block in sealed dark room | Direct + bounced emission illuminates neighbours; zero sky leak |
+| `shadow_directional` | Block + occluder | Soft solar disc shadow umbra/penumbra matches reference |
+| `shadow_self` | L-shaped structure | Self-shadowing matches reference |
+| `gi_cornell_box` | Enclosed room + red/green/white walls + area light | Multi-bounce colour bleeding matches reference |
+| `gi_outdoor` | Open terrain | Sky hemisphere indirect illumination in shadow |
+| `di_many_lights` | 64 emissive blocks scattered in dark chamber | ReSTIR DI converges to reference radiance distribution |
+| `atmosphere_noon` | Planet surface, sun overhead | Bruneton Rayleigh/Mie zenith-to-horizon radiance |
+| `atmosphere_sunset` | Planet surface, sun at horizon | Transmittance reddening + aerial perspective froxels |
+| `atmosphere_space` | View of planet from orbit | Limb scattering rim + phase-lit surface |
+| `water_flat` | Radial ocean surface + submerged floor | Fresnel reflection + secondary Snell refraction + Beer-Lambert absorption |
+| `water_depth` | Submerged camera looking upward | Underwater attenuation, Henyey-Greenstein fog, Snell TIR window |
+| `procedural_tex_stone` | Multi-material stone blocks | 3D triplanar noise + POM free of cube-edge seams |
+| `volumetric_shaft` | Cave aperture + dusty air | Inscattered god-ray radiance |
+| `clouds_cumulus` | Spherical cloud shell driven by CPU weather | Multi-scattered cumulus billows + dual-lobe HG silver lining |
+| `sss_ice_backlit` | Thin ice wall + rear sunlight | Inward `-N` thickness transmission tint |
+| `sss_leaves` | Canopy leaf layer + sunlight | Foliage wrap transmittance |
+| `reflect_metal` | Smooth conductor (`roughness = 0.05`) | Sharp GGX specular reflection |
+| `reflect_rough` | Rough conductor (`roughness = 0.5`) | Blurred GGX reflection with Kulla-Conty energy preservation |
+
+#### 4b. Post-processing and presentation tests
+
+| Test | Input / setup | Verification target |
+|---|---|---|
+| `bloom_energy_falloff` | Synthetic HDR point impulse (`emission = 10.0`) | Threshold extraction + radially monotonic 13-tap mip diffusion |
+| `eye_adapt_cave` | Step transition from `0.01 cd/m²` cave to `10 000 cd/m²` exit | 64-bin histogram converges asymmetrically (`~1 s` brighten→darken pupil contraction, `~5 s` dilation) scaled by `dt` |
+| `composite_hdr_surfaces` | High-dynamic-range ramp on `Bgra8UnormSrgb`, `Rgba8UnormSrgb`, `Rgba16Float` | Accurate `BGRA` vs `RGBA` channel order; AgX `[0,1]` compression on LDR; unclamped linear scRGB on `Rgba16Float` |
+| `drs_zero_reallocation` | Step `RenderScale` across `1.0 → 0.5 → 1.0` | Texture allocation count stays constant; `ComputeTAAU` output remains free of out-of-bounds seam bleed |
 
 **Workflow**:
 
-1. First run: generate image → human review → confirm → save as golden image in `tests/golden/`
-2. Subsequent runs: render → compare against golden → difference exceeds tolerance → test fails
-3. After shader modification: `cargo test --test render` → if expected change → `UPDATE_GOLDEN=1 cargo test` to update reference
-4. Golden images managed via git LFS
-
-**CI tolerance**: slightly higher than local (0.05 vs 0.02) due to software renderer floating-point precision differences.
+1. Lossless linear-HDR / PNG reference images live under `tests/golden/` (tracked via Git LFS when large).
+2. Headless tests run cross-platform on both hardware GPUs and Linux CI `lavapipe`.
+3. `UPDATE_GOLDEN=1` regenerates reference baselines from `REFERENCE_MODE` for human visual diff review.
 
 ### 5. Network integration tests
 
@@ -226,12 +239,18 @@ fn test_two_players_see_each_other() {
 
 fn test_client_prediction_and_rollback() {
     let (server, clients) = TestHarness::spawn_local(num_clients: 1);
-    clients[0].set_latency(100ms);
+    clients[0].set_latency_ms(100);
     clients[0].move_forward();
     let predicted = clients[0].local_position();
     server.tick_n(10);
     let authoritative = server.player_position(0);
     assert_approx_eq!(predicted, authoritative, epsilon: 0.5);
+}
+
+fn test_no_shared_lock_over_voxelworld() {
+    // Structural source/AST assertion scanning workspace Rust files to verify
+    // `RwLock<VoxelWorld>` and `Mutex<VoxelWorld>` never appear in the codebase,
+    // complemented by `clippy::disallowed_types` where applicable.
 }
 ```
 
@@ -248,6 +267,21 @@ fn test_crash_recovery() {
     let recovered_hash = server2.world_hash();
     assert_eq!(snapshot_hash, recovered_hash);    // event log replay restores state
 }
+
+fn test_schema_migration_chain() {
+    let dir = tempdir();
+    write_v1_database(dir.path());
+    let server = Server::new(dir.path());        // triggers migrate_v1_to_v2, ..., to current
+    assert_eq!(server.schema_version(), CURRENT_SCHEMA_VERSION);
+    assert_eq!(server.read_canary_chunk().material(0,0,0), expected_after_migration);
+}
+
+fn test_schema_too_new_refused() {
+    let dir = tempdir();
+    write_database_with_version(dir.path(), CURRENT_SCHEMA_VERSION + 1);
+    let err = Server::new(dir.path()).unwrap_err();
+    assert!(matches!(err, ServerError::SchemaTooNew { .. }));
+}
 ```
 
 ### 7. Script sandbox safety tests
@@ -255,23 +289,29 @@ fn test_crash_recovery() {
 ```rust
 #[test]
 fn sandbox_blocks_os_module() {
-    let vm = create_sandboxed_vm();
-    let result = vm.exec("import os; os.system('rm -rf /')");
+    let runtime = create_sandboxed_runtime();
+    let result = runtime.exec_python("import os; os.system('rm -rf /')");
     assert!(result.is_err());
 }
 
 #[test]
 fn sandbox_blocks_network() {
-    let vm = create_sandboxed_vm();
-    let result = vm.exec("import socket");
+    let runtime = create_sandboxed_runtime();
+    let result = runtime.exec_python("import socket");
     assert!(result.is_err());
 }
 
 #[test]
-fn instruction_quota_enforced() {
-    let vm = create_sandboxed_vm();
-    let result = vm.exec("while True: pass");
+fn quota_enforced() {
+    let runtime = create_sandboxed_runtime();
+    let result = runtime.exec_python("while True: pass");
     assert!(matches!(result, Err(QuotaExceeded { .. })));
+}
+
+#[test]
+fn python_wasm_api_parity() {
+    // For every method in processor.wit, run the same call sequence through both runtimes
+    // and assert identical results.
 }
 ```
 
@@ -279,19 +319,16 @@ fn instruction_quota_enforced() {
 
 ```rust
 #[test]
-fn all_shaders_compile() {
-    let shader_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/shaders");
-    for entry in glob::glob(shader_dir.join("**/*.wgsl")) {
-        let source = std::fs::read_to_string(entry.path()).unwrap();
-        let module = compose_and_validate(&source);   // naga-oil preprocessor → naga validation
-        assert!(module.is_ok(), "Shader {} failed: {:?}", entry.path().display(), module.err());
-    }
+fn all_root_shaders_compile_under_baseline_limits() {
+    // Compose every root compute pass, presentation shader (BGRA8, RGBA8, RGBA16F),
+    // and REFERENCE_MODE specialization, then validate both through naga and on a
+    // baseline HeadlessGpu device (with no unrequested features such as `f16`).
 }
 ```
 
 ### 9. Performance benchmarks (criterion)
 
-Continuously track critical path performance to prevent regressions:
+Continuously track critical-path performance to prevent regressions:
 
 ```
 benches/
@@ -299,49 +336,40 @@ benches/
 ├── bench_s64_build.rs          # flat → S64 conversion (uniform / sparse / dense chunks)
 ├── bench_ray_march.rs          # headless single-frame ray march timing
 ├── bench_simulation.rs         # thermal/fluid/granular single tick (1000 active chunks)
-├── bench_serialize.rs          # bitcode + zstd/lz4 serialization throughput
+├── bench_serialize.rs          # bitcode + zstd/lz4 serialisation throughput
 └── bench_noise.rs              # fastnoise-lite terrain generation (single chunk / batch)
 ```
 
-CI saves criterion output as artifacts → trend tracking → regression >10% flagged as warning.
+CI saves criterion output as artifacts → trend tracking → regression >10% flagged as a warning that requires written justification.
 
-## Per-phase verification matrix
+## Subsystem verification matrix
 
-| Phase | Milestone verification | Automated test coverage |
-|-------|----------------------|------------------------|
-| 0 | `cargo check --workspace` | Coordinate conversion proptest, material/reaction table loading, direction enum |
-| 1 | Screen displays voxel block with PBR lighting (HDR pipeline) | S64 proptest, `shade_basic` golden image (Cook-Torrance), shader compilation check, HDR buffer format verification |
-| 2 | Walk on spherical planet + spawn point + terrain | Planet generation determinism, chunk cache hit rate, `atmosphere_noon` golden |
-| 3 | Water flows, sand falls, fire burns, wind blows | Energy/volume/mass conservation tests (including radiation + convection), deterministic replay, phase change proptest, wind field gradient direction correctness |
-| 4 | Ship flies, collides, fractures, orbits | Momentum conservation, inertia tensor symmetry, BFS vs UnionFind connectivity, Kepler orbit propagation accuracy, SOI switching correctness |
-| 5 | Full ray-traced image (PBR+HDR+SSS+clouds+bloom) | All golden image tests (20+ scenes), ray march benchmark, LUT precomputation correctness, tone mapping range verification |
-| 6 | Through-wall muffling + underwater low-frequency | Acoustic DDA consistency with render DDA |
-| 7 | Python controls robot | Sandbox safety tests, quota tests, API round-trip |
-| 8 | Multiplayer: players see each other | In-process client-server integration tests, protocol round-trip proptest |
-| 9 | `kill -9` recovery | Crash recovery test, event log replay consistency |
-| 10 | Brush / blueprint / symmetry | Blueprint serialization round-trip, brush coverage correctness |
-| 11 | Actor DAG parallel + no collision clipping | Scheduling determinism, load balancing metric assertions |
-| 12 | glTF import and walkthrough | Voxelization parity correctness, known model voxel count assertions |
-| 12b | Creature spawns, perceives, pathfinds, attacks | Behavior tree evaluation correctness, S64 sight ray cast consistency, pathfinding connectivity, body part damage degradation, spawn condition filtering |
-| 12c | Tree generated via L-system, grows through stages | L-system determinism proptest, vegetation placement Poisson disk spacing, growth stage transitions, fire spread through canopy |
-| 13 | Plant → grow → harvest full cycle | Crop growth deterministic replay, soil moisture conservation, irrigation fluid coupling correctness, greenhouse condition satisfaction |
-| 14 | Signal → gate → machine → conveyor → output | Signal BFS proptest, recipe round-trip, power network Union-Find consistency, logistics item conservation |
+Delivery ordering is tracked in GitHub issues via native sub-issue and blocking relations rather than static phase numbers. Every subsystem is gated by its automated verification suite:
+
+| Subsystem | Verification contract | Automated test coverage |
+|---|---|---|
+| `cosmos-core` & `cosmos-voxel` | SI unit encodings, fail-fast registries, chunk memory safety | Coordinate round-trip proptest, `K*16` / `Pa/16` encoding round-trip, ~35 SI material/reaction bounds checks, `ChunkPool` recycling & persistence-backed eviction without RAM leak |
+| `cosmos-planet` | 3D radial spherical generation | Radial sea-level & barometric pressure symmetry across all 6 poles + mid-latitudes, `domain_warp_3d` caves & radial speleothems, cross-chunk Poisson-disk radial L-system trees without seam clipping, BSP ruins & orbital `VoxelBody` wrecks |
+| `cosmos-simulate` | Conservation laws & multi-thread determinism | Closed-system thermal + Clausius-Clapeyron phase-change mass/energy conservation (`< 1e-6`), radial fluid volume & ideal-gas `P ∝ T` checks, vacuum flame extinction + `ash`/`CO₂` stoichiometry, CPU weather precipitation, identical `blake3` world digests across 1/4/16 `rayon` threads |
+| `cosmos-physics` | Rigid-body & orbital mechanics | Cube self-inertia + parallel-axis mass properties, world-space gyroscopic angular-momentum & collision linear-momentum conservation, 6-connected voxel `UnionFind` vs BFS fracture, numerical-vs-Kepler propagation & continuous SOI patching |
+| `cosmos-render` | Reference-verified pure-compute 3D pipeline | All 19 linear-HDR physical transport scenes vs `REFERENCE_MODE` on Metal & `lavapipe`, post-processing assertions (bloom, histogram pupil adaptation, BGRA8/RGBA8/RGBA16F HDR, zero-reallocation DRS/`ComputeTAAU`), dynamic `VoxelBody` ray tracing |
+| `cosmos-engine`, `cosmos-net`, `cosmos-storage` | Single-owner authority, crash recovery & network hardening | Zero-reload `Singleplayer → Host` (`0.0.0.0`) upgrade, pre-auth/post-auth frame bounds & zero-panic malformed-packet fuzzing, full 32-byte Ed25519 auth, QUIC chunk streams + Datagrams without head-of-line blocking, 60 Hz `rollback_to`, `redb` schema migrations & `EVENT_TABLE` crash recovery |
+| `cosmos-script` & `cosmos-industry` | Deterministic sandboxed automation | 1:1 `processor.wit` Python↔Wasm parity, deterministic step/fuel & memory/table caps (top-level + `tick()`), absence of untrusted `Component::deserialize`, 16-channel signal BFS, `UnionFind` brownout power grids, belt/pipe item conservation, glass-greenhouse & offline catch-up |
+| `cosmos-audio`, UI & Gameplay | Immersive survival, flight & localization | S64 acoustic occlusion, `P == 0` vacuum silence, Sabine `RT60`, Opus Datagram spatial voice, great-circle spherical walking, homeothermic `310.15 K` survival, atmosphere-to-orbit ship flight + `autopilot.py`, runtime `en`/`zh-CN`/`ja`/`ko` CJK rendering, `.cosmosbp` palette round-trip, BIP-39 recovery |
 
 ## CI pipeline
 
 ```yaml
-# Conceptual CI flow (GitHub Actions)
+# Unified CI flow (GitHub Actions on main and pull_request)
 stages:
-  - cargo check --workspace               # compilation check
-  - cargo clippy -- -D warnings            # lint, zero warnings
-  - cargo test --workspace                 # unit + proptest + integration
-  - cargo test --test render               # golden image regression (requires lavapipe)
-  - cargo bench --no-run                   # bench compilation check
-  - cargo bench (nightly scheduled)        # full performance benchmarks (periodic)
+  - cargo fmt --all --check
+  - cargo clippy --workspace --all-targets -- -D warnings      # every crate inherits [workspace.lints]
+  - cargo nextest run --workspace                              # unit, proptest, cross-thread 1/4/16 determinism, lavapipe golden reference
+  - cargo test --workspace --doc                               # doc-tests
+  - cargo bench --workspace --no-run                           # benchmark compilation gate
 ```
 
 CI environment:
 
-- Headless GPU via `lavapipe` (Vulkan software renderer) or `swiftshader`
-- Optional: multi-backend matrix testing (Vulkan + Metal + DX12)
-- Golden image tolerance slightly relaxed for software renderers
+- Headless Vulkan GPU via `lavapipe` on Linux runners plus macOS Metal verification.
+- Single unified test workflow (no duplicate `cargo test` + `cargo nextest` runs).

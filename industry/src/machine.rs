@@ -49,7 +49,7 @@ impl MachineState {
     pub fn recipe_name<'a>(&self, recipes: &'a RecipeRegistry) -> Option<&'a str> {
         self.recipe
             .and_then(|recipe_id| recipes.get(recipe_id))
-            .map(|recipe| recipe.name.as_str())
+            .map(|recipe| recipe.name.as_ref())
     }
 
     #[must_use]
@@ -84,10 +84,10 @@ impl MachineState {
                 ..MachineTickResult::default()
             };
         }
-        if let Some(min_temperature) = recipe.min_temperature {
-            if self.temperature < min_temperature {
-                return MachineTickResult::default();
-            }
+        if let Some(min_temperature) = recipe.min_temperature
+            && self.temperature < min_temperature
+        {
+            return MachineTickResult::default();
         }
         if !self.has_inputs(recipe, items) {
             self.progress = 0;
@@ -151,6 +151,18 @@ impl MachineState {
             return;
         }
         self.output_buffer.push(output);
+    }
+}
+
+impl MachineStatus {
+    #[must_use]
+    pub const fn code(self) -> i32 {
+        match self {
+            Self::Idle => 0,
+            Self::Working => 1,
+            Self::Blocked => 2,
+            Self::Unpowered => 3,
+        }
     }
 }
 

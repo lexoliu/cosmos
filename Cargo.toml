@@ -7,6 +7,8 @@ publish = false
 [workspace]
 members = [
     "core",
+    "asset-macros",
+    "compiled-assets",
     "voxel",
     "simulate",
     "physics",
@@ -25,8 +27,7 @@ resolver = "3"
 [workspace.dependencies]
 wgpu = "27"
 winit = "0.30"
-naga_oil = "0.21"
-wgsl_bindgen = "0.21"
+naga = "27"
 encase = "0.12"
 bytemuck = { version = "1", features = ["derive"] }
 egui = "0.33"
@@ -38,6 +39,9 @@ fastnoise-lite = "1.1"
 hecs = "0.11"
 smallvec = "1.13"
 rustc-hash = "2"
+blake3 = "1"
+quote = "1"
+proc-macro2 = "1"
 petgraph = "0.8"
 bumpalo = "3"
 rayon = "1.11"
@@ -56,8 +60,10 @@ kira = "0.12"
 cpal = "0.17"
 opus = "0.3"
 wasmtime = "*"
-wasmtime-wasi = "*"
-wit-bindgen = "*"
+wit-component = "0.244.0"
+wit-parser = "0.244.0"
+rustpython-vm = "0.4.0"
+wat = "1"
 gltf = "1"
 gilrs = "0.11"
 thiserror = "2"
@@ -66,20 +72,29 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
+time = { version = "0.3", features = ["formatting", "macros"] }
 fontdb = "0.23"
 puffin = "0.20"
 criterion = "0.8"
 proptest = "1"
-
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+data-encoding = "2"
 [dependencies]
 cosmos-core = { path = "core" }
 cosmos-voxel = { path = "voxel" }
 cosmos-simulate = { path = "simulate" }
+cosmos-physics = { path = "physics" }
 cosmos-render = { path = "render" }
 cosmos-audio = { path = "audio" }
 cosmos-net = { path = "net" }
+cosmos-script = { path = "script" }
 cosmos-planet = { path = "planet" }
 cosmos-industry = { path = "industry" }
+cosmos-storage = { path = "storage" }
+cosmos-server = { path = "server" }
+cosmos-asset-macros = { path = "asset-macros" }
+cosmos-compiled-assets = { path = "compiled-assets" }
 anyhow.workspace = true
 serde.workspace = true
 toml.workspace = true
@@ -92,13 +107,55 @@ egui-wgpu.workspace = true
 egui-winit.workspace = true
 fontdb.workspace = true
 tokio.workspace = true
+quinn.workspace = true
 gltf.workspace = true
 smallvec.workspace = true
 rustc-hash.workspace = true
+glam.workspace = true
+rayon.workspace = true
+flume.workspace = true
+clap.workspace = true
+dirs.workspace = true
+time.workspace = true
+wat.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true
+data-encoding.workspace = true
+gilrs.workspace = true
+thiserror.workspace = true
+rfd = "0.15"
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [dev-dependencies]
 cosmos-test-harness = { path = "test-harness" }
 smallvec.workspace = true
+tempfile = "3"
+criterion.workspace = true
+
+[[bench]]
+name = "script_runtime"
+harness = false
+
+[[bench]]
+name = "chunk_ops"
+harness = false
+
+[[bench]]
+name = "serialize"
+harness = false
+
+[[bench]]
+name = "noise"
+harness = false
+
+[[bench]]
+name = "simulation"
+harness = false
+
+[[bench]]
+name = "ray_march"
+harness = false
 
 [workspace.lints]
 rust.missing_docs = "warn"

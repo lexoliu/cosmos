@@ -54,6 +54,10 @@ pub fn step_thermal(
 
                 for neighbor_pos in neighbors_6(world_pos) {
                     let neighbor = world.get_voxel(neighbor_pos);
+                    if neighbor.material == 0 {
+                        radiating_faces += 1;
+                        continue;
+                    }
                     let neighbor_props = &materials[neighbor.material];
                     let k_eff =
                         (props.thermal_conductivity + neighbor_props.thermal_conductivity) * 0.5;
@@ -61,9 +65,7 @@ pub fn step_thermal(
                     delta += k_eff * (neighbor_temp - current_temp) * config.dt_seconds
                         / thermal_capacity
                         * 0.05;
-                    if neighbor.material == 0
-                        || (neighbor.material != 0 && neighbor_props.phase_at_293k == Phase::Gas)
-                    {
+                    if neighbor_props.phase_at_293k == Phase::Gas {
                         radiating_faces += 1;
                     }
                 }
@@ -197,19 +199,24 @@ fn neighbors_6(world_pos: WorldPos) -> [WorldPos; 6] {
 #[cfg(test)]
 mod tests {
     use cosmos_core::coord::{ChunkCoord, WorldPos};
+    use cosmos_core::material::MaterialRegistry;
     use cosmos_core::voxel::Voxel;
     use cosmos_voxel::VoxelWorld;
+    use proptest::prelude::*;
 
     use super::{ThermalStepConfig, step_thermal};
-    use cosmos_core::material::MaterialRegistry;
 
-    #[test]
-    fn thermal_step_moves_temperatures_toward_equilibrium() {
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
+    fn test_materials() -> MaterialRegistry {
+        MaterialRegistry::from_toml_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../assets/materials.toml"
         )))
-        .expect("parse materials");
+        .expect("parse materials")
+    }
+
+    #[test]
+    fn thermal_step_moves_temperatures_toward_equilibrium() {
+        let materials = test_materials();
         let mut world = VoxelWorld::new();
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let _ = world.set_voxel(
@@ -242,11 +249,7 @@ mod tests {
 
     #[test]
     fn thermal_step_swaps_hotter_liquid_upward() {
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/materials.toml"
-        )))
-        .expect("parse materials");
+        let materials = test_materials();
         let mut world = VoxelWorld::new();
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let _ = world.set_voxel(
@@ -278,5 +281,55 @@ mod tests {
         );
         assert!(stats.convective_exchanges >= 1);
         assert!(world.get_voxel(WorldPos { x: 0, y: 1, z: 0 }).temperature >= 420);
+    }
+
+    proptest! {
+        #[test]
+        fn sealed_solid_pair_preserves_total_temperature_within_rounding(
+            left in 0u16..800,
+            right in 0u16..800,
+        ) {
+            let materials = test_materials();
+            let mut world = VoxelWorld::new();
+            let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+            let left_pos = WorldPos { x: 0, y: 0, z: 0 };
+            let right_pos = WorldPos { x: 1, y: 0, z: 0 };
+            let stone = materials.id_of("stone").expect("stone material");
+
+            let _ = world.set_voxel(
+                left_pos,
+                Voxel {
+                    material: stone,
+                    temperature: left,
+                    ..Voxel::VACUUM
+                },
+            );
+            let _ = world.set_voxel(
+                right_pos,
+                Voxel {
+                    material: stone,
+                    temperature: right,
+                    ..Voxel::VACUUM
+                },
+            );
+
+            let total_before = i32::from(left) + i32::from(right);
+            let diff_before = (i32::from(left) - i32::from(right)).abs();
+
+            let _ = step_thermal(
+                &mut world,
+                &[coord],
+                &materials,
+                ThermalStepConfig::default(),
+            );
+
+            let left_after = world.get_voxel(left_pos).temperature;
+            let right_after = world.get_voxel(right_pos).temperature;
+            let total_after = i32::from(left_after) + i32::from(right_after);
+            let diff_after = (i32::from(left_after) - i32::from(right_after)).abs();
+
+            prop_assert!((total_after - total_before).abs() <= 1);
+            prop_assert!(diff_after <= diff_before);
+        }
     }
 }

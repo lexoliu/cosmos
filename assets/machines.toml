@@ -11,3 +11,10 @@ material = 7
 max_input_slots = 1
 max_output_slots = 1
 base_power_watts = 12.0
+
+[[machine]]
+name = "processor"
+material = 10
+max_input_slots = 1
+max_output_slots = 1
+base_power_watts = 24.0

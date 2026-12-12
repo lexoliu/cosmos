@@ -43,11 +43,7 @@ impl RenderContext {
             .copied()
             .ok_or(RenderError::NoAlphaModes)?;
 
-        let present_mode = if capabilities.present_modes.contains(&PresentMode::AutoVsync) {
-            PresentMode::AutoVsync
-        } else {
-            capabilities.present_modes[0]
-        };
+        let present_mode = select_present_mode(&capabilities.present_modes, true)?;
 
         Ok(Self {
             surface: SurfaceConfig {
@@ -58,5 +54,42 @@ impl RenderContext {
                 alpha_mode,
             },
         })
+    }
+}
+
+pub fn select_present_mode(
+    present_modes: &[PresentMode],
+    vsync_enabled: bool,
+) -> Result<PresentMode, RenderError> {
+    let preferred = if vsync_enabled {
+        [PresentMode::AutoVsync, PresentMode::Fifo]
+    } else {
+        [PresentMode::AutoNoVsync, PresentMode::Immediate]
+    };
+    preferred
+        .into_iter()
+        .find(|mode| present_modes.contains(mode))
+        .or_else(|| present_modes.first().copied())
+        .ok_or(RenderError::NoPresentModes)
+}
+
+#[cfg(test)]
+mod tests {
+    use wgpu::PresentMode;
+
+    use super::select_present_mode;
+
+    #[test]
+    fn select_present_mode_prefers_vsync_when_enabled() {
+        let mode = select_present_mode(&[PresentMode::Immediate, PresentMode::AutoVsync], true)
+            .expect("select vsync mode");
+        assert_eq!(mode, PresentMode::AutoVsync);
+    }
+
+    #[test]
+    fn select_present_mode_prefers_low_latency_when_vsync_disabled() {
+        let mode = select_present_mode(&[PresentMode::Fifo, PresentMode::AutoNoVsync], false)
+            .expect("select no-vsync mode");
+        assert_eq!(mode, PresentMode::AutoNoVsync);
     }
 }

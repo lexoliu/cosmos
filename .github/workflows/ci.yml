@@ -16,11 +16,24 @@ name: CI
 
 on:
   push:
-    branches: [dev, main]
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'specs/**'
+      - 'LICENSE'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'specs/**'
+      - 'LICENSE'
 
 env:
   CARGO_TERM_COLOR: always
+  # audiopus_sys's bundled opus CMakeLists predates CMake 3.5, which CMake 4
+  # refuses outright.
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
   # A build failure is more useful than a slow one; keep incremental off so CI
   # matches a clean build.
   CARGO_INCREMENTAL: 0
@@ -31,6 +44,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
@@ -51,6 +66,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -86,6 +103,8 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -106,6 +125,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install build and headless GPU dependencies
@@ -128,6 +149,8 @@ jobs:
         threads: [1, 4, 16]
     steps:
       - uses: actions/checkout@v4
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
@@ -142,6 +165,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev

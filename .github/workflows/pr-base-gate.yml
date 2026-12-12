@@ -1,4 +1,4 @@
-name: PR Base Gate
+name: PR Merge Gate
 
 on:
   pull_request:
@@ -9,27 +9,11 @@ permissions:
   checks: read
 
 jobs:
-  verify-source:
-    name: PR source gate
+  verify-checks:
+    name: PR merge gate
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: main only accepts merges from dev
-        env:
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          BASE_REPO: ${{ github.repository }}
-        run: |
-          if [ "${HEAD_REPO}" != "${BASE_REPO}" ]; then
-            echo "::error::Pull requests into 'main' must come from this repository, not a fork."
-            exit 1
-          fi
-          if [ "${HEAD_REF}" != "dev" ]; then
-            echo "::error::Pull requests into 'main' are only allowed from 'dev'. Retarget this pull request at 'dev' instead."
-            exit 1
-          fi
-          echo "'${HEAD_REF}' -> 'main': source branch allowed."
-
       # This check doubles as the single required check on main: instead of
       # pinning CI job names in the ruleset (which break on every rename), it
       # waits for every other check run on the PR's head and merge commits and
@@ -50,7 +34,7 @@ jobs:
                 gh api "repos/${GITHUB_REPOSITORY}/commits/${MERGE_SHA}/check-runs?per_page=100" \
                   --jq '.check_runs[] | [.name, (.conclusion // "pending")] | @tsv'
               fi
-            } 2>/dev/null | grep -v '^PR source gate\b' > checks.tsv || true
+            } 2>/dev/null | grep -v '^PR merge gate\b' > checks.tsv || true
 
             if grep -E '\t(failure|cancelled|timed_out|action_required|startup_failure|stale)$' checks.tsv; then
               echo "::error::a check on this pull request did not pass (see list above)"

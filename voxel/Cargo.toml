@@ -5,8 +5,11 @@ edition = "2024"
 publish = false
 
 [dependencies]
+bitcode.workspace = true
 thiserror.workspace = true
 serde.workspace = true
-glam.workspace = true
 rustc-hash.workspace = true
 cosmos-core = { path = "../core" }
+
+[lints]
+workspace = true

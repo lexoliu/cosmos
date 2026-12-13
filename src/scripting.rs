@@ -29,7 +29,6 @@ pub struct ScriptProcessorState {
     pub language: ScriptLanguage,
     pub editor_buffer: String,
     pub wasm_bytes: Option<Vec<u8>>,
-    pub compiled_cache: Option<Vec<u8>>,
     pub running: bool,
 }
 

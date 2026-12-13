@@ -14,19 +14,34 @@
 /// A compute pass in the graph, and the shader it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ComputeShaderKind {
+    /// Primary S64 ray-march writing the G-buffer and centre interaction probe.
     Raymarch,
+    /// Soft sun-disc shadow visibility pass.
     Shadow,
+    /// Half-resolution diffuse global illumination bounce pass.
     Gi,
+    /// À-trous spatial/temporal denoiser pass.
     Denoise,
+    /// Direct + indirect Cook-Torrance GGX shading resolve pass.
     Shade,
+    /// Half-resolution specular reflection trace pass.
     Reflect,
+    /// Half-resolution volumetric sun shaft pass.
     Volumetric,
+    /// Analytical Rayleigh/Mie sky, aerial perspective, and planet impostors.
     Atmosphere,
+    /// Bright-pass bloom threshold extraction.
     BloomExtract,
+    /// Bloom mip-chain downsample filter.
     BloomDownsample,
+    /// Bloom mip-chain progressive upsample blend.
     BloomUpsample,
+    /// Pupil eye-adaptation exposure reduction pass.
     Exposure,
+    /// Final HDR/LDR composite pass.
     Composite,
+    /// `ComputeTAAU` temporal anti-aliasing and upscaling pass.
+    Taau,
 }
 
 impl ComputeShaderKind {
@@ -45,8 +60,10 @@ impl ComputeShaderKind {
         Self::BloomUpsample,
         Self::Exposure,
         Self::Composite,
+        Self::Taau,
     ];
 
+    /// Human-readable label for pipeline creation and diagnostics.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -63,6 +80,7 @@ impl ComputeShaderKind {
             Self::BloomUpsample => "bloom_upsample",
             Self::Exposure => "exposure",
             Self::Composite => "composite",
+            Self::Taau => "taau",
         }
     }
 
@@ -71,9 +89,12 @@ impl ComputeShaderKind {
     #[must_use]
     pub const fn scale(self) -> ComputePassScale {
         match self {
-            Self::Raymarch | Self::Shadow | Self::Shade | Self::Atmosphere | Self::Composite => {
-                ComputePassScale::Full
-            }
+            Self::Raymarch
+            | Self::Shadow
+            | Self::Shade
+            | Self::Atmosphere
+            | Self::Composite
+            | Self::Taau => ComputePassScale::Full,
             Self::Gi | Self::Denoise | Self::Reflect | Self::Volumetric => ComputePassScale::Half,
             Self::BloomExtract | Self::BloomDownsample | Self::BloomUpsample => {
                 ComputePassScale::BloomMip
@@ -83,6 +104,7 @@ impl ComputeShaderKind {
     }
 }
 
+/// Dispatch resolution category for a compute render-graph pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComputePassScale {
     /// One thread per pixel of the internal render target.

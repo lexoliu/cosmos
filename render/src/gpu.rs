@@ -1,3 +1,5 @@
+//! `wgpu` instance, adapter, device, and optional capability negotiation.
+
 use wgpu::{
     Backends, DeviceDescriptor, InstanceDescriptor, Limits, PowerPreference, RequestAdapterOptions,
 };
@@ -8,21 +10,88 @@ use crate::platform::PlatformCapabilities;
 use crate::present::ComputePresenter;
 use crate::quality::{QualityTier, RenderScale};
 
+/// Live GPU instance, window surface, device, queue, and compute presenter.
 #[derive(Debug)]
 pub struct GpuContext {
+    /// Active `wgpu` instance.
     pub instance: wgpu::Instance,
+    /// Window presentation surface.
     pub surface: wgpu::Surface<'static>,
+    /// Backing `winit` window kept alive for the surface lifetime.
     pub surface_window: std::sync::Arc<winit::window::Window>,
+    /// Selected graphics adapter.
     pub adapter: wgpu::Adapter,
+    /// Logical GPU device.
     pub device: wgpu::Device,
+    /// Primary GPU command queue.
     pub queue: wgpu::Queue,
+    /// Current swapchain surface configuration.
     pub surface_config: wgpu::SurfaceConfiguration,
+    /// Negotiated surface context.
     pub render_ctx: RenderContext,
+    /// Detected hardware and upload capabilities.
     pub capabilities: PlatformCapabilities,
+    /// Compute-graph presenter and persistent scene arena.
     pub presenter: ComputePresenter,
 }
 
+/// Negotiate optional pure-`wgpu` features supported by `adapter` without
+/// failing on hardware that lacks them.
+#[must_use]
+pub fn optional_device_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features()
+        & (wgpu::Features::SHADER_F16
+            | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
+            | wgpu::Features::TIMESTAMP_QUERY)
+}
+
+/// Request a device with negotiated optional features, falling back cleanly
+/// to `Features::empty()` if an adapter rejects them.
+///
+/// Negotiates `SHADER_F16`, `MAPPABLE_PRIMARY_BUFFERS`, and `TIMESTAMP_QUERY`.
+///
+/// # Errors
+///
+/// Returns [`wgpu::RequestDeviceError`] if the adapter fails to create even a
+/// baseline device with `Features::empty()`.
+pub async fn request_device_with_optional_features(
+    adapter: &wgpu::Adapter,
+    label: &str,
+) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
+    let requested_features = optional_device_features(adapter);
+    let descriptor = |required_features| DeviceDescriptor {
+        label: Some(label),
+        required_features,
+        required_limits: Limits::default(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::default(),
+    };
+
+    match adapter
+        .request_device(&descriptor(requested_features))
+        .await
+    {
+        Ok(pair) => Ok(pair),
+        Err(_) if !requested_features.is_empty() => {
+            adapter
+                .request_device(&descriptor(wgpu::Features::empty()))
+                .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 impl GpuContext {
+    /// Initialise a [`GpuContext`] and configure the presentation surface for `window`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderError`] if surface capability negotiation fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if surface creation, adapter selection, or device creation fails.
     pub async fn new(window: winit::window::Window) -> Result<Self, RenderError> {
         let instance = wgpu::Instance::new(&InstanceDescriptor {
             backends: Backends::all(),
@@ -49,17 +118,8 @@ impl GpuContext {
         let size = window.inner_size();
         let render_ctx =
             RenderContext::from_capabilities(size.width.max(1), size.height.max(1), &capabilities)?;
-        let requested_features = wgpu::Features::empty();
 
-        let (device, queue) = adapter
-            .request_device(&DeviceDescriptor {
-                label: Some("cosmos device"),
-                required_features: requested_features,
-                required_limits: Limits::default(),
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::default(),
-            })
+        let (device, queue) = request_device_with_optional_features(&adapter, "cosmos device")
             .await
             .expect("request_device failed");
 
@@ -98,6 +158,11 @@ impl GpuContext {
         })
     }
 
+    /// Reconfigure swapchain presentation mode for `vsync_enabled`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderError::NoPresentModes`] if the surface reports no present modes.
     pub fn set_vsync_enabled(&mut self, vsync_enabled: bool) -> Result<(), RenderError> {
         let capabilities = self.surface.get_capabilities(&self.adapter);
         let present_mode = select_present_mode(&capabilities.present_modes, vsync_enabled)?;
@@ -118,15 +183,18 @@ impl GpuContext {
         Ok(())
     }
 
+    /// Update the internal render scale used by the compute presenter.
     pub fn set_render_scale(&mut self, render_scale: RenderScale) {
         self.presenter
             .set_render_scale(&self.device, &self.queue, render_scale);
     }
 
+    /// Update the sampling quality tier used by the compute presenter.
     pub fn set_quality(&mut self, quality: QualityTier) {
         self.presenter.set_quality(quality, &self.queue);
     }
 
+    /// Reconfigure the surface and presenter for a new window extent.
     pub fn resize(&mut self, width: u32, height: u32) {
         let width = width.max(1);
         let height = height.max(1);

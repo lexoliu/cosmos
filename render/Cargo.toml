@@ -9,13 +9,16 @@ publish = false
 thiserror.workspace = true
 tracing.workspace = true
 bytemuck.workspace = true
+rayon.workspace = true
 rustc-hash.workspace = true
 flume.workspace = true
 serde.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 cosmos-core = { path = "../core" }
-cosmos-voxel = { path = "../voxel" }
 
 [dev-dependencies]
 naga.workspace = true
+
+[lints]
+workspace = true

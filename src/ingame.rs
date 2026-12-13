@@ -18,12 +18,13 @@ use cosmos_core::material::MaterialRegistry;
 use cosmos_core::recipe::{RecipeId, RecipeRegistry};
 use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_core::voxel::MaterialId;
+use cosmos_engine::{AuthoritativeSimulation, ServerModeKind, SimulationConfig};
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
 use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
 use cosmos_industry::{
     AgricultureConfig, ChunkAgriData, LogisticsKind, LogisticsState, MachineRegistry, MachineState,
     MachineStatus, MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
-    machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
+    machine_power_demand_milliwatts, power_satisfaction_milli,
 };
 use cosmos_net::{
     ClientPacket, PlayerId, PlayerPresence, PredictedInput, PredictedState, PredictionHistory,
@@ -43,8 +44,8 @@ use cosmos_script::{
 };
 use cosmos_storage::{
     ChatRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerAchievementRecord,
-    PlayerBodyPartRecord, PlayerBodyRecord, PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord,
-    ScriptRecord,
+    PlayerBodyPartRecord, PlayerBodyRecord, PlayerEquipmentRecord, PlayerRecord, PlayerStatsRecord,
+    ScriptDiskPageRecord, ScriptRecord,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -225,6 +226,8 @@ fn move_materialized_actor<A: WorldActor>(
 #[derive(Debug)]
 pub struct InGameSession {
     world: GameWorld,
+    simulation: AuthoritativeSimulation,
+    sim_config: SimulationConfig,
     active_planet: PlanetDef,
     game_mode: GameMode,
     items: ItemRegistry,
@@ -268,7 +271,7 @@ pub struct InGameSession {
     toasts: VecDeque<AchievementToastViewModel>,
     pending_packets: Vec<ServerPacket>,
     pending_client_packets: Vec<ClientPacket>,
-    session_mode: SessionMode,
+    server_mode: ServerModeKind,
     stats: SurvivalStats,
     scent_trail: VecDeque<WorldPos>,
     machine_panel: Option<MachinePanelState>,
@@ -276,12 +279,6 @@ pub struct InGameSession {
     remote_input_tick: u64,
     remote_prediction: PredictionHistory,
     pending_remote_authoritative_ticks: VecDeque<Tick>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionMode {
-    Local,
-    Remote,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -490,8 +487,12 @@ impl InGameSession {
         let crops = cosmos_compiled_assets::crops();
         let script_validator = ScriptValidator::new().expect("create local script validator");
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
+        let simulation =
+            AuthoritativeSimulation::new(&materials).expect("init authoritative simulation");
         let mut session = Self {
             world,
+            simulation,
+            sim_config: SimulationConfig::default(),
             active_planet,
             game_mode,
             items,
@@ -535,7 +536,7 @@ impl InGameSession {
             toasts: VecDeque::new(),
             pending_packets: Vec::new(),
             pending_client_packets: Vec::new(),
-            session_mode: SessionMode::Local,
+            server_mode: ServerModeKind::Singleplayer,
             stats: Self::initial_stats(game_mode),
             scent_trail: VecDeque::new(),
             machine_panel: None,
@@ -903,10 +904,47 @@ impl InGameSession {
         self.extract_from_machine(panel.pos)
     }
 
-    /// Whether this session's world is owned by a remote server.
+    /// Active `cosmos-engine` runtime mode (`Singleplayer`, `Host`, or `Client`).
     #[must_use]
-    pub fn is_remote(&self) -> bool {
-        self.session_mode == SessionMode::Remote
+    pub const fn server_mode(&self) -> ServerModeKind {
+        self.server_mode
+    }
+
+    /// Whether this session is hosting a live in-place multiplayer server.
+    #[must_use]
+    pub const fn is_hosting(&self) -> bool {
+        matches!(self.server_mode, ServerModeKind::Host)
+    }
+
+    /// Transitions an authoritative session between [`ServerModeKind::Singleplayer`] and
+    /// [`ServerModeKind::Host`] in place without resetting world state or degrading local movement.
+    pub fn set_host_mode(&mut self, hosting: bool) {
+        assert!(
+            !self.is_remote(),
+            "remote client sessions cannot toggle in-place hosting"
+        );
+        self.server_mode = if hosting {
+            ServerModeKind::Host
+        } else {
+            ServerModeKind::Singleplayer
+        };
+    }
+
+    /// Returns read-only access to the authoritative `cosmos-engine` physics & simulation state.
+    #[must_use]
+    pub const fn simulation(&self) -> &AuthoritativeSimulation {
+        &self.simulation
+    }
+
+    /// Returns mutable access to the authoritative `cosmos-engine` physics & simulation state.
+    pub fn simulation_mut(&mut self) -> &mut AuthoritativeSimulation {
+        &mut self.simulation
+    }
+
+    /// Whether this session's world is owned by a remote server (`ServerModeKind::Client`).
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        matches!(self.server_mode, ServerModeKind::Client)
     }
 
     /// Place the player at `position`, for the client-side body to drive.
@@ -1008,16 +1046,20 @@ impl InGameSession {
         let (unlocked, progress) = self.progress.snapshot();
         PlayerRecord {
             position: self.player_position(),
+            rotation: [0.0, 0.0, 0.0, 1.0],
             inventory: self.inventory.clone(),
             selected_slot: self.quickbar_index,
+            equipment: PlayerEquipmentRecord::default(),
             stats: PlayerStatsRecord {
-                health: self.stats.health.value(),
-                hunger: self.stats.hunger.value(),
-                oxygen: self.stats.oxygen.value(),
-                body_temperature: self.stats.body_temperature.value(),
-                radiation: self.stats.radiation.value(),
+                health: f32::from(self.stats.health.value()),
+                hunger: f32::from(self.stats.hunger.value()),
+                oxygen: f32::from(self.stats.oxygen.value()),
+                body_temperature_k: f32::from(self.stats.body_temperature.value()),
+                radiation_sv: f32::from(self.stats.radiation.value()),
             },
             body: player_body_record(self.player.body),
+            blueprints: Vec::new(),
+            tech_unlocked: Vec::new(),
             achievements: PlayerAchievementRecord { unlocked, progress },
         }
     }
@@ -1044,11 +1086,41 @@ impl InGameSession {
         );
         self.quickbar_index = record.selected_slot;
         self.stats = SurvivalStats {
-            health: SurvivalMeter::new(record.stats.health),
-            hunger: SurvivalMeter::new(record.stats.hunger),
-            oxygen: SurvivalMeter::new(record.stats.oxygen),
-            body_temperature: SurvivalMeter::new(record.stats.body_temperature),
-            radiation: SurvivalMeter::new(record.stats.radiation),
+            health: SurvivalMeter::new(
+                record
+                    .stats
+                    .health
+                    .round()
+                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
+            ),
+            hunger: SurvivalMeter::new(
+                record
+                    .stats
+                    .hunger
+                    .round()
+                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
+            ),
+            oxygen: SurvivalMeter::new(
+                record
+                    .stats
+                    .oxygen
+                    .round()
+                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
+            ),
+            body_temperature: SurvivalMeter::new(
+                record
+                    .stats
+                    .body_temperature_k
+                    .round()
+                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
+            ),
+            radiation: SurvivalMeter::new(
+                record
+                    .stats
+                    .radiation_sv
+                    .round()
+                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
+            ),
         };
         self.player.body = restore_player_body(record.body);
         self.progress = PlayerAchievements::from_snapshot(
@@ -1139,7 +1211,7 @@ impl InGameSession {
         self.chat = ChatState::new();
         for record in records {
             self.chat.push(ChatEntry {
-                sender: record.sender.clone(),
+                sender: record.sender_name.clone(),
                 content: record.content.clone(),
                 kind: ChatMessageKind::Player,
             });
@@ -1217,7 +1289,6 @@ impl InGameSession {
                         },
                     ),
                 },
-                compiled_cache: processor.processor.compiled_cache.clone(),
                 disk_pages: self.serialized_disk_pages(processor.processor.pos),
                 running: processor.processor.running,
             })
@@ -1255,18 +1326,17 @@ impl InGameSession {
                     Some(component.component_bytes.clone())
                 }
             };
-            state.processor.compiled_cache = record.compiled_cache.clone();
+            state.processor.compiled_cache = None;
             state.processor.running = record.running;
             self.next_script_id = self.next_script_id.max(record.id + 1);
             self.machine_blocks
                 .insert(record.pos, state.machine.clone());
-            let cache = state.processor.compiled_cache.as_deref();
             let compiled_cache = self
                 .script_runtime
                 .validate_and_upsert_with_cache(
                     &self.script_validator,
                     state.processor.as_instance(),
-                    cache,
+                    None,
                 )
                 .unwrap_or_else(|error| {
                     panic!("restore processor runtime at {:?}: {error}", record.pos)
@@ -1408,8 +1478,8 @@ impl InGameSession {
             return false;
         };
         match command {
-            ChatCommand::Say { content } => match self.session_mode {
-                SessionMode::Local => {
+            ChatCommand::Say { content } => match self.server_mode {
+                ServerModeKind::Singleplayer | ServerModeKind::Host => {
                     self.chat.push(ChatEntry {
                         sender: sender.to_owned(),
                         content: content.clone(),
@@ -1418,7 +1488,7 @@ impl InGameSession {
                     self.pending_packets
                         .push(ServerPacket::chat_broadcast(sender, content));
                 }
-                SessionMode::Remote => {
+                ServerModeKind::Client => {
                     self.pending_client_packets
                         .push(ClientPacket::chat(content));
                 }
@@ -1681,7 +1751,7 @@ impl InGameSession {
     }
 
     pub fn move_player(&mut self, direction: Direction) -> bool {
-        let remote_tick = if self.session_mode == SessionMode::Remote {
+        let remote_tick = if self.is_remote() {
             self.remote_input_tick = self.remote_input_tick.wrapping_add(1);
             let tick = Tick(self.remote_input_tick);
             self.pending_client_packets
@@ -1701,7 +1771,7 @@ impl InGameSession {
         let Some(target) = self.target else {
             return false;
         };
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             let mut queued = false;
             for pos in self.build_target_positions(target.hit, target.face) {
                 if !can_interact_with(&self.player, pos) {
@@ -1771,7 +1841,7 @@ impl InGameSession {
         if material == 0 {
             return false;
         }
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             let placements = self.collect_placeable_positions(
                 self.build_target_positions(target.place, target.face)
                     .into_iter()
@@ -1800,7 +1870,7 @@ impl InGameSession {
         if !can_interact_with(&self.player, target.hit) {
             return false;
         }
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             if target.material == self.processor_material() {
                 if self.selected_chip().is_some() {
                     return false;
@@ -1828,10 +1898,25 @@ impl InGameSession {
     }
 
     pub fn tick_world(&mut self) -> bool {
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             return false;
         }
         self.world_tick = self.world_tick.wrapping_add(1);
+        let bodies_stepped = self.simulation.step_physics(
+            self.world.voxels(),
+            &self.materials,
+            &self.active_planet,
+            &self.sim_config,
+        );
+        let sim_updates = self.simulation.step_voxel_simulation(
+            self.world.voxels_mut(),
+            &self.materials,
+            &self.active_planet,
+            &self.sim_config,
+            self.active_planet.seed,
+            self.world_tick,
+            None,
+        );
         self.maintain_creature_population();
         let creature_changed = self.tick_creatures();
         self.tick_robots();
@@ -1857,7 +1942,10 @@ impl InGameSession {
         if smelted_iron > 0 {
             self.apply_event("smelt_ingot", smelted_iron);
         }
-        creature_changed || !self.pending_packets.is_empty()
+        bodies_stepped > 0
+            || sim_updates > 0
+            || creature_changed
+            || !self.pending_packets.is_empty()
     }
 
     #[must_use]
@@ -2174,9 +2262,7 @@ impl InGameSession {
                 self.pending_remote_authoritative_ticks.push_back(*tick);
             }
             ServerPacket::EntityUpdate { player, position } => {
-                if self.session_mode == SessionMode::Remote
-                    && self.remote_player_id == Some(*player)
-                {
+                if self.is_remote() && self.remote_player_id == Some(*player) {
                     let authoritative_position = WorldPos {
                         x: position.x.round() as i64,
                         y: position.y.round() as i64,
@@ -2273,7 +2359,7 @@ impl InGameSession {
                 }
             },
         };
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             self.ensure_processor_block(editor.pos);
             let processor = self
                 .processor_blocks
@@ -2353,7 +2439,7 @@ impl InGameSession {
         let Some(editor) = self.script_editor.clone() else {
             return false;
         };
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             if !self.save_script_editor() {
                 return false;
             }
@@ -2391,7 +2477,7 @@ impl InGameSession {
         let Some(editor) = self.script_editor.clone() else {
             return false;
         };
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             self.pending_client_packets
                 .push(ClientPacket::ScriptStop { pos: editor.pos });
             self.script_editor
@@ -2595,7 +2681,7 @@ impl InGameSession {
     }
 
     pub fn configure_as_remote_client(&mut self, identity_code: IdentityCode) {
-        self.session_mode = SessionMode::Remote;
+        self.server_mode = ServerModeKind::Client;
         self.remote_identity_code = Some(identity_code);
         self.remote_player_id = None;
         self.creatures.clear();
@@ -2820,7 +2906,7 @@ impl InGameSession {
         &self,
         target: InteractionTarget,
     ) -> Option<TargetActionPromptKind> {
-        if self.session_mode == SessionMode::Local
+        if !self.is_remote()
             && can_interact_with(&self.player, target.hit)
             && self.creature_id_at(target.hit).is_some()
         {
@@ -2836,7 +2922,7 @@ impl InGameSession {
         if !can_interact_with(&self.player, pos) {
             return false;
         }
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             return true;
         }
         if pos == direct_hit && self.creature_id_at(pos).is_some() {
@@ -2850,8 +2936,8 @@ impl InGameSession {
         if !can_interact_with(&self.player, target.hit) {
             return None;
         }
-        match self.session_mode {
-            SessionMode::Remote => {
+        match self.server_mode {
+            ServerModeKind::Client => {
                 if target.material == self.processor_material() {
                     return (self.selected_chip().is_none())
                         .then_some(TargetActionPromptKind::Program);
@@ -2860,7 +2946,7 @@ impl InGameSession {
                     return Some(TargetActionPromptKind::Open);
                 }
             }
-            SessionMode::Local => {
+            ServerModeKind::Singleplayer | ServerModeKind::Host => {
                 if self.robot_id_at(target.hit).is_some() {
                     return Some(TargetActionPromptKind::ToggleMode);
                 }
@@ -3692,16 +3778,14 @@ impl InGameSession {
 
     fn tick_agriculture(&mut self) {
         let active = self.agriculture.keys().copied().collect::<Vec<_>>();
-        if active.is_empty() {
-            return;
-        }
-        let _ = step_agriculture(
+        let _ = AuthoritativeSimulation::step_agriculture_chunks(
             self.world.voxels_mut(),
             &mut self.agriculture,
             &active,
             &self.crops,
             &self.materials,
             AgricultureConfig::default(),
+            None,
         );
     }
 
@@ -4866,7 +4950,7 @@ fn player_body_record(body: PlayerBodyParts) -> PlayerBodyRecord {
 
 fn player_body_part_record(part: BodyPartState) -> PlayerBodyPartRecord {
     PlayerBodyPartRecord {
-        health: part.health,
+        health: f32::from(part.health),
         material: part.material,
     }
 }
@@ -4884,7 +4968,7 @@ fn restore_player_body(body: PlayerBodyRecord) -> PlayerBodyParts {
 
 fn restore_player_body_part(part: PlayerBodyPartRecord) -> BodyPartState {
     BodyPartState {
-        health: part.health,
+        health: part.health.round().clamp(0.0, f32::from(u16::MAX)) as u16,
         material: part.material,
     }
 }
@@ -5060,7 +5144,6 @@ mod tests {
                     source_text: source.to_owned(),
                 },
             ),
-            compiled_cache: None,
             disk_pages: Vec::new(),
             running: true,
         }

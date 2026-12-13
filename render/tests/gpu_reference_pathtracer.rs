@@ -519,6 +519,10 @@ fn post_processing_eye_adaptation_and_upscaling_behave_cleanly() {
     presenter.set_camera_offset(0.0, 0.0, 0.0);
     presenter.set_camera_angles(0.0, 0.0);
 
+    // Spec 05: 64-bin log-luminance histogram with dt-scaled asymmetric pupil
+    // adaptation (1 s bright adaptation vs 5 s dark adaptation).
+    presenter.set_delta_time_s(0.5);
+
     presenter
         .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &dark_s64)
         .expect("insert dark room");
@@ -527,8 +531,8 @@ fn post_processing_eye_adaptation_and_upscaling_behave_cleanly() {
     let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
     let dark_step1 = presenter.read_exposure_state(&gpu.device, &gpu.queue);
     assert!(
-        dark_step1 > 2.5,
-        "dark scene must raise exposure swiftly on step 1, got {dark_step1}"
+        dark_step1 > 1.25,
+        "dark scene must raise exposure smoothly over 0.5 s dark adaptation, got {dark_step1}"
     );
 
     presenter
@@ -538,15 +542,15 @@ fn post_processing_eye_adaptation_and_upscaling_behave_cleanly() {
     presenter.reset_exposure_state(&gpu.queue, 4.0);
     let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
     let bright_step1 = presenter.read_exposure_state(&gpu.device, &gpu.queue);
-    let darken_fraction = (4.0 - bright_step1) / (4.0 - 0.08);
-    let brighten_fraction = (dark_step1 - 1.0) / (6.0 - 1.0);
+    let log_dark_shift = (dark_step1 / 1.0).ln().abs();
+    let log_bright_shift = (bright_step1 / 4.0).ln().abs();
     assert!(
-        bright_step1 < 4.0,
-        "bright scene must lower exposure, got {bright_step1}"
+        bright_step1 < 2.0,
+        "bright scene must lower exposure swiftly over 0.5 s bright adaptation, got {bright_step1}"
     );
     assert!(
-        (brighten_fraction - darken_fraction).abs() > 0.2,
-        "eye adaptation must converge asymmetrically: brighten_frac={brighten_fraction}, darken_frac={darken_fraction}"
+        log_bright_shift > log_dark_shift * 2.0,
+        "bright adaptation (1 s) must converge strictly faster than dark adaptation (5 s): bright_shift={log_bright_shift}, dark_shift={log_dark_shift}"
     );
 
     let wall_s64 = build_chunk_s64(&mut builder, |mat| fill_box(mat, 0..32, 0..32, 0..8, 2));

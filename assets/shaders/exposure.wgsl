@@ -1,56 +1,136 @@
-// Eye adaptation. One workgroup per frame samples hdr_b on a sparse grid,
-// computes the geometric-mean luminance, and lerps the persisted exposure
-// state toward the matching gray-card exposure. Composite reads the same
-// storage buffer to scale HDR before tone-mapping.
+// Eye adaptation via 64-bin parallel log-luminance histogram reduction and
+// dt-scaled asymmetric pupil dynamics (Spec 05):
+//   - `histogram_main`: 16x16 workgroups accumulate every active render pixel
+//     into a workgroup-shared 64-bin log2-luminance histogram, then flush to
+//     global `histogram` atomically.
+//   - `main`: 64-thread parallel reduction computes the trimmed geometric-mean
+//     log2 luminance and adapts the persisted pupil state with asymmetric time
+//     constants: 1.0 s dark->bright contraction, 5.0 s bright->dark dilation.
 
 //!include "common/types.wgsl"
 
 struct ExposureState {
     value: f32,
-    _pad0: f32,
-    _pad1: f32,
+    adapted_log_lum: f32,
+    avg_luminance: f32,
     _pad2: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var hdr_in: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read_write> state: ExposureState;
+@group(0) @binding(3) var<storage, read_write> histogram: array<atomic<u32>, 64>;
 
-const SAMPLES_PER_AXIS: u32 = 8u;
+const HISTOGRAM_BINS: u32 = 64u;
+const MIN_LOG_LUM: f32 = -8.0;
+const MAX_LOG_LUM: f32 = 6.0;
+const LOG_LUM_RANGE: f32 = 14.0;
 const TARGET_GREY: f32 = 0.18;
-const ADAPT_BRIGHTEN_RATE: f32 = 0.40;
-const ADAPT_DARKEN_RATE: f32 = 0.06;
+/// Spec 05 pupil contraction time constant (dark -> bright): ~1.0 s.
+const TAU_BRIGHT_S: f32 = 1.0;
+/// Spec 05 pupil dilation + rhodopsin resynthesis time constant (bright -> dark): ~5.0 s.
+const TAU_DARK_S: f32 = 5.0;
 const MIN_EXPOSURE: f32 = 0.08;
-const MAX_EXPOSURE: f32 = 6.0;
+const MAX_EXPOSURE: f32 = 12.0;
 
 fn luminance(c: vec3<f32>) -> f32 {
-    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return dot(max(c, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-@compute @workgroup_size(1, 1, 1)
-fn main() {
-    let max_x = i32(params.width) - 1;
-    let max_y = i32(params.height) - 1;
-    var log_sum = 0.0;
-    var count = 0u;
-    for (var sy = 0u; sy < SAMPLES_PER_AXIS; sy += 1u) {
-        for (var sx = 0u; sx < SAMPLES_PER_AXIS; sx += 1u) {
-            let x = i32((sx * params.width) / SAMPLES_PER_AXIS
-                + params.width / (SAMPLES_PER_AXIS * 2u));
-            let y = i32((sy * params.height) / SAMPLES_PER_AXIS
-                + params.height / (SAMPLES_PER_AXIS * 2u));
-            let coord = vec2<i32>(min(x, max_x), min(y, max_y));
-            let c = textureLoad(hdr_in, coord, 0).rgb;
-            log_sum += log(max(luminance(c), 0.0008));
-            count += 1u;
+fn lum_to_bin(lum: f32) -> u32 {
+    if (lum <= 1e-4) {
+        return 0u;
+    }
+    let log_lum = clamp((log2(lum) - MIN_LOG_LUM) / LOG_LUM_RANGE, 0.0, 1.0);
+    return min(u32(log_lum * 62.0) + 1u, HISTOGRAM_BINS - 1u);
+}
+
+fn bin_to_log_lum(bin: u32) -> f32 {
+    if (bin == 0u) {
+        return MIN_LOG_LUM;
+    }
+    return MIN_LOG_LUM + ((f32(bin) - 0.5) / 63.0) * LOG_LUM_RANGE;
+}
+
+var<workgroup> local_hist: array<atomic<u32>, 64>;
+
+@compute @workgroup_size(16, 16, 1)
+fn histogram_main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) local_idx: u32,
+) {
+    if (local_idx < HISTOGRAM_BINS) {
+        atomicStore(&local_hist[local_idx], 0u);
+    }
+    workgroupBarrier();
+
+    if (gid.x < params.width && gid.y < params.height) {
+        let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+        let lum = luminance(textureLoad(hdr_in, coord, 0).rgb);
+        let bin = lum_to_bin(lum);
+        atomicAdd(&local_hist[bin], 1u);
+    }
+    workgroupBarrier();
+
+    if (local_idx < HISTOGRAM_BINS) {
+        let count = atomicLoad(&local_hist[local_idx]);
+        if (count > 0u) {
+            atomicAdd(&histogram[local_idx], count);
         }
     }
-    let avg_log = log_sum / f32(max(count, 1u));
-    let avg_luminance = max(exp(avg_log), 0.0008);
+}
 
-    let target_exposure = clamp(TARGET_GREY / avg_luminance, MIN_EXPOSURE, MAX_EXPOSURE);
-    let prev = state.value;
-    let rate = select(ADAPT_BRIGHTEN_RATE, ADAPT_DARKEN_RATE, target_exposure < prev);
-    let updated = clamp(prev + (target_exposure - prev) * rate, MIN_EXPOSURE, MAX_EXPOSURE);
-    state.value = updated;
+var<workgroup> wg_weighted_log: array<f32, 64>;
+var<workgroup> wg_bin_counts: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(local_invocation_index) bin: u32) {
+    let count = f32(atomicLoad(&histogram[bin]));
+    let log_val = bin_to_log_lum(bin);
+    // Exclude pure-black bin 0 from the weighted sum unless the whole frame is pitch black.
+    let weight = select(count, 0.0, bin == 0u);
+    wg_weighted_log[bin] = weight * log_val;
+    wg_bin_counts[bin] = weight;
+    workgroupBarrier();
+
+    // Parallel 64 -> 1 tree reduction.
+    var stride = 32u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (bin < stride) {
+            wg_weighted_log[bin] += wg_weighted_log[bin + stride];
+            wg_bin_counts[bin] += wg_bin_counts[bin + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+
+    if (bin == 0u) {
+        let non_black_pixels = wg_bin_counts[0];
+        let target_log_lum = select(
+            MIN_LOG_LUM,
+            clamp(wg_weighted_log[0] / max(non_black_pixels, 1.0), MIN_LOG_LUM, MAX_LOG_LUM),
+            non_black_pixels > 0.5,
+        );
+
+        let dt = clamp(params.delta_time_s, 1e-4, 2.0);
+        let prev_log_lum = state.adapted_log_lum;
+        // Brightening (target > prev): fast 1 s pupil contraction.
+        // Darkening (target < prev): slow 5 s pupil dilation + rhodopsin resynthesis.
+        let tau = select(TAU_DARK_S, TAU_BRIGHT_S, target_log_lum > prev_log_lum);
+        let alpha = 1.0 - exp(-dt / tau);
+        let adapted_log_lum = clamp(
+            mix(prev_log_lum, target_log_lum, alpha),
+            MIN_LOG_LUM,
+            MAX_LOG_LUM,
+        );
+        let avg_lum = max(exp2(adapted_log_lum), 0.0005);
+        let exposure = clamp(TARGET_GREY / avg_lum, MIN_EXPOSURE, MAX_EXPOSURE);
+
+        state.value = exposure;
+        state.adapted_log_lum = adapted_log_lum;
+        state.avg_luminance = avg_lum;
+    }
 }

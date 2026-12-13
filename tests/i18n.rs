@@ -1,3 +1,5 @@
+//! Integration tests for localization bundles, fallback resolution, and local timestamps.
+
 use cosmos::i18n::{Language, Localizer, format_local_timestamp, format_timestamp_with_offset};
 use cosmos::settings::AppSettings;
 use tempfile::tempdir;

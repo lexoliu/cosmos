@@ -1,3 +1,5 @@
+//! Integration tests for gameplay interaction, HUD view models, and survival feedback.
+
 use cosmos::actors::{BodyPartState, PlayerBodyParts};
 use cosmos::camera::CameraState;
 use cosmos::game_mode::GameMode;
@@ -125,7 +127,7 @@ fn hud_view_model_respects_gameplay_settings() {
                 && slot.label == "Stone Pickaxe"
                 && slot.durability_percent == Some(100))
     );
-    assert!(visible.warning_overlay.entries.is_empty());
+    assert_eq!(visible.warning_overlay.entries, Vec::new());
 
     session.set_build_brush(BuildBrush::cylinder(2, 3));
     session.set_build_symmetry(Some(MirrorPlane::X(session.player_position().x)));
@@ -305,7 +307,7 @@ fn machine_panel_view_model_reports_live_machine_state() {
     let machine = session
         .machine_panel_snapshot()
         .expect("machine panel snapshot");
-    assert!(!machine.recipes.is_empty());
+    assert_ne!(machine.recipes, Vec::new());
     assert_eq!(machine.progress_percent, 0);
 
     let panel =

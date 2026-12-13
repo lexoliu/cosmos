@@ -33,24 +33,7 @@ import sys
 import tomllib
 from typing import Iterable
 
-DEFECT_CLIPPY_ARGS: tuple[str, ...] = (
-    "-A",
-    "missing_docs",
-    "-A",
-    "clippy::pedantic",
-    "-A",
-    "clippy::nursery",
-    "-A",
-    "clippy::cargo",
-    "-A",
-    "dead_code",
-    "-A",
-    "clippy::too_many_arguments",
-    "-A",
-    "clippy::large_enum_variant",
-    "-D",
-    "warnings",
-)
+STRICT_CLIPPY_ARGS: tuple[str, ...] = ("-D", "warnings")
 
 IGNORED_EXACT_PATHS: frozenset[str] = frozenset(
     {
@@ -608,20 +591,20 @@ def compute_affected_scope(
     clippy_cmds: list[list[str]] = []
     if full_workspace:
         clippy_cmds.append(
-            ["cargo", "clippy", "--workspace", "--all-targets", "--", *DEFECT_CLIPPY_ARGS]
+            ["cargo", "clippy", "--workspace", "--all-targets", "--", *STRICT_CLIPPY_ARGS]
         )
     else:
         if whole_pkgs:
             pkg_flags = [arg for p in whole_pkgs for arg in ("-p", p)]
             clippy_cmds.append(
-                ["cargo", "clippy", *pkg_flags, "--all-targets", "--", *DEFECT_CLIPPY_ARGS]
+                ["cargo", "clippy", *pkg_flags, "--all-targets", "--", *STRICT_CLIPPY_ARGS]
             )
         for pkg_name in partial_pkgs:
             sel = selections[pkg_name]
             target_flags = _build_clippy_target_flags(sel, graph.packages[pkg_name])
             if target_flags:
                 clippy_cmds.append(
-                    ["cargo", "clippy", "-p", pkg_name, *target_flags, "--", *DEFECT_CLIPPY_ARGS]
+                    ["cargo", "clippy", "-p", pkg_name, *target_flags, "--", *STRICT_CLIPPY_ARGS]
                 )
 
     # Keep PR CI strictly within 15 minutes by running affected member crates

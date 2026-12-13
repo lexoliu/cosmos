@@ -1,3 +1,5 @@
+//! Integration tests for portable `.cosmosbp` blueprints, identity codes, and BIP-39 recovery.
+
 use cosmos::blueprint::{
     BLUEPRINT_SCHEMA_VERSION, BlueprintBlockEntity, BlueprintLoadError, COSMOSBP_MAGIC,
     MAX_QR_PAYLOAD_BYTES, PortableBlueprint, TechAge, export_cosmosbp, import_cosmosbp,

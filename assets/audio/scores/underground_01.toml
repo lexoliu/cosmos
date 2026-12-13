@@ -1,0 +1,111 @@
+# Cosmos Original Soundtrack - Underground 01: "Deep Lithosphere"
+# Key: D Dorian (D E F G A B C) | 64 BPM | 8 bars (30.0 s seamless loop)
+
+id = "underground_01"
+title = "Deep Lithosphere"
+context = "underground"
+variant = 0
+bpm = 64.0
+time_signature = [4, 4]
+key = "D Dorian"
+bars = 8
+reverb_mix = 0.58
+reverb_decay = 0.90
+reverb_damping = 0.28
+delay_mix = 0.28
+delay_beats = 0.75
+delay_feedback = 0.48
+master_gain = 0.86
+
+[[tracks]]
+name = "Cavern Drone Pad"
+instrument = "analog_pad"
+channel = 0
+program = 89
+volume = 0.56
+pan = 0.0
+reverb_send = 0.78
+delay_send = 0.14
+expression = [[0.0, 0.78], [8.0, 0.94], [16.0, 0.84], [24.0, 1.00], [31.0, 0.80]]
+filter_swell = [[0.0, 0.26], [8.0, 0.44], [16.0, 0.30], [24.0, 0.52], [31.0, 0.28]]
+notes = [
+    # Bars 1-2: Dm9 dark cavernous chord
+    ["D2", 0.0, 7.8, 74], ["A2", 0.0, 7.8, 70], ["F3", 0.0, 7.8, 64], ["E4", 0.0, 7.8, 56],
+    # Bars 3-4: C6/9 hollow open fifths
+    ["C2", 8.0, 7.8, 72], ["G2", 8.0, 7.8, 68], ["E3", 8.0, 7.8, 62], ["D4", 8.0, 7.8, 56],
+    # Bars 5-6: Gm9 shadowy turn
+    ["G2", 16.0, 7.8, 74], ["D3", 16.0, 7.8, 68], ["A3", 16.0, 7.8, 64], ["F3", 16.0, 7.8, 58],
+    # Bars 7-8: Am7 -> Asus4 mysterious return
+    ["A2", 24.0, 7.8, 74], ["E3", 24.0, 7.8, 68], ["G3", 24.0, 3.8, 62], ["D4", 28.0, 3.8, 60],
+]
+
+[[tracks]]
+name = "Stalactite Bells"
+instrument = "crystalline_bell"
+channel = 1
+program = 10
+volume = 0.68
+pan = 0.32
+reverb_send = 0.80
+delay_send = 0.65
+humanize_ms = 8.0
+notes = [
+    # Echoing cavern water-drop bell motifs
+    ["A5", 1.5, 1.0, 68], ["F5", 2.5, 1.2, 62], ["E5", 5.0, 1.5, 64],
+    ["D5", 9.0, 1.2, 70], ["G5", 10.5, 1.0, 66], ["E5", 13.0, 1.6, 60],
+    ["F5", 17.5, 1.2, 72], ["D5", 19.0, 1.2, 66], ["A4", 21.5, 1.6, 62],
+    ["C5", 25.0, 1.2, 68], ["B4", 26.5, 1.2, 64], ["A4", 29.0, 1.8, 66],
+]
+
+[[tracks]]
+name = "Deep Sub Swell"
+instrument = "deep_sub_bass"
+channel = 2
+program = 39
+volume = 0.56
+pan = 0.0
+reverb_send = 0.16
+delay_send = 0.0
+expression = [[0.0, 0.85], [4.0, 1.00], [12.0, 0.88], [20.0, 1.00], [30.0, 0.85]]
+notes = [
+    ["D1", 0.0, 7.6, 86],
+    ["C2", 8.0, 3.8, 80], ["G1", 12.0, 3.8, 82],
+    ["G1", 16.0, 7.6, 84],
+    ["A1", 24.0, 7.6, 84],
+]
+
+[[tracks]]
+name = "Subterranean Piano"
+instrument = "felt_piano"
+channel = 3
+program = 0
+volume = 0.66
+pan = -0.28
+reverb_send = 0.72
+delay_send = 0.34
+humanize_ms = 9.0
+filter_swell = [[0.0, 0.42], [16.0, 0.56], [30.0, 0.44]]
+notes = [
+    # Sparse echoing low-mid piano motif
+    ["D4", 0.0, 2.5, 68], ["F4", 3.0, 2.0, 64], ["E4", 5.5, 2.0, 60],
+    ["G4", 8.5, 2.5, 68], ["E4", 11.5, 2.0, 62], ["C4", 14.0, 1.8, 58],
+    ["D4", 16.5, 2.5, 70], ["A4", 19.5, 2.0, 68], ["F4", 22.0, 1.8, 62],
+    ["E4", 24.5, 2.5, 66], ["G4", 27.5, 2.0, 62], ["E4", 30.0, 1.8, 58],
+]
+
+[[tracks]]
+name = "Cavern Resonance"
+instrument = "percussion"
+channel = 9
+program = 0
+volume = 0.46
+pan = -0.15
+reverb_send = 0.85
+delay_send = 0.25
+notes = [
+    ["taiko", 0.0, 1.0, 64],
+    ["shaker", 6.0, 0.5, 36],
+    ["taiko", 16.0, 1.0, 68],
+    ["shaker", 22.0, 0.5, 38],
+    ["taiko", 28.0, 1.0, 58],
+]

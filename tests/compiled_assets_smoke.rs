@@ -9,8 +9,9 @@ use cosmos_core::material::MaterialRegistry;
 fn proc_macro_expands_material_entries() {
     let registry =
         MaterialRegistry::from_static_entries(cosmos_asset!("materials", "assets/materials.toml"));
-    assert_eq!(registry.id_of("stone"), Some(1));
-    assert_eq!(registry.id_of("service_robot"), Some(9));
+    assert_eq!(registry.id_of("air"), Some(1));
+    assert_eq!(registry.id_of("stone"), Some(2));
+    assert_eq!(registry.id_of("service_robot"), Some(10));
 }
 
 #[test]
@@ -54,7 +55,7 @@ fn compiled_asset_bundle_covers_default_runtime_registries() {
     let furnace_material = materials
         .id_of("furnace")
         .expect("compiled materials missing furnace");
-    assert_eq!(materials.id_of("service_robot"), Some(9));
+    assert_eq!(materials.id_of("service_robot"), Some(10));
 
     assert!(items.get_by_name("service_robot_unit").is_some());
 

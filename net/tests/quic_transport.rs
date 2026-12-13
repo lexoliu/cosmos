@@ -32,13 +32,7 @@ fn make_test_chunk(coord: ChunkCoord, fill_material: u16) -> ChunkData {
     let mut chunk = ChunkData::new(coord);
     for x in 0..32_u8 {
         for z in 0..32_u8 {
-            let _ = chunk.set(
-                LocalPos::new(x, 0, z),
-                Voxel {
-                    material: fill_material,
-                    ..Voxel::VACUUM
-                },
-            );
+            let _ = chunk.set(LocalPos::new(x, 0, z), Voxel::solid(fill_material));
         }
     }
     chunk

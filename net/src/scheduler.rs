@@ -357,13 +357,9 @@ mod tests {
         let coord = ChunkCoord { x: 4, y: 0, z: 0 };
         let mut actor = ChunkActor::new(coord, ChunkData::new(coord));
         let local = LocalPos::new(0, 0, 0);
-        let _ = actor.data_mut().set(
-            local,
-            cosmos_core::voxel::Voxel {
-                material: 12,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
-        );
+        let _ = actor
+            .data_mut()
+            .set(local, cosmos_core::voxel::Voxel::solid(12));
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         actor
             .queue_message(ChunkMessage::QueryVoxel {

@@ -608,14 +608,9 @@ impl ChunkDataPacket {
     /// Currently infallible; returns `Result` for forward compatibility with validated chunk overlays.
     pub fn encode_chunk(chunk: &ChunkData) -> Result<Self, ProtocolError> {
         let ext = chunk.ext.as_deref();
-        let fluid_type = ext.map_or_else(Vec::new, |ext| {
-            // Forward-compatible with widened `[MaterialId; CHUNK_VOLUME]` fluid_type (#16).
-            let widened: Vec<u16> = ext.fluid_type.iter().copied().map(u16::from).collect();
-            rle_encode_u16(&widened)
-        });
         let record = RleChunkSnapshot {
             material: rle_encode_u16(chunk.material.as_slice()),
-            fluid_type,
+            fluid_type: ext.map_or_else(Vec::new, |ext| rle_encode_u16(&ext.fluid_type)),
             fluid_level: ext.map_or_else(Vec::new, |ext| rle_encode_u8(&ext.fluid_level)),
             temperature: ext.map_or_else(Vec::new, |ext| rle_encode_u16(&ext.temperature)),
             pressure: ext.map_or_else(Vec::new, |ext| rle_encode_u16(&ext.pressure)),
@@ -761,20 +756,16 @@ impl RleChunkSnapshot {
         {
             None
         } else {
-            let fluid_type_u16 = rle_decode_u16(&self.fluid_type, CHUNK_VOLUME)?;
-            let fluid_type_u8: Vec<u8> = fluid_type_u16
-                .into_iter()
-                .map(|id| u8::try_from(id).unwrap_or(u8::MAX))
-                .collect();
+            let fluid_type_vec = rle_decode_u16(&self.fluid_type, CHUNK_VOLUME)?;
             let fluid_level_vec = rle_decode_u8(&self.fluid_level, CHUNK_VOLUME)?;
             let temperature_vec = rle_decode_u16(&self.temperature, CHUNK_VOLUME)?;
             let pressure_vec = rle_decode_u16(&self.pressure, CHUNK_VOLUME)?;
 
-            if fluid_type_u8.len() != CHUNK_VOLUME {
+            if fluid_type_vec.len() != CHUNK_VOLUME {
                 return Err(ProtocolError::chunk_snapshot_len(
                     ChunkSnapshotField::FluidType,
                     CHUNK_VOLUME,
-                    fluid_type_u8.len(),
+                    fluid_type_vec.len(),
                 ));
             }
             if fluid_level_vec.len() != CHUNK_VOLUME {
@@ -799,7 +790,7 @@ impl RleChunkSnapshot {
                 ));
             }
 
-            // Allocate ChunkExtData directly on the heap to avoid constructing a ~192 KiB
+            // Allocate ChunkExtData directly on the heap to avoid constructing a ~224 KiB
             // temporary on async worker stacks.
             let mut uninit = Box::<ChunkExtData>::new_uninit();
             let ptr = uninit.as_mut_ptr();
@@ -808,8 +799,8 @@ impl RleChunkSnapshot {
             // elements before calling `assume_init()`.
             let boxed = unsafe {
                 std::ptr::copy_nonoverlapping(
-                    fluid_type_u8.as_ptr(),
-                    std::ptr::addr_of_mut!((*ptr).fluid_type).cast::<u8>(),
+                    fluid_type_vec.as_ptr(),
+                    std::ptr::addr_of_mut!((*ptr).fluid_type).cast::<MaterialId>(),
                     CHUNK_VOLUME,
                 );
                 std::ptr::copy_nonoverlapping(
@@ -918,24 +909,24 @@ mod tests {
         let mut chunk = ChunkData::new(coord);
         for x in 0..32_u8 {
             for z in 0..32_u8 {
-                let _ = chunk.set(
-                    LocalPos::new(x, 0, z),
-                    Voxel {
-                        material: 2,
-                        ..Voxel::VACUUM
-                    },
-                );
+                let _ = chunk.set(LocalPos::new(x, 0, z), Voxel::solid(2));
             }
         }
+        let _ = chunk.set(
+            LocalPos::new(1, 1, 1),
+            Voxel::new(0, 512, 200, 310.0, 101_325.0),
+        );
         let packet = ChunkDataPacket::encode_chunk(&chunk).expect("encode chunk");
         assert!(
-            packet.compressed_bytes.len() < 128,
+            packet.compressed_bytes.len() < 160,
             "RLE+LZ4 should compress sparse/uniform chunk dramatically, got {} bytes",
             packet.compressed_bytes.len()
         );
         let decoded = packet.decode_chunk().expect("decode chunk");
         assert_eq!(decoded.coord(), coord);
         assert_eq!(decoded.material.as_slice(), chunk.material.as_slice());
+        assert_eq!(decoded.get(LocalPos::new(1, 1, 1)).fluid_type, 512);
+        assert_eq!(decoded.get(LocalPos::new(1, 1, 1)).fluid_level, 200);
     }
 
     #[test]

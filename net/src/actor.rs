@@ -261,13 +261,7 @@ mod tests {
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let mut chunk = ChunkData::new(coord);
         let local = LocalPos::new(1, 2, 3);
-        let _ = chunk.set(
-            local,
-            Voxel {
-                material: 9,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = chunk.set(local, Voxel::solid(9));
         let mut actor = ChunkActor::new(coord, chunk);
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         actor

@@ -505,11 +505,11 @@ impl ClientRuntime {
     }
 
     /// Whether the interface, rather than the game, should receive input.
-    fn interface_owns_input(&self) -> bool {
+    const fn interface_owns_input(&self) -> bool {
         self.interface_state().owns_input()
     }
 
-    fn interface_state(&self) -> InterfaceState {
+    const fn interface_state(&self) -> InterfaceState {
         match &self.app.screen {
             AppScreen::InGame(session) => InterfaceState {
                 in_session: true,

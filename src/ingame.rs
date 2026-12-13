@@ -1657,12 +1657,12 @@ impl InGameSession {
     }
 
     /// Opens the chat input overlay.
-    pub fn open_chat(&mut self) {
+    pub const fn open_chat(&mut self) {
         self.chat.open();
     }
 
     /// Closes the chat input overlay.
-    pub fn close_chat(&mut self) {
+    pub const fn close_chat(&mut self) {
         self.chat.close();
     }
 

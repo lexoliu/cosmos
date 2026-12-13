@@ -84,7 +84,7 @@ fn build_test_ship(
 }
 
 fn add_symmetric_rcs_quads(ship: &mut ShipAssembly) {
-    let rcs_n = 800.0;
+    let rcs_n = 75_000.0;
     let isp = 260.0;
     let nose = -2;
     let tail = 2;
@@ -273,12 +273,12 @@ fn off_center_thruster_and_unbalanced_rcs_generate_exact_torque_and_consume_fuel
     // Asymmetric off-center fuel tank at x = +1, z = 1 (mass shifts CoM off centerline).
     let tank_wp = WorldPos { x: 1, y: 0, z: 1 };
     body.set_voxel_material(tank_wp, iron);
-    ship.add_fuel_tank(FuelTank::new(tank_wp, 200.0, 200.0));
+    ship.add_fuel_tank(FuelTank::new(tank_wp, 15_000.0, 15_000.0));
 
     // Off-center thruster at x = -2, z = 2 pushing -Z.
     let thrust_wp = WorldPos { x: -2, y: 0, z: 2 };
     body.set_voxel_material(thrust_wp, iron);
-    let thrust_n = 10_000.0;
+    let thrust_n = 1_500_000.0;
     let isp_s = 250.0;
     ship.add_thruster(
         ThrusterBlock::new(thrust_wp, DVec3::NEG_Z, thrust_n, isp_s, ThrusterKind::Main)
@@ -290,7 +290,7 @@ fn off_center_thruster_and_unbalanced_rcs_generate_exact_torque_and_consume_fuel
         ThrusterBlock::new(
             WorldPos { x: 0, y: 0, z: -2 },
             DVec3::X,
-            1_000.0,
+            50_000.0,
             isp_s,
             ThrusterKind::Rcs,
         )
@@ -452,7 +452,8 @@ fn sas_pid_vtol_hover_and_retrograde_braking_work_in_arbitrary_radial_frame() {
     let wood = materials.id_of("wood").expect("wood");
 
     // 1. SAS PID rotation damping in deep space using RCS thrusters.
-    let (mut body, mut ship) = build_test_ship(40, wood, &materials, 200.0, 4_000.0, true, false);
+    let (mut body, mut ship) =
+        build_test_ship(40, wood, &materials, 1_000.0, 150_000.0, true, false);
     body.angular_velocity = DVec3::new(0.5, -0.35, 0.4);
     let empty_grav = GravityField::new();
     let dt = 1.0 / 60.0;
@@ -467,7 +468,7 @@ fn sas_pid_vtol_hover_and_retrograde_braking_work_in_arbitrary_radial_frame() {
         "SAS PID should damp spin rate near zero, got {}",
         body.angular_velocity.length()
     );
-    assert!(ship.total_fuel_kg() < 200.0);
+    assert!(ship.total_fuel_kg() < 1_000.0);
 
     // 2. Relative-velocity retrograde braking (`X` / kill_relative_velocity).
     body.angular_velocity = DVec3::ZERO;
@@ -497,14 +498,14 @@ fn sas_pid_vtol_hover_and_retrograde_braking_work_in_arbitrary_radial_frame() {
     gravity.insert(GravitySource::new(1, DVec3::ZERO, planet_mass, planet_r));
 
     let (mut vtol_body, mut vtol_ship) =
-        build_test_ship(41, wood, &materials, 200.0, 1_000.0, true, false);
+        build_test_ship(41, wood, &materials, 2_000.0, 150_000.0, true, false);
     // Place VTOL thruster at CoM horizontal coordinates so thrust produces pure radial lift.
     let vtol_com = vtol_body.center_of_mass;
     vtol_ship.add_thruster({
         let mut t = ThrusterBlock::new(
             WorldPos { x: 0, y: 0, z: 1 },
             DVec3::Y,
-            3_500.0,
+            300_000.0,
             300.0,
             ThrusterKind::Vtol,
         )
@@ -608,7 +609,8 @@ fn end_to_end_launch_through_atmosphere_into_stable_closed_orbit_with_pilot_hud(
         atm_height,
     ));
 
-    let (mut body, mut ship) = build_test_ship(60, wood, &materials, 200.0, 5_500.0, true, true);
+    let (mut body, mut ship) =
+        build_test_ship(60, wood, &materials, 15_000.0, 750_000.0, true, true);
     ship.drag_coefficient = 0.02;
     ship.aero_control_torque_per_q_nm_pa = 1.0;
     ship.sas_enabled = false;
@@ -800,7 +802,8 @@ fn interplanetary_soi_transfer_and_landing_on_second_planet() {
     let wood = materials.id_of("wood").expect("wood");
     let (mut gravity, star, planet1, planet2) = build_two_planet_system();
 
-    let (mut body, mut ship) = build_test_ship(70, wood, &materials, 400.0, 6_000.0, true, false);
+    let (mut body, mut ship) =
+        build_test_ship(70, wood, &materials, 15_000.0, 250_000.0, true, false);
     let ship_start_pos = planet1.center + DVec3::new(planet1.soi_radius_m * 0.90, 0.0, 0.0);
     let ship_start_vel = planet1.velocity + DVec3::new(600.0, 40.0, 0.0);
     body.set_world_center_of_mass(ship_start_pos);
@@ -884,7 +887,7 @@ fn capture_and_hover_land_on_planet(
     ship.sas_enabled = false;
     for t in &mut ship.thrusters {
         if t.kind == ThrusterKind::Main {
-            t.max_thrust_n = 25_000.0;
+            t.max_thrust_n = 1_500_000.0;
             t.specific_impulse_s = 800.0;
         }
     }
@@ -914,7 +917,7 @@ fn capture_and_hover_land_on_planet(
         let mut t = ThrusterBlock::new(
             WorldPos { x: 0, y: 0, z: 1 },
             DVec3::Y,
-            10_000.0,
+            600_000.0,
             400.0,
             ThrusterKind::Vtol,
         )
@@ -964,9 +967,9 @@ fn closed_loop_autopilot_py_circularization_matches_reference_script() {
         20_000.0,
     ));
 
-    // Heavy iron rocket (~1_950 kg dry hull + 4_000 kg fuel = 5_950 kg, TWR_0 ~ 1.23).
+    // Heavy iron rocket (~1_953 t dry hull + 2_500 t fuel = ~4_453 t, TWR_0 ~ 1.24).
     let (mut body, mut ship) =
-        build_test_ship(80, iron, &materials, 4_000.0, 72_000.0, true, false);
+        build_test_ship(80, iron, &materials, 2_500_000.0, 54_000_000.0, true, false);
     for x in -4..=4 {
         for z in -13..=13 {
             body.set_voxel_material(WorldPos { x, y: 0, z }, iron);

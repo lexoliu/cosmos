@@ -20,11 +20,14 @@ const SLOT_ROW_SPACING: f32 = 3.0;
 #[must_use]
 pub fn quickbar_cluster_width(slots: usize) -> f32 {
     let frame = compact_panel_frame();
-    let slots = slots as f32;
-    let content = slots * quickbar::SLOT_WIDTH + (slots - 1.0).max(0.0) * SLOT_SPACING;
-    content
-        + f32::from(frame.inner_margin.left + frame.inner_margin.right)
-        + frame.stroke.width * 2.0
+    let slots = f32::from(u16::try_from(slots).unwrap_or(u16::MAX));
+    let content = (slots - 1.0)
+        .max(0.0)
+        .mul_add(SLOT_SPACING, slots * quickbar::SLOT_WIDTH);
+    frame.stroke.width.mul_add(
+        2.0,
+        content + f32::from(frame.inner_margin.left + frame.inner_margin.right),
+    )
 }
 
 pub fn draw_bottom_cluster(

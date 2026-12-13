@@ -24,8 +24,13 @@ pub const NEW_WORLD_TICK: u64 = DAY_LENGTH_TICKS * 7 / 20;
 /// `y > 0` is daytime, `y < 0` night. Sunrise is at phase 0.25.
 #[must_use]
 pub fn sun_direction(world_tick: u64) -> [f32; 3] {
-    let phase = (world_tick % DAY_LENGTH_TICKS) as f32 / DAY_LENGTH_TICKS as f32;
-    let angle = phase * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    const _: () = assert!(DAY_LENGTH_TICKS <= u16::MAX as u64);
+    #[allow(clippy::cast_possible_truncation)]
+    const DAY_LENGTH_U16: u16 = DAY_LENGTH_TICKS as u16;
+    #[allow(clippy::cast_possible_truncation)]
+    let tick_in_day = (world_tick % DAY_LENGTH_TICKS) as u16;
+    let phase = f32::from(tick_in_day) / f32::from(DAY_LENGTH_U16);
+    let angle = phase.mul_add(std::f32::consts::TAU, -std::f32::consts::FRAC_PI_2);
     let (sin_a, cos_a) = angle.sin_cos();
     let (tilt_sin, tilt_cos) = AXIAL_TILT_RADIANS.sin_cos();
     // Rotate the basic (cos, sin, 0) sun position about X by the axial tilt so
@@ -33,7 +38,9 @@ pub fn sun_direction(world_tick: u64) -> [f32; 3] {
     let x = cos_a;
     let y = sin_a * tilt_cos;
     let z = sin_a * tilt_sin;
-    let length = (x * x + y * y + z * z).sqrt().max(1e-4);
+    let length = f32::mul_add(z, z, f32::mul_add(y, y, x * x))
+        .sqrt()
+        .max(1e-4);
     [x / length, y / length, z / length]
 }
 
@@ -62,7 +69,7 @@ mod tests {
     fn the_direction_is_a_unit_vector_at_every_phase() {
         for tick in (0..DAY_LENGTH_TICKS).step_by(97) {
             let [x, y, z] = sun_direction(tick);
-            let length = (x * x + y * y + z * z).sqrt();
+            let length = f32::mul_add(z, z, f32::mul_add(y, y, x * x)).sqrt();
             assert!(
                 (length - 1.0).abs() < 1e-4,
                 "tick {tick} gave length {length}"

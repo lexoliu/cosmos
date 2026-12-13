@@ -37,7 +37,7 @@ pub fn draw_achievements(
 }
 
 fn draw_entry(ui: &mut egui::Ui, entry: &AchievementTreeEntryViewModel) {
-    let indent = (entry.depth as f32) * 14.0;
+    let indent = f32::from(u16::try_from(entry.depth).unwrap_or(u16::MAX)) * 14.0;
     let kind = entry_kind(entry);
     let color = kind.color();
 
@@ -57,6 +57,7 @@ fn draw_entry(ui: &mut egui::Ui, entry: &AchievementTreeEntryViewModel) {
     if matches!(kind, EntryKind::InProgress) && entry.target > 1 {
         ui.horizontal(|ui| {
             ui.add_space(indent + 16.0);
+            #[allow(clippy::cast_precision_loss)]
             let fraction = (entry.progress as f32 / entry.target as f32).clamp(0.0, 1.0);
             ui.add(egui::ProgressBar::new(fraction).desired_width(180.0));
         });
@@ -102,7 +103,7 @@ impl EntryKind {
     }
 }
 
-fn entry_kind(entry: &AchievementTreeEntryViewModel) -> EntryKind {
+const fn entry_kind(entry: &AchievementTreeEntryViewModel) -> EntryKind {
     if entry.unlocked {
         EntryKind::Unlocked
     } else if !entry.revealed {

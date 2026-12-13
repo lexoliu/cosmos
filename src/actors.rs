@@ -7,75 +7,118 @@ use cosmos_core::direction::Direction;
 use cosmos_core::item::ItemStack;
 use cosmos_core::voxel::MaterialId;
 
+/// Unique runtime identifier for an actor.
 pub type ActorId = u64;
 
+/// Health and material state of a single anatomical body part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BodyPartState {
+    /// Current hit points remaining for this body part.
     pub health: u16,
+    /// Material identifier representing the body part's composition.
     pub material: MaterialId,
 }
 
+/// Collection of body-part states for a humanoid player actor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayerBodyParts {
+    /// Head body part.
     pub head: BodyPartState,
+    /// Torso body part.
     pub torso: BodyPartState,
+    /// Left arm body part.
     pub left_arm: BodyPartState,
+    /// Right arm body part.
     pub right_arm: BodyPartState,
+    /// Left leg body part.
     pub left_leg: BodyPartState,
+    /// Right leg body part.
     pub right_leg: BodyPartState,
 }
 
+/// Active locomotion flags and stamina for a player actor.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct MovementState {
+    /// Whether the actor is standing on solid ground.
     pub grounded: bool,
+    /// Whether the actor is swimming in liquid.
     pub swimming: bool,
+    /// Whether the actor is climbing a surface.
     pub climbing: bool,
+    /// Whether the actor is in zero-gravity flight.
     pub zero_g: bool,
+    /// Remaining sprint stamina in `[0.0, 1.0]`.
     pub sprint_stamina: f32,
 }
 
+/// Full runtime actor state for the local or remote player.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerActorState {
+    /// Current world pose.
     pub pose: ActorPose,
+    /// Movement and sensor capabilities.
     pub profile: ActorProfile,
+    /// Per-limb health and materials.
     pub body: PlayerBodyParts,
+    /// Active locomotion flags and stamina.
     pub movement: MovementState,
 }
 
+/// Runtime actor state for a stationary world machine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MachineActorState {
+    /// Current world pose.
     pub pose: ActorPose,
+    /// Movement and sensor capabilities.
     pub profile: ActorProfile,
+    /// Primary voxel material identifier.
     pub material: MaterialId,
 }
 
+/// Runtime actor state for a creature or fauna entity.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CreatureActorState {
+    /// Current world pose.
     pub pose: ActorPose,
+    /// Movement and sensor capabilities.
     pub profile: ActorProfile,
+    /// Primary voxel material identifier.
     pub material: MaterialId,
 }
 
+/// Operating mode of an autonomous robot actor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RobotMode {
+    /// Robot is stationary and awaiting orders.
     Idle,
+    /// Robot mines resources and transports them to smelters.
     MineAndSmelt,
 }
 
+/// Runtime actor state for an autonomous robot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RobotActorState {
+    /// Unique actor identifier.
     pub id: ActorId,
+    /// Current world pose.
     pub pose: ActorPose,
+    /// Movement and sensor capabilities.
     pub profile: ActorProfile,
+    /// Primary voxel material identifier.
     pub material: MaterialId,
+    /// Item stack currently carried by the robot, if any.
     pub carried: Option<ItemStack>,
+    /// Current operating mode.
     pub mode: RobotMode,
+    /// Cumulative number of voxels traversed.
     pub traveled_voxels: u64,
 }
 
 impl PlayerActorState {
+    /// Create a player actor standing at `position` with default health and full stamina.
     #[must_use]
-    pub fn new(position: WorldPos) -> Self {
+    pub const fn new(position: WorldPos) -> Self {
         Self {
             pose: ActorPose {
                 position,
@@ -121,8 +164,9 @@ impl PlayerActorState {
 }
 
 impl MachineActorState {
+    /// Create a machine actor placed at `position` with `material`.
     #[must_use]
-    pub fn new(position: WorldPos, material: MaterialId) -> Self {
+    pub const fn new(position: WorldPos, material: MaterialId) -> Self {
         Self {
             pose: ActorPose {
                 position,
@@ -136,8 +180,14 @@ impl MachineActorState {
 }
 
 impl CreatureActorState {
+    /// Create a creature actor at `position` with the given material, movement speed, and sight range.
     #[must_use]
-    pub fn new(position: WorldPos, material: MaterialId, speed: f32, sight_range: f32) -> Self {
+    pub const fn new(
+        position: WorldPos,
+        material: MaterialId,
+        speed: f32,
+        sight_range: f32,
+    ) -> Self {
         Self {
             pose: ActorPose {
                 position,
@@ -151,8 +201,9 @@ impl CreatureActorState {
 }
 
 impl RobotActorState {
+    /// Create a robot actor with `id`, starting `position`, and `material`.
     #[must_use]
-    pub fn new(id: ActorId, position: WorldPos, material: MaterialId) -> Self {
+    pub const fn new(id: ActorId, position: WorldPos, material: MaterialId) -> Self {
         Self {
             id,
             pose: ActorPose {
@@ -168,6 +219,7 @@ impl RobotActorState {
         }
     }
 
+    /// Return `true` when the robot is not carrying an item stack.
     #[must_use]
     pub const fn cargo_empty(&self) -> bool {
         self.carried.is_none()
@@ -230,6 +282,7 @@ impl WorldActor for RobotActorState {
     }
 }
 
+/// Return the default movement and sensor profile for player actors.
 #[must_use]
 pub const fn player_profile() -> ActorProfile {
     ActorProfile {
@@ -245,6 +298,7 @@ pub const fn player_profile() -> ActorProfile {
     }
 }
 
+/// Return the default movement and sensor profile for machine actors.
 #[must_use]
 pub const fn machine_profile() -> ActorProfile {
     ActorProfile {
@@ -260,8 +314,9 @@ pub const fn machine_profile() -> ActorProfile {
     }
 }
 
+/// Build a creature actor profile with the specified speed and sight range.
 #[must_use]
-pub fn creature_profile(speed: f32, sight_range: f32) -> ActorProfile {
+pub const fn creature_profile(speed: f32, sight_range: f32) -> ActorProfile {
     ActorProfile {
         movement: MovementProfile {
             speed,
@@ -275,6 +330,7 @@ pub fn creature_profile(speed: f32, sight_range: f32) -> ActorProfile {
     }
 }
 
+/// Return the default movement and sensor profile for robot actors.
 #[must_use]
 pub const fn robot_profile() -> ActorProfile {
     ActorProfile {
@@ -290,6 +346,7 @@ pub const fn robot_profile() -> ActorProfile {
     }
 }
 
+/// Attempt to step `actor` one voxel towards `target`, trying ranked candidate axes.
 #[must_use]
 pub fn step_actor_towards<A: WorldActor, W: VoxelView>(
     actor: &mut A,
@@ -297,11 +354,11 @@ pub fn step_actor_towards<A: WorldActor, W: VoxelView>(
     target: WorldPos,
 ) -> MoveOutcome {
     let origin = actor.pose().position;
-    let mut candidates = candidate_directions(origin, target);
+    let candidates = candidate_directions(origin, target);
     if candidates.is_empty() {
         return MoveOutcome::Blocked(origin);
     }
-    for direction in candidates.drain(..) {
+    for direction in candidates {
         let outcome = try_move_actor(actor, world, direction);
         if matches!(outcome, MoveOutcome::Moved(_)) {
             return outcome;
@@ -310,6 +367,7 @@ pub fn step_actor_towards<A: WorldActor, W: VoxelView>(
     MoveOutcome::Blocked(origin)
 }
 
+/// Rank non-zero cardinal directions from `origin` towards `target` by descending axis distance.
 #[must_use]
 pub fn candidate_directions(origin: WorldPos, target: WorldPos) -> Vec<Direction> {
     let dx = target.x - origin.x;
@@ -337,13 +395,11 @@ pub fn candidate_directions(origin: WorldPos, target: WorldPos) -> Vec<Direction
 }
 
 #[must_use]
-fn axis_direction(delta: i64, positive: Direction, negative: Direction) -> Option<Direction> {
-    if delta > 0 {
-        Some(positive)
-    } else if delta < 0 {
-        Some(negative)
-    } else {
-        None
+const fn axis_direction(delta: i64, positive: Direction, negative: Direction) -> Option<Direction> {
+    match delta {
+        1.. => Some(positive),
+        ..=-1 => Some(negative),
+        0 => None,
     }
 }
 

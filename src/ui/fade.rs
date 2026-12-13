@@ -18,13 +18,22 @@ pub fn fade_window_alpha(
     if elapsed >= visible_duration {
         return 0;
     }
-    let fade_start = visible_duration - fade_duration;
+    let fade_start = visible_duration
+        .checked_sub(fade_duration)
+        .expect("fade duration cannot exceed visible duration");
     if elapsed <= fade_start {
         return u8::MAX;
     }
-    ((visible_duration - elapsed).as_secs_f32() / fade_duration.as_secs_f32() * 255.0)
+    let remaining = visible_duration
+        .checked_sub(elapsed)
+        .expect("elapsed is less than visible duration");
+    let alpha = (remaining.as_secs_f32() / fade_duration.as_secs_f32() * 255.0)
         .round()
-        .clamp(0.0, 255.0) as u8
+        .clamp(0.0, 255.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        alpha as u8
+    }
 }
 
 pub fn chat_message_alpha(elapsed: Duration, chat_open: bool) -> u8 {

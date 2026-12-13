@@ -367,7 +367,7 @@ impl ChunkStreamer {
     }
 }
 
-fn within(coord: ChunkCoord, centre: ChunkCoord, horizontal: i32, vertical: i32) -> bool {
+const fn within(coord: ChunkCoord, centre: ChunkCoord, horizontal: i32, vertical: i32) -> bool {
     (coord.x - centre.x).abs() <= horizontal
         && (coord.z - centre.z).abs() <= horizontal
         && (coord.y - centre.y).abs() <= vertical

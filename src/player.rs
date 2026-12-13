@@ -96,7 +96,7 @@ pub struct PlayerBody {
 impl PlayerBody {
     /// Stand a body in the middle of `spawn`, without checking the world.
     #[must_use]
-    pub fn spawn_at(spawn: WorldPos) -> Self {
+    pub const fn spawn_at(spawn: WorldPos) -> Self {
         Self {
             voxel: spawn,
             offset: Vec3::new(0.5, 0.0, 0.5),
@@ -131,7 +131,7 @@ impl PlayerBody {
     /// position: interaction range, scent trails and achievements all work in
     /// whole voxels.
     #[must_use]
-    pub fn voxel(self) -> WorldPos {
+    pub const fn voxel(self) -> WorldPos {
         self.voxel
     }
 
@@ -160,7 +160,9 @@ impl PlayerBody {
         // integration, which is the classic way a player ends up inside terrain.
         let steps = (dt / MAX_SUBSTEP).ceil().max(1.0);
         let sub_dt = dt / steps;
-        for _ in 0..steps as u32 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let step_count = steps as u32;
+        for _ in 0..step_count {
             self.integrate(world, intent, sub_dt);
         }
     }
@@ -174,15 +176,15 @@ impl PlayerBody {
             AIR_ACCEL
         };
         let blend = (accel * dt).min(1.0);
-        self.velocity.x += (desired.x - self.velocity.x) * blend;
-        self.velocity.z += (desired.z - self.velocity.z) * blend;
+        self.velocity.x = (desired.x - self.velocity.x).mul_add(blend, self.velocity.x);
+        self.velocity.z = (desired.z - self.velocity.z).mul_add(blend, self.velocity.z);
 
         if intent.jump && self.on_ground {
             self.velocity.y = JUMP_SPEED;
             self.on_ground = false;
         }
 
-        self.velocity.y = (self.velocity.y + GRAVITY * dt).max(-MAX_FALL_SPEED);
+        self.velocity.y = GRAVITY.mul_add(dt, self.velocity.y).max(-MAX_FALL_SPEED);
 
         // Axis at a time, so a body that cannot move along one axis still
         // slides along the others instead of stopping dead against a wall.
@@ -264,14 +266,22 @@ impl PlayerBody {
     }
 }
 
+/// Convert a finite sub-voxel coordinate to its containing voxel index.
+const fn floor_to_voxel_index(value: f32) -> i64 {
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        value.floor() as i64
+    }
+}
+
 /// Re-split a position so every offset component is back in `[0, 1)`.
 fn normalise(voxel: WorldPos, offset: Vec3) -> (WorldPos, Vec3) {
     let carry = Vec3::new(offset.x.floor(), offset.y.floor(), offset.z.floor());
     (
         WorldPos {
-            x: voxel.x + carry.x as i64,
-            y: voxel.y + carry.y as i64,
-            z: voxel.z + carry.z as i64,
+            x: voxel.x + floor_to_voxel_index(carry.x),
+            y: voxel.y + floor_to_voxel_index(carry.y),
+            z: voxel.z + floor_to_voxel_index(carry.z),
         },
         offset - carry,
     )
@@ -288,9 +298,9 @@ fn intersects_solid(world: &VoxelWorld, voxel: WorldPos, offset: Vec3) -> bool {
     // `max` is exclusive: a box whose face sits exactly on a boundary must not
     // claim the voxel on the far side of it, or standing on the ground would
     // read as standing inside it.
-    for vy in min.y.floor() as i64..=(max.y - 1e-4).floor() as i64 {
-        for vz in min.z.floor() as i64..=(max.z - 1e-4).floor() as i64 {
-            for vx in min.x.floor() as i64..=(max.x - 1e-4).floor() as i64 {
+    for vy in floor_to_voxel_index(min.y)..=floor_to_voxel_index(max.y - 1e-4) {
+        for vz in floor_to_voxel_index(min.z)..=floor_to_voxel_index(max.z - 1e-4) {
+            for vx in floor_to_voxel_index(min.x)..=floor_to_voxel_index(max.x - 1e-4) {
                 let probe = WorldPos {
                     x: voxel.x + vx,
                     y: voxel.y + vy,
@@ -464,7 +474,7 @@ mod tests {
     fn a_wall_blocks_movement_without_stopping_the_other_axis() {
         let mut world = world_with_floor();
         // Wall along x = 2, spanning the body's full height.
-        for y in 0..=HEIGHT.ceil() as i64 {
+        for y in 0..=super::floor_to_voxel_index(HEIGHT.ceil()) {
             for z in -24..24 {
                 solid_at(&mut world, 2, y, z);
             }

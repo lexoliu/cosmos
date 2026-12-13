@@ -3,10 +3,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cosmos_core::identity::DisplayName;
 use cosmos_net::{
-    AUTH_CHALLENGE_BYTES, ClientEndpoint, ClientPacket, EndpointError, ProtocolError, ServerFrame,
-    ServerPacket, SessionId, SubscribeRegion,
+    AUTH_CHALLENGE_BYTES, ClientEndpoint, ClientPacket, EndpointError, FramingError,
+    MAX_PREAUTH_FRAME_BYTES, MAX_STREAM_FRAME_BYTES, ProtocolError, ServerFrame, ServerPacket,
+    SessionId, SubscribeRegion, read_quic_frame, write_quic_frame,
 };
-use quinn::{ConnectError, ConnectionError, ReadExactError, RecvStream, SendStream, WriteError};
+use quinn::{ConnectError, ConnectionError, RecvStream, SendStream};
 
 use crate::identity::LocalIdentity;
 
@@ -72,7 +73,7 @@ impl RemoteClient {
             .connect(config.server_addr, &config.server_name)?
             .await?;
         let (mut outbound, mut inbound) = connection.accept_bi().await?;
-        let challenge = read_frame(&mut inbound)
+        let challenge = read_frame(&mut inbound, MAX_PREAUTH_FRAME_BYTES)
             .await?
             .ok_or(RemoteClientError::ConnectionClosedDuringHandshake)?;
         let nonce = auth_challenge_nonce(&challenge)?;
@@ -86,6 +87,7 @@ impl RemoteClient {
         write_packet(
             &mut outbound,
             &ClientPacket::hello(config.session, config.protocol, auth),
+            MAX_PREAUTH_FRAME_BYTES,
         )
         .await?;
         Ok(Self {
@@ -113,7 +115,7 @@ impl RemoteClient {
     }
 
     pub async fn send_packet(&mut self, packet: &ClientPacket) -> Result<(), RemoteClientError> {
-        write_packet(&mut self.outbound, packet).await
+        write_packet(&mut self.outbound, packet, MAX_STREAM_FRAME_BYTES).await
     }
 
     pub async fn subscribe_region(
@@ -124,7 +126,7 @@ impl RemoteClient {
     }
 
     pub async fn recv_frame(&mut self) -> Result<Option<ServerFrame>, RemoteClientError> {
-        read_frame(&mut self.inbound).await
+        read_frame(&mut self.inbound, MAX_STREAM_FRAME_BYTES).await
     }
 
     pub fn close(&self, reason: &[u8]) {
@@ -140,10 +142,8 @@ pub enum RemoteClientError {
     Connect(#[from] ConnectError),
     #[error("QUIC connection failed: {0}")]
     Connection(#[from] ConnectionError),
-    #[error("failed to read exact bytes: {0}")]
-    ReadExact(#[from] ReadExactError),
-    #[error("failed to write frame bytes: {0}")]
-    Write(#[from] WriteError),
+    #[error("framed QUIC transport error: {0}")]
+    Framing(#[from] FramingError),
     #[error("decode protocol frame: {0}")]
     Protocol(#[from] ProtocolError),
     #[error("system clock is before unix epoch: {0}")]
@@ -167,8 +167,11 @@ fn auth_challenge_nonce(
         .ok_or(RemoteClientError::MissingAuthChallenge)
 }
 
-async fn read_frame(recv: &mut RecvStream) -> Result<Option<ServerFrame>, RemoteClientError> {
-    let Some(bytes) = read_message_bytes(recv).await? else {
+async fn read_frame(
+    recv: &mut RecvStream,
+    max_bytes: usize,
+) -> Result<Option<ServerFrame>, RemoteClientError> {
+    let Some(bytes) = read_quic_frame(recv, max_bytes).await? else {
         return Ok(None);
     };
     Ok(Some(ServerFrame::decode(&bytes)?))
@@ -177,27 +180,9 @@ async fn read_frame(recv: &mut RecvStream) -> Result<Option<ServerFrame>, Remote
 async fn write_packet(
     send: &mut SendStream,
     packet: &ClientPacket,
+    max_bytes: usize,
 ) -> Result<(), RemoteClientError> {
-    write_message_bytes(send, &packet.encode()).await
-}
-
-async fn read_message_bytes(recv: &mut RecvStream) -> Result<Option<Vec<u8>>, RemoteClientError> {
-    let mut header = [0_u8; 4];
-    match recv.read_exact(&mut header).await {
-        Ok(()) => {}
-        Err(ReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(error) => return Err(RemoteClientError::ReadExact(error)),
-    }
-    let len = usize::try_from(u32::from_le_bytes(header)).expect("frame length overflowed usize");
-    let mut bytes = vec![0_u8; len];
-    recv.read_exact(&mut bytes).await?;
-    Ok(Some(bytes))
-}
-
-async fn write_message_bytes(send: &mut SendStream, bytes: &[u8]) -> Result<(), RemoteClientError> {
-    let len = u32::try_from(bytes.len()).expect("network frame exceeded u32::MAX");
-    send.write_all(&len.to_le_bytes()).await?;
-    send.write_all(bytes).await?;
+    write_quic_frame(send, &packet.encode(), max_bytes).await?;
     Ok(())
 }
 

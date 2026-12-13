@@ -144,9 +144,13 @@ fn sample_stars(view: vec3<f32>) -> vec3<f32> {
 
 /// Integrate Bruneton/Hillaire atmosphere along `view` using the precomputed
 /// 256x64 transmittance LUT and 32x32 multi-scattering LUT.
-fn evaluate_atmosphere_sky(view: vec3<f32>, background: vec3<f32>) -> vec3<f32> {
+fn evaluate_atmosphere_sky(
+    view: vec3<f32>,
+    stars: vec3<f32>,
+    bright_celestials: vec3<f32>,
+) -> vec3<f32> {
     if (atmo.wind_and_flags.w < 0.5 || atmo.rayleigh_scattering.w <= 1e-6) {
-        return background;
+        return stars + bright_celestials;
     }
 
     let planet_center = atmo.planet_center_radius.xyz;
@@ -160,7 +164,7 @@ fn evaluate_atmosphere_sky(view: vec3<f32>, background: vec3<f32>) -> vec3<f32> 
 
     let atmo_hit = atmo_intersect_sphere(origin_p, view, vec3<f32>(0.0), top_r);
     if (atmo_hit.y <= 0.0) {
-        return background;
+        return stars + bright_celestials;
     }
 
     let t_start = max(atmo_hit.x, 0.0);
@@ -168,7 +172,7 @@ fn evaluate_atmosphere_sky(view: vec3<f32>, background: vec3<f32>) -> vec3<f32> 
     let hits_ground = ground_hit.x > 0.0;
     let t_end = select(atmo_hit.y, min(atmo_hit.y, ground_hit.x), hits_ground);
     if (t_end <= t_start) {
-        return background;
+        return stars + bright_celestials;
     }
 
     let sun = sun_dir();
@@ -212,11 +216,14 @@ fn evaluate_atmosphere_sky(view: vec3<f32>, background: vec3<f32>) -> vec3<f32> 
     }
 
     // If the view ray misses the planet surface, attenuate celestial background
-    // (stars, planets, limb-darkened sun disc) by the path transmittance.
-    // Otherwise attenuate a dark ground-albedo hemisphere bounce.
+    // (stars, planets, limb-darkened sun disc) by path transmittance, and
+    // suppress faint stars against daytime atmospheric scattering luminance so
+    // stars vanish naturally in broad daylight and emerge at twilight/night/orbit.
     var bg_contrib = vec3<f32>(0.0);
     if (!hits_ground) {
-        bg_contrib = background * transmittance;
+        let sky_lum = dot(inscatter, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let star_visibility = exp(-sky_lum * 45.0);
+        bg_contrib = (stars * star_visibility + bright_celestials) * transmittance;
     } else {
         let hit_p = origin_p + view * t_end;
         let hit_up = normalize(hit_p);
@@ -255,8 +262,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (pos_depth.w <= 0.0) {
         let stars = sample_stars(view);
         let sun_disc = evaluate_sun_disc(view, sun_dir());
-        let celestial = composite_planet_impostors(view, stars + sun_disc);
-        let color = evaluate_atmosphere_sky(view, celestial);
+        let bright_celestials = composite_planet_impostors(view, sun_disc);
+        let color = evaluate_atmosphere_sky(view, stars, bright_celestials);
         textureStore(hdr_out, coord, vec4<f32>(color, 1.0));
         return;
     }

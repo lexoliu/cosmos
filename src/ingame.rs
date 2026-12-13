@@ -239,16 +239,66 @@ enum BehaviorEval {
     Action(BehaviorNode),
 }
 
+fn resolve_clear_spawn_stand(world: &GameWorld, spawn: WorldPos) -> WorldPos {
+    let is_clear_ground = |pos: WorldPos| {
+        let voxels = world.voxels();
+        let below = voxels.get_voxel(WorldPos {
+            x: pos.x,
+            y: pos.y - 1,
+            z: pos.z,
+        });
+        let feet = voxels.get_voxel(pos);
+        let head = voxels.get_voxel(WorldPos {
+            x: pos.x,
+            y: pos.y + 1,
+            z: pos.z,
+        });
+        let sky = voxels.get_voxel(WorldPos {
+            x: pos.x,
+            y: pos.y + 2,
+            z: pos.z,
+        });
+        below.material != 0 && feet.material == 0 && head.material == 0 && sky.material == 0
+    };
+    if is_clear_ground(spawn) {
+        return spawn;
+    }
+    for radius in 1_i64..=12 {
+        for (dx, dz) in spiral_ring(radius) {
+            for dy in -4_i64..=8 {
+                let candidate = WorldPos {
+                    x: spawn.x + dx,
+                    y: spawn.y + dy,
+                    z: spawn.z + dz,
+                };
+                if is_clear_ground(candidate) {
+                    return candidate;
+                }
+            }
+        }
+    }
+    spawn
+}
+
 fn move_materialized_actor<A: WorldActor>(
     actor: &mut A,
     world: &mut GameWorld,
     pending_packets: &mut Vec<ServerPacket>,
     material: MaterialId,
     target: WorldPos,
+    player_pos: WorldPos,
 ) -> Option<WorldPos> {
     let origin = actor.pose().position;
+    let saved_pose = actor.pose();
     match step_actor_towards(actor, world, target) {
         MoveOutcome::Moved(next) => {
+            if next.x == player_pos.x
+                && next.z == player_pos.z
+                && (next.y == player_pos.y || next.y == player_pos.y + 1)
+            {
+                actor.set_pose(saved_pose);
+                return None;
+            }
             let _ = world.set_voxel_lazy(origin, cosmos_core::voxel::Voxel::VACUUM);
             let _ = world.set_voxel_lazy(next, cosmos_core::voxel::Voxel::solid(material));
             pending_packets.push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
@@ -579,7 +629,7 @@ impl InGameSession {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         world: GameWorld,
-        active_planet: PlanetDef,
+        mut active_planet: PlanetDef,
         game_mode: GameMode,
         items: ItemRegistry,
         materials: MaterialRegistry,
@@ -603,6 +653,8 @@ impl InGameSession {
         let spawn = active_planet
             .spawn_point
             .expect("in-game sessions require a planet spawn point");
+        let spawn = resolve_clear_spawn_stand(&world, spawn);
+        active_planet.spawn_point = Some(spawn);
         let crops = cosmos_compiled_assets::crops();
         let script_validator = ScriptValidator::new().expect("create local script validator");
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
@@ -1634,7 +1686,8 @@ impl InGameSession {
     pub fn apply_probe(&mut self, probe: InteractionProbeResult) {
         self.target = probe.hit.and_then(|mut target| {
             target.material = self.world.get_voxel_lazy(target.hit).material;
-            if can_see_target(&self.player, &self.world, target.hit).visible
+            if target.material != 0
+                && can_see_target(&self.player, &self.world, target.hit).visible
                 && can_interact_with(&self.player, target.hit)
             {
                 Some(target)
@@ -4412,8 +4465,13 @@ impl InGameSession {
             .spawn_point
             .expect("active planet requires spawn point")
             .y;
-        let top = spawn_y + self.active_planet.atmosphere_height + 32;
-        let bottom = (spawn_y - self.active_planet.radius - 32).max(self.active_planet.center.y);
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "terrain noise amplitude is bounded far below i64::MAX"
+        )]
+        let search_margin = self.active_planet.noise_params.amplitude.ceil() as i64 + 32;
+        let top = spawn_y + search_margin;
+        let bottom = (spawn_y - search_margin).max(self.active_planet.center.y);
         for y in (bottom..=top).rev() {
             let air = WorldPos { x, y, z };
             let ground = WorldPos { x, y: y - 1, z };
@@ -5094,28 +5152,159 @@ impl InGameSession {
         }
     }
 
+    fn occupies_player_body(&self, pos: WorldPos) -> bool {
+        let player = self.player_position();
+        pos.x == player.x && pos.z == player.z && (pos.y == player.y || pos.y == player.y + 1)
+    }
+
+    fn is_creature_step_blocked_by_entity(&self, pos: WorldPos) -> bool {
+        self.occupies_player_body(pos)
+            || self.creature_id_at(pos).is_some()
+            || self.robot_id_at(pos).is_some()
+            || self.machine_blocks.contains_key(&pos)
+            || self.processor_blocks.contains_key(&pos)
+    }
+
+    fn creature_step_allowed(&mut self, def: &CreatureDef, next: WorldPos) -> bool {
+        if self.is_creature_step_blocked_by_entity(next) {
+            return false;
+        }
+        let voxel = self.world.get_voxel_lazy(next);
+        let below = self.world.get_voxel_lazy(WorldPos {
+            x: next.x,
+            y: next.y - 1,
+            z: next.z,
+        });
+        match def.locomotion {
+            LocomotionType::Walking { .. } | LocomotionType::Climbing { .. } => {
+                voxel.material == 0 && below.material != 0
+            }
+            LocomotionType::Flying { .. } => {
+                let spawn_y = self
+                    .active_planet
+                    .spawn_point
+                    .map_or(next.y, |spawn| spawn.y);
+                let altitude = next.y - spawn_y;
+                voxel.material == 0
+                    && altitude >= def.spawn_conditions.altitude_range[0]
+                    && altitude <= def.spawn_conditions.altitude_range[1].min(32)
+            }
+            LocomotionType::Aquatic { .. } => {
+                let sea = self.active_planet.sea_material;
+                sea != 0
+                    && (voxel.material == sea
+                        || (voxel.material == 0
+                            && voxel.fluid_type == sea
+                            && voxel.fluid_level > 0))
+            }
+            LocomotionType::Burrowing { max_hardness } => {
+                (voxel.material == 0 && below.material != 0)
+                    || (voxel.material != 0
+                        && self.materials[voxel.material].hardness <= max_hardness)
+            }
+        }
+    }
+
+    fn select_creature_next_step(
+        &mut self,
+        def: &CreatureDef,
+        origin: WorldPos,
+        target: WorldPos,
+    ) -> Option<WorldPos> {
+        let mut candidates: Vec<(i64, WorldPos)> = Vec::with_capacity(12);
+        match def.locomotion {
+            LocomotionType::Walking { .. } | LocomotionType::Climbing { .. } => {
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    for dy in [0, 1, -1] {
+                        let cand = WorldPos {
+                            x: origin.x + dx,
+                            y: origin.y + dy,
+                            z: origin.z + dz,
+                        };
+                        let dist_sq = (target.x - cand.x).pow(2)
+                            + (target.y - cand.y).pow(2)
+                            + (target.z - cand.z).pow(2);
+                        candidates.push((dist_sq, cand));
+                    }
+                }
+            }
+            LocomotionType::Flying { .. }
+            | LocomotionType::Aquatic { .. }
+            | LocomotionType::Burrowing { .. } => {
+                for (dx, dy, dz) in [
+                    (1, 0, 0),
+                    (-1, 0, 0),
+                    (0, 0, 1),
+                    (0, 0, -1),
+                    (0, 1, 0),
+                    (0, -1, 0),
+                ] {
+                    let cand = WorldPos {
+                        x: origin.x + dx,
+                        y: origin.y + dy,
+                        z: origin.z + dz,
+                    };
+                    let dist_sq = (target.x - cand.x).pow(2)
+                        + (target.y - cand.y).pow(2)
+                        + (target.z - cand.z).pow(2);
+                    candidates.push((dist_sq, cand));
+                }
+            }
+        }
+        let origin_dist_sq = (target.x - origin.x).pow(2)
+            + (target.y - origin.y).pow(2)
+            + (target.z - origin.z).pow(2);
+        candidates.sort_by_key(|(dist_sq, pos)| (*dist_sq, pos.x, pos.y, pos.z));
+        for (dist_sq, cand) in candidates {
+            if dist_sq >= origin_dist_sq {
+                continue;
+            }
+            if self.creature_step_allowed(def, cand) {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
     fn move_creature_actor(&mut self, id: ActorId, target: WorldPos) -> bool {
         let Some(mut creature) = self.creatures.remove(&id) else {
             return false;
         };
+        let def = self.find_creature_def(&creature.species_name);
+        let origin = creature.actor.pose().position;
         let material = creature.actor.material;
-        let moved = if let Some(next) = move_materialized_actor(
-            &mut creature.actor,
-            &mut self.world,
-            &mut self.pending_packets,
-            material,
-            target,
-        ) {
-            creature.needs.fatigue = (creature.needs.fatigue + 0.04).clamp(0.0, 1.0);
-            creature.actor.pose.facing = if next.x > creature.home.x {
+        let moved = if let Some(next) = self.select_creature_next_step(&def, origin, target) {
+            let _ = self
+                .world
+                .set_voxel_lazy(origin, cosmos_core::voxel::Voxel::VACUUM);
+            let _ = self
+                .world
+                .set_voxel_lazy(next, cosmos_core::voxel::Voxel::solid(material));
+            self.pending_packets
+                .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                    pos: origin,
+                    material: 0,
+                }));
+            self.pending_packets
+                .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                    pos: next,
+                    material,
+                }));
+            let facing = if next.x > origin.x {
                 Direction::PosX
-            } else if next.x < creature.home.x {
+            } else if next.x < origin.x {
                 Direction::NegX
-            } else if next.z > creature.home.z {
+            } else if next.z > origin.z {
                 Direction::PosZ
             } else {
                 Direction::NegZ
             };
+            creature.actor.set_pose(ActorPose {
+                position: next,
+                facing,
+                ..creature.actor.pose()
+            });
+            creature.needs.fatigue = (creature.needs.fatigue + 0.04).clamp(0.0, 1.0);
             self.queue_creature_update(id, &creature);
             true
         } else {
@@ -5164,12 +5353,14 @@ impl InGameSession {
         };
         let material = robot.material;
         let origin = robot.pose().position;
+        let player_pos = self.player_position();
         let moved = if let Some(next) = move_materialized_actor(
             &mut robot,
             &mut self.world,
             &mut self.pending_packets,
             material,
             target,
+            player_pos,
         ) {
             self.placed_voxels.remove(&origin);
             self.placed_voxels.insert(next);
@@ -5947,6 +6138,10 @@ mod tests {
             achievements(),
         );
         let origin = session.player_position();
+        let _ = session.world_mut().set_voxel_lazy(
+            offset(origin, 0, 1, 0),
+            cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
+        );
         let _ = session
             .world_mut()
             .set_voxel_lazy(offset(origin, 0, 2, 0), cosmos_core::voxel::Voxel::VACUUM);
@@ -5989,6 +6184,10 @@ mod tests {
         );
         session.set_build_brush(BuildBrush::line(3));
         let origin = session.player_position();
+        let _ = session.world_mut().set_voxel_lazy(
+            offset(origin, 0, 1, 0),
+            cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
+        );
         session.apply_probe(InteractionProbeResult {
             hit: Some(InteractionTarget {
                 hit: offset(origin, 0, 1, 0),
@@ -6127,6 +6326,10 @@ mod tests {
             achievements(),
         );
         let origin = session.player_position();
+        let _ = session.world_mut().set_voxel_lazy(
+            offset(origin, 0, 1, 0),
+            cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
+        );
         session.set_active_blueprint(Blueprint::new(
             [2, 1, 1],
             vec![
@@ -6553,10 +6756,14 @@ mod tests {
         let machine_pos = offset(origin, 0, 2, 0);
         let robot_pos = offset(origin, 1, 2, 0);
         let ore_pos = offset(origin, 4, 2, 0);
+        for pos in [offset(origin, 0, 1, 0), offset(origin, 1, 1, 0)] {
+            let _ = session.world_mut().set_voxel_lazy(
+                pos,
+                cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
+            );
+        }
         for pos in [
-            offset(origin, 0, 1, 0),
             machine_pos,
-            offset(origin, 1, 1, 0),
             robot_pos,
             offset(origin, 2, 2, 0),
             offset(origin, 3, 2, 0),
@@ -6644,37 +6851,32 @@ mod tests {
                     .is_none()
             );
         }
-        let furnace_slot = session
-            .inventory
-            .slots()
-            .iter()
-            .position(|slot| slot.stack.map(|stack| stack.item) == Some(furnace_item))
-            .expect("furnace slot");
-        let ore_slot = session
-            .inventory
-            .slots()
-            .iter()
-            .position(|slot| slot.stack.map(|stack| stack.item) == Some(ore_item))
-            .expect("ore slot");
-        let fuel_slot = session
-            .inventory
-            .slots()
-            .iter()
-            .position(|slot| slot.stack.map(|stack| stack.item) == Some(fuel_item))
-            .expect("fuel slot");
-        session.quickbar[5] = furnace_slot;
-        session.quickbar[6] = ore_slot;
-        session.quickbar[7] = fuel_slot;
+        let slot_of = |item| {
+            session
+                .inventory
+                .slots()
+                .iter()
+                .position(|slot| slot.stack.map(|stack| stack.item) == Some(item))
+                .expect("inserted item slot")
+        };
+        session.quickbar[5] = slot_of(furnace_item);
+        session.quickbar[6] = slot_of(ore_item);
+        session.quickbar[7] = slot_of(fuel_item);
         session.quickbar[8] = 8;
         let origin = session.player_position();
-        let support_pos = offset(origin, 0, 1, 0);
-        let furnace_pos = offset(origin, 0, 2, 0);
-        let extraction_pos = offset(origin, 0, 3, 0);
-        for pos in [support_pos, furnace_pos, extraction_pos] {
-            let _ = session
-                .world_mut()
-                .set_voxel_lazy(pos, cosmos_core::voxel::Voxel::VACUUM);
-        }
+        let support_pos = offset(origin, 1, 0, 0);
+        let furnace_pos = offset(origin, 1, 1, 0);
+        let extraction_pos = offset(origin, 1, 2, 0);
+        let solid_support = cosmos_core::voxel::Voxel::solid(active_planet.surface_material);
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(support_pos, solid_support);
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(furnace_pos, cosmos_core::voxel::Voxel::VACUUM);
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(extraction_pos, cosmos_core::voxel::Voxel::VACUUM);
 
         session.select_slot(5);
         session.apply_probe(InteractionProbeResult {
@@ -6757,8 +6959,12 @@ mod tests {
         session.quickbar[5] = processor_slot;
         session.quickbar[6] = chip_slot;
         let origin = session.player_position();
-        let processor_pos = offset(origin, 0, 2, 0);
-        let support_pos = offset(origin, 0, 1, 0);
+        let processor_pos = offset(origin, 1, 1, 0);
+        let support_pos = offset(origin, 1, 0, 0);
+        let _ = session.world_mut().set_voxel_lazy(
+            support_pos,
+            cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
+        );
         let _ = session
             .world_mut()
             .set_voxel_lazy(processor_pos, cosmos_core::voxel::Voxel::VACUUM);
@@ -6778,7 +6984,7 @@ mod tests {
         session.apply_probe(InteractionProbeResult {
             hit: Some(InteractionTarget {
                 hit: processor_pos,
-                place: offset(origin, 0, 3, 0),
+                place: offset(origin, 1, 2, 0),
                 face: Direction::PosY,
                 material: session.processor_material(),
             }),
@@ -9115,5 +9321,87 @@ mod tests {
                 ServerPacket::ScriptOutput { pos, text } if *pos == processor_pos && text == "ore"
             )
         }));
+    }
+
+    #[test]
+    fn apply_probe_rejects_vacuum_voxel_target() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let origin = session.player_position();
+        let hit = offset(origin, 0, 1, -1);
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(hit, cosmos_core::voxel::Voxel::VACUUM);
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit,
+                place: offset(hit, 0, 0, 1),
+                face: Direction::PosZ,
+                material: 32,
+            }),
+        });
+        assert!(
+            session.target().is_none(),
+            "stale probe hitting a now-vacuum voxel must clear target instead of showing Vacuum"
+        );
+    }
+
+    #[test]
+    fn chasing_creatures_never_lift_player_into_space_or_fly_when_walking() {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
+        let mut session = InGameSession::new(
+            world,
+            active_planet,
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let start_pos = session.player_position();
+        let mut body =
+            crate::player::PlayerBody::spawn_on_surface(session.world().voxels(), start_pos);
+        let settled_y = body.voxel().y;
+
+        for _ in 0..80 {
+            let _ = session.tick_world();
+            body.step(
+                session.world().voxels(),
+                crate::player::MoveIntent::default(),
+                0.05,
+            );
+            session.set_player_voxel(body.voxel());
+            let player_pos = session.player_position();
+            for creature in session.creatures.values() {
+                let cpos = creature.actor.pose.position;
+                assert!(
+                    !(cpos.x == player_pos.x
+                        && cpos.z == player_pos.z
+                        && (cpos.y == player_pos.y || cpos.y == player_pos.y + 1)),
+                    "creature {cpos:?} overlapped player body {player_pos:?}"
+                );
+            }
+            assert!(
+                (player_pos.y - settled_y).abs() <= 4,
+                "player drifted vertically from y={settled_y} to y={}",
+                player_pos.y
+            );
+        }
     }
 }

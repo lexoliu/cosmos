@@ -1179,7 +1179,7 @@ impl TargetViewModel {
         session: &InGameSession,
         localizer: &Localizer,
     ) -> Self {
-        let Some(target) = target else {
+        let Some(target) = target.filter(|target| target.material != 0) else {
             return Self {
                 title: localizer.get("hud.target").to_owned(),
                 subtitle: None,
@@ -1313,10 +1313,16 @@ fn find_looked_at_planet(
     camera: CameraState,
     localizer: &Localizer,
 ) -> Option<String> {
+    if session.target().is_some() {
+        return None;
+    }
     let active_name = &session.active_planet().name;
     let (sy, cy) = camera.yaw_radians.sin_cos();
     let (sp, cp) = camera.pitch_radians.sin_cos();
     let look_dir = glam::Vec3::new(sy * cp, sp, -cy * cp).normalize();
+    if look_dir.y < -0.05 {
+        return None;
+    }
     let player = glam::Vec3::new(
         i64_to_f32(camera.position.x),
         i64_to_f32(camera.position.y),

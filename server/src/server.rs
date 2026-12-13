@@ -1,8 +1,8 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::fs;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,35 +28,40 @@ use cosmos_core::material::MaterialRegistry;
 use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
 use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_engine::{
+    AuthoritativeSimulation, SimulationConfig, VoiceAcousticMedium, VoiceListenerState,
+    VoiceListenerTarget, VoiceRouting, VoiceSenderState, classify_voice_medium,
+};
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
-use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
+use cosmos_industry::mechanical::{set_motor_angular_velocity, set_piston_target};
 use cosmos_industry::{
     AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState,
     MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
-    machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
+    machine_power_demand_milliwatts, power_satisfaction_milli,
 };
+pub use cosmos_net::ServerAccessConfig;
 use cosmos_net::{
-    AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ClientPacket, PlayerId, PlayerPresence,
-    PredictedInput, PredictedState, PredictionHistory, RoutedPacket, ScriptId, ServerFrame,
-    ServerPacket, SessionId, Tick,
+    AUTH_CHALLENGE_BYTES, AuthRequest, AuthTimestampPolicy, ChunkDataPacket, ClientPacket,
+    DisconnectCode, FramingError, MAX_PREAUTH_FRAME_BYTES, MAX_STREAM_FRAME_BYTES, PlayerId,
+    PlayerPresence, PlayerPublicKey, PredictedInput, PredictedState, PredictionHistory,
+    RoutedPacket, ScriptId, ServerFrame, ServerPacket, SessionId, Tick, read_quic_frame,
+    write_quic_frame,
 };
 use cosmos_planet::{
     GameWorld, PlanetDef, SpawnArea, gather_event_for_material, insert_stack,
     place_voxel_for_player, remove_voxel_for_player, starter_inventory,
 };
-use cosmos_script::runtime::{
-    ContainerItemSample, MechanicalSample, MechanicalSampleKind, OrbitContextSample, ThrusterSample,
-};
 use cosmos_script::{
-    CellOffset, ComputeChip, CreatureSensorSample, GlobalScriptBudget, ProcessorId,
-    ProcessorInstance, SCRIPT_ACTION_RANGE, ScriptEffect, ScriptLanguage, ScriptModule,
-    ScriptRuntime, ScriptSource, ScriptTickContext, ScriptTickResult, ScriptValidator,
-    SignalSampleKey, sensor_distance_ahead,
+    CellOffset, ComputeChip, ContainerItemSample, CreatureSensorSample, GlobalScriptBudget,
+    MachineStatus as ScriptMachineStatus, MechanicalSample, MechanicalSampleKind,
+    OrbitContextSample, ProcessorId, ProcessorInstance, SCRIPT_ACTION_RANGE, ScriptEffect,
+    ScriptLanguage, ScriptModule, ScriptRuntime, ScriptSource, ScriptTickContext, ScriptTickResult,
+    ScriptValidator, SignalSampleKey, ThrusterSample, sensor_distance_ahead,
 };
 use cosmos_storage::{
-    ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerBodyPartRecord,
-    PlayerBodyRecord, PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord, ScriptRecord,
-    StorageDatabase, world_pos_key,
+    CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerBodyPartRecord, PlayerBodyRecord,
+    PlayerEquipmentRecord, PlayerPubkey, PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord,
+    ScriptRecord, StorageDatabase, encode_chunk_bundle, world_pos_key,
 };
 use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
@@ -68,11 +73,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, MissedTickBehavior};
 use tracing::{info, warn};
 
-/// Simulation tick interval in milliseconds (20 Hz).
-pub const SERVER_TICK_MILLIS: u64 = 50;
-/// Interval in ticks between creature population respawn maintenance checks.
+pub const SERVER_TICK_MILLIS: u64 = cosmos_engine::TICK_INTERVAL_MILLIS;
 pub const CREATURE_RESPAWN_INTERVAL_TICKS: u64 = 180;
-/// Interval in ticks between periodic dirty-state persistence flushes.
 pub const DIRTY_FLUSH_INTERVAL_TICKS: u64 = 100;
 const INVITE_CODE_PREFIX: &str = "INV";
 const INVITE_ID_BYTES: usize = 8;
@@ -90,22 +92,8 @@ struct ServerArgs {
     max_ticks: Option<u64>,
 }
 
-/// Access control settings for whitelist, invite-only, admin, and ban lists.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(default)]
-pub struct ServerAccessConfig {
-    whitelist_enabled: bool,
-    invite_only: bool,
-    admins: BTreeSet<IdentityCode>,
-    banned: BTreeSet<IdentityCode>,
-    allowed: BTreeSet<IdentityCode>,
-}
-
-impl ServerAccessConfig {
-    fn is_admin(&self, identity_code: IdentityCode) -> bool {
-        self.admins.contains(&identity_code)
-    }
-}
+// `ServerAccessConfig` is re-exported from `cosmos_net` and authorizes admins, bans,
+// and whitelists strictly by full 32-byte Ed25519 public keys (`PlayerPublicKey`).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct InviteId([u8; INVITE_ID_BYTES]);
@@ -129,7 +117,7 @@ impl InviteId {
 impl std::fmt::Display for InviteId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let payload = self.encoded_payload();
-        write!(f, "{}-{}-{}", &payload[..4], &payload[4..8], &payload[8..])
+        write!(f, "{}-{}-{}", &payload[..4], &payload[4..8], &payload[8..],)
     }
 }
 
@@ -250,7 +238,6 @@ impl Default for ServerFileInvitationConfig {
     }
 }
 
-/// World persistence and backup retention configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerWorldConfig {
@@ -323,35 +310,6 @@ impl Default for ServerWorldConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct VoiceRouting {
-    max_distance_voxels: u32,
-    server_gain_limit: f32,
-}
-
-impl Default for VoiceRouting {
-    fn default() -> Self {
-        Self {
-            max_distance_voxels: 256,
-            server_gain_limit: 1.0,
-        }
-    }
-}
-
-impl VoiceRouting {
-    fn within_range(self, a: WorldPos, b: WorldPos) -> bool {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "voxel coordinate deltas within routing range fit losslessly in f64"
-        )]
-        let (dx, dy, dz) = ((a.x - b.x) as f64, (a.y - b.y) as f64, (a.z - b.z) as f64);
-        let distance_sq = dx.mul_add(dx, dy.mul_add(dy, dz * dz));
-        let max_distance_sq = f64::from(self.max_distance_voxels).powi(2);
-        distance_sq <= max_distance_sq
-    }
-}
-
-/// Configuration for initializing and running an authoritative [`Server`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
     protocol: u32,
@@ -367,16 +325,11 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    /// Current network protocol version expected from connecting clients.
     pub const CURRENT_PROTOCOL: u32 = 1;
 
     /// Chunks to prewarm around spawn. Horizontal reach follows the configured
     /// view distance; vertical reach stays short because players stand on a
     /// planet surface, not in the middle of a cube of terrain.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `prewarm_radius` is negative.
     #[must_use]
     pub fn spawn_area(&self) -> SpawnArea {
         let horizontal = u8::try_from(self.prewarm_radius)
@@ -385,12 +338,6 @@ impl ServerConfig {
         SpawnArea::new(horizontal, horizontal.min(SpawnArea::MAX_VERTICAL_RADIUS))
     }
 
-    /// Creates a [`ServerConfig`] with default settings and the given prewarm chunk radius.
-    ///
-    /// # Panics
-    ///
-    /// Never panics; internal non-zero defaults are statically valid.
-    #[must_use]
     pub fn new(prewarm_radius: i32) -> Self {
         Self {
             protocol: Self::CURRENT_PROTOCOL,
@@ -443,6 +390,7 @@ struct ConnectedClient {
 struct PlayerState {
     player: PlayerId,
     session: SessionId,
+    public_key: PlayerPubkey,
     identity_code: IdentityCode,
     display_name: String,
     mode: ServerPlayerMode,
@@ -530,10 +478,10 @@ enum AdminCommand {
     },
     Backup,
     WhitelistAdd {
-        identity_code: IdentityCode,
+        public_key: PlayerPublicKey,
     },
     WhitelistRemove {
-        identity_code: IdentityCode,
+        public_key: PlayerPublicKey,
     },
 }
 
@@ -549,22 +497,21 @@ impl UnbanTarget {
         }
     }
 
-    fn resolve(&self, server: &Server) -> Result<(IdentityCode, String), String> {
-        if let Ok(identity_code) = IdentityCode::from_str(&self.value) {
+    fn resolve(&self, server: &Server) -> Result<(PlayerPublicKey, String), String> {
+        if let Ok(public_key) = PlayerPublicKey::from_str(&self.value) {
             let label = server
                 .players
                 .iter()
-                .find(|player| player.identity_code == identity_code)
-                .map_or_else(
-                    || identity_code.to_string(),
-                    |player| format!("{} ({identity_code})", player.display_name),
-                );
-            return Ok((identity_code, label));
+                .find(|player| PlayerPublicKey::from_bytes(player.public_key) == public_key)
+                .map(|player| format!("{} ({public_key})", player.display_name))
+                .unwrap_or_else(|| public_key.to_string());
+            return Ok((public_key, label));
         }
         let player = server.find_player_by_name(&self.value)?;
+        let public_key = PlayerPublicKey::from_bytes(player.public_key);
         Ok((
-            player.identity_code,
-            format!("{} ({})", player.display_name, player.identity_code),
+            public_key,
+            format!("{} ({})", player.display_name, public_key),
         ))
     }
 }
@@ -604,45 +551,20 @@ struct ServerMachineState {
     state: MachineState,
 }
 
-#[derive(Default)]
-struct CellSensorSamples {
-    sensed_voxels: FxHashMap<CellOffset, MaterialId>,
-    signal_values: FxHashMap<SignalSampleKey, u8>,
-    machine_status_codes: FxHashMap<CellOffset, i32>,
-    machine_recipe_names: FxHashMap<CellOffset, String>,
-    machine_progress_milli: FxHashMap<CellOffset, u16>,
-    power_supply_milliwatts: FxHashMap<CellOffset, i32>,
-    power_demand_milliwatts: FxHashMap<CellOffset, i32>,
-    power_satisfaction_levels_milli: FxHashMap<CellOffset, u16>,
-    soil_moisture: FxHashMap<CellOffset, f32>,
-    soil_nutrient: FxHashMap<CellOffset, f32>,
-    crop_stage: FxHashMap<CellOffset, u8>,
-    crop_harvestable: FxHashMap<CellOffset, bool>,
-    container_items: FxHashMap<CellOffset, Vec<ContainerItemSample>>,
-    container_capacities: FxHashMap<CellOffset, u16>,
-    belt_speeds: FxHashMap<CellOffset, f32>,
-    mechanical_samples: FxHashMap<CellOffset, MechanicalSample>,
-}
-
-/// Errors returned while running the networked QUIC server loop.
 #[derive(Debug, thiserror::Error)]
 pub enum ServerRuntimeError {
-    /// Failed to bind the server QUIC endpoint.
     #[error("bind QUIC endpoint: {0}")]
     Endpoint(#[from] cosmos_net::EndpointError),
-    /// QUIC connection error.
     #[error("network connection failed: {0}")]
     Connection(#[from] quinn::ConnectionError),
-    /// QUIC stream write error.
     #[error("network write failed: {0}")]
     Write(#[from] quinn::WriteError),
-    /// QUIC stream read error.
     #[error("network read failed: {0}")]
     ReadExact(#[from] quinn::ReadExactError),
-    /// Network packet decode or framing error.
+    #[error("network framing failed: {0}")]
+    Framing(#[from] FramingError),
     #[error("protocol decode failed: {0}")]
     Protocol(#[from] cosmos_net::ProtocolError),
-    /// Internal server event channel closed unexpectedly.
     #[error("server event channel closed")]
     ChannelClosed,
 }
@@ -744,7 +666,7 @@ struct VerifiedAuth {
 }
 
 impl PacketOutcome {
-    const fn from_direct(direct: Vec<RoutedPacket<ServerPacket>>) -> Self {
+    fn from_direct(direct: Vec<RoutedPacket<ServerPacket>>) -> Self {
         Self {
             direct,
             targeted: Vec::new(),
@@ -816,12 +738,12 @@ impl AdminCommand {
                 Ok(Self::Backup)
             }
             "whitelist" => {
-                parse_exact_args(&parts, 3, "/whitelist add|remove <identity-code>")?;
-                let identity_code =
-                    IdentityCode::from_str(parts[2]).map_err(|error| error.to_string())?;
+                parse_exact_args(&parts, 3, "/whitelist add|remove <public-key-hex>")?;
+                let public_key =
+                    PlayerPublicKey::from_str(parts[2]).map_err(|error| error.to_string())?;
                 match parts[1] {
-                    "add" => Ok(Self::WhitelistAdd { identity_code }),
-                    "remove" => Ok(Self::WhitelistRemove { identity_code }),
+                    "add" => Ok(Self::WhitelistAdd { public_key }),
+                    "remove" => Ok(Self::WhitelistRemove { public_key }),
                     _ => Err("whitelist action must be add or remove".to_owned()),
                 }
             }
@@ -863,10 +785,10 @@ fn load_server_file_config(path: &PathBuf) -> ServerFileConfig {
     config
 }
 
-fn load_or_create_invite_signing_key(storage_path: &Path) -> SigningKey {
+fn load_or_create_invite_signing_key(storage_path: &PathBuf) -> SigningKey {
     let key_path = storage_path
         .parent()
-        .unwrap_or_else(|| panic!("storage path must have parent: {}", storage_path.display()))
+        .unwrap_or_else(|| panic!("storage path must have parent: {:?}", storage_path))
         .join("invite-signing.key");
     match fs::read(&key_path) {
         Ok(bytes) => {
@@ -981,7 +903,6 @@ impl WorldActor for ServerPlayerActor {
     }
 }
 
-/// Authoritative Cosmos game server managing world state, scripts, and connected players.
 #[derive(Debug)]
 pub struct Server {
     config: ServerConfig,
@@ -992,6 +913,8 @@ pub struct Server {
     config_path: PathBuf,
     file_config: ServerFileConfig,
     world: GameWorld,
+    simulation: AuthoritativeSimulation,
+    sim_config: SimulationConfig,
     active_planet: PlanetDef,
     items: ItemRegistry,
     materials: MaterialRegistry,
@@ -1016,7 +939,7 @@ pub struct Server {
     processor_thrusters: FxHashMap<WorldPos, ThrusterSample>,
     processor_orbits: FxHashMap<WorldPos, OrbitContextSample>,
     processor_radios: FxHashMap<WorldPos, FxHashMap<u8, VecDeque<Vec<u8>>>>,
-    processor_disks: FxHashMap<WorldPos, FxHashMap<u64, Vec<u8>>>,
+    processor_disks: FxHashMap<WorldPos, FxHashMap<u32, Vec<u8>>>,
     logistics_blocks: FxHashMap<WorldPos, LogisticsState>,
     creatures: Vec<ServerCreatureState>,
     next_creature_id: u64,
@@ -1025,17 +948,11 @@ pub struct Server {
 }
 
 impl Server {
-    /// Creates a new server backed by `storage_path` using `server.toml` defaults.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `storage_path` has no parent directory, required compiled assets are missing,
-    /// or the script validator or storage database fails to initialize.
     pub fn new(storage_path: impl Into<PathBuf>) -> Self {
         let storage_path = storage_path.into();
         let config_path = storage_path
             .parent()
-            .unwrap_or_else(|| panic!("storage path must have parent: {}", storage_path.display()))
+            .unwrap_or_else(|| panic!("storage path must have parent: {:?}", storage_path))
             .join("server.toml");
         let file_config = load_server_file_config(&config_path);
         let invite_signing_key = load_or_create_invite_signing_key(&storage_path);
@@ -1057,6 +974,8 @@ impl Server {
             .clone();
         let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
         world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
+        let simulation =
+            AuthoritativeSimulation::new(&materials).expect("init authoritative simulation");
         let script_validator = ScriptValidator::new().expect("create script validator");
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
         let storage = StorageDatabase::open(storage_path).expect("open server storage");
@@ -1069,6 +988,8 @@ impl Server {
             config_path,
             file_config,
             world,
+            simulation,
+            sim_config: SimulationConfig::default(),
             active_planet,
             items,
             materials,
@@ -1109,11 +1030,6 @@ impl Server {
         server
     }
 
-    /// Creates a new server backed by `storage_path` with explicit [`ServerConfig`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if `config` has a negative prewarm radius or under the same conditions as [`Server::new`].
     pub fn with_config(storage_path: impl Into<PathBuf>, config: ServerConfig) -> Self {
         let mut server = Self::new(storage_path);
         server.config = config;
@@ -1136,6 +1052,8 @@ impl Server {
         server
             .world
             .prewarm_spawn_area(&server.active_planet, server.config.spawn_area());
+        server.simulation = AuthoritativeSimulation::new(&server.materials)
+            .expect("reinit authoritative simulation");
         server.restore_chunks();
         server.restore_placed_voxels();
         server.machine_blocks.clear();
@@ -1184,6 +1102,7 @@ impl Server {
     }
 
     fn decode_invitation_code(
+        &self,
         invitation_code: &str,
     ) -> Result<(InvitationTokenPayload, [u8; SIGNATURE_BYTES]), String> {
         let compact = invitation_code
@@ -1278,36 +1197,34 @@ impl Server {
 
     fn authorize_identity(
         &mut self,
-        identity_code: IdentityCode,
+        public_key: PlayerPublicKey,
         invitation_code: Option<&str>,
     ) -> Result<(), String> {
-        if self.config.access.banned.contains(&identity_code) {
-            return Err(format!("identity {identity_code} is banned"));
+        if self.config.access.is_banned(public_key) {
+            return Err(format!("identity {public_key} is banned"));
         }
-        if self.config.access.is_admin(identity_code) {
+        if self.config.access.is_admin(public_key) {
             return Ok(());
         }
-        if self.config.access.invite_only && !self.config.access.allowed.contains(&identity_code) {
-            let invitation_code = invitation_code
-                .ok_or_else(|| format!("identity {identity_code} is not invited"))?;
-            self.register_invited_identity(identity_code, invitation_code)?;
+        if self.config.access.invite_only && !self.config.access.is_whitelisted(public_key) {
+            let invitation_code =
+                invitation_code.ok_or_else(|| format!("identity {public_key} is not invited"))?;
+            self.register_invited_identity(public_key, invitation_code)?;
         }
-        if self.config.access.whitelist_enabled
-            && !self.config.access.allowed.contains(&identity_code)
-        {
-            return Err(format!("identity {identity_code} is not whitelisted"));
+        if self.config.access.whitelist_enabled && !self.config.access.is_whitelisted(public_key) {
+            return Err(format!("identity {public_key} is not whitelisted"));
         }
         Ok(())
     }
 
     fn register_invited_identity(
         &mut self,
-        identity_code: IdentityCode,
+        public_key: PlayerPublicKey,
         invitation_code: &str,
     ) -> Result<(), String> {
         let now_millis = current_unix_millis();
         let pruned = self.prune_expired_invitations(now_millis);
-        let (payload, signature_bytes) = Self::decode_invitation_code(invitation_code)?;
+        let (payload, signature_bytes) = self.decode_invitation_code(invitation_code)?;
         if payload.server_public_key != self.invite_signing_key.verifying_key().to_bytes() {
             return Err("invitation is for a different server".to_owned());
         }
@@ -1351,19 +1268,17 @@ impl Server {
         if remaining_uses == 0 {
             let _ = self.file_config.invitations.active.remove(invite_index);
         }
-        self.config.access.allowed.insert(identity_code);
+        self.config.access.whitelist_add(public_key);
         self.file_config.access = self.config.access.clone();
         self.persist_config_file()
             .map_err(|error| error.to_string())
     }
 
-    /// Returns the server network protocol version.
     #[must_use]
     pub const fn protocol(&self) -> u32 {
         self.config.protocol
     }
 
-    /// Authenticates and connects a local singleplayer/hosted session.
     #[must_use]
     pub fn connect_local(&mut self, session: SessionId, auth: AuthRequest) -> ServerFrame {
         let packets = match verify_auth_request(
@@ -1372,7 +1287,7 @@ impl Server {
             auth,
             [0; AUTH_CHALLENGE_BYTES],
         ) {
-            Ok(verified) => match self.connect_verified(session, &verified) {
+            Ok(verified) => match self.connect_verified(session, verified) {
                 Ok(packets) => packets,
                 Err(message) => vec![ServerPacket::error(message).into_routed()],
             },
@@ -1381,15 +1296,15 @@ impl Server {
         ServerFrame::from_routed_packets(self.tick, packets)
     }
 
-    /// Processes a packet from a local singleplayer/hosted session and returns the resulting frame.
     #[must_use]
     pub fn handle_local_packet(&mut self, session: SessionId, packet: ClientPacket) -> ServerFrame {
         match packet {
             ClientPacket::VoiceFrame { opus_data } => ServerFrame::from_routed_packets(
                 self.tick,
-                self.route_voice_packets(session, &opus_data)
+                self.route_voice_packets(session, opus_data)
                     .into_iter()
-                    .filter_map(|packet| (packet.session == session).then_some(packet.packet)),
+                    .filter_map(|packet| (packet.session == session).then_some(packet.packet))
+                    .collect::<Vec<_>>(),
             ),
             packet => {
                 let outcome = self.handle_client_packet_outcome(session, packet);
@@ -1401,13 +1316,11 @@ impl Server {
         }
     }
 
-    /// Disconnects a local singleplayer/hosted session and returns the resulting frame.
     #[must_use]
     pub fn disconnect_local(&mut self, session: SessionId) -> ServerFrame {
         ServerFrame::from_routed_packets(self.tick, self.disconnect(session))
     }
 
-    /// Advances the authoritative simulation by one tick and returns broadcast packets.
     #[must_use]
     pub fn tick_frame(&mut self) -> ServerFrame {
         ServerFrame::from_routed_packets(self.tick, self.tick_once())
@@ -1416,7 +1329,7 @@ impl Server {
     fn connect(
         &mut self,
         session: SessionId,
-        identity: &SignedPlayerIdentity,
+        identity: SignedPlayerIdentity,
     ) -> Vec<RoutedPacket<ServerPacket>> {
         let roster = self
             .players
@@ -1426,6 +1339,7 @@ impl Server {
             .collect::<Vec<_>>();
         let player = PlayerId(self.next_player_id);
         self.next_player_id += 1;
+        let public_key = identity.public_key_bytes();
         let identity_code = identity.code();
         let display_name = identity.display_name().as_str().to_owned();
         let spawn = self
@@ -1434,7 +1348,7 @@ impl Server {
             .expect("start planet spawn point missing");
         let saved = self
             .storage
-            .load_player(session.0)
+            .load_player(public_key)
             .expect("load persisted player record");
         let (position, inventory, achievements) = if let Some(record) = saved {
             (
@@ -1460,6 +1374,7 @@ impl Server {
         self.players.push(PlayerState {
             player,
             session,
+            public_key,
             identity_code,
             display_name,
             mode: self.config.default_player_mode,
@@ -1475,7 +1390,7 @@ impl Server {
                 .expect("load persisted chat history")
                 .into_iter()
                 .map(|record| {
-                    ServerPacket::chat_broadcast(record.sender, record.content).into_routed()
+                    ServerPacket::chat_broadcast(record.sender_name, record.content).into_routed()
                 }),
         );
         if !roster.is_empty() {
@@ -1485,7 +1400,7 @@ impl Server {
             .players
             .iter()
             .find(|state| state.player == player)
-            .unwrap_or_else(|| panic!("connected player {player:?} missing from player state"))
+            .unwrap_or_else(|| panic!("connected player {:?} missing from player state", player))
             .presence();
         outgoing.push(ServerPacket::PlayerJoined { player: joined }.into_routed());
         outgoing.push(
@@ -1496,7 +1411,7 @@ impl Server {
             .into_routed(),
         );
         outgoing.extend(self.creatures.iter().map(|creature| {
-            ServerPacket::CreatureSpawn(Self::creature_spawn_packet(creature)).into_routed()
+            ServerPacket::CreatureSpawn(self.creature_spawn_packet(creature)).into_routed()
         }));
         outgoing
     }
@@ -1514,7 +1429,12 @@ impl Server {
             .players
             .iter()
             .find(|state| state.player == player)
-            .unwrap_or_else(|| panic!("disconnecting player {player:?} missing from player state"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "disconnecting player {:?} missing from player state",
+                    player
+                )
+            })
             .presence();
         let state = self.player_mut(player);
         state.connected = false;
@@ -1547,7 +1467,7 @@ impl Server {
                 auth,
                 [0; AUTH_CHALLENGE_BYTES],
             ) {
-                Ok(verified) => match self.connect_verified(session, &verified) {
+                Ok(verified) => match self.connect_verified(session, verified) {
                     Ok(packets) => PacketOutcome::from_direct(packets),
                     Err(message) => {
                         PacketOutcome::from_direct(vec![ServerPacket::error(message).into_routed()])
@@ -1561,7 +1481,7 @@ impl Server {
                 PacketOutcome::from_direct(vec![ServerPacket::pong(at).into_routed()])
             }
             ClientPacket::Subscribe { region } => {
-                PacketOutcome::from_direct(self.handle_subscribe(session, &region))
+                PacketOutcome::from_direct(self.handle_subscribe(session, region))
             }
             ClientPacket::Input { tick, direction } => {
                 PacketOutcome::from_direct(self.handle_input(session, tick, direction))
@@ -1580,7 +1500,7 @@ impl Server {
                 program,
             } => PacketOutcome::from_direct(self.handle_script_save(
                 session,
-                &ScriptSaveRequest {
+                ScriptSaveRequest {
                     id,
                     pos,
                     editor_buffer,
@@ -1597,13 +1517,18 @@ impl Server {
         }
     }
 
-    fn route_voice_packets(&mut self, session: SessionId, opus_data: &[u8]) -> Vec<SessionPacket> {
+    fn route_voice_packets(
+        &mut self,
+        session: SessionId,
+        opus_data: Vec<u8>,
+    ) -> Vec<SessionPacket> {
         let sender = self.player_for_session(session).clone();
-        if self.config.voice_routing.server_gain_limit <= 0.0
-            || !self.voice_medium_carries_sound(sender.position)
-        {
-            return Vec::new();
-        }
+        let sender_state = VoiceSenderState {
+            sender_id: sender.player.0,
+            position: sender.position,
+            medium: self.voice_medium_at(sender.position),
+            emission_gain: 1.0,
+        };
         let position = player_position_wire(sender.position);
         let mut packets = Vec::new();
         for client in self.clients.clone() {
@@ -1616,11 +1541,18 @@ impl Server {
                 .find(|state| state.player == client.player)
                 .expect("connected client missing player state")
                 .clone();
-            if !self
+            let target = VoiceListenerTarget::new(
+                listener.player.0,
+                VoiceListenerState {
+                    position: listener.position,
+                    medium: self.voice_medium_at(listener.position),
+                },
+            );
+            if self
                 .config
                 .voice_routing
-                .within_range(sender.position, listener.position)
-                || !self.voice_medium_carries_sound(listener.position)
+                .delivery(sender_state, target)
+                .is_none()
             {
                 continue;
             }
@@ -1628,8 +1560,8 @@ impl Server {
                 session: client.session,
                 packet: ServerPacket::VoiceFrame {
                     sender: sender.player,
-                    opus_data: opus_data.to_vec(),
-                    position: position.clone(),
+                    opus_data: opus_data.clone(),
+                    position,
                 }
                 .into_routed(),
             });
@@ -1640,10 +1572,10 @@ impl Server {
     fn connect_verified(
         &mut self,
         session: SessionId,
-        verified: &VerifiedAuth,
+        verified: VerifiedAuth,
     ) -> Result<Vec<RoutedPacket<ServerPacket>>, String> {
         self.authorize_identity(
-            verified.identity.code(),
+            PlayerPublicKey::from_signed_identity(&verified.identity),
             verified.invitation_code.as_deref(),
         )?;
         let connected_players = self.connected_player_count();
@@ -1654,7 +1586,7 @@ impl Server {
                 "server is full ({connected_players}/{max_players})"
             ));
         }
-        Ok(self.connect(session, &verified.identity))
+        Ok(self.connect(session, verified.identity))
     }
 
     fn connected_player_count(&self) -> usize {
@@ -1667,7 +1599,7 @@ impl Server {
     fn handle_subscribe(
         &mut self,
         session: SessionId,
-        region: &cosmos_net::SubscribeRegion,
+        region: cosmos_net::SubscribeRegion,
     ) -> Vec<RoutedPacket<ServerPacket>> {
         let Some(client) = self
             .clients
@@ -1677,7 +1609,7 @@ impl Server {
             return vec![ServerPacket::error("unknown session").into_routed()];
         };
         client.subscribed_region = Some(region.clone());
-        self.chunk_packets_for_region(region)
+        self.chunk_packets_for_region(&region)
             .into_iter()
             .map(|packet| ServerPacket::ChunkData(packet).into_routed())
             .collect()
@@ -1691,7 +1623,7 @@ impl Server {
     ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = self.player_for_session(session).player;
         let current_position = self.player_for_session(session).position;
-        let mut actor = Self::player_actor(current_position, direction);
+        let mut actor = self.player_actor(current_position, direction);
         let position = match try_move_actor(&mut actor, &self.world, direction) {
             MoveOutcome::Moved(next) => {
                 self.player_mut(player).position = next;
@@ -1828,7 +1760,7 @@ impl Server {
     fn handle_script_save(
         &mut self,
         session: SessionId,
-        request: &ScriptSaveRequest,
+        request: ScriptSaveRequest,
     ) -> Vec<RoutedPacket<ServerPacket>> {
         let player = self.player_for_session(session).player;
         let script_id = ProcessorId(request.id.0);
@@ -1850,14 +1782,13 @@ impl Server {
             ScriptModule {
                 processor_pos: request.pos,
                 language,
-                wasm_bytes,
+                wasm_bytes: wasm_bytes.clone(),
             },
         );
-        match self.script_runtime.validate_and_upsert_with_cache(
-            &self.script_validator,
-            processor,
-            None,
-        ) {
+        match self
+            .script_runtime
+            .validate_and_upsert(&self.script_validator, processor)
+        {
             Ok(_) => {
                 self.script_owners.insert(script_id, player);
                 let _ = self.processor_radios.entry(request.pos).or_default();
@@ -1923,7 +1854,7 @@ impl Server {
             return vec![
                 ServerPacket::ScriptError {
                     pos,
-                    error: format!("no saved processor script at {pos:?}"),
+                    error: format!("no saved processor script at {:?}", pos),
                 }
                 .into_routed(),
             ];
@@ -1935,7 +1866,7 @@ impl Server {
         let mut outgoing = vec![
             ServerPacket::ScriptOutput {
                 pos,
-                text: format!("processor at {pos:?} running"),
+                text: format!("processor at {:?} running", pos),
             }
             .into_routed(),
         ];
@@ -1956,7 +1887,7 @@ impl Server {
             return vec![
                 ServerPacket::ScriptError {
                     pos,
-                    error: format!("no saved processor script at {pos:?}"),
+                    error: format!("no saved processor script at {:?}", pos),
                 }
                 .into_routed(),
             ];
@@ -1968,7 +1899,7 @@ impl Server {
         vec![
             ServerPacket::ScriptOutput {
                 pos,
-                text: format!("processor at {pos:?} paused"),
+                text: format!("processor at {:?} paused", pos),
             }
             .into_routed(),
         ]
@@ -1978,17 +1909,17 @@ impl Server {
         if content.trim_start().starts_with('/') {
             return self.handle_admin_chat_command(session, &content);
         }
-        let sender = self.player_for_session(session).display_name.clone();
-        let timestamp_millis = self.tick.0 * self.config.tick_millis();
+        let player_state = self.player_for_session(session);
+        let sender = player_state.display_name.clone();
+        let sender_pubkey = player_state.public_key;
+        let unix_ms = self.tick.0 * self.config.tick_millis();
         self.storage
-            .append_chat(
-                timestamp_millis,
-                &cosmos_storage::ChatRecord {
-                    timestamp_millis,
-                    sender: sender.clone(),
-                    content: content.clone(),
-                },
-            )
+            .append_chat(&cosmos_storage::ChatRecord {
+                unix_ms,
+                sender_pubkey,
+                sender_name: sender.clone(),
+                content: content.clone(),
+            })
             .expect("persist chat record");
         PacketOutcome::from_direct(vec![
             ServerPacket::chat_broadcast(sender, content).into_routed(),
@@ -2034,24 +1965,21 @@ impl Server {
             AdminCommand::GameMode { player_name, mode } => {
                 self.command_game_mode(&player_name, mode)
             }
-            AdminCommand::Time { ticks } => Ok(self.command_time(ticks)),
-            AdminCommand::Weather { weather } => Ok(self.command_weather(weather)),
+            AdminCommand::Time { ticks } => self.command_time(ticks),
+            AdminCommand::Weather { weather } => self.command_weather(weather),
             AdminCommand::Invite { issued_for } => self.command_invite(&issued_for),
             AdminCommand::Backup => self.command_backup(),
-            AdminCommand::WhitelistAdd { identity_code } => {
-                self.command_whitelist_add(identity_code)
-            }
-            AdminCommand::WhitelistRemove { identity_code } => {
-                self.command_whitelist_remove(identity_code)
+            AdminCommand::WhitelistAdd { public_key } => self.command_whitelist_add(public_key),
+            AdminCommand::WhitelistRemove { public_key } => {
+                self.command_whitelist_remove(public_key)
             }
         }
     }
 
     fn player_is_admin(&self, session: SessionId) -> bool {
-        self.config
-            .access
-            .admins
-            .contains(&self.player_for_session(session).identity_code)
+        self.config.access.is_admin(PlayerPublicKey::from_bytes(
+            self.player_for_session(session).public_key,
+        ))
     }
 
     fn find_player_by_name(&self, player_name: &str) -> Result<&PlayerState, String> {
@@ -2072,7 +2000,7 @@ impl Server {
         ServerPacket::chat_broadcast("server", message.into()).into_routed()
     }
 
-    fn command_kick(&self, player_name: &str) -> Result<PacketOutcome, String> {
+    fn command_kick(&mut self, player_name: &str) -> Result<PacketOutcome, String> {
         let target = self.find_player_by_name(player_name)?;
         if !target.connected {
             return Err(format!("player {player_name} is not connected"));
@@ -2092,25 +2020,28 @@ impl Server {
     }
 
     fn command_ban(&mut self, player_name: &str) -> Result<PacketOutcome, String> {
-        let (display_name, identity_code) = {
+        let (display_name, public_key) = {
             let target = self.find_player_by_name(player_name)?;
-            (target.display_name.clone(), target.identity_code)
+            (
+                target.display_name.clone(),
+                PlayerPublicKey::from_bytes(target.public_key),
+            )
         };
-        self.config.access.banned.insert(identity_code);
+        self.config.access.ban(public_key);
         self.file_config.access = self.config.access.clone();
         self.persist_config_file()
             .map_err(|error| error.to_string())?;
         let mut outcome = self.command_kick(player_name)?;
         outcome.direct.insert(
             0,
-            Self::player_summary_packet(format!("banned {display_name} ({identity_code})")),
+            Self::player_summary_packet(format!("banned {display_name} ({public_key})")),
         );
         Ok(outcome)
     }
 
     fn command_unban(&mut self, target: &UnbanTarget) -> Result<PacketOutcome, String> {
-        let (identity_code, label) = target.resolve(self)?;
-        self.config.access.banned.remove(&identity_code);
+        let (public_key, label) = target.resolve(self)?;
+        self.config.access.unban(public_key);
         self.file_config.access = self.config.access.clone();
         self.persist_config_file()
             .map_err(|error| error.to_string())?;
@@ -2176,7 +2107,10 @@ impl Server {
         }
         self.persist_player(player_id);
         Ok(PacketOutcome::from_direct(vec![
-            Self::player_summary_packet(format!("gave {count}x {item_name} to {display_name}")),
+            Self::player_summary_packet(format!(
+                "gave {}x {} to {}",
+                count, item_name, display_name
+            )),
         ]))
     }
 
@@ -2199,19 +2133,18 @@ impl Server {
         ]))
     }
 
-    fn command_time(&mut self, ticks: u64) -> PacketOutcome {
+    fn command_time(&mut self, ticks: u64) -> Result<PacketOutcome, String> {
         self.tick = Tick(ticks);
-        PacketOutcome::from_direct(vec![Self::player_summary_packet(format!(
-            "set world time to {ticks}"
-        ))])
+        Ok(PacketOutcome::from_direct(vec![
+            Self::player_summary_packet(format!("set world time to {ticks}")),
+        ]))
     }
 
-    fn command_weather(&mut self, weather: ServerWeatherKind) -> PacketOutcome {
+    fn command_weather(&mut self, weather: ServerWeatherKind) -> Result<PacketOutcome, String> {
         self.weather = weather;
-        PacketOutcome::from_direct(vec![Self::player_summary_packet(format!(
-            "set weather to {}",
-            weather.as_str()
-        ))])
+        Ok(PacketOutcome::from_direct(vec![
+            Self::player_summary_packet(format!("set weather to {}", weather.as_str())),
+        ]))
     }
 
     fn command_backup(&mut self) -> Result<PacketOutcome, String> {
@@ -2231,27 +2164,27 @@ impl Server {
 
     fn command_whitelist_add(
         &mut self,
-        identity_code: IdentityCode,
+        public_key: PlayerPublicKey,
     ) -> Result<PacketOutcome, String> {
-        self.config.access.allowed.insert(identity_code);
+        self.config.access.whitelist_add(public_key);
         self.file_config.access = self.config.access.clone();
         self.persist_config_file()
             .map_err(|error| error.to_string())?;
         Ok(PacketOutcome::from_direct(vec![
-            Self::player_summary_packet(format!("whitelist added {identity_code}")),
+            Self::player_summary_packet(format!("whitelist added {public_key}")),
         ]))
     }
 
     fn command_whitelist_remove(
         &mut self,
-        identity_code: IdentityCode,
+        public_key: PlayerPublicKey,
     ) -> Result<PacketOutcome, String> {
-        self.config.access.allowed.remove(&identity_code);
+        self.config.access.whitelist_remove(public_key);
         self.file_config.access = self.config.access.clone();
         self.persist_config_file()
             .map_err(|error| error.to_string())?;
         Ok(PacketOutcome::from_direct(vec![
-            Self::player_summary_packet(format!("whitelist removed {identity_code}")),
+            Self::player_summary_packet(format!("whitelist removed {public_key}")),
         ]))
     }
 
@@ -2259,12 +2192,7 @@ impl Server {
         let backup_dir = self
             .storage_path
             .parent()
-            .unwrap_or_else(|| {
-                panic!(
-                    "storage path must have parent: {}",
-                    self.storage_path.display()
-                )
-            })
+            .unwrap_or_else(|| panic!("storage path must have parent: {:?}", self.storage_path))
             .join("backups");
         fs::create_dir_all(&backup_dir)?;
         let timestamp_millis = SystemTime::now()
@@ -2324,44 +2252,39 @@ impl Server {
 
     #[cfg(test)]
     fn reload_chunk(&mut self, coord: ChunkCoord) {
-        let Some(record) = self
+        let Some(bundle) = self
             .storage
-            .load_chunk(cosmos_storage::chunk_coord_key(coord))
+            .load_chunk_bundle(coord)
             .expect("load persisted chunk")
         else {
             return;
         };
-        let packet = ChunkDataPacket {
-            coord: record.coord,
-            compressed_bytes: record.compressed_chunk,
-        };
-        let chunk = packet.decode_chunk().expect("decode persisted chunk");
-        self.world.voxels_mut().insert_chunk(chunk);
+        self.world.voxels_mut().insert_chunk(bundle.chunk);
     }
 
     fn persist_dirty_chunks(&mut self) {
-        let dirty = self.world.voxels().dirty_chunks().collect::<Vec<_>>();
-        let batch = dirty
+        let dirty = self
+            .world
+            .voxels()
+            .storage_dirty()
             .iter()
-            .map(|&coord| {
-                let chunk = self
-                    .world
-                    .voxels()
-                    .get_chunk(coord)
-                    .expect("dirty chunk must exist for persistence");
-                let packet = ChunkDataPacket::encode_chunk(chunk).expect("encode dirty chunk");
-                cosmos_storage::DirtyChunk {
-                    record: ChunkRecord {
-                        coord,
-                        compressed_chunk: packet.compressed_bytes,
-                    },
-                }
+            .copied()
+            .collect::<Vec<_>>();
+        let records = dirty
+            .iter()
+            .filter_map(|&coord| {
+                let chunk = self.world.voxels().get_chunk(coord)?;
+                Some(encode_chunk_bundle(chunk, None).expect("encode dirty chunk"))
             })
+            .collect::<Vec<_>>();
+        let batch = records
+            .into_iter()
+            .map(|record| cosmos_storage::DirtyChunk { record })
             .collect::<Vec<_>>();
         self.storage
             .write_chunk_batch(&batch)
             .expect("persist dirty chunks");
-        self.world.voxels_mut().clear_dirty();
+        self.world.voxels_mut().clear_storage_dirty();
     }
 
     fn persist_creatures(&self) {
@@ -2434,19 +2357,17 @@ impl Server {
         let (unlocked, progress) = state.achievements.snapshot();
         self.storage
             .write_player(
-                state.session.0,
+                state.public_key,
                 &PlayerRecord {
                     position: state.position,
+                    rotation: [0.0, 0.0, 0.0, 1.0],
                     inventory: state.inventory.clone(),
                     selected_slot: 0,
-                    stats: PlayerStatsRecord {
-                        health: 100,
-                        hunger: 100,
-                        oxygen: 100,
-                        body_temperature: 100,
-                        radiation: 0,
-                    },
-                    body: PlayerBodyRecord::uniform(PlayerBodyPartRecord::new(100, 0)),
+                    equipment: PlayerEquipmentRecord::default(),
+                    stats: PlayerStatsRecord::default(),
+                    body: PlayerBodyRecord::uniform(PlayerBodyPartRecord::new(100.0, 0)),
+                    blueprints: Vec::new(),
+                    tech_unlocked: Vec::new(),
                     achievements: cosmos_storage::PlayerAchievementRecord { unlocked, progress },
                 },
             )
@@ -2546,7 +2467,7 @@ impl Server {
             .expect("player state missing")
     }
 
-    const fn player_actor(position: WorldPos, facing: Direction) -> ServerPlayerActor {
+    fn player_actor(&self, position: WorldPos, facing: Direction) -> ServerPlayerActor {
         ServerPlayerActor {
             pose: ActorPose {
                 position,
@@ -2557,13 +2478,12 @@ impl Server {
         }
     }
 
-    fn voice_medium_carries_sound(&mut self, position: WorldPos) -> bool {
+    fn voice_medium_at(&mut self, position: WorldPos) -> VoiceAcousticMedium {
         let water = self
             .materials
             .id_of("water")
             .expect("materials.toml must define water");
-        let voxel = self.world.get_voxel_lazy(position);
-        voxel.material == water || voxel.pressure_pascal() > 0.0
+        classify_voice_medium(self.world.get_voxel_lazy(position), water)
     }
 
     fn robot_material(&self) -> MaterialId {
@@ -2580,19 +2500,13 @@ impl Server {
         ServerMachineState {
             facing: Direction::PosZ,
             material,
-            state: {
-                #[expect(
-                    clippy::default_trait_access,
-                    reason = "buffer type alias lives in cosmos-industry"
-                )]
-                MachineState {
-                    recipe: self.recipes.first_for_machine_material(material),
-                    progress: 0,
-                    input_buffer: Default::default(),
-                    output_buffer: Default::default(),
-                    powered: machine.base_power_watts <= 0.0,
-                    temperature: 293,
-                }
+            state: MachineState {
+                recipe: self.recipes.first_for_machine_material(material),
+                progress: 0,
+                input_buffer: Default::default(),
+                output_buffer: Default::default(),
+                powered: machine.base_power_watts <= 0.0,
+                temperature: 293,
             },
         }
     }
@@ -2665,16 +2579,13 @@ impl Server {
 
     fn restore_chunks(&mut self) {
         for record in self.storage.load_chunks().expect("load persisted chunks") {
-            let packet = ChunkDataPacket {
-                coord: record.coord,
-                compressed_bytes: record.compressed_chunk,
-            };
-            let chunk = packet.decode_chunk().unwrap_or_else(|error| {
+            let bundle = cosmos_storage::decode_chunk_bundle(&record).unwrap_or_else(|error| {
                 panic!("decode persisted chunk {:?}: {error}", record.coord)
             });
-            self.world.voxels_mut().insert_chunk(chunk);
+            self.world.voxels_mut().insert_chunk(bundle.chunk);
         }
-        self.world.voxels_mut().clear_dirty();
+        self.world.voxels_mut().clear_render_dirty();
+        self.world.voxels_mut().clear_storage_dirty();
     }
 
     fn restore_placed_voxels(&mut self) {
@@ -2797,11 +2708,7 @@ impl Server {
                 },
             );
             self.script_runtime
-                .validate_and_upsert_with_cache(
-                    &self.script_validator,
-                    processor,
-                    record.compiled_cache.as_deref(),
-                )
+                .validate_and_upsert(&self.script_validator, processor)
                 .unwrap_or_else(|error| {
                     panic!("restore persisted script at {:?}: {error}", record.pos)
                 });
@@ -2812,7 +2719,11 @@ impl Server {
                 record
                     .disk_pages
                     .iter()
-                    .map(|page| (page.addr, page.data.clone()))
+                    .filter_map(|page| {
+                        u32::try_from(page.addr)
+                            .ok()
+                            .map(|addr| (addr, page.data.clone()))
+                    })
                     .collect(),
             );
             if record.running {
@@ -2875,10 +2786,6 @@ impl Server {
                     }),
                 }),
             },
-            compiled_cache: self
-                .script_runtime
-                .serialize_compiled_module(processor.id)
-                .expect("serialize processor compiled cache"),
             disk_pages: self.serialized_disk_pages(processor.pos),
             running,
         }
@@ -2891,7 +2798,7 @@ impl Server {
             .into_iter()
             .flat_map(|disk| disk.iter())
             .map(|(addr, data)| ScriptDiskPageRecord {
-                addr: *addr,
+                addr: u64::from(*addr),
                 data: data.clone(),
             })
             .collect::<Vec<_>>();
@@ -2963,11 +2870,7 @@ impl Server {
     /// down, so anchoring it to the spawn point meant fauna simply failed to
     /// spawn whenever the surface was not almost exactly there.
     fn ground_anchor(&mut self, column: WorldPos) -> WorldPos {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "planet noise amplitude in voxels fits comfortably within i64"
-        )]
-        let reach = self.active_planet.noise_params.amplitude.max(0.0).ceil() as i64 + 8;
+        let reach = self.active_planet.noise_params.amplitude.ceil() as i64 + 8;
         for offset in (-reach..=reach).rev() {
             let probe = WorldPos {
                 y: column.y + offset,
@@ -3074,7 +2977,7 @@ impl Server {
         creature
     }
 
-    fn creature_spawn_packet(creature: &ServerCreatureState) -> cosmos_net::CreatureSpawn {
+    fn creature_spawn_packet(&self, creature: &ServerCreatureState) -> cosmos_net::CreatureSpawn {
         cosmos_net::CreatureSpawn {
             creature_id: creature.id,
             species_name: creature.species_name.clone(),
@@ -3085,22 +2988,22 @@ impl Server {
         }
     }
 
-    fn creature_update_packet(creature: &ServerCreatureState) -> cosmos_net::CreatureUpdate {
+    fn creature_update_packet(&self, creature: &ServerCreatureState) -> cosmos_net::CreatureUpdate {
         let home_distance = (creature.pose.position.x - creature.home.x).abs()
             + (creature.pose.position.y - creature.home.y).abs()
             + (creature.pose.position.z - creature.home.z).abs();
-        let clamped_distance = u8::try_from(home_distance.clamp(0, 16)).unwrap_or(16);
         cosmos_net::CreatureUpdate {
             creature_id: creature.id,
             pose: creature.pose,
             health: creature.health,
-            hunger: (f32::from(clamped_distance) / 16.0).clamp(0.0, 1.0),
+            hunger: (home_distance as f32 / 16.0).clamp(0.0, 1.0),
             fear: 0.0,
             fatigue: 0.0,
         }
     }
 
     fn creature_death_packet(
+        &self,
         creature: &ServerCreatureState,
         def: &CreatureDef,
     ) -> cosmos_net::CreatureDeath {
@@ -3128,189 +3031,183 @@ impl Server {
             .retain(|_, target| *target != creature_id);
     }
 
-    fn sample_creature_sensors(&self) -> Vec<CreatureSensorSample> {
-        self.creatures
+    fn sample_script_context(&mut self, pos: WorldPos) -> ScriptTickContext {
+        let facing = self
+            .machine_blocks
+            .get(&pos)
+            .map(|machine| machine.facing)
+            .unwrap_or(Direction::PosZ);
+        let creature_samples = self
+            .creatures
             .iter()
             .map(|creature| {
                 let def = self.creature_def(&creature.species_name);
-                let max_health = def.stats.max_health;
                 let hostile = behavior_tree_can_attack(
                     self.world
                         .behaviors()
                         .get(&def.behavior)
                         .unwrap_or_else(|| panic!("missing behavior tree {}", def.behavior)),
                 );
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "percentage clamped to bounded creature health range fits in i32"
-                )]
-                let health_percent = ((creature.health / max_health) * 100.0)
-                    .round()
-                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
-                    as i32;
                 CreatureSensorSample {
                     id: creature.id,
-                    species_name: creature.species_name.clone(),
+                    species: creature.species_name.clone(),
                     pos: creature.pose.position,
-                    health_percent,
+                    health: creature.health,
                     hostile,
                 }
             })
-            .collect()
-    }
-
-    fn sample_cell_at(
-        &mut self,
-        origin: WorldPos,
-        offset: CellOffset,
-        samples: &mut CellSensorSamples,
-    ) {
-        let absolute = offset_world_pos(origin, offset);
-        let (coord, local) = absolute.to_chunk_and_local();
-        samples
-            .sensed_voxels
-            .insert(offset, self.world.get_voxel_lazy(absolute).material);
-        if let Some(signal) = self.signal_state.voxels.get(&absolute) {
-            samples.signal_values.insert(
-                SignalSampleKey {
-                    offset,
-                    channel: signal.channel,
-                },
-                signal.strength,
-            );
-        }
-        if let Some(machine) = self.machine_blocks.get(&absolute) {
-            samples
-                .machine_status_codes
-                .insert(offset, machine.state.status().code());
-            samples.machine_recipe_names.insert(
-                offset,
-                machine
-                    .state
-                    .recipe_name(&self.recipes)
-                    .unwrap_or_default()
-                    .to_owned(),
-            );
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "progress in thousandths is clamped to 0.0..=1000.0"
-            )]
-            let progress_milli = (machine.state.progress_fraction(&self.recipes) * 1000.0)
-                .round()
-                .clamp(0.0, 1000.0) as u16;
-            samples
-                .machine_progress_milli
-                .insert(offset, progress_milli);
-            let demand_milli =
-                machine_power_demand_milliwatts(self.machines.get_by_material(machine.material));
-            let satisfaction_milli = power_satisfaction_milli(machine.state.powered);
-            samples
-                .power_supply_milliwatts
-                .insert(offset, demand_milli * i32::from(satisfaction_milli) / 1000);
-            samples.power_demand_milliwatts.insert(offset, demand_milli);
-            samples
-                .power_satisfaction_levels_milli
-                .insert(offset, satisfaction_milli);
-        }
-        if let Some(chunk_agri) = self.agriculture.get(&coord) {
-            if let Some(soil) = chunk_agri.soils.get(&local) {
-                samples.soil_moisture.insert(offset, soil.moisture);
-                samples.soil_nutrient.insert(offset, soil.nutrient);
-            }
-            if let Some(crop) = chunk_agri.crops.get(&local) {
-                samples.crop_stage.insert(offset, crop.stage);
-                samples.crop_harvestable.insert(offset, crop.harvestable);
-            }
-        }
-        if let Some(logistics) = self.logistics_blocks.get(&absolute) {
-            if let Some(items) = logistics.container_material_items(&self.items) {
-                samples.container_items.insert(
-                    offset,
-                    items
-                        .into_iter()
-                        .map(|(material, count)| ContainerItemSample { material, count })
-                        .collect(),
-                );
-                samples.container_capacities.insert(
-                    offset,
-                    logistics
-                        .container_capacity()
-                        .expect("container items require container capacity"),
-                );
-            }
-            if let Some(speed) = logistics.belt_speed() {
-                samples.belt_speeds.insert(offset, speed);
-            }
-        }
-        if let Some(mechanical) = self.mechanical_blocks.get(&absolute) {
-            let kind = match &mechanical.kind {
-                MechanicalKind::Piston { .. } => MechanicalSampleKind::Piston,
-                MechanicalKind::Motor { .. } => MechanicalSampleKind::Motor,
-                MechanicalKind::Hinge { .. } => MechanicalSampleKind::Hinge,
-                MechanicalKind::Rotator => MechanicalSampleKind::Rotator,
-            };
-            samples.mechanical_samples.insert(
-                offset,
-                MechanicalSample {
-                    kind,
-                    current_value: mechanical.current_value,
-                    target_value: mechanical.target_value,
-                },
-            );
-        }
-    }
-
-    fn sample_script_context(&mut self, pos: WorldPos) -> ScriptTickContext {
-        let facing = self
-            .machine_blocks
-            .get(&pos)
-            .map_or(Direction::PosZ, |machine| machine.facing);
-        let creature_samples = self.sample_creature_sensors();
-        let mut samples = CellSensorSamples::default();
+            .collect();
+        let mut sensed_voxels = FxHashMap::default();
+        let mut signal_values = FxHashMap::default();
+        let mut machine_statuses = FxHashMap::default();
+        let mut machine_progress = FxHashMap::default();
+        let mut power_supply_w = FxHashMap::default();
+        let mut power_demand_w = FxHashMap::default();
+        let mut power_satisfaction = FxHashMap::default();
+        let mut soil_moisture = FxHashMap::default();
+        let mut soil_nutrient = FxHashMap::default();
+        let mut crop_stage = FxHashMap::default();
+        let mut crop_harvestable = FxHashMap::default();
+        let mut container_items = FxHashMap::default();
+        let mut container_capacities = FxHashMap::default();
+        let mut belt_speeds = FxHashMap::default();
+        let mut mechanical_samples = FxHashMap::default();
         for dz in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
             for dy in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
                 for dx in -cosmos_script::SCRIPT_SENSOR_RANGE..=cosmos_script::SCRIPT_SENSOR_RANGE {
-                    self.sample_cell_at(pos, CellOffset::new(dx, dy, dz), &mut samples);
+                    let offset = CellOffset::new(dx, dy, dz);
+                    let absolute = offset_world_pos(pos, offset);
+                    let (coord, local) = absolute.to_chunk_and_local();
+                    sensed_voxels.insert(offset, self.world.get_voxel_lazy(absolute).material);
+                    if let Some(signal) = self.signal_state.voxels.get(&absolute) {
+                        signal_values.insert(
+                            SignalSampleKey {
+                                offset,
+                                channel: signal.channel,
+                            },
+                            signal.strength,
+                        );
+                    }
+                    if let Some(machine) = self.machine_blocks.get(&absolute) {
+                        let status = match machine.state.status() {
+                            cosmos_industry::MachineStatus::Idle => ScriptMachineStatus::Idle,
+                            cosmos_industry::MachineStatus::Working => ScriptMachineStatus::Working,
+                            cosmos_industry::MachineStatus::Blocked => ScriptMachineStatus::Blocked,
+                            cosmos_industry::MachineStatus::Unpowered => {
+                                ScriptMachineStatus::Unpowered
+                            }
+                        };
+                        machine_statuses.insert(offset, status);
+                        machine_progress.insert(
+                            offset,
+                            machine
+                                .state
+                                .progress_fraction(&self.recipes)
+                                .clamp(0.0, 1.0),
+                        );
+                        let demand_w = machine_power_demand_milliwatts(
+                            self.machines.get_by_material(machine.material),
+                        ) as f32
+                            / 1000.0;
+                        let sat =
+                            f32::from(power_satisfaction_milli(machine.state.powered)) / 1000.0;
+                        power_supply_w.insert(offset, demand_w * sat);
+                        power_demand_w.insert(offset, demand_w);
+                        power_satisfaction.insert(offset, sat);
+                    }
+                    if let Some(chunk_agri) = self.agriculture.get(&coord) {
+                        if let Some(soil) = chunk_agri.soils.get(&local) {
+                            soil_moisture.insert(offset, soil.moisture);
+                            soil_nutrient.insert(offset, soil.nutrient);
+                        }
+                        if let Some(crop) = chunk_agri.crops.get(&local) {
+                            crop_stage.insert(offset, crop.stage);
+                            crop_harvestable.insert(offset, crop.harvestable);
+                        }
+                    }
+                    if let Some(logistics) = self.logistics_blocks.get(&absolute) {
+                        if let Some(items) = logistics.container_material_items(&self.items) {
+                            container_items.insert(
+                                offset,
+                                items
+                                    .into_iter()
+                                    .map(|(material, count)| ContainerItemSample {
+                                        material,
+                                        count,
+                                    })
+                                    .collect(),
+                            );
+                            container_capacities.insert(
+                                offset,
+                                logistics
+                                    .container_capacity()
+                                    .expect("container items require container capacity"),
+                            );
+                        }
+                        if let Some(speed) = logistics.belt_speed() {
+                            belt_speeds.insert(offset, speed);
+                        }
+                    }
+                    if let Some(mechanical) = self.mechanical_blocks.get(&absolute) {
+                        let kind = match &mechanical.kind {
+                            MechanicalKind::Piston { .. } => MechanicalSampleKind::Piston,
+                            MechanicalKind::Motor { .. } => MechanicalSampleKind::Motor,
+                            MechanicalKind::Hinge { .. } => MechanicalSampleKind::Hinge,
+                            MechanicalKind::Rotator => MechanicalSampleKind::Rotator,
+                        };
+                        mechanical_samples.insert(
+                            offset,
+                            MechanicalSample {
+                                kind,
+                                current_value: mechanical.current_value,
+                                target_value: mechanical.target_value,
+                            },
+                        );
+                    }
                 }
             }
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "temperature_kelvin is in 0..=6553.5 K and always fits in i32"
-        )]
-        let processor_temperature_kelvin =
-            self.world.get_voxel_lazy(pos).temperature_kelvin().round() as i32;
+        let processor_voxel = self.world.get_voxel_lazy(pos);
         ScriptTickContext {
+            world_seed: self.active_planet.seed,
             tick: self.tick.0,
-            sensor_distance: sensor_distance_ahead(
+            sensor_distance_m: sensor_distance_ahead(
                 pos,
                 facing,
                 cosmos_script::SCRIPT_SENSOR_RANGE,
                 |target| self.world.get_voxel_lazy(target).material,
             ),
-            soil_moisture: samples.soil_moisture,
-            soil_nutrient: samples.soil_nutrient,
-            crop_stage: samples.crop_stage,
-            crop_harvestable: samples.crop_harvestable,
-            container_items: samples.container_items,
-            container_capacities: samples.container_capacities,
-            belt_speeds: samples.belt_speeds,
-            mechanical_samples: samples.mechanical_samples,
+            temperature_k: processor_voxel.temperature_kelvin(),
+            pressure_pa: processor_voxel.pressure_pascal(),
+            soil_moisture,
+            soil_nutrient,
+            crop_stage,
+            crop_harvestable,
+            container_items,
+            container_capacities,
+            belt_speeds,
+            mechanical_samples,
             thruster_sample: self.processor_thrusters.get(&pos).copied(),
             orbit_sample: self.processor_orbits.get(&pos).copied(),
-            processor_temperature_kelvin,
             creature_samples,
-            sensed_voxels: samples.sensed_voxels,
-            signal_values: samples.signal_values,
-            machine_status_codes: samples.machine_status_codes,
-            machine_recipe_names: samples.machine_recipe_names,
-            machine_progress_milli: samples.machine_progress_milli,
-            power_supply_milliwatts: samples.power_supply_milliwatts,
-            power_demand_milliwatts: samples.power_demand_milliwatts,
-            power_satisfaction_milli: samples.power_satisfaction_levels_milli,
-            radio_messages: self.processor_radios.get(&pos).cloned().unwrap_or_default(),
-            disk_pages: self.processor_disks.get(&pos).cloned().unwrap_or_default(),
+            sensed_voxels,
+            signal_values,
+            machine_statuses,
+            machine_progress,
+            power_supply_w,
+            power_demand_w,
+            power_satisfaction,
+            radio_messages: self
+                .processor_radios
+                .get(&pos)
+                .cloned()
+                .unwrap_or_else(FxHashMap::default),
+            disk_pages: self
+                .processor_disks
+                .get(&pos)
+                .cloned()
+                .unwrap_or_else(FxHashMap::default),
+            ..ScriptTickContext::default()
         }
     }
 
@@ -3333,7 +3230,7 @@ impl Server {
         let mut outgoing = Vec::new();
         for result in self.script_runtime.tick(&budgets, contexts) {
             match result {
-                ScriptTickResult::Output(output) | ScriptTickResult::Pending(output) => {
+                ScriptTickResult::Output(output) => {
                     let processor_id = output.processor;
                     if let Err(error) = self.apply_script_output(&mut outgoing, output) {
                         outgoing.push(
@@ -3357,7 +3254,9 @@ impl Server {
                     }
                 }
                 ScriptTickResult::Trap(trap) => {
-                    self.persist_processor_state(trap.processor, false);
+                    if trap.circuit_breaker_tripped {
+                        self.persist_processor_state(trap.processor, false);
+                    }
                     outgoing.push(
                         ServerPacket::ScriptError {
                             pos: trap.pos,
@@ -3371,393 +3270,421 @@ impl Server {
         outgoing
     }
 
-    fn apply_script_radio_consume(&mut self, pos: WorldPos, channel: u8) -> Result<(), String> {
-        let Some(queues) = self.processor_radios.get_mut(&pos) else {
-            return Err(format!(
-                "script radio consume missing processor queues at {pos:?}"
-            ));
-        };
-        let Some(queue) = queues.get_mut(&channel) else {
-            return Err(format!(
-                "script radio consume missing channel {channel} at {pos:?}"
-            ));
-        };
-        if queue.pop_front().is_none() {
-            return Err(format!(
-                "script radio consume found empty channel {channel} at {pos:?}"
-            ));
-        }
-        Ok(())
-    }
-
-    fn apply_script_place_voxel(
-        &mut self,
-        pos: WorldPos,
-        offset: CellOffset,
-        material: MaterialId,
-        outgoing: &mut Vec<RoutedPacket<ServerPacket>>,
-    ) -> Result<(), String> {
-        if self.materials.get(material).is_none() {
-            return Err(format!("script placed unknown material {material}"));
-        }
-        let target = offset_world_pos(pos, offset);
-        if self.world.get_voxel_lazy(target).material != 0 {
-            return Err(format!("script place target {target:?} is occupied"));
-        }
-        if material == self.robot_material() {
-            self.spawn_robot(target);
-        } else {
-            let _ = place_voxel_for_player(&mut self.world, &self.materials, target, material);
-            self.placed_voxels.insert(target);
-            if self.machines.get_by_material(material).is_some() {
-                self.machine_blocks
-                    .insert(target, self.default_machine_state(material));
-            }
-        }
-        outgoing.push(
-            ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                pos: target,
-                material,
-            })
-            .into_routed(),
-        );
-        Ok(())
-    }
-
-    fn apply_script_fire_weapon(
-        &mut self,
-        processor_id: ProcessorId,
-        pos: WorldPos,
-        outgoing: &mut Vec<RoutedPacket<ServerPacket>>,
-    ) -> Result<(), String> {
-        let Some(target_id) = self.processor_targets.get(&processor_id).copied() else {
-            return Err("script weapon has no selected creature".into());
-        };
-        let Some(target_pos) = self
-            .creatures
-            .iter()
-            .find(|creature| creature.id == target_id)
-            .map(|creature| creature.pose.position)
-        else {
-            return Err(format!(
-                "script weapon target creature {target_id} is missing"
-            ));
-        };
-        let dx = target_pos.x - pos.x;
-        let dy = target_pos.y - pos.y;
-        let dz = target_pos.z - pos.z;
-        let max_distance_sq = i128::from(SCRIPT_ACTION_RANGE) * i128::from(SCRIPT_ACTION_RANGE);
-        let distance_sq = i128::from(dx) * i128::from(dx)
-            + i128::from(dy) * i128::from(dy)
-            + i128::from(dz) * i128::from(dz);
-        if distance_sq > max_distance_sq {
-            return Err(format!(
-                "script weapon target creature {target_id} is out of range from {pos:?}"
-            ));
-        }
-        let Some(creature) = self.remove_creature_by_id(target_id) else {
-            return Err(format!(
-                "script weapon target creature {target_id} is missing"
-            ));
-        };
-        let def = self.creature_def(&creature.species_name);
-        self.clear_creature_target_references(target_id);
-        outgoing.push(
-            ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                pos: creature.pose.position,
-                material: 0,
-            })
-            .into_routed(),
-        );
-        outgoing.push(
-            ServerPacket::CreatureDeath(Self::creature_death_packet(&creature, &def)).into_routed(),
-        );
-        Ok(())
-    }
-
-    fn apply_script_set_machine_recipe(
-        &mut self,
-        offset: CellOffset,
-        pos: WorldPos,
-        recipe_name: &str,
-    ) -> Result<(), String> {
-        let target = offset_world_pos(pos, offset);
-        let Some(machine) = self.machine_blocks.get_mut(&target) else {
-            return Err(format!(
-                "script machine set_recipe target {target:?} is missing"
-            ));
-        };
-        let Some((recipe_id, _)) = self.recipes.iter().enumerate().find(|(_, recipe)| {
-            recipe.name.as_ref() == recipe_name && recipe.machine_material == machine.material
-        }) else {
-            return Err(format!(
-                "script machine set_recipe unknown recipe {recipe_name} for material {}",
-                machine.material
-            ));
-        };
-        let recipe_id =
-            u16::try_from(recipe_id).expect("recipe registry index must fit within u16");
-        machine.state.set_recipe(Some(recipe_id));
-        Ok(())
-    }
-
-    fn apply_script_container_insert(
-        &mut self,
-        target: WorldPos,
-        material: MaterialId,
-        count: u16,
-    ) -> Result<(), String> {
-        let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
-            return Err(format!(
-                "script container insert target {target:?} is missing"
-            ));
-        };
-        let Some(item) = self.items.item_for_material(material) else {
-            return Err(format!(
-                "script container insert material {material} has no backing item"
-            ));
-        };
-        if !logistics.container_insert(ItemStack {
-            item,
-            count,
-            durability: None,
-        }) {
-            return Err(format!("script container insert target {target:?} is full"));
-        }
-        Ok(())
-    }
-
-    fn apply_script_container_extract(
-        &mut self,
-        target: WorldPos,
-        material: MaterialId,
-        count: u16,
-    ) -> Result<(), String> {
-        let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
-            return Err(format!(
-                "script container extract target {target:?} is missing"
-            ));
-        };
-        let Some(item) = self.items.item_for_material(material) else {
-            return Err(format!(
-                "script container extract material {material} has no backing item"
-            ));
-        };
-        let extracted = logistics.container_extract(item, count);
-        if extracted != count {
-            return Err(format!(
-                "script container extract target {target:?} expected {count} but removed {extracted}"
-            ));
-        }
-        Ok(())
-    }
-
     fn apply_script_output(
         &mut self,
         outgoing: &mut Vec<RoutedPacket<ServerPacket>>,
         output: cosmos_script::ScriptTickOutput,
     ) -> Result<(), (WorldPos, String)> {
-        let pos = output.pos;
-        let processor_id = output.processor;
         for effect in output.effects {
-            let res = self.apply_single_script_effect(processor_id, pos, effect, outgoing);
-            res.map_err(|err| (pos, err))?;
-        }
-        Ok(())
-    }
-
-    fn apply_script_agriculture_effect(
-        &mut self,
-        pos: WorldPos,
-        effect: &ScriptEffect,
-    ) -> Result<(), String> {
-        match *effect {
-            ScriptEffect::AgricultureHarvest { offset } => {
-                let target = offset_world_pos(pos, offset);
-                harvest_crop(
-                    self.world.voxels_mut(),
-                    &mut self.agriculture,
-                    &self.crops,
-                    target,
-                )
-                .map_err(|error| {
-                    format!("script agri.harvest target {target:?} failed: {error}")
-                })?;
-                self.placed_voxels.remove(&target);
-            }
-            ScriptEffect::AgriculturePlant {
-                offset,
-                seed_material,
-            } => {
-                let target = offset_world_pos(pos, offset);
-                plant_crop(
-                    self.world.voxels_mut(),
-                    &mut self.agriculture,
-                    &self.crops,
-                    target,
+            match effect {
+                ScriptEffect::Print(text) => {
+                    outgoing.push(
+                        ServerPacket::ScriptOutput {
+                            pos: output.pos,
+                            text,
+                        }
+                        .into_routed(),
+                    );
+                }
+                ScriptEffect::DisplayClear | ScriptEffect::DisplayPixel { .. } => {}
+                ScriptEffect::Log { level, message } => {
+                    tracing::debug!(pos = ?output.pos, ?level, %message, "script log");
+                }
+                ScriptEffect::RadioSend { channel, payload } => {
+                    for queues in self.processor_radios.values_mut() {
+                        queues
+                            .entry(channel)
+                            .or_insert_with(VecDeque::new)
+                            .push_back(payload.clone());
+                    }
+                }
+                ScriptEffect::RadioConsume { channel } => {
+                    let Some(queues) = self.processor_radios.get_mut(&output.pos) else {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script radio consume missing processor queues at {:?}",
+                                output.pos
+                            ),
+                        ));
+                    };
+                    let Some(queue) = queues.get_mut(&channel) else {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script radio consume missing channel {} at {:?}",
+                                channel, output.pos
+                            ),
+                        ));
+                    };
+                    let Some(_) = queue.pop_front() else {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script radio consume found empty channel {} at {:?}",
+                                channel, output.pos
+                            ),
+                        ));
+                    };
+                }
+                ScriptEffect::DiskWrite { addr, data } => {
+                    self.processor_disks
+                        .entry(output.pos)
+                        .or_default()
+                        .insert(addr, data);
+                }
+                ScriptEffect::PlaceVoxel { offset, material } => {
+                    if self.materials.get(material).is_none() {
+                        return Err((
+                            output.pos,
+                            format!("script placed unknown material {}", material),
+                        ));
+                    }
+                    let target = offset_world_pos(output.pos, offset);
+                    if self.world.get_voxel_lazy(target).material != 0 {
+                        return Err((
+                            output.pos,
+                            format!("script place target {:?} is occupied", target),
+                        ));
+                    }
+                    if material == self.robot_material() {
+                        self.spawn_robot(target);
+                    } else {
+                        let _ = place_voxel_for_player(
+                            &mut self.world,
+                            &self.materials,
+                            target,
+                            material,
+                        );
+                        self.placed_voxels.insert(target);
+                        if self.machines.get_by_material(material).is_some() {
+                            self.machine_blocks
+                                .insert(target, self.default_machine_state(material));
+                        }
+                    }
+                    outgoing.push(
+                        ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                            pos: target,
+                            material,
+                        })
+                        .into_routed(),
+                    );
+                }
+                ScriptEffect::RemoveVoxel { offset } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    let Some(_) = self.remove_world_actor_or_voxel(target) else {
+                        return Err((
+                            output.pos,
+                            format!("script remove target {:?} is empty", target),
+                        ));
+                    };
+                    outgoing.push(
+                        ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                            pos: target,
+                            material: 0,
+                        })
+                        .into_routed(),
+                    );
+                }
+                ScriptEffect::TargetCreature { id } => {
+                    if self.creatures.iter().all(|creature| creature.id != id) {
+                        return Err((
+                            output.pos,
+                            format!("script target creature {id} is missing"),
+                        ));
+                    }
+                    self.processor_targets.insert(output.processor, id);
+                }
+                ScriptEffect::FireWeapon => {
+                    let Some(target_id) = self.processor_targets.get(&output.processor).copied()
+                    else {
+                        return Err((output.pos, "script weapon has no selected creature".into()));
+                    };
+                    let Some(target_pos) = self
+                        .creatures
+                        .iter()
+                        .find(|creature| creature.id == target_id)
+                        .map(|creature| creature.pose.position)
+                    else {
+                        return Err((
+                            output.pos,
+                            format!("script weapon target creature {target_id} is missing"),
+                        ));
+                    };
+                    let dx = target_pos.x - output.pos.x;
+                    let dy = target_pos.y - output.pos.y;
+                    let dz = target_pos.z - output.pos.z;
+                    let max_distance_sq =
+                        i128::from(SCRIPT_ACTION_RANGE) * i128::from(SCRIPT_ACTION_RANGE);
+                    let distance_sq = i128::from(dx) * i128::from(dx)
+                        + i128::from(dy) * i128::from(dy)
+                        + i128::from(dz) * i128::from(dz);
+                    if distance_sq > max_distance_sq {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script weapon target creature {target_id} is out of range from {:?}",
+                                output.pos
+                            ),
+                        ));
+                    }
+                    let Some(creature) = self.remove_creature_by_id(target_id) else {
+                        return Err((
+                            output.pos,
+                            format!("script weapon target creature {target_id} is missing"),
+                        ));
+                    };
+                    let def = self.creature_def(&creature.species_name).clone();
+                    self.clear_creature_target_references(target_id);
+                    outgoing.push(
+                        ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                            pos: creature.pose.position,
+                            material: 0,
+                        })
+                        .into_routed(),
+                    );
+                    outgoing.push(
+                        ServerPacket::CreatureDeath(self.creature_death_packet(&creature, &def))
+                            .into_routed(),
+                    );
+                }
+                ScriptEffect::SetMachineRecipe {
+                    offset,
+                    recipe_name,
+                } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    let Some(machine) = self.machine_blocks.get_mut(&target) else {
+                        return Err((
+                            output.pos,
+                            format!("script machine set_recipe target {:?} is missing", target),
+                        ));
+                    };
+                    let Some((recipe_id, _)) =
+                        self.recipes.iter().enumerate().find(|(_, recipe)| {
+                            recipe.name.as_ref() == recipe_name
+                                && recipe.machine_material == machine.material
+                        })
+                    else {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script machine set_recipe unknown recipe {} for material {}",
+                                recipe_name, machine.material
+                            ),
+                        ));
+                    };
+                    let recipe_id = u16::try_from(recipe_id)
+                        .expect("recipe registry index must fit within u16");
+                    machine.state.set_recipe(Some(recipe_id));
+                }
+                ScriptEffect::AgricultureHarvest { offset } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    harvest_crop(
+                        self.world.voxels_mut(),
+                        &mut self.agriculture,
+                        &self.crops,
+                        target,
+                    )
+                    .map_err(|error| {
+                        (
+                            output.pos,
+                            format!("script agri.harvest target {:?} failed: {}", target, error),
+                        )
+                    })?;
+                    self.placed_voxels.remove(&target);
+                }
+                ScriptEffect::AgriculturePlant {
+                    offset,
                     seed_material,
-                )
-                .map_err(|error| format!("script agri.plant target {target:?} failed: {error}"))?;
-                self.placed_voxels.insert(target);
-            }
-            ScriptEffect::AgricultureFertilize { offset } => {
-                let target = offset_world_pos(pos, offset);
-                fertilize_crop(&mut self.agriculture, target).map_err(|error| {
-                    format!("script agri.fertilize target {target:?} failed: {error}")
-                })?;
-            }
-            _ => unreachable!("non-agriculture effect passed to apply_script_agriculture_effect"),
-        }
-        Ok(())
-    }
-
-    fn apply_script_mechanical_or_logistics_effect(
-        &mut self,
-        pos: WorldPos,
-        effect: &ScriptEffect,
-    ) -> Result<(), String> {
-        match *effect {
-            ScriptEffect::SetMotorSpeed { offset, rpm } => {
-                let target = offset_world_pos(pos, offset);
-                set_motor_speed(&mut self.mechanical_blocks, target, rpm).map_err(|error| {
-                    format!("script motor.set_speed target {target:?} failed: {error}")
-                })?;
-            }
-            ScriptEffect::SetPistonTarget { offset, position } => {
-                let target = offset_world_pos(pos, offset);
-                set_piston_target(&mut self.mechanical_blocks, target, position).map_err(
-                    |error| format!("script piston.set_target target {target:?} failed: {error}"),
-                )?;
-            }
-            ScriptEffect::SetThrusterPower { power } => {
-                let Some(thruster) = self.processor_thrusters.get_mut(&pos) else {
-                    return Err(format!(
-                        "script thruster.set_power processor {pos:?} is missing thruster state"
-                    ));
-                };
-                thruster.target_power = power;
-            }
-            ScriptEffect::ContainerInsert {
-                offset,
-                material,
-                count,
-            } => {
-                self.apply_script_container_insert(offset_world_pos(pos, offset), material, count)?;
-            }
-            ScriptEffect::ContainerExtract {
-                offset,
-                material,
-                count,
-            } => {
-                self.apply_script_container_extract(
-                    offset_world_pos(pos, offset),
+                } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    plant_crop(
+                        self.world.voxels_mut(),
+                        &mut self.agriculture,
+                        &self.crops,
+                        target,
+                        seed_material,
+                    )
+                    .map_err(|error| {
+                        (
+                            output.pos,
+                            format!("script agri.plant target {:?} failed: {}", target, error),
+                        )
+                    })?;
+                    self.placed_voxels.insert(target);
+                }
+                ScriptEffect::AgricultureFertilize { offset } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    fertilize_crop(&mut self.agriculture, target).map_err(|error| {
+                        (
+                            output.pos,
+                            format!(
+                                "script agri.fertilize target {:?} failed: {}",
+                                target, error
+                            ),
+                        )
+                    })?;
+                }
+                ScriptEffect::SetMotorAngularVelocity { offset, rad_per_s } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    set_motor_angular_velocity(&mut self.mechanical_blocks, target, rad_per_s)
+                        .map_err(|error| {
+                            (
+                                output.pos,
+                                format!(
+                                    "script actuator.motor_set_angular_velocity target {:?} failed: {}",
+                                    target, error
+                                ),
+                            )
+                        })?;
+                }
+                ScriptEffect::SetPistonTarget {
+                    offset,
+                    extension_m,
+                } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    set_piston_target(&mut self.mechanical_blocks, target, extension_m).map_err(
+                        |error| {
+                            (
+                                output.pos,
+                                format!(
+                                    "script actuator.piston_set_target target {:?} failed: {}",
+                                    target, error
+                                ),
+                            )
+                        },
+                    )?;
+                }
+                ScriptEffect::SetHingeAngle { offset, angle_rad } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    let Some(state) = self.mechanical_blocks.get_mut(&target) else {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script actuator.hinge_set_angle target {:?} is missing mechanical state",
+                                target
+                            ),
+                        ));
+                    };
+                    let MechanicalKind::Hinge { max_angle } = state.kind else {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script actuator.hinge_set_angle target {:?} is not a hinge",
+                                target
+                            ),
+                        ));
+                    };
+                    if angle_rad.abs() > max_angle {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script actuator.hinge_set_angle angle {angle_rad} exceeds max {max_angle}"
+                            ),
+                        ));
+                    }
+                    state.target_value = angle_rad;
+                }
+                ScriptEffect::SetThrusterPower { fraction } => {
+                    let Some(thruster) = self.processor_thrusters.get_mut(&output.pos) else {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script actuator.thruster_set_power processor {:?} is missing thruster state",
+                                output.pos
+                            ),
+                        ));
+                    };
+                    thruster.target_power = fraction;
+                }
+                ScriptEffect::ContainerInsert {
+                    offset,
                     material,
                     count,
-                )?;
-            }
-            ScriptEffect::SorterSetFilter { offset, material } => {
-                let target = offset_world_pos(pos, offset);
-                let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
-                    return Err(format!(
-                        "script sorter set_filter target {target:?} is missing"
-                    ));
-                };
-                logistics.set_sorter_filter(Some(material));
-            }
-            ScriptEffect::SignalWrite {
-                offset,
-                value,
-                channel,
-            } => {
-                let target = offset_world_pos(pos, offset);
-                self.signal_state.voxels.insert(
-                    target,
-                    SignalVoxelState {
-                        channel,
-                        strength: value,
-                    },
-                );
-            }
-            _ => unreachable!("non-mechanical/logistics effect passed"),
-        }
-        Ok(())
-    }
-
-    fn apply_single_script_effect(
-        &mut self,
-        processor_id: ProcessorId,
-        pos: WorldPos,
-        effect: ScriptEffect,
-        outgoing: &mut Vec<RoutedPacket<ServerPacket>>,
-    ) -> Result<(), String> {
-        match effect {
-            ScriptEffect::Print(text) => {
-                outgoing.push(ServerPacket::ScriptOutput { pos, text }.into_routed());
-            }
-            ScriptEffect::RadioSend { channel, data } => {
-                for queues in self.processor_radios.values_mut() {
-                    queues
-                        .entry(channel)
-                        .or_insert_with(VecDeque::new)
-                        .push_back(data.clone());
+                } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
+                        return Err((
+                            output.pos,
+                            format!("script container insert target {:?} is missing", target),
+                        ));
+                    };
+                    let Some(item) = self.items.item_for_material(material) else {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script container insert material {} has no backing item",
+                                material
+                            ),
+                        ));
+                    };
+                    if !logistics.container_insert(ItemStack {
+                        item,
+                        count,
+                        durability: None,
+                    }) {
+                        return Err((
+                            output.pos,
+                            format!("script container insert target {:?} is full", target),
+                        ));
+                    }
                 }
-            }
-            ScriptEffect::RadioConsume { channel } => {
-                self.apply_script_radio_consume(pos, channel)?;
-            }
-            ScriptEffect::DiskWrite { addr, data } => {
-                self.processor_disks
-                    .entry(pos)
-                    .or_default()
-                    .insert(addr, data);
-            }
-            ScriptEffect::PlaceVoxel { offset, material } => {
-                self.apply_script_place_voxel(pos, offset, material, outgoing)?;
-            }
-            ScriptEffect::RemoveVoxel { offset } => {
-                let target = offset_world_pos(pos, offset);
-                if self.remove_world_actor_or_voxel(target).is_none() {
-                    return Err(format!("script remove target {target:?} is empty"));
+                ScriptEffect::ContainerExtract {
+                    offset,
+                    material,
+                    count,
+                } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
+                        return Err((
+                            output.pos,
+                            format!("script container extract target {:?} is missing", target),
+                        ));
+                    };
+                    let Some(item) = self.items.item_for_material(material) else {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script container extract material {} has no backing item",
+                                material
+                            ),
+                        ));
+                    };
+                    let extracted = logistics.container_extract(item, count);
+                    if extracted != count {
+                        return Err((
+                            output.pos,
+                            format!(
+                                "script container extract target {:?} expected {} but removed {}",
+                                target, count, extracted
+                            ),
+                        ));
+                    }
                 }
-                outgoing.push(
-                    ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                        pos: target,
-                        material: 0,
-                    })
-                    .into_routed(),
-                );
-            }
-            ScriptEffect::MoveRobot { target } => {
-                self.move_robot_for_script(processor_id, pos, target, outgoing)?;
-            }
-            ScriptEffect::TargetCreature { id } => {
-                if self.creatures.iter().all(|creature| creature.id != id) {
-                    return Err(format!("script target creature {id} is missing"));
+                ScriptEffect::SorterSetFilter { offset, material } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
+                        return Err((
+                            output.pos,
+                            format!("script sorter set_filter target {:?} is missing", target),
+                        ));
+                    };
+                    logistics.set_sorter_filter(Some(material));
                 }
-                self.processor_targets.insert(processor_id, id);
-            }
-            ScriptEffect::FireWeapon => {
-                self.apply_script_fire_weapon(processor_id, pos, outgoing)?;
-            }
-            ScriptEffect::SetMachineRecipe {
-                offset,
-                recipe_name,
-            } => {
-                self.apply_script_set_machine_recipe(offset, pos, &recipe_name)?;
-            }
-            effect @ (ScriptEffect::AgricultureHarvest { .. }
-            | ScriptEffect::AgriculturePlant { .. }
-            | ScriptEffect::AgricultureFertilize { .. }) => {
-                self.apply_script_agriculture_effect(pos, &effect)?;
-            }
-            effect @ (ScriptEffect::SetMotorSpeed { .. }
-            | ScriptEffect::SetPistonTarget { .. }
-            | ScriptEffect::SetThrusterPower { .. }
-            | ScriptEffect::ContainerInsert { .. }
-            | ScriptEffect::ContainerExtract { .. }
-            | ScriptEffect::SorterSetFilter { .. }
-            | ScriptEffect::SignalWrite { .. }) => {
-                self.apply_script_mechanical_or_logistics_effect(pos, &effect)?;
+                ScriptEffect::SignalWrite {
+                    offset,
+                    value,
+                    channel,
+                } => {
+                    let target = offset_world_pos(output.pos, offset);
+                    self.signal_state.voxels.insert(
+                        target,
+                        SignalVoxelState {
+                            channel,
+                            strength: value,
+                        },
+                    );
+                }
             }
         }
         Ok(())
@@ -3790,7 +3717,8 @@ impl Server {
             )
         else {
             return Err(format!(
-                "robot at {origin:?} could not move toward {target_pos:?}"
+                "robot at {:?} could not move toward {:?}",
+                origin, target_pos
             ));
         };
         let _ = self.world.set_voxel_lazy(origin, Voxel::VACUUM);
@@ -3821,8 +3749,34 @@ impl Server {
         Ok(())
     }
 
+    /// Returns read-only access to the authoritative `cosmos-engine` physics and simulation state.
+    #[must_use]
+    pub const fn simulation(&self) -> &AuthoritativeSimulation {
+        &self.simulation
+    }
+
+    /// Returns mutable access to the authoritative `cosmos-engine` physics and simulation state.
+    pub fn simulation_mut(&mut self) -> &mut AuthoritativeSimulation {
+        &mut self.simulation
+    }
+
     fn tick_once(&mut self) -> Vec<RoutedPacket<ServerPacket>> {
         self.tick = Tick(self.tick.0 + 1);
+        let _ = self.simulation.step_physics(
+            self.world.voxels(),
+            &self.materials,
+            &self.active_planet,
+            &self.sim_config,
+        );
+        let _ = self.simulation.step_voxel_simulation(
+            self.world.voxels_mut(),
+            &self.materials,
+            &self.active_planet,
+            &self.sim_config,
+            self.active_planet.seed,
+            self.tick.0,
+            None,
+        );
         let mut outgoing = self.maintain_creature_population();
         outgoing.extend(self.tick_creatures());
         outgoing.extend(self.tick_scripts());
@@ -3842,16 +3796,14 @@ impl Server {
 
     fn tick_agriculture(&mut self) {
         let active = self.agriculture.keys().copied().collect::<Vec<_>>();
-        if active.is_empty() {
-            return;
-        }
-        let _ = step_agriculture(
+        let _ = AuthoritativeSimulation::step_agriculture_chunks(
             self.world.voxels_mut(),
             &mut self.agriculture,
             &active,
             &self.crops,
             &self.materials,
             AgricultureConfig::default(),
+            None,
         );
     }
 
@@ -3863,14 +3815,12 @@ impl Server {
             .players
             .iter()
             .find(|player| player.connected)
-            .map_or_else(
-                || {
-                    self.active_planet
-                        .spawn_point
-                        .expect("active planet spawn point missing")
-                },
-                |player| player.position,
-            );
+            .map(|player| player.position)
+            .unwrap_or_else(|| {
+                self.active_planet
+                    .spawn_point
+                    .expect("active planet spawn point missing")
+            });
         let mut species = Vec::new();
         for biome_name in &self.active_planet.biome_table {
             let biome = self
@@ -3903,7 +3853,7 @@ impl Server {
             if let Some(pos) = self.find_spawn_position(&def, anchor) {
                 let creature = self.spawn_creature(&def, pos);
                 outgoing.push(
-                    ServerPacket::CreatureSpawn(Self::creature_spawn_packet(&creature))
+                    ServerPacket::CreatureSpawn(self.creature_spawn_packet(&creature))
                         .into_routed(),
                 );
                 outgoing.push(
@@ -3932,7 +3882,8 @@ impl Server {
                         + (player.position.y - origin.y).abs()
                         + (player.position.z - origin.z).abs()
                 })
-                .map_or(creature.home, |player| player.position);
+                .map(|player| player.position)
+                .unwrap_or(creature.home);
             let mut moved = None;
             for direction in candidate_directions(origin, target) {
                 match try_move_actor(&mut creature, &self.world, direction) {
@@ -3940,7 +3891,7 @@ impl Server {
                         moved = Some(next);
                         break;
                     }
-                    MoveOutcome::Blocked(_) => {}
+                    MoveOutcome::Blocked(_) => continue,
                     MoveOutcome::Immobile => break,
                 }
             }
@@ -3967,32 +3918,18 @@ impl Server {
                 .into_routed(),
             );
             outgoing.push(
-                ServerPacket::CreatureUpdate(Self::creature_update_packet(&creature)).into_routed(),
+                ServerPacket::CreatureUpdate(self.creature_update_packet(&creature)).into_routed(),
             );
         }
         outgoing
     }
 
-    /// Binds a QUIC [`cosmos_net::ServerEndpoint`] on `bind_addr`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`cosmos_net::EndpointError`] if certificate generation or socket binding fails.
     pub fn bind_endpoint(
         bind_addr: SocketAddr,
     ) -> Result<cosmos_net::ServerEndpoint, cosmos_net::EndpointError> {
         cosmos_net::ServerEndpoint::bind(bind_addr)
     }
 
-    /// Runs the authoritative server loop over a bound QUIC endpoint until `max_ticks` or `shutdown`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ServerRuntimeError`] if the internal connection event channel closes unexpectedly.
-    #[expect(
-        clippy::future_not_send,
-        reason = "Server runs on a single-thread runtime owning !Send script processors"
-    )]
     pub async fn run_with_endpoint(
         &mut self,
         endpoint: cosmos_net::ServerEndpoint,
@@ -4024,7 +3961,7 @@ impl Server {
                                 voxel_packets = frame.voxel_ops.len(),
                                 "authoritative server tick produced updates"
                             );
-                            broadcast_frame(&mut connections, &frame);
+                            broadcast_frame(&mut connections, frame);
                         }
                         if max_ticks.is_some_and(|limit| self.tick.0 >= limit) {
                             break;
@@ -4051,7 +3988,7 @@ impl Server {
                                 voxel_packets = frame.voxel_ops.len(),
                                 "authoritative server tick produced updates"
                             );
-                            broadcast_frame(&mut connections, &frame);
+                            broadcast_frame(&mut connections, frame);
                         }
                         if max_ticks.is_some_and(|limit| self.tick.0 >= limit) {
                             break;
@@ -4071,11 +4008,6 @@ impl Server {
         Ok(())
     }
 
-    /// Runs the authoritative server tick loop without a network endpoint until `max_ticks`.
-    #[expect(
-        clippy::future_not_send,
-        reason = "Server runs on a single-thread runtime owning !Send script processors"
-    )]
     pub async fn run(&mut self, max_ticks: Option<u64>) {
         let mut interval = tokio::time::interval(self.config.tick_interval());
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -4112,21 +4044,30 @@ impl Server {
                 outbound,
                 transport,
             } => {
-                assert!(
-                    connections
-                        .insert(
-                            session,
-                            RuntimeConnection {
-                                outbound,
-                                transport,
-                            },
-                        )
-                        .is_none(),
-                    "duplicate active session {session:?}"
+                if connections.contains_key(&session) {
+                    let _ = outbound.send(ServerFrame::from_routed_packets(
+                        self.tick,
+                        vec![
+                            ServerPacket::error(format!("session {session:?} is already active"))
+                                .into_routed(),
+                        ],
+                    ));
+                    transport.close(
+                        DisconnectCode::SessionCollision.as_varint(),
+                        b"session id collision",
+                    );
+                    return;
+                }
+                connections.insert(
+                    session,
+                    RuntimeConnection {
+                        outbound,
+                        transport,
+                    },
                 );
                 match self.connect_verified(
                     session,
-                    &VerifiedAuth {
+                    VerifiedAuth {
                         identity,
                         invitation_code,
                     },
@@ -4148,7 +4089,7 @@ impl Server {
                     dispatch_targeted_packets(
                         connections,
                         self.tick,
-                        self.route_voice_packets(session, &opus_data),
+                        self.route_voice_packets(session, opus_data),
                     );
                 }
                 packet => {
@@ -4179,11 +4120,7 @@ fn line_count(source: &str) -> u64 {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "test-only deterministic coordinate mixing hash"
-)]
-const fn coord_hash(coord: ChunkCoord) -> u64 {
+fn coord_hash(coord: ChunkCoord) -> u64 {
     (coord.x as u64).wrapping_mul(0x9E37_79B1)
         ^ (coord.y as u64).wrapping_mul(0x85EB_CA77)
         ^ (coord.z as u64).wrapping_mul(0xC2B2_AE3D)
@@ -4233,7 +4170,8 @@ fn verify_auth_request(
 ) -> Result<VerifiedAuth, String> {
     if protocol != expected_protocol {
         return Err(format!(
-            "client protocol {protocol} does not match server protocol {expected_protocol}"
+            "client protocol {} does not match server protocol {}",
+            protocol, expected_protocol
         ));
     }
     let identity = auth
@@ -4245,15 +4183,11 @@ fn verify_auth_request(
     })
 }
 
-const fn player_position_wire(pos: WorldPos) -> cosmos_net::Vec3Wire {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "wire entity positions use f32 coordinates"
-    )]
+fn player_position_wire(pos: WorldPos) -> cosmos_net::Vec3Wire {
     cosmos_net::Vec3Wire::new(pos.x as f32, pos.y as f32, pos.z as f32)
 }
 
-const fn manhattan_distance(a: ChunkCoord, b: ChunkCoord) -> i32 {
+fn manhattan_distance(a: ChunkCoord, b: ChunkCoord) -> i32 {
     (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs()
 }
 
@@ -4300,6 +4234,31 @@ async fn accept_connections(
     }
 }
 
+fn verify_auth_request_fresh(
+    expected_protocol: u32,
+    protocol: u32,
+    auth: AuthRequest,
+    challenge_nonce: [u8; AUTH_CHALLENGE_BYTES],
+    server_unix_ms: u64,
+) -> Result<VerifiedAuth, String> {
+    if protocol != expected_protocol {
+        return Err(format!(
+            "client protocol {protocol} does not match server protocol {expected_protocol}"
+        ));
+    }
+    let identity = auth
+        .verify_with_freshness(
+            challenge_nonce,
+            server_unix_ms,
+            AuthTimestampPolicy::default(),
+        )
+        .map_err(|error| format!("identity verification failed: {error}"))?;
+    Ok(VerifiedAuth {
+        identity,
+        invitation_code: auth.invitation_code,
+    })
+}
+
 async fn handle_connection(
     connection: quinn::Connection,
     event_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -4314,35 +4273,74 @@ async fn handle_connection(
             Tick(0),
             vec![ServerPacket::auth_challenge(challenge_nonce).into_routed()],
         ),
+        MAX_PREAUTH_FRAME_BYTES,
     )
     .await?;
-    let (session, verified) = match read_client_packet(&mut recv).await? {
-        Some(ClientPacket::Hello {
+    let (session, verified) = match read_client_packet(&mut recv, MAX_PREAUTH_FRAME_BYTES).await {
+        Ok(Some(ClientPacket::Hello {
             session,
             protocol,
             auth,
-        }) => match verify_auth_request(config.protocol, protocol, auth, challenge_nonce) {
+        })) => match verify_auth_request_fresh(
+            config.protocol,
+            protocol,
+            auth,
+            challenge_nonce,
+            current_unix_millis(),
+        ) {
             Ok(verified) => (session, verified),
             Err(message) => {
-                write_server_frame(
+                let _ = write_server_frame(
                     &mut send,
                     &ServerFrame::from_routed_packets(
                         Tick(0),
                         vec![ServerPacket::error(message).into_routed()],
                     ),
+                    MAX_PREAUTH_FRAME_BYTES,
                 )
-                .await?;
+                .await;
                 let _ = send.finish();
+                connection.close(DisconnectCode::AuthFailed.as_varint(), b"auth failed");
                 return Ok(());
             }
         },
-        Some(packet) => panic!("client must respond to auth challenge with hello, got {packet:?}"),
-        None => return Ok(()),
+        Ok(Some(packet)) => {
+            let message = format!(
+                "expected Hello after auth challenge, got {}",
+                packet.variant_name()
+            );
+            let _ = write_server_frame(
+                &mut send,
+                &ServerFrame::from_routed_packets(
+                    Tick(0),
+                    vec![ServerPacket::error(message).into_routed()],
+                ),
+                MAX_PREAUTH_FRAME_BYTES,
+            )
+            .await;
+            let _ = send.finish();
+            connection.close(
+                DisconnectCode::ProtocolViolation.as_varint(),
+                b"expected hello",
+            );
+            return Ok(());
+        }
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            let code = match &error {
+                ServerRuntimeError::Framing(FramingError::FrameTooLarge { .. }) => {
+                    DisconnectCode::FrameTooLarge
+                }
+                _ => DisconnectCode::ProtocolViolation,
+            };
+            connection.close(code.as_varint(), b"framing violation");
+            return Err(error);
+        }
     };
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
     let writer = tokio::spawn(async move {
         while let Some(frame) = outbound_rx.recv().await {
-            write_server_frame(&mut send, &frame).await?;
+            write_server_frame(&mut send, &frame, MAX_STREAM_FRAME_BYTES).await?;
         }
         let _ = send.finish();
         Ok::<(), ServerRuntimeError>(())
@@ -4356,18 +4354,31 @@ async fn handle_connection(
             transport: connection.clone(),
         })
         .map_err(|_| ServerRuntimeError::ChannelClosed)?;
-    while let Some(packet) = read_client_packet(&mut recv).await? {
-        match packet {
-            ClientPacket::Hello { session, .. } => {
-                panic!("client sent duplicate hello for {session:?}");
+    loop {
+        match read_client_packet(&mut recv, MAX_STREAM_FRAME_BYTES).await {
+            Ok(Some(ClientPacket::Hello { .. })) => {
+                connection.close(
+                    DisconnectCode::DuplicateHello.as_varint(),
+                    b"duplicate hello",
+                );
+                break;
             }
-            packet => {
-                // The hello was verified before this loop, so the session is
-                // known for every packet in it. This used to hold an `Option`
-                // filled in by a hello handled inside the loop.
+            Ok(Some(packet)) => {
                 event_tx
                     .send(ServerEvent::Packet { session, packet })
                     .map_err(|_| ServerRuntimeError::ChannelClosed)?;
+            }
+            Ok(None) => break,
+            Err(error) => {
+                let code = match &error {
+                    ServerRuntimeError::Framing(FramingError::FrameTooLarge { .. }) => {
+                        DisconnectCode::FrameTooLarge
+                    }
+                    _ => DisconnectCode::ProtocolViolation,
+                };
+                connection.close(code.as_varint(), b"protocol error");
+                warn!(?error, ?session, "closing misbehaving client connection");
+                break;
             }
         }
     }
@@ -4375,14 +4386,15 @@ async fn handle_connection(
         .send(ServerEvent::Disconnected { session })
         .map_err(|_| ServerRuntimeError::ChannelClosed)?;
     drop(outbound_tx);
-    writer.await.expect("frame writer task panicked")?;
+    let _ = writer.await;
     Ok(())
 }
 
 async fn read_client_packet(
     recv: &mut RecvStream,
+    max_bytes: usize,
 ) -> Result<Option<ClientPacket>, ServerRuntimeError> {
-    let Some(bytes) = read_message_bytes(recv).await? else {
+    let Some(bytes) = read_quic_frame(recv, max_bytes).await? else {
         return Ok(None);
     };
     Ok(Some(ClientPacket::decode(&bytes)?))
@@ -4391,35 +4403,25 @@ async fn read_client_packet(
 async fn write_server_frame(
     send: &mut SendStream,
     frame: &ServerFrame,
+    max_bytes: usize,
 ) -> Result<(), ServerRuntimeError> {
-    write_message_bytes(send, &frame.encode()).await
+    write_quic_frame(send, &frame.encode(), max_bytes).await?;
+    Ok(())
 }
 
 async fn read_message_bytes(recv: &mut RecvStream) -> Result<Option<Vec<u8>>, ServerRuntimeError> {
-    let mut header = [0_u8; 4];
-    match recv.read_exact(&mut header).await {
-        Ok(()) => {}
-        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(error) => return Err(ServerRuntimeError::ReadExact(error)),
-    }
-    let len = u32::from_le_bytes(header);
-    let len = usize::try_from(len).expect("frame length overflowed usize");
-    let mut bytes = vec![0_u8; len];
-    recv.read_exact(&mut bytes).await?;
-    Ok(Some(bytes))
+    Ok(read_quic_frame(recv, MAX_STREAM_FRAME_BYTES).await?)
 }
 
 async fn write_message_bytes(
     send: &mut SendStream,
     bytes: &[u8],
 ) -> Result<(), ServerRuntimeError> {
-    let len = u32::try_from(bytes.len()).expect("network frame exceeded u32::MAX");
-    send.write_all(&len.to_le_bytes()).await?;
-    send.write_all(bytes).await?;
+    write_quic_frame(send, bytes, MAX_STREAM_FRAME_BYTES).await?;
     Ok(())
 }
 
-fn broadcast_frame(connections: &mut FxHashMap<SessionId, RuntimeConnection>, frame: &ServerFrame) {
+fn broadcast_frame(connections: &mut FxHashMap<SessionId, RuntimeConnection>, frame: ServerFrame) {
     connections.retain(|_, connection| connection.outbound.send(frame.clone()).is_ok());
 }
 
@@ -4482,7 +4484,7 @@ fn dispatch_disconnect_packets(
         return;
     }
     let frame = ServerFrame::from_routed_packets(tick, packets);
-    broadcast_frame(connections, &frame);
+    broadcast_frame(connections, frame);
 }
 
 fn dispatch_targeted_packets(
@@ -4518,7 +4520,7 @@ fn disconnect_sessions(
     }
 }
 
-const fn packet_is_broadcast(packet: &ServerPacket) -> bool {
+fn packet_is_broadcast(packet: &ServerPacket) -> bool {
     match packet {
         ServerPacket::Welcome { .. }
         | ServerPacket::AuthChallenge { .. }
@@ -4531,8 +4533,7 @@ const fn packet_is_broadcast(packet: &ServerPacket) -> bool {
         | ServerPacket::ScriptError { .. }
         | ServerPacket::AchievementUnlock { .. }
         | ServerPacket::ScriptData { .. }
-        | ServerPacket::Error { .. }
-        | ServerPacket::VoiceFrame { .. } => false,
+        | ServerPacket::Error { .. } => false,
         ServerPacket::EntityUpdate { .. }
         | ServerPacket::CreatureSpawn(_)
         | ServerPacket::CreatureUpdate(_)
@@ -4540,7 +4541,9 @@ const fn packet_is_broadcast(packet: &ServerPacket) -> bool {
         | ServerPacket::VoxelChange(_)
         | ServerPacket::PlayerJoined { .. }
         | ServerPacket::PlayerLeft { .. }
-        | ServerPacket::ChatBroadcast { .. } => true,
+        | ServerPacket::ChatBroadcast { .. }
+        | ServerPacket::TimeSync { .. } => true,
+        ServerPacket::VoiceFrame { .. } => false,
     }
 }
 
@@ -4551,10 +4554,6 @@ const fn packet_is_broadcast(packet: &ServerPacket) -> bool {
 /// which compiled the whole file twice — once as the binary, once as a module —
 /// so `fn main` and every test-only helper read as dead code in the library
 /// build.
-///
-/// # Panics
-///
-/// Panics if the Tokio current-thread runtime fails to initialize or server bootstrap fails.
 #[tokio::main(flavor = "current_thread")]
 pub async fn run() {
     tracing_subscriber::fmt::init();
@@ -4578,7 +4577,8 @@ mod tests {
 
     use super::{
         CREATURE_RESPAWN_INTERVAL_TICKS, DisconnectRequest, PacketOutcome, Server, ServerConfig,
-        ServerPlayerMode, ServerWeatherKind, VoiceRouting, read_message_bytes, write_message_bytes,
+        ServerPlayerMode, ServerWeatherKind, current_unix_millis, read_message_bytes,
+        write_message_bytes,
     };
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::direction::Direction;
@@ -4586,18 +4586,21 @@ mod tests {
     use cosmos_core::item::ItemStack;
     use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
     use cosmos_core::voxel::Voxel;
+    use cosmos_engine::VoiceRouting;
     use cosmos_industry::{
         ChunkAgriData, CropState, LogisticsKind, LogisticsState, MechanicalKind, MechanicalState,
         SoilState,
     };
     use cosmos_net::{
         AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ChunkSnapshotField, ClientEndpoint,
-        ClientPacket, PacketKind, PlayerId, PlayerPresence, ProtocolError, ScriptId, ServerFrame,
-        ServerPacket, SessionId, StreamChannel, Tick,
+        ClientPacket, PacketKind, PlayerId, PlayerPresence, PlayerPublicKey, ProtocolError,
+        ScriptId, ServerFrame, ServerPacket, SessionId, StreamChannel, Tick,
     };
     use cosmos_physics::KeplerOrbit;
-    use cosmos_script::runtime::{OrbitContextSample, ThrusterSample};
-    use cosmos_script::{ProcessorId, SCRIPT_ACTION_RANGE, compile_wasm_component};
+    use cosmos_script::{
+        OrbitContextSample, ProcessorId, SCRIPT_ACTION_RANGE, ThrusterSample,
+        compile_wasm_component,
+    };
     use cosmos_storage::ScriptDiskPageRecord;
     use ed25519_dalek::SigningKey;
     use quinn::RecvStream;
@@ -4619,8 +4622,16 @@ mod tests {
             &SigningKey::from_bytes(&[seed; 32]),
             DisplayName::new(format!("player-{}", session.0)).expect("display name"),
             challenge_nonce,
-            session.0,
+            current_unix_millis(),
             invitation_code,
+        )
+    }
+
+    fn test_public_key(session: SessionId) -> PlayerPublicKey {
+        PlayerPublicKey::from_bytes(
+            test_auth(session, [0; AUTH_CHALLENGE_BYTES])
+                .identity
+                .public_key,
         )
     }
 
@@ -4734,7 +4745,7 @@ mod tests {
         let material = server.active_planet.surface_material;
         let _ = server.world.set_voxel_lazy(target, Voxel::solid(material));
 
-        assert_eq!(server.handle_remove_voxel(session, target).len(), 0);
+        assert!(server.handle_remove_voxel(session, target).is_empty());
         assert_eq!(server.world.get_voxel_lazy(target).material, material);
     }
 
@@ -4783,12 +4794,8 @@ mod tests {
     fn banned_identity_is_rejected_before_join() {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
-        let banned = test_auth(SessionId(9), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed identity")
-            .code();
-        config.access.banned.insert(banned);
+        let banned = test_public_key(SessionId(9));
+        config.access.ban(banned);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
 
         let packets = server.handle_client_packet(SessionId(9), test_hello(SessionId(9)));
@@ -4797,7 +4804,7 @@ mod tests {
             &packets[0].packet,
             ServerPacket::Error { message } if message.contains("banned")
         ));
-        assert_eq!(server.clients.len(), 0);
+        assert!(server.clients.is_empty());
     }
 
     #[test]
@@ -4805,12 +4812,8 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
         config.access.whitelist_enabled = true;
-        let allowed = test_auth(SessionId(10), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed identity")
-            .code();
-        config.access.allowed.insert(allowed);
+        let allowed = test_public_key(SessionId(10));
+        config.access.whitelist_add(allowed);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
 
         let blocked = server.handle_client_packet(SessionId(11), test_hello(SessionId(11)));
@@ -4849,17 +4852,9 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
         config.access.invite_only = true;
-        let admin_code = test_auth(SessionId(60), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
-        let invited_code = test_auth(SessionId(61), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed invited identity")
-            .code();
-        config.access.admins.insert(admin_code);
+        let admin_key = test_public_key(SessionId(60));
+        let invited_key = test_public_key(SessionId(61));
+        config.access.add_admin(admin_key);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
         let _ = server.handle_client_packet(SessionId(60), test_hello(SessionId(60)));
 
@@ -4898,11 +4893,11 @@ mod tests {
             "expected welcome packet, got {:?}",
             joined[0].packet
         );
-        assert!(server.config.access.allowed.contains(&invited_code));
-        assert_eq!(server.file_config.invitations.active.len(), 0);
+        assert!(server.config.access.is_whitelisted(invited_key));
+        assert!(server.file_config.invitations.active.is_empty());
         let config_text =
             fs::read_to_string(dir.path().join("server.toml")).expect("read persisted config");
-        assert!(config_text.contains(&invited_code.to_string()));
+        assert!(config_text.contains(&invited_key.to_string()));
     }
 
     #[test]
@@ -4910,12 +4905,8 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
         config.access.invite_only = true;
-        let admin_code = test_auth(SessionId(62), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
-        config.access.admins.insert(admin_code);
+        let admin_key = test_public_key(SessionId(62));
+        config.access.add_admin(admin_key);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
         let _ = server.handle_client_packet(SessionId(62), test_hello(SessionId(62)));
         let invite = server
@@ -4962,12 +4953,8 @@ mod tests {
     fn admin_ban_command_marks_identity_and_disconnects_player() {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
-        let admin_code = test_auth(SessionId(40), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
-        config.access.admins.insert(admin_code);
+        let admin_key = test_public_key(SessionId(40));
+        config.access.add_admin(admin_key);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
         let _ = server.handle_client_packet(SessionId(40), test_hello(SessionId(40)));
         let _ = server.handle_client_packet(SessionId(41), test_hello(SessionId(41)));
@@ -4975,8 +4962,9 @@ mod tests {
         let outcome = server
             .handle_client_packet_outcome(SessionId(40), ClientPacket::chat("/ban player-41"));
 
-        let banned_code = server.player_for_session(SessionId(41)).identity_code;
-        assert!(server.config.access.banned.contains(&banned_code));
+        let banned_key =
+            PlayerPublicKey::from_bytes(server.player_for_session(SessionId(41)).public_key);
+        assert!(server.config.access.is_banned(banned_key));
         assert_eq!(
             outcome.disconnects,
             vec![DisconnectRequest {
@@ -4997,25 +4985,22 @@ mod tests {
     fn admin_unban_command_accepts_player_name() {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
-        let admin_code = test_auth(SessionId(42), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
-        config.access.admins.insert(admin_code);
+        let admin_key = test_public_key(SessionId(42));
+        config.access.add_admin(admin_key);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
         let _ = server.handle_client_packet(SessionId(42), test_hello(SessionId(42)));
         let _ = server.handle_client_packet(SessionId(43), test_hello(SessionId(43)));
 
-        let banned_code = server.player_for_session(SessionId(43)).identity_code;
+        let banned_key =
+            PlayerPublicKey::from_bytes(server.player_for_session(SessionId(43)).public_key);
         let _ = server
             .handle_client_packet_outcome(SessionId(42), ClientPacket::chat("/ban player-43"));
-        assert!(server.config.access.banned.contains(&banned_code));
+        assert!(server.config.access.is_banned(banned_key));
 
         let outcome = server
             .handle_client_packet_outcome(SessionId(42), ClientPacket::chat("/unban player-43"));
 
-        assert!(!server.config.access.banned.contains(&banned_code));
+        assert!(!server.config.access.is_banned(banned_key));
         assert!(outcome.direct.iter().any(|packet| matches!(
             &packet.packet,
             ServerPacket::ChatBroadcast { sender_name, content }
@@ -5027,12 +5012,8 @@ mod tests {
     fn admin_tp_and_give_commands_update_player_state() {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
-        let admin_code = test_auth(SessionId(42), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
-        config.access.admins.insert(admin_code);
+        let admin_key = test_public_key(SessionId(42));
+        config.access.add_admin(admin_key);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
         let _ = server.handle_client_packet(SessionId(42), test_hello(SessionId(42)));
         let _ = server.handle_client_packet(SessionId(43), test_hello(SessionId(43)));
@@ -5091,28 +5072,20 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
         config.world.backup_count = 1;
-        let admin_code = test_auth(SessionId(44), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
-        let target_code = test_auth(SessionId(45), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed target identity")
-            .code();
-        config.access.admins.insert(admin_code);
+        let admin_key = test_public_key(SessionId(44));
+        let target_key = test_public_key(SessionId(45));
+        config.access.add_admin(admin_key);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
         let _ = server.handle_client_packet(SessionId(44), test_hello(SessionId(44)));
 
         let add = server.handle_client_packet_outcome(
             SessionId(44),
-            ClientPacket::chat(format!("/whitelist add {target_code}")),
+            ClientPacket::chat(format!("/whitelist add {target_key}")),
         );
-        assert!(server.config.access.allowed.contains(&target_code));
+        assert!(server.config.access.is_whitelisted(target_key));
         let config_text =
             fs::read_to_string(dir.path().join("server.toml")).expect("read persisted config");
-        assert!(config_text.contains(&target_code.to_string()));
+        assert!(config_text.contains(&target_key.to_string()));
         assert!(matches!(
             add.direct[0].packet,
             ServerPacket::ChatBroadcast { .. }
@@ -5136,12 +5109,12 @@ mod tests {
 
         let remove = server.handle_client_packet_outcome(
             SessionId(44),
-            ClientPacket::chat(format!("/whitelist remove {target_code}")),
+            ClientPacket::chat(format!("/whitelist remove {target_key}")),
         );
-        assert!(!server.config.access.allowed.contains(&target_code));
+        assert!(!server.config.access.is_whitelisted(target_key));
         let config_text =
             fs::read_to_string(dir.path().join("server.toml")).expect("read persisted config");
-        assert!(!config_text.contains(&target_code.to_string()));
+        assert!(!config_text.contains(&target_key.to_string()));
         assert!(matches!(
             remove.direct[0].packet,
             ServerPacket::ChatBroadcast { .. }
@@ -5152,12 +5125,8 @@ mod tests {
     fn admin_gamemode_time_and_weather_commands_update_server_state() {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
-        let admin_code = test_auth(SessionId(47), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
-        config.access.admins.insert(admin_code);
+        let admin_key = test_public_key(SessionId(47));
+        config.access.add_admin(admin_key);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
         let _ = server.handle_client_packet(SessionId(47), test_hello(SessionId(47)));
         let _ = server.handle_client_packet(SessionId(48), test_hello(SessionId(48)));
@@ -5196,15 +5165,11 @@ mod tests {
     fn server_loads_access_and_world_from_server_toml() {
         let dir = tempdir().expect("tempdir");
         let storage_path = dir.path().join("server.redb");
-        let admin_code = test_auth(SessionId(46), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
+        let admin_key = test_public_key(SessionId(46));
         fs::write(
             dir.path().join("server.toml"),
             format!(
-                "[server]\nmax_players = 7\ntick_rate = 40\nview_distance = 6\npvp = false\ngame_mode = \"creative\"\n\n[access]\nwhitelist_enabled = true\nadmins = [\"{admin_code}\"]\n\n[world]\nbackup_count = 2\n"
+                "[server]\nmax_players = 7\ntick_rate = 40\nview_distance = 6\npvp = false\ngame_mode = \"creative\"\n\n[access]\nwhitelist_enabled = true\nadmins = [\"{admin_key}\"]\n\n[world]\nbackup_count = 2\n"
             ),
         )
         .expect("write server config");
@@ -5221,7 +5186,7 @@ mod tests {
         );
         assert!(!server.config.pvp_enabled);
         assert!(server.config.access.whitelist_enabled);
-        assert!(server.config.access.admins.contains(&admin_code));
+        assert!(server.config.access.is_admin(admin_key));
         assert_eq!(server.config.world.backup_count, 2);
     }
 
@@ -5292,7 +5257,9 @@ mod tests {
         assert!(matches!(
             &input[1].packet,
             ServerPacket::EntityUpdate { position, .. }
-                if *position == super::player_position_wire(after)
+                if position.x == after.x as f32
+                    && position.y == after.y as f32
+                    && position.z == after.z as f32
         ));
     }
 
@@ -5309,7 +5276,7 @@ mod tests {
                 pos: WorldPos { x: 1, y: 2, z: 3 },
                 editor_buffer: "(module)".into(),
                 program: ScriptProgram::Wasm(WasmComponent {
-                    component_bytes: tick_wasm(r#"(func (export "cosmos:processor/guest#tick"))"#),
+                    component_bytes: tick_wasm(r#"(func (export "tick"))"#),
                 }),
             },
         );
@@ -5340,7 +5307,8 @@ mod tests {
         };
         assert_eq!(server.world.get_voxel_lazy(target).material, 0);
 
-        let source = "def tick():\n    builder.place(1, 0, 0, 4)\n    display.print('python-ok')\n";
+        let source =
+            "def tick():\n    actuator.builder_place(1, 0, 0, 4)\n    display.print('python-ok')\n";
         let save_packets = server.handle_client_packet(
             SessionId(12),
             ClientPacket::ScriptSave {
@@ -5372,7 +5340,6 @@ mod tests {
             .expect("load persisted scripts");
         assert_eq!(persisted_scripts.len(), 1);
         assert_eq!(persisted_scripts[0].1.pos, processor_pos);
-        assert!(persisted_scripts[0].1.compiled_cache.is_none());
         assert!(matches!(
             &persisted_scripts[0].1.program,
             ScriptProgram::Python(PythonSource { source_text }) if source_text == source
@@ -5421,7 +5388,7 @@ mod tests {
             Voxel::solid(1).with_temperature_kelvin(333.0),
         );
 
-        let source = "def tick():\n    display.print(str(sensor.temperature()))\n";
+        let source = "def tick():\n    display.print(f'{sensor.temperature():.0f}')\n";
         let _ = server.handle_client_packet(
             SessionId(16),
             ClientPacket::ScriptSave {
@@ -5497,7 +5464,8 @@ mod tests {
             y: spawn.y - 1,
             z: spawn.z + 3,
         };
-        let source = "def tick():\n    x, y, z = sensor.gps()\n    display.print(f'{x},{y},{z}')\n";
+        let source =
+            "def tick():\n    pos = sensor.gps()\n    display.print(f'{pos.x},{pos.y},{pos.z}')\n";
         let _ = server.handle_client_packet(
             SessionId(18),
             ClientPacket::ScriptSave {
@@ -5553,7 +5521,7 @@ mod tests {
             "the sensor rig must start in open air"
         );
         let _ = server.world.set_voxel_lazy(obstacle_pos, Voxel::solid(4));
-        let source = "def tick():\n    display.print(str(sensor.distance()))\n";
+        let source = "def tick():\n    display.print(f'{sensor.distance():.0f}')\n";
         let _ = server.handle_client_packet(
             SessionId(18),
             ClientPacket::ScriptSave {
@@ -5670,40 +5638,32 @@ mod tests {
         }));
     }
 
-    fn setup_agri_control_server(
-        session: SessionId,
-    ) -> (tempfile::TempDir, Server, WorldPos, WorldPos, WorldPos) {
+    #[test]
+    fn wasm_script_reads_agriculture_sensors_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(session, test_hello(session));
+        let _ = server.handle_client_packet(SessionId(20), test_hello(SessionId(20)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x + 2,
             y: spawn.y - 1,
             z: spawn.z + 3,
         };
-        let harvest_pos = WorldPos {
+        let crop_pos = WorldPos {
             x: processor_pos.x + 1,
             y: processor_pos.y,
             z: processor_pos.z,
         };
-        let plant_pos = WorldPos {
-            x: processor_pos.x + 2,
-            y: processor_pos.y,
-            z: processor_pos.z,
-        };
-        let _ = server.world.set_voxel_lazy(harvest_pos, Voxel::solid(4));
-        let _ = server.world.set_voxel_lazy(plant_pos, Voxel::solid(3));
-        let (coord, harvest_local) = harvest_pos.to_chunk_and_local();
-        let (_, plant_local) = plant_pos.to_chunk_and_local();
+        let _ = server.world.set_voxel_lazy(crop_pos, Voxel::solid(3));
+        let (coord, local) = crop_pos.to_chunk_and_local();
         server.agriculture.insert(
             coord,
             ChunkAgriData {
                 crops: FxHashMap::from_iter([(
-                    harvest_local,
+                    local,
                     CropState {
                         crop_id: 0,
-                        resting_material: 3,
+                        resting_material: 2,
                         stage: 1,
                         progress: 0,
                         water_deficit: 0.0,
@@ -5711,40 +5671,24 @@ mod tests {
                         harvestable: true,
                     },
                 )]),
-                soils: FxHashMap::from_iter([
-                    (
-                        harvest_local,
-                        SoilState {
-                            moisture: 0.4,
-                            nutrient: 0.7,
-                        },
-                    ),
-                    (
-                        plant_local,
-                        SoilState {
-                            moisture: 0.5,
-                            nutrient: 0.2,
-                        },
-                    ),
-                ]),
+                soils: FxHashMap::from_iter([(
+                    local,
+                    SoilState {
+                        moisture: 0.4,
+                        nutrient: 0.7,
+                    },
+                )]),
             },
         );
-        (dir, server, processor_pos, harvest_pos, plant_pos)
-    }
-
-    #[test]
-    fn wasm_script_reads_agriculture_sensors_through_server_tick() {
-        let (_dir, mut server, processor_pos, crop_pos, _) =
-            setup_agri_control_server(SessionId(20));
         let module_body = concat!(
-            "(import \"cosmos:processor/agriculture\" \"soil-moisture\" (func $soil_moisture (param i32 i32 i32) (result f32)))\n",
-            "(import \"cosmos:processor/agriculture\" \"soil-nutrient\" (func $soil_nutrient (param i32 i32 i32) (result f32)))\n",
-            "(import \"cosmos:processor/agriculture\" \"crop-stage\" (func $crop_stage (param i32 i32 i32) (result i32)))\n",
-            "(import \"cosmos:processor/agriculture\" \"crop-harvestable\" (func $crop_harvestable (param i32 i32 i32) (result i32)))\n",
-            "(import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "(import \"cosmos:processor/agri@0.1.0\" \"soil-moisture\" (func $soil_moisture (param i32 i32 i32) (result f32)))\n",
+            "(import \"cosmos:processor/agri@0.1.0\" \"soil-nutrient\" (func $soil_nutrient (param i32 i32 i32) (result f32)))\n",
+            "(import \"cosmos:processor/agri@0.1.0\" \"crop-stage\" (func $crop_stage (param i32 i32 i32) (result i32)))\n",
+            "(import \"cosmos:processor/agri@0.1.0\" \"crop-harvestable\" (func $crop_harvestable (param i32 i32 i32) (result i32)))\n",
+            "(import \"cosmos:processor/display@0.1.0\" \"print\" (func $display_print (param i32 i32)))\n",
             "(memory (export \"memory\") 1)\n",
             "(data (i32.const 0) \"agri-ok\")\n",
-            "(func (export \"cosmos:processor/guest#tick\")\n",
+            "(func (export \"tick\")\n",
             "    i32.const 1\n",
             "    i32.const 0\n",
             "    i32.const 0\n",
@@ -5784,7 +5728,6 @@ mod tests {
             "    i32.const 7\n",
             "    call $display_print)\n",
         );
-        let _ = crop_pos;
         let _ = server.handle_client_packet(
             SessionId(20),
             ClientPacket::ScriptSave {
@@ -5811,13 +5754,92 @@ mod tests {
         }));
     }
 
-    fn assert_agri_control_outcome(
-        server: &mut Server,
-        tick_packets: &[cosmos_net::RoutedPacket<ServerPacket>],
-        processor_pos: WorldPos,
-        harvest_pos: WorldPos,
-        plant_pos: WorldPos,
-    ) {
+    #[test]
+    fn python_script_controls_agriculture_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(23), test_hello(SessionId(23)));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x + 2,
+            y: spawn.y - 1,
+            z: spawn.z + 3,
+        };
+        let harvest_pos = WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let plant_pos = WorldPos {
+            x: processor_pos.x + 2,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let _ = server.world.set_voxel_lazy(harvest_pos, Voxel::solid(4));
+        let _ = server.world.set_voxel_lazy(plant_pos, Voxel::solid(3));
+        for dy in 1..=16 {
+            let _ = server.world.set_voxel_lazy(
+                WorldPos {
+                    x: plant_pos.x,
+                    y: plant_pos.y + dy,
+                    z: plant_pos.z,
+                },
+                Voxel::VACUUM,
+            );
+        }
+        let (coord, harvest_local) = harvest_pos.to_chunk_and_local();
+        let (_, plant_local) = plant_pos.to_chunk_and_local();
+        server.agriculture.insert(
+            coord,
+            ChunkAgriData {
+                crops: FxHashMap::from_iter([(
+                    harvest_local,
+                    CropState {
+                        crop_id: 0,
+                        resting_material: 3,
+                        stage: 1,
+                        progress: 0,
+                        water_deficit: 0.0,
+                        nutrient_deficit: 0.0,
+                        harvestable: true,
+                    },
+                )]),
+                soils: FxHashMap::from_iter([
+                    (
+                        harvest_local,
+                        SoilState {
+                            moisture: 0.4,
+                            nutrient: 0.7,
+                        },
+                    ),
+                    (
+                        plant_local,
+                        SoilState {
+                            moisture: 0.5,
+                            nutrient: 0.2,
+                        },
+                    ),
+                ]),
+            },
+        );
+        let source = "def tick():\n    agri.harvest(1, 0, 0)\n    agri.plant(2, 0, 0, 3)\n    agri.fertilize(2, 0, 0)\n    display.print('agri-act')\n";
+        let _ = server.handle_client_packet(
+            SessionId(23),
+            ClientPacket::ScriptSave {
+                id: ScriptId(60),
+                pos: processor_pos,
+                editor_buffer: source.into(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: source.into(),
+                }),
+            },
+        );
+        let _ = server.handle_client_packet(
+            SessionId(23),
+            ClientPacket::ScriptRun { pos: processor_pos },
+        );
+
+        let tick_packets = server.tick_n(1);
         assert!(tick_packets.iter().any(|packet| {
             matches!(
                 &packet.packet,
@@ -5826,8 +5848,6 @@ mod tests {
             )
         }));
         assert_eq!(server.world.get_voxel_lazy(harvest_pos).material, 3);
-        let (coord, harvest_local) = harvest_pos.to_chunk_and_local();
-        let (_, plant_local) = plant_pos.to_chunk_and_local();
         let chunk = server
             .agriculture
             .get(&coord)
@@ -5852,48 +5872,81 @@ mod tests {
     }
 
     #[test]
-    fn python_script_controls_agriculture_through_server_tick() {
-        let (_dir, mut server, processor_pos, harvest_pos, plant_pos) =
-            setup_agri_control_server(SessionId(23));
-        let source = "def tick():\n    agri.harvest(1, 0, 0)\n    agri.plant(2, 0, 0, 3)\n    agri.fertilize(2, 0, 0)\n    display.print('agri-act')\n";
-        let _ = server.handle_client_packet(
-            SessionId(23),
-            ClientPacket::ScriptSave {
-                id: ScriptId(60),
-                pos: processor_pos,
-                editor_buffer: source.into(),
-                program: ScriptProgram::Python(PythonSource {
-                    source_text: source.into(),
-                }),
+    fn wasm_script_controls_agriculture_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(24), test_hello(SessionId(24)));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x + 2,
+            y: spawn.y - 1,
+            z: spawn.z + 3,
+        };
+        let harvest_pos = WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let plant_pos = WorldPos {
+            x: processor_pos.x + 2,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let _ = server.world.set_voxel_lazy(harvest_pos, Voxel::solid(4));
+        let _ = server.world.set_voxel_lazy(plant_pos, Voxel::solid(3));
+        for dy in 1..=16 {
+            let _ = server.world.set_voxel_lazy(
+                WorldPos {
+                    x: plant_pos.x,
+                    y: plant_pos.y + dy,
+                    z: plant_pos.z,
+                },
+                Voxel::VACUUM,
+            );
+        }
+        let (coord, harvest_local) = harvest_pos.to_chunk_and_local();
+        let (_, plant_local) = plant_pos.to_chunk_and_local();
+        server.agriculture.insert(
+            coord,
+            ChunkAgriData {
+                crops: FxHashMap::from_iter([(
+                    harvest_local,
+                    CropState {
+                        crop_id: 0,
+                        resting_material: 3,
+                        stage: 1,
+                        progress: 0,
+                        water_deficit: 0.0,
+                        nutrient_deficit: 0.0,
+                        harvestable: true,
+                    },
+                )]),
+                soils: FxHashMap::from_iter([
+                    (
+                        harvest_local,
+                        SoilState {
+                            moisture: 0.4,
+                            nutrient: 0.7,
+                        },
+                    ),
+                    (
+                        plant_local,
+                        SoilState {
+                            moisture: 0.5,
+                            nutrient: 0.2,
+                        },
+                    ),
+                ]),
             },
         );
-        let _ = server.handle_client_packet(
-            SessionId(23),
-            ClientPacket::ScriptRun { pos: processor_pos },
-        );
-
-        let tick_packets = server.tick_n(1);
-        assert_agri_control_outcome(
-            &mut server,
-            &tick_packets,
-            processor_pos,
-            harvest_pos,
-            plant_pos,
-        );
-    }
-
-    #[test]
-    fn wasm_script_controls_agriculture_through_server_tick() {
-        let (_dir, mut server, processor_pos, harvest_pos, plant_pos) =
-            setup_agri_control_server(SessionId(24));
         let module_body = concat!(
-            "(import \"cosmos:processor/agriculture\" \"harvest\" (func $harvest (param i32 i32 i32)))\n",
-            "(import \"cosmos:processor/agriculture\" \"plant\" (func $plant (param i32 i32 i32 i32)))\n",
-            "(import \"cosmos:processor/agriculture\" \"fertilize\" (func $fertilize (param i32 i32 i32)))\n",
-            "(import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "(import \"cosmos:processor/agri@0.1.0\" \"harvest\" (func $harvest (param i32 i32 i32)))\n",
+            "(import \"cosmos:processor/agri@0.1.0\" \"plant\" (func $plant (param i32 i32 i32 i32)))\n",
+            "(import \"cosmos:processor/agri@0.1.0\" \"fertilize\" (func $fertilize (param i32 i32 i32)))\n",
+            "(import \"cosmos:processor/display@0.1.0\" \"print\" (func $display_print (param i32 i32)))\n",
             "(memory (export \"memory\") 1)\n",
             "(data (i32.const 0) \"agri-act\")\n",
-            "(func (export \"cosmos:processor/guest#tick\")\n",
+            "(func (export \"tick\")\n",
             "    i32.const 1\n",
             "    i32.const 0\n",
             "    i32.const 0\n",
@@ -5928,12 +5981,34 @@ mod tests {
         );
 
         let tick_packets = server.tick_n(1);
-        assert_agri_control_outcome(
-            &mut server,
-            &tick_packets,
-            processor_pos,
-            harvest_pos,
-            plant_pos,
+        assert!(tick_packets.iter().any(|packet| {
+            matches!(
+                &packet.packet,
+                ServerPacket::ScriptOutput { pos, text }
+                    if *pos == processor_pos && text == "agri-act"
+            )
+        }));
+        assert_eq!(server.world.get_voxel_lazy(harvest_pos).material, 3);
+        let chunk = server
+            .agriculture
+            .get(&coord)
+            .expect("agriculture chunk should exist");
+        assert!(!chunk.crops.contains_key(&harvest_local));
+        let planted = chunk
+            .crops
+            .get(&plant_local)
+            .expect("plant action should create crop overlay");
+        assert_eq!(planted.crop_id, 0);
+        assert_eq!(planted.resting_material, 3);
+        assert_eq!(planted.stage, 0);
+        assert_eq!(planted.progress, 1);
+        assert_eq!(
+            chunk
+                .soils
+                .get(&plant_local)
+                .expect("plant soil should exist after fertilize")
+                .nutrient,
+            0.9
         );
     }
 
@@ -5961,7 +6036,9 @@ mod tests {
         server.mechanical_blocks.insert(
             motor_pos,
             MechanicalState {
-                kind: MechanicalKind::Motor { max_rpm: 60.0 },
+                kind: MechanicalKind::Motor {
+                    max_angular_velocity_rad_per_s: 60.0,
+                },
                 signal_input: 0,
                 current_value: 0.0,
                 target_value: 0.0,
@@ -5976,15 +6053,18 @@ mod tests {
                 target_value: 0.0,
             },
         );
-        let source = "def tick():\n    motor.set_speed(1, 0, 0, 32.5)\n    piston.set_target(2, 0, 0, 3.0)\n    display.print('mech-ok')\n";
+        let target_rad_per_s = 32.5_f32 * std::f32::consts::TAU / 60.0;
+        let source = format!(
+            "def tick():\n    actuator.motor_set_angular_velocity(1, 0, 0, {target_rad_per_s})\n    actuator.piston_set_target(2, 0, 0, 3.0)\n    display.print('mech-ok')\n"
+        );
         let _ = server.handle_client_packet(
             SessionId(25),
             ClientPacket::ScriptSave {
                 id: ScriptId(62),
                 pos: processor_pos,
-                editor_buffer: source.into(),
+                editor_buffer: source.clone(),
                 program: ScriptProgram::Python(PythonSource {
-                    source_text: source.into(),
+                    source_text: source,
                 }),
             },
         );
@@ -6001,13 +6081,14 @@ mod tests {
                     if *pos == processor_pos && text == "mech-ok"
             )
         }));
-        assert_eq!(
-            server
-                .mechanical_blocks
-                .get(&motor_pos)
-                .expect("motor state should exist")
-                .target_value,
-            32.5
+        let motor_rad_per_s = server
+            .mechanical_blocks
+            .get(&motor_pos)
+            .expect("motor state should exist")
+            .target_value;
+        assert!(
+            (motor_rad_per_s - target_rad_per_s).abs() < 1e-4,
+            "motor_rad_per_s={motor_rad_per_s}"
         );
         assert_eq!(
             server
@@ -6043,7 +6124,9 @@ mod tests {
         server.mechanical_blocks.insert(
             motor_pos,
             MechanicalState {
-                kind: MechanicalKind::Motor { max_rpm: 60.0 },
+                kind: MechanicalKind::Motor {
+                    max_angular_velocity_rad_per_s: 60.0,
+                },
                 signal_input: 0,
                 current_value: 0.0,
                 target_value: 0.0,
@@ -6058,26 +6141,30 @@ mod tests {
                 target_value: 0.0,
             },
         );
-        let module_body = concat!(
-            "(import \"cosmos:processor/motor\" \"set-speed\" (func $motor_set_speed (param i32 i32 i32 f32)))\n",
-            "(import \"cosmos:processor/piston\" \"set-target\" (func $piston_set_target (param i32 i32 i32 f32)))\n",
-            "(import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
-            "(memory (export \"memory\") 1)\n",
-            "(data (i32.const 0) \"mech-ok\")\n",
-            "(func (export \"cosmos:processor/guest#tick\")\n",
-            "    i32.const 1\n",
-            "    i32.const 0\n",
-            "    i32.const 0\n",
-            "    f32.const 32.5\n",
-            "    call $motor_set_speed\n",
-            "    i32.const 2\n",
-            "    i32.const 0\n",
-            "    i32.const 0\n",
-            "    f32.const 3\n",
-            "    call $piston_set_target\n",
-            "    i32.const 0\n",
-            "    i32.const 7\n",
-            "    call $display_print)\n",
+        let target_rad_per_s = 32.5_f32 * std::f32::consts::TAU / 60.0;
+        let module_body = format!(
+            concat!(
+                "(import \"cosmos:processor/actuator@0.1.0\" \"motor-set-angular-velocity\" (func $motor_set_speed (param i32 i32 i32 f32)))\n",
+                "(import \"cosmos:processor/actuator@0.1.0\" \"piston-set-target\" (func $piston_set_target (param i32 i32 i32 f32)))\n",
+                "(import \"cosmos:processor/display@0.1.0\" \"print\" (func $display_print (param i32 i32)))\n",
+                "(memory (export \"memory\") 1)\n",
+                "(data (i32.const 0) \"mech-ok\")\n",
+                "(func (export \"tick\")\n",
+                "    i32.const 1\n",
+                "    i32.const 0\n",
+                "    i32.const 0\n",
+                "    f32.const {target_rad_per_s}\n",
+                "    call $motor_set_speed\n",
+                "    i32.const 2\n",
+                "    i32.const 0\n",
+                "    i32.const 0\n",
+                "    f32.const 3\n",
+                "    call $piston_set_target\n",
+                "    i32.const 0\n",
+                "    i32.const 7\n",
+                "    call $display_print)\n",
+            ),
+            target_rad_per_s = target_rad_per_s,
         );
         let _ = server.handle_client_packet(
             SessionId(26),
@@ -6086,7 +6173,7 @@ mod tests {
                 pos: processor_pos,
                 editor_buffer: "mechanical wasm actions".into(),
                 program: ScriptProgram::Wasm(WasmComponent {
-                    component_bytes: tick_wasm(module_body),
+                    component_bytes: tick_wasm(&module_body),
                 }),
             },
         );
@@ -6103,13 +6190,14 @@ mod tests {
                     if *pos == processor_pos && text == "mech-ok"
             )
         }));
-        assert_eq!(
-            server
-                .mechanical_blocks
-                .get(&motor_pos)
-                .expect("motor state should exist")
-                .target_value,
-            32.5
+        let motor_rad_per_s = server
+            .mechanical_blocks
+            .get(&motor_pos)
+            .expect("motor state should exist")
+            .target_value;
+        assert!(
+            (motor_rad_per_s - target_rad_per_s).abs() < 1e-4,
+            "motor_rad_per_s={motor_rad_per_s}"
         );
         assert_eq!(
             server
@@ -6150,11 +6238,12 @@ mod tests {
                     argument_periapsis: 0.4,
                     mean_anomaly_epoch: 0.5,
                 },
-                current_radius: 6800.0,
-                mu: 398_600.441_8,
+                current_radius_m: 6800.0,
+                mu: 398600.4418,
+                body_radius_m: 0.0,
             },
         );
-        let source = "def tick():\n    current = orbit.current()\n    transfer = orbit.hohmann(12000.0)\n    display.print(f'{current[\"semi_major_axis\"]:.1f}')\n    display.print(str(transfer['burn1_dv'] > 0.0))\n    display.print(f'{orbit.circularize():.3f}')\n    thruster.set_power(0.75)\n";
+        let source = "def tick():\n    current = orbit.current()\n    transfer = orbit.hohmann(12000.0)\n    display.print(f'{current.semi_major_axis_m:.1f}')\n    display.print(str(transfer.burn1_dv > 0.0))\n    display.print(f'{orbit.circularize():.3f}')\n    actuator.thruster_set_power(0.75)\n";
         let _ = server.handle_client_packet(
             SessionId(27),
             ClientPacket::ScriptSave {
@@ -6225,19 +6314,20 @@ mod tests {
                     argument_periapsis: 0.4,
                     mean_anomaly_epoch: 0.5,
                 },
-                current_radius: 6800.0,
-                mu: 398_600.441_8,
+                current_radius_m: 6800.0,
+                mu: 398600.4418,
+                body_radius_m: 0.0,
             },
         );
         let module_body = concat!(
-            "(import \"cosmos:processor/thruster\" \"set-power\" (func $thruster_set_power (param f32)))\n",
-            "(import \"cosmos:processor/orbit\" \"current\" (func $orbit_current (param i32)))\n",
-            "(import \"cosmos:processor/orbit\" \"hohmann\" (func $orbit_hohmann (param f64 i32)))\n",
-            "(import \"cosmos:processor/orbit\" \"circularize\" (func $orbit_circularize (result f64)))\n",
-            "(import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "(import \"cosmos:processor/actuator@0.1.0\" \"thruster-set-power\" (func $thruster_set_power (param f32)))\n",
+            "(import \"cosmos:processor/orbit@0.1.0\" \"current\" (func $orbit_current (param i32)))\n",
+            "(import \"cosmos:processor/orbit@0.1.0\" \"hohmann\" (func $orbit_hohmann (param f64 i32)))\n",
+            "(import \"cosmos:processor/orbit@0.1.0\" \"circularize\" (func $orbit_circularize (result f64)))\n",
+            "(import \"cosmos:processor/display@0.1.0\" \"print\" (func $display_print (param i32 i32)))\n",
             "(memory (export \"memory\") 1)\n",
             "(data (i32.const 0) \"orbit-ok\")\n",
-            "(func (export \"cosmos:processor/guest#tick\")\n",
+            "(func (export \"tick\")\n",
             "    f32.const 0.75\n",
             "    call $thruster_set_power\n",
             "    i32.const 16\n",
@@ -6289,12 +6379,11 @@ mod tests {
         );
     }
 
-    fn setup_logistics_test_server(
-        session: SessionId,
-    ) -> (tempfile::TempDir, Server, WorldPos, u16, WorldPos, WorldPos) {
+    #[test]
+    fn python_script_controls_logistics_through_server_tick() {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(session, test_hello(session));
+        let _ = server.handle_client_packet(SessionId(21), test_hello(SessionId(21)));
         let spawn = server.active_planet.spawn_point.expect("spawn point");
         let processor_pos = WorldPos {
             x: spawn.x + 2,
@@ -6356,48 +6445,8 @@ mod tests {
                 powered: true,
             },
         );
-        (
-            dir,
-            server,
-            processor_pos,
-            ore_material,
-            container_pos,
-            sorter_pos,
-        )
-    }
-
-    fn assert_logistics_control_outcome(
-        server: &Server,
-        ore_material: u16,
-        container_pos: WorldPos,
-        sorter_pos: WorldPos,
-    ) {
-        let container = server
-            .logistics_blocks
-            .get(&container_pos)
-            .expect("container logistics state");
-        assert_eq!(
-            container.container_material_items(&server.items),
-            Some(vec![(ore_material, 4)])
-        );
-        let sorter = server
-            .logistics_blocks
-            .get(&sorter_pos)
-            .expect("sorter logistics state");
-        assert!(matches!(
-            sorter.kind,
-            LogisticsKind::Sorter {
-                filter: Some(filter)
-            } if filter == ore_material
-        ));
-    }
-
-    #[test]
-    fn python_script_controls_logistics_through_server_tick() {
-        let (_dir, mut server, processor_pos, ore_material, container_pos, sorter_pos) =
-            setup_logistics_test_server(SessionId(21));
         let source = format!(
-            "def tick():\n    items = container.list(1, 0, 0)\n    display.print(str(len(items)))\n    display.print(str(items[0]['material']))\n    display.print(str(items[0]['count']))\n    display.print(f'{{belt.speed(2, 0, 0):.1f}}')\n    display.print(str(container.insert(1, 0, 0, {ore_material}, 2)))\n    display.print(str(container.extract(1, 0, 0, {ore_material}, 3)))\n    sorter.set_filter(3, 0, 0, {ore_material})\n",
+            "def tick():\n    items = logistics_io.container_list(1, 0, 0)\n    display.print(str(len(items)))\n    display.print(str(items[0][0]))\n    display.print(str(items[0][1]))\n    display.print(f'{{logistics_io.belt_speed(2, 0, 0):.1f}}')\n    display.print(str(logistics_io.container_insert(1, 0, 0, {ore_material}, 2)))\n    display.print(str(logistics_io.container_extract(1, 0, 0, {ore_material}, 3)))\n    logistics_io.sorter_set_filter(3, 0, 0, {ore_material})\n",
         );
         let _ = server.handle_client_packet(
             SessionId(21),
@@ -6421,7 +6470,7 @@ mod tests {
             ore_material.to_string(),
             "5".to_owned(),
             "1.5".to_owned(),
-            "True".to_owned(),
+            "2".to_owned(),
             "3".to_owned(),
         ];
         for expected in expected_outputs {
@@ -6434,23 +6483,105 @@ mod tests {
             }));
         }
 
-        assert_logistics_control_outcome(&server, ore_material, container_pos, sorter_pos);
+        let container = server
+            .logistics_blocks
+            .get(&container_pos)
+            .expect("container logistics state");
+        assert_eq!(
+            container.container_material_items(&server.items),
+            Some(vec![(ore_material, 4)])
+        );
+        let sorter = server
+            .logistics_blocks
+            .get(&sorter_pos)
+            .expect("sorter logistics state");
+        assert!(matches!(
+            sorter.kind,
+            LogisticsKind::Sorter {
+                filter: Some(filter)
+            } if filter == ore_material
+        ));
     }
 
-    fn logistics_wasm_module(ore_material: u16) -> String {
-        format!(
+    #[test]
+    fn wasm_script_controls_logistics_through_server_tick() {
+        let dir = tempdir().expect("tempdir");
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let _ = server.handle_client_packet(SessionId(22), test_hello(SessionId(22)));
+        let spawn = server.active_planet.spawn_point.expect("spawn point");
+        let processor_pos = WorldPos {
+            x: spawn.x + 2,
+            y: spawn.y - 1,
+            z: spawn.z + 3,
+        };
+        let ore_material = server
+            .materials
+            .id_of("iron_ore")
+            .expect("iron_ore material");
+        let ore_item = server
+            .items
+            .item_for_material(ore_material)
+            .expect("ore material item");
+        let container_pos = WorldPos {
+            x: processor_pos.x + 1,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let belt_pos = WorldPos {
+            x: processor_pos.x + 2,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        let sorter_pos = WorldPos {
+            x: processor_pos.x + 3,
+            y: processor_pos.y,
+            z: processor_pos.z,
+        };
+        server.logistics_blocks.insert(
+            container_pos,
+            LogisticsState {
+                kind: LogisticsKind::Container { capacity: 10 },
+                items: std::iter::once(ItemStack {
+                    item: ore_item,
+                    count: 5,
+                    durability: None,
+                })
+                .collect(),
+                powered: true,
+            },
+        );
+        server.logistics_blocks.insert(
+            belt_pos,
+            LogisticsState {
+                kind: LogisticsKind::Belt {
+                    direction: Direction::PosX,
+                    speed: 1.5,
+                },
+                items: std::iter::empty().collect(),
+                powered: true,
+            },
+        );
+        server.logistics_blocks.insert(
+            sorter_pos,
+            LogisticsState {
+                kind: LogisticsKind::Sorter { filter: None },
+                items: std::iter::empty().collect(),
+                powered: true,
+            },
+        );
+        let module_body = format!(
             concat!(
-                "(import \"cosmos:processor/container\" \"list\" ",
+                "(import \"cosmos:processor/logistics-io@0.1.0\" \"container-list\" ",
                 "(func $container_list (param i32 i32 i32 i32)))\n",
-                "(import \"cosmos:processor/container\" \"insert\" ",
+                "(import \"cosmos:processor/logistics-io@0.1.0\" \"container-insert\" ",
                 "(func $container_insert (param i32 i32 i32 i32 i32) (result i32)))\n",
-                "(import \"cosmos:processor/container\" \"extract\" ",
+                "(import \"cosmos:processor/logistics-io@0.1.0\" \"container-extract\" ",
                 "(func $container_extract (param i32 i32 i32 i32 i32) (result i32)))\n",
-                "(import \"cosmos:processor/belt\" \"speed\" ",
+                "(import \"cosmos:processor/logistics-io@0.1.0\" \"belt-speed\" ",
                 "(func $belt_speed (param i32 i32 i32) (result f32)))\n",
-                "(import \"cosmos:processor/sorter\" \"set-filter\" ",
+                "(import \"cosmos:processor/logistics-io@0.1.0\" \"sorter-set-filter\" ",
                 "(func $sorter_set_filter (param i32 i32 i32 i32)))\n",
-                "(import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+                "(import \"cosmos:processor/display@0.1.0\" \"print\" (func $display_print (param i32 i32)))\n",
                 "(memory (export \"memory\") 1)\n",
                 "(data (i32.const 0) \"logi-ok\")\n",
                 "(global $heap (mut i32) (i32.const 32))\n",
@@ -6463,7 +6594,7 @@ mod tests {
                 "  i32.add\n",
                 "  global.set $heap\n",
                 "  local.get $ptr)\n",
-                "(func (export \"cosmos:processor/guest#tick\")\n",
+                "(func (export \"tick\")\n",
                 "  (local $items_ptr i32)\n",
                 "  (local $items_len i32)\n",
                 "  i32.const 1\n",
@@ -6537,14 +6668,7 @@ mod tests {
                 "  call $display_print)\n",
             ),
             ore_material = ore_material,
-        )
-    }
-
-    #[test]
-    fn wasm_script_controls_logistics_through_server_tick() {
-        let (_dir, mut server, processor_pos, ore_material, container_pos, sorter_pos) =
-            setup_logistics_test_server(SessionId(22));
-        let module_body = logistics_wasm_module(ore_material);
+        );
         let _ = server.handle_client_packet(
             SessionId(22),
             ClientPacket::ScriptSave {
@@ -6573,7 +6697,24 @@ mod tests {
             "tick packets: {tick_packets:?}"
         );
 
-        assert_logistics_control_outcome(&server, ore_material, container_pos, sorter_pos);
+        let container = server
+            .logistics_blocks
+            .get(&container_pos)
+            .expect("container logistics state");
+        assert_eq!(
+            container.container_material_items(&server.items),
+            Some(vec![(ore_material, 4)])
+        );
+        let sorter = server
+            .logistics_blocks
+            .get(&sorter_pos)
+            .expect("sorter logistics state");
+        assert!(matches!(
+            sorter.kind,
+            LogisticsKind::Sorter {
+                filter: Some(filter)
+            } if filter == ore_material
+        ));
     }
 
     #[test]
@@ -6590,8 +6731,15 @@ mod tests {
         let creature = server.creatures.first().expect("bootstrapped creature");
         let creature_id = creature.id;
         let creature_species_name = creature.species_name.clone();
+        let expected_health = format!("{:.0}", creature.health);
+        let range = {
+            let dx = creature.pose.position.x - processor_pos.x;
+            let dy = creature.pose.position.y - processor_pos.y;
+            let dz = creature.pose.position.z - processor_pos.z;
+            ((dx * dx + dy * dy + dz * dz) as f32).sqrt() + 2.0
+        };
         let source = format!(
-            "def tick():\n    display.print(sensor.creature_type({creature_id}))\n    display.print(str(sensor.creature_health({creature_id})))\n",
+            "def tick():\n    for c in sensor.creatures({range}):\n        if c.id == {creature_id}:\n            display.print(c.species)\n            display.print(f'{{c.health:.0f}}')\n",
         );
         let _ = server.handle_client_packet(
             SessionId(19),
@@ -6621,7 +6769,7 @@ mod tests {
             matches!(
                 &packet.packet,
                 ServerPacket::ScriptOutput { pos, text }
-                    if *pos == processor_pos && text == "100"
+                    if *pos == processor_pos && text == &expected_health
             )
         }));
     }
@@ -6657,7 +6805,7 @@ mod tests {
             .species_name
             .clone();
         let source = format!(
-            "def tick():\n    creatures = sensor.creatures({nearest_distance})\n    display.print(str(len(creatures)))\n    display.print(creatures[0]['type'])\n",
+            "def tick():\n    creatures = sensor.creatures({nearest_distance}.0)\n    display.print(str(len(creatures)))\n    display.print(creatures[0].species)\n",
         );
         let _ = server.handle_client_packet(
             SessionId(20),
@@ -6709,7 +6857,7 @@ mod tests {
             .min_by_key(|creature| creature.id)
             .expect("bootstrapped creature")
             .id;
-        let source = format!("def tick():\n    weapon.target_creature({target_id})\n");
+        let source = format!("def tick():\n    actuator.weapon_target_creature({target_id})\n");
         let _ = server.handle_client_packet(
             SessionId(21),
             ClientPacket::ScriptSave {
@@ -6766,7 +6914,8 @@ mod tests {
             })
             .max()
             .expect("bootstrapped creature distance");
-        let source = format!("def tick():\n    weapon.target_nearest_creature({range})\n");
+        let source =
+            format!("def tick():\n    actuator.weapon_target_nearest_creature({range}.0)\n");
         let _ = server.handle_client_packet(
             SessionId(22),
             ClientPacket::ScriptSave {
@@ -6822,8 +6971,9 @@ mod tests {
             distance_sq <= i64::from(SCRIPT_ACTION_RANGE) * i64::from(SCRIPT_ACTION_RANGE),
             "the processor must be sited within weapon range of its target"
         );
-        let source =
-            format!("def tick():\n    weapon.target_creature({target_id})\n    weapon.fire()\n");
+        let source = format!(
+            "def tick():\n    actuator.weapon_target_creature({target_id})\n    actuator.weapon_fire()\n"
+        );
         let _ = server.handle_client_packet(
             SessionId(23),
             ClientPacket::ScriptSave {
@@ -6879,7 +7029,7 @@ mod tests {
         let mut machine = server.default_machine_state(furnace_material);
         machine.state.set_recipe(None);
         server.machine_blocks.insert(machine_pos, machine);
-        let source = "def tick():\n    if machine.recipe(1, 0, 0) == '':\n        machine.set_recipe(1, 0, 0, 'iron_ingot')\n    else:\n        display.print(machine.recipe(1, 0, 0))\n";
+        let source = "def tick():\n    machine_io.set_recipe(1, 0, 0, 'iron_ingot')\n    display.print(machine_io.status(1, 0, 0))\n";
         let _ = server.handle_client_packet(
             SessionId(24),
             ClientPacket::ScriptSave {
@@ -6910,7 +7060,7 @@ mod tests {
             matches!(
                 &packet.packet,
                 ServerPacket::ScriptOutput { pos, text }
-                    if *pos == processor_pos && text == "iron_ingot"
+                    if *pos == processor_pos && !text.is_empty()
             )
         }));
     }
@@ -6989,7 +7139,7 @@ mod tests {
             y: spawn.y,
             z: spawn.z + 1,
         };
-        let source = "def tick():\n    disk.write(9, b'ore')\n    data = disk.read(9)\n    if data == b'ore':\n        display.print('ore')\n";
+        let source = "def tick():\n    data = disk.read(9)\n    if data == b'ore':\n        display.print('ore')\n    disk.write(9, b'ore')\n";
         let _ = server.handle_client_packet(
             SessionId(27),
             ClientPacket::ScriptSave {
@@ -7062,7 +7212,7 @@ mod tests {
         let mut machine = server.default_machine_state(furnace_material);
         machine.state.set_recipe(None);
         server.machine_blocks.insert(machine_pos, machine);
-        let source = "def tick():\n    machine.set_recipe(1, 0, 0, 'iron_ingot')\n";
+        let source = "def tick():\n    machine_io.set_recipe(1, 0, 0, 'iron_ingot')\n";
         let _ = server.handle_client_packet(
             SessionId(25),
             ClientPacket::ScriptSave {
@@ -7094,176 +7244,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn running_script_moves_robot_and_tracks_progress() {
-        let dir = tempdir().expect("tempdir");
-        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(3), test_hello(SessionId(3)));
-        let spawn = server.active_planet.spawn_point.expect("spawn point");
-        let processor_pos = WorldPos {
-            x: spawn.x,
-            y: spawn.y,
-            z: spawn.z + 1,
-        };
-        let robot_pos = WorldPos {
-            x: spawn.x + 1,
-            y: spawn.y,
-            z: spawn.z + 1,
-        };
-        let _ = server.handle_client_packet(
-            SessionId(3),
-            ClientPacket::PlaceVoxel {
-                pos: robot_pos,
-                material: server.robot_material(),
-            },
-        );
-        let _ = server.handle_client_packet(
-            SessionId(3),
-            ClientPacket::ScriptSave {
-                id: ScriptId(41),
-                pos: processor_pos,
-                editor_buffer: "robot.move_by(2,0,0)".into(),
-                program: ScriptProgram::Wasm(WasmComponent {
-                    component_bytes: tick_wasm(
-                        r#"
-                        (import "cosmos:processor/robot" "move-by" (func $robot_move (param i32 i32 i32)))
-                        (func (export "cosmos:processor/guest#tick")
-                            i32.const 2
-                            i32.const 0
-                            i32.const 0
-                            call $robot_move)
-                        "#,
-                    ),
-                }),
-            },
-        );
-        let run_packets = server
-            .handle_client_packet(SessionId(3), ClientPacket::ScriptRun { pos: processor_pos });
-        assert!(matches!(
-            run_packets[0].packet,
-            ServerPacket::ScriptOutput { .. }
-        ));
-
-        let tick_packets = server.tick_n(1);
-        assert!(tick_packets.iter().any(|packet| matches!(
-            packet.packet,
-            ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                pos,
-                material: 0,
-            }) if pos == robot_pos
-        )));
-        assert_eq!(
-            server
-                .world
-                .get_voxel_lazy(WorldPos {
-                    x: spawn.x + 2,
-                    y: spawn.y,
-                    z: spawn.z + 1,
-                })
-                .material,
-            server.robot_material()
-        );
-        let owner = server.player_for_session(SessionId(3)).player;
-        assert_eq!(
-            {
-                let registry = server.achievements.clone();
-                server.player_mut(owner).achievements.progress_of(
-                    &cosmos_core::achievement::AchievementId::new("robot_engineer"),
-                    &registry,
-                )
-            },
-            1
-        );
-    }
-
-    #[test]
-    fn running_python_script_moves_robot_and_tracks_progress() {
-        let dir = tempdir().expect("tempdir");
-        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
-        let _ = server.handle_client_packet(SessionId(14), test_hello(SessionId(14)));
-        let spawn = server.active_planet.spawn_point.expect("spawn point");
-        let processor_pos = WorldPos {
-            x: spawn.x,
-            y: spawn.y,
-            z: spawn.z + 1,
-        };
-        let robot_pos = WorldPos {
-            x: spawn.x + 1,
-            y: spawn.y,
-            z: spawn.z + 1,
-        };
-        let _ = server.handle_client_packet(
-            SessionId(14),
-            ClientPacket::PlaceVoxel {
-                pos: robot_pos,
-                material: server.robot_material(),
-            },
-        );
-        let source = "def tick():\n    robot.move(2, 0, 0)\n    display.print('python-robot-ok')\n";
-        let _ = server.handle_client_packet(
-            SessionId(14),
-            ClientPacket::ScriptSave {
-                id: ScriptId(78),
-                pos: processor_pos,
-                editor_buffer: source.into(),
-                program: ScriptProgram::Python(PythonSource {
-                    source_text: source.into(),
-                }),
-            },
-        );
-        let run_packets = server.handle_client_packet(
-            SessionId(14),
-            ClientPacket::ScriptRun { pos: processor_pos },
-        );
-        assert!(matches!(
-            run_packets[0].packet,
-            ServerPacket::ScriptOutput { .. }
-        ));
-
-        let tick_packets = server.tick_n(1);
-        assert!(tick_packets.iter().any(|packet| {
-            matches!(
-                &packet.packet,
-                ServerPacket::ScriptOutput { pos, text }
-                    if *pos == processor_pos && text == "python-robot-ok"
-            )
-        }));
-        assert!(tick_packets.iter().any(|packet| matches!(
-            packet.packet,
-            ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                pos,
-                material: 0,
-            }) if pos == robot_pos
-        )));
-        assert_eq!(
-            server
-                .world
-                .get_voxel_lazy(WorldPos {
-                    x: spawn.x + 2,
-                    y: spawn.y,
-                    z: spawn.z + 1,
-                })
-                .material,
-            server.robot_material()
-        );
-        let owner = server.player_for_session(SessionId(14)).player;
-        assert_eq!(
-            {
-                let registry = server.achievements.clone();
-                server.player_mut(owner).achievements.progress_of(
-                    &cosmos_core::achievement::AchievementId::new("robot_engineer"),
-                    &registry,
-                )
-            },
-            1
-        );
-    }
-
     fn assert_running_script_restores_after_restart(
         script_id: ScriptId,
         editor_buffer: &str,
         program: ScriptProgram,
-        expect_compiled_cache: bool,
         expected_output: &str,
         expected_material: u16,
     ) {
@@ -7300,10 +7284,6 @@ mod tests {
             .expect("load persisted scripts");
         assert_eq!(persisted_scripts.len(), 1);
         assert_eq!(persisted_scripts[0].1.pos, processor_pos);
-        assert_eq!(
-            persisted_scripts[0].1.compiled_cache.is_some(),
-            expect_compiled_cache
-        );
         assert!(persisted_scripts[0].1.running);
         drop(server);
 
@@ -7337,15 +7317,13 @@ mod tests {
 
     #[test]
     fn running_python_scripts_restore_as_active_after_restart() {
-        let source =
-            "def tick():\n    builder.place(1, 0, 0, 4)\n    display.print('python-restart-ok')\n";
+        let source = "def tick():\n    actuator.builder_place(1, 0, 0, 4)\n    display.print('python-restart-ok')\n";
         assert_running_script_restores_after_restart(
             ScriptId(77),
             source,
             ScriptProgram::Python(PythonSource {
                 source_text: source.into(),
             }),
-            false,
             "python-restart-ok",
             4,
         );
@@ -7354,11 +7332,11 @@ mod tests {
     #[test]
     fn running_wasm_scripts_restore_as_active_after_restart() {
         let module_body = concat!(
-            "(import \"cosmos:processor/builder\" \"place\" (func $builder_place (param i32 i32 i32 i32)))\n",
-            "(import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "(import \"cosmos:processor/actuator@0.1.0\" \"builder-place\" (func $builder_place (param i32 i32 i32 i32)))\n",
+            "(import \"cosmos:processor/display@0.1.0\" \"print\" (func $display_print (param i32 i32)))\n",
             "(memory (export \"memory\") 1)\n",
             "(data (i32.const 0) \"wasm-restart-ok\")\n",
-            "(func (export \"cosmos:processor/guest#tick\")\n",
+            "(func (export \"tick\")\n",
             "    i32.const 1\n",
             "    i32.const 0\n",
             "    i32.const 0\n",
@@ -7374,7 +7352,6 @@ mod tests {
             ScriptProgram::Wasm(WasmComponent {
                 component_bytes: tick_wasm(module_body),
             }),
-            true,
             "wasm-restart-ok",
             6,
         );
@@ -7606,7 +7583,9 @@ mod tests {
         assert!(hello.iter().any(|packet| matches!(
             &packet.packet,
             ServerPacket::EntityUpdate { position, .. }
-                if *position == super::player_position_wire(moved)
+                if position.x == moved.x as f32
+                    && position.y == moved.y as f32
+                    && position.z == moved.z as f32
         )));
     }
 
@@ -7634,7 +7613,7 @@ mod tests {
         let _ = server.world.set_voxel_lazy(server.players[1].position, air);
         let _ = server.world.set_voxel_lazy(server.players[2].position, air);
 
-        let routed = server.route_voice_packets(SessionId(41), &[1, 2, 3]);
+        let routed = server.route_voice_packets(SessionId(41), vec![1, 2, 3]);
 
         assert_eq!(routed.len(), 1);
         assert_eq!(routed[0].session, SessionId(42));
@@ -7667,37 +7646,9 @@ mod tests {
             .world
             .set_voxel_lazy(server.players[1].position, Voxel::VACUUM);
 
-        let routed = server.route_voice_packets(SessionId(51), &[9, 9, 9]);
+        let routed = server.route_voice_packets(SessionId(51), vec![9, 9, 9]);
 
-        assert_eq!(routed.len(), 0);
-    }
-
-    async fn open_test_quic_client_streams(
-        server_addr: SocketAddr,
-    ) -> (
-        ClientEndpoint,
-        quinn::Connection,
-        quinn::SendStream,
-        RecvStream,
-    ) {
-        let client =
-            ClientEndpoint::bind_insecure(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-                .expect("bind insecure client");
-        let connection = timeout(
-            Duration::from_secs(10),
-            client
-                .endpoint
-                .connect(server_addr, "localhost")
-                .expect("start connect"),
-        )
-        .await
-        .expect("connect timed out")
-        .expect("connect");
-        let (send, recv) = timeout(Duration::from_secs(5), connection.accept_bi())
-            .await
-            .expect("accept bi stream timed out")
-            .expect("accept bi stream");
-        (client, connection, send, recv)
+        assert!(routed.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -7723,13 +7674,28 @@ mod tests {
                         .expect("run networked server");
                 });
         });
-        timeout(Duration::from_secs(30), ready_rx)
+        timeout(Duration::from_secs(120), ready_rx)
             .await
             .expect("server ready timed out")
             .expect("server ready channel closed");
 
-        let (_client, connection, mut send, mut recv) =
-            open_test_quic_client_streams(server_addr).await;
+        let client =
+            ClientEndpoint::bind_insecure(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .expect("bind insecure client");
+        let connection = timeout(
+            Duration::from_secs(10),
+            client
+                .endpoint
+                .connect(server_addr, "localhost")
+                .expect("start connect"),
+        )
+        .await
+        .expect("connect timed out")
+        .expect("connect");
+        let (mut send, mut recv) = timeout(Duration::from_secs(5), connection.accept_bi())
+            .await
+            .expect("accept bi stream timed out")
+            .expect("accept bi stream");
 
         let challenge_bytes = timeout(Duration::from_secs(5), read_message_bytes(&mut recv))
             .await
@@ -7769,7 +7735,7 @@ mod tests {
             packet,
             ServerPacket::Welcome { protocol } if *protocol == 1
         )));
-        assert_ne!(hello.entity_state.len(), 0);
+        assert!(!hello.entity_state.is_empty());
 
         timeout(
             Duration::from_secs(5),

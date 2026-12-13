@@ -61,14 +61,16 @@ fn surface_tangents(normal: vec3<f32>) -> mat2x3<f32> {
 
 /// Perturb a geometric normal by the analytic gradient of the detail noise, so
 /// the surface catches light unevenly instead of shading as a perfect plane.
-fn perturbed_normal(geometric: vec3<f32>, world_pos: vec3<f32>, amplitude: f32) -> vec3<f32> {
-    let uv = surface_uv(world_pos, geometric);
+/// Uses an orthonormal tangent basis around `geometric` so rotated dynamic
+/// VoxelBody faces perturb cleanly within their true tangent plane.
+fn perturbed_normal(geometric: vec3<f32>, sample_pos: vec3<f32>, amplitude: f32) -> vec3<f32> {
+    let uv = surface_uv(sample_pos, geometric);
     let h = 0.04;
     let dx = (value_noise_2d(uv + vec2<f32>(h, 0.0))
         - value_noise_2d(uv - vec2<f32>(h, 0.0))) / (2.0 * h);
     let dy = (value_noise_2d(uv + vec2<f32>(0.0, h))
         - value_noise_2d(uv - vec2<f32>(0.0, h))) / (2.0 * h);
-    let basis = surface_tangents(geometric);
+    let basis = basis_around(geometric);
     let perturbed = geometric + basis[0] * (-dx * amplitude) + basis[1] * (-dy * amplitude);
     return normalize(perturbed);
 }

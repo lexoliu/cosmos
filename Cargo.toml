@@ -20,6 +20,7 @@ members = [
     "storage",
     "planet",
     "industry",
+    "engine",
     "test-harness",
     "server",
 ]
@@ -91,6 +92,7 @@ cosmos-net = { path = "net" }
 cosmos-script = { path = "script" }
 cosmos-planet = { path = "planet" }
 cosmos-industry = { path = "industry" }
+cosmos-engine = { path = "engine" }
 cosmos-storage = { path = "storage" }
 cosmos-server = { path = "server" }
 cosmos-asset-macros = { path = "asset-macros" }

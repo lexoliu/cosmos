@@ -109,7 +109,7 @@ impl WorldSnapshot {
                 chunk.coord
             );
         }
-        world.clear_dirty();
+        world.clear_render_dirty();
         world
     }
 

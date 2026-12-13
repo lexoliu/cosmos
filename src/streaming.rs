@@ -8,16 +8,23 @@
 //! Generation is far too slow to do on the frame thread — a chunk samples
 //! several noise fields across 32 768 voxels — so requests go to the rayon pool
 //! and finished chunks come back over a channel to be inserted between frames.
+//! Out-of-range storage-dirty chunks are flushed to compressed persistence
+//! before eviction and their backing buffers return to `ChunkPool`, so modified
+//! and simulated chunks never pin unbounded RAM.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use cosmos_core::biome::BiomeRegistry;
-use cosmos_core::coord::ChunkCoord;
+use cosmos_core::coord::{ChunkCoord, LocalPos};
 use cosmos_core::poi::PoiRegistry;
+use cosmos_net::ChunkDataPacket;
 use cosmos_planet::{GameWorld, PlanetDef, SpawnArea, VegetationRegistry, generate_chunk};
-use cosmos_voxel::ChunkData;
-use rustc_hash::FxHashSet;
-use std::collections::VecDeque;
+use cosmos_storage::{DirtyChunk, StorageDatabase};
+use cosmos_voxel::{
+    ChunkData, ChunkPersistenceSink, ChunkPool, decode_block_entities, encode_block_entities,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Chunks generating at once. Enough to keep every core busy without letting
 /// the ready queue outrun what a frame can insert.
@@ -53,6 +60,80 @@ impl GeneratorContext {
     }
 }
 
+/// Compressed snapshot of an evicted storage-dirty chunk, retaining voxels,
+/// extension data, sparse latent heat remainders, and sparse block entities.
+#[derive(Debug, Clone)]
+struct PersistedChunkPayload {
+    packet: ChunkDataPacket,
+    latent_heat_j: Vec<(LocalPos, f32)>,
+    block_entities_bytes: Vec<u8>,
+}
+
+/// Persistence sink used by [`ChunkStreamer`] to flush storage-dirty chunks
+/// before eviction and restore them when the player re-enters their region.
+#[derive(Debug, Default)]
+struct StreamerPersistence {
+    chunks: FxHashMap<ChunkCoord, PersistedChunkPayload>,
+    storage: Option<Arc<StorageDatabase>>,
+}
+
+impl StreamerPersistence {
+    fn with_storage(storage: Arc<StorageDatabase>) -> Self {
+        Self {
+            chunks: FxHashMap::default(),
+            storage: Some(storage),
+        }
+    }
+
+    fn load_chunk(&self, coord: ChunkCoord, pool: &mut ChunkPool) -> Option<ChunkData> {
+        let payload = self.chunks.get(&coord)?;
+        let decoded = payload
+            .packet
+            .decode_chunk()
+            .expect("decode persisted streaming chunk");
+        let mut material = pool.acquire_material();
+        material.copy_from_slice(decoded.material.as_slice());
+        let latent_heat_j = (!payload.latent_heat_j.is_empty())
+            .then(|| payload.latent_heat_j.iter().copied().collect());
+        let block_entities = (!payload.block_entities_bytes.is_empty()).then(|| {
+            Box::new(
+                decode_block_entities(&payload.block_entities_bytes)
+                    .expect("decode persisted chunk block entities"),
+            )
+        });
+        Some(ChunkData::from_parts_full(
+            coord,
+            material,
+            decoded.ext,
+            latent_heat_j,
+            block_entities,
+        ))
+    }
+
+    fn len(&self) -> usize {
+        self.chunks.len()
+    }
+}
+
+impl ChunkPersistenceSink for StreamerPersistence {
+    type Error = anyhow::Error;
+
+    fn flush_chunk(&mut self, chunk: &ChunkData) -> Result<(), Self::Error> {
+        let packet = ChunkDataPacket::encode_chunk(chunk)?;
+        if let Some(storage) = &self.storage {
+            let record = cosmos_storage::encode_chunk_bundle(chunk, None)?;
+            storage.write_chunk_batch(&[DirtyChunk { record }])?;
+        }
+        let payload = PersistedChunkPayload {
+            packet,
+            latent_heat_j: chunk.latent_heat_entries(),
+            block_entities_bytes: chunk.block_entities().map_or_default(encode_block_entities),
+        };
+        self.chunks.insert(chunk.coord(), payload);
+        Ok(())
+    }
+}
+
 /// Streams chunks in and out around a moving centre.
 #[derive(Debug)]
 pub struct ChunkStreamer {
@@ -68,6 +149,8 @@ pub struct ChunkStreamer {
     /// Chunk the desired set was last computed around. Requests are only
     /// recomputed when the player crosses into a different chunk.
     centre: Option<ChunkCoord>,
+    /// Compressed backing store for flushed storage-dirty chunks evicted from RAM.
+    persistence: StreamerPersistence,
 }
 
 impl ChunkStreamer {
@@ -80,6 +163,45 @@ impl ChunkStreamer {
         vegetation: VegetationRegistry,
         pois: PoiRegistry,
         area: SpawnArea,
+    ) -> Self {
+        Self::build(
+            planet,
+            biomes,
+            vegetation,
+            pois,
+            area,
+            StreamerPersistence::default(),
+        )
+    }
+
+    /// A streamer backed by a `redb` [`StorageDatabase`] so evicted
+    /// storage-dirty chunks flush directly to durable storage.
+    #[must_use]
+    pub fn with_storage(
+        planet: PlanetDef,
+        biomes: BiomeRegistry,
+        vegetation: VegetationRegistry,
+        pois: PoiRegistry,
+        area: SpawnArea,
+        storage: Arc<StorageDatabase>,
+    ) -> Self {
+        Self::build(
+            planet,
+            biomes,
+            vegetation,
+            pois,
+            area,
+            StreamerPersistence::with_storage(storage),
+        )
+    }
+
+    fn build(
+        planet: PlanetDef,
+        biomes: BiomeRegistry,
+        vegetation: VegetationRegistry,
+        pois: PoiRegistry,
+        area: SpawnArea,
+        persistence: StreamerPersistence,
     ) -> Self {
         // Unbounded: a worker must never block on the frame thread draining the
         // queue, and `MAX_IN_FLIGHT` already caps how much can be outstanding.
@@ -97,7 +219,14 @@ impl ChunkStreamer {
             pending: VecDeque::new(),
             area,
             centre: None,
+            persistence,
         }
+    }
+
+    /// Number of evicted storage-dirty chunks currently persisted in the backing store.
+    #[must_use]
+    pub fn persisted_chunk_count(&self) -> usize {
+        self.persistence.len()
     }
 
     /// Change how far the world is kept loaded. Takes effect on the next
@@ -130,8 +259,8 @@ impl ChunkStreamer {
         } else {
             false
         };
-        self.dispatch_pending(world);
-        inserted || evicted
+        let restored = self.dispatch_pending(world);
+        inserted || evicted || restored
     }
 
     fn collect_ready(&mut self, world: &mut GameWorld, centre: ChunkCoord) -> bool {
@@ -145,16 +274,15 @@ impl ChunkStreamer {
             let coord = chunk.coord();
             self.in_flight.remove(&coord);
             // The player can walk out of range while a chunk is generating.
-            // Inserting it anyway leaves a chunk nobody wants sitting resident
-            // until the next time the centre happens to move, and eviction only
-            // runs on a move — so the resident set grew without bound as the
-            // player travelled.
+            // Return its backing buffer to ChunkPool rather than pinning it.
             if !within(coord, centre, horizontal, vertical) {
+                world.voxels_mut().recycle_chunk(chunk);
                 continue;
             }
             // A chunk that arrived after the player edited or re-entered the
             // area must not clobber what is already there.
             if world.voxels().get_chunk(coord).is_some() {
+                world.voxels_mut().recycle_chunk(chunk);
                 continue;
             }
             world.insert_generated_chunk(chunk);
@@ -176,13 +304,23 @@ impl ChunkStreamer {
         wanted.into()
     }
 
-    /// Start as many queued chunks as there are free generation slots.
-    fn dispatch_pending(&mut self, world: &GameWorld) {
+    /// Restore persisted chunks immediately and start as many queued terrain
+    /// generation tasks as there are free slots.
+    fn dispatch_pending(&mut self, world: &mut GameWorld) -> bool {
+        let mut restored_any = false;
         while self.in_flight.len() < MAX_IN_FLIGHT {
             let Some(coord) = self.pending.pop_front() else {
-                return;
+                return restored_any;
             };
             if world.voxels().get_chunk(coord).is_some() || self.in_flight.contains(&coord) {
+                continue;
+            }
+            if let Some(restored) = self
+                .persistence
+                .load_chunk(coord, world.voxels_mut().pool_mut())
+            {
+                world.insert_generated_chunk(restored);
+                restored_any = true;
                 continue;
             }
             self.in_flight.insert(coord);
@@ -194,27 +332,20 @@ impl ChunkStreamer {
                 let _ = ready.send(context.generate(coord));
             });
         }
+        restored_any
     }
 
-    fn evict(&self, world: &mut GameWorld, centre: ChunkCoord) -> bool {
+    fn evict(&mut self, world: &mut GameWorld, centre: ChunkCoord) -> bool {
         let horizontal = self.area.horizontal_radius() + EVICTION_MARGIN_CHUNKS;
         let vertical = self.area.vertical_radius() + EVICTION_MARGIN_CHUNKS;
-        let stale = world
-            .voxels()
-            .iter_chunks()
-            .map(|(coord, _)| *coord)
-            .filter(|coord| !within(*coord, centre, horizontal, vertical))
-            // Terrain regenerates identically; a chunk somebody has built in
-            // does not, so it stays resident rather than being thrown away.
-            .filter(|coord| !world.voxels().is_edited(*coord))
-            .collect::<Vec<_>>();
-        if stale.is_empty() {
-            return false;
-        }
-        for coord in stale {
-            world.voxels_mut().remove_chunk(coord);
-        }
-        true
+        let report = world
+            .voxels_mut()
+            .evict_chunks_where(
+                |coord| !within(coord, centre, horizontal, vertical),
+                &mut self.persistence,
+            )
+            .expect("flush dirty chunks before eviction");
+        report.evicted_chunks > 0
     }
 
     fn wanted_coords(&self, centre: ChunkCoord) -> Vec<ChunkCoord> {

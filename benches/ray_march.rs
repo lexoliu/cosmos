@@ -2,16 +2,39 @@
 
 use cosmos_core::behavior::BehaviorTreeRegistry;
 use cosmos_core::biome::BiomeRegistry;
+use cosmos_core::coord::WorldPos;
 use cosmos_core::creature::CreatureRegistry;
+use cosmos_core::material::MaterialRegistry;
 use cosmos_core::poi::PoiRegistry;
 use cosmos_planet::VegetationRegistry;
 use cosmos_planet::{GameWorld, PlanetRegistry, SpawnArea};
 use cosmos_render::{
     ChunkGpuManager, ChunkUpload, ComputePresenter, DEFAULT_CAMERA_FOV_DEGREES, RenderScale,
-    S64Builder, SCENE_HEADER_WORDS, pack_scene_words,
+    S64Builder, SCENE_HEADER_WORDS, build_material_palette, pack_scene_words,
 };
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
+
+/// Locate the standing eye position above the topmost solid voxel in `column`
+/// so the benchmark camera never spawns underground inside terrain.
+fn camera_on_surface(world: &GameWorld, column: WorldPos) -> WorldPos {
+    const SEARCH_RANGE: i64 = 64;
+    const STAND_HEIGHT: i64 = 2;
+
+    for offset in (-SEARCH_RANGE..=SEARCH_RANGE).rev() {
+        let probe = WorldPos {
+            y: column.y + offset,
+            ..column
+        };
+        if world.voxels().get_voxel(probe).material != 0 {
+            return WorldPos {
+                y: probe.y + STAND_HEIGHT,
+                ..column
+            };
+        }
+    }
+    panic!("no ground within {SEARCH_RANGE} voxels of the spawn column at {column:?}");
+}
 
 struct RenderBenchmarkContext {
     gpu: cosmos_test_harness::headless_gpu::HeadlessGpu,
@@ -57,10 +80,16 @@ impl RenderBenchmarkContext {
                 "/assets/behavior_trees.toml"
             )))
             .expect("parse behavior_trees.toml");
+            let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/materials.toml"
+            )))
+            .expect("parse materials.toml");
             let active_planet = planets.get_by_name("start").expect("start planet").clone();
             let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-            world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-            let camera_origin = active_planet.spawn_point.expect("start planet spawn point");
+            world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 2));
+            let spawn = active_planet.spawn_point.expect("start planet spawn point");
+            let camera_origin = camera_on_surface(&world, spawn);
 
             // Must go through the real packer: the shader reads a hash-indexed
             // layout, and an open-coded copy here silently benchmarked an
@@ -91,11 +120,25 @@ impl RenderBenchmarkContext {
             presenter.set_camera_angles(0.35, -0.18);
             presenter.set_camera_fov_degrees(DEFAULT_CAMERA_FOV_DEGREES);
             presenter.upload_scene_words(&gpu.device, &gpu.queue, &scene_words);
+            presenter.upload_material_palette(
+                &gpu.device,
+                &gpu.queue,
+                &build_material_palette(&materials),
+            );
+
+            let preset = cosmos_test_harness::preset::ScenePreset::FirstVoxel.as_u32();
+            // Confirm the benchmark view sees lit voxel terrain rather than underground rock or a zero palette.
+            let warmup = presenter.render_to_linear_hdr(&gpu.device, &gpu.queue, preset);
+            assert!(
+                warmup.all_finite() && warmup.mean_luminance() > 0.05,
+                "ray-march benchmark camera must observe lit voxel terrain (mean_luma={})",
+                warmup.mean_luminance()
+            );
 
             Self {
                 gpu,
                 presenter,
-                preset: cosmos_test_harness::preset::ScenePreset::FirstVoxel.as_u32(),
+                preset,
             }
         })
     }

@@ -21,15 +21,29 @@ use bytemuck::{Pod, Zeroable};
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct InteractionProbe {
+    /// World-space X coordinate of the hit voxel.
     pub hit_x: i32,
+    /// World-space Y coordinate of the hit voxel.
     pub hit_y: i32,
+    /// World-space Z coordinate of the hit voxel.
     pub hit_z: i32,
+    /// World-space X coordinate of the adjacent placement voxel.
     pub place_x: i32,
+    /// World-space Y coordinate of the adjacent placement voxel.
     pub place_y: i32,
+    /// World-space Z coordinate of the adjacent placement voxel.
     pub place_z: i32,
+    /// Encoded hit face index (`0..=5`).
     pub face: u32,
+    /// Material ID of the hit voxel.
     pub material: u32,
+    /// Non-zero when the centre view ray intersected a solid voxel.
     pub has_hit: u32,
+    /// Trailing 16-byte WGSL struct alignment padding.
+    #[expect(
+        clippy::pub_underscore_fields,
+        reason = "ABI padding matching WGSL InteractionProbe"
+    )]
     pub _padding: [u32; 3],
 }
 
@@ -86,7 +100,7 @@ impl Slot {
         }
     }
 
-    fn is_free(&self) -> bool {
+    const fn is_free(&self) -> bool {
         self.pending.is_none()
     }
 }
@@ -110,11 +124,12 @@ impl std::fmt::Debug for ProbeReadback {
                 &self.slots.iter().filter(|s| !s.is_free()).count(),
             )
             .field("latest", &self.latest)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl ProbeReadback {
+    /// Allocate the ring of non-blocking readback staging buffers.
     #[must_use]
     pub fn new(device: &wgpu::Device) -> Self {
         Self {
@@ -132,6 +147,10 @@ impl ProbeReadback {
     /// When every slot is still in flight the copy is skipped: the ring is the
     /// back-pressure, and the caller keeps last frame's target for one more
     /// frame rather than stalling to make room.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called twice in a row without an intervening [`Self::start_mapping`].
     pub fn encode(&mut self, encoder: &mut wgpu::CommandEncoder, source: &wgpu::Buffer) {
         assert!(
             self.recorded.is_none(),
@@ -183,6 +202,10 @@ impl ProbeReadback {
 
     /// Collect whatever has landed, without blocking, and return the freshest
     /// probe seen so far.
+    ///
+    /// # Panics
+    ///
+    /// Panics if polling the device or mapping the probe buffer fails.
     pub fn poll(&mut self, device: &wgpu::Device) -> InteractionProbe {
         // Drives wgpu's callbacks for a single tick. Unlike `PollType::Wait`
         // this returns immediately whether or not anything completed.
@@ -223,7 +246,7 @@ impl ProbeReadback {
 
     /// Forget any collected result, so a screen change cannot carry a stale
     /// target into the next session. Slots already in flight stay in flight.
-    pub fn reset_latest(&mut self) {
+    pub const fn reset_latest(&mut self) {
         self.latest = InteractionProbe::empty();
         self.latest_sequence = self.next_sequence;
     }

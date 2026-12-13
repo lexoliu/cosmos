@@ -81,7 +81,12 @@ fn expand_asset(spec: &AssetSpec) -> Result<proc_macro2::TokenStream, syn::Error
             ));
         }
     };
-    expanded.map_err(|error| syn::Error::new(spec.path.span(), error))
+    let expanded = expanded.map_err(|error| syn::Error::new(spec.path.span(), error))?;
+    let rel_path = &spec.path;
+    Ok(quote! {{
+        const _: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", #rel_path));
+        #expanded
+    }})
 }
 
 fn expand_materials(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -325,8 +330,7 @@ fn expand_biomes(source: &str) -> Result<proc_macro2::TokenStream, String> {
 }
 
 fn expand_planets(source: &str) -> Result<proc_macro2::TokenStream, String> {
-    let registry = PlanetRegistry::from_toml_str(source)
-        .map_err(|error: toml::de::Error| error.to_string())?;
+    let registry = PlanetRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
     let mut entries = Vec::new();
     for planet in registry.iter() {
         entries.push(expand_static_planet(planet));
@@ -402,38 +406,82 @@ fn expand_static_planet(planet: &cosmos_planet::PlanetDef) -> proc_macro2::Token
     let planet_kind = expand_planet_kind(planet.planet_kind);
     let center = expand_world_pos(planet.center);
     let radius = planet.radius;
+    let mass_kg = f64_const(planet.mass_kg);
     let seed = planet.seed;
     let surface_material = planet.surface_material;
     let subsurface_material = planet.subsurface_material;
     let core_material = planet.core_material;
     let has_atmosphere = planet.has_atmosphere;
     let atmosphere_height = planet.atmosphere_height;
+    let scale_height_m = f32_const(planet.scale_height_m);
+    let atmosphere_gas = planet.atmosphere_gas;
+    let surface_pressure_pa = f32_const(planet.surface_pressure_pa);
+    let surface_temperature_k = f32_const(planet.surface_temperature_k);
     let sea_level = option_i64(planet.sea_level);
     let sea_material = planet.sea_material;
+    let axial_tilt_rad = f32_const(planet.axial_tilt_rad);
+    let rotation_period_seconds = f32_const(planet.rotation_period_seconds);
     let noise_params = expand_noise_params(planet.noise_params);
     let biome_table = expand_str_slice(&planet.biome_table);
     let cave_params = expand_cave_params(planet.cave_params);
     let spawn_column = option_spawn_column(planet.spawn_column);
+    let satellites = expand_static_satellites(&planet.satellites);
     quote! {
         cosmos_planet::StaticPlanetDef {
             name: #name,
             planet_kind: #planet_kind,
             center: #center,
             radius: #radius,
+            mass_kg: #mass_kg,
             seed: #seed,
             surface_material: #surface_material,
             subsurface_material: #subsurface_material,
             core_material: #core_material,
             has_atmosphere: #has_atmosphere,
             atmosphere_height: #atmosphere_height,
+            scale_height_m: #scale_height_m,
+            atmosphere_gas: #atmosphere_gas,
+            surface_pressure_pa: #surface_pressure_pa,
+            surface_temperature_k: #surface_temperature_k,
             sea_level: #sea_level,
             sea_material: #sea_material,
+            axial_tilt_rad: #axial_tilt_rad,
+            rotation_period_seconds: #rotation_period_seconds,
             noise_params: #noise_params,
             biome_table: #biome_table,
             cave_params: #cave_params,
             spawn_column: #spawn_column,
+            satellites: #satellites,
         }
     }
+}
+
+fn expand_static_satellites(
+    satellites: &[cosmos_planet::SatelliteDef],
+) -> proc_macro2::TokenStream {
+    let entries = satellites.iter().map(|sat| {
+        let name = syn::LitStr::new(&sat.name, Span::call_site());
+        let orbit_radius_m = f64_const(sat.orbit_radius_m);
+        let orbital_period_seconds = f32_const(sat.orbital_period_seconds);
+        let radius_m = sat.radius_m;
+        let mass_kg = f64_const(sat.mass_kg);
+        let inclination_rad = f32_const(sat.inclination_rad);
+        let initial_phase_rad = f32_const(sat.initial_phase_rad);
+        let surface_material = sat.surface_material;
+        quote! {
+            cosmos_planet::StaticSatelliteDef {
+                name: #name,
+                orbit_radius_m: #orbit_radius_m,
+                orbital_period_seconds: #orbital_period_seconds,
+                radius_m: #radius_m,
+                mass_kg: #mass_kg,
+                inclination_rad: #inclination_rad,
+                initial_phase_rad: #initial_phase_rad,
+                surface_material: #surface_material,
+            }
+        }
+    });
+    quote! { &[#(#entries),*] }
 }
 
 fn expand_static_species(
@@ -1278,6 +1326,11 @@ fn expand_str_slice(values: &[String]) -> proc_macro2::TokenStream {
 fn f32_const(value: f32) -> proc_macro2::TokenStream {
     let bits = value.to_bits();
     quote!(f32::from_bits(#bits))
+}
+
+fn f64_const(value: f64) -> proc_macro2::TokenStream {
+    let bits = value.to_bits();
+    quote!(f64::from_bits(#bits))
 }
 
 fn f32_array<const N: usize>(values: [f32; N]) -> proc_macro2::TokenStream {

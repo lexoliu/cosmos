@@ -65,7 +65,7 @@ fn python_script_runs_end_to_end_through_public_session_api() {
         .script_editor_mut()
         .expect("processor editor should open");
     editor.editor_buffer =
-        "def tick():\n    builder.place(1, 0, 0, 4)\n    display.print('python-e2e-ok')\n"
+        "def tick():\n    actuator.builder_place(1, 0, 0, 4)\n    display.print('python-e2e-ok')\n"
             .to_owned();
 
     assert!(session.save_script_editor());

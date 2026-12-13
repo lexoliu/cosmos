@@ -12,6 +12,8 @@ pub mod headless_gpu;
 pub mod jpeg;
 /// Built-in test scene presets for headless rendering.
 pub mod preset;
+/// Built-in path-traced reference renderer and linear-HDR golden comparison helpers.
+pub mod reference;
 /// Golden-image snapshot comparison runner.
 pub mod snapshot;
 /// Fluent voxel world builder for deterministic test fixtures.

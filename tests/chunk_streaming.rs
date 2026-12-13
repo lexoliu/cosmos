@@ -149,13 +149,10 @@ fn a_chunk_the_player_edited_is_never_evicted() {
     );
 
     let marker = start.to_world_pos(LocalPos::new(1, 1, 1));
-    harness.world.voxels_mut().set_voxel(
-        marker,
-        Voxel {
-            material: 7,
-            ..Voxel::VACUUM
-        },
-    );
+    harness
+        .world
+        .voxels_mut()
+        .set_voxel(marker, Voxel::solid(7));
     assert!(harness.world.voxels().is_edited(start));
 
     let destination = ChunkCoord { x: 10, y: 8, z: 0 };

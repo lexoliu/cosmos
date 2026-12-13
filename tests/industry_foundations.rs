@@ -1,3 +1,5 @@
+//! Integration tests for industry machines, recipes, agriculture, and signal networks.
+
 use cosmos_core::coord::LocalPos;
 use cosmos_core::crop::{CropDef, CropRegistry, CropStageDef};
 use cosmos_core::recipe::{RecipeDef, RecipeRegistry, RecipeSlot};

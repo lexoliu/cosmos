@@ -1,3 +1,5 @@
+//! End-to-end integration tests for Python scripting in an in-game session.
+
 use cosmos::game_mode::GameMode;
 use cosmos::ingame::{InGameSession, InteractionProbeResult, InteractionTarget};
 use cosmos::scripting::ScriptMessageKind;

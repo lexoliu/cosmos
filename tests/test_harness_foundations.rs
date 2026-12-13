@@ -1,3 +1,5 @@
+//! Integration tests for world builders, deterministic snapshots, and replay checksums.
+
 use cosmos_core::coord::WorldPos;
 use cosmos_core::voxel::Voxel;
 use cosmos_test_harness::deterministic::{DeterministicReplay, WorldSnapshot};

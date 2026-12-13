@@ -55,7 +55,8 @@ pub fn patterned_chunk(coord: ChunkCoord) -> ChunkData {
         let voxel = if index % 23 == 0 {
             Voxel::new(liquid, liquid, u8::MAX / 2, 333.0, 12_000.0)
         } else {
-            Voxel::solid(material).with_temperature_kelvin(293.0 + (index % 11) as f32)
+            let offset = f32::from(u8::try_from(index % 11).expect("offset fits u8"));
+            Voxel::solid(material).with_temperature_kelvin(293.0 + offset)
         };
         let _ = chunk.set(local, voxel);
     }

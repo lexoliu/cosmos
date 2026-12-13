@@ -1,3 +1,5 @@
+//! Integration test verifying that every compute shader compiles on a headless GPU.
+
 use cosmos_render::ComputeShaderKind;
 
 #[test]

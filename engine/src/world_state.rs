@@ -31,19 +31,18 @@ use cosmos_script::{
     ScriptRuntime, ScriptSource, ScriptTickContext, ScriptTickResult, ScriptValidator,
 };
 use cosmos_simulate::{
-    ActiveChunks, SimKind, WeatherState, step_burning, step_chemistry, step_fluid, step_granular,
-    step_phase_change, step_thermal, step_weather,
+    ActiveChunks, ClausiusClapeyronTable, GRAVITATIONAL_CONSTANT, GravityField, SimKind,
+    ThermalState, WeatherState, step_burning, step_chemistry, step_fluid, step_granular,
+    step_phase_change_with_state, step_thermal_with_state, step_weather,
 };
 use cosmos_storage::ScriptRecord;
-use cosmos_voxel::{ChunkData, VoxelWorld};
+use cosmos_voxel::{
+    ChunkData, L1_DIRTY_ALL, L1_DIRTY_EMPTY, L1DirtyMask, VoxelWorld, l1_merge, l1_set_dirty,
+};
 use glam::{DVec3, Vec3};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checksum::{PlayerDigestInput, WorldDigest, WorldDigestInputs, compute_world_digest};
-use crate::compat::{
-    L1_DIRTY_ALL, L1_DIRTY_EMPTY, L1DirtyMask, l1_set_dirty, solid_voxel, voxel_pressure_pascal,
-    voxel_temperature_kelvin,
-};
 use crate::config::{EngineConfig, PHYSICS_SUBSTEP_DT_SECONDS, PHYSICS_SUBSTEPS, SimulationStages};
 use crate::error::EngineError;
 use crate::protocol::{
@@ -118,6 +117,8 @@ pub struct EngineWorld {
     cow_chunks: FxHashMap<ChunkCoord, Arc<ChunkData>>,
     bodies: BodyRegistry,
     active_chunks: ActiveChunks,
+    thermal_state: ThermalState,
+    clausius_clapeyron: ClausiusClapeyronTable,
     weather: WeatherState,
     signals: SignalNetworkState,
     agriculture: FxHashMap<ChunkCoord, ChunkAgriData>,
@@ -179,10 +180,12 @@ impl EngineWorld {
         let creatures = compiled_assets::creatures();
         let behaviors = compiled_assets::behaviors();
         let materials = compiled_assets::materials();
-        let reactions = ReactionRegistry::from_toml_str(include_str!(
-            "../../assets/reactions.toml"
-        ))
+        let reactions = ReactionRegistry::from_toml_str_with_materials(
+            include_str!("../../assets/reactions.toml"),
+            &materials,
+        )
         .map_err(|err| EngineError::InvalidConfig(format!("parse reactions.toml: {err}")))?;
+        let clausius_clapeyron = ClausiusClapeyronTable::from_materials(&materials);
         let machines = compiled_assets::machines();
         let recipes = compiled_assets::recipes();
         let crops = compiled_assets::crops();
@@ -200,6 +203,8 @@ impl EngineWorld {
             cow_chunks: FxHashMap::default(),
             bodies: BodyRegistry::new(),
             active_chunks: ActiveChunks::new(),
+            thermal_state: ThermalState::new(),
+            clausius_clapeyron,
             weather: WeatherState::new(),
             signals: SignalNetworkState::default(),
             agriculture: FxHashMap::default(),
@@ -570,19 +575,38 @@ impl EngineWorld {
         meta
     }
 
+    /// Computes the planetary [`GravityField`] matching this planet's center, radius, and
+    /// configured surface gravity (`g = G * M / R^2 -> M = g * R^2 / G`).
+    #[must_use]
+    pub fn planetary_gravity_field(&self) -> GravityField {
+        if self.config.simulation.surface_gravity_mps2 <= 0.0 {
+            return GravityField::Microgravity;
+        }
+        let radius = i64_to_f64(self.active_planet.radius.max(1));
+        let mass_kg =
+            self.config.simulation.surface_gravity_mps2 * radius * radius / GRAVITATIONAL_CONSTANT;
+        GravityField::Planetary {
+            center: self.active_planet.center,
+            mass_kg,
+        }
+    }
+
     fn refresh_cow_cache(
         &mut self,
         dirty_masks: &mut FxHashMap<ChunkCoord, L1DirtyMask>,
         unloaded_chunks: &[ChunkCoord],
     ) -> Vec<ChunkSnapshotEntry> {
-        let mut world_dirty: Vec<ChunkCoord> = self.voxels.dirty_chunks().collect();
-        world_dirty.sort_unstable_by_key(|c| (c.x, c.y, c.z));
-        for coord in world_dirty {
-            if self.voxels.get_chunk(coord).is_some() {
-                dirty_masks.entry(coord).or_insert(L1_DIRTY_ALL);
+        let world_dirty = self.voxels.take_render_dirty();
+        let mut world_dirty_coords: Vec<ChunkCoord> = world_dirty.keys().copied().collect();
+        world_dirty_coords.sort_unstable_by_key(|c| (c.x, c.y, c.z));
+        for coord in world_dirty_coords {
+            if self.voxels.get_chunk(coord).is_some()
+                && let Some(mask) = world_dirty.get(&coord)
+            {
+                let entry = dirty_masks.entry(coord).or_insert(L1_DIRTY_EMPTY);
+                l1_merge(entry, mask);
             }
         }
-        self.voxels.clear_dirty();
 
         let mut dirty_chunk_coords: Vec<ChunkCoord> = dirty_masks.keys().copied().collect();
         dirty_chunk_coords.sort_unstable_by_key(|c| (c.x, c.y, c.z));
@@ -650,7 +674,7 @@ impl EngineWorld {
             self.voxels.insert_chunk(chunk);
             self.cow_chunks.insert(coord, arc);
         }
-        self.voxels.clear_dirty();
+        self.voxels.clear_render_dirty();
     }
 
     fn apply_command(
@@ -843,7 +867,7 @@ impl EngineWorld {
                     });
                     return;
                 }
-                self.mutate_voxel(pos, solid_voxel(material), voxel_changes, dirty_masks);
+                self.mutate_voxel(pos, Voxel::solid(material), voxel_changes, dirty_masks);
             }
             EngineCommand::RemoveVoxel { player_id, pos } => {
                 if !self.within_player_reach(player_id, pos) {
@@ -1160,13 +1184,17 @@ impl EngineWorld {
     }
 
     fn evict_chunk_safely(&mut self, coord: ChunkCoord) -> bool {
-        let was_dirty = self.pending_storage_chunks.remove(&coord) || self.voxels.is_edited(coord);
+        let was_dirty =
+            self.pending_storage_chunks.remove(&coord) || self.voxels.is_storage_dirty(coord);
         let Some(removed) = self.voxels.remove_chunk(coord) else {
             return false;
         };
         if was_dirty {
             self.evicted_dirty_chunks.push((coord, Arc::new(removed)));
+        } else {
+            self.voxels.recycle_chunk(removed);
         }
+        self.thermal_state.evict_chunk(coord);
         for kind in [
             SimKind::Thermal,
             SimKind::Fluid,
@@ -1229,14 +1257,26 @@ impl EngineWorld {
 
         let thermal_coords = sorted_active(&self.active_chunks, SimKind::Thermal);
         if !thermal_coords.is_empty() {
-            let stats = step_thermal(
+            let mut thermal_cfg = self.config.simulation.thermal;
+            thermal_cfg.world_seed = self.config.world_seed;
+            thermal_cfg.tick = self.tick;
+            thermal_cfg.gravity = self.planetary_gravity_field();
+
+            let stats = step_thermal_with_state(
                 &mut self.voxels,
+                &mut self.thermal_state,
                 &thermal_coords,
                 &self.materials,
-                self.config.simulation.thermal,
+                thermal_cfg,
             );
             total_updates += stats.updated_voxels + stats.convective_exchanges;
-            let phase = step_phase_change(&mut self.voxels, &thermal_coords, &self.materials);
+            let phase = step_phase_change_with_state(
+                &mut self.voxels,
+                &mut self.thermal_state,
+                &thermal_coords,
+                &self.materials,
+                &self.clausius_clapeyron,
+            );
             total_updates += phase.changed_voxels;
             if stats.updated_voxels + stats.convective_exchanges + phase.changed_voxels > 0 {
                 for &coord in &thermal_coords {
@@ -1286,7 +1326,12 @@ impl EngineWorld {
             );
             let changed = stats.ignited_neighbors + stats.consumed_voxels;
             total_updates += changed;
-            let chem = step_chemistry(&mut self.voxels, &burning_coords, &self.reactions);
+            let chem = step_chemistry(
+                &mut self.voxels,
+                &burning_coords,
+                &self.reactions,
+                &self.materials,
+            );
             total_updates += chem.applied_reactions;
             if changed + chem.applied_reactions > 0 {
                 for &coord in &burning_coords {
@@ -1359,7 +1404,7 @@ impl EngineWorld {
             let voxel = self.voxels.get_voxel(pos);
             let ctx = ScriptTickContext {
                 tick: self.tick,
-                processor_temperature_kelvin: f32_round_to_i32(voxel_temperature_kelvin(voxel)),
+                processor_temperature_kelvin: f32_round_to_i32(voxel.temperature_kelvin()),
                 ..ScriptTickContext::default()
             };
             contexts.insert(id, ctx);
@@ -1420,7 +1465,7 @@ impl EngineWorld {
                     y: origin.y + i64::from(offset.dy),
                     z: origin.z + i64::from(offset.dz),
                 };
-                self.mutate_voxel(target, solid_voxel(material), voxel_changes, dirty_masks);
+                self.mutate_voxel(target, Voxel::solid(material), voxel_changes, dirty_masks);
             }
             ScriptEffect::RemoveVoxel { offset } => {
                 let target = WorldPos {
@@ -1540,8 +1585,8 @@ impl EngineWorld {
         let listener_pos = self.camera.position;
         let listener_voxel_pos = dvec3_floor_to_world_pos(listener_pos);
         let listener_voxel = self.voxels.get_voxel(listener_voxel_pos);
-        let local_pressure_pa = voxel_pressure_pascal(listener_voxel);
-        let local_temperature_k = voxel_temperature_kelvin(listener_voxel);
+        let local_pressure_pa = listener_voxel.pressure_pascal();
+        let local_temperature_k = listener_voxel.temperature_kelvin();
         let medium = classify_acoustic_medium(listener_voxel, &self.materials);
         let listener_velocity = self
             .primary_camera_player
@@ -1562,7 +1607,7 @@ impl EngineWorld {
                     velocity: cue.velocity,
                     gain: cue.gain,
                     pitch: cue.pitch,
-                    local_pressure_pa: voxel_pressure_pascal(src_voxel),
+                    local_pressure_pa: src_voxel.pressure_pascal(),
                 }
             })
             .collect();
@@ -1772,7 +1817,7 @@ fn classify_acoustic_medium(voxel: Voxel, materials: &MaterialRegistry) -> Acous
     if voxel.material != 0 && materials[voxel.material].phase_at_293k == Phase::Solid {
         return AcousticMediumKind::Solid;
     }
-    if voxel.pressure == 0 {
+    if voxel.is_vacuum() || voxel.pressure_pascal() <= 0.0 {
         AcousticMediumKind::Vacuum
     } else {
         AcousticMediumKind::Gas

@@ -10,7 +10,7 @@ use cosmos_industry::{ChunkAgriData, SignalNetworkState};
 use cosmos_net::PlayerId;
 use cosmos_physics::BodyRegistry;
 use cosmos_simulate::WeatherState;
-use cosmos_voxel::{ChunkData, VoxelWorld};
+use cosmos_voxel::{ChunkData, VoxelWorld, encode_block_entities};
 use glam::{DQuat, DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -238,7 +238,9 @@ fn hash_chunk(hasher: &mut blake3::Hasher, chunk: &ChunkData) {
         }
         Some(ext) => {
             hasher.update(&[1]);
-            hasher.update(&ext.fluid_type);
+            for &fluid_type in &ext.fluid_type {
+                hasher.update(&fluid_type.to_le_bytes());
+            }
             hasher.update(&ext.fluid_level);
             for &temp in &ext.temperature {
                 hasher.update(&temp.to_le_bytes());
@@ -246,6 +248,30 @@ fn hash_chunk(hasher: &mut blake3::Hasher, chunk: &ChunkData) {
             for &pressure in &ext.pressure {
                 hasher.update(&pressure.to_le_bytes());
             }
+        }
+    }
+
+    // Hash sparse latent-heat remainders in deterministic sorted LocalPos order.
+    let latent = chunk.latent_heat_entries();
+    hasher.update(&(latent.len() as u64).to_le_bytes());
+    for (local, joules) in latent {
+        hasher.update(&[local.x, local.y, local.z]);
+        hash_f32(hasher, joules);
+    }
+
+    // Hash sparse block entities deterministically.
+    match chunk.block_entities() {
+        None => {
+            hasher.update(&[0]);
+        }
+        Some(entities) if entities.is_empty() => {
+            hasher.update(&[0]);
+        }
+        Some(entities) => {
+            hasher.update(&[1]);
+            let encoded = encode_block_entities(entities);
+            hasher.update(&(encoded.len() as u64).to_le_bytes());
+            hasher.update(&encoded);
         }
     }
 }

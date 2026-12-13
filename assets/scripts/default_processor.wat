@@ -1,3 +1,3 @@
 (module
-  (func (export "cosmos:processor/guest#tick"))
+  (func (export "tick"))
 )

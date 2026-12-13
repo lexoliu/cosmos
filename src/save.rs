@@ -967,8 +967,7 @@ mod tests {
             processor_pos,
             cosmos_core::voxel::Voxel::solid(processor_material),
         );
-        let source =
-            "def tick():\n    builder.place(1, 0, 0, 4)\n    display.print('save-restore-ok')\n";
+        let source = "def tick():\n    actuator.builder_place(1, 0, 0, 4)\n    display.print('save-restore-ok')\n";
         session.restore_script_records(&[cosmos_storage::ScriptRecord {
             id: 1,
             pos: processor_pos,
@@ -1202,11 +1201,11 @@ mod tests {
             cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let editor_buffer = r#"(module
-            (import "cosmos:processor/builder" "place" (func $builder_place (param i32 i32 i32 i32)))
-            (import "cosmos:processor/display" "print" (func $display_print (param i32 i32)))
+            (import "cosmos:processor/actuator@0.1.0" "builder-place" (func $builder_place (param i32 i32 i32 i32)))
+            (import "cosmos:processor/display@0.1.0" "print" (func $display_print (param i32 i32)))
             (memory (export "memory") 1)
             (data (i32.const 0) "wasm-save-restore-ok")
-            (func (export "cosmos:processor/guest#tick")
+            (func (export "tick")
                 i32.const 1
                 i32.const 0
                 i32.const 0
@@ -1369,7 +1368,7 @@ mod tests {
             powered: true,
             temperature: 950,
         }]);
-        let source = "def tick():\n    display.print(machine.recipe(1, 0, 0))\n";
+        let source = "def tick():\n    display.print(machine_io.status(1, 0, 0))\n";
         session.restore_script_records(&[cosmos_storage::ScriptRecord {
             id: 3,
             pos: processor_pos,
@@ -1422,7 +1421,7 @@ mod tests {
             matches!(
                 packet,
                 cosmos_net::ServerPacket::ScriptOutput { pos, text }
-                    if *pos == processor_pos && text == "iron_ingot"
+                    if *pos == processor_pos && text == "working"
             )
         }));
     }

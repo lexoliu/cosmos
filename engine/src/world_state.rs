@@ -1233,8 +1233,10 @@ impl EngineWorld {
         for &(id, pos) in &active_ids {
             let voxel = self.voxels.get_voxel(pos);
             let ctx = ScriptTickContext {
+                world_seed: self.config.world_seed,
                 tick: self.tick,
-                processor_temperature_kelvin: f32_round_to_i32(voxel.temperature_kelvin()),
+                temperature_k: voxel.temperature_kelvin(),
+                pressure_pa: voxel.pressure_pascal(),
                 ..ScriptTickContext::default()
             };
             contexts.insert(id, ctx);
@@ -1242,16 +1244,14 @@ impl EngineWorld {
 
         let mut results = self.script_runtime.tick(&budgets, contexts);
         results.sort_unstable_by_key(|result| match result {
-            ScriptTickResult::Output(out) | ScriptTickResult::Pending(out) => {
-                (out.processor.0, out.pos.x, out.pos.y, out.pos.z)
-            }
+            ScriptTickResult::Output(out) => (out.processor.0, out.pos.x, out.pos.y, out.pos.z),
             ScriptTickResult::Trap(trap) => (trap.processor.0, trap.pos.x, trap.pos.y, trap.pos.z),
         });
 
         let count = results.len();
         for result in results {
             match result {
-                ScriptTickResult::Output(out) | ScriptTickResult::Pending(out) => {
+                ScriptTickResult::Output(out) => {
                     for effect in out.effects {
                         self.apply_script_effect(
                             out.pos,
@@ -1611,11 +1611,6 @@ const fn i64_to_f64(value: i64) -> f64 {
 #[expect(clippy::cast_possible_truncation)]
 const fn f64_floor_to_i64(value: f64) -> i64 {
     value.floor() as i64
-}
-
-#[expect(clippy::cast_possible_truncation)]
-const fn f32_round_to_i32(value: f32) -> i32 {
-    value.round() as i32
 }
 
 const fn world_pos_to_dvec3(pos: WorldPos) -> DVec3 {

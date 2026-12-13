@@ -261,7 +261,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         }
 
         // Guard against rays originating inside solid matter (zero hit normal).
-        let raw_normal = vec3<f32>(f32(hit.normal.x), f32(hit.normal.y), f32(hit.normal.z));
+        let raw_normal = vec3<f32>(hit.normal.x, hit.normal.y, hit.normal.z);
         if (dot(raw_normal, raw_normal) < 0.5) {
             break;
         }
@@ -273,16 +273,24 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
 
         let hit_pos = ray_origin + ray_dir * hit.distance;
         // Evaluate procedural albedo and normal perturbation at the same voxel
-        // reference position as `shade.wgsl` so near-field material detail
-        // matches between real-time and reference modes.
-        let voxel_center = vec3<f32>(hit.voxel) + vec3<f32>(0.5);
+        // reference position as `shade.wgsl` (voxel centre for static chunks,
+        // body-local coordinates for dynamic VoxelBody instances).
+        var sample_pos = vec3<f32>(hit.voxel) + vec3<f32>(0.5);
+        var sample_normal = geometric;
+        if (hit.body_index != SCENE_NO_BODY) {
+            let body = dynamic_bodies[hit.body_index];
+            let hit_rel = hit_pos - scene_camera_origin();
+            let local_hit = quat_rotate(body.inv_rotation, hit_rel - body.pos_rel_radius.xyz);
+            sample_normal = normalize(quat_rotate(body.inv_rotation, geometric));
+            sample_pos = local_hit - sample_normal * 0.01;
+        }
         let material = hit.material;
         let roughness = material_roughness_of(material);
         let metallic = material_metallic_of(material);
         let f0 = material_f0(material);
-        let albedo = shaded_albedo(material, voxel_center, geometric);
+        let albedo = shaded_albedo(material, sample_pos, sample_normal);
 
-        let n = perturbed_normal(geometric, voxel_center, 0.18);
+        let n = perturbed_normal(geometric, sample_pos, 0.18);
         let v = -ray_dir;
 
         // Self-emission at every bounce illuminates neighbouring voxels via path transport.
@@ -295,8 +303,8 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         let n_dot_sun = max(dot(n, sun_sample_dir), 0.0);
         if (n_dot_sun > 0.0 && dot(geometric, sun_sample_dir) > 0.0 && any(sun_irradiance > vec3<f32>(0.0))) {
             let shadow_origin = hit_pos + geometric * 2e-3;
-            let shadow_hit = trace_scene(shadow_origin, sun_sample_dir, SECONDARY_MAX_DISTANCE);
-            if (!shadow_hit.hit) {
+            let occluded = trace_shadow(shadow_origin, sun_sample_dir, SECONDARY_MAX_DISTANCE);
+            if (!occluded) {
                 let brdf = cook_torrance_brdf(n, v, sun_sample_dir, albedo, roughness, metallic, f0);
                 let pdf_bsdf_sun = eval_bsdf_pdf(n, v, sun_sample_dir, roughness, spec_prob);
                 let mis_nee = power_heuristic(pdf_sun, pdf_bsdf_sun);

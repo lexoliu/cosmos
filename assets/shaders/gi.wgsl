@@ -179,8 +179,7 @@ fn eval_bounce_radiance(
         let sun_d = light_table.sun_dir_radius.xyz;
         let ndl = max(dot(n_s, sun_d), 0.0);
         if (ndl > 0.0) {
-            let sun_hit = trace_scene(x_s + n_s * eps, sun_d, GI_SHADOW_MAX_DISTANCE);
-            if (!sun_hit.hit) {
+            if (!trace_shadow(x_s + n_s * eps, sun_d, GI_SHADOW_MAX_DISTANCE)) {
                 rad += (hit_diffuse / RESTIR_PI) * light_table.sun_radiance_power.rgb * ndl;
             }
         }
@@ -294,7 +293,7 @@ fn run_gi_initial_temporal(
 
     if (hit.hit) {
         let x_s = origin + dir * hit.distance;
-        let n_s = normalize(vec3<f32>(hit.normal));
+        let n_s = normalize(hit.normal);
         let bounce_rad = eval_bounce_radiance(x_s, n_s, hit.material, rnd_bounce);
         let has_energy = restir_luminance(bounce_rad) > 0.0;
         curr.sample_pos_kind = vec4<f32>(x_s, GI_KIND_SURFACE);
@@ -332,7 +331,13 @@ fn run_gi_initial_temporal(
             if (prev_pd.w > 0.0) {
                 let prev_nm = textureLoad(prev_normal_material_in, prev_full, 0);
                 let prev_n = restir_safe_normal(prev_nm.xyz);
-                let expected_prev_depth = length(p.rel_voxel + camera_delta_from_prev());
+                let curr_body_slot = unpack_gbuffer_body_slot(textureLoad(normal_material_in, read_full, 0).w);
+                var expected_prev_rel = p.rel_voxel + camera_delta_from_prev();
+                if (curr_body_slot != 0u) {
+                    expected_prev_rel = dynamic_body_prev_pos_rel(curr_body_slot - 1u, p.rel_voxel)
+                        + camera_delta_from_prev();
+                }
+                let expected_prev_depth = length(expected_prev_rel);
                 let depth_rel = abs(prev_pd.w - expected_prev_depth) / max(expected_prev_depth, 0.5);
 
                 if (dot(p.n_v, prev_n) > 0.9 && depth_rel < 0.08) {

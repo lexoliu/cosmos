@@ -69,7 +69,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         t += dt;
         let p = origin + view * t;
         // Sample points are in open air, so no surface offset is needed.
-        if (!trace_scene(p, sun, SHADOW_DISTANCE).hit) {
+        if (!trace_shadow(p, sun, SHADOW_DISTANCE)) {
             accum += SUN_TINT * phase * exp(-t * 0.018) * dt;
         }
     }

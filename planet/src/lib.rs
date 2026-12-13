@@ -11,14 +11,26 @@ pub use gameplay::{
     place_voxel_for_player, placement_creates_shelter, remove_voxel_for_player, starter_inventory,
     starter_quickbar,
 };
-pub use generator::{generate_chunk, generate_chunks_parallel, resolve_spawn_point};
+pub use generator::{
+    generate_chunk, generate_chunks_parallel, resolve_spawn_point, sample_tree_anchors_for_chunk,
+};
 pub use planet::{
-    CaveParams, NoiseParams, PlanetDef, PlanetKind, PlanetRegistry, SpawnColumn, StaticPlanetDef,
+    CaveParams, GRAVITATIONAL_CONSTANT, NoiseParams, PlanetDef, PlanetKind, PlanetLoadError,
+    PlanetRegistry, SatelliteDef, SpawnColumn, StaticPlanetDef, StaticSatelliteDef,
+    validate_planet_def,
 };
 pub use poi::{
-    POI_REGION_SIZE, PoiInstance, PoiRegionCoord, generate_poi, poi_instances_for_chunk,
+    AnomalyFieldSample, AnomalyRegion, BspDoorway, BspPillar, BspRoom, BspRuinPlan,
+    LOOT_CONTAINER_MATERIAL, MIN_ORBITAL_WRECK_CLEARANCE_M, OrbitalWreckTemplate, POI_REGION_SIZE,
+    PoiChunkMetadata, PoiGuardianSpawn, PoiInstance, PoiLootContainer, PoiRegionCoord,
+    PoiValidationError, RuinVoxelKind, anomaly_radius_m, anomaly_regions_for_chunk,
+    build_orbital_wreck_template, evaluate_anomaly_regions, generate_bsp_ruin_plan,
+    generate_orbital_wreck_for_region, generate_poi, orbital_wrecks_for_planet, poi_chunk_metadata,
+    poi_instances_for_chunk, query_anomaly_field, validate_poi_registry,
 };
 pub use vegetation::{
-    StaticLSystemDef, StaticLSystemRule, StaticVegetationSpeciesDef, VegetationRegistry,
+    BranchSegment, LeafCluster, MAX_TREE_EXTENT_M, StaticLSystemDef, StaticLSystemRule,
+    StaticVegetationSpeciesDef, TreeAnchor, TreeSkeleton, VegetationLoadError, VegetationRegistry,
+    expand_lsystem, generate_tree_skeleton, validate_species_def,
 };
 pub use world::{GameWorld, SpawnArea};

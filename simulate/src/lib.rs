@@ -1,87 +1,64 @@
+//! Deterministic voxel simulation subsystems for Cosmos.
+//!
+//! Includes active-chunk scheduling, 3D thermal transport, enthalpy-conserving
+//! phase change, fluids, granular media, combustion, chemistry, and weather.
+
+/// Per-subsystem active-chunk tracking and checkerboard Morton scheduling.
 pub mod active;
+/// Oxygen-coupled combustion passes.
 pub mod burning;
+/// Pairwise interface chemical reactions.
 pub mod chemistry;
+/// Liquid and gas radial fluid solver.
 pub mod fluid;
+/// Falling and sliding granular material solver.
 pub mod granular;
+/// Pressure-adjusted Clausius-Clapeyron phase-change solver.
+pub mod phase;
+/// 3D thermal conduction, radial Rayleigh convection, and Stefan-Boltzmann radiation.
 pub mod thermal;
+/// Planetary wind and precipitation simulation.
 pub mod weather;
 
-pub use active::{ActiveChunks, SimKind};
-pub use burning::{BurningStepConfig, BurningStepStats, step_burning};
-pub use chemistry::{ChemistryStepStats, step_chemistry};
-pub use fluid::{FluidStepConfig, FluidStepStats, step_fluid};
-pub use granular::{GranularStepStats, step_granular};
-pub use thermal::{ThermalStepConfig, ThermalStepStats, step_thermal};
-pub use weather::{WeatherState, WeatherStepConfig, step_weather};
-
-use cosmos_core::coord::{ChunkCoord, LocalPos};
-use cosmos_core::material::{MaterialRegistry, Phase};
-use cosmos_voxel::VoxelWorld;
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct PhaseChangeStats {
-    pub changed_voxels: usize,
-}
-
-pub fn step_phase_change(
-    world: &mut VoxelWorld,
-    active: &[ChunkCoord],
-    materials: &MaterialRegistry,
-) -> PhaseChangeStats {
-    let mut changed_voxels = 0usize;
-    for &coord in active {
-        let Some(chunk) = world.get_chunk(coord) else {
-            continue;
-        };
-        let mut updates = Vec::new();
-        for index in 0..cosmos_core::coord::CHUNK_VOLUME {
-            let local = LocalPos::from_index(index);
-            let voxel = chunk.get(local);
-            if voxel.material == 0 {
-                continue;
-            }
-            let props = &materials[voxel.material];
-            let temp_k = voxel.temperature_kelvin();
-            let next = match props.phase_at_293k {
-                Phase::Solid => {
-                    if temp_k > props.melting_point {
-                        Some((voxel.material, u8::MAX))
-                    } else {
-                        None
-                    }
-                }
-                Phase::Liquid => {
-                    if temp_k > props.boiling_point {
-                        Some((voxel.material, u8::MAX / 4))
-                    } else if temp_k < props.melting_point {
-                        Some((0, 0))
-                    } else {
-                        None
-                    }
-                }
-                Phase::Gas => {
-                    if temp_k < props.boiling_point {
-                        Some((voxel.material, u8::MAX / 2))
-                    } else {
-                        None
-                    }
-                }
-                Phase::Plasma => None,
-            };
-            if let Some((fluid_type, fluid_level)) = next {
-                updates.push((coord.to_world_pos(local), fluid_type, fluid_level));
-            }
-        }
-        for (world_pos, fluid_type, fluid_level) in updates {
-            let mut voxel = world.get_voxel(world_pos);
-            voxel.fluid_type = fluid_type;
-            voxel.fluid_level = fluid_level;
-            let _ = world.set_voxel(world_pos, voxel);
-            changed_voxels += 1;
-        }
-    }
-    PhaseChangeStats { changed_voxels }
-}
+pub use active::{
+    ActiveChunks, CHECKERBOARD_COLORS, DEFAULT_IDLE_SLEEP_TICKS, SimKind, checkerboard_color,
+    checkerboard_groups_from_slice, chunk_morton_code, dispatch_checkerboard_par,
+    local_morton_code, sort_chunks_morton, world_pos_morton_code,
+};
+pub use burning::{
+    AIR_OXYGEN_MASS_FRACTION, AIR_OXYGEN_MOLE_FRACTION, BurningState, BurningStepConfig,
+    BurningStepStats, CO2_MOLAR_MASS_KG_PER_MOL, DEFAULT_COMBUSTION_ENTHALPY_J_PER_KG,
+    DEFAULT_MIN_OXYGEN_PARTIAL_PRESSURE_PA, DEFAULT_STOICH_O2_PER_FUEL_MASS,
+    OXYGEN_MOLAR_MASS_KG_PER_MOL, step_burning, step_burning_with_state,
+};
+pub use chemistry::{ChemistryStepStats, step_chemistry, step_chemistry_with_materials};
+pub use fluid::{
+    FLUID_FLOW_COEFF, FLUID_KINEMATIC_VISCOSITY_REF_M2_S, FluidStepConfig, FluidStepStats,
+    GAS_LEVEL_TO_DENSITY_SCALE, RADIAL_SHELL_HALF_WIDTH_M, fluid_transfer_rate,
+    hydrostatic_potential_m, ideal_gas_pressure_pa, local_gravity_m_s2, radial_altitude_m,
+    step_fluid, update_gas_pressure,
+};
+pub use granular::{
+    GranularStepConfig, GranularStepStats, step_granular, step_granular_with_config,
+};
+pub use phase::{
+    ClausiusClapeyronTable, MOLAR_GAS_CONSTANT, PhaseChangeStats, exact_clausius_clapeyron_k,
+    melt_solid_with_overflow, step_phase_change, step_phase_change_with_state,
+};
+pub use thermal::{
+    ChunkThermalCache, DEFAULT_AMBIENT_TEMPERATURE_K, GRAVITATIONAL_CONSTANT, GravityField,
+    MICROGRAVITY_THRESHOLD_M_S2, STEFAN_BOLTZMANN_SIGMA, ThermalProps, ThermalState,
+    ThermalStepConfig, ThermalStepStats, VoxelPhase, chunk_radial_gravity, effective_voxel_phase,
+    gas_band_absorptivity, harmonic_mean_conductivity, rayleigh_swap_probability, step_thermal,
+    step_thermal_with_state, thermal_diffusivity_m2_s, thermal_props_for_voxel, total_mass_kg,
+    total_thermal_and_latent_energy_j, voxel_exact_temperature_k, voxel_mass_kg,
+};
+pub use weather::{
+    DEFAULT_CLOUD_LAT_BINS, DEFAULT_CLOUD_LON_BINS, DEFAULT_WEATHER_UPDATE_INTERVAL_TICKS,
+    FREEZING_POINT_WATER_K, PrecipitationEvent, PrecipitationKind, WeatherPlanetParams,
+    WeatherSnapshot, WeatherState, WeatherStepConfig, WeatherStepStats, planetary_circulation_wind,
+    step_weather, step_weather_world,
+};
 
 #[cfg(test)]
 mod tests {
@@ -99,7 +76,7 @@ mod tests {
             "/../assets/materials.toml"
         )))
         .expect("parse materials");
-        let water = materials.id_of("water").expect("water");
+        let water = materials.id_of("water").expect("water material");
         let mut world = VoxelWorld::new();
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let pos = WorldPos { x: 0, y: 0, z: 0 };

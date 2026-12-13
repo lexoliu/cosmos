@@ -57,6 +57,10 @@ pub struct OpticalProps {
     /// Linear sRGB tint for subsurface scattering (`0..=1`).
     pub subsurface_color: [f32; 3],
     /// Explicit struct padding to 16-byte alignment.
+    #[allow(
+        clippy::pub_underscore_fields,
+        reason = "explicit 16-byte GPU struct alignment padding field"
+    )]
     pub _padding: f32,
 }
 
@@ -224,6 +228,10 @@ impl MaterialRegistry {
     }
 
     /// Fallibly constructs and validates a `MaterialRegistry` from static entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MaterialLoadError`] if any material fails SI bounds, key, or ID validation.
     pub fn try_from_static_entries(
         entries: &[StaticMaterialEntry],
     ) -> Result<Self, MaterialLoadError> {
@@ -236,6 +244,10 @@ impl MaterialRegistry {
 
     /// Parses and validates a `MaterialRegistry` from TOML text, failing fast on
     /// any non-SI value, out-of-range field, invalid localization key, or id error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MaterialLoadError`] if TOML parsing fails or any material fails validation.
     pub fn from_toml_str(input: &str) -> Result<Self, MaterialLoadError> {
         #[derive(Deserialize)]
         struct MaterialTable {
@@ -342,13 +354,13 @@ impl MaterialRegistry {
 
     /// Number of material slots, i.e. one past the highest valid id.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.materials.len()
     }
 
     /// Always false for a parsed registry: id 0 (vacuum) is always present.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.materials.is_empty()
     }
 
@@ -371,6 +383,10 @@ impl MaterialRegistry {
     }
 
     /// Iterates over all registered `(id, name, def)` tuples including vacuum (`0`).
+    ///
+    /// # Panics
+    ///
+    /// Panics when advancing the iterator if the registry contains more than `u16::MAX` materials.
     pub fn iter(&self) -> impl Iterator<Item = (MaterialId, &str, &MaterialDef)> {
         self.materials.iter().enumerate().map(|(index, def)| {
             let id = MaterialId::try_from(index).expect("material index fits in MaterialId");
@@ -390,7 +406,7 @@ impl std::ops::Index<MaterialId> for MaterialRegistry {
 impl MaterialDef {
     /// Returns the reserved vacuum (`id = 0`) material definition.
     #[must_use]
-    pub fn vacuum() -> Self {
+    pub const fn vacuum() -> Self {
         Self {
             display_name_key: static_str("material.vacuum"),
             density: 0.0,
@@ -471,6 +487,47 @@ fn validate_material_def(name: &str, def: &MaterialDef) -> Result<(), MaterialLo
         });
     }
 
+    validate_thermal_and_fluid_props(name, def)?;
+
+    check_unit_interval(name, "emissivity", def.emissivity)?;
+    check_range(
+        name,
+        "hardness",
+        def.hardness,
+        0.0,
+        10.0,
+        "must be in 0..=10 Mohs",
+    )?;
+    check_non_negative_finite(name, "tensile_strength", def.tensile_strength)?;
+    check_non_negative_finite(name, "compressive_strength", def.compressive_strength)?;
+    check_range(
+        name,
+        "slide_angle",
+        def.slide_angle,
+        0.0,
+        FRAC_PI_2 + 1e-4,
+        "must be in 0..=pi/2 radians (not degrees)",
+    )?;
+
+    for &band in &def.sound_absorption {
+        check_unit_interval(name, "sound_absorption", band)?;
+    }
+    check_positive_finite(
+        name,
+        "sound_speed",
+        def.sound_speed,
+        "must be finite and > 0 m/s",
+    )?;
+
+    validate_optical_props(name, &def.optical)?;
+
+    Ok(())
+}
+
+fn validate_thermal_and_fluid_props(
+    name: &str,
+    def: &MaterialDef,
+) -> Result<(), MaterialLoadError> {
     check_non_negative_finite(name, "melting_point", def.melting_point)?;
     check_non_negative_finite(name, "boiling_point", def.boiling_point)?;
     if def.melting_point > def.boiling_point {
@@ -523,37 +580,10 @@ fn validate_material_def(name: &str, def: &MaterialDef) -> Result<(), MaterialLo
         });
     }
 
-    check_unit_interval(name, "emissivity", def.emissivity)?;
-    check_range(
-        name,
-        "hardness",
-        def.hardness,
-        0.0,
-        10.0,
-        "must be in 0..=10 Mohs",
-    )?;
-    check_non_negative_finite(name, "tensile_strength", def.tensile_strength)?;
-    check_non_negative_finite(name, "compressive_strength", def.compressive_strength)?;
-    check_range(
-        name,
-        "slide_angle",
-        def.slide_angle,
-        0.0,
-        FRAC_PI_2 + 1e-4,
-        "must be in 0..=pi/2 radians (not degrees)",
-    )?;
+    Ok(())
+}
 
-    for &band in &def.sound_absorption {
-        check_unit_interval(name, "sound_absorption", band)?;
-    }
-    check_positive_finite(
-        name,
-        "sound_speed",
-        def.sound_speed,
-        "must be finite and > 0 m/s",
-    )?;
-
-    let opt = &def.optical;
+fn validate_optical_props(name: &str, opt: &OpticalProps) -> Result<(), MaterialLoadError> {
     for &channel in &opt.albedo {
         check_unit_interval(name, "optical.albedo", channel)?;
     }

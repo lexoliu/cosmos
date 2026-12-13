@@ -5,31 +5,50 @@ use serde::{Deserialize, Serialize};
 use crate::material::OpticalProps;
 use crate::voxel::MaterialId;
 
+/// Complete definition of a procedural voxel creature species.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreatureDef {
+    /// Unique creature species identifier.
     pub name: String,
+    /// Voxel body plan and articulated parts.
     pub body_plan: BodyPlan,
+    /// Primary locomotion capability.
     pub locomotion: LocomotionType,
+    /// Sensory ranges and environmental tolerances.
     pub senses: CreatureSenses,
+    /// Behavior tree identifier governing AI decisions.
     pub behavior: String,
+    /// Base combat and movement statistics.
     pub stats: CreatureStats,
+    /// Natural spawning rules and limits.
     pub spawn_conditions: SpawnConditions,
+    /// Loot entries dropped upon death.
     pub drops: Vec<DropEntry>,
+    /// Sound asset keys for vocalizations and footsteps.
     pub sounds: CreatureSoundSet,
 }
 
+/// Base numerical combat and locomotion attributes for a creature.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct CreatureStats {
+    /// Maximum health points.
     pub max_health: f32,
+    /// Base attack damage.
     pub damage: f32,
+    /// Movement speed multiplier or base speed in `m/s`.
     pub speed: f32,
+    /// Flat damage mitigation factor.
     pub armor: f32,
 }
 
+/// Loot entry dropped when a creature dies.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct DropEntry {
+    /// Dropped material identifier.
     pub material: MaterialId,
+    /// Number of units dropped when triggered.
     pub count: u8,
+    /// Drop probability in `0..=1`.
     #[serde(default = "default_drop_chance")]
     pub chance: f32,
 }
@@ -38,136 +57,248 @@ const fn default_drop_chance() -> f32 {
     1.0
 }
 
+/// Procedural voxel anatomy template and part layout for a creature.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BodyPlan {
+    /// Overall bounding dimensions `[x, y, z]` in sub-voxel or voxel units.
     pub size: [u8; 3],
+    /// Skeletal/silhouette template name.
     pub template: String,
+    /// Individual functional body regions.
     pub parts: Vec<BodyPartDef>,
+    /// Per-instance deterministic variation bounds.
     pub variation: BodyVariation,
 }
 
+/// Functional body region within a [`BodyPlan`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BodyPartDef {
+    /// Part identifier (e.g. `head`, `torso`).
     pub name: String,
+    /// Axis-aligned bounding box of this part within the body plan.
     pub region: AabbRegion,
+    /// Functional role of this body part.
     pub function: PartFunction,
 }
 
+/// Integer axis-aligned bounding box in body-plan grid coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AabbRegion {
+    /// Inclusive minimum corner `[x, y, z]`.
     pub min: [u8; 3],
+    /// Exclusive or inclusive maximum corner `[x, y, z]`.
     pub max: [u8; 3],
 }
 
+/// Gameplay role served by a creature body part.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum PartFunction {
-    Perception { range_factor: f32 },
+    /// Sensory organ scaling detection range.
+    Perception {
+        /// Multiplicative sensory range factor.
+        range_factor: f32,
+    },
+    /// Vital torso/core segment.
     Core,
-    Locomotion { speed_factor: f32 },
-    Attack { damage_factor: f32 },
+    /// Limb or thruster scaling movement speed.
+    Locomotion {
+        /// Multiplicative speed factor.
+        speed_factor: f32,
+    },
+    /// Weaponized appendage scaling attack damage.
+    Attack {
+        /// Multiplicative damage factor.
+        damage_factor: f32,
+    },
 }
 
+/// Deterministic morphological and color variation parameters for spawned individuals.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct BodyVariation {
+    /// Maximum albedo color jitter in `0..=1`.
     pub color_jitter: f32,
+    /// Inclusive `[min, max]` uniform scale range.
     pub size_scale: [f32; 2],
 }
 
+/// Locomotion mode and terrain traversal limits for a creature species.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum LocomotionType {
-    Walking { jump_height: u8, can_swim: bool },
-    Flying { max_altitude: f32 },
-    Burrowing { max_hardness: f32 },
-    Climbing { max_angle: f32 },
-    Aquatic { surface_ok: bool },
+    /// Ground-walking creature with optional swimming ability.
+    Walking {
+        /// Maximum vertical step/jump height in metres.
+        jump_height: u8,
+        /// Whether the creature can swim in liquids.
+        can_swim: bool,
+    },
+    /// Airborne flying creature.
+    Flying {
+        /// Maximum cruising altitude in metres above terrain.
+        max_altitude: f32,
+    },
+    /// Subterranean burrowing creature.
+    Burrowing {
+        /// Maximum Mohs hardness of material the creature can tunnel through.
+        max_hardness: f32,
+    },
+    /// Surface-clinging climber.
+    Climbing {
+        /// Maximum climbable slope angle in degrees or radians per solver config.
+        max_angle: f32,
+    },
+    /// Swimming aquatic creature.
+    Aquatic {
+        /// Whether the creature can surface or beach temporarily.
+        surface_ok: bool,
+    },
 }
 
+/// Sensory detection ranges and environmental comfort bounds for a creature.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CreatureSenses {
+    /// Visual detection range in metres.
     pub sight_range: f32,
+    /// Visual field-of-view angle in degrees or radians per perception config.
     pub sight_fov: f32,
+    /// Auditory detection range in metres.
     pub hearing_range: f32,
+    /// Olfactory trail detection range in metres.
     pub smell_range: f32,
+    /// Normalized sensitivity to light (`0..=1`).
     pub light_sensitivity: f32,
+    /// Preferred ambient `[min, max]` temperature in kelvin (`K`).
     pub temperature_preference: [f32; 2],
 }
 
+/// Environmental constraints and density limits governing natural creature spawning.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpawnConditions {
+    /// Allowed planet archetype tags.
     pub planet_types: Vec<String>,
+    /// Allowed normalized ambient light `[min, max]`.
     pub light_range: [f32; 2],
+    /// Allowed planetary altitude `[min, max]` in metres.
     pub altitude_range: [i64; 2],
+    /// Allowed ambient temperature `[min, max]` in kelvin (`K`).
     pub temperature_range: [f32; 2],
+    /// Maximum simultaneous individuals of this species per chunk.
     pub max_per_chunk: u8,
+    /// Inclusive `[min, max]` pack size per spawn roll.
     pub group_size: [u8; 2],
+    /// Minimum ticks between spawn attempts.
     pub spawn_interval_ticks: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Sound asset identifiers for creature audio cues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatureSoundSet {
+    /// Ambient idle vocalization key.
     pub sound_idle: String,
+    /// Alert/aggro vocalization key.
     pub sound_alert: String,
+    /// Attack vocalization or strike key.
     pub sound_attack: String,
+    /// Hurt vocalization key.
     pub sound_hurt: String,
+    /// Death vocalization key.
     pub sound_death: String,
+    /// Footstep audio cue key.
     pub sound_footstep: String,
 }
 
+/// Voxel material optical definition used for creature body rendering.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreatureMaterialDef {
+    /// Unique creature material identifier.
     pub name: String,
+    /// Optical shading properties.
     pub optical: OpticalProps,
 }
 
+/// Compile-time static representation of a [`BodyPartDef`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StaticBodyPartDef {
+    /// Static part identifier.
     pub name: &'static str,
+    /// Bounding box within the body plan.
     pub region: AabbRegion,
+    /// Functional role of the part.
     pub function: PartFunction,
 }
 
+/// Compile-time static representation of a [`BodyPlan`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StaticBodyPlan {
+    /// Overall body dimensions.
     pub size: [u8; 3],
+    /// Static silhouette template name.
     pub template: &'static str,
+    /// Static slice of body part definitions.
     pub parts: &'static [StaticBodyPartDef],
+    /// Variation bounds.
     pub variation: BodyVariation,
 }
 
+/// Compile-time static representation of [`SpawnConditions`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StaticSpawnConditions {
+    /// Static slice of allowed planet archetype tags.
     pub planet_types: &'static [&'static str],
+    /// Allowed normalized ambient light `[min, max]`.
     pub light_range: [f32; 2],
+    /// Allowed altitude `[min, max]` in metres.
     pub altitude_range: [i64; 2],
+    /// Allowed temperature `[min, max]` in kelvin (`K`).
     pub temperature_range: [f32; 2],
+    /// Maximum simultaneous individuals per chunk.
     pub max_per_chunk: u8,
+    /// Inclusive `[min, max]` pack size.
     pub group_size: [u8; 2],
+    /// Minimum ticks between spawn attempts.
     pub spawn_interval_ticks: u32,
 }
 
+/// Compile-time static representation of a [`CreatureSoundSet`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StaticCreatureSoundSet {
+    /// Ambient idle vocalization key.
     pub sound_idle: &'static str,
+    /// Alert/aggro vocalization key.
     pub sound_alert: &'static str,
+    /// Attack cue key.
     pub sound_attack: &'static str,
+    /// Hurt vocalization key.
     pub sound_hurt: &'static str,
+    /// Death vocalization key.
     pub sound_death: &'static str,
+    /// Footstep cue key.
     pub sound_footstep: &'static str,
 }
 
+/// Compile-time static representation of a [`CreatureDef`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StaticCreatureDef {
+    /// Unique static creature species identifier.
     pub name: &'static str,
+    /// Static body plan.
     pub body_plan: StaticBodyPlan,
+    /// Primary locomotion capability.
     pub locomotion: LocomotionType,
+    /// Sensory ranges and tolerances.
     pub senses: CreatureSenses,
+    /// Behavior tree identifier.
     pub behavior: &'static str,
+    /// Base stats.
     pub stats: CreatureStats,
+    /// Static spawning rules.
     pub spawn_conditions: StaticSpawnConditions,
+    /// Static slice of loot drops.
     pub drops: &'static [DropEntry],
+    /// Static sound asset keys.
     pub sounds: StaticCreatureSoundSet,
 }
 
+/// Returns `true` if `spawn` permits spawning on `planet_kind_tag` (const-evaluable).
 #[must_use]
 pub const fn spawn_allows_planet_type(
     spawn: &StaticSpawnConditions,
@@ -183,6 +314,7 @@ pub const fn spawn_allows_planet_type(
     false
 }
 
+/// Returns `true` if `spawn` permits spawning on `planet_kind_tag`.
 #[must_use]
 pub fn spawn_allows_planet_type_runtime(spawn: &SpawnConditions, planet_kind_tag: &str) -> bool {
     spawn
@@ -191,6 +323,7 @@ pub fn spawn_allows_planet_type_runtime(spawn: &SpawnConditions, planet_kind_tag
         .any(|planet| planet == planet_kind_tag)
 }
 
+/// Selects a representative voxel material for rendering a static creature definition.
 #[must_use]
 pub const fn creature_display_material(
     def: &StaticCreatureDef,
@@ -203,12 +336,10 @@ pub const fn creature_display_material(
     }
 }
 
+/// Selects a representative voxel material for rendering a runtime creature definition.
 #[must_use]
 pub fn creature_display_material_runtime(def: &CreatureDef, fallback: MaterialId) -> MaterialId {
-    def.drops
-        .first()
-        .map(|drop| drop.material)
-        .unwrap_or(fallback)
+    def.drops.first().map_or(fallback, |drop| drop.material)
 }
 
 const fn str_eq(left: &str, right: &str) -> bool {
@@ -227,12 +358,18 @@ const fn str_eq(left: &str, right: &str) -> bool {
     true
 }
 
+/// Loaded registry of creature species definitions.
 #[derive(Debug, Default, Clone)]
 pub struct CreatureRegistry {
     creatures: Vec<CreatureDef>,
 }
 
 impl CreatureRegistry {
+    /// Builds a [`CreatureRegistry`] from compile-time static creature definitions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any creature fails [`Self::new`] validation.
     #[must_use]
     pub fn from_static_creatures(creatures: &'static [StaticCreatureDef]) -> Self {
         Self::new(
@@ -287,6 +424,12 @@ impl CreatureRegistry {
         )
     }
 
+    /// Validates and wraps a list of [`CreatureDef`] entries into a [`CreatureRegistry`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if any creature has an empty or duplicate name, empty template/parts/behavior/
+    /// planet types, invalid group size or spawn counts, or out-of-range drop parameters.
     #[must_use]
     pub fn new(creatures: Vec<CreatureDef>) -> Self {
         let mut names = FxHashSet::default();
@@ -353,6 +496,15 @@ impl CreatureRegistry {
         Self { creatures }
     }
 
+    /// Parses a creature registry from TOML text containing `[[creature]]` entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`toml::de::Error`] if `input` is not valid creature registry TOML.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any parsed creature fails [`Self::new`] validation.
     pub fn from_toml_str(input: &str) -> Result<Self, toml::de::Error> {
         #[derive(Deserialize)]
         struct CreatureTable {
@@ -363,18 +515,21 @@ impl CreatureRegistry {
         Ok(Self::new(parsed.creature))
     }
 
+    /// Returns the creature definition at `index`, or `None` if out of bounds.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<&CreatureDef> {
         self.creatures.get(index)
     }
 
+    /// Looks up a creature definition by its unique `name`.
     #[must_use]
     pub fn get_by_name(&self, name: &str) -> Option<&CreatureDef> {
         self.creatures.iter().find(|creature| creature.name == name)
     }
 
+    /// Returns the number of registered creature species.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.creatures.len()
     }
 
@@ -382,10 +537,11 @@ impl CreatureRegistry {
     /// back empty means a truncated or misnamed asset, which callers check for
     /// rather than discovering later as a lookup failure.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.creatures.is_empty()
     }
 
+    /// Iterates all registered [`CreatureDef`] entries in definition order.
     pub fn iter(&self) -> impl Iterator<Item = &CreatureDef> {
         self.creatures.iter()
     }
@@ -393,7 +549,7 @@ impl CreatureRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::CreatureRegistry;
+    use super::{CreatureRegistry, DropEntry};
 
     #[test]
     fn creatures_asset_loads() {
@@ -405,6 +561,6 @@ mod tests {
         assert!(registry.len() >= 4);
         let wolf = registry.get_by_name("wolf").expect("wolf creature");
         assert_eq!(wolf.behavior, "pack_hunter");
-        assert!(!wolf.drops.is_empty());
+        assert_ne!(wolf.drops, Vec::<DropEntry>::new());
     }
 }

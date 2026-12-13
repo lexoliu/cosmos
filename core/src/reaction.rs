@@ -87,6 +87,12 @@ pub struct ReactionRegistry {
 impl ReactionRegistry {
     /// Constructs a validated `ReactionRegistry`, failing fast on invalid SI bounds
     /// or perpetual no-op reactions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReactionLoadError`] if any reaction has a vacuum reactant,
+    /// non-finite or negative `min_temp_k`, non-finite enthalpy, or identical
+    /// reactants and products.
     pub fn try_new(reactions: Vec<Reaction>) -> Result<Self, ReactionLoadError> {
         for (index, reaction) in reactions.iter().enumerate() {
             validate_reaction(index, reaction)?;
@@ -106,6 +112,10 @@ impl ReactionRegistry {
     }
 
     /// Parses and validates a `ReactionRegistry` from TOML text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReactionLoadError`] if TOML parsing fails or any reaction is invalid.
     pub fn from_toml_str(input: &str) -> Result<Self, ReactionLoadError> {
         #[derive(Deserialize)]
         struct ReactionTable {
@@ -118,6 +128,11 @@ impl ReactionRegistry {
 
     /// Parses and validates a `ReactionRegistry` against a loaded `MaterialRegistry`,
     /// rejecting any undefined material cross-references.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReactionLoadError`] if TOML parsing fails, any reaction is invalid,
+    /// or any reactant/product ID is missing from `materials`.
     pub fn from_toml_str_with_materials(
         input: &str,
         materials: &MaterialRegistry,
@@ -128,6 +143,11 @@ impl ReactionRegistry {
     }
 
     /// Validates that every reactant and product id exists in `materials`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReactionLoadError::UnknownMaterial`] if any referenced material ID
+    /// does not exist in `materials`.
     pub fn validate_against_materials(
         &self,
         materials: &MaterialRegistry,
@@ -149,13 +169,13 @@ impl ReactionRegistry {
 
     /// Number of registered reactions.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.reactions.len()
     }
 
     /// Returns `true` if no reactions are registered.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.reactions.is_empty()
     }
 
@@ -284,7 +304,7 @@ mod tests {
 
     #[test]
     fn rejects_perpetual_cooling_loop_and_unknown_materials() {
-        let loop_toml = r#"
+        let loop_toml = r"
 [[reactions]]
 reactant_a = 3
 reactant_b = 5
@@ -292,7 +312,7 @@ min_temp_k = 350.0
 product_a = 3
 product_b = 5
 enthalpy_per_voxel_j = -500000.0
-"#;
+";
         assert!(matches!(
             ReactionRegistry::from_toml_str(loop_toml),
             Err(ReactionLoadError::NoOpReaction { .. })
@@ -303,7 +323,7 @@ enthalpy_per_voxel_j = -500000.0
             "/../assets/materials.toml"
         )))
         .expect("parse materials");
-        let unknown_toml = r#"
+        let unknown_toml = r"
 [[reactions]]
 reactant_a = 9999
 reactant_b = 2
@@ -311,7 +331,7 @@ min_temp_k = 300.0
 product_a = 2
 product_b = 3
 enthalpy_per_voxel_j = 1000.0
-"#;
+";
         assert!(matches!(
             ReactionRegistry::from_toml_str_with_materials(unknown_toml, &materials),
             Err(ReactionLoadError::UnknownMaterial { id: 9999, .. })

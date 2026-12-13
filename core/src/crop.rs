@@ -1,55 +1,92 @@
 use serde::{Deserialize, Serialize};
 
+/// Registry index identifying a crop species.
 pub type CropId = u16;
 
+/// Growth requirements and visual material for a single crop stage.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CropStageDef {
+    /// Stage duration in simulation ticks.
     pub duration_ticks: u32,
+    /// Voxel material displayed while the crop is in this stage.
     pub model_material: crate::voxel::MaterialId,
+    /// Minimum normalized light required to progress (`0..=1`).
     pub min_light: f32,
+    /// Minimum viable temperature in kelvin (`K`).
     pub min_temperature: u16,
+    /// Maximum viable temperature in kelvin (`K`).
     pub max_temperature: u16,
+    /// Water consumed per simulation tick.
     pub water_per_tick: f32,
+    /// Soil nutrients consumed per simulation tick.
     pub nutrient_per_tick: f32,
 }
 
+/// Complete agricultural crop species definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CropDef {
+    /// Unique crop identifier.
     pub name: String,
+    /// Ordered developmental stages from planting to harvest.
     pub stages: Vec<CropStageDef>,
+    /// Harvested crop product material.
     pub yield_material: crate::voxel::MaterialId,
+    /// Number of units yielded on harvest.
     pub yield_count: u8,
+    /// Seed material required for planting.
     pub seed_material: crate::voxel::MaterialId,
+    /// Whether the crop regrows from an earlier stage after harvest.
     pub can_ratoon: bool,
 }
 
+/// Loaded registry of crop species indexed by [`CropId`].
 #[derive(Debug, Default, Clone)]
 pub struct CropRegistry {
     crops: Vec<CropDef>,
 }
 
+/// Compile-time static representation of a [`CropStageDef`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticCropStageDef {
+    /// Stage duration in simulation ticks.
     pub duration_ticks: u32,
+    /// Voxel material displayed while the crop is in this stage.
     pub model_material: crate::voxel::MaterialId,
+    /// Minimum normalized light required to progress (`0..=1`).
     pub min_light: f32,
+    /// Minimum viable temperature in kelvin (`K`).
     pub min_temperature: u16,
+    /// Maximum viable temperature in kelvin (`K`).
     pub max_temperature: u16,
+    /// Water consumed per simulation tick.
     pub water_per_tick: f32,
+    /// Soil nutrients consumed per simulation tick.
     pub nutrient_per_tick: f32,
 }
 
+/// Compile-time static representation of a [`CropDef`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticCropDef {
+    /// Unique static crop identifier.
     pub name: &'static str,
+    /// Static slice of developmental stages.
     pub stages: &'static [StaticCropStageDef],
+    /// Harvested crop product material.
     pub yield_material: crate::voxel::MaterialId,
+    /// Number of units yielded on harvest.
     pub yield_count: u8,
+    /// Seed material required for planting.
     pub seed_material: crate::voxel::MaterialId,
+    /// Whether the crop regrows after harvest.
     pub can_ratoon: bool,
 }
 
 impl CropRegistry {
+    /// Builds a [`CropRegistry`] from compile-time static crop definitions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any crop fails [`Self::new`] validation.
     #[must_use]
     pub fn from_static_crops(crops: &'static [StaticCropDef]) -> Self {
         Self::new(
@@ -79,6 +116,11 @@ impl CropRegistry {
         )
     }
 
+    /// Validates and wraps a list of [`CropDef`] entries into a [`CropRegistry`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if any crop has an empty stage list or a stage with `duration_ticks == 0`.
     #[must_use]
     pub fn new(crops: Vec<CropDef>) -> Self {
         for crop in &crops {
@@ -98,6 +140,15 @@ impl CropRegistry {
         Self { crops }
     }
 
+    /// Parses a crop registry from TOML text containing `[[crop]]` entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`toml::de::Error`] if `input` is not valid crop registry TOML.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any parsed crop fails [`Self::new`] validation.
     pub fn from_toml_str(input: &str) -> Result<Self, toml::de::Error> {
         #[derive(Deserialize)]
         struct CropTable {
@@ -108,21 +159,29 @@ impl CropRegistry {
         Ok(Self::new(parsed.crop))
     }
 
+    /// Returns the crop definition for `id`, or `None` if out of bounds.
     #[must_use]
     pub fn get(&self, id: CropId) -> Option<&CropDef> {
         self.crops.get(usize::from(id))
     }
 
+    /// Returns the total number of registered crop species.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.crops.len()
     }
 
+    /// Returns `true` if the registry contains no crop definitions.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.crops.is_empty()
     }
 
+    /// Iterates `(CropId, &CropDef)` pairs in registry ID order.
+    ///
+    /// # Panics
+    ///
+    /// Panics when advancing the iterator if the registry contains more than `u16::MAX` crops.
     pub fn iter(&self) -> impl Iterator<Item = (CropId, &CropDef)> {
         self.crops.iter().enumerate().map(|(id, crop)| {
             (
@@ -134,6 +193,11 @@ impl CropRegistry {
 }
 
 impl CropDef {
+    /// Returns the growth stage definition at `index`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is out of bounds for `self.stages`.
     #[must_use]
     pub fn stage(&self, index: u8) -> &CropStageDef {
         self.stages

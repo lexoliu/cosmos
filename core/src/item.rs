@@ -5,89 +5,142 @@ use serde::{Deserialize, Serialize};
 use crate::text::GameStr;
 use crate::voxel::MaterialId;
 
+/// Registry index identifying an item definition.
 pub type ItemId = u16;
 
+/// Default player inventory slot count (including hotbar slots).
 pub const DEFAULT_INVENTORY_CAPACITY: usize = 27;
+/// Number of quick-access hotbar slots.
 pub const HOTBAR_SIZE: usize = 9;
 
+/// Archetype of a tool or melee weapon item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolType {
+    /// Mining tool effective against stone and ores.
     Pickaxe,
+    /// Woodcutting tool effective against timber and flora.
     Axe,
+    /// Excavation tool effective against loose soils and sand.
     Shovel,
+    /// Melee combat blade.
     Sword,
+    /// Heavy demolition and forging tool.
     Hammer,
+    /// Mechanical assembly and machine configuration tool.
     Wrench,
 }
 
+/// Wearable equipment slot on an actor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EquipSlot {
+    /// Helmet / head protection slot.
     Head,
+    /// Torso / suit chestplate slot.
     Chest,
+    /// Leggings slot.
     Legs,
+    /// Boots slot.
     Feet,
+    /// Back-mounted utility or storage pack slot.
     Backpack,
 }
 
+/// Passive defensive and capacity modifiers granted by equipped gear.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct EquipStats {
+    /// Flat physical armor rating.
     pub armor: f32,
+    /// Fractional radiation attenuation in `0..=1`.
     pub radiation_resistance: f32,
+    /// Additional breathable oxygen reserve capacity.
     pub oxygen_bonus: u16,
+    /// Extra inventory slots granted while equipped.
     pub inventory_bonus_slots: u8,
 }
 
+/// Immediate physiological effect applied when consuming an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConsumableEffect {
+    /// Restores the given amount of health points.
     RestoreHealth(u16),
+    /// Restores the given amount of hunger/nutrition units.
     RestoreHunger(u16),
+    /// Replenishes the given amount of oxygen units.
     RestoreOxygen(u16),
 }
 
+/// Functional category and item-specific metadata for an [`ItemDef`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ItemKind {
+    /// Placeable voxel block item linked to a [`MaterialId`].
     Block {
+        /// Voxel material placed when used.
         material: MaterialId,
     },
+    /// Harvest or combat tool with finite durability.
     Tool {
+        /// Tool category determining material effectiveness.
         tool_type: ToolType,
+        /// Harvest power tier.
         tier: u8,
+        /// Maximum durability points before breaking.
         durability: u32,
+        /// Harvest speed multiplier.
         efficiency: f32,
     },
+    /// Wearable armor or utility pack.
     Equipment {
+        /// Target equipment slot.
         slot: EquipSlot,
+        /// Modifiers granted while equipped.
         stats: EquipStats,
     },
+    /// Single-use restorative item.
     Consumable {
+        /// Physiological effect applied on consumption.
         effect: ConsumableEffect,
     },
+    /// Intermediate crafting or machine component.
     Component,
+    /// Combustible or reactor fuel item.
     Fuel {
+        /// Usable energy released per unit in joules (`J`).
         energy_per_unit: f32,
     },
 }
 
+/// Complete item definition loaded into [`ItemRegistry`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ItemDef {
+    /// Unique item identifier or localization key.
     pub name: GameStr,
+    /// Item category and category-specific parameters.
     pub kind: ItemKind,
+    /// Maximum number of identical items per inventory slot.
     pub max_stack: u16,
+    /// Associated voxel material, if any.
     pub material: Option<MaterialId>,
 }
 
+/// Concrete item stack stored in an inventory slot or cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub struct ItemStack {
+    /// Item definition identifier.
     pub item: ItemId,
+    /// Number of items in this stack.
     pub count: u16,
+    /// Remaining durability for tools/equipment, or `None` for non-durable items.
     pub durability: Option<u32>,
 }
 
+/// Single inventory slot optionally holding an [`ItemStack`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub struct ItemSlot {
+    /// Stack currently stored in this slot, if occupied.
     pub stack: Option<ItemStack>,
 }
 
+/// Fixed-capacity player or container inventory with hotbar mapping and cursor hand slot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub struct Inventory {
     slots: Vec<ItemSlot>,
@@ -95,21 +148,32 @@ pub struct Inventory {
     cursor: Option<ItemStack>,
 }
 
+/// Loaded registry of item definitions indexed by [`ItemId`] and name.
 #[derive(Debug, Default, Clone)]
 pub struct ItemRegistry {
     items: Vec<ItemDef>,
     by_name: FxHashMap<String, ItemId>,
 }
 
+/// Compile-time static representation of an [`ItemDef`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticItemDef {
+    /// Unique static item identifier.
     pub name: &'static str,
+    /// Item category and parameters.
     pub kind: ItemKind,
+    /// Maximum stack count per slot.
     pub max_stack: u16,
+    /// Associated voxel material, if any.
     pub material: Option<MaterialId>,
 }
 
 impl ItemRegistry {
+    /// Builds an [`ItemRegistry`] from compile-time static item definitions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any item fails [`Self::new`] validation.
     #[must_use]
     pub fn from_static_items(items: &'static [StaticItemDef]) -> Self {
         let owned = items
@@ -124,6 +188,13 @@ impl ItemRegistry {
         Self::new(owned)
     }
 
+    /// Validates and indexes a list of [`ItemDef`] entries into an [`ItemRegistry`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the registry exceeds `u16::MAX` items, any item has an empty or
+    /// duplicate name, `max_stack == 0`, mismatched block material, or invalid tool/
+    /// equipment stack/durability invariants.
     #[must_use]
     pub fn new(items: Vec<ItemDef>) -> Self {
         let mut by_name = FxHashMap::default();
@@ -174,6 +245,15 @@ impl ItemRegistry {
         Self { items, by_name }
     }
 
+    /// Parses an item registry from TOML text containing `[[item]]` entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`toml::de::Error`] if `input` is not valid item registry TOML.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any parsed item fails [`Self::new`] validation.
     pub fn from_toml_str(input: &str) -> Result<Self, toml::de::Error> {
         #[derive(Deserialize)]
         struct ItemTable {
@@ -184,17 +264,20 @@ impl ItemRegistry {
         Ok(Self::new(parsed.item))
     }
 
+    /// Returns the item definition for `id`, or `None` if out of bounds.
     #[must_use]
     pub fn get(&self, id: ItemId) -> Option<&ItemDef> {
         self.items.get(usize::from(id))
     }
 
+    /// Looks up an item ID and definition by unique `name`.
     #[must_use]
     pub fn get_by_name(&self, name: &str) -> Option<(ItemId, &ItemDef)> {
         let id = *self.by_name.get(name)?;
         Some((id, &self.items[usize::from(id)]))
     }
 
+    /// Finds the first [`ItemId`] associated with `material`, if any.
     #[must_use]
     pub fn item_for_material(&self, material: MaterialId) -> Option<ItemId> {
         self.items
@@ -203,11 +286,13 @@ impl ItemRegistry {
             .and_then(|index| u16::try_from(index).ok())
     }
 
+    /// Returns the voxel [`MaterialId`] linked to `item`, if any.
     #[must_use]
     pub fn material_of(&self, item: ItemId) -> Option<MaterialId> {
         self.get(item).and_then(|def| def.material)
     }
 
+    /// Returns the registered name of `item`, or `None` if `item` is unknown.
     #[must_use]
     pub fn name_of(&self, item: ItemId) -> Option<&str> {
         self.get(item).map(|def| def.name.as_ref())
@@ -223,21 +308,24 @@ impl std::ops::Index<ItemId> for ItemRegistry {
 }
 
 impl ItemDef {
+    /// Returns the starting durability if this item is a durable tool.
     #[must_use]
-    pub fn default_durability(&self) -> Option<u32> {
+    pub const fn default_durability(&self) -> Option<u32> {
         match self.kind {
             ItemKind::Tool { durability, .. } => Some(durability),
             _ => None,
         }
     }
 
+    /// Returns `true` if this item can be placed into the voxel world as a block.
     #[must_use]
     pub const fn is_placeable(&self) -> bool {
         matches!(self.kind, ItemKind::Block { .. })
     }
 
+    /// Returns the block [`MaterialId`] if this item is an [`ItemKind::Block`].
     #[must_use]
-    pub fn block_material(&self) -> Option<MaterialId> {
+    pub const fn block_material(&self) -> Option<MaterialId> {
         match self.kind {
             ItemKind::Block { material } => Some(material),
             _ => None,
@@ -246,6 +334,11 @@ impl ItemDef {
 }
 
 impl Inventory {
+    /// Creates an empty [`Inventory`] with `capacity` slots.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `capacity < HOTBAR_SIZE`.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         assert!(
@@ -262,36 +355,47 @@ impl Inventory {
         }
     }
 
+    /// Creates a standard player inventory with [`DEFAULT_INVENTORY_CAPACITY`] slots.
     #[must_use]
     pub fn default_player() -> Self {
         Self::new(DEFAULT_INVENTORY_CAPACITY)
     }
 
+    /// Returns a slice of all inventory slots.
     #[must_use]
     pub fn slots(&self) -> &[ItemSlot] {
         &self.slots
     }
 
+    /// Returns the mapping from hotbar index (`0..HOTBAR_SIZE`) to slot index.
     #[must_use]
-    pub fn hotbar(&self) -> &[usize; HOTBAR_SIZE] {
+    pub const fn hotbar(&self) -> &[usize; HOTBAR_SIZE] {
         &self.hotbar
     }
 
+    /// Returns the stack currently held on the UI cursor, if any.
     #[must_use]
-    pub fn cursor(&self) -> Option<ItemStack> {
+    pub const fn cursor(&self) -> Option<ItemStack> {
         self.cursor
     }
 
-    pub fn set_cursor(&mut self, cursor: Option<ItemStack>) {
+    /// Replaces the stack held on the UI cursor.
+    pub const fn set_cursor(&mut self, cursor: Option<ItemStack>) {
         self.cursor = cursor;
     }
 
+    /// Returns the [`ItemStack`] in the slot bound to `hotbar_index`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `hotbar_index >= HOTBAR_SIZE` or points to an out-of-bounds slot.
     #[must_use]
     pub fn stack_at_hotbar(&self, hotbar_index: usize) -> Option<ItemStack> {
         let slot_index = self.hotbar[hotbar_index];
         self.slots[slot_index].stack
     }
 
+    /// Counts total units of `item` across all inventory slots.
     #[must_use]
     pub fn count_item(&self, item: ItemId) -> u16 {
         self.slots
@@ -302,6 +406,7 @@ impl Inventory {
             .sum()
     }
 
+    /// Counts total units across all items associated with `material`.
     #[must_use]
     pub fn count_material(&self, items: &ItemRegistry, material: MaterialId) -> u16 {
         self.slots
@@ -312,6 +417,7 @@ impl Inventory {
             .sum()
     }
 
+    /// Finds the [`ItemId`] of the first inventory stack associated with `material`.
     #[must_use]
     pub fn first_item_for_material(
         &self,
@@ -325,6 +431,12 @@ impl Inventory {
             .map(|stack| stack.item)
     }
 
+    /// Inserts `stack` into matching or empty slots, returning any unplaced remainder.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `stack.item` is missing from `items` or if a durable tool/equipment
+    /// stack has `count != 1`.
     pub fn insert_stack(
         &mut self,
         items: &ItemRegistry,
@@ -377,6 +489,7 @@ impl Inventory {
         Some(stack)
     }
 
+    /// Removes up to `count` units of `item` across slots and returns the quantity extracted.
     pub fn extract_item(&mut self, item: ItemId, count: u16) -> u16 {
         let mut remaining = count;
         let mut extracted = 0;
@@ -401,6 +514,7 @@ impl Inventory {
         extracted
     }
 
+    /// Removes up to `count` units matching `material` across slots and returns the quantity extracted.
     pub fn extract_material(
         &mut self,
         items: &ItemRegistry,
@@ -430,6 +544,12 @@ impl Inventory {
         extracted
     }
 
+    /// Consumes `amount` durability from the item at `hotbar_index`, returning remaining durability
+    /// (`Some(0)` if the item broke) or `None` if the slot has no durable item.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `amount == 0`, `hotbar_index >= HOTBAR_SIZE`, or the mapped slot index is out of bounds.
     pub fn spend_hotbar_durability(&mut self, hotbar_index: usize, amount: u32) -> Option<u32> {
         assert!(amount > 0, "durability spend amount must be positive");
         let slot_index = self.hotbar[hotbar_index];

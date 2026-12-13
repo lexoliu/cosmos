@@ -2,46 +2,76 @@ use serde::{Deserialize, Serialize};
 
 use crate::voxel::MaterialId;
 
+/// Registry index identifying a planetary biome.
 pub type BiomeId = u16;
 
+/// Ecological, geological, and climatic parameters for a biome.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BiomeDef {
+    /// Unique biome identifier.
     pub name: String,
+    /// Primary surface soil or rock material.
     pub surface_material: MaterialId,
+    /// Subsurface regolith or bedrock material.
     pub subsurface_material: MaterialId,
+    /// Normalized vegetation cover density in `0..=1`.
     pub vegetation_density: f32,
+    /// Tree species names eligible to spawn in this biome.
     pub tree_species: Vec<String>,
+    /// Creature species names eligible to spawn in this biome.
     pub creature_species: Vec<String>,
+    /// Relative ore spawn weights for underground veins.
     pub ore_weights: Vec<BiomeOreWeight>,
+    /// Mean surface temperature in kelvin (`K`).
     pub base_temperature: f32,
+    /// Normalized precipitation factor in `0..=1`.
     pub precipitation: f32,
 }
 
+/// Weighted ore generation entry for a biome.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BiomeOreWeight {
+    /// Ore voxel material identifier.
     pub material: MaterialId,
+    /// Positive relative selection weight.
     pub weight: f32,
 }
 
+/// Compile-time static representation of a [`BiomeDef`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StaticBiomeDef {
+    /// Unique static biome identifier.
     pub name: &'static str,
+    /// Primary surface material.
     pub surface_material: MaterialId,
+    /// Subsurface material.
     pub subsurface_material: MaterialId,
+    /// Normalized vegetation cover density in `0..=1`.
     pub vegetation_density: f32,
+    /// Static slice of eligible tree species identifiers.
     pub tree_species: &'static [&'static str],
+    /// Static slice of eligible creature species identifiers.
     pub creature_species: &'static [&'static str],
+    /// Static slice of ore generation weights.
     pub ore_weights: &'static [BiomeOreWeight],
+    /// Mean surface temperature in kelvin (`K`).
     pub base_temperature: f32,
+    /// Normalized precipitation factor in `0..=1`.
     pub precipitation: f32,
 }
 
+/// Loaded registry of biome definitions indexed by [`BiomeId`].
 #[derive(Debug, Default, Clone)]
 pub struct BiomeRegistry {
     biomes: Vec<BiomeDef>,
 }
 
 impl BiomeRegistry {
+    /// Builds a [`BiomeRegistry`] from compile-time static biome definitions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any biome fails [`Self::new`] validation.
     #[must_use]
     pub fn from_static_biomes(biomes: &'static [StaticBiomeDef]) -> Self {
         Self::new(
@@ -70,6 +100,12 @@ impl BiomeRegistry {
         )
     }
 
+    /// Validates and wraps a list of [`BiomeDef`] entries into a [`BiomeRegistry`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if any biome has an empty name, out-of-range `vegetation_density` or
+    /// `precipitation` (`0..=1`), empty species/ore lists, or non-positive ore weights.
     #[must_use]
     pub fn new(biomes: Vec<BiomeDef>) -> Self {
         for biome in &biomes {
@@ -110,6 +146,15 @@ impl BiomeRegistry {
         Self { biomes }
     }
 
+    /// Parses a biome registry from TOML text containing `[[biome]]` entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`toml::de::Error`] if `input` is not valid biome registry TOML.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any parsed biome fails [`Self::new`] validation.
     pub fn from_toml_str(input: &str) -> Result<Self, toml::de::Error> {
         #[derive(Deserialize)]
         struct BiomeTable {
@@ -120,31 +165,42 @@ impl BiomeRegistry {
         Ok(Self::new(parsed.biome))
     }
 
+    /// Returns the biome definition for `id`, or `None` if out of bounds.
     #[must_use]
     pub fn get(&self, id: BiomeId) -> Option<&BiomeDef> {
         self.biomes.get(usize::from(id))
     }
 
+    /// Looks up a biome definition by its unique `name`.
     #[must_use]
     pub fn get_by_name(&self, name: &str) -> Option<&BiomeDef> {
         self.biomes.iter().find(|biome| biome.name == name)
     }
 
+    /// Returns the number of registered biomes.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.biomes.len()
     }
 
+    /// Returns `true` if the registry contains no biomes.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.biomes.is_empty()
     }
 
+    /// Iterates `(BiomeId, &BiomeDef)` pairs in registry ID order.
+    ///
+    /// # Panics
+    ///
+    /// Panics when advancing the iterator if the registry contains more than `u16::MAX` biomes.
     pub fn iter(&self) -> impl Iterator<Item = (BiomeId, &BiomeDef)> {
-        self.biomes
-            .iter()
-            .enumerate()
-            .map(|(index, biome)| (index as BiomeId, biome))
+        self.biomes.iter().enumerate().map(|(index, biome)| {
+            (
+                u16::try_from(index).expect("biome registry index overflowed BiomeId"),
+                biome,
+            )
+        })
     }
 }
 
@@ -163,6 +219,6 @@ mod tests {
         assert!(registry.len() >= 4);
         let temperate = registry.get(0).expect("temperate biome");
         assert!(temperate.vegetation_density > 0.0);
-        assert!(!temperate.tree_species.is_empty());
+        assert_ne!(temperate.tree_species, Vec::<String>::new());
     }
 }

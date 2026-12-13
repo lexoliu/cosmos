@@ -10,33 +10,52 @@ use thiserror::Error;
 const IDENTITY_CODE_PREFIX: &str = "COSMOS";
 const IDENTITY_CODE_BYTES: usize = 8;
 const IDENTITY_CODE_ENCODED_LEN: usize = 13;
+/// Byte length of an Ed25519 verifying public key.
 pub const PUBLIC_KEY_BYTES: usize = 32;
+/// Byte length of an Ed25519 cryptographic signature.
 pub const SIGNATURE_BYTES: usize = 64;
 
+/// Validation and verification errors for player identities and identity codes.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum IdentityError {
+    /// Display name was empty or contained only whitespace.
     #[error("display name must not be blank")]
     BlankDisplayName,
+    /// Identity code string did not begin with `COSMOS-`.
     #[error("identity code must start with COSMOS-")]
     MissingIdentityCodePrefix,
+    /// Base32 payload length did not match the expected encoded length.
     #[error(
         "identity code payload must be {IDENTITY_CODE_ENCODED_LEN} base32 characters, got {actual}"
     )]
-    InvalidIdentityCodeLength { actual: usize },
+    InvalidIdentityCodeLength {
+        /// Actual decoded character count excluding prefix and hyphens.
+        actual: usize,
+    },
+    /// Identity code payload contained invalid unpadded base32 characters.
     #[error("identity code contains invalid base32 data")]
     InvalidIdentityCodeEncoding,
+    /// Raw public key bytes did not form a valid Ed25519 verifying key.
     #[error("identity public key bytes are invalid")]
     InvalidPublicKeyBytes,
+    /// Raw signature bytes could not be parsed as an Ed25519 signature.
     #[error("identity signature bytes are invalid")]
     InvalidSignatureBytes,
+    /// Ed25519 signature verification against the display name failed.
     #[error("identity signature verification failed")]
     InvalidSignature,
 }
 
+/// Validated non-blank player display name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DisplayName(String);
 
 impl DisplayName {
+    /// Validates and constructs a [`DisplayName`], rejecting blank or whitespace-only strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::BlankDisplayName`] if `value` is empty after trimming.
     pub fn new(value: impl Into<String>) -> Result<Self, IdentityError> {
         let value = value.into();
         if value.trim().is_empty() {
@@ -45,6 +64,7 @@ impl DisplayName {
         Ok(Self(value))
     }
 
+    /// Returns the display name as a string slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -57,10 +77,16 @@ impl Display for DisplayName {
     }
 }
 
+/// Compact 8-byte player identity fingerprint formatted as `COSMOS-XXXX-XXXX-XXXXX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode)]
 pub struct IdentityCode([u8; IDENTITY_CODE_BYTES]);
 
 impl IdentityCode {
+    /// Derives an [`IdentityCode`] from the leading 8 bytes of an Ed25519 public key.
+    ///
+    /// # Panics
+    ///
+    /// Never panics because an Ed25519 [`VerifyingKey`] is 32 bytes long.
     #[must_use]
     pub fn from_public_key(key: &VerifyingKey) -> Self {
         let public_key = key.to_bytes();
@@ -71,11 +97,13 @@ impl IdentityCode {
         )
     }
 
+    /// Constructs an [`IdentityCode`] from its raw 8-byte fingerprint.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; IDENTITY_CODE_BYTES]) -> Self {
         Self(bytes)
     }
 
+    /// Returns the raw 8-byte fingerprint underlying this code.
     #[must_use]
     pub const fn bytes(self) -> [u8; IDENTITY_CODE_BYTES] {
         self.0
@@ -142,6 +170,7 @@ impl<'de> Deserialize<'de> for IdentityCode {
     }
 }
 
+/// Ed25519-authenticated player identity binding a keypair to a [`DisplayName`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedPlayerIdentity {
     public_key: VerifyingKey,
@@ -150,6 +179,7 @@ pub struct SignedPlayerIdentity {
 }
 
 impl SignedPlayerIdentity {
+    /// Signs `display_name` with `signing_key` to create a verifiable identity.
     #[must_use]
     pub fn sign(signing_key: &SigningKey, display_name: DisplayName) -> Self {
         let signature = signing_key.sign(display_name.as_str().as_bytes());
@@ -160,36 +190,48 @@ impl SignedPlayerIdentity {
         }
     }
 
+    /// Returns the Ed25519 verifying key for this player.
     #[must_use]
-    pub fn public_key(&self) -> VerifyingKey {
+    pub const fn public_key(&self) -> VerifyingKey {
         self.public_key
     }
 
+    /// Returns the player's validated display name.
     #[must_use]
-    pub fn display_name(&self) -> &DisplayName {
+    pub const fn display_name(&self) -> &DisplayName {
         &self.display_name
     }
 
+    /// Returns the Ed25519 signature over the display name bytes.
     #[must_use]
-    pub fn signature(&self) -> Signature {
+    pub const fn signature(&self) -> Signature {
         self.signature
     }
 
+    /// Serializes the verifying public key into a 32-byte array.
     #[must_use]
     pub fn public_key_bytes(&self) -> [u8; PUBLIC_KEY_BYTES] {
         self.public_key.to_bytes()
     }
 
+    /// Serializes the Ed25519 signature into a 64-byte array.
     #[must_use]
     pub fn signature_bytes(&self) -> [u8; SIGNATURE_BYTES] {
         self.signature.to_bytes()
     }
 
+    /// Computes the short [`IdentityCode`] fingerprint for this player's public key.
     #[must_use]
     pub fn code(&self) -> IdentityCode {
         IdentityCode::from_public_key(&self.public_key)
     }
 
+    /// Reconstructs a [`SignedPlayerIdentity`] from raw public key, display name, and signature bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::InvalidPublicKeyBytes`] if `public_key` is not a valid
+    /// Ed25519 key, or [`IdentityError::BlankDisplayName`] if `display_name` is blank.
     pub fn from_bytes(
         public_key: [u8; PUBLIC_KEY_BYTES],
         display_name: impl Into<String>,
@@ -206,6 +248,11 @@ impl SignedPlayerIdentity {
         })
     }
 
+    /// Verifies that `signature` is a valid Ed25519 signature of `display_name` under `public_key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::InvalidSignature`] if signature verification fails.
     pub fn verify(&self) -> Result<(), IdentityError> {
         self.public_key
             .verify(self.display_name.as_str().as_bytes(), &self.signature)

@@ -5,88 +5,214 @@ use crate::coord::WorldPos;
 use crate::direction::Direction;
 use crate::voxel::MaterialId;
 
+/// Decision-tree node describing creature AI perception, control flow, and actions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BehaviorNode {
+    /// Condition: actor has line-of-sight to its current target.
     CanSeeTarget,
+    /// Condition: actor detects an audible stimulus from its target.
     CanHearTarget,
+    /// Condition: actor detects an olfactory trail.
     CanSmellTrail,
+    /// Condition: actor health fraction is below threshold (`0..=1`).
     HealthBelow(f32),
+    /// Condition: actor hunger fraction is above threshold (`0..=1`).
     HungerAbove(f32),
+    /// Condition: local planetary sky state is nighttime.
     IsNighttime,
+    /// Condition: ambient light level is below threshold (`0..=1`).
     LightLevelBelow(f32),
+    /// Condition: local temperature lies within the creature's comfort bounds.
     TemperatureInRange,
+    /// Condition: actor is within range of its home nest.
     NearNest,
+    /// Condition: at least the given number of allied creatures are nearby.
     AlliesNearby(u8),
-    Wander { radius: f32 },
-    Patrol { waypoints: Vec<WorldPos> },
+    /// Action: wander randomly within `radius` metres.
+    Wander {
+        /// Maximum wander radius in metres.
+        radius: f32,
+    },
+    /// Action: patrol through ordered `waypoints`.
+    Patrol {
+        /// Ordered world coordinates along the patrol route.
+        waypoints: Vec<WorldPos>,
+    },
+    /// Action: pursue the active target.
     ChaseTarget,
+    /// Action: retreat away from the active target.
     FleeFromTarget,
-    AttackMelee { damage: f32, range: f32 },
-    AttackRanged { projectile: MaterialId, range: f32 },
-    ReturnToNest { pos: WorldPos },
-    Eat { target_material: MaterialId },
+    /// Action: perform a melee strike within `range` metres.
+    AttackMelee {
+        /// Base damage dealt per hit.
+        damage: f32,
+        /// Maximum strike reach in metres.
+        range: f32,
+    },
+    /// Action: launch a `projectile` material within `range` metres.
+    AttackRanged {
+        /// Projectile material identifier.
+        projectile: MaterialId,
+        /// Maximum firing range in metres.
+        range: f32,
+    },
+    /// Action: navigate back toward nest coordinate `pos`.
+    ReturnToNest {
+        /// Home nest voxel position.
+        pos: WorldPos,
+    },
+    /// Action: consume a voxel or item of `target_material`.
+    Eat {
+        /// Edible material identifier.
+        target_material: MaterialId,
+    },
+    /// Action: drink from a nearby liquid source.
     Drink,
-    Dig { direction: Direction },
+    /// Action: excavate one voxel in `direction`.
+    Dig {
+        /// Excavation direction.
+        direction: Direction,
+    },
+    /// Action: enter rest/sleep state.
     Sleep,
-    CallAllies { radius: f32 },
+    /// Action: alert allied creatures within `radius` metres.
+    CallAllies {
+        /// Alert broadcast radius in metres.
+        radius: f32,
+    },
+    /// Action: seek cover or reduce visibility.
     Hide,
-    Sequence(Vec<BehaviorNode>),
-    Selector(Vec<BehaviorNode>),
-    Parallel(Vec<BehaviorNode>),
-    RepeatUntilFail(Box<BehaviorNode>),
-    Inverter(Box<BehaviorNode>),
+    /// Composite: execute children sequentially until one fails.
+    Sequence(Vec<Self>),
+    /// Composite: execute children sequentially until one succeeds.
+    Selector(Vec<Self>),
+    /// Composite: evaluate all child branches concurrently.
+    Parallel(Vec<Self>),
+    /// Decorator: repeat child evaluation until it returns failure.
+    RepeatUntilFail(Box<Self>),
+    /// Decorator: invert child success/failure status.
+    Inverter(Box<Self>),
 }
 
+/// Compile-time static representation of a [`BehaviorNode`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StaticBehaviorNode {
+    /// Condition: actor has line-of-sight to its current target.
     CanSeeTarget,
+    /// Condition: actor detects an audible stimulus from its target.
     CanHearTarget,
+    /// Condition: actor detects an olfactory trail.
     CanSmellTrail,
+    /// Condition: actor health fraction is below threshold (`0..=1`).
     HealthBelow(f32),
+    /// Condition: actor hunger fraction is above threshold (`0..=1`).
     HungerAbove(f32),
+    /// Condition: local planetary sky state is nighttime.
     IsNighttime,
+    /// Condition: ambient light level is below threshold (`0..=1`).
     LightLevelBelow(f32),
+    /// Condition: local temperature lies within the creature's comfort bounds.
     TemperatureInRange,
+    /// Condition: actor is within range of its home nest.
     NearNest,
+    /// Condition: at least the given number of allied creatures are nearby.
     AlliesNearby(u8),
-    Wander { radius: f32 },
-    Patrol { waypoints: &'static [WorldPos] },
+    /// Action: wander randomly within `radius` metres.
+    Wander {
+        /// Maximum wander radius in metres.
+        radius: f32,
+    },
+    /// Action: patrol through ordered `waypoints`.
+    Patrol {
+        /// Static slice of patrol waypoints.
+        waypoints: &'static [WorldPos],
+    },
+    /// Action: pursue the active target.
     ChaseTarget,
+    /// Action: retreat away from the active target.
     FleeFromTarget,
-    AttackMelee { damage: f32, range: f32 },
-    AttackRanged { projectile: MaterialId, range: f32 },
-    ReturnToNest { pos: WorldPos },
-    Eat { target_material: MaterialId },
+    /// Action: perform a melee strike within `range` metres.
+    AttackMelee {
+        /// Base damage dealt per hit.
+        damage: f32,
+        /// Maximum strike reach in metres.
+        range: f32,
+    },
+    /// Action: launch a `projectile` material within `range` metres.
+    AttackRanged {
+        /// Projectile material identifier.
+        projectile: MaterialId,
+        /// Maximum firing range in metres.
+        range: f32,
+    },
+    /// Action: navigate back toward nest coordinate `pos`.
+    ReturnToNest {
+        /// Home nest voxel position.
+        pos: WorldPos,
+    },
+    /// Action: consume a voxel or item of `target_material`.
+    Eat {
+        /// Edible material identifier.
+        target_material: MaterialId,
+    },
+    /// Action: drink from a nearby liquid source.
     Drink,
-    Dig { direction: Direction },
+    /// Action: excavate one voxel in `direction`.
+    Dig {
+        /// Excavation direction.
+        direction: Direction,
+    },
+    /// Action: enter rest/sleep state.
     Sleep,
-    CallAllies { radius: f32 },
+    /// Action: alert allied creatures within `radius` metres.
+    CallAllies {
+        /// Alert broadcast radius in metres.
+        radius: f32,
+    },
+    /// Action: seek cover or reduce visibility.
     Hide,
-    Sequence(&'static [StaticBehaviorNode]),
-    Selector(&'static [StaticBehaviorNode]),
-    Parallel(&'static [StaticBehaviorNode]),
-    RepeatUntilFail(&'static StaticBehaviorNode),
-    Inverter(&'static StaticBehaviorNode),
+    /// Composite: execute children sequentially until one fails.
+    Sequence(&'static [Self]),
+    /// Composite: execute children sequentially until one succeeds.
+    Selector(&'static [Self]),
+    /// Composite: evaluate all child branches concurrently.
+    Parallel(&'static [Self]),
+    /// Decorator: repeat child evaluation until it returns failure.
+    RepeatUntilFail(&'static Self),
+    /// Decorator: invert child success/failure status.
+    Inverter(&'static Self),
 }
 
+/// Named behavior tree definition assigned to creature species.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BehaviorTreeDef {
+    /// Unique behavior tree identifier.
     pub name: String,
+    /// Root node of the behavior tree.
     pub root: BehaviorNode,
 }
 
+/// Compile-time static representation of a [`BehaviorTreeDef`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StaticBehaviorTreeDef {
+    /// Unique static behavior tree identifier.
     pub name: &'static str,
+    /// Root node of the behavior tree.
     pub root: StaticBehaviorNode,
 }
 
+/// Loaded registry of named creature behavior trees.
 #[derive(Debug, Default, Clone)]
 pub struct BehaviorTreeRegistry {
     trees: Vec<BehaviorTreeDef>,
 }
 
 impl BehaviorTreeRegistry {
+    /// Builds a [`BehaviorTreeRegistry`] from compile-time static tree definitions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any tree fails [`Self::new`] validation.
     #[must_use]
     pub fn from_static_trees(trees: &'static [StaticBehaviorTreeDef]) -> Self {
         Self::new(
@@ -100,6 +226,11 @@ impl BehaviorTreeRegistry {
         )
     }
 
+    /// Validates and wraps a list of [`BehaviorTreeDef`] entries into a [`BehaviorTreeRegistry`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if any tree has an empty name or duplicate name.
     #[must_use]
     pub fn new(trees: Vec<BehaviorTreeDef>) -> Self {
         let mut names = FxHashSet::default();
@@ -117,6 +248,15 @@ impl BehaviorTreeRegistry {
         Self { trees }
     }
 
+    /// Parses a behavior tree registry from TOML text containing `[[behavior_tree]]` entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`toml::de::Error`] if `input` is not valid behavior tree TOML.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any parsed tree fails [`Self::new`] validation.
     pub fn from_toml_str(input: &str) -> Result<Self, toml::de::Error> {
         #[derive(Deserialize)]
         struct BehaviorTable {
@@ -127,13 +267,15 @@ impl BehaviorTreeRegistry {
         Ok(Self::new(parsed.behavior_tree))
     }
 
+    /// Looks up a behavior tree definition by `name`.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&BehaviorTreeDef> {
         self.trees.iter().find(|tree| tree.name == name)
     }
 
+    /// Returns the number of registered behavior trees.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.trees.len()
     }
 
@@ -141,16 +283,18 @@ impl BehaviorTreeRegistry {
     /// back empty means a truncated or misnamed asset, which callers check for
     /// rather than discovering later as a lookup failure.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.trees.is_empty()
     }
 
+    /// Iterates all registered [`BehaviorTreeDef`] entries in definition order.
     pub fn iter(&self) -> impl Iterator<Item = &BehaviorTreeDef> {
         self.trees.iter()
     }
 }
 
 impl BehaviorNode {
+    /// Converts a compile-time [`StaticBehaviorNode`] tree into an owned [`BehaviorNode`].
     #[must_use]
     pub fn from_static(node: &StaticBehaviorNode) -> Self {
         match node {
@@ -208,11 +352,13 @@ impl BehaviorNode {
     }
 }
 
+/// Returns `true` if `tree` contains any melee or ranged attack action node.
 #[must_use]
 pub fn behavior_tree_can_attack(tree: &BehaviorTreeDef) -> bool {
     behavior_node_can_attack(&tree.root)
 }
 
+/// Returns `true` if `node` or any descendant is an attack action node.
 #[must_use]
 pub fn behavior_node_can_attack(node: &BehaviorNode) -> bool {
     match node {

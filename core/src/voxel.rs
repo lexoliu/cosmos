@@ -49,7 +49,13 @@ pub fn encode_temperature_kelvin(kelvin: f32) -> u16 {
     if scaled >= f32::from(u16::MAX) {
         u16::MAX
     } else {
-        scaled as u16
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "scaled is finite, non-negative, rounded, and strictly below u16::MAX"
+        )]
+        let raw = scaled as u16;
+        raw
     }
 }
 
@@ -79,7 +85,13 @@ pub fn encode_pressure_pascal(pascal: f32) -> u16 {
     if scaled >= f32::from(u16::MAX) {
         u16::MAX
     } else {
-        scaled as u16
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "scaled is finite, non-negative, rounded, and strictly below u16::MAX"
+        )]
+        let raw = scaled as u16;
+        raw
     }
 }
 
@@ -321,7 +333,7 @@ mod tests {
             let mut voxel = Voxel::VACUUM;
             voxel.set_pressure_pascal(pascal);
             let decoded = voxel.pressure_pascal();
-            let max_err = 0.5 * PASCALS_PER_PRESSURE_UNIT + 1e-4;
+            let max_err = 0.5f32.mul_add(PASCALS_PER_PRESSURE_UNIT, 1e-4);
             prop_assert!((decoded - pascal).abs() <= max_err);
         }
     }

@@ -20,7 +20,7 @@ use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_core::voxel::MaterialId;
 use cosmos_engine::{AuthoritativeSimulation, ServerModeKind, SimulationConfig};
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
-use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
+use cosmos_industry::mechanical::{set_motor_angular_velocity, set_piston_target};
 use cosmos_industry::{
     AgricultureConfig, ChunkAgriData, LogisticsKind, LogisticsState, MachineRegistry, MachineState,
     MachineStatus, MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
@@ -2273,6 +2273,7 @@ impl InGameSession {
             ServerPacket::Welcome { .. }
             | ServerPacket::AuthChallenge { .. }
             | ServerPacket::Pong { .. }
+            | ServerPacket::TimeSync { .. }
             | ServerPacket::VoiceFrame { .. } => {}
         }
     }
@@ -3516,13 +3517,14 @@ impl InGameSession {
             }
             ScriptEffect::SetMotorAngularVelocity { offset, rad_per_s } => {
                 let target = Self::offset_world_pos(processor_pos, offset);
-                let rpm = rad_per_s * (60.0 / std::f32::consts::TAU);
-                set_motor_speed(&mut self.mechanical_blocks, target, rpm).map_err(|error| {
-                    format!(
-                        "script actuator.motor_set_angular_velocity target {:?} failed: {}",
-                        target, error
-                    )
-                })
+                set_motor_angular_velocity(&mut self.mechanical_blocks, target, rad_per_s).map_err(
+                    |error| {
+                        format!(
+                            "script actuator.motor_set_angular_velocity target {:?} failed: {}",
+                            target, error
+                        )
+                    },
+                )
             }
             ScriptEffect::SetPistonTarget {
                 offset,
@@ -6934,7 +6936,9 @@ mod tests {
         session.mechanical_blocks.insert(
             motor_pos,
             MechanicalState {
-                kind: MechanicalKind::Motor { max_rpm: 60.0 },
+                kind: MechanicalKind::Motor {
+                    max_angular_velocity_rad_per_s: 60.0,
+                },
                 signal_input: 0,
                 current_value: 0.0,
                 target_value: 0.0,
@@ -6968,12 +6972,15 @@ mod tests {
             .expect("processor editor should remain open");
         assert!(editor.running);
         assert!(editor.terminal.iter().any(|entry| entry.text == "mech-ok"));
-        let motor_rpm = session
+        let motor_rad_per_s = session
             .mechanical_blocks
             .get(&motor_pos)
             .expect("motor state should exist")
             .target_value;
-        assert!((motor_rpm - 32.5).abs() < 1e-3, "motor_rpm={motor_rpm}");
+        assert!(
+            (motor_rad_per_s - target_rad_per_s).abs() < 1e-4,
+            "motor_rad_per_s={motor_rad_per_s}"
+        );
         assert_eq!(
             session
                 .mechanical_blocks
@@ -7011,7 +7018,9 @@ mod tests {
         session.mechanical_blocks.insert(
             motor_pos,
             MechanicalState {
-                kind: MechanicalKind::Motor { max_rpm: 60.0 },
+                kind: MechanicalKind::Motor {
+                    max_angular_velocity_rad_per_s: 60.0,
+                },
                 signal_input: 0,
                 current_value: 0.0,
                 target_value: 0.0,
@@ -7069,12 +7078,15 @@ mod tests {
             .expect("processor editor should remain open");
         assert!(editor.running);
         assert!(editor.terminal.iter().any(|entry| entry.text == "mech-ok"));
-        let motor_rpm = session
+        let motor_rad_per_s = session
             .mechanical_blocks
             .get(&motor_pos)
             .expect("motor state should exist")
             .target_value;
-        assert!((motor_rpm - 32.5).abs() < 1e-3, "motor_rpm={motor_rpm}");
+        assert!(
+            (motor_rad_per_s - target_rad_per_s).abs() < 1e-4,
+            "motor_rad_per_s={motor_rad_per_s}"
+        );
         assert_eq!(
             session
                 .mechanical_blocks

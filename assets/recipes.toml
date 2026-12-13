@@ -15,3 +15,78 @@ outputs = [{ material = 5, count = 1 }]
 duration_ticks = 60
 energy_per_tick = 5.0
 min_temperature = 373
+
+[[recipe]]
+name = "stone_mill_gravel"
+machine_material = 28
+inputs = [{ material = 2, count = 1 }]
+outputs = [{ material = 21, count = 1 }]
+duration_ticks = 80
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "stone_mill_ore_powder"
+machine_material = 28
+inputs = [{ material = 9, count = 1 }]
+outputs = [{ material = 9, count = 1 }]
+duration_ticks = 100
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "casting_iron_plate"
+machine_material = 28
+inputs = [{ material = 4, count = 2 }]
+outputs = [{ material = 4, count = 1 }]
+duration_ticks = 120
+energy_per_tick = 0.0
+min_temperature = 800
+
+[[recipe]]
+name = "steam_boiler_cycle"
+machine_material = 29
+inputs = [{ material = 26, count = 1 }, { material = 5, count = 1 }]
+outputs = [{ material = 15, count = 1 }]
+duration_ticks = 100
+energy_per_tick = 0.0
+min_temperature = 373
+
+[[recipe]]
+name = "crusher_double_ore"
+machine_material = 29
+inputs = [{ material = 9, count = 1 }]
+outputs = [{ material = 9, count = 2 }]
+duration_ticks = 60
+energy_per_tick = 2.0
+
+[[recipe]]
+name = "press_copper_sheet"
+machine_material = 29
+inputs = [{ material = 28, count = 1 }]
+outputs = [{ material = 28, count = 1 }]
+duration_ticks = 50
+energy_per_tick = 1.75
+
+[[recipe]]
+name = "chemical_steel_synthesis"
+machine_material = 25
+inputs = [{ material = 4, count = 1 }, { material = 26, count = 1 }]
+outputs = [{ material = 29, count = 1 }]
+duration_ticks = 120
+energy_per_tick = 4.0
+min_temperature = 1200
+
+[[recipe]]
+name = "assemble_processor"
+machine_material = 11
+inputs = [{ material = 28, count = 2 }, { material = 25, count = 1 }]
+outputs = [{ material = 11, count = 1 }]
+duration_ticks = 180
+energy_per_tick = 6.0
+
+[[recipe]]
+name = "print_robot_chassis"
+machine_material = 11
+inputs = [{ material = 29, count = 2 }, { material = 11, count = 1 }]
+outputs = [{ material = 10, count = 1 }]
+duration_ticks = 240
+energy_per_tick = 10.0

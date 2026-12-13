@@ -30,7 +30,7 @@ use cosmos_script::{
     ScriptRuntime, ScriptSource, ScriptTickContext, ScriptTickResult, ScriptValidator,
 };
 use cosmos_simulate::{ActiveChunks, GravityField, SimKind};
-use cosmos_storage::ScriptRecord;
+use cosmos_storage::{CreatureRecord, ScriptRecord};
 use cosmos_voxel::{
     ChunkData, L1_DIRTY_ALL, L1_DIRTY_EMPTY, L1DirtyMask, VoxelWorld, l1_merge, l1_set_dirty,
 };
@@ -38,8 +38,9 @@ use glam::{DVec3, Vec3};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checksum::{PlayerDigestInput, WorldDigest, WorldDigestInputs, compute_world_digest};
-use crate::config::{EngineConfig, SimulationStages};
+use crate::config::{EngineConfig, SimulationStages, TICK_DT_SECONDS};
 use crate::error::EngineError;
+use crate::fauna::{FaunaManager, FaunaPlayerTarget, PlanetaryFrame, ScentEnvironment};
 use crate::protocol::{
     AcousticMediumKind, AudioCue, AudioListenerSnapshot, AudioSnapshot, AudioSourceSnapshot,
     BodyTransformSnapshot, CameraSnapshot, ChunkSnapshotEntry, ClientBroadcast, EngineCommand,
@@ -120,6 +121,8 @@ pub struct EngineWorld {
     script_runtime: ScriptRuntime,
     script_validator: ScriptValidator,
     processors_by_pos: FxHashMap<WorldPos, ManagedProcessor>,
+    fauna: FaunaManager,
+    fauna_persistence_dirty: bool,
 
     planets: PlanetRegistry,
     active_planet: PlanetDef,
@@ -182,6 +185,7 @@ impl EngineWorld {
             .map_err(|err| EngineError::Script(format!("init script validator: {err}")))?;
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
 
+        let world_seed = config.world_seed;
         let mut world = Self {
             config,
             tick: 0,
@@ -196,6 +200,8 @@ impl EngineWorld {
             script_runtime,
             script_validator,
             processors_by_pos: FxHashMap::default(),
+            fauna: FaunaManager::new(world_seed),
+            fauna_persistence_dirty: false,
             planets,
             active_planet,
             biomes,
@@ -245,6 +251,18 @@ impl EngineWorld {
     #[must_use]
     pub const fn voxels(&self) -> &VoxelWorld {
         &self.voxels
+    }
+
+    /// Returns a read-only reference to the authoritative [`FaunaManager`].
+    #[must_use]
+    pub const fn fauna(&self) -> &FaunaManager {
+        &self.fauna
+    }
+
+    /// Returns a mutable reference to the authoritative [`FaunaManager`].
+    pub const fn fauna_mut(&mut self) -> &mut FaunaManager {
+        self.fauna_persistence_dirty = true;
+        &mut self.fauna
     }
 
     /// Returns a read-only reference to the authoritative [`BodyRegistry`].
@@ -450,6 +468,9 @@ impl EngineWorld {
         } else {
             0
         };
+        if !self.fauna.creatures().is_empty() || !self.fauna.frozen_creatures().is_empty() {
+            self.step_fauna(&mut voxel_changes, &mut dirty_masks);
+        }
 
         // 6. Refresh CoW chunk cache ONLY for chunks dirtied this tick.
         let dirty_entries = self.refresh_cow_cache(&mut dirty_masks, &unloaded_chunks);
@@ -1004,6 +1025,60 @@ impl EngineWorld {
 
         // Wake relevant local simulation subsystems around mutated voxel.
         self.sim.activate_mutated_chunk(chunk_coord);
+        if !self.fauna.creatures().is_empty() {
+            let _ = self.fauna.on_voxel_modified(pos);
+        }
+    }
+
+    fn step_fauna(
+        &mut self,
+        voxel_changes: &mut Vec<VoxelChange>,
+        dirty_masks: &mut FxHashMap<ChunkCoord, L1DirtyMask>,
+    ) {
+        let mut players: Vec<FaunaPlayerTarget> = self
+            .players
+            .values()
+            .map(|p| FaunaPlayerTarget {
+                id: p.player_id.0,
+                position: p.position,
+                armor: 0.0,
+            })
+            .collect();
+        players.sort_unstable_by_key(|p| p.id);
+
+        let frame = PlanetaryFrame {
+            planet_center: self.active_planet.center,
+            surface_radius_m: i64_to_f64(self.active_planet.radius.max(1)),
+        };
+        let ambient_sky_light = if (self.tick % 24_000) >= 18_000 {
+            0.15
+        } else {
+            1.0
+        };
+        let report = self.fauna.step_tick(
+            self.tick,
+            TICK_DT_SECONDS,
+            ambient_sky_light,
+            ScentEnvironment::default(),
+            &players,
+            &mut self.voxels,
+            &self.materials,
+            &self.creatures,
+            &frame,
+        );
+        if !report.lod.frozen_ids.is_empty() || !report.lod.restored_ids.is_empty() {
+            self.fauna_persistence_dirty = true;
+        }
+        for (pos, voxel) in report.voxel_edits {
+            let (chunk_coord, local_pos) = pos.to_chunk_and_local();
+            let mask = dirty_masks.entry(chunk_coord).or_insert(L1_DIRTY_EMPTY);
+            l1_set_dirty(mask, local_pos);
+            self.pending_storage_chunks.insert(chunk_coord);
+            voxel_changes.push(VoxelChange {
+                pos,
+                material: voxel.material,
+            });
+        }
     }
 
     fn step_streaming(
@@ -1317,7 +1392,8 @@ impl EngineWorld {
         let dirty_count = self.pending_storage_chunks.len() + self.evicted_dirty_chunks.len();
         let has_work = dirty_count > 0
             || !self.pending_wal_events.is_empty()
-            || !self.pending_script_records.is_empty();
+            || !self.pending_script_records.is_empty()
+            || self.fauna_persistence_dirty;
         if !has_work {
             return None;
         }
@@ -1346,6 +1422,8 @@ impl EngineWorld {
 
         let wal_events = std::mem::take(&mut self.pending_wal_events);
         let scripts = std::mem::take(&mut self.pending_script_records);
+        let creatures = self.collect_creature_storage_records();
+        self.fauna_persistence_dirty = false;
 
         events.push(EngineEvent::PersistenceDispatched {
             tick: self.tick,
@@ -1358,7 +1436,32 @@ impl EngineWorld {
             dirty_chunks,
             wal_events,
             scripts,
+            creatures,
         })
+    }
+
+    fn collect_creature_storage_records(&self) -> Vec<CreatureRecord> {
+        let mut records =
+            Vec::with_capacity(self.fauna.creatures().len() + self.fauna.frozen_creatures().len());
+        for entity in self.fauna.creatures().values() {
+            let freeze = entity.to_freeze_record(self.tick);
+            records.push(freeze.to_storage_record(
+                entity.def.stats.speed,
+                entity.def.senses.sight_range,
+                entity.def.body_plan.variation,
+            ));
+        }
+        for freeze in self.fauna.frozen_creatures().values() {
+            if let Some(def) = self.creatures.get_by_name(&freeze.species_name) {
+                records.push(freeze.to_storage_record(
+                    def.stats.speed,
+                    def.senses.sight_range,
+                    def.body_plan.variation,
+                ));
+            }
+        }
+        records.sort_unstable_by_key(|r| r.id);
+        records
     }
 
     fn snapshot_resident_chunks(&self) -> Arc<[(ChunkCoord, Arc<ChunkData>)]> {
@@ -1372,12 +1475,25 @@ impl EngineWorld {
     }
 
     fn snapshot_bodies(&self) -> Arc<[BodyTransformSnapshot]> {
+        const FAUNA_BODY_ID_OFFSET: u64 = 1_u64 << 48;
+        const FAUNA_DEBRIS_ID_OFFSET: u64 = 1_u64 << 49;
+
         let mut list: Vec<BodyTransformSnapshot> = self
             .sim
             .bodies
             .iter()
             .map(|(_, b)| body_to_snapshot(b))
             .collect();
+        for entity in self.fauna.creatures().values() {
+            let mut snap = body_to_snapshot(&entity.body.physics_body);
+            snap.body_id = FAUNA_BODY_ID_OFFSET | entity.id;
+            list.push(snap);
+        }
+        for (idx, piece) in self.fauna.debris().iter().enumerate() {
+            let mut snap = body_to_snapshot(&piece.body);
+            snap.body_id = FAUNA_DEBRIS_ID_OFFSET | (idx as u64);
+            list.push(snap);
+        }
         list.sort_unstable_by_key(|b| b.body_id);
         list.into()
     }

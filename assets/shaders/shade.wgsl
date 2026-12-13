@@ -4,7 +4,9 @@
 // and active emissive voxels with Cook-Torrance GGX BRDF and S64 visibility),
 // denoised half-resolution ReSTIR GI (`gi_in`, edge-aware bilateral upsampled
 // and modulated by voxel corner AO with zero fake unoccluded sky ambient),
-// gated specular reflections (`reflect_in`), and HDR surface emission.
+// GGX VNDF + Kulla-Conty specular reflections (`reflect_in`), additive
+// subsurface scattering (`sss_in`), seamless 3D triplanar procedural surface
+// detail + POM (`procedural_tex.wgsl`), and HDR surface emission.
 
 //!include "common/types.wgsl"
 
@@ -16,11 +18,13 @@
 @group(0) @binding(5) var gi_in: texture_2d<f32>;
 @group(0) @binding(6) var reflect_in: texture_2d<f32>;
 @group(0) @binding(7) var hdr_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(8) var sss_in: texture_2d<f32>;
 
 //!include "common/camera.wgsl"
 //!include "common/material.wgsl"
 //!include "common/noise.wgsl"
 //!include "common/brdf.wgsl"
+//!include "procedural_tex.wgsl"
 
 /// Corner ambient occlusion: count occupied neighbours around the hit face.
 ///
@@ -125,30 +129,45 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let material = unpack_gbuffer_material(normal_material.w);
     let body_slot = unpack_gbuffer_body_slot(normal_material.w);
     let is_dynamic = body_slot != 0u;
-    let world_pos = camera_origin() + pos_depth.xyz;
-    let voxel_pos = vec3<i32>(floor(world_pos - geometric * 0.01));
 
-    // Evaluate procedural albedo at the voxel centre for static voxels (matching
-    // `reference_pathtrace.wgsl`) and in body-local coordinates for dynamic bodies
-    // so textures stay locked to moving/rotating hulls without swimming.
-    var sample_pos = vec3<f32>(voxel_pos) + vec3<f32>(0.5);
-    var sample_normal = geometric;
+    let ray_dir = view_ray(jittered_screen_uv(gid.xy));
+    let v = -ray_dir;
+    let surface_world = camera_origin() + pos_depth.xyz;
+    let voxel_pos = vec3<i32>(floor(surface_world - geometric * 0.01));
+
+    let metallic = material_metallic_of(material);
+    var albedo: vec3<f32>;
+    var roughness: f32;
+    var n: vec3<f32>;
     if (is_dynamic) {
         let body = dynamic_bodies[body_slot - 1u];
         let local_hit = quat_rotate(body.inv_rotation, pos_depth.xyz - body.pos_rel_radius.xyz);
-        sample_normal = normalize(quat_rotate(body.inv_rotation, geometric));
-        sample_pos = local_hit - sample_normal * 0.01;
+        let local_n = normalize(quat_rotate(body.inv_rotation, geometric));
+        let local_v = normalize(quat_rotate(body.inv_rotation, v));
+        let proc = evaluate_procedural_surface(
+            material,
+            local_hit,
+            local_n,
+            local_v,
+            pos_depth.w,
+        );
+        albedo = proc.albedo;
+        roughness = proc.roughness;
+        n = normalize(quat_rotate(body.rotation, proc.normal));
+    } else {
+        let proc = evaluate_procedural_surface(
+            material,
+            surface_world,
+            geometric,
+            v,
+            pos_depth.w,
+        );
+        albedo = proc.albedo;
+        roughness = proc.roughness;
+        n = proc.normal;
     }
-
-    let roughness = material_roughness_of(material);
-    let metallic = material_metallic_of(material);
-    let f0 = material_f0(material);
-    let albedo = shaded_albedo(material, sample_pos, sample_normal);
     // Metals have no diffuse lobe.
     let diffuse_albedo = albedo * (1.0 - metallic);
-
-    let n = perturbed_normal(geometric, sample_pos, 0.18);
-    let v = -normalize(pos_depth.xyz);
     let n_dot_v = max(dot(n, v), 1e-4);
 
     // Direct illumination resolved by ReSTIR DI (both sun/celestial lights and
@@ -165,18 +184,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let gi_irradiance = upsample_half_bilateral(gi_in, coord, pos_depth.w, geometric);
     let gi = diffuse_albedo * gi_irradiance * ao;
 
-    // Specular reflection gated to spec 05's trigger (`metallic > 0 || roughness < 0.5`).
-    let refl_gate = select(smoothstep(0.5, 0.35, roughness), 1.0, metallic > 0.0);
-    let reflection = upsample_half_bilateral(reflect_in, coord, pos_depth.w, geometric)
-        * fresnel_schlick(n_dot_v, f0)
-        * mix(1.0, 0.35, roughness)
-        * refl_gate;
+    // GGX VNDF + Kulla-Conty specular reflections (already Fresnel-weighted,
+    // energy-compensated, and gated to `metallic > 0 || roughness < 0.5` inside
+    // `reflect.wgsl`), modulated only by Lagarde specular corner AO.
+    let spec_ao = clamp(pow(n_dot_v + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+    let reflection = upsample_half_bilateral(reflect_in, coord, pos_depth.w, geometric) * spec_ao;
+
+    // Additive subsurface scattering (`sss.wgsl`, zero when `subsurface == 0`).
+    let sss = textureLoad(sss_in, coord, 0).rgb;
 
     let emission = albedo * material_emission_of(material);
 
     textureStore(
         hdr_out,
         coord,
-        vec4<f32>(direct + gi + reflection + emission, 1.0),
+        vec4<f32>(direct + gi + reflection + sss + emission, 1.0),
     );
 }

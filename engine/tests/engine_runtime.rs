@@ -158,9 +158,10 @@ fn physics_applies_radial_spherical_gravity_not_hardcoded_minus_y() {
     let config = EngineConfig::headless_manual(77);
     let (handle, _consumers) = EngineRuntime::spawn(config).expect("spawn engine");
 
-    // Place two bodies symmetrically on the +X and -X equator relative to planet center (0,0,0).
-    let east_body = make_test_body(1, DVec3::new(10_000.0, 0.0, 0.0));
-    let west_body = make_test_body(2, DVec3::new(-10_000.0, 0.0, 0.0));
+    // Place two bodies whose centers of mass (local COM = (+0.5, +0.5, +0.5)) sit symmetrically
+    // on the +X and -X equator relative to planet center (0,0,0).
+    let east_body = make_test_body(1, DVec3::new(10_000.0 - 0.5, -0.5, -0.5));
+    let west_body = make_test_body(2, DVec3::new(-10_000.0 - 0.5, -0.5, -0.5));
     handle
         .send(EngineCommand::SpawnBody {
             body: Box::new(east_body),
@@ -796,7 +797,7 @@ fn script_execution_applies_deterministic_effects_without_native_cache_persisten
     let (handle, mut consumers) = EngineRuntime::spawn(config).expect("spawn engine");
 
     let proc_pos = WorldPos { x: 0, y: 0, z: 0 };
-    let python_code = "def tick(ctx):\n    print('engine-ok')\n";
+    let python_code = "def tick():\n    display.print('engine-ok')\n";
     let source = ScriptSource {
         processor_pos: proc_pos,
         language: ScriptLanguage::Python,
@@ -830,10 +831,57 @@ fn script_execution_applies_deterministic_effects_without_native_cache_persisten
         .try_recv()
         .expect("script persistence batch");
     assert_eq!(batch.scripts.len(), 1);
-    assert!(
-        batch.scripts[0].compiled_cache.is_none(),
-        "persisted script records must never carry untrusted native code caches"
-    );
+    assert_eq!(batch.scripts[0].pos, proc_pos);
+    assert!(batch.scripts[0].running);
 
     handle.shutdown().expect("shutdown engine");
+}
+
+#[test]
+fn headless_voice_routing_respects_distance_and_vacuum_without_audio_deps() {
+    use cosmos_engine::{
+        VoiceAcousticMedium, VoiceListenerState, VoiceListenerTarget, VoiceRouting,
+        VoiceSenderState, classify_voice_medium,
+    };
+
+    let routing = VoiceRouting {
+        max_distance_voxels: 20,
+        server_gain_limit: 1.0,
+    };
+    let air = VoiceAcousticMedium::default();
+    let sender = VoiceSenderState {
+        sender_id: 1,
+        position: WorldPos { x: 0, y: 0, z: 0 },
+        medium: air,
+        emission_gain: 1.0,
+    };
+
+    let near = VoiceListenerTarget::new(
+        2,
+        VoiceListenerState {
+            position: WorldPos { x: 5, y: 0, z: 0 },
+            medium: air,
+        },
+    );
+    assert!(routing.delivery(sender, near).is_some());
+
+    let far = VoiceListenerTarget::new(
+        3,
+        VoiceListenerState {
+            position: WorldPos { x: 25, y: 0, z: 0 },
+            medium: air,
+        },
+    );
+    assert!(routing.delivery(sender, far).is_none());
+
+    let vacuum_medium = classify_voice_medium(Voxel::VACUUM, WATER_ID);
+    assert_eq!(vacuum_medium, VoiceAcousticMedium::Vacuum);
+    let in_vacuum = VoiceListenerTarget::new(
+        4,
+        VoiceListenerState {
+            position: WorldPos { x: 2, y: 0, z: 0 },
+            medium: vacuum_medium,
+        },
+    );
+    assert!(routing.delivery(sender, in_vacuum).is_none());
 }

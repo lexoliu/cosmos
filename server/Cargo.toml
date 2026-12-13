@@ -11,7 +11,7 @@ cosmos-voxel = { path = "../voxel" }
 cosmos-simulate = { path = "../simulate" }
 cosmos-physics = { path = "../physics" }
 cosmos-net = { path = "../net" }
-cosmos-audio = { path = "../audio" }
+cosmos-engine = { path = "../engine" }
 cosmos-script = { path = "../script" }
 cosmos-storage = { path = "../storage" }
 cosmos-planet = { path = "../planet" }

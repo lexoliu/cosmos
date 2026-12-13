@@ -1,19 +1,35 @@
-//! Compute-only render graph, presentation upscaling, and headless frame readback.
+//! Compute-only render graph, zero-allocation DRS texture pool, STBN sampling,
+//! temporal-spatial denoising, `ComputeTAAU`, and headless frame readback.
 
 use std::borrow::Cow;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
-use cosmos_core::coord::ChunkCoord;
-
-use crate::arena::{ArenaError, ArenaFlushStats, GpuSceneArena};
-use crate::impostor::PlanetImpostorGpu;
-use crate::material_gpu::MaterialGpu;
-use crate::probe::{InteractionProbe, ProbeReadback};
-use crate::s64::S64;
-use crate::shader::{resolve_includes, sources};
+use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord};
+use cosmos_core::voxel::MaterialId;
 use wgpu::util::DeviceExt as _;
 
-use crate::{GpuContext, QualityTier, RenderScale};
+use crate::arena::{ArenaError, ArenaFlushStats, GpuSceneArena};
+use crate::drs::{
+    BodyMotionRegion, DrsFrameControl, FrameTimestampSpan, GpuFrameTimer, halton_jitter,
+    sharpen_for_scale,
+};
+use crate::dynamic_bodies::{
+    DynamicBodyError, DynamicBodyFlushStats, DynamicBodyTransform, GpuDynamicBodyManager,
+};
+use crate::impostor::PlanetImpostorGpu;
+use crate::material_gpu::MaterialGpu;
+use crate::platform::UpscalerBackend;
+use crate::probe::{InteractionProbe, ProbeReadback};
+use crate::reference::{LinearHdrImage, ReferenceCamera, ReferenceConfig, ReferenceRenderer};
+use crate::restir::{
+    DEFAULT_DI_INITIAL_CANDIDATES, DEFAULT_DI_MAX_TEMPORAL_M, DEFAULT_GI_MAX_TEMPORAL_M,
+    DiReservoirGpu, GiReservoirGpu, GpuLightTable, RestirParams,
+};
+use crate::s64::S64;
+use crate::shader::{resolve_includes, sources};
+use crate::stbn::StbnTexture;
+use crate::upscale::{ComputeTAAU, TemporalUpscaleInputs, TemporalUpscaler};
+use crate::{DynamicResolutionController, GpuContext, QualityTier, RenderScale};
 
 /// Minimum allowed vertical camera field of view in degrees.
 pub const MIN_CAMERA_FOV_DEGREES: f32 = 60.0;
@@ -23,15 +39,21 @@ pub const MAX_CAMERA_FOV_DEGREES: f32 = 120.0;
 pub const DEFAULT_CAMERA_FOV_DEGREES: f32 = (2.0_f32 * 0.95).to_degrees();
 
 const IN_GAME_PRESET: u32 = 1;
+const LARGE_VOXEL_PRESET: u32 = 2;
+
+const fn is_scene_preset(preset: u32) -> bool {
+    preset == IN_GAME_PRESET || preset == LARGE_VOXEL_PRESET
+}
 
 /// Iterations the a-trous filter is allocated for. The highest tier's count --
 /// buffers are made once at this size so a quality change is a uniform write
 /// rather than an allocation.
 const MAX_DENOISE_PASSES: u32 = QualityTier::HIGH.denoise_passes;
 
+/// Mirrors `Params` in `assets/shaders/common/types.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct Params {
+pub(crate) struct Params {
     width: u32,
     height: u32,
     preset: u32,
@@ -39,14 +61,13 @@ struct Params {
     exposure: f32,
     shadow_taps: u32,
     denoise_passes: u32,
-    _pad0: u32,
+    motion_stride_words: u32,
     camera_x: i32,
     camera_y: i32,
     camera_z: i32,
-    _pad1: u32,
+    history_valid: u32,
     /// Sub-voxel eye offset from the voxel above. Kept separate from the
-    /// integer part so precision does not decay with distance from the origin:
-    /// an f32 world position is metre-accurate at best a few kilometres out.
+    /// integer part so precision does not decay with distance from the origin.
     camera_frac_x: f32,
     camera_frac_y: f32,
     camera_frac_z: f32,
@@ -59,26 +80,116 @@ struct Params {
     sun_dir_y: f32,
     sun_dir_z: f32,
     _pad3: u32,
+    jitter_x: f32,
+    jitter_y: f32,
+    prev_jitter_x: f32,
+    prev_jitter_y: f32,
+    prev_camera_x: i32,
+    prev_camera_y: i32,
+    prev_camera_z: i32,
+    prev_width: u32,
+    prev_camera_frac_x: f32,
+    prev_camera_frac_y: f32,
+    prev_camera_frac_z: f32,
+    prev_height: u32,
+    prev_camera_yaw: f32,
+    prev_camera_pitch: f32,
+    prev_camera_fov_degrees: f32,
+    _pad5: u32,
 }
 
-/// One a-trous iteration's tap stride. Mirrors `DenoiseParams` in
-/// `denoise.wgsl`.
+impl Params {
+    pub(crate) const fn for_reference(
+        width: u32,
+        height: u32,
+        camera: &ReferenceCamera,
+        exposure: f32,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            preset: IN_GAME_PRESET,
+            frame_index: 0,
+            exposure,
+            shadow_taps: 1,
+            denoise_passes: 0,
+            motion_stride_words: 0,
+            camera_x: camera.origin[0],
+            camera_y: camera.origin[1],
+            camera_z: camera.origin[2],
+            history_valid: 0,
+            camera_frac_x: camera.offset[0],
+            camera_frac_y: camera.offset[1],
+            camera_frac_z: camera.offset[2],
+            _pad4: 0,
+            camera_yaw: camera.yaw_radians,
+            camera_pitch: camera.pitch_radians,
+            camera_fov_degrees: camera.fov_degrees,
+            _pad2: 0,
+            sun_dir_x: camera.sun_direction[0],
+            sun_dir_y: camera.sun_direction[1],
+            sun_dir_z: camera.sun_direction[2],
+            _pad3: 0,
+            jitter_x: 0.0,
+            jitter_y: 0.0,
+            prev_jitter_x: 0.0,
+            prev_jitter_y: 0.0,
+            prev_camera_x: camera.origin[0],
+            prev_camera_y: camera.origin[1],
+            prev_camera_z: camera.origin[2],
+            prev_width: width,
+            prev_camera_frac_x: camera.offset[0],
+            prev_camera_frac_y: camera.offset[1],
+            prev_camera_frac_z: camera.offset[2],
+            prev_height: height,
+            prev_camera_yaw: camera.yaw_radians,
+            prev_camera_pitch: camera.pitch_radians,
+            prev_camera_fov_degrees: camera.fov_degrees,
+            _pad5: 0,
+        }
+    }
+}
+
+/// Mirrors `DenoiseParams` in `assets/shaders/denoise.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct DenoiseParams {
     stride: i32,
-    _pad: [u32; 3],
+    /// `0` = temporal reprojection + disocclusion clamp, `1` = à-trous spatial.
+    mode: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 impl DenoiseParams {
-    /// Stride for iteration `pass`. A-trous doubles the gap each time, so the
-    /// filter reaches twice as far for the same tap count.
-    const fn for_pass(pass: u32) -> Self {
+    const fn temporal() -> Self {
         Self {
-            stride: 1 << (pass + 1),
-            _pad: [0; 3],
+            stride: 0,
+            mode: 0,
+            _pad0: 0,
+            _pad1: 0,
         }
     }
+
+    /// Spatial à-trous stride for iteration `pass` (`1, 2, 4, 8, 16`).
+    const fn for_pass(pass: u32) -> Self {
+        Self {
+            stride: 1 << pass,
+            mode: 1,
+            _pad0: 0,
+            _pad1: 0,
+        }
+    }
+}
+
+/// Mirrors `BloomMipParams` in `bloom_downsample.wgsl` and `bloom_upsample.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct BloomMipParams {
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
 }
 
 #[repr(C)]
@@ -161,11 +272,59 @@ impl FormatKind {
     }
 }
 
+/// Active DRS sub-viewport dimensions derived from `(render_width, render_height)`.
+#[derive(Debug, Clone, Copy)]
+struct ActiveSubExtents {
+    full: (u32, u32),
+    half: (u32, u32),
+    bloom_mip0: (u32, u32),
+    bloom_mip1: (u32, u32),
+    bloom_mip2: (u32, u32),
+}
+
+impl ActiveSubExtents {
+    fn from_render(render_width: u32, render_height: u32) -> Self {
+        let w = render_width.max(1);
+        let h = render_height.max(1);
+        let half = ((w / 2).max(1), (h / 2).max(1));
+        let mip1 = ((half.0 / 2).max(1), (half.1 / 2).max(1));
+        let mip2 = ((mip1.0 / 2).max(1), (mip1.1 / 2).max(1));
+        Self {
+            full: (w, h),
+            half,
+            bloom_mip0: half,
+            bloom_mip1: mip1,
+            bloom_mip2: mip2,
+        }
+    }
+}
+
+/// Fixed render-graph texture pool pre-allocated once at maximum dimensions.
+///
+/// DRS scale adjustments (`0.5..=1.0`) dispatch over active sub-viewports
+/// inside these textures without destroying or reallocating any GPU texture.
 #[derive(Debug)]
 struct GraphTextures {
-    pos_depth_view: wgpu::TextureView,
-    normal_material_view: wgpu::TextureView,
+    allocated_width: u32,
+    allocated_height: u32,
+    /// Ping-pong current/previous `position_depth` (`rgba32float`).
+    pos_depth_views: [wgpu::TextureView; 2],
+    /// Ping-pong current/previous `normal_material` (`rgba32uint`).
+    normal_material_views: [wgpu::TextureView; 2],
+    /// Packed `rg16float` (`pack2x16float`) motion vector staging buffer copied
+    /// via DMA into `motion` each frame so `raymarch.wgsl` stays core WGSL.
+    motion_pack: wgpu::Buffer,
+    motion_bytes_per_row: u32,
+    /// Genuine `Rg16Float` screen-space motion vector attachment.
+    motion: wgpu::Texture,
+    motion_view: wgpu::TextureView,
     shadow_mask_view: wgpu::TextureView,
+    di_out: wgpu::Texture,
+    di_out_view: wgpu::TextureView,
+    di_reservoirs: [wgpu::Buffer; 2],
+    di_reservoirs_temp: wgpu::Buffer,
+    gi_reservoirs: [wgpu::Buffer; 2],
+    gi_reservoirs_temp: wgpu::Buffer,
     hdr_a_view: wgpu::TextureView,
     hdr_b_view: wgpu::TextureView,
     bloom_mip0_view: wgpu::TextureView,
@@ -173,34 +332,32 @@ struct GraphTextures {
     bloom_mip2_view: wgpu::TextureView,
     bloom_up1_view: wgpu::TextureView,
     bloom_up0_view: wgpu::TextureView,
-    bloom_mip0_extent: (u32, u32),
-    bloom_mip1_extent: (u32, u32),
-    bloom_mip2_extent: (u32, u32),
     gi_view: wgpu::TextureView,
-    /// Denoised GI. Kept separate from `gi_view` because the filter reads a
-    /// neighbourhood of its input, so it cannot write in place.
+    /// Ping-pong temporally accumulated GI (`rgba16float`, alpha = sample count).
+    gi_history_views: [wgpu::TextureView; 2],
+    /// Spatially denoised GI read by `shade.wgsl`.
     gi_denoised_view: wgpu::TextureView,
-    gi_extent: (u32, u32),
     reflect_view: wgpu::TextureView,
-    /// Denoised reflections. Same reason as `gi_denoised_view`: the filter
-    /// reads a neighbourhood of its input and cannot write in place.
+    /// Ping-pong temporally accumulated reflections (`rgba16float`).
+    reflect_history_views: [wgpu::TextureView; 2],
+    /// Spatially denoised reflections read by `shade.wgsl`.
     reflect_denoised_view: wgpu::TextureView,
-    reflect_extent: (u32, u32),
     vol_view: wgpu::TextureView,
-    vol_extent: (u32, u32),
-    _pos_depth: wgpu::Texture,
-    _normal_material: wgpu::Texture,
+    _pos_depth: [wgpu::Texture; 2],
+    _normal_material: [wgpu::Texture; 2],
     _shadow_mask: wgpu::Texture,
-    _hdr_a: wgpu::Texture,
-    _hdr_b: wgpu::Texture,
+    hdr_a: wgpu::Texture,
+    hdr_b: wgpu::Texture,
     _bloom_mip0: wgpu::Texture,
     _bloom_mip1: wgpu::Texture,
     _bloom_mip2: wgpu::Texture,
     _bloom_up1: wgpu::Texture,
-    _bloom_up0: wgpu::Texture,
+    bloom_up0: wgpu::Texture,
     gi: wgpu::Texture,
+    _gi_history: [wgpu::Texture; 2],
     gi_denoised: wgpu::Texture,
     _reflect: wgpu::Texture,
+    _reflect_history: [wgpu::Texture; 2],
     _reflect_denoised: wgpu::Texture,
     _vol: wgpu::Texture,
 }
@@ -208,12 +365,12 @@ struct GraphTextures {
 impl GraphTextures {
     #[expect(
         clippy::too_many_lines,
-        reason = "explicit intermediate texture declarations mirror the compute graph"
+        clippy::similar_names,
+        reason = "explicit fixed-pool ping-pong texture declarations mirror the compute graph"
     )]
-    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
-        // COPY_* is for the a-trous ping-pong: with an even iteration count
-        // the last write lands in the buffer the graph does not read from, and
-        // one copy is cheaper than an extra filter pass to move it.
+    fn new(device: &wgpu::Device, max_width: u32, max_height: u32) -> Self {
+        let width = max_width.max(1);
+        let height = max_height.max(1);
         let storage_sampled = wgpu::TextureUsages::STORAGE_BINDING
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC
@@ -236,31 +393,90 @@ impl GraphTextures {
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             (tex, view)
         };
-        let (pos_depth, pos_depth_view) = make(
-            "graph pos_depth",
+        let (pd_a, pd_a_view) = make(
+            "graph pos_depth a",
             wgpu::TextureFormat::Rgba32Float,
             width,
             height,
         );
-        let (normal_material, normal_material_view) = make(
-            "graph normal_material",
+        let (pd_b, pd_b_view) = make(
+            "graph pos_depth b",
+            wgpu::TextureFormat::Rgba32Float,
+            width,
+            height,
+        );
+        let (nm_a, nm_a_view) = make(
+            "graph normal_material a",
             wgpu::TextureFormat::Rgba32Uint,
             width,
             height,
         );
+        let (nm_b, nm_b_view) = make(
+            "graph normal_material b",
+            wgpu::TextureFormat::Rgba32Uint,
+            width,
+            height,
+        );
+
+        let motion_bytes_per_row = align_to(width * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let motion_pack = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("graph motion pack"),
+            size: u64::from(motion_bytes_per_row) * u64::from(height),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let motion = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("graph motion rg16float"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let motion_view = motion.create_view(&wgpu::TextureViewDescriptor::default());
+
         let (shadow_mask, shadow_mask_view) = make(
             "graph shadow_mask",
             wgpu::TextureFormat::R32Float,
             width,
             height,
         );
-        let (hdr_shade, hdr_shade_view) = make(
+        let (di_out, di_out_view) = make(
+            "graph restir di_out",
+            wgpu::TextureFormat::Rgba16Float,
+            width,
+            height,
+        );
+        let di_res_bytes = (u64::from(width) * u64::from(height)).max(1)
+            * std::mem::size_of::<DiReservoirGpu>() as u64;
+        let make_res_buf = |label: &str, size: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+        let di_reservoirs = [
+            make_res_buf("graph di reservoirs a", di_res_bytes),
+            make_res_buf("graph di reservoirs b", di_res_bytes),
+        ];
+        let di_reservoirs_temp = make_res_buf("graph di reservoirs temp", di_res_bytes);
+        let (hdr_a, hdr_a_view) = make(
             "graph hdr_a",
             wgpu::TextureFormat::Rgba16Float,
             width,
             height,
         );
-        let (hdr_atmo, hdr_atmo_view) = make(
+        let (hdr_b, hdr_b_view) = make(
             "graph hdr_b",
             wgpu::TextureFormat::Rgba16Float,
             width,
@@ -268,6 +484,13 @@ impl GraphTextures {
         );
         let mip0_w = (width / 2).max(1);
         let mip0_h = (height / 2).max(1);
+        let gi_res_bytes = (u64::from(mip0_w) * u64::from(mip0_h)).max(1)
+            * std::mem::size_of::<GiReservoirGpu>() as u64;
+        let gi_reservoirs = [
+            make_res_buf("graph gi reservoirs a", gi_res_bytes),
+            make_res_buf("graph gi reservoirs b", gi_res_bytes),
+        ];
+        let gi_reservoirs_temp = make_res_buf("graph gi reservoirs temp", gi_res_bytes);
         let mip1_w = (mip0_w / 2).max(1);
         let mip1_h = (mip0_h / 2).max(1);
         let mip2_w = (mip1_w / 2).max(1);
@@ -303,6 +526,18 @@ impl GraphTextures {
             mip0_h,
         );
         let (gi, gi_view) = make("graph gi", wgpu::TextureFormat::Rgba16Float, mip0_w, mip0_h);
+        let (gi_hist_a, gi_hist_a_view) = make(
+            "graph gi history a",
+            wgpu::TextureFormat::Rgba16Float,
+            mip0_w,
+            mip0_h,
+        );
+        let (gi_hist_b, gi_hist_b_view) = make(
+            "graph gi history b",
+            wgpu::TextureFormat::Rgba16Float,
+            mip0_w,
+            mip0_h,
+        );
         let (gi_denoised, gi_denoised_view) = make(
             "graph gi denoised",
             wgpu::TextureFormat::Rgba16Float,
@@ -311,6 +546,18 @@ impl GraphTextures {
         );
         let (reflect_tex, reflect_view) = make(
             "graph reflect",
+            wgpu::TextureFormat::Rgba16Float,
+            mip0_w,
+            mip0_h,
+        );
+        let (reflect_hist_a, reflect_hist_a_view) = make(
+            "graph reflect history a",
+            wgpu::TextureFormat::Rgba16Float,
+            mip0_w,
+            mip0_h,
+        );
+        let (reflect_hist_b, reflect_hist_b_view) = make(
+            "graph reflect history b",
             wgpu::TextureFormat::Rgba16Float,
             mip0_w,
             mip0_h,
@@ -328,40 +575,50 @@ impl GraphTextures {
             mip0_h,
         );
         Self {
-            pos_depth_view,
-            normal_material_view,
+            allocated_width: width,
+            allocated_height: height,
+            pos_depth_views: [pd_a_view, pd_b_view],
+            normal_material_views: [nm_a_view, nm_b_view],
+            motion_pack,
+            motion_bytes_per_row,
+            motion,
+            motion_view,
             shadow_mask_view,
-            hdr_a_view: hdr_shade_view,
-            hdr_b_view: hdr_atmo_view,
+            di_out,
+            di_out_view,
+            di_reservoirs,
+            di_reservoirs_temp,
+            gi_reservoirs,
+            gi_reservoirs_temp,
+            hdr_a_view,
+            hdr_b_view,
             bloom_mip0_view,
             bloom_mip1_view,
             bloom_mip2_view,
             bloom_up1_view,
             bloom_up0_view,
-            bloom_mip0_extent: (mip0_w, mip0_h),
-            bloom_mip1_extent: (mip1_w, mip1_h),
-            bloom_mip2_extent: (mip2_w, mip2_h),
             gi_view,
+            gi_history_views: [gi_hist_a_view, gi_hist_b_view],
             gi_denoised_view,
-            gi_extent: (mip0_w, mip0_h),
             reflect_view,
+            reflect_history_views: [reflect_hist_a_view, reflect_hist_b_view],
             reflect_denoised_view,
-            reflect_extent: (mip0_w, mip0_h),
             vol_view,
-            vol_extent: (mip0_w, mip0_h),
-            _pos_depth: pos_depth,
-            _normal_material: normal_material,
+            _pos_depth: [pd_a, pd_b],
+            _normal_material: [nm_a, nm_b],
             _shadow_mask: shadow_mask,
-            _hdr_a: hdr_shade,
-            _hdr_b: hdr_atmo,
+            hdr_a,
+            hdr_b,
             _bloom_mip0: bloom_mip0,
             _bloom_mip1: bloom_mip1,
             _bloom_mip2: bloom_mip2,
             _bloom_up1: bloom_up1,
-            _bloom_up0: bloom_up0,
+            bloom_up0,
             gi,
+            _gi_history: [gi_hist_a, gi_hist_b],
             gi_denoised,
             _reflect: reflect_tex,
+            _reflect_history: [reflect_hist_a, reflect_hist_b],
             _reflect_denoised: reflect_denoised,
             _vol: vol,
         }
@@ -374,6 +631,8 @@ struct GraphPipelines {
     raymarch_layout: wgpu::BindGroupLayout,
     shadow: wgpu::ComputePipeline,
     shadow_layout: wgpu::BindGroupLayout,
+    restir_di: wgpu::ComputePipeline,
+    restir_di_layout: wgpu::BindGroupLayout,
     shade: wgpu::ComputePipeline,
     shade_layout: wgpu::BindGroupLayout,
     gi: wgpu::ComputePipeline,
@@ -404,12 +663,9 @@ impl GraphPipelines {
         reason = "explicit bind-group layouts mirror WGSL shader bindings"
     )]
     fn new(device: &wgpu::Device, format_kind: FormatKind) -> Self {
-        // Sources go through `shader::resolve_includes` so the `//!include`
-        // directives that share the scene traversal, camera, sky and material
-        // modules are expanded. Reading the files directly here would hand
-        // naga the raw directive lines.
         let raymarch_shader = make_shader(device, "raymarch.wgsl", sources::RAYMARCH_WGSL);
         let shadow_shader = make_shader(device, "shadow.wgsl", sources::SHADOW_WGSL);
+        let restir_di_shader = make_shader(device, "restir_di.wgsl", sources::RESTIR_DI_WGSL);
         let shade_shader = make_shader(device, "shade.wgsl", sources::SHADE_WGSL);
         let gi_shader = make_shader(device, "gi.wgsl", sources::GI_WGSL);
         let denoise_shader = make_shader(device, "denoise.wgsl", sources::DENOISE_WGSL);
@@ -441,6 +697,11 @@ impl GraphPipelines {
                 storage_buffer_entry(2, false),
                 storage_texture_entry(3, wgpu::TextureFormat::Rgba32Float),
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba32Uint),
+                storage_buffer_entry(5, false),
+                storage_buffer_entry(6, true),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
             ],
         });
         let raymarch = make_pipeline(device, "graph raymarch", &raymarch_layout, &raymarch_shader);
@@ -453,9 +714,43 @@ impl GraphPipelines {
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_texture_entry(3, wgpu::TextureFormat::R32Float),
                 texture_entry(4, wgpu::TextureSampleType::Uint),
+                texture_3d_entry(14),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
             ],
         });
         let shadow = make_pipeline(device, "graph shadow", &shadow_layout, &shadow_shader);
+
+        let restir_di_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("graph restir_di bgl"),
+            entries: &[
+                uniform_buffer_entry(0),
+                storage_buffer_entry(1, true),
+                texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(3, wgpu::TextureSampleType::Uint),
+                texture_entry(4, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(5, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(6, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(7, wgpu::TextureSampleType::Uint),
+                uniform_buffer_entry(8),
+                storage_buffer_entry(9, true),
+                storage_buffer_entry(10, false),
+                storage_texture_entry(11, wgpu::TextureFormat::Rgba16Float),
+                storage_buffer_entry(13, true),
+                texture_3d_entry(14),
+                storage_buffer_entry(15, true),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
+            ],
+        });
+        let restir_di = make_pipeline(
+            device,
+            "graph restir_di",
+            &restir_di_layout,
+            &restir_di_shader,
+        );
 
         let denoise_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph denoise bgl"),
@@ -466,6 +761,10 @@ impl GraphPipelines {
                 texture_entry(3, wgpu::TextureSampleType::Uint),
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
                 uniform_buffer_entry(5),
+                texture_entry(6, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(7, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(8, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(9, wgpu::TextureSampleType::Uint),
             ],
         });
         let denoise = make_pipeline(device, "graph denoise", &denoise_layout, &denoise_shader);
@@ -482,6 +781,9 @@ impl GraphPipelines {
                 texture_entry(6, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_texture_entry(7, wgpu::TextureFormat::Rgba16Float),
                 storage_buffer_entry(15, true),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
             ],
         });
         let shade = make_pipeline(device, "graph shade", &shade_layout, &shade_shader);
@@ -494,7 +796,18 @@ impl GraphPipelines {
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(3, wgpu::TextureSampleType::Uint),
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
+                texture_entry(5, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(6, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(7, wgpu::TextureSampleType::Uint),
+                uniform_buffer_entry(8),
+                storage_buffer_entry(9, true),
+                storage_buffer_entry(10, false),
+                storage_buffer_entry(13, true),
+                texture_3d_entry(14),
                 storage_buffer_entry(15, true),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
             ],
         });
         let gi = make_pipeline(device, "graph gi", &gi_layout, &gi_shader);
@@ -507,7 +820,11 @@ impl GraphPipelines {
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(3, wgpu::TextureSampleType::Uint),
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
+                texture_3d_entry(14),
                 storage_buffer_entry(15, true),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
             ],
         });
         let reflect = make_pipeline(device, "graph reflect", &reflect_layout, &reflect_shader);
@@ -519,6 +836,10 @@ impl GraphPipelines {
                 storage_buffer_entry(1, true),
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_texture_entry(3, wgpu::TextureFormat::Rgba16Float),
+                texture_3d_entry(14),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
             ],
         });
         let volumetric = make_pipeline(
@@ -567,6 +888,7 @@ impl GraphPipelines {
                 entries: &[
                     texture_entry(0, wgpu::TextureSampleType::Float { filterable: false }),
                     storage_texture_entry(1, wgpu::TextureFormat::Rgba16Float),
+                    uniform_buffer_entry(2),
                 ],
             });
         let bloom_downsample = make_pipeline(
@@ -583,6 +905,7 @@ impl GraphPipelines {
                     texture_entry(0, wgpu::TextureSampleType::Float { filterable: false }),
                     texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
                     storage_texture_entry(2, wgpu::TextureFormat::Rgba16Float),
+                    uniform_buffer_entry(3),
                 ],
             });
         let bloom_upsample = make_pipeline(
@@ -625,6 +948,8 @@ impl GraphPipelines {
             raymarch_layout,
             shadow,
             shadow_layout,
+            restir_di,
+            restir_di_layout,
             shade,
             shade_layout,
             gi,
@@ -738,40 +1063,76 @@ const fn texture_entry(
     }
 }
 
-/// Compute-only renderer and surface presenter owning the 14-stage frame graph,
-/// persistent GPU S64 scene arena, and surface upscale buffer.
+const fn texture_3d_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D3,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+/// Compute-only 3D scene presenter with zero-allocation DRS, STBN blue noise,
+/// temporal-spatial denoising, `ComputeTAAU`, and GPU timestamp timing.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "presenter tracks distinct frame-state flags (history, TAAU, reset, external arena mutation)"
+)]
 pub struct ComputePresenter {
     format_kind: FormatKind,
 
     overlay_pipeline: wgpu::ComputePipeline,
     overlay_bind_group_layout: wgpu::BindGroupLayout,
     overlay_params: wgpu::Buffer,
+    denoise_temporal_params: wgpu::Buffer,
     denoise_strides: Vec<wgpu::Buffer>,
+    /// Pre-allocated `ReSTIR` DI pass uniforms `[mode_0_temporal, mode_1_spatial]`.
+    restir_di_params: [wgpu::Buffer; 2],
+    /// Pre-allocated `ReSTIR` GI pass uniforms `[mode_0_temporal, mode_1_spatial]`.
+    restir_gi_params: [wgpu::Buffer; 2],
+    /// Pre-allocated bloom mip sub-viewport parameter uniforms:
+    /// `[down_01, down_12, up_21, up_10]`.
+    bloom_mip_params: [wgpu::Buffer; 4],
 
     graph_pipelines: GraphPipelines,
     graph_textures: GraphTextures,
+    stbn: StbnTexture,
+    upscaler: ComputeTAAU,
+    gpu_timer: GpuFrameTimer,
 
     upscale_pipeline: wgpu::ComputePipeline,
     upscale_bind_group_layout: wgpu::BindGroupLayout,
     upscale_params: wgpu::Buffer,
 
     scene_arena: GpuSceneArena,
+    scene_arena_mutated_externally: bool,
     legacy_scene_words: Option<wgpu::Buffer>,
+    dynamic_bodies: GpuDynamicBodyManager,
+    cached_legacy_scene_words: Option<Vec<u32>>,
+    light_table: GpuLightTable,
+    cached_palette: Vec<MaterialGpu>,
     planet_impostors: wgpu::Buffer,
+    body_motions: wgpu::Buffer,
     material_palette: wgpu::Buffer,
     probe: wgpu::Buffer,
     probe_readback: ProbeReadback,
     exposure_state: wgpu::Buffer,
     render_target: wgpu::Texture,
     render_target_view: wgpu::TextureView,
-    /// Packed output staging buffer copied to the swapchain surface texture.
+    /// Packed surface-format output buffer copied onto the swapchain texture.
     pub out: wgpu::Buffer,
     output_bytes_per_row: u32,
     output_width: u32,
     output_height: u32,
     render_width: u32,
     render_height: u32,
+    prev_render_width: u32,
+    prev_render_height: u32,
     render_scale: RenderScale,
     quality: QualityTier,
     preset: u32,
@@ -780,6 +1141,17 @@ pub struct ComputePresenter {
     camera_offset: [f32; 3],
     camera_angles: [f32; 2],
     camera_fov_degrees: f32,
+    prev_camera_origin: [i32; 3],
+    prev_camera_offset: [f32; 3],
+    prev_camera_angles: [f32; 2],
+    prev_camera_fov_degrees: f32,
+    prev_jitter: [f32; 2],
+    history_index: usize,
+    history_valid: bool,
+    temporal_upscaling_enabled: bool,
+    sharpen_strength: f32,
+    pending_history_reset: bool,
+    graph_texture_allocations: u64,
     sun_dir: [f32; 3],
     exposure: f32,
 }
@@ -797,7 +1169,7 @@ const fn align_to(value: u32, alignment: u32) -> u32 {
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "viewport dimensions fit in f32 and render_scale is strictly positive"
+    reason = "surface extents fit in 24-bit f32 mantissa and render scale is positive"
 )]
 fn scaled_dimension(dimension: u32, render_scale: RenderScale) -> u32 {
     ((dimension as f32 * render_scale.get()).round() as u32).max(1)
@@ -832,8 +1204,8 @@ fn create_render_target(
     let render_target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("present render target"),
         size: wgpu::Extent3d {
-            width,
-            height,
+            width: width.max(1),
+            height: height.max(1),
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -848,7 +1220,8 @@ fn create_render_target(
 }
 
 impl ComputePresenter {
-    /// Create a compute presenter targeting `format` at `width x height`.
+    /// Allocate pipelines, pre-allocated max-resolution graph textures, STBN
+    /// 3D blue noise, `ComputeTAAU`, and optional GPU timestamp queries.
     ///
     /// # Panics
     ///
@@ -857,7 +1230,7 @@ impl ComputePresenter {
     #[must_use]
     #[expect(
         clippy::too_many_lines,
-        reason = "initializes compute pipelines, graph textures, and default uniform buffers"
+        reason = "constructs all fixed-pool GPU buffers, pipelines, and presenter state once at startup"
     )]
     pub fn new(
         device: &wgpu::Device,
@@ -865,6 +1238,8 @@ impl ComputePresenter {
         width: u32,
         height: u32,
     ) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
         let format_kind = FormatKind::from_surface_format(format);
         let render_scale = RenderScale::full();
         let render_width = scaled_dimension(width, render_scale);
@@ -893,7 +1268,10 @@ impl ComputePresenter {
         );
 
         let graph_pipelines = GraphPipelines::new(device, format_kind);
-        let graph_textures = GraphTextures::new(device, render_width, render_height);
+        let graph_textures = GraphTextures::new(device, width, height);
+        let stbn = StbnTexture::new(device);
+        let upscaler = ComputeTAAU::new(device, width, height);
+        let gpu_timer = GpuFrameTimer::new(device);
 
         let (upscale_shader_label, upscale_shader_src) = match format_kind {
             FormatKind::Bgra8Srgb => (
@@ -929,7 +1307,7 @@ impl ComputePresenter {
 
         let (out, output_bytes_per_row) = create_output_buffer(device, format_kind, width, height);
         let (render_target, render_target_view) =
-            create_render_target(device, format_kind, render_width, render_height);
+            create_render_target(device, format_kind, width, height);
 
         let overlay_params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("overlay params"),
@@ -937,10 +1315,12 @@ impl ComputePresenter {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // One buffer per a-trous iteration, holding that iteration's stride.
-        // Allocated for the largest tier so changing quality is a bind-group
-        // choice rather than an allocation, and uploaded at creation because
-        // the strides are fixed by the algorithm and never change.
+        let denoise_temporal_params =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("graph denoise temporal"),
+                contents: bytemuck::bytes_of(&DenoiseParams::temporal()),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
         let denoise_strides = (0..MAX_DENOISE_PASSES)
             .map(|pass| {
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -951,6 +1331,32 @@ impl ComputePresenter {
             })
             .collect::<Vec<_>>();
 
+        let di_params_buffers = std::array::from_fn(|i| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("graph restir_di params {i}")),
+                size: std::mem::size_of::<RestirParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let gi_params_buffers = std::array::from_fn(|i| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("graph restir_gi params {i}")),
+                size: std::mem::size_of::<RestirParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+
+        let bloom_mip_params = std::array::from_fn(|i| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("graph bloom mip params {i}")),
+                size: std::mem::size_of::<BloomMipParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+
         let upscale_params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("present upscale params"),
             size: std::mem::size_of::<UpscaleParams>() as u64,
@@ -960,15 +1366,20 @@ impl ComputePresenter {
 
         let scene_arena = GpuSceneArena::new(device);
         let legacy_scene_words = None;
+        let dynamic_bodies = GpuDynamicBodyManager::new(device);
+        let light_table = GpuLightTable::new(device, 128);
+        let cached_palette = vec![MaterialGpu::empty()];
         let planet_impostors = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("present planet impostors"),
             contents: bytemuck::bytes_of(&PlanetImpostorGpu::empty()),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
+        let body_motions = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("present body motions"),
+            contents: bytemuck::bytes_of(&BodyMotionRegion::empty()),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
 
-        // Sized for one entry until the client uploads the real palette; the
-        // shader clamps against `arrayLength`, so a frame drawn before then
-        // shades as the empty material rather than reading out of bounds.
         let material_palette = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("present material palette"),
             size: std::mem::size_of::<MaterialGpu>() as u64,
@@ -990,7 +1401,9 @@ impl ComputePresenter {
         let exposure_state = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("graph exposure state"),
             size: 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: true,
         });
         {
@@ -1000,20 +1413,37 @@ impl ComputePresenter {
         }
         exposure_state.unmap();
 
-        Self {
+        let default_origin = [0, 0, 0];
+        let default_offset = [0.5, 1.62, 0.5];
+        let default_angles = [0.0, 0.0];
+
+        let presenter = Self {
             format_kind,
             overlay_pipeline,
             overlay_bind_group_layout,
             overlay_params,
+            denoise_temporal_params,
             denoise_strides,
+            restir_di_params: di_params_buffers,
+            restir_gi_params: gi_params_buffers,
+            bloom_mip_params,
             graph_pipelines,
             graph_textures,
+            stbn,
+            upscaler,
+            gpu_timer,
             upscale_pipeline,
             upscale_bind_group_layout,
             upscale_params,
             scene_arena,
+            scene_arena_mutated_externally: false,
             legacy_scene_words,
+            dynamic_bodies,
+            cached_legacy_scene_words: None,
+            light_table,
+            cached_palette,
             planet_impostors,
+            body_motions,
             material_palette,
             probe,
             probe_readback,
@@ -1026,21 +1456,51 @@ impl ComputePresenter {
             output_height: height,
             render_width,
             render_height,
+            prev_render_width: render_width,
+            prev_render_height: render_height,
             render_scale,
             quality: QualityTier::default(),
             preset: 0,
             frame_index: 0,
-            camera_origin: [0, 0, 0],
-            // Voxel centre in x/z at standing eye height, the old hardcoded default.
-            camera_offset: [0.5, 1.62, 0.5],
-            camera_angles: [0.0, 0.0],
+            camera_origin: default_origin,
+            camera_offset: default_offset,
+            camera_angles: default_angles,
             camera_fov_degrees: DEFAULT_CAMERA_FOV_DEGREES,
+            prev_camera_origin: default_origin,
+            prev_camera_offset: default_offset,
+            prev_camera_angles: default_angles,
+            prev_camera_fov_degrees: DEFAULT_CAMERA_FOV_DEGREES,
+            prev_jitter: [0.0, 0.0],
+            history_index: 0,
+            history_valid: false,
+            temporal_upscaling_enabled: true,
+            sharpen_strength: sharpen_for_scale(render_scale),
+            pending_history_reset: false,
+            graph_texture_allocations: 1,
             sun_dir: [0.45, 0.80, 0.35],
             exposure: 1.0,
+        };
+        presenter.write_overlay_params(None);
+        presenter.write_upscale_params(None, false);
+        presenter
+    }
+
+    fn should_use_taau(&self, preset: u32) -> bool {
+        is_scene_preset(preset)
+            && self.temporal_upscaling_enabled
+            && self.render_scale.get() <= 1.0 + f32::EPSILON
+    }
+
+    fn current_jitter(&self, preset: u32) -> [f32; 2] {
+        if self.should_use_taau(preset) {
+            halton_jitter(self.frame_index, self.render_scale)
+        } else {
+            [0.0, 0.0]
         }
     }
 
-    const fn build_params(&self) -> Params {
+    fn build_params(&self) -> Params {
+        let jitter = self.current_jitter(self.preset);
         Params {
             width: self.render_width,
             height: self.render_height,
@@ -1049,11 +1509,11 @@ impl ComputePresenter {
             exposure: self.exposure,
             shadow_taps: self.quality.shadow_taps,
             denoise_passes: self.quality.denoise_passes,
-            _pad0: 0,
+            motion_stride_words: self.graph_textures.motion_bytes_per_row / 4,
             camera_x: self.camera_origin[0],
             camera_y: self.camera_origin[1],
             camera_z: self.camera_origin[2],
-            _pad1: 0,
+            history_valid: u32::from(self.history_valid && !self.pending_history_reset),
             camera_frac_x: self.camera_offset[0],
             camera_frac_y: self.camera_offset[1],
             camera_frac_z: self.camera_offset[2],
@@ -1066,65 +1526,135 @@ impl ComputePresenter {
             sun_dir_y: self.sun_dir[1],
             sun_dir_z: self.sun_dir[2],
             _pad3: 0,
+            jitter_x: jitter[0],
+            jitter_y: jitter[1],
+            prev_jitter_x: self.prev_jitter[0],
+            prev_jitter_y: self.prev_jitter[1],
+            prev_camera_x: self.prev_camera_origin[0],
+            prev_camera_y: self.prev_camera_origin[1],
+            prev_camera_z: self.prev_camera_origin[2],
+            prev_width: self.prev_render_width,
+            prev_camera_frac_x: self.prev_camera_offset[0],
+            prev_camera_frac_y: self.prev_camera_offset[1],
+            prev_camera_frac_z: self.prev_camera_offset[2],
+            prev_height: self.prev_render_height,
+            prev_camera_yaw: self.prev_camera_angles[0],
+            prev_camera_pitch: self.prev_camera_angles[1],
+            prev_camera_fov_degrees: self.prev_camera_fov_degrees,
+            _pad5: 0,
         }
     }
 
-    fn write_overlay_params(&self, queue: &wgpu::Queue) {
+    fn write_overlay_params(&self, queue: Option<&wgpu::Queue>) {
         let params = self.build_params();
-        queue.write_buffer(&self.overlay_params, 0, bytemuck::bytes_of(&params));
+        if let Some(queue) = queue {
+            queue.write_buffer(&self.overlay_params, 0, bytemuck::bytes_of(&params));
+        }
     }
 
-    fn write_upscale_params(&self, queue: &wgpu::Queue) {
+    fn write_bloom_mip_params(&self, queue: &wgpu::Queue, extents: ActiveSubExtents) {
+        let entries = [
+            // down 0 -> 1
+            BloomMipParams {
+                src_width: extents.bloom_mip0.0,
+                src_height: extents.bloom_mip0.1,
+                dst_width: extents.bloom_mip1.0,
+                dst_height: extents.bloom_mip1.1,
+            },
+            // down 1 -> 2
+            BloomMipParams {
+                src_width: extents.bloom_mip1.0,
+                src_height: extents.bloom_mip1.1,
+                dst_width: extents.bloom_mip2.0,
+                dst_height: extents.bloom_mip2.1,
+            },
+            // up 2 -> 1
+            BloomMipParams {
+                src_width: extents.bloom_mip2.0,
+                src_height: extents.bloom_mip2.1,
+                dst_width: extents.bloom_mip1.0,
+                dst_height: extents.bloom_mip1.1,
+            },
+            // up 1 -> 0
+            BloomMipParams {
+                src_width: extents.bloom_mip1.0,
+                src_height: extents.bloom_mip1.1,
+                dst_width: extents.bloom_mip0.0,
+                dst_height: extents.bloom_mip0.1,
+            },
+        ];
+        for (buf, params) in self.bloom_mip_params.iter().zip(&entries) {
+            queue.write_buffer(buf, 0, bytemuck::bytes_of(params));
+        }
+    }
+
+    fn write_upscale_params(&self, queue: Option<&wgpu::Queue>, taau_active: bool) {
+        let (src_width, src_height) = if taau_active {
+            (self.output_width, self.output_height)
+        } else {
+            (self.render_width, self.render_height)
+        };
         let params = UpscaleParams {
-            render_width: self.render_width,
-            render_height: self.render_height,
+            render_width: src_width,
+            render_height: src_height,
             output_width: self.output_width,
             output_height: self.output_height,
             output_bytes_per_row: self.output_bytes_per_row,
             _padding: [0; 3],
         };
-        queue.write_buffer(&self.upscale_params, 0, bytemuck::bytes_of(&params));
+        if let Some(queue) = queue {
+            queue.write_buffer(&self.upscale_params, 0, bytemuck::bytes_of(&params));
+        }
     }
 
-    /// Resize the presentation output and intermediate compute graph textures.
+    /// Reallocate fixed max-resolution render targets when the OS window
+    /// resizes. Never called by DRS `RenderScale` adjustments within `0.5..=1.0`.
     pub fn resize(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
         self.output_width = width;
         self.output_height = height;
         self.render_width = scaled_dimension(width, self.render_scale);
         self.render_height = scaled_dimension(height, self.render_scale);
+        let alloc_w = width.max(self.render_width);
+        let alloc_h = height.max(self.render_height);
         (self.out, self.output_bytes_per_row) =
             create_output_buffer(device, self.format_kind, width, height);
-        (self.render_target, self.render_target_view) = create_render_target(
-            device,
-            self.format_kind,
-            self.render_width,
-            self.render_height,
-        );
-        self.graph_textures = GraphTextures::new(device, self.render_width, self.render_height);
-        self.write_overlay_params(queue);
-        self.write_upscale_params(queue);
+        (self.render_target, self.render_target_view) =
+            create_render_target(device, self.format_kind, alloc_w, alloc_h);
+        self.graph_textures = GraphTextures::new(device, alloc_w, alloc_h);
+        self.graph_texture_allocations += 1;
+        self.upscaler.resize(device, width, height);
+        self.history_valid = false;
+        self.pending_history_reset = true;
+        self.prev_render_width = self.render_width;
+        self.prev_render_height = self.render_height;
+        self.write_overlay_params(Some(queue));
+        let taau_active = self.should_use_taau(self.preset);
+        self.write_upscale_params(Some(queue), taau_active);
     }
 
     /// Set the sampling budget the graph runs at.
-    ///
-    /// Separate from `set_render_scale`, which dynamic resolution drives per
-    /// frame: this is the player's setting and changes only when they change
-    /// it.
     pub fn set_quality(&mut self, quality: QualityTier, queue: &wgpu::Queue) {
         if self.quality == quality {
             return;
         }
         self.quality = quality;
-        self.write_overlay_params(queue);
+        self.write_overlay_params(Some(queue));
     }
 
-    /// Return the active quality tier.
+    /// Current sampling quality tier.
     #[must_use]
     pub const fn quality(&self) -> QualityTier {
         self.quality
     }
 
-    /// Update the internal render resolution scale factor and recreate graph textures.
+    /// Update internal DRS render scale without destroying or reallocating any
+    /// GPU textures whenever the new sub-viewport fits inside the pre-allocated
+    /// texture pool (which holds for every DRS scale in `0.5..=1.0`).
+    ///
+    /// Only when supersampling (`render_scale > 1.0`) exceeds the current
+    /// pool capacity does the pool grow once to accommodate the higher bound.
     pub fn set_render_scale(
         &mut self,
         device: &wgpu::Device,
@@ -1137,18 +1667,123 @@ impl ComputePresenter {
         self.render_scale = render_scale;
         self.render_width = scaled_dimension(self.output_width, render_scale);
         self.render_height = scaled_dimension(self.output_height, render_scale);
-        (self.render_target, self.render_target_view) = create_render_target(
-            device,
-            self.format_kind,
-            self.render_width,
-            self.render_height,
-        );
-        self.graph_textures = GraphTextures::new(device, self.render_width, self.render_height);
-        self.write_overlay_params(queue);
-        self.write_upscale_params(queue);
+        self.sharpen_strength = sharpen_for_scale(render_scale);
+
+        if self.render_width > self.graph_textures.allocated_width
+            || self.render_height > self.graph_textures.allocated_height
+        {
+            let alloc_w = self.output_width.max(self.render_width);
+            let alloc_h = self.output_height.max(self.render_height);
+            (self.render_target, self.render_target_view) =
+                create_render_target(device, self.format_kind, alloc_w, alloc_h);
+            self.graph_textures = GraphTextures::new(device, alloc_w, alloc_h);
+            self.graph_texture_allocations += 1;
+            self.history_valid = false;
+            self.upscaler.reset_history();
+        }
+
+        self.write_overlay_params(Some(queue));
+        let taau_active = self.should_use_taau(self.preset);
+        self.write_upscale_params(Some(queue), taau_active);
     }
 
-    /// Advance the frame counter the sampling passes seed their noise from.
+    /// Enable or disable temporal upscaling (`ComputeTAAU`). Enabled by default
+    /// for in-game frames at `render_scale <= 1.0`.
+    pub fn set_temporal_upscaling_enabled(&mut self, enabled: bool) {
+        if self.temporal_upscaling_enabled != enabled {
+            self.temporal_upscaling_enabled = enabled;
+            self.upscaler.reset_history();
+        }
+    }
+
+    /// Reset accumulated temporal history in both the denoiser and upscaler
+    /// (e.g., on camera teleport or scene cut).
+    pub fn reset_temporal_history(&mut self) {
+        self.history_valid = false;
+        self.pending_history_reset = true;
+        self.upscaler.reset_history();
+    }
+
+    /// Active temporal upscaler backend behind the [`TemporalUpscaler`] trait.
+    #[must_use]
+    pub fn upscaler_backend(&self) -> UpscalerBackend {
+        self.upscaler.backend()
+    }
+
+    /// Current active internal DRS sub-viewport `(width, height)`.
+    #[must_use]
+    pub const fn render_extent(&self) -> (u32, u32) {
+        (self.render_width, self.render_height)
+    }
+
+    /// Pre-allocated fixed texture pool backing dimensions `(width, height)`.
+    #[must_use]
+    pub const fn allocated_extent(&self) -> (u32, u32) {
+        (
+            self.graph_textures.allocated_width,
+            self.graph_textures.allocated_height,
+        )
+    }
+
+    /// Number of times the graph texture pool was allocated (`1` initially;
+    /// stays constant across all DRS adjustments in `0.5..=1.0`).
+    #[must_use]
+    pub const fn graph_texture_allocations(&self) -> u64 {
+        self.graph_texture_allocations
+    }
+
+    /// Total texture pool allocations across both the render graph and the
+    /// temporal upscaler (`2` initially; stays constant across all DRS steps).
+    #[must_use]
+    pub fn total_texture_allocations(&self) -> u64 {
+        self.graph_texture_allocations + self.upscaler.texture_allocation_count()
+    }
+
+    /// True if the active device supports hardware `wgpu::QueryType::Timestamp`.
+    #[must_use]
+    pub const fn supports_gpu_timestamps(&self) -> bool {
+        self.gpu_timer.is_supported()
+    }
+
+    /// Poll completed hardware GPU frame timestamps without blocking.
+    pub fn poll_gpu_frame_ms(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<f32> {
+        self.gpu_timer.poll_gpu_frame_ms(device, queue)
+    }
+
+    /// Wait for any in-flight GPU timestamp queries and return the latest GPU
+    /// frame duration in milliseconds.
+    pub fn wait_gpu_frame_ms(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<f32> {
+        self.gpu_timer.wait_gpu_frame_ms(device, queue)
+    }
+
+    /// Most recently collected GPU frame duration in milliseconds, if available.
+    #[must_use]
+    pub const fn last_gpu_frame_ms(&self) -> Option<f32> {
+        self.gpu_timer.latest_gpu_ms()
+    }
+
+    /// Poll hardware GPU timestamps (falling back to `cpu_fallback_ms` only
+    /// when `TIMESTAMP_QUERY` is unsupported), advance `controller`, and apply
+    /// the resulting DRS scale with zero texture allocations.
+    pub fn update_drs(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        controller: &mut DynamicResolutionController,
+        cpu_fallback_ms: f32,
+    ) -> DrsFrameControl {
+        let gpu_ms = self.gpu_timer.poll_gpu_frame_ms(device, queue);
+        let control =
+            controller.update_from_gpu_or_cpu_ms(gpu_ms, cpu_fallback_ms, self.frame_index);
+        self.set_render_scale(device, queue, control.render_scale);
+        self.sharpen_strength = control.sharpen_strength;
+        if control.reset_history {
+            self.reset_temporal_history();
+        }
+        control
+    }
+
+    /// Advance the frame counter the STBN sampling passes and Halton jitter use.
     pub const fn set_frame_index(&mut self, frame_index: u32) {
         self.frame_index = frame_index;
     }
@@ -1167,12 +1802,12 @@ impl ComputePresenter {
         self.camera_offset = [x, y, z];
     }
 
-    /// Set the integer world-space voxel origin of the camera.
+    /// Set the integer voxel origin of the camera.
     pub const fn set_camera_origin(&mut self, x: i32, y: i32, z: i32) {
         self.camera_origin = [x, y, z];
     }
 
-    /// Set camera yaw and pitch angles in radians.
+    /// Set camera yaw and pitch in radians.
     pub const fn set_camera_angles(&mut self, yaw_radians: f32, pitch_radians: f32) {
         self.camera_angles = [yaw_radians, pitch_radians];
     }
@@ -1181,8 +1816,7 @@ impl ComputePresenter {
     ///
     /// # Panics
     ///
-    /// Panics if `camera_fov_degrees` is outside
-    /// `MIN_CAMERA_FOV_DEGREES..=MAX_CAMERA_FOV_DEGREES`.
+    /// Panics if `camera_fov_degrees` is outside `MIN_CAMERA_FOV_DEGREES..=MAX_CAMERA_FOV_DEGREES`.
     pub fn set_camera_fov_degrees(&mut self, camera_fov_degrees: f32) {
         assert!(
             (MIN_CAMERA_FOV_DEGREES..=MAX_CAMERA_FOV_DEGREES).contains(&camera_fov_degrees),
@@ -1191,16 +1825,16 @@ impl ComputePresenter {
         self.camera_fov_degrees = camera_fov_degrees;
     }
 
-    /// Set the directional sunlight vector.
+    /// Set the directional sun vector in world space.
     pub const fn set_sun_direction(&mut self, x: f32, y: f32, z: f32) {
         self.sun_dir = [x, y, z];
     }
 
-    /// Set the manual exposure multiplier.
+    /// Set the manual exposure multiplier applied on top of eye adaptation.
     ///
     /// # Panics
     ///
-    /// Panics if `exposure <= 0.0` or NaN.
+    /// Panics if `exposure <= 0.0`.
     pub fn set_exposure(&mut self, exposure: f32) {
         assert!(exposure > 0.0, "exposure must be positive");
         self.exposure = exposure;
@@ -1221,6 +1855,8 @@ impl ComputePresenter {
     /// Mutably borrow the persistent GPU scene arena.
     pub fn scene_arena_mut(&mut self) -> &mut GpuSceneArena {
         self.legacy_scene_words = None;
+        self.cached_legacy_scene_words = None;
+        self.scene_arena_mutated_externally = true;
         &mut self.scene_arena
     }
 
@@ -1229,16 +1865,21 @@ impl ComputePresenter {
     ///
     /// # Errors
     ///
-    /// Returns [`ArenaError::BudgetExceeded`] if inserting `s64` would exceed
-    /// the arena's configured GPU byte budget.
+    /// Returns [`ArenaError`] if inserting the chunk exceeds the GPU voxel budget.
     pub fn upsert_chunk_s64(&mut self, coord: ChunkCoord, s64: &S64) -> Result<(), ArenaError> {
         self.legacy_scene_words = None;
-        self.scene_arena.upsert_chunk(coord, s64)
+        self.cached_legacy_scene_words = None;
+        self.scene_arena.upsert_chunk(coord, s64)?;
+        self.light_table
+            .upsert_chunk(coord, s64, &self.cached_palette);
+        Ok(())
     }
 
     /// Remove a chunk from the persistent scene arena.
     pub fn remove_chunk_s64(&mut self, coord: ChunkCoord) -> bool {
         self.legacy_scene_words = None;
+        self.cached_legacy_scene_words = None;
+        self.light_table.remove_chunk(coord);
         self.scene_arena.remove_chunk(coord)
     }
 
@@ -1250,9 +1891,149 @@ impl ComputePresenter {
         queue: &wgpu::Queue,
     ) -> ArenaFlushStats {
         self.legacy_scene_words = None;
+        self.cached_legacy_scene_words = None;
+        if self.scene_arena_mutated_externally {
+            self.light_table
+                .rebuild_from_scene_words(self.scene_arena.arena().words(), &self.cached_palette);
+            self.scene_arena_mutated_externally = false;
+        }
         self.scene_arena.flush(device, queue)
     }
 
+    /// Borrow the GPU dynamic `VoxelBody` manager.
+    #[must_use]
+    pub const fn dynamic_bodies(&self) -> &GpuDynamicBodyManager {
+        &self.dynamic_bodies
+    }
+
+    /// Mutably borrow the GPU dynamic `VoxelBody` manager.
+    pub const fn dynamic_bodies_mut(&mut self) -> &mut GpuDynamicBodyManager {
+        &mut self.dynamic_bodies
+    }
+
+    /// Insert or replace a dynamic `VoxelBody`'s chunks in the dedicated
+    /// dynamic S64 arena (never mutating the static world `SceneArena`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dynamic S64 arena budget or body capacity is exceeded.
+    pub fn upsert_dynamic_body_chunks<'a>(
+        &mut self,
+        id: u64,
+        transform: DynamicBodyTransform,
+        flags: u32,
+        chunks: impl IntoIterator<Item = (ChunkCoord, &'a [MaterialId; CHUNK_VOLUME])>,
+    ) -> Result<(), DynamicBodyError> {
+        self.dynamic_bodies
+            .scene_mut()
+            .upsert_body_chunks(id, transform, flags, chunks)
+    }
+
+    /// Insert or replace a dynamic `VoxelBody` using pre-built [`S64`] chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dynamic S64 arena budget or body capacity is exceeded.
+    pub fn upsert_dynamic_body_s64(
+        &mut self,
+        id: u64,
+        transform: DynamicBodyTransform,
+        flags: u32,
+        chunks: impl IntoIterator<Item = (ChunkCoord, S64)>,
+    ) -> Result<(), DynamicBodyError> {
+        self.dynamic_bodies
+            .scene_mut()
+            .upsert_body_s64(id, transform, flags, chunks)
+    }
+
+    /// Incrementally update a single chunk of an existing dynamic `VoxelBody`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `id` is unknown or the dynamic S64 arena budget is exceeded.
+    pub fn upsert_dynamic_body_chunk_materials(
+        &mut self,
+        id: u64,
+        coord: ChunkCoord,
+        materials: &[MaterialId; CHUNK_VOLUME],
+    ) -> Result<(), DynamicBodyError> {
+        self.dynamic_bodies
+            .scene_mut()
+            .upsert_body_chunk_materials(id, coord, materials)
+    }
+
+    /// Update ONLY the rigid transform of dynamic body `id` (descriptor-only;
+    /// zero S64 rebuild and zero voxel payload upload).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DynamicBodyError::UnknownBody`] if `id` is not registered.
+    pub fn set_dynamic_body_transform(
+        &mut self,
+        id: u64,
+        transform: DynamicBodyTransform,
+    ) -> Result<(), DynamicBodyError> {
+        self.dynamic_bodies
+            .scene_mut()
+            .set_body_transform(id, transform)
+    }
+
+    /// Update current and explicit previous-frame transforms of dynamic body `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DynamicBodyError::UnknownBody`] if `id` is not registered.
+    pub fn set_dynamic_body_transforms(
+        &mut self,
+        id: u64,
+        current: DynamicBodyTransform,
+        previous: DynamicBodyTransform,
+    ) -> Result<(), DynamicBodyError> {
+        self.dynamic_bodies
+            .scene_mut()
+            .set_body_transforms(id, current, previous)
+    }
+
+    /// Update active / shadow flags of dynamic body `id` without touching S64.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DynamicBodyError::UnknownBody`] if `id` is not registered.
+    pub fn set_dynamic_body_flags(&mut self, id: u64, flags: u32) -> Result<(), DynamicBodyError> {
+        self.dynamic_bodies.scene_mut().set_body_flags(id, flags)
+    }
+
+    /// Remove dynamic body `id` from the dynamic scene and recycle its S64 blocks.
+    pub fn remove_dynamic_body(&mut self, id: u64) -> bool {
+        self.dynamic_bodies.scene_mut().remove_body(id)
+    }
+
+    fn camera_origin_i64(&self) -> [i64; 3] {
+        [
+            i64::from(self.camera_origin[0]),
+            i64::from(self.camera_origin[1]),
+            i64::from(self.camera_origin[2]),
+        ]
+    }
+
+    /// Flush dirty dynamic S64 ranges and camera-relative body descriptors + BVH
+    /// to GPU storage buffers.
+    pub fn flush_dynamic_bodies(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> DynamicBodyFlushStats {
+        let cam_origin = self.camera_origin_i64();
+        let cam_offset = self.camera_offset;
+        self.dynamic_bodies
+            .flush(device, queue, cam_origin, cam_offset)
+    }
+
+    /// Number of active emissive voxel lights currently indexed for `ReSTIR` DI/GI.
+    #[must_use]
+    pub const fn emissive_light_count(&self) -> usize {
+        self.light_table.emissive_count()
+    }
     /// Upload analytic spherical planet impostors rendered beyond 4 km.
     pub fn upload_planet_impostors(
         &mut self,
@@ -1278,12 +2059,37 @@ impl ComputePresenter {
         queue.write_buffer(&self.planet_impostors, 0, cast_slice(data));
     }
 
-    /// Upload a full packed scene buffer directly (legacy path for static scenes).
+    /// Upload active dynamic `VoxelBody` motion regions so hits inside moving
+    /// bodies emit body-relative `rg16float` screen-space motion vectors.
+    pub fn upload_body_motions(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        regions: &[BodyMotionRegion],
+    ) {
+        let fallback = [BodyMotionRegion::empty()];
+        let data = if regions.is_empty() {
+            &fallback[..]
+        } else {
+            regions
+        };
+        let size = std::mem::size_of_val(data) as u64;
+        if self.body_motions.size() != size {
+            self.body_motions = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("present body motions"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        queue.write_buffer(&self.body_motions, 0, cast_slice(data));
+    }
+
+    /// Upload a legacy flat packed scene word slice (used by tests and benchmarks).
     ///
     /// # Panics
     ///
-    /// Never panics under normal execution; the backing storage buffer is
-    /// created before writing.
+    /// Panics if the legacy scene buffer allocation fails internally.
     pub fn upload_scene_words(
         &mut self,
         device: &wgpu::Device,
@@ -1315,6 +2121,9 @@ impl ComputePresenter {
             0,
             cast_slice(data),
         );
+        self.cached_legacy_scene_words = Some(scene_words.to_vec());
+        self.light_table
+            .rebuild_from_scene_words(scene_words, &self.cached_palette);
     }
 
     /// Upload the material palette. The registry is fixed for a session, so
@@ -1343,6 +2152,14 @@ impl ComputePresenter {
             });
         }
         queue.write_buffer(&self.material_palette, 0, cast_slice(palette));
+        self.cached_palette = palette.to_vec();
+        if let Some(words) = &self.cached_legacy_scene_words {
+            self.light_table
+                .rebuild_from_scene_words(words, &self.cached_palette);
+        } else if !self.scene_arena.arena().is_empty() {
+            self.light_table
+                .rebuild_from_scene_words(self.scene_arena.arena().words(), &self.cached_palette);
+        }
     }
 
     fn dispatch_render_xy(&self, cpass: &mut wgpu::ComputePass<'_>) {
@@ -1353,19 +2170,299 @@ impl ComputePresenter {
         );
     }
 
+    fn encode_overlay(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        begin_timestamp: Option<(&wgpu::QuerySet, u32)>,
+    ) {
+        let overlay_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("overlay bg"),
+            layout: &self.overlay_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.render_target_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.overlay_params.as_entire_binding(),
+                },
+            ],
+        });
+        let timestamp_writes =
+            begin_timestamp.map(|(query_set, idx)| wgpu::ComputePassTimestampWrites {
+                query_set,
+                beginning_of_pass_write_index: Some(idx),
+                end_of_pass_write_index: None,
+            });
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("overlay"),
+            timestamp_writes,
+        });
+        cpass.set_pipeline(&self.overlay_pipeline);
+        cpass.set_bind_group(0, &overlay_bg, &[]);
+        self.dispatch_render_xy(&mut cpass);
+    }
+
+    fn encode_upscale(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source_view: &wgpu::TextureView,
+        end_timestamp: Option<(&wgpu::QuerySet, u32)>,
+    ) {
+        let upscale_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("present upscale bg"),
+            layout: &self.upscale_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.upscale_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.out.as_entire_binding(),
+                },
+            ],
+        });
+        let timestamp_writes =
+            end_timestamp.map(|(query_set, idx)| wgpu::ComputePassTimestampWrites {
+                query_set,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: Some(idx),
+            });
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("present upscale compute"),
+            timestamp_writes,
+        });
+        cpass.set_pipeline(&self.upscale_pipeline);
+        cpass.set_bind_group(0, &upscale_bg, &[]);
+        cpass.dispatch_workgroups(
+            self.output_width.div_ceil(8),
+            self.output_height.div_ceil(8),
+            1,
+        );
+    }
+
+    fn clear_probe(&self, queue: &wgpu::Queue) {
+        queue.write_buffer(
+            &self.probe,
+            0,
+            bytemuck::bytes_of(&InteractionProbe::empty()),
+        );
+    }
+
     #[expect(
-        clippy::too_many_lines,
-        reason = "explicit bind-group wiring for the 14-stage compute graph"
+        clippy::cast_precision_loss,
+        reason = "per-frame camera translation delta between adjacent frames is small and exact in f32"
     )]
-    fn encode_game_graph(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
-        struct Step<'a> {
-            label: &'static str,
-            pipeline: &'a wgpu::ComputePipeline,
-            bind_group: &'a wgpu::BindGroup,
-            extent: (u32, u32),
+    fn camera_delta_from_prev(&self) -> [f32; 3] {
+        [
+            (self.camera_origin[0] - self.prev_camera_origin[0]) as f32
+                + (self.camera_offset[0] - self.prev_camera_offset[0]),
+            (self.camera_origin[1] - self.prev_camera_origin[1]) as f32
+                + (self.camera_offset[1] - self.prev_camera_offset[1]),
+            (self.camera_origin[2] - self.prev_camera_origin[2]) as f32
+                + (self.camera_offset[2] - self.prev_camera_offset[2]),
+        ]
+    }
+
+    fn sync_restir_uniforms(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.scene_arena_mutated_externally {
+            self.light_table
+                .rebuild_from_scene_words(self.scene_arena.arena().words(), &self.cached_palette);
+            self.scene_arena_mutated_externally = false;
+        }
+        let light_table_changed =
+            self.light_table
+                .sync(device, queue, &self.cached_palette, self.sun_dir);
+        let spatial_taps = if self.quality.shadow_taps >= 8 { 5 } else { 3 };
+        let truncated = u32::from(self.light_table.is_truncated());
+        let changed_u32 = u32::from(light_table_changed);
+        let di_stride = self.graph_textures.allocated_width;
+        let gi_stride = (self.graph_textures.allocated_width / 2).max(1);
+        for mode in 0..2u32 {
+            let di_params = RestirParams {
+                mode,
+                spatial_taps,
+                reservoir_stride: di_stride,
+                light_table_changed: changed_u32,
+                max_temporal_m: DEFAULT_DI_MAX_TEMPORAL_M,
+                initial_candidates: DEFAULT_DI_INITIAL_CANDIDATES,
+                light_table_truncated: truncated,
+                pad0: 0,
+            };
+            queue.write_buffer(
+                &self.restir_di_params[mode as usize],
+                0,
+                bytemuck::bytes_of(&di_params),
+            );
+            let gi_params = RestirParams {
+                mode,
+                spatial_taps,
+                reservoir_stride: gi_stride,
+                light_table_changed: changed_u32,
+                max_temporal_m: DEFAULT_GI_MAX_TEMPORAL_M,
+                initial_candidates: 1,
+                light_table_truncated: truncated,
+                pad0: 0,
+            };
+            queue.write_buffer(
+                &self.restir_gi_params[mode as usize],
+                0,
+                bytemuck::bytes_of(&gi_params),
+            );
+        }
+    }
+
+    /// Encode all compute graph, temporal upscaling, and surface-packing passes
+    /// into `encoder`.
+    pub fn encode_compute_only(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        preset: u32,
+    ) {
+        // Upload the 128x128x64 STBN 3D texture once on first frame.
+        self.stbn.encode_upload_if_pending(encoder);
+
+        self.preset = preset;
+        let taau_active = self.should_use_taau(preset);
+        let curr_jitter = self.current_jitter(preset);
+        self.write_overlay_params(Some(queue));
+        self.write_upscale_params(Some(queue), taau_active);
+
+        if is_scene_preset(preset) {
+            self.sync_restir_uniforms(device, queue);
         }
 
+        let ts_span: Option<FrameTimestampSpan> = self.gpu_timer.begin_frame();
+        let begin_ts =
+            ts_span.and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.begin_index)));
+
+        if is_scene_preset(preset) {
+            let cam_origin = self.camera_origin_i64();
+            let cam_offset = self.camera_offset;
+            if self
+                .dynamic_bodies
+                .has_pending_updates(cam_origin, cam_offset)
+            {
+                let _ = self
+                    .dynamic_bodies
+                    .flush(device, queue, cam_origin, cam_offset);
+            }
+            // Copy query_set pointer cleanly via split borrow avoidance:
+            // `begin_ts` borrows `self.gpu_timer`, so invoke graph with a
+            // separate helper that does not borrow `self.gpu_timer`.
+            let _ = begin_ts;
+            self.encode_game_graph_with_ts(device, queue, encoder, ts_span);
+
+            if taau_active {
+                let curr_hist = self.history_index;
+                let prev_hist = 1 - curr_hist;
+                let cam_delta = self.camera_delta_from_prev();
+                let inputs = TemporalUpscaleInputs {
+                    color: &self.render_target_view,
+                    pos_depth: &self.graph_textures.pos_depth_views[curr_hist],
+                    prev_pos_depth: &self.graph_textures.pos_depth_views[prev_hist],
+                    motion: &self.graph_textures.motion_view,
+                    normal_material: &self.graph_textures.normal_material_views[curr_hist],
+                    prev_normal_material: &self.graph_textures.normal_material_views[prev_hist],
+                    exposure: &self.exposure_state,
+                    render_extent: (self.render_width, self.render_height),
+                    prev_render_extent: (self.prev_render_width, self.prev_render_height),
+                    output_extent: (self.output_width, self.output_height),
+                    jitter_offset: curr_jitter,
+                    camera_delta: cam_delta,
+                    sharpen_strength: self.sharpen_strength,
+                    reactive_weight: 0.0,
+                    history_valid: self.history_valid,
+                    reset_history: self.pending_history_reset,
+                    is_hdr: matches!(self.format_kind, FormatKind::Rgba16Float),
+                };
+                self.upscaler.encode(device, queue, encoder, &inputs);
+            }
+        } else {
+            self.clear_probe(queue);
+            self.encode_overlay(device, encoder, begin_ts);
+            self.history_valid = false;
+            self.upscaler.reset_history();
+        }
+
+        let source_view = if taau_active {
+            self.upscaler.output_view()
+        } else {
+            &self.render_target_view
+        };
+        let end_ts =
+            ts_span.and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.end_index)));
+        self.encode_upscale(device, encoder, source_view, end_ts);
+
+        if let Some(span) = ts_span {
+            self.gpu_timer.resolve_and_copy(encoder, span);
+        }
+
+        // Commit current camera & ping-pong index for next frame's reprojection.
+        if is_scene_preset(preset) {
+            self.prev_camera_origin = self.camera_origin;
+            self.prev_camera_offset = self.camera_offset;
+            self.prev_camera_angles = self.camera_angles;
+            self.prev_camera_fov_degrees = self.camera_fov_degrees;
+            self.prev_jitter = curr_jitter;
+            self.prev_render_width = self.render_width;
+            self.prev_render_height = self.render_height;
+            self.history_valid = true;
+            self.pending_history_reset = false;
+            self.history_index = 1 - self.history_index;
+        }
+    }
+
+    fn encode_game_graph_with_ts(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        ts_span: Option<FrameTimestampSpan>,
+    ) {
+        let extents = ActiveSubExtents::from_render(self.render_width, self.render_height);
+        self.write_bloom_mip_params(queue, extents);
+        let begin_ts =
+            ts_span.and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.begin_index)));
+        self.encode_game_graph_inner(device, encoder, extents, begin_ts);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "explicit bind-group wiring and dispatch sequence for the full compute render graph"
+    )]
+    fn encode_game_graph_inner(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        extents: ActiveSubExtents,
+        begin_timestamp: Option<(&wgpu::QuerySet, u32)>,
+    ) {
+        let curr_hist = self.history_index;
+        let prev_hist = 1 - curr_hist;
+        let curr_pd_view = &self.graph_textures.pos_depth_views[curr_hist];
+        let prev_pd_view = &self.graph_textures.pos_depth_views[prev_hist];
+        let curr_nm_view = &self.graph_textures.normal_material_views[curr_hist];
+        let prev_nm_view = &self.graph_textures.normal_material_views[prev_hist];
+        let curr_gi_hist = &self.graph_textures.gi_history_views[curr_hist];
+        let prev_gi_hist = &self.graph_textures.gi_history_views[prev_hist];
+        let curr_refl_hist = &self.graph_textures.reflect_history_views[curr_hist];
+        let prev_refl_hist = &self.graph_textures.reflect_history_views[prev_hist];
+
         let scene_buffer = self.active_scene_buffer();
+        let dyn_bodies_buf = self.dynamic_bodies.bodies_buffer();
+        let dyn_bvh_buf = self.dynamic_bodies.bvh_buffer();
+        let dyn_s64_buf = self.dynamic_bodies.s64_buffer();
         let raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph raymarch bg"),
             layout: &self.graph_pipelines.raymarch_layout,
@@ -1384,18 +2481,73 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.pos_depth_view,
-                    ),
+                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.normal_material_view,
-                    ),
+                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.graph_textures.motion_pack.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: self.body_motions.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: dyn_bodies_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: dyn_bvh_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: dyn_s64_buf.as_entire_binding(),
                 },
             ],
         });
+
+        {
+            let timestamp_writes =
+                begin_timestamp.map(|(query_set, idx)| wgpu::ComputePassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: Some(idx),
+                    end_of_pass_write_index: None,
+                });
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("raymarch"),
+                timestamp_writes,
+            });
+            cpass.set_pipeline(&self.graph_pipelines.raymarch);
+            cpass.set_bind_group(0, &raymarch_bg, &[]);
+            self.dispatch_render_xy(&mut cpass);
+        }
+
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.graph_textures.motion_pack,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.graph_textures.motion_bytes_per_row),
+                    rows_per_image: Some(self.graph_textures.allocated_height),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.graph_textures.motion,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: self.render_width,
+                height: self.render_height,
+                depth_or_array_layers: 1,
+            },
+        );
+
         let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph shadow bg"),
             layout: &self.graph_pipelines.shadow_layout,
@@ -1410,9 +2562,7 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.pos_depth_view,
-                    ),
+                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -1422,15 +2572,316 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.normal_material_view,
-                    ),
+                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: dyn_bodies_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: dyn_bvh_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: dyn_s64_buf.as_entire_binding(),
                 },
             ],
         });
-        let gi_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph gi bg"),
-            layout: &self.graph_pipelines.gi_layout,
+        let make_restir_di_bg = |label: &str,
+                                 restir_params: &wgpu::Buffer,
+                                 reservoirs_in: &wgpu::Buffer,
+                                 reservoirs_out: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.graph_pipelines.restir_di_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.overlay_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: scene_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(curr_pd_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(curr_nm_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.graph_textures.shadow_mask_view,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.graph_textures.motion_view,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(prev_pd_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(prev_nm_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: restir_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: reservoirs_in.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: reservoirs_out.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.graph_textures.di_out_view,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: self.light_table.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: wgpu::BindingResource::TextureView(self.stbn.view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: self.material_palette.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: dyn_bodies_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 17,
+                        resource: dyn_bvh_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 18,
+                        resource: dyn_s64_buf.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+
+        let restir_di_temporal_bg = make_restir_di_bg(
+            "graph restir_di temporal bg",
+            &self.restir_di_params[0],
+            &self.graph_textures.di_reservoirs[prev_hist],
+            &self.graph_textures.di_reservoirs[curr_hist],
+        );
+        let restir_di_spatial_bg = make_restir_di_bg(
+            "graph restir_di spatial bg",
+            &self.restir_di_params[1],
+            &self.graph_textures.di_reservoirs[curr_hist],
+            &self.graph_textures.di_reservoirs_temp,
+        );
+
+        let make_gi_bg = |label: &str,
+                          restir_params: &wgpu::Buffer,
+                          reservoirs_in: &wgpu::Buffer,
+                          reservoirs_out: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.graph_pipelines.gi_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.overlay_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: scene_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(curr_pd_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(curr_nm_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&self.graph_textures.gi_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.graph_textures.motion_view,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(prev_pd_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(prev_nm_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: restir_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: reservoirs_in.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: reservoirs_out.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: self.light_table.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: wgpu::BindingResource::TextureView(self.stbn.view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: self.material_palette.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: dyn_bodies_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 17,
+                        resource: dyn_bvh_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 18,
+                        resource: dyn_s64_buf.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+
+        let gi_temporal_res_bg = make_gi_bg(
+            "graph gi temporal bg",
+            &self.restir_gi_params[0],
+            &self.graph_textures.gi_reservoirs[prev_hist],
+            &self.graph_textures.gi_reservoirs[curr_hist],
+        );
+        let gi_spatial_res_bg = make_gi_bg(
+            "graph gi spatial bg",
+            &self.restir_gi_params[1],
+            &self.graph_textures.gi_reservoirs[curr_hist],
+            &self.graph_textures.gi_reservoirs_temp,
+        );
+
+        let make_denoise_bg = |label: &str,
+                               signal_in: &wgpu::TextureView,
+                               signal_out: &wgpu::TextureView,
+                               history_in: &wgpu::TextureView,
+                               denoise_params: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.graph_pipelines.denoise_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.overlay_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(signal_in),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(curr_pd_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(curr_nm_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(signal_out),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: denoise_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(history_in),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.graph_textures.motion_view,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(prev_pd_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(prev_nm_view),
+                    },
+                ],
+            })
+        };
+
+        let gi_temporal_bg = make_denoise_bg(
+            "graph denoise gi temporal bg",
+            &self.graph_textures.gi_view,
+            curr_gi_hist,
+            prev_gi_hist,
+            &self.denoise_temporal_params,
+        );
+
+        let denoise_passes = self.quality.denoise_passes.clamp(1, MAX_DENOISE_PASSES);
+        let gi_spatial_bgs = (0..denoise_passes)
+            .map(|pass| {
+                let (source, destination) = if pass == 0 {
+                    (curr_gi_hist, &self.graph_textures.gi_denoised_view)
+                } else if pass.is_multiple_of(2) {
+                    (
+                        &self.graph_textures.gi_view,
+                        &self.graph_textures.gi_denoised_view,
+                    )
+                } else {
+                    (
+                        &self.graph_textures.gi_denoised_view,
+                        &self.graph_textures.gi_view,
+                    )
+                };
+                make_denoise_bg(
+                    "graph denoise gi spatial bg",
+                    source,
+                    destination,
+                    prev_gi_hist,
+                    &self.denoise_strides[pass as usize],
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let reflect_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph reflect bg"),
+            layout: &self.graph_pipelines.reflect_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -1442,118 +2893,53 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.pos_depth_view,
-                    ),
+                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.normal_material_view,
-                    ),
+                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.gi_view),
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.reflect_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
                 },
                 wgpu::BindGroupEntry {
                     binding: 15,
                     resource: self.material_palette.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: dyn_bodies_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: dyn_bvh_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: dyn_s64_buf.as_entire_binding(),
+                },
             ],
         });
-        // One bind group per a-trous iteration, alternating which of the two
-        // GI buffers is read and which is written -- a storage texture cannot
-        // be both in the same dispatch.
-        let denoise_pass_bg = |pass: u32| {
-            let (source, destination) = if pass.is_multiple_of(2) {
-                (
-                    &self.graph_textures.gi_view,
-                    &self.graph_textures.gi_denoised_view,
-                )
-            } else {
-                (
-                    &self.graph_textures.gi_denoised_view,
-                    &self.graph_textures.gi_view,
-                )
-            };
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("graph denoise bg"),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.overlay_params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(source),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.graph_textures.pos_depth_view,
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.graph_textures.normal_material_view,
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(destination),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: self.denoise_strides[pass as usize].as_entire_binding(),
-                    },
-                ],
-                layout: &self.graph_pipelines.denoise_layout,
-            })
-        };
-        let denoise_passes = self.quality.denoise_passes.clamp(1, MAX_DENOISE_PASSES);
-        let denoise_bgs = (0..denoise_passes).map(denoise_pass_bg).collect::<Vec<_>>();
 
-        let reflect_denoise_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph reflect denoise bg"),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.reflect_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.pos_depth_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.normal_material_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.reflect_denoised_view,
-                    ),
-                },
-                // Reflections take one iteration whatever the tier: they are
-                // already importance-sampled, so the wide passes that make
-                // sense for a 1-spp GI estimate would only over-blur them.
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.denoise_strides[0].as_entire_binding(),
-                },
-            ],
-            layout: &self.graph_pipelines.denoise_layout,
-        });
+        let reflect_temporal_bg = make_denoise_bg(
+            "graph denoise reflect temporal bg",
+            &self.graph_textures.reflect_view,
+            curr_refl_hist,
+            prev_refl_hist,
+            &self.denoise_temporal_params,
+        );
+        let reflect_spatial_bg = make_denoise_bg(
+            "graph denoise reflect spatial bg",
+            curr_refl_hist,
+            &self.graph_textures.reflect_denoised_view,
+            prev_refl_hist,
+            &self.denoise_strides[0],
+        );
 
         let shade_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph shade bg"),
@@ -1569,21 +2955,15 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.pos_depth_view,
-                    ),
+                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.normal_material_view,
-                    ),
+                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.shadow_mask_view,
-                    ),
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.di_out_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
@@ -1605,42 +2985,21 @@ impl ComputePresenter {
                     binding: 15,
                     resource: self.material_palette.as_entire_binding(),
                 },
-            ],
-        });
-        let reflect_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph reflect bg"),
-            layout: &self.graph_pipelines.reflect_layout,
-            entries: &[
                 wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
+                    binding: 16,
+                    resource: dyn_bodies_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
+                    binding: 17,
+                    resource: dyn_bvh_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.pos_depth_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.normal_material_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.reflect_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
+                    binding: 18,
+                    resource: dyn_s64_buf.as_entire_binding(),
                 },
             ],
         });
+
         let atmosphere_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph atmosphere bg"),
             layout: &self.graph_pipelines.atmosphere_layout,
@@ -1651,9 +3010,7 @@ impl ComputePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.pos_depth_view,
-                    ),
+                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -1666,6 +3023,44 @@ impl ComputePresenter {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: self.planet_impostors.as_entire_binding(),
+                },
+            ],
+        });
+        let volumetric_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph volumetric bg"),
+            layout: &self.graph_pipelines.volumetric_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.overlay_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: scene_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.vol_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: dyn_bodies_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: dyn_bvh_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: dyn_s64_buf.as_entire_binding(),
                 },
             ],
         });
@@ -1705,6 +3100,10 @@ impl ComputePresenter {
                         &self.graph_textures.bloom_mip1_view,
                     ),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.bloom_mip_params[0].as_entire_binding(),
+                },
             ],
         });
         let bloom_downsample_12_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1722,6 +3121,10 @@ impl ComputePresenter {
                     resource: wgpu::BindingResource::TextureView(
                         &self.graph_textures.bloom_mip2_view,
                     ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.bloom_mip_params[1].as_entire_binding(),
                 },
             ],
         });
@@ -1747,6 +3150,10 @@ impl ComputePresenter {
                         &self.graph_textures.bloom_up1_view,
                     ),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.bloom_mip_params[2].as_entire_binding(),
+                },
             ],
         });
         let bloom_upsample_10_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1771,29 +3178,9 @@ impl ComputePresenter {
                         &self.graph_textures.bloom_up0_view,
                     ),
                 },
-            ],
-        });
-        let volumetric_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph volumetric bg"),
-            layout: &self.graph_pipelines.volumetric_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.pos_depth_view,
-                    ),
-                },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.vol_view),
+                    resource: self.bloom_mip_params[3].as_entire_binding(),
                 },
             ],
         });
@@ -1848,231 +3235,177 @@ impl ComputePresenter {
             ],
         });
 
-        let mip0 = self.graph_textures.bloom_mip0_extent;
-        let mip1 = self.graph_textures.bloom_mip1_extent;
-        let mip2 = self.graph_textures.bloom_mip2_extent;
-        let gi_extent = self.graph_textures.gi_extent;
-        let reflect_extent = self.graph_textures.reflect_extent;
-        let vol_extent = self.graph_textures.vol_extent;
-        let render_extent = (self.render_width, self.render_height);
-        let single = (1, 1);
-        let steps: Vec<Step<'_>> = vec![
-            Step {
-                label: "raymarch",
-                pipeline: &self.graph_pipelines.raymarch,
-                bind_group: &raymarch_bg,
-                extent: render_extent,
-            },
-            Step {
-                label: "shadow",
-                pipeline: &self.graph_pipelines.shadow,
-                bind_group: &shadow_bg,
-                extent: render_extent,
-            },
-            Step {
-                label: "gi",
-                pipeline: &self.graph_pipelines.gi,
-                bind_group: &gi_bg,
-                extent: gi_extent,
-            },
-        ]
-        .into_iter()
-        .chain(denoise_bgs.iter().map(|bind_group| Step {
-            label: "denoise_gi",
-            pipeline: &self.graph_pipelines.denoise,
-            bind_group,
-            extent: gi_extent,
-        }))
-        .chain(vec![
-            Step {
-                label: "reflect",
-                pipeline: &self.graph_pipelines.reflect,
-                bind_group: &reflect_bg,
-                extent: reflect_extent,
-            },
-            Step {
-                label: "denoise_reflect",
-                pipeline: &self.graph_pipelines.denoise,
-                bind_group: &reflect_denoise_bg,
-                extent: reflect_extent,
-            },
-            Step {
-                label: "shade",
-                pipeline: &self.graph_pipelines.shade,
-                bind_group: &shade_bg,
-                extent: render_extent,
-            },
-            Step {
-                label: "atmosphere",
-                pipeline: &self.graph_pipelines.atmosphere,
-                bind_group: &atmosphere_bg,
-                extent: render_extent,
-            },
-            Step {
-                label: "volumetric",
-                pipeline: &self.graph_pipelines.volumetric,
-                bind_group: &volumetric_bg,
-                extent: vol_extent,
-            },
-            Step {
-                label: "exposure",
-                pipeline: &self.graph_pipelines.exposure,
-                bind_group: &exposure_bg,
-                extent: single,
-            },
-            Step {
-                label: "bloom_extract",
-                pipeline: &self.graph_pipelines.bloom_extract,
-                bind_group: &bloom_extract_bg,
-                extent: mip0,
-            },
-            Step {
-                label: "bloom_downsample_01",
-                pipeline: &self.graph_pipelines.bloom_downsample,
-                bind_group: &bloom_downsample_01_bg,
-                extent: mip1,
-            },
-            Step {
-                label: "bloom_downsample_12",
-                pipeline: &self.graph_pipelines.bloom_downsample,
-                bind_group: &bloom_downsample_12_bg,
-                extent: mip2,
-            },
-            Step {
-                label: "bloom_upsample_21",
-                pipeline: &self.graph_pipelines.bloom_upsample,
-                bind_group: &bloom_upsample_21_bg,
-                extent: mip1,
-            },
-            Step {
-                label: "bloom_upsample_10",
-                pipeline: &self.graph_pipelines.bloom_upsample,
-                bind_group: &bloom_upsample_10_bg,
-                extent: mip0,
-            },
-        ])
-        .collect();
-        for step in &steps {
+        let dispatch_step = |encoder: &mut wgpu::CommandEncoder,
+                             label: &str,
+                             pipeline: &wgpu::ComputePipeline,
+                             bind_group: &wgpu::BindGroup,
+                             extent: (u32, u32)| {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(step.label),
+                label: Some(label),
                 timestamp_writes: None,
             });
-            cpass.set_pipeline(step.pipeline);
-            cpass.set_bind_group(0, step.bind_group, &[]);
-            cpass.dispatch_workgroups(step.extent.0.div_ceil(8), step.extent.1.div_ceil(8), 1);
+            cpass.set_pipeline(pipeline);
+            cpass.set_bind_group(0, bind_group, &[]);
+            cpass.dispatch_workgroups(extent.0.div_ceil(8), extent.1.div_ceil(8), 1);
+        };
+
+        dispatch_step(
+            encoder,
+            "shadow",
+            &self.graph_pipelines.shadow,
+            &shadow_bg,
+            extents.full,
+        );
+        dispatch_step(
+            encoder,
+            "restir_di_temporal",
+            &self.graph_pipelines.restir_di,
+            &restir_di_temporal_bg,
+            extents.full,
+        );
+        dispatch_step(
+            encoder,
+            "restir_di_spatial",
+            &self.graph_pipelines.restir_di,
+            &restir_di_spatial_bg,
+            extents.full,
+        );
+        dispatch_step(
+            encoder,
+            "gi_temporal",
+            &self.graph_pipelines.gi,
+            &gi_temporal_res_bg,
+            extents.half,
+        );
+        dispatch_step(
+            encoder,
+            "gi_spatial",
+            &self.graph_pipelines.gi,
+            &gi_spatial_res_bg,
+            extents.half,
+        );
+        dispatch_step(
+            encoder,
+            "denoise_gi_temporal",
+            &self.graph_pipelines.denoise,
+            &gi_temporal_bg,
+            extents.half,
+        );
+        for bg in &gi_spatial_bgs {
+            dispatch_step(
+                encoder,
+                "denoise_gi_spatial",
+                &self.graph_pipelines.denoise,
+                bg,
+                extents.half,
+            );
         }
         if denoise_passes.is_multiple_of(2) {
-            // Iterations alternate, so an even count leaves the result in the
-            // raw GI buffer while `shade` reads the denoised one.
             encoder.copy_texture_to_texture(
                 self.graph_textures.gi.as_image_copy(),
                 self.graph_textures.gi_denoised.as_image_copy(),
                 wgpu::Extent3d {
-                    width: gi_extent.0,
-                    height: gi_extent.1,
+                    width: extents.half.0,
+                    height: extents.half.1,
                     depth_or_array_layers: 1,
                 },
             );
         }
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("composite"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.graph_pipelines.composite);
-            cpass.set_bind_group(0, &composite_bg, &[]);
-            self.dispatch_render_xy(&mut cpass);
-        }
-    }
-
-    fn encode_overlay(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
-        let overlay_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("overlay bg"),
-            layout: &self.overlay_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&self.render_target_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-            ],
-        });
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("overlay"),
-            timestamp_writes: None,
-        });
-        cpass.set_pipeline(&self.overlay_pipeline);
-        cpass.set_bind_group(0, &overlay_bg, &[]);
-        self.dispatch_render_xy(&mut cpass);
-    }
-
-    fn encode_upscale(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
-        let upscale_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("present upscale bg"),
-            layout: &self.upscale_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&self.render_target_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.upscale_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.out.as_entire_binding(),
-                },
-            ],
-        });
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("present upscale compute"),
-            timestamp_writes: None,
-        });
-        cpass.set_pipeline(&self.upscale_pipeline);
-        cpass.set_bind_group(0, &upscale_bg, &[]);
-        cpass.dispatch_workgroups(
-            self.output_width.div_ceil(8),
-            self.output_height.div_ceil(8),
-            1,
+        dispatch_step(
+            encoder,
+            "reflect",
+            &self.graph_pipelines.reflect,
+            &reflect_bg,
+            extents.half,
         );
-    }
-
-    fn clear_probe(&self, queue: &wgpu::Queue) {
-        queue.write_buffer(
-            &self.probe,
-            0,
-            bytemuck::bytes_of(&InteractionProbe::empty()),
+        dispatch_step(
+            encoder,
+            "denoise_reflect_temporal",
+            &self.graph_pipelines.denoise,
+            &reflect_temporal_bg,
+            extents.half,
         );
-    }
-
-    /// Encode all compute graph and upscale passes into `encoder`.
-    pub fn encode_compute_only(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        preset: u32,
-    ) {
-        self.preset = preset;
-        self.write_overlay_params(queue);
-        self.write_upscale_params(queue);
-
-        if preset == IN_GAME_PRESET {
-            self.encode_game_graph(device, encoder);
-        } else {
-            self.clear_probe(queue);
-            self.encode_overlay(device, encoder);
-        }
-
-        self.encode_upscale(device, encoder);
+        dispatch_step(
+            encoder,
+            "denoise_reflect_spatial",
+            &self.graph_pipelines.denoise,
+            &reflect_spatial_bg,
+            extents.half,
+        );
+        dispatch_step(
+            encoder,
+            "shade",
+            &self.graph_pipelines.shade,
+            &shade_bg,
+            extents.full,
+        );
+        dispatch_step(
+            encoder,
+            "atmosphere",
+            &self.graph_pipelines.atmosphere,
+            &atmosphere_bg,
+            extents.full,
+        );
+        dispatch_step(
+            encoder,
+            "volumetric",
+            &self.graph_pipelines.volumetric,
+            &volumetric_bg,
+            extents.half,
+        );
+        dispatch_step(
+            encoder,
+            "exposure",
+            &self.graph_pipelines.exposure,
+            &exposure_bg,
+            (1, 1),
+        );
+        dispatch_step(
+            encoder,
+            "bloom_extract",
+            &self.graph_pipelines.bloom_extract,
+            &bloom_extract_bg,
+            extents.bloom_mip0,
+        );
+        dispatch_step(
+            encoder,
+            "bloom_downsample_01",
+            &self.graph_pipelines.bloom_downsample,
+            &bloom_downsample_01_bg,
+            extents.bloom_mip1,
+        );
+        dispatch_step(
+            encoder,
+            "bloom_downsample_12",
+            &self.graph_pipelines.bloom_downsample,
+            &bloom_downsample_12_bg,
+            extents.bloom_mip2,
+        );
+        dispatch_step(
+            encoder,
+            "bloom_upsample_21",
+            &self.graph_pipelines.bloom_upsample,
+            &bloom_upsample_21_bg,
+            extents.bloom_mip1,
+        );
+        dispatch_step(
+            encoder,
+            "bloom_upsample_10",
+            &self.graph_pipelines.bloom_upsample,
+            &bloom_upsample_10_bg,
+            extents.bloom_mip0,
+        );
+        dispatch_step(
+            encoder,
+            "composite",
+            &self.graph_pipelines.composite,
+            &composite_bg,
+            extents.full,
+        );
     }
 
     /// Encode compute passes, copy the packed output buffer to `frame`, and
-    /// submit the command buffer along with the interaction probe readback.
+    /// submit along with non-blocking interaction-probe and GPU-timestamp readbacks.
     pub fn encode_and_present(
         &mut self,
         device: &wgpu::Device,
@@ -2108,8 +3441,8 @@ impl ComputePresenter {
         self.probe_readback.encode(&mut encoder, &self.probe);
 
         queue.submit(Some(encoder.finish()));
-        // Queued behind the submission above, so it observes this frame's copy.
         self.probe_readback.start_mapping();
+        self.gpu_timer.start_mapping();
     }
 }
 
@@ -2162,6 +3495,7 @@ impl ComputePresenter {
         self.encode_compute_only(device, queue, &mut encoder, preset);
         encoder.copy_buffer_to_buffer(&self.out, 0, &readback, 0, out_size);
         queue.submit(Some(encoder.finish()));
+        self.gpu_timer.start_mapping();
 
         let slice = readback.slice(..);
         let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -2189,6 +3523,230 @@ impl ComputePresenter {
             bytes_per_row: self.output_bytes_per_row,
             bytes,
         }
+    }
+
+    /// Execute an in-game frame and read back the active `Rg16Float` motion
+    /// vector attachment decoded to `[f32; 2]` per pixel `(prev_uv - curr_uv)`.
+    pub fn render_and_readback_motion(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> (u32, u32, Vec<[f32; 2]>) {
+        let w = self.render_width;
+        let h = self.render_height;
+        let bpr = align_to(w * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let size = u64::from(bpr) * u64::from(h);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("motion readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("motion readback encoder"),
+        });
+        self.encode_compute_only(device, queue, &mut encoder, IN_GAME_PRESET);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.graph_textures.motion,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        self.gpu_timer.start_mapping();
+
+        let bytes = map_read_buffer_blocking(device, &readback);
+        let mut vectors = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            let row_start = (y * bpr) as usize;
+            let row = &bytes[row_start..row_start + (w * 4) as usize];
+            for px in row.as_chunks::<4>().0 {
+                let vx = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                let vy = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                vectors.push([vx, vy]);
+            }
+        }
+        (w, h, vectors)
+    }
+
+    /// Execute an in-game frame and read back the active half-resolution
+    /// temporally+spatially denoised GI texture (`Rgba16Float`) decoded to
+    /// `[f32; 4]` per half-res pixel.
+    pub fn render_and_readback_gi_denoised(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> (u32, u32, Vec<[f32; 4]>) {
+        let half_w = (self.render_width / 2).max(1);
+        let half_h = (self.render_height / 2).max(1);
+        let bpr = align_to(half_w * 8, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let size = u64::from(bpr) * u64::from(half_h);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gi denoised readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gi denoised readback encoder"),
+        });
+        self.encode_compute_only(device, queue, &mut encoder, IN_GAME_PRESET);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.graph_textures.gi_denoised,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(half_h),
+                },
+            },
+            wgpu::Extent3d {
+                width: half_w,
+                height: half_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        self.gpu_timer.start_mapping();
+
+        let bytes = map_read_buffer_blocking(device, &readback);
+        let mut rgba = Vec::with_capacity((half_w * half_h) as usize);
+        for y in 0..half_h {
+            let row_start = (y * bpr) as usize;
+            let row = &bytes[row_start..row_start + (half_w * 8) as usize];
+            for px in row.as_chunks::<8>().0 {
+                rgba.push([
+                    f16_to_f32(u16::from_le_bytes([px[0], px[1]])),
+                    f16_to_f32(u16::from_le_bytes([px[2], px[3]])),
+                    f16_to_f32(u16::from_le_bytes([px[4], px[5]])),
+                    f16_to_f32(u16::from_le_bytes([px[6], px[7]])),
+                ]);
+            }
+        }
+        (half_w, half_h, rgba)
+    }
+
+    fn render_and_readback_rgba16f_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        pick: impl Fn(&GraphTextures) -> &wgpu::Texture,
+        label: &str,
+    ) -> (u32, u32, Vec<[f32; 4]>) {
+        let bpr = align_to(width * 8, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let size = u64::from(bpr) * u64::from(height);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        self.encode_compute_only(device, queue, &mut encoder, IN_GAME_PRESET);
+        let tex = pick(&self.graph_textures);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        self.gpu_timer.start_mapping();
+
+        let bytes = map_read_buffer_blocking(device, &readback);
+        let mut rgba = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            let row_start = (y * bpr) as usize;
+            let row = &bytes[row_start..row_start + (width * 8) as usize];
+            for px in row.as_chunks::<8>().0 {
+                rgba.push([
+                    f16_to_f32(u16::from_le_bytes([px[0], px[1]])),
+                    f16_to_f32(u16::from_le_bytes([px[2], px[3]])),
+                    f16_to_f32(u16::from_le_bytes([px[4], px[5]])),
+                    f16_to_f32(u16::from_le_bytes([px[6], px[7]])),
+                ]);
+            }
+        }
+        (width, height, rgba)
+    }
+
+    /// Execute an in-game frame and read back the pre-post-process linear HDR
+    /// radiance buffer (`hdr_a`, output of `shade.wgsl` before atmosphere/bloom/
+    /// exposure/tonemapping) for physical transport verification against the
+    /// path-traced reference.
+    pub fn render_and_readback_hdr_lit(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> (u32, u32, Vec<[f32; 4]>) {
+        let w = self.render_width;
+        let h = self.render_height;
+        self.render_and_readback_rgba16f_texture(
+            device,
+            queue,
+            w,
+            h,
+            |t| &t.hdr_a,
+            "hdr_lit readback",
+        )
+    }
+
+    /// Execute an in-game frame and read back the full-resolution `ReSTIR` DI
+    /// direct illumination buffer (`di_out`, linear HDR radiance).
+    pub fn render_and_readback_di(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> (u32, u32, Vec<[f32; 4]>) {
+        let w = self.render_width;
+        let h = self.render_height;
+        self.render_and_readback_rgba16f_texture(
+            device,
+            queue,
+            w,
+            h,
+            |t| &t.di_out,
+            "restir_di readback",
+        )
     }
 
     /// Execute the compute pipeline and decode the 8-bit surface buffer into
@@ -2274,6 +3832,264 @@ impl ComputePresenter {
         }
     }
 
+    /// Snapshot the current camera and sun state for [`ReferenceRenderer`].
+    #[must_use]
+    pub const fn reference_camera(&self) -> ReferenceCamera {
+        ReferenceCamera {
+            origin: self.camera_origin,
+            offset: self.camera_offset,
+            yaw_radians: self.camera_angles[0],
+            pitch_radians: self.camera_angles[1],
+            fov_degrees: self.camera_fov_degrees,
+            sun_direction: self.sun_dir,
+        }
+    }
+
+    /// Active GPU scene storage buffer (either legacy packed words or persistent arena).
+    #[must_use]
+    pub fn scene_storage_buffer(&self) -> &wgpu::Buffer {
+        self.active_scene_buffer()
+    }
+
+    /// Uploaded GPU material palette storage buffer.
+    #[must_use]
+    pub const fn material_palette_buffer(&self) -> &wgpu::Buffer {
+        &self.material_palette
+    }
+
+    /// Uploaded GPU planet impostors storage buffer.
+    #[must_use]
+    pub const fn planet_impostors_buffer(&self) -> &wgpu::Buffer {
+        &self.planet_impostors
+    }
+
+    /// Output swapchain dimensions `(width, height)`.
+    #[must_use]
+    pub const fn output_dimensions(&self) -> (u32, u32) {
+        (self.output_width, self.output_height)
+    }
+
+    /// Internal render dimensions `(width, height)` after `RenderScale`.
+    #[must_use]
+    pub const fn render_dimensions(&self) -> (u32, u32) {
+        (self.render_width, self.render_height)
+    }
+
+    fn readback_rgba16f_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut encoder: wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        label: &str,
+    ) -> LinearHdrImage {
+        let bytes_per_row = align_to(width * 8, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let size = u64::from(bytes_per_row) * u64::from(height);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mapped_clone = mapped.clone();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            *mapped_clone
+                .lock()
+                .expect("texture readback callback lock poisoned") = Some(result);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        mapped
+            .lock()
+            .expect("texture readback result lock poisoned")
+            .take()
+            .expect("texture readback callback did not run")
+            .expect("texture readback failed");
+
+        let bytes = slice.get_mapped_range();
+        let mut pixels = Vec::with_capacity((width as usize) * (height as usize));
+        for y in 0..height {
+            let row_start = (y * bytes_per_row) as usize;
+            let row = &bytes[row_start..row_start + (width * 8) as usize];
+            for px in row.as_chunks::<8>().0 {
+                let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                let g = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                let b = f16_to_f32(u16::from_le_bytes([px[4], px[5]]));
+                pixels.push([r, g, b]);
+            }
+        }
+        drop(bytes);
+        readback.unmap();
+
+        LinearHdrImage::new(width, height, pixels)
+    }
+
+    /// Execute the real-time compute graph and read back the pre-post-processing
+    /// linear-HDR radiance buffer (`hdr_b`, directly after shading and
+    /// atmosphere, before bloom, eye adaptation, tone mapping, and upscaling).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `preset` is not a voxel scene preset or if GPU buffer mapping fails.
+    pub fn render_to_linear_hdr(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        preset: u32,
+    ) -> LinearHdrImage {
+        assert!(
+            is_scene_preset(preset),
+            "linear-HDR radiance capture requires a voxel scene preset (got {preset})"
+        );
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("linear hdr readback encoder"),
+        });
+        self.encode_compute_only(device, queue, &mut encoder, preset);
+        let image = Self::readback_rgba16f_texture(
+            device,
+            queue,
+            encoder,
+            &self.graph_textures.hdr_b,
+            self.render_width,
+            self.render_height,
+            "graph hdr_b readback",
+        );
+        self.gpu_timer.start_mapping();
+        image
+    }
+
+    /// Execute the real-time compute graph and read back the half-resolution
+    /// bloom pyramid output (`bloom_up0`) for dedicated post-processing assertions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `preset` is not a voxel scene preset or if GPU buffer mapping fails.
+    pub fn render_and_read_bloom(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        preset: u32,
+    ) -> LinearHdrImage {
+        assert!(
+            is_scene_preset(preset),
+            "bloom readback requires a voxel scene preset (got {preset})"
+        );
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("bloom readback encoder"),
+        });
+        self.encode_compute_only(device, queue, &mut encoder, preset);
+        let (bw, bh) =
+            ActiveSubExtents::from_render(self.render_width, self.render_height).bloom_mip0;
+        let image = Self::readback_rgba16f_texture(
+            device,
+            queue,
+            encoder,
+            &self.graph_textures.bloom_up0,
+            bw,
+            bh,
+            "graph bloom_up0 readback",
+        );
+        self.gpu_timer.start_mapping();
+        image
+    }
+
+    /// Read back the current persisted eye-adaptation exposure multiplier.
+    ///
+    /// # Panics
+    ///
+    /// Panics if GPU staging buffer mapping fails.
+    #[must_use]
+    pub fn read_exposure_state(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> f32 {
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("exposure state readback"),
+            size: 16,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("exposure readback encoder"),
+        });
+        encoder.copy_buffer_to_buffer(&self.exposure_state, 0, &readback, 0, 16);
+        queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mapped_clone = mapped.clone();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            *mapped_clone
+                .lock()
+                .expect("exposure readback callback lock poisoned") = Some(result);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        mapped
+            .lock()
+            .expect("exposure readback result lock poisoned")
+            .take()
+            .expect("exposure readback callback did not run")
+            .expect("exposure readback failed");
+
+        let bytes = slice.get_mapped_range();
+        let state: &[f32] = cast_slice(&bytes);
+        let value = state[0];
+        drop(bytes);
+        readback.unmap();
+        value
+    }
+
+    /// Reset the persisted eye-adaptation state (useful for deterministic step
+    /// response tests and camera teleports).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `value` is not finite and strictly positive.
+    pub fn reset_exposure_state(&self, queue: &wgpu::Queue, value: f32) {
+        assert!(
+            value.is_finite() && value > 0.0,
+            "exposure state must be positive and finite"
+        );
+        let data: [f32; 4] = [value, 0.0, 0.0, 0.0];
+        queue.write_buffer(&self.exposure_state, 0, cast_slice(&data));
+    }
+
+    /// Capture a high-quality path-traced reference frame of the currently
+    /// loaded scene, camera, material palette, and planet impostors (used by
+    /// Screenshot Mode and reference validation).
+    #[must_use]
+    pub fn capture_reference_screenshot(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        config: &ReferenceConfig,
+    ) -> LinearHdrImage {
+        let renderer = ReferenceRenderer::new(device);
+        renderer.render_presenter_scene(device, queue, self, config)
+    }
+
     /// The freshest interaction probe the GPU has handed back, without waiting
     /// for the frame in flight. See [`ProbeReadback`] for why this never blocks.
     pub fn collect_interaction_probe(&mut self, device: &wgpu::Device) -> InteractionProbe {
@@ -2285,6 +4101,27 @@ impl ComputePresenter {
     pub const fn forget_interaction_probe(&mut self) {
         self.probe_readback.reset_latest();
     }
+}
+
+fn map_read_buffer_blocking(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
+    let slice = buffer.slice(..);
+    let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mapped_clone = mapped.clone();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        *mapped_clone
+            .lock()
+            .expect("buffer readback callback lock poisoned") = Some(result);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let result = mapped
+        .lock()
+        .expect("buffer readback result lock poisoned")
+        .take()
+        .expect("buffer readback callback did not run");
+    result.expect("buffer readback failed");
+    let bytes = slice.get_mapped_range().to_vec();
+    buffer.unmap();
+    bytes
 }
 
 impl GpuContext {
@@ -2305,5 +4142,22 @@ impl GpuContext {
         let probe = self.render_compute_to_surface(&frame, preset);
         frame.present();
         Some(probe)
+    }
+    /// Render the active world through the built-in `REFERENCE_MODE` compute
+    /// path tracer for pause-menu Screenshot Mode.
+    #[must_use]
+    pub fn capture_reference_screenshot(&self, config: &ReferenceConfig) -> LinearHdrImage {
+        self.presenter
+            .capture_reference_screenshot(&self.device, &self.queue, config)
+    }
+
+    /// Poll hardware GPU timestamps and update DRS with zero texture allocations.
+    pub fn update_drs(
+        &mut self,
+        controller: &mut DynamicResolutionController,
+        cpu_fallback_ms: f32,
+    ) -> DrsFrameControl {
+        self.presenter
+            .update_drs(&self.device, &self.queue, controller, cpu_fallback_ms)
     }
 }

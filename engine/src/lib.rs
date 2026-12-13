@@ -23,6 +23,8 @@ pub mod mode;
 pub mod persistence;
 pub mod protocol;
 pub mod runtime;
+pub mod simulation;
+pub mod voice;
 pub mod world_state;
 
 pub use checksum::{PlayerDigestInput, WorldDigest, WorldDigestInputs, compute_world_digest};
@@ -47,4 +49,11 @@ pub use protocol::{
     TickSummary, TimeSyncPayload, WeatherSnapshot,
 };
 pub use runtime::{EngineConsumers, EngineHandle, EngineRuntime};
+pub use simulation::{AuthoritativeSimulation, SimulationStepReport};
+pub use voice::{
+    STANDARD_AIR_SOUND_SPEED_MPS, THIN_ATMOSPHERE_DENSITY_CUTOFF, UNDERWATER_LOW_PASS_HZ,
+    VoiceAcousticMedium, VoiceDelivery, VoiceListenerState, VoiceListenerTarget, VoiceMediumEffect,
+    VoiceParticipantMix, VoiceRouting, VoiceSenderState, WATER_SOUND_SPEED_MPS,
+    classify_voice_medium,
+};
 pub use world_state::{EngineWorld, TickOutputs};

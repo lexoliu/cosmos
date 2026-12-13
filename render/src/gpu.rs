@@ -39,12 +39,16 @@ pub struct GpuContext {
 /// failing on hardware that lacks them.
 #[must_use]
 pub fn optional_device_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    adapter.features() & (wgpu::Features::SHADER_F16 | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+    adapter.features()
+        & (wgpu::Features::SHADER_F16
+            | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
+            | wgpu::Features::TIMESTAMP_QUERY)
 }
 
-/// Request a device with negotiated optional features (`SHADER_F16`,
-/// `MAPPABLE_PRIMARY_BUFFERS`), falling back cleanly to `Features::empty()`
-/// if an adapter rejects the optional feature request.
+/// Request a device with negotiated optional features, falling back cleanly
+/// to `Features::empty()` if an adapter rejects them.
+///
+/// Negotiates `SHADER_F16`, `MAPPABLE_PRIMARY_BUFFERS`, and `TIMESTAMP_QUERY`.
 ///
 /// # Errors
 ///

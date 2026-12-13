@@ -1,10 +1,7 @@
 // Types shared by every compute pass.
 //
-// `Params` is the one uniform block the whole graph reads, and it was
-// previously copied verbatim into thirteen shaders — a field added in one place
-// and missed in another is a silently misread uniform buffer, so it lives here
-// instead. The layout must stay in step with `Params` in
-// `render/src/present.rs`.
+// `Params` is the one uniform block the whole graph reads, and its layout must
+// stay in step with `Params` in `render/src/present.rs`.
 //
 // Only the struct is declared here, not the binding: most passes bind it at 0
 // but the present passes bind it at 1, so each shader declares its own
@@ -20,11 +17,12 @@ struct Params {
     shadow_taps: u32,
     /// A-trous iterations run over the GI buffer, likewise tier-driven.
     denoise_passes: u32,
-    _pad0: u32,
+    /// Stride in `u32` words per row of the packed `rg16float` motion buffer.
+    motion_stride_words: u32,
     camera_x: i32,
     camera_y: i32,
     camera_z: i32,
-    _pad1: u32,
+    history_valid: u32,
     camera_frac_x: f32,
     camera_frac_y: f32,
     camera_frac_z: f32,
@@ -37,10 +35,37 @@ struct Params {
     sun_dir_y: f32,
     sun_dir_z: f32,
     _pad3: u32,
+    /// Sub-pixel camera jitter in internal render pixels (`[-0.5, 0.5)`).
+    jitter_x: f32,
+    jitter_y: f32,
+    prev_jitter_x: f32,
+    prev_jitter_y: f32,
+    /// Previous frame camera state for exact camera-relative motion vectors and
+    /// temporal reprojection across translation, rotation, FOV, and DRS shifts.
+    prev_camera_x: i32,
+    prev_camera_y: i32,
+    prev_camera_z: i32,
+    prev_width: u32,
+    prev_camera_frac_x: f32,
+    prev_camera_frac_y: f32,
+    prev_camera_frac_z: f32,
+    prev_height: u32,
+    prev_camera_yaw: f32,
+    prev_camera_pitch: f32,
+    prev_camera_fov_degrees: f32,
+    _pad5: u32,
+}
+
+/// Dynamic `VoxelBody` motion region for body-relative motion vector emission.
+/// Mirrors `BodyMotionRegion` in `render/src/drs.rs`.
+struct BodyMotionRegion {
+    min_world_and_id: vec4<f32>,
+    max_world_and_active: vec4<f32>,
+    displacement_m: vec4<f32>,
 }
 
 /// Centre-pixel pick result, read back by the client to drive block targeting.
-/// Mirrors `InteractionProbe` in `render/src/present.rs`.
+/// Mirrors `InteractionProbe` in `render/src/probe.rs`.
 struct InteractionProbe {
     hit_x: i32,
     hit_y: i32,
@@ -56,16 +81,41 @@ struct InteractionProbe {
     _pad2: u32,
 }
 
-/// Voxel face normals are axis-aligned, so the G-buffer stores each component
-/// as {0, 1, 2} in an unsigned channel and shifts it back to {-1, 0, 1} here.
-fn encode_normal(normal: vec3<i32>) -> vec3<u32> {
-    return vec3<u32>(u32(normal.x + 1), u32(normal.y + 1), u32(normal.z + 1));
+/// Active half-resolution sub-viewport extent for the current DRS render size.
+fn half_render_size(width: u32, height: u32) -> vec2<u32> {
+    return vec2<u32>(max(width / 2u, 1u), max(height / 2u, 1u));
+}
+
+/// Encode an arbitrary unit world-space normal (supporting both axis-aligned
+/// static voxels and arbitrarily rotated dynamic VoxelBody faces) as IEEE-754
+/// `u32` bit patterns in the `rgba32uint` G-buffer.
+fn encode_normal(normal: vec3<f32>) -> vec3<u32> {
+    return vec3<u32>(
+        bitcast<u32>(normal.x),
+        bitcast<u32>(normal.y),
+        bitcast<u32>(normal.z),
+    );
 }
 
 fn decode_normal(encoded: vec3<u32>) -> vec3<f32> {
     return vec3<f32>(
-        f32(i32(encoded.x) - 1),
-        f32(i32(encoded.y) - 1),
-        f32(i32(encoded.z) - 1),
+        bitcast<f32>(encoded.x),
+        bitcast<f32>(encoded.y),
+        bitcast<f32>(encoded.z),
     );
+}
+
+/// Unpack the 16-bit material id from `normal_material.w`.
+fn unpack_gbuffer_material(packed: u32) -> u32 {
+    return packed & 0xFFFFu;
+}
+
+/// Unpack the 1-based dynamic body slot from `normal_material.w` (`0` = static world).
+fn unpack_gbuffer_body_slot(packed: u32) -> u32 {
+    return packed >> 16u;
+}
+
+/// Pack a 16-bit material id and 1-based dynamic body slot (`0` = static world).
+fn pack_gbuffer_material_body(material: u32, body_slot: u32) -> u32 {
+    return (material & 0xFFFFu) | ((body_slot & 0xFFFFu) << 16u);
 }

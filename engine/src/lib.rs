@@ -16,7 +16,6 @@
 #![forbid(unsafe_code)]
 
 pub mod checksum;
-pub mod compat;
 pub mod config;
 pub mod error;
 pub mod mode;
@@ -26,7 +25,6 @@ pub mod runtime;
 pub mod world_state;
 
 pub use checksum::{PlayerDigestInput, WorldDigest, WorldDigestInputs, compute_world_digest};
-pub use compat::{L1_DIRTY_ALL, L1_DIRTY_EMPTY, L1DirtyMask};
 pub use config::{
     ChannelCapacities, DEFAULT_PLAYER_REACH_METRES, DEFAULT_SURFACE_GRAVITY_MPS2,
     DEFAULT_TIME_SYNC_INTERVAL_TICKS, DEFAULT_WEATHER_INTERVAL_TICKS, EngineConfig,
@@ -34,6 +32,7 @@ pub use config::{
     SimulationStages, StreamingConfig, TICK_DT_SECONDS, TICK_INTERVAL_MILLIS, TICK_RATE_HZ,
     TickPacing,
 };
+pub use cosmos_voxel::{L1_DIRTY_ALL, L1_DIRTY_EMPTY, L1DirtyMask};
 pub use error::EngineError;
 pub use mode::{HostListener, ModeTransitionError, ServerMode, ServerModeKind};
 pub use persistence::{

@@ -4,24 +4,27 @@ use std::sync::Arc;
 
 use bitcode::{Decode, Encode};
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
-use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_core::voxel::MaterialId;
 use cosmos_storage::{ChunkRecord, DirtyChunk, StorageDatabase, world_pos_key};
-use cosmos_voxel::ChunkData;
+use cosmos_voxel::{ChunkData, ChunkExtData, decode_block_entities, encode_block_entities};
+use rustc_hash::FxHashMap;
 use tokio::sync::mpsc;
 
 use crate::error::EngineError;
 use crate::protocol::PersistenceBatch;
 
 /// Compact run-length encoded chunk payload stored inside `zstd` (persistence) or `lz4` (network).
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Encode, Decode)]
 struct RleChunkPayload {
     material_runs: Vec<(u32, MaterialId)>,
     ext: Option<RleChunkExtPayload>,
+    latent_heat_j: Vec<(LocalPos, f32)>,
+    block_entities: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 struct RleChunkExtPayload {
-    fluid_type: Vec<(u32, u8)>,
+    fluid_type: Vec<(u32, MaterialId)>,
     fluid_level: Vec<(u32, u8)>,
     temperature: Vec<(u32, u16)>,
     pressure: Vec<(u32, u16)>,
@@ -83,7 +86,17 @@ fn build_rle_payload(chunk: &ChunkData) -> RleChunkPayload {
         temperature: rle_encode(&ext.temperature),
         pressure: rle_encode(&ext.pressure),
     });
-    RleChunkPayload { material_runs, ext }
+    let latent_heat_j = chunk.latent_heat_entries();
+    let block_entities = chunk
+        .block_entities()
+        .filter(|map| !map.is_empty())
+        .map_or_else(Vec::new, encode_block_entities);
+    RleChunkPayload {
+        material_runs,
+        ext,
+        latent_heat_j,
+        block_entities,
+    }
 }
 
 fn decode_rle_payload(coord: ChunkCoord, bytes: &[u8]) -> Result<ChunkData, EngineError> {
@@ -95,35 +108,57 @@ fn decode_rle_payload(coord: ChunkCoord, bytes: &[u8]) -> Result<ChunkData, Engi
         .try_into()
         .map_err(|_| EngineError::Storage("decoded material length mismatch".to_owned()))?;
 
-    let mut chunk = ChunkData::from_parts(coord, material, None);
-
-    if let Some(ext_payload) = payload.ext {
+    let ext = if let Some(ext_payload) = payload.ext {
         let fluid_type = rle_decode(&ext_payload.fluid_type, CHUNK_VOLUME)?;
         let fluid_level = rle_decode(&ext_payload.fluid_level, CHUNK_VOLUME)?;
         let temperature = rle_decode(&ext_payload.temperature, CHUNK_VOLUME)?;
         let pressure = rle_decode(&ext_payload.pressure, CHUNK_VOLUME)?;
-        for index in 0..CHUNK_VOLUME {
-            if fluid_type[index] != 0
-                || fluid_level[index] != 0
-                || temperature[index] != 293
-                || pressure[index] != 0
-            {
-                let local = LocalPos::from_index(index);
-                let _ = chunk.set(
-                    local,
-                    Voxel {
-                        material: chunk.material[index],
-                        fluid_type: fluid_type[index],
-                        fluid_level: fluid_level[index],
-                        temperature: temperature[index],
-                        pressure: pressure[index],
-                    },
-                );
+        let mut boxed = ChunkExtData::new_default_boxed();
+        boxed.fluid_type.copy_from_slice(&fluid_type);
+        boxed.fluid_level.copy_from_slice(&fluid_level);
+        boxed.temperature.copy_from_slice(&temperature);
+        boxed.pressure.copy_from_slice(&pressure);
+        if boxed.is_all_default() {
+            None
+        } else {
+            Some(boxed)
+        }
+    } else {
+        None
+    };
+
+    let latent_heat_j = if payload.latent_heat_j.is_empty() {
+        None
+    } else {
+        let mut map = FxHashMap::default();
+        for (local, joules) in payload.latent_heat_j {
+            if !joules.is_finite() {
+                return Err(EngineError::Storage(
+                    "decoded non-finite latent heat entry".to_owned(),
+                ));
+            }
+            if joules != 0.0 {
+                map.insert(local, joules);
             }
         }
-    }
+        Some(map)
+    };
 
-    Ok(chunk)
+    let block_entities = if payload.block_entities.is_empty() {
+        None
+    } else {
+        let decoded = decode_block_entities(&payload.block_entities)
+            .map_err(|err| EngineError::Storage(format!("decode chunk block entities: {err}")))?;
+        Some(Box::new(decoded))
+    };
+
+    Ok(ChunkData::from_parts_full(
+        coord,
+        material,
+        ext,
+        latent_heat_j,
+        block_entities,
+    ))
 }
 
 fn rle_encode<T: Copy + Eq>(slice: &[T]) -> Vec<(u32, T)> {

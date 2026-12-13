@@ -2272,20 +2272,22 @@ impl Server {
     }
 
     fn persist_dirty_chunks(&mut self) {
-        let dirty = self.world.voxels().dirty_chunks().collect::<Vec<_>>();
+        let dirty = self
+            .world
+            .voxels()
+            .storage_dirty()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
         let records = dirty
             .iter()
-            .map(|&coord| {
-                let chunk = self
-                    .world
-                    .voxels()
-                    .get_chunk(coord)
-                    .expect("dirty chunk must exist for persistence");
+            .filter_map(|&coord| {
+                let chunk = self.world.voxels().get_chunk(coord)?;
                 let packet = ChunkDataPacket::encode_chunk(chunk).expect("encode dirty chunk");
-                ChunkRecord {
+                Some(ChunkRecord {
                     coord,
                     compressed_chunk: packet.compressed_bytes,
-                }
+                })
             })
             .collect::<Vec<_>>();
         let batch = records
@@ -2295,7 +2297,7 @@ impl Server {
         self.storage
             .write_chunk_batch(&batch)
             .expect("persist dirty chunks");
-        self.world.voxels_mut().clear_dirty();
+        self.world.voxels_mut().clear_storage_dirty();
     }
 
     fn persist_creatures(&self) {
@@ -2619,7 +2621,8 @@ impl Server {
             });
             self.world.voxels_mut().insert_chunk(chunk);
         }
-        self.world.voxels_mut().clear_dirty();
+        self.world.voxels_mut().clear_render_dirty();
+        self.world.voxels_mut().clear_storage_dirty();
     }
 
     fn restore_placed_voxels(&mut self) {

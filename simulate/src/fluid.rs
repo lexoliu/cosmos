@@ -5,9 +5,12 @@ use cosmos_core::material::MaterialRegistry;
 use cosmos_core::voxel::Voxel;
 use cosmos_voxel::VoxelWorld;
 
+/// Configuration for a fluid simulation tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FluidStepConfig {
+    /// Tick duration in seconds.
     pub dt_seconds: f32,
+    /// Interval (in ticks) between connected-surface pressure equalization passes.
     pub equalize_every_n_ticks: u32,
 }
 
@@ -20,13 +23,18 @@ impl Default for FluidStepConfig {
     }
 }
 
+/// Summary counters returned by [`step_fluid`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FluidStepStats {
+    /// Number of downward fluid transfers applied.
     pub downward_moves: usize,
+    /// Number of lateral fluid transfers applied.
     pub lateral_equalizations: usize,
+    /// Number of connected-surface pressure equalizations applied.
     pub pressure_equalizations: usize,
 }
 
+/// Steps fluid flow and surface equalization across `active` chunks.
 pub fn step_fluid(
     world: &mut VoxelWorld,
     active: &[ChunkCoord],
@@ -163,7 +171,10 @@ fn collect_lateral_equalizations(
                         continue;
                     }
                     let diff = voxel.fluid_level - neighbor.fluid_level;
-                    let amount = ((f32::from(diff) * 0.5) * transfer_scale).round() as u8;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let amount = ((f32::from(diff) * 0.5) * transfer_scale)
+                        .clamp(0.0, f32::from(u8::MAX))
+                        .round() as u8;
                     if amount == 0 {
                         continue;
                     }
@@ -228,7 +239,7 @@ fn collect_pressure_equalizations(world: &VoxelWorld, active: &[ChunkCoord]) -> 
             }
 
             if cells.len() > 1 {
-                let target_level = (total_level / cells.len()) as u8;
+                let target_level = u8::try_from(total_level / cells.len()).unwrap_or(u8::MAX);
                 let remainder = total_level % cells.len();
                 sets.push(FluidLevelSet {
                     cells,
@@ -275,7 +286,7 @@ fn apply_level_sets(world: &mut VoxelWorld, sets: &[FluidLevelSet]) {
     for set in sets {
         for (index, &pos) in set.cells.iter().enumerate() {
             let mut voxel = world.get_voxel(pos);
-            let extra = usize::from(index < set.remainder) as u8;
+            let extra = u8::from(index < set.remainder);
             voxel.fluid_level = set.target_level.saturating_add(extra);
             if voxel.fluid_level == 0 {
                 voxel.fluid_type = 0;
@@ -298,7 +309,7 @@ fn can_receive_fluid(source: Voxel, target: Voxel, materials: &MaterialRegistry)
     source_density > target_density
 }
 
-fn horizontal_neighbors(pos: WorldPos) -> [WorldPos; 4] {
+const fn horizontal_neighbors(pos: WorldPos) -> [WorldPos; 4] {
     [
         WorldPos {
             x: pos.x + 1,

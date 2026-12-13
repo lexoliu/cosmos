@@ -19,6 +19,7 @@ pub mod checksum;
 pub mod compat;
 pub mod config;
 pub mod error;
+pub mod fauna;
 pub mod mode;
 pub mod persistence;
 pub mod protocol;

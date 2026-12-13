@@ -790,36 +790,13 @@ impl RleChunkSnapshot {
                 ));
             }
 
-            // Allocate ChunkExtData directly on the heap to avoid constructing a ~224 KiB
-            // temporary on async worker stacks.
-            let mut uninit = Box::<ChunkExtData>::new_uninit();
-            let ptr = uninit.as_mut_ptr();
-            // SAFETY: Every field of `ChunkExtData` is a fixed-size `[T; CHUNK_VOLUME]` array
-            // and each source slice has been verified to hold exactly `CHUNK_VOLUME` initialized
-            // elements before calling `assume_init()`.
-            let boxed = unsafe {
-                std::ptr::copy_nonoverlapping(
-                    fluid_type_vec.as_ptr(),
-                    std::ptr::addr_of_mut!((*ptr).fluid_type).cast::<MaterialId>(),
-                    CHUNK_VOLUME,
-                );
-                std::ptr::copy_nonoverlapping(
-                    fluid_level_vec.as_ptr(),
-                    std::ptr::addr_of_mut!((*ptr).fluid_level).cast::<u8>(),
-                    CHUNK_VOLUME,
-                );
-                std::ptr::copy_nonoverlapping(
-                    temperature_vec.as_ptr(),
-                    std::ptr::addr_of_mut!((*ptr).temperature).cast::<u16>(),
-                    CHUNK_VOLUME,
-                );
-                std::ptr::copy_nonoverlapping(
-                    pressure_vec.as_ptr(),
-                    std::ptr::addr_of_mut!((*ptr).pressure).cast::<u16>(),
-                    CHUNK_VOLUME,
-                );
-                uninit.assume_init()
-            };
+            // Allocate ChunkExtData directly on the heap via `ChunkExtData::new_default_boxed`
+            // to avoid constructing a ~224 KiB temporary on async worker stacks.
+            let mut boxed = ChunkExtData::new_default_boxed();
+            boxed.fluid_type.copy_from_slice(&fluid_type_vec);
+            boxed.fluid_level.copy_from_slice(&fluid_level_vec);
+            boxed.temperature.copy_from_slice(&temperature_vec);
+            boxed.pressure.copy_from_slice(&pressure_vec);
             Some(boxed)
         };
         Ok(ChunkData::from_parts(coord, material, ext))

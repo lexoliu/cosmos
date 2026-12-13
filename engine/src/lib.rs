@@ -18,8 +18,10 @@
 pub mod checksum;
 pub mod config;
 pub mod error;
+pub mod fauna;
 pub mod mode;
 pub mod persistence;
+pub mod player_sim;
 pub mod protocol;
 pub mod runtime;
 pub mod simulation;

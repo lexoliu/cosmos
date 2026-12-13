@@ -53,6 +53,8 @@ struct PlanetImpostor {
 //!include "common/material.wgsl"
 //!include "common/noise.wgsl"
 //!include "common/brdf.wgsl"
+//!include "common/sss.wgsl"
+//!include "procedural_tex.wgsl"
 
 const PRIMARY_MAX_DISTANCE: f32 = 4096.0;
 const SECONDARY_MAX_DISTANCE: f32 = 256.0;
@@ -272,30 +274,46 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         }
 
         let hit_pos = ray_origin + ray_dir * hit.distance;
-        // Evaluate procedural albedo and normal perturbation at the same voxel
-        // reference position as `shade.wgsl` (voxel centre for static chunks,
-        // body-local coordinates for dynamic VoxelBody instances).
-        var sample_pos = vec3<f32>(hit.voxel) + vec3<f32>(0.5);
-        var sample_normal = geometric;
-        if (hit.body_index != SCENE_NO_BODY) {
-            let body = dynamic_bodies[hit.body_index];
-            let hit_rel = hit_pos - scene_camera_origin();
-            let local_hit = quat_rotate(body.inv_rotation, hit_rel - body.pos_rel_radius.xyz);
-            sample_normal = normalize(quat_rotate(body.inv_rotation, geometric));
-            sample_pos = local_hit - sample_normal * 0.01;
-        }
         let material = hit.material;
-        let roughness = material_roughness_of(material);
         let metallic = material_metallic_of(material);
         let f0 = material_f0(material);
-        let albedo = shaded_albedo(material, sample_pos, sample_normal);
-
-        let n = perturbed_normal(geometric, sample_pos, 0.18);
         let v = -ray_dir;
+
+        // Evaluate the shared seamless 3D triplanar procedural surface + POM on
+        // primary hits (world space for static chunks, body-local space for
+        // dynamic VoxelBody instances) so near-field material detail matches
+        // `shade.wgsl` and `restir_di.wgsl`; secondary bounces use base optics.
+        var albedo = material_albedo_of(material);
+        var roughness = material_roughness_of(material);
+        var n = geometric;
+        if (bounce == 0u) {
+            if (hit.body_index != SCENE_NO_BODY) {
+                let body = dynamic_bodies[hit.body_index];
+                let hit_rel = hit_pos - scene_camera_origin();
+                let local_hit = quat_rotate(body.inv_rotation, hit_rel - body.pos_rel_radius.xyz);
+                let local_n = normalize(quat_rotate(body.inv_rotation, geometric));
+                let local_v = normalize(quat_rotate(body.inv_rotation, v));
+                let proc = evaluate_procedural_surface(material, local_hit, local_n, local_v, hit.distance);
+                albedo = proc.albedo;
+                roughness = proc.roughness;
+                n = normalize(quat_rotate(body.rotation, proc.normal));
+            } else {
+                let proc = evaluate_procedural_surface(material, hit_pos, geometric, v, hit.distance);
+                albedo = proc.albedo;
+                roughness = proc.roughness;
+                n = proc.normal;
+            }
+        }
 
         // Self-emission at every bounce illuminates neighbouring voxels via path transport.
         let emission = albedo * material_emission_of(material);
         radiance += throughput * emission;
+
+        // Shared inward S64 subsurface scattering on primary translucent hits
+        // (matching `sss.wgsl` per Spec 05).
+        if (bounce == 0u && material_subsurface_of(material) > 1e-4) {
+            radiance += throughput * evaluate_sss(hit_pos, geometric, v, material);
+        }
 
         // Next Event Estimation (NEE) toward the solar disc with Veach MIS.
         let spec_prob = specular_lobe_probability(n, v, albedo, metallic, f0);

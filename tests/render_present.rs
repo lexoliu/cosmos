@@ -216,10 +216,14 @@ fn post_processing_bloom_and_eye_adaptation_behave_physically() {
         MaterialGpu {
             albedo_roughness: [0.05, 0.05, 0.05, 0.95],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         MaterialGpu {
             albedo_roughness: [1.0, 0.9, 0.7, 0.4],
             metallic_emission_opacity_ior: [0.0, 15.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
     ];
 

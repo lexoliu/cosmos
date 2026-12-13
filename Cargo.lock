@@ -1195,8 +1195,11 @@ name = "cosmos-industry"
 version = "0.1.0"
 dependencies = [
  "cosmos-core",
+ "cosmos-physics",
  "cosmos-simulate",
  "cosmos-voxel",
+ "glam",
+ "petgraph 0.8.3",
  "proptest",
  "rayon",
  "rustc-hash 2.1.1",

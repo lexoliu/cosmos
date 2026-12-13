@@ -77,36 +77,50 @@ fn transport_palette() -> Vec<MaterialGpu> {
         MaterialGpu {
             albedo_roughness: [0.55, 0.54, 0.52, 0.90],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 2: matte white wall (Cornell box neutral)
         MaterialGpu {
             albedo_roughness: [0.80, 0.80, 0.80, 0.95],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 3: matte red wall
         MaterialGpu {
             albedo_roughness: [0.85, 0.08, 0.06, 0.95],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 4: matte green wall
         MaterialGpu {
             albedo_roughness: [0.08, 0.82, 0.10, 0.95],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 5: bright neutral-white area emitter
         MaterialGpu {
             albedo_roughness: [1.0, 1.0, 1.0, 0.50],
             metallic_emission_opacity_ior: [0.0, 16.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 6: smooth polished metal (conductor)
         MaterialGpu {
             albedo_roughness: [0.90, 0.88, 0.84, 0.06],
             metallic_emission_opacity_ior: [1.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 7: dark matte charcoal (for dark room / exposure tests)
         MaterialGpu {
             albedo_roughness: [0.04, 0.04, 0.04, 0.95],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
     ]
 }

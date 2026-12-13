@@ -110,21 +110,29 @@ fn test_palette() -> Vec<MaterialGpu> {
         MaterialGpu {
             albedo_roughness: [0.95, 0.05, 0.05, 0.9],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 2: bright green matte
         MaterialGpu {
             albedo_roughness: [0.05, 0.95, 0.05, 0.9],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 3: bright blue matte
         MaterialGpu {
             albedo_roughness: [0.05, 0.15, 0.95, 0.9],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 4: high-emission HDR beacon (orange-red radiance far above 1.0)
         MaterialGpu {
             albedo_roughness: [1.0, 0.45, 0.10, 0.4],
             metallic_emission_opacity_ior: [0.0, 14.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
     ]
 }

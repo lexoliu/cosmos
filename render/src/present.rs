@@ -17,6 +17,7 @@ use crate::dynamic_bodies::{
     DynamicBodyError, DynamicBodyFlushStats, DynamicBodyTransform, GpuDynamicBodyManager,
 };
 use crate::impostor::PlanetImpostorGpu;
+use crate::kulla_conty::KullaContyLut;
 use crate::material_gpu::MaterialGpu;
 use crate::platform::UpscalerBackend;
 use crate::probe::{InteractionProbe, ProbeReadback};
@@ -71,7 +72,7 @@ pub(crate) struct Params {
     camera_frac_x: f32,
     camera_frac_y: f32,
     camera_frac_z: f32,
-    _pad4: u32,
+    reflection_bounces: u32,
     camera_yaw: f32,
     camera_pitch: f32,
     camera_fov_degrees: f32,
@@ -121,7 +122,7 @@ impl Params {
             camera_frac_x: camera.offset[0],
             camera_frac_y: camera.offset[1],
             camera_frac_z: camera.offset[2],
-            _pad4: 0,
+            reflection_bounces: QualityTier::HIGH.reflection_bounces,
             camera_yaw: camera.yaw_radians,
             camera_pitch: camera.pitch_radians,
             camera_fov_degrees: camera.fov_degrees,
@@ -342,6 +343,8 @@ struct GraphTextures {
     reflect_history_views: [wgpu::TextureView; 2],
     /// Spatially denoised reflections read by `shade.wgsl`.
     reflect_denoised_view: wgpu::TextureView,
+    /// Full-resolution subsurface scattering radiance (`rgba16float`) read by `shade.wgsl`.
+    sss_view: wgpu::TextureView,
     vol_view: wgpu::TextureView,
     _pos_depth: [wgpu::Texture; 2],
     _normal_material: [wgpu::Texture; 2],
@@ -356,9 +359,10 @@ struct GraphTextures {
     gi: wgpu::Texture,
     _gi_history: [wgpu::Texture; 2],
     gi_denoised: wgpu::Texture,
-    _reflect: wgpu::Texture,
+    reflect: wgpu::Texture,
     _reflect_history: [wgpu::Texture; 2],
-    _reflect_denoised: wgpu::Texture,
+    reflect_denoised: wgpu::Texture,
+    sss: wgpu::Texture,
     _vol: wgpu::Texture,
 }
 
@@ -568,6 +572,7 @@ impl GraphTextures {
             mip0_w,
             mip0_h,
         );
+        let (sss, sss_view) = make("graph sss", wgpu::TextureFormat::Rgba16Float, width, height);
         let (vol, vol_view) = make(
             "graph volumetric",
             wgpu::TextureFormat::Rgba16Float,
@@ -603,6 +608,7 @@ impl GraphTextures {
             reflect_view,
             reflect_history_views: [reflect_hist_a_view, reflect_hist_b_view],
             reflect_denoised_view,
+            sss_view,
             vol_view,
             _pos_depth: [pd_a, pd_b],
             _normal_material: [nm_a, nm_b],
@@ -617,9 +623,10 @@ impl GraphTextures {
             gi,
             _gi_history: [gi_hist_a, gi_hist_b],
             gi_denoised,
-            _reflect: reflect_tex,
+            reflect: reflect_tex,
             _reflect_history: [reflect_hist_a, reflect_hist_b],
-            _reflect_denoised: reflect_denoised,
+            reflect_denoised,
+            sss,
             _vol: vol,
         }
     }
@@ -641,6 +648,8 @@ struct GraphPipelines {
     denoise_layout: wgpu::BindGroupLayout,
     reflect: wgpu::ComputePipeline,
     reflect_layout: wgpu::BindGroupLayout,
+    sss: wgpu::ComputePipeline,
+    sss_layout: wgpu::BindGroupLayout,
     volumetric: wgpu::ComputePipeline,
     volumetric_layout: wgpu::BindGroupLayout,
     atmosphere: wgpu::ComputePipeline,
@@ -670,6 +679,7 @@ impl GraphPipelines {
         let gi_shader = make_shader(device, "gi.wgsl", sources::GI_WGSL);
         let denoise_shader = make_shader(device, "denoise.wgsl", sources::DENOISE_WGSL);
         let reflect_shader = make_shader(device, "reflect.wgsl", sources::REFLECT_WGSL);
+        let sss_shader = make_shader(device, "sss.wgsl", sources::SSS_WGSL);
         let volumetric_shader = make_shader(device, "volumetric.wgsl", sources::VOLUMETRIC_WGSL);
         let atmosphere_shader = make_shader(device, "atmosphere.wgsl", sources::ATMOSPHERE_WGSL);
         let bloom_extract_shader = make_shader(device, "bloom.wgsl", sources::BLOOM_WGSL);
@@ -780,6 +790,7 @@ impl GraphPipelines {
                 texture_entry(5, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(6, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_texture_entry(7, wgpu::TextureFormat::Rgba16Float),
+                texture_entry(8, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
                 storage_buffer_entry(17, true),
@@ -825,9 +836,27 @@ impl GraphPipelines {
                 storage_buffer_entry(16, true),
                 storage_buffer_entry(17, true),
                 storage_buffer_entry(18, true),
+                texture_entry(19, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(20, wgpu::TextureSampleType::Float { filterable: false }),
             ],
         });
         let reflect = make_pipeline(device, "graph reflect", &reflect_layout, &reflect_shader);
+
+        let sss_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("graph sss bgl"),
+            entries: &[
+                uniform_buffer_entry(0),
+                storage_buffer_entry(1, true),
+                texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(3, wgpu::TextureSampleType::Uint),
+                storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
+                storage_buffer_entry(15, true),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
+            ],
+        });
+        let sss = make_pipeline(device, "graph sss", &sss_layout, &sss_shader);
 
         let volumetric_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph volumetric bgl"),
@@ -958,6 +987,8 @@ impl GraphPipelines {
             denoise_layout,
             reflect,
             reflect_layout,
+            sss,
+            sss_layout,
             volumetric,
             volumetric_layout,
             atmosphere,
@@ -1102,6 +1133,7 @@ pub struct ComputePresenter {
     graph_pipelines: GraphPipelines,
     graph_textures: GraphTextures,
     stbn: StbnTexture,
+    kulla_conty: KullaContyLut,
     upscaler: ComputeTAAU,
     gpu_timer: GpuFrameTimer,
 
@@ -1270,6 +1302,7 @@ impl ComputePresenter {
         let graph_pipelines = GraphPipelines::new(device, format_kind);
         let graph_textures = GraphTextures::new(device, width, height);
         let stbn = StbnTexture::new(device);
+        let kulla_conty = KullaContyLut::new(device);
         let upscaler = ComputeTAAU::new(device, width, height);
         let gpu_timer = GpuFrameTimer::new(device);
 
@@ -1430,6 +1463,7 @@ impl ComputePresenter {
             graph_pipelines,
             graph_textures,
             stbn,
+            kulla_conty,
             upscaler,
             gpu_timer,
             upscale_pipeline,
@@ -1517,7 +1551,7 @@ impl ComputePresenter {
             camera_frac_x: self.camera_offset[0],
             camera_frac_y: self.camera_offset[1],
             camera_frac_z: self.camera_offset[2],
-            _pad4: 0,
+            reflection_bounces: self.quality.reflection_bounces.max(1),
             camera_yaw: self.camera_angles[0],
             camera_pitch: self.camera_angles[1],
             camera_fov_degrees: self.camera_fov_degrees,
@@ -1844,6 +1878,19 @@ impl ComputePresenter {
         self.legacy_scene_words
             .as_ref()
             .unwrap_or_else(|| self.scene_arena.buffer())
+    }
+
+    /// Borrow the active Kulla-Conty 32×32 `R16Float` multi-scattering LUT.
+    #[must_use]
+    pub const fn kulla_conty_lut(&self) -> &KullaContyLut {
+        &self.kulla_conty
+    }
+
+    /// Replace the active Kulla-Conty LUT (used by furnace tests to compare
+    /// energy-compensated reflections against an all-ones identity LUT).
+    pub fn set_kulla_conty_lut(&mut self, lut: KullaContyLut) {
+        self.kulla_conty = lut;
+        self.reset_temporal_history();
     }
 
     /// Borrow the persistent GPU scene arena.
@@ -2329,8 +2376,10 @@ impl ComputePresenter {
         encoder: &mut wgpu::CommandEncoder,
         preset: u32,
     ) {
-        // Upload the 128x128x64 STBN 3D texture once on first frame.
+        // Upload the 128x128x64 STBN 3D texture and 32x32 R16Float Kulla-Conty
+        // multi-scattering LUT once on first frame.
         self.stbn.encode_upload_if_pending(encoder);
+        self.kulla_conty.encode_upload_if_pending(encoder);
 
         self.preset = preset;
         let taau_active = self.should_use_taau(preset);
@@ -2923,6 +2972,14 @@ impl ComputePresenter {
                     binding: 18,
                     resource: dyn_s64_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: wgpu::BindingResource::TextureView(self.kulla_conty.e_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 20,
+                    resource: wgpu::BindingResource::TextureView(self.kulla_conty.e_avg_view()),
+                },
             ],
         });
 
@@ -2940,6 +2997,49 @@ impl ComputePresenter {
             prev_refl_hist,
             &self.denoise_strides[0],
         );
+
+        let sss_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graph sss bg"),
+            layout: &self.graph_pipelines.sss_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.overlay_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: scene_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.sss_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: self.material_palette.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: dyn_bodies_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: dyn_bvh_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: dyn_s64_buf.as_entire_binding(),
+                },
+            ],
+        });
 
         let shade_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph shade bg"),
@@ -2980,6 +3080,10 @@ impl ComputePresenter {
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_a_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.sss_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 15,
@@ -3334,6 +3438,13 @@ impl ComputePresenter {
         );
         dispatch_step(
             encoder,
+            "sss",
+            &self.graph_pipelines.sss,
+            &sss_bg,
+            extents.full,
+        );
+        dispatch_step(
+            encoder,
             "shade",
             &self.graph_pipelines.shade,
             &shade_bg,
@@ -3653,8 +3764,8 @@ impl ComputePresenter {
         queue: &wgpu::Queue,
         width: u32,
         height: u32,
-        pick: impl Fn(&GraphTextures) -> &wgpu::Texture,
         label: &str,
+        select_tex: impl FnOnce(&GraphTextures) -> &wgpu::Texture,
     ) -> (u32, u32, Vec<[f32; 4]>) {
         let bpr = align_to(width * 8, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let size = u64::from(bpr) * u64::from(height);
@@ -3667,10 +3778,10 @@ impl ComputePresenter {
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
         self.encode_compute_only(device, queue, &mut encoder, IN_GAME_PRESET);
-        let tex = pick(&self.graph_textures);
+        let texture = select_tex(&self.graph_textures);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: tex,
+                texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -3709,6 +3820,70 @@ impl ComputePresenter {
         (width, height, rgba)
     }
 
+    /// Execute an in-game frame and read back the half-resolution raw GGX
+    /// reflection output (`Rgba16Float`) before temporal-spatial denoising.
+    pub fn render_and_readback_reflect_raw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> (u32, u32, Vec<[f32; 4]>) {
+        let half_w = (self.render_width / 2).max(1);
+        let half_h = (self.render_height / 2).max(1);
+        self.render_and_readback_rgba16f_texture(
+            device,
+            queue,
+            half_w,
+            half_h,
+            "reflect raw readback",
+            |t| &t.reflect,
+        )
+    }
+
+    /// Execute an in-game frame and read back the half-resolution denoised GGX
+    /// reflection texture (`Rgba16Float`).
+    pub fn render_and_readback_reflect_denoised(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> (u32, u32, Vec<[f32; 4]>) {
+        let half_w = (self.render_width / 2).max(1);
+        let half_h = (self.render_height / 2).max(1);
+        self.render_and_readback_rgba16f_texture(
+            device,
+            queue,
+            half_w,
+            half_h,
+            "reflect denoised readback",
+            |t| &t.reflect_denoised,
+        )
+    }
+
+    /// Execute an in-game frame and read back the full-resolution subsurface
+    /// scattering radiance texture (`Rgba16Float`) from `sss.wgsl`.
+    pub fn render_and_readback_sss(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> (u32, u32, Vec<[f32; 4]>) {
+        let w = self.render_width;
+        let h = self.render_height;
+        self.render_and_readback_rgba16f_texture(device, queue, w, h, "sss readback", |t| &t.sss)
+    }
+
+    /// Execute an in-game frame and read back the pre-atmosphere linear HDR
+    /// shaded radiance texture (`Rgba16Float`) emitted by `shade.wgsl`.
+    pub fn render_and_readback_hdr_shaded(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> (u32, u32, Vec<[f32; 4]>) {
+        let w = self.render_width;
+        let h = self.render_height;
+        self.render_and_readback_rgba16f_texture(device, queue, w, h, "hdr shaded readback", |t| {
+            &t.hdr_a
+        })
+    }
+
     /// Execute an in-game frame and read back the pre-post-process linear HDR
     /// radiance buffer (`hdr_a`, output of `shade.wgsl` before atmosphere/bloom/
     /// exposure/tonemapping) for physical transport verification against the
@@ -3720,14 +3895,9 @@ impl ComputePresenter {
     ) -> (u32, u32, Vec<[f32; 4]>) {
         let w = self.render_width;
         let h = self.render_height;
-        self.render_and_readback_rgba16f_texture(
-            device,
-            queue,
-            w,
-            h,
-            |t| &t.hdr_a,
-            "hdr_lit readback",
-        )
+        self.render_and_readback_rgba16f_texture(device, queue, w, h, "hdr_lit readback", |t| {
+            &t.hdr_a
+        })
     }
 
     /// Execute an in-game frame and read back the full-resolution `ReSTIR` DI
@@ -3739,14 +3909,9 @@ impl ComputePresenter {
     ) -> (u32, u32, Vec<[f32; 4]>) {
         let w = self.render_width;
         let h = self.render_height;
-        self.render_and_readback_rgba16f_texture(
-            device,
-            queue,
-            w,
-            h,
-            |t| &t.di_out,
-            "restir_di readback",
-        )
+        self.render_and_readback_rgba16f_texture(device, queue, w, h, "restir_di readback", |t| {
+            &t.di_out
+        })
     }
 
     /// Execute the compute pipeline and decode the 8-bit surface buffer into

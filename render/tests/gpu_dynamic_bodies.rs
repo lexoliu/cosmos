@@ -87,31 +87,43 @@ fn test_palette() -> Vec<MaterialGpu> {
         MaterialGpu {
             albedo_roughness: [0.95, 0.05, 0.05, 0.9],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 2: bright green matte
         MaterialGpu {
             albedo_roughness: [0.05, 0.95, 0.05, 0.9],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 3: bright blue matte
         MaterialGpu {
             albedo_roughness: [0.05, 0.15, 0.95, 0.9],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 4: bright white matte (ideal for shadow contrast)
         MaterialGpu {
             albedo_roughness: [0.92, 0.92, 0.92, 0.92],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 5: bright emissive red beacon (high radiance for reflection tests)
         MaterialGpu {
             albedo_roughness: [1.0, 0.08, 0.05, 0.4],
             metallic_emission_opacity_ior: [0.0, 10.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 6: smooth metallic mirror
         MaterialGpu {
             albedo_roughness: [0.95, 0.95, 0.95, 0.04],
             metallic_emission_opacity_ior: [1.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
     ]
 }

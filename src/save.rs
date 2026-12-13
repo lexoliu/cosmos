@@ -866,10 +866,7 @@ mod tests {
         };
         let _ = session.world_mut().set_voxel_lazy(
             support_pos,
-            cosmos_core::voxel::Voxel {
-                material: active_planet.surface_material,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
         );
         let _ = session
             .world_mut()
@@ -979,11 +976,7 @@ mod tests {
         };
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let source =
             "def tick():\n    builder.place(1, 0, 0, 4)\n    display.print('save-restore-ok')\n";
@@ -1113,11 +1106,7 @@ mod tests {
         };
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let source = "def tick():\n    disk.write(9, b'ore')\n";
         session.restore_script_records(&[cosmos_storage::ScriptRecord {
@@ -1224,11 +1213,7 @@ mod tests {
         };
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let editor_buffer = r#"(module
             (import "cosmos:processor/builder" "place" (func $builder_place (param i32 i32 i32 i32)))
@@ -1378,19 +1363,11 @@ mod tests {
         };
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let _ = session.world_mut().set_voxel_lazy(
             machine_pos,
-            cosmos_core::voxel::Voxel {
-                material: furnace_material,
-                temperature: 950,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(furnace_material).with_temperature_kelvin(950.0),
         );
         session.restore_machine_records(&[cosmos_storage::MachineRecord {
             pos: machine_pos,
@@ -1398,7 +1375,9 @@ mod tests {
             recipe: Some(0),
             progress: 77,
             input_buffer: vec![cosmos_core::item::ItemStack {
-                item: items.item_for_material(8).expect("iron ore item"),
+                item: items
+                    .item_for_material(materials.id_of("iron_ore").expect("iron_ore material"))
+                    .expect("iron ore item"),
                 count: 1,
                 durability: None,
             }],

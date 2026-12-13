@@ -90,7 +90,7 @@ fn expand_materials(source: &str) -> Result<proc_macro2::TokenStream, String> {
             }
         });
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn registry_len_materials(registry: &MaterialRegistry) -> usize {
@@ -105,6 +105,7 @@ fn registry_len_materials(registry: &MaterialRegistry) -> usize {
 }
 
 fn expand_material_def(def: &MaterialDef) -> Result<proc_macro2::TokenStream, String> {
+    let display_name_key = syn::LitStr::new(def.display_name_key.as_ref(), Span::call_site());
     let phase = expand_phase(def.phase_at_293k);
     let ignition_point = option_f32(def.ignition_point);
     let signal = expand_signal(def.signal)?;
@@ -112,11 +113,13 @@ fn expand_material_def(def: &MaterialDef) -> Result<proc_macro2::TokenStream, St
     let density = def.density;
     let melting_point = def.melting_point;
     let boiling_point = def.boiling_point;
+    let molar_mass = def.molar_mass;
     let thermal_conductivity = def.thermal_conductivity;
     let specific_heat = def.specific_heat;
     let latent_heat_fusion = def.latent_heat_fusion;
     let latent_heat_vaporization = def.latent_heat_vaporization;
     let viscosity = def.viscosity;
+    let emissivity = def.emissivity;
     let hardness = def.hardness;
     let tensile_strength = def.tensile_strength;
     let compressive_strength = def.compressive_strength;
@@ -128,16 +131,19 @@ fn expand_material_def(def: &MaterialDef) -> Result<proc_macro2::TokenStream, St
     let is_farmland = def.is_farmland;
     Ok(quote! {
         cosmos_core::material::MaterialDef {
+            display_name_key: cosmos_core::text::static_str(#display_name_key),
             density: #density,
             phase_at_293k: #phase,
             melting_point: #melting_point,
             boiling_point: #boiling_point,
             ignition_point: #ignition_point,
+            molar_mass: #molar_mass,
             thermal_conductivity: #thermal_conductivity,
             specific_heat: #specific_heat,
             latent_heat_fusion: #latent_heat_fusion,
             latent_heat_vaporization: #latent_heat_vaporization,
             viscosity: #viscosity,
+            emissivity: #emissivity,
             hardness: #hardness,
             tensile_strength: #tensile_strength,
             compressive_strength: #compressive_strength,
@@ -172,7 +178,7 @@ fn expand_items(source: &str) -> Result<proc_macro2::TokenStream, String> {
         });
         index += 1;
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_machines(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -195,7 +201,7 @@ fn expand_machines(source: &str) -> Result<proc_macro2::TokenStream, String> {
             }
         });
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_recipes(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -221,7 +227,7 @@ fn expand_recipes(source: &str) -> Result<proc_macro2::TokenStream, String> {
             }
         });
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_crops(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -264,7 +270,7 @@ fn expand_crops(source: &str) -> Result<proc_macro2::TokenStream, String> {
             }
         });
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_achievements(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -291,7 +297,7 @@ fn expand_achievements(source: &str) -> Result<proc_macro2::TokenStream, String>
             }
         });
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_biomes(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -300,7 +306,7 @@ fn expand_biomes(source: &str) -> Result<proc_macro2::TokenStream, String> {
     for (_, biome) in registry.iter() {
         entries.push(expand_static_biome(biome)?);
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_planets(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -310,7 +316,7 @@ fn expand_planets(source: &str) -> Result<proc_macro2::TokenStream, String> {
     for planet in registry.iter() {
         entries.push(expand_static_planet(planet)?);
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_vegetation(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -320,7 +326,7 @@ fn expand_vegetation(source: &str) -> Result<proc_macro2::TokenStream, String> {
     for species in registry.iter() {
         entries.push(expand_static_species(species)?);
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_pois(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -329,7 +335,7 @@ fn expand_pois(source: &str) -> Result<proc_macro2::TokenStream, String> {
     for poi in registry.iter() {
         entries.push(expand_static_poi(poi)?);
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_creatures(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -338,7 +344,7 @@ fn expand_creatures(source: &str) -> Result<proc_macro2::TokenStream, String> {
     for creature in registry.iter() {
         entries.push(expand_static_creature(creature)?);
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_behavior_trees(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -348,7 +354,7 @@ fn expand_behavior_trees(source: &str) -> Result<proc_macro2::TokenStream, Strin
     for tree in registry.iter() {
         entries.push(expand_static_behavior_tree(tree)?);
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_static_biome(biome: &BiomeDef) -> Result<proc_macro2::TokenStream, String> {
@@ -1104,6 +1110,7 @@ fn expand_phase(phase: Phase) -> proc_macro2::TokenStream {
         Phase::Solid => quote!(cosmos_core::material::Phase::Solid),
         Phase::Liquid => quote!(cosmos_core::material::Phase::Liquid),
         Phase::Gas => quote!(cosmos_core::material::Phase::Gas),
+        Phase::Plasma => quote!(cosmos_core::material::Phase::Plasma),
     }
 }
 

@@ -79,6 +79,7 @@ criterion = "0.8"
 proptest = "1"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
+rand_pcg = { version = "0.10", default-features = false }
 data-encoding = "2"
 [dependencies]
 cosmos-core = { path = "core" }

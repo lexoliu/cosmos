@@ -126,29 +126,46 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let normal_material = textureLoad(normal_material_in, coord, 0);
     let geometric = safe_decode_normal(normal_material.xyz);
-    let material = normal_material.w;
+    let material = unpack_gbuffer_material(normal_material.w);
+    let body_slot = unpack_gbuffer_body_slot(normal_material.w);
+    let is_dynamic = body_slot != 0u;
 
-    // Reconstruct exact sub-voxel world hit point and view direction so 3D
-    // triplanar procedural textures, POM, and normal perturbation vary smoothly
-    // across every pixel of every voxel face.
     let ray_dir = view_ray(jittered_screen_uv(gid.xy));
     let v = -ray_dir;
-    let surface_world = camera_origin() + ray_dir * pos_depth.w;
-    // `pos_depth.xyz` holds `(hit.voxel + 0.5) - camera_origin()`, so `floor`
-    // recovers the exact integer hit voxel coordinate for corner AO.
-    let voxel_pos = vec3<i32>(floor(camera_origin() + pos_depth.xyz));
+    let surface_world = camera_origin() + pos_depth.xyz;
+    let voxel_pos = vec3<i32>(floor(surface_world - geometric * 0.01));
 
     let metallic = material_metallic_of(material);
-    let proc = evaluate_procedural_surface(
-        material,
-        surface_world,
-        geometric,
-        v,
-        pos_depth.w,
-    );
-    let albedo = proc.albedo;
-    let roughness = proc.roughness;
-    let n = proc.normal;
+    var albedo: vec3<f32>;
+    var roughness: f32;
+    var n: vec3<f32>;
+    if (is_dynamic) {
+        let body = dynamic_bodies[body_slot - 1u];
+        let local_hit = quat_rotate(body.inv_rotation, pos_depth.xyz - body.pos_rel_radius.xyz);
+        let local_n = normalize(quat_rotate(body.inv_rotation, geometric));
+        let local_v = normalize(quat_rotate(body.inv_rotation, v));
+        let proc = evaluate_procedural_surface(
+            material,
+            local_hit,
+            local_n,
+            local_v,
+            pos_depth.w,
+        );
+        albedo = proc.albedo;
+        roughness = proc.roughness;
+        n = normalize(quat_rotate(body.rotation, proc.normal));
+    } else {
+        let proc = evaluate_procedural_surface(
+            material,
+            surface_world,
+            geometric,
+            v,
+            pos_depth.w,
+        );
+        albedo = proc.albedo;
+        roughness = proc.roughness;
+        n = proc.normal;
+    }
     // Metals have no diffuse lobe.
     let diffuse_albedo = albedo * (1.0 - metallic);
     let n_dot_v = max(dot(n, v), 1e-4);
@@ -157,9 +174,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // active emissive voxels, with Cook-Torrance GGX BRDF and S64 visibility).
     let direct = textureLoad(di_in, coord, 0).rgb;
 
-    // Voxel corner AO applies to near-field L2 indirect illumination only;
-    // distant L1/L0 macro-voxels shade cleanly without sub-voxel neighbour probes.
-    let ao = select(1.0, voxel_ao(voxel_pos, geometric), pos_depth.w <= 256.0);
+    // Voxel corner AO applies to near-field static L2 indirect illumination only;
+    // dynamic bodies and distant L1/L0 macro-voxels shade cleanly without static
+    // neighbour probes.
+    let ao = select(1.0, voxel_ao(voxel_pos, geometric), !is_dynamic && pos_depth.w <= 256.0);
 
     // Half-resolution ReSTIR GI (denoised) — zero fake unoccluded sky ambient so
     // sealed underground caves with zero emitters remain genuinely dark.

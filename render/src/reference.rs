@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use bytemuck::{Pod, Zeroable, cast_slice};
 use wgpu::util::DeviceExt as _;
 
+use crate::dynamic_bodies::{DynamicBodyGpu, DynamicBvhNodeGpu};
 use crate::impostor::PlanetImpostorGpu;
 use crate::material_gpu::MaterialGpu;
 use crate::present::{ComputePresenter, DEFAULT_CAMERA_FOV_DEGREES, Params, PresentedRgbFrame};
@@ -609,6 +610,12 @@ pub struct ReferenceSceneBuffers<'a> {
     pub material_palette: &'a wgpu::Buffer,
     /// Optional distant [`PlanetImpostorGpu`] storage buffer (`@binding(4)`).
     pub planet_impostors: Option<&'a wgpu::Buffer>,
+    /// Optional dynamic `VoxelBody` descriptor buffer (`@binding(11)`).
+    pub dynamic_bodies: Option<&'a wgpu::Buffer>,
+    /// Optional dynamic `VoxelBody` flat BVH buffer (`@binding(12)`).
+    pub dynamic_bvh_nodes: Option<&'a wgpu::Buffer>,
+    /// Optional dynamic `VoxelBody` S64 payload buffer (`@binding(13)`).
+    pub dynamic_s64_words: Option<&'a wgpu::Buffer>,
 }
 
 /// Borrowed CPU-side scene slices uploaded and traced by
@@ -632,6 +639,9 @@ pub struct ReferenceRenderer {
     params_buffer: wgpu::Buffer,
     ref_params_buffer: wgpu::Buffer,
     empty_impostors: wgpu::Buffer,
+    empty_dynamic_bodies: wgpu::Buffer,
+    empty_dynamic_bvh: wgpu::Buffer,
+    empty_dynamic_s64: wgpu::Buffer,
 }
 
 fn readback_accum_buffer(
@@ -690,6 +700,9 @@ impl ReferenceRenderer {
                 storage_entry(3, false),
                 storage_entry(4, true),
                 storage_entry(15, true),
+                storage_entry(16, true),
+                storage_entry(17, true),
+                storage_entry(18, true),
             ],
         });
 
@@ -730,6 +743,21 @@ impl ReferenceRenderer {
             contents: bytemuck::bytes_of(&PlanetImpostorGpu::empty()),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let empty_dynamic_bodies = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("reference empty dynamic bodies"),
+            contents: bytemuck::bytes_of(&DynamicBodyGpu::empty()),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let empty_dynamic_bvh = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("reference empty dynamic bvh"),
+            contents: bytemuck::bytes_of(&DynamicBvhNodeGpu::empty()),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let empty_dynamic_s64 = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("reference empty dynamic s64"),
+            contents: cast_slice(&[0u32; 4]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
 
         Self {
             pipeline,
@@ -737,6 +765,9 @@ impl ReferenceRenderer {
             params_buffer,
             ref_params_buffer,
             empty_impostors,
+            empty_dynamic_bodies,
+            empty_dynamic_bvh,
+            empty_dynamic_s64,
         }
     }
 
@@ -747,6 +778,10 @@ impl ReferenceRenderer {
     ///
     /// Panics if `config.width == 0`, `config.height == 0`, or GPU readback fails.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "explicit bind-group entries for scene, dynamic bodies, impostors, and progressive dispatch loop"
+    )]
     pub fn render_buffers(
         &self,
         device: &wgpu::Device,
@@ -782,6 +817,9 @@ impl ReferenceRenderer {
         });
 
         let impostors_buf = buffers.planet_impostors.unwrap_or(&self.empty_impostors);
+        let dyn_bodies_buf = buffers.dynamic_bodies.unwrap_or(&self.empty_dynamic_bodies);
+        let dyn_bvh_buf = buffers.dynamic_bvh_nodes.unwrap_or(&self.empty_dynamic_bvh);
+        let dyn_s64_buf = buffers.dynamic_s64_words.unwrap_or(&self.empty_dynamic_s64);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("reference pathtrace bg"),
             layout: &self.bind_group_layout,
@@ -809,6 +847,18 @@ impl ReferenceRenderer {
                 wgpu::BindGroupEntry {
                     binding: 15,
                     resource: buffers.material_palette.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: dyn_bodies_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: dyn_bvh_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: dyn_s64_buf.as_entire_binding(),
                 },
             ],
         });
@@ -872,6 +922,9 @@ impl ReferenceRenderer {
                 scene_buffer: presenter.scene_storage_buffer(),
                 material_palette: presenter.material_palette_buffer(),
                 planet_impostors: Some(presenter.planet_impostors_buffer()),
+                dynamic_bodies: Some(presenter.dynamic_bodies().bodies_buffer()),
+                dynamic_bvh_nodes: Some(presenter.dynamic_bodies().bvh_buffer()),
+                dynamic_s64_words: Some(presenter.dynamic_bodies().s64_buffer()),
             },
         )
     }
@@ -930,6 +983,9 @@ impl ReferenceRenderer {
                 scene_buffer: &scene_buf,
                 material_palette: &palette_buf,
                 planet_impostors: impostors_buf.as_ref(),
+                dynamic_bodies: None,
+                dynamic_bvh_nodes: None,
+                dynamic_s64_words: None,
             },
         )
     }

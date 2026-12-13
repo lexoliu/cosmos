@@ -4,13 +4,17 @@
 use std::borrow::Cow;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
-use cosmos_core::coord::ChunkCoord;
+use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord};
+use cosmos_core::voxel::MaterialId;
 use wgpu::util::DeviceExt as _;
 
 use crate::arena::{ArenaError, ArenaFlushStats, GpuSceneArena};
 use crate::drs::{
     BodyMotionRegion, DrsFrameControl, FrameTimestampSpan, GpuFrameTimer, halton_jitter,
     sharpen_for_scale,
+};
+use crate::dynamic_bodies::{
+    DynamicBodyError, DynamicBodyFlushStats, DynamicBodyTransform, GpuDynamicBodyManager,
 };
 use crate::impostor::PlanetImpostorGpu;
 use crate::kulla_conty::KullaContyLut;
@@ -705,6 +709,9 @@ impl GraphPipelines {
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba32Uint),
                 storage_buffer_entry(5, false),
                 storage_buffer_entry(6, true),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
             ],
         });
         let raymarch = make_pipeline(device, "graph raymarch", &raymarch_layout, &raymarch_shader);
@@ -718,6 +725,9 @@ impl GraphPipelines {
                 storage_texture_entry(3, wgpu::TextureFormat::R32Float),
                 texture_entry(4, wgpu::TextureSampleType::Uint),
                 texture_3d_entry(14),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
             ],
         });
         let shadow = make_pipeline(device, "graph shadow", &shadow_layout, &shadow_shader);
@@ -740,6 +750,9 @@ impl GraphPipelines {
                 storage_buffer_entry(13, true),
                 texture_3d_entry(14),
                 storage_buffer_entry(15, true),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
             ],
         });
         let restir_di = make_pipeline(
@@ -779,6 +792,9 @@ impl GraphPipelines {
                 storage_texture_entry(7, wgpu::TextureFormat::Rgba16Float),
                 texture_entry(8, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_buffer_entry(15, true),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
             ],
         });
         let shade = make_pipeline(device, "graph shade", &shade_layout, &shade_shader);
@@ -800,6 +816,9 @@ impl GraphPipelines {
                 storage_buffer_entry(13, true),
                 texture_3d_entry(14),
                 storage_buffer_entry(15, true),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
             ],
         });
         let gi = make_pipeline(device, "graph gi", &gi_layout, &gi_shader);
@@ -814,6 +833,9 @@ impl GraphPipelines {
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
                 texture_3d_entry(14),
                 storage_buffer_entry(15, true),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
                 texture_entry(19, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(20, wgpu::TextureSampleType::Float { filterable: false }),
             ],
@@ -829,6 +851,9 @@ impl GraphPipelines {
                 texture_entry(3, wgpu::TextureSampleType::Uint),
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
                 storage_buffer_entry(15, true),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
             ],
         });
         let sss = make_pipeline(device, "graph sss", &sss_layout, &sss_shader);
@@ -841,6 +866,9 @@ impl GraphPipelines {
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_texture_entry(3, wgpu::TextureFormat::Rgba16Float),
                 texture_3d_entry(14),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
             ],
         });
         let volumetric = make_pipeline(
@@ -1116,6 +1144,7 @@ pub struct ComputePresenter {
     scene_arena: GpuSceneArena,
     scene_arena_mutated_externally: bool,
     legacy_scene_words: Option<wgpu::Buffer>,
+    dynamic_bodies: GpuDynamicBodyManager,
     cached_legacy_scene_words: Option<Vec<u32>>,
     light_table: GpuLightTable,
     cached_palette: Vec<MaterialGpu>,
@@ -1370,6 +1399,7 @@ impl ComputePresenter {
 
         let scene_arena = GpuSceneArena::new(device);
         let legacy_scene_words = None;
+        let dynamic_bodies = GpuDynamicBodyManager::new(device);
         let light_table = GpuLightTable::new(device, 128);
         let cached_palette = vec![MaterialGpu::empty()];
         let planet_impostors = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1442,6 +1472,7 @@ impl ComputePresenter {
             scene_arena,
             scene_arena_mutated_externally: false,
             legacy_scene_words,
+            dynamic_bodies,
             cached_legacy_scene_words: None,
             light_table,
             cached_palette,
@@ -1916,12 +1947,140 @@ impl ComputePresenter {
         self.scene_arena.flush(device, queue)
     }
 
+    /// Borrow the GPU dynamic `VoxelBody` manager.
+    #[must_use]
+    pub const fn dynamic_bodies(&self) -> &GpuDynamicBodyManager {
+        &self.dynamic_bodies
+    }
+
+    /// Mutably borrow the GPU dynamic `VoxelBody` manager.
+    pub const fn dynamic_bodies_mut(&mut self) -> &mut GpuDynamicBodyManager {
+        &mut self.dynamic_bodies
+    }
+
+    /// Insert or replace a dynamic `VoxelBody`'s chunks in the dedicated
+    /// dynamic S64 arena (never mutating the static world `SceneArena`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dynamic S64 arena budget or body capacity is exceeded.
+    pub fn upsert_dynamic_body_chunks<'a>(
+        &mut self,
+        id: u64,
+        transform: DynamicBodyTransform,
+        flags: u32,
+        chunks: impl IntoIterator<Item = (ChunkCoord, &'a [MaterialId; CHUNK_VOLUME])>,
+    ) -> Result<(), DynamicBodyError> {
+        self.dynamic_bodies
+            .scene_mut()
+            .upsert_body_chunks(id, transform, flags, chunks)
+    }
+
+    /// Insert or replace a dynamic `VoxelBody` using pre-built [`S64`] chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dynamic S64 arena budget or body capacity is exceeded.
+    pub fn upsert_dynamic_body_s64(
+        &mut self,
+        id: u64,
+        transform: DynamicBodyTransform,
+        flags: u32,
+        chunks: impl IntoIterator<Item = (ChunkCoord, S64)>,
+    ) -> Result<(), DynamicBodyError> {
+        self.dynamic_bodies
+            .scene_mut()
+            .upsert_body_s64(id, transform, flags, chunks)
+    }
+
+    /// Incrementally update a single chunk of an existing dynamic `VoxelBody`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `id` is unknown or the dynamic S64 arena budget is exceeded.
+    pub fn upsert_dynamic_body_chunk_materials(
+        &mut self,
+        id: u64,
+        coord: ChunkCoord,
+        materials: &[MaterialId; CHUNK_VOLUME],
+    ) -> Result<(), DynamicBodyError> {
+        self.dynamic_bodies
+            .scene_mut()
+            .upsert_body_chunk_materials(id, coord, materials)
+    }
+
+    /// Update ONLY the rigid transform of dynamic body `id` (descriptor-only;
+    /// zero S64 rebuild and zero voxel payload upload).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DynamicBodyError::UnknownBody`] if `id` is not registered.
+    pub fn set_dynamic_body_transform(
+        &mut self,
+        id: u64,
+        transform: DynamicBodyTransform,
+    ) -> Result<(), DynamicBodyError> {
+        self.dynamic_bodies
+            .scene_mut()
+            .set_body_transform(id, transform)
+    }
+
+    /// Update current and explicit previous-frame transforms of dynamic body `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DynamicBodyError::UnknownBody`] if `id` is not registered.
+    pub fn set_dynamic_body_transforms(
+        &mut self,
+        id: u64,
+        current: DynamicBodyTransform,
+        previous: DynamicBodyTransform,
+    ) -> Result<(), DynamicBodyError> {
+        self.dynamic_bodies
+            .scene_mut()
+            .set_body_transforms(id, current, previous)
+    }
+
+    /// Update active / shadow flags of dynamic body `id` without touching S64.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DynamicBodyError::UnknownBody`] if `id` is not registered.
+    pub fn set_dynamic_body_flags(&mut self, id: u64, flags: u32) -> Result<(), DynamicBodyError> {
+        self.dynamic_bodies.scene_mut().set_body_flags(id, flags)
+    }
+
+    /// Remove dynamic body `id` from the dynamic scene and recycle its S64 blocks.
+    pub fn remove_dynamic_body(&mut self, id: u64) -> bool {
+        self.dynamic_bodies.scene_mut().remove_body(id)
+    }
+
+    fn camera_origin_i64(&self) -> [i64; 3] {
+        [
+            i64::from(self.camera_origin[0]),
+            i64::from(self.camera_origin[1]),
+            i64::from(self.camera_origin[2]),
+        ]
+    }
+
+    /// Flush dirty dynamic S64 ranges and camera-relative body descriptors + BVH
+    /// to GPU storage buffers.
+    pub fn flush_dynamic_bodies(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> DynamicBodyFlushStats {
+        let cam_origin = self.camera_origin_i64();
+        let cam_offset = self.camera_offset;
+        self.dynamic_bodies
+            .flush(device, queue, cam_origin, cam_offset)
+    }
+
     /// Number of active emissive voxel lights currently indexed for `ReSTIR` DI/GI.
     #[must_use]
     pub const fn emissive_light_count(&self) -> usize {
         self.light_table.emissive_count()
     }
-
     /// Upload analytic spherical planet impostors rendered beyond 4 km.
     pub fn upload_planet_impostors(
         &mut self,
@@ -2237,6 +2396,16 @@ impl ComputePresenter {
             ts_span.and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.begin_index)));
 
         if is_scene_preset(preset) {
+            let cam_origin = self.camera_origin_i64();
+            let cam_offset = self.camera_offset;
+            if self
+                .dynamic_bodies
+                .has_pending_updates(cam_origin, cam_offset)
+            {
+                let _ = self
+                    .dynamic_bodies
+                    .flush(device, queue, cam_origin, cam_offset);
+            }
             // Copy query_set pointer cleanly via split borrow avoidance:
             // `begin_ts` borrows `self.gpu_timer`, so invoke graph with a
             // separate helper that does not borrow `self.gpu_timer`.
@@ -2340,6 +2509,9 @@ impl ComputePresenter {
         let prev_refl_hist = &self.graph_textures.reflect_history_views[prev_hist];
 
         let scene_buffer = self.active_scene_buffer();
+        let dyn_bodies_buf = self.dynamic_bodies.bodies_buffer();
+        let dyn_bvh_buf = self.dynamic_bodies.bvh_buffer();
+        let dyn_s64_buf = self.dynamic_bodies.s64_buffer();
         let raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph raymarch bg"),
             layout: &self.graph_pipelines.raymarch_layout,
@@ -2371,6 +2543,18 @@ impl ComputePresenter {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: self.body_motions.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: dyn_bodies_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: dyn_bvh_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: dyn_s64_buf.as_entire_binding(),
                 },
             ],
         });
@@ -2442,6 +2626,18 @@ impl ComputePresenter {
                 wgpu::BindGroupEntry {
                     binding: 14,
                     resource: wgpu::BindingResource::TextureView(self.stbn.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: dyn_bodies_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: dyn_bvh_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: dyn_s64_buf.as_entire_binding(),
                 },
             ],
         });
@@ -2518,6 +2714,18 @@ impl ComputePresenter {
                     wgpu::BindGroupEntry {
                         binding: 15,
                         resource: self.material_palette.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: dyn_bodies_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 17,
+                        resource: dyn_bvh_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 18,
+                        resource: dyn_s64_buf.as_entire_binding(),
                     },
                 ],
             })
@@ -2601,6 +2809,18 @@ impl ComputePresenter {
                     wgpu::BindGroupEntry {
                         binding: 15,
                         resource: self.material_palette.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: dyn_bodies_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 17,
+                        resource: dyn_bvh_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 18,
+                        resource: dyn_s64_buf.as_entire_binding(),
                     },
                 ],
             })
@@ -2741,6 +2961,18 @@ impl ComputePresenter {
                     resource: self.material_palette.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: dyn_bodies_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: dyn_bvh_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: dyn_s64_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
                     binding: 19,
                     resource: wgpu::BindingResource::TextureView(self.kulla_conty.e_view()),
                 },
@@ -2794,6 +3026,18 @@ impl ComputePresenter {
                     binding: 15,
                     resource: self.material_palette.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: dyn_bodies_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: dyn_bvh_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: dyn_s64_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -2844,6 +3088,18 @@ impl ComputePresenter {
                 wgpu::BindGroupEntry {
                     binding: 15,
                     resource: self.material_palette.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: dyn_bodies_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: dyn_bvh_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: dyn_s64_buf.as_entire_binding(),
                 },
             ],
         });
@@ -2897,6 +3153,18 @@ impl ComputePresenter {
                 wgpu::BindGroupEntry {
                     binding: 14,
                     resource: wgpu::BindingResource::TextureView(self.stbn.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: dyn_bodies_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: dyn_bvh_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: dyn_s64_buf.as_entire_binding(),
                 },
             ],
         });

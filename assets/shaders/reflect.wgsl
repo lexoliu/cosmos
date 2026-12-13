@@ -134,7 +134,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let normal_material = textureLoad(normal_material_in, read, 0);
-    let surface_material = normal_material.w;
+    let surface_material = unpack_gbuffer_material(normal_material.w);
+    let body_slot = unpack_gbuffer_body_slot(normal_material.w);
     let roughness = material_roughness_of(surface_material);
     let metallic = material_metallic_of(surface_material);
 
@@ -147,19 +148,38 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let geom_n = normalize(decode_normal(normal_material.xyz));
     let ray_dir = view_ray(jittered_screen_uv(vec2<u32>(u32(read.x), u32(read.y))));
     let v = -ray_dir;
-    let surface_world = camera_origin() + ray_dir * pos_depth.w;
+    let surface_world = camera_origin() + pos_depth.xyz;
 
     // Match shading pass procedural normal perturbation so reflections stay
-    // aligned with micro-surface geometry.
-    let proc = evaluate_procedural_surface(
-        surface_material,
-        surface_world,
-        geom_n,
-        v,
-        pos_depth.w,
-    );
-    let n = select(geom_n, proc.normal, dot(proc.normal, v) > 0.05);
-    let eff_roughness = proc.roughness;
+    // aligned with micro-surface geometry (body-local for dynamic VoxelBodies).
+    var proc_n = geom_n;
+    var eff_roughness = roughness;
+    if (body_slot != 0u) {
+        let body = dynamic_bodies[body_slot - 1u];
+        let local_hit = quat_rotate(body.inv_rotation, pos_depth.xyz - body.pos_rel_radius.xyz);
+        let local_n = normalize(quat_rotate(body.inv_rotation, geom_n));
+        let local_v = normalize(quat_rotate(body.inv_rotation, v));
+        let proc = evaluate_procedural_surface(
+            surface_material,
+            local_hit,
+            local_n,
+            local_v,
+            pos_depth.w,
+        );
+        proc_n = normalize(quat_rotate(body.rotation, proc.normal));
+        eff_roughness = proc.roughness;
+    } else {
+        let proc = evaluate_procedural_surface(
+            surface_material,
+            surface_world,
+            geom_n,
+            v,
+            pos_depth.w,
+        );
+        proc_n = proc.normal;
+        eff_roughness = proc.roughness;
+    }
+    let n = select(geom_n, proc_n, dot(proc_n, v) > 0.05);
     let f0 = material_f0(surface_material);
 
     // STBN-driven GGX VNDF importance sampling.
@@ -169,8 +189,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v_dot_h = max(dot(v, sample.h), 0.0);
     let allow_second_bounce = params.reflection_bounces >= 2u;
 
-    // Launch from the exact sub-voxel hit point nudged along geometric normal.
-    let origin = surface_world + geom_n * 0.003;
+    // Launch from the exact surface hit point biased slightly outward so the
+    // reflection ray clears both static voxels and rotated dynamic bodies.
+    let origin = surface_world + geom_n * max(0.015, pos_depth.w * 1e-4);
 
     // Ensure traced ray clears the geometric plane (when a rough VNDF sample
     // dips below the hemisphere, `sample.weight_g == 0` zeroes single-scattering

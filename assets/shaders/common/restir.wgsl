@@ -331,6 +331,9 @@ fn restir_trace_light_visibility(
     if (!hit.hit) {
         return true;
     }
+    if (hit.body_index != SCENE_NO_BODY) {
+        return false;
+    }
     let hit_center = vec3<f32>(hit.voxel) + vec3<f32>(0.5);
     let delta = abs(hit_center - light.pos_power.xyz);
     return all(delta <= vec3<f32>(half_ext + 0.01));

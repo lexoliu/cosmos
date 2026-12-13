@@ -31,7 +31,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let normal_material = textureLoad(normal_material_in, coord, 0);
-    let material = normal_material.w;
+    let material = unpack_gbuffer_material(normal_material.w);
     if (material_subsurface_of(material) <= 1e-4) {
         textureStore(sss_out, coord, vec4<f32>(0.0));
         return;
@@ -40,7 +40,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let geom_n = normalize(decode_normal(normal_material.xyz));
     let ray_dir = view_ray(jittered_screen_uv(gid.xy));
     let v = -ray_dir;
-    let surface_world = camera_origin() + ray_dir * pos_depth.w;
+    let surface_world = camera_origin() + pos_depth.xyz;
 
     let sss = evaluate_sss(surface_world, geom_n, v, material);
     textureStore(sss_out, coord, vec4<f32>(sss, 1.0));

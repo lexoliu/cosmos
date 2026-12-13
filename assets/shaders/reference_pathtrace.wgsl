@@ -263,7 +263,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         }
 
         // Guard against rays originating inside solid matter (zero hit normal).
-        let raw_normal = vec3<f32>(f32(hit.normal.x), f32(hit.normal.y), f32(hit.normal.z));
+        let raw_normal = vec3<f32>(hit.normal.x, hit.normal.y, hit.normal.z);
         if (dot(raw_normal, raw_normal) < 0.5) {
             break;
         }
@@ -280,16 +280,29 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         let v = -ray_dir;
 
         // Evaluate the shared seamless 3D triplanar procedural surface + POM on
-        // primary hits so near-field material detail matches `shade.wgsl` and
-        // `restir_di.wgsl`; secondary bounces use base optical properties.
+        // primary hits (world space for static chunks, body-local space for
+        // dynamic VoxelBody instances) so near-field material detail matches
+        // `shade.wgsl` and `restir_di.wgsl`; secondary bounces use base optics.
         var albedo = material_albedo_of(material);
         var roughness = material_roughness_of(material);
         var n = geometric;
         if (bounce == 0u) {
-            let proc = evaluate_procedural_surface(material, hit_pos, geometric, v, hit.distance);
-            albedo = proc.albedo;
-            roughness = proc.roughness;
-            n = proc.normal;
+            if (hit.body_index != SCENE_NO_BODY) {
+                let body = dynamic_bodies[hit.body_index];
+                let hit_rel = hit_pos - scene_camera_origin();
+                let local_hit = quat_rotate(body.inv_rotation, hit_rel - body.pos_rel_radius.xyz);
+                let local_n = normalize(quat_rotate(body.inv_rotation, geometric));
+                let local_v = normalize(quat_rotate(body.inv_rotation, v));
+                let proc = evaluate_procedural_surface(material, local_hit, local_n, local_v, hit.distance);
+                albedo = proc.albedo;
+                roughness = proc.roughness;
+                n = normalize(quat_rotate(body.rotation, proc.normal));
+            } else {
+                let proc = evaluate_procedural_surface(material, hit_pos, geometric, v, hit.distance);
+                albedo = proc.albedo;
+                roughness = proc.roughness;
+                n = proc.normal;
+            }
         }
 
         // Self-emission at every bounce illuminates neighbouring voxels via path transport.
@@ -308,8 +321,8 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         let n_dot_sun = max(dot(n, sun_sample_dir), 0.0);
         if (n_dot_sun > 0.0 && dot(geometric, sun_sample_dir) > 0.0 && any(sun_irradiance > vec3<f32>(0.0))) {
             let shadow_origin = hit_pos + geometric * 2e-3;
-            let shadow_hit = trace_scene(shadow_origin, sun_sample_dir, SECONDARY_MAX_DISTANCE);
-            if (!shadow_hit.hit) {
+            let occluded = trace_shadow(shadow_origin, sun_sample_dir, SECONDARY_MAX_DISTANCE);
+            if (!occluded) {
                 let brdf = cook_torrance_brdf(n, v, sun_sample_dir, albedo, roughness, metallic, f0);
                 let pdf_bsdf_sun = eval_bsdf_pdf(n, v, sun_sample_dir, roughness, spec_prob);
                 let mis_nee = power_heuristic(pdf_sun, pdf_bsdf_sun);

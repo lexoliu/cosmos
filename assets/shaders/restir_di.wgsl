@@ -68,9 +68,10 @@ fn load_surface(coord: vec2<i32>) -> SurfaceSample {
     }
     let nm = textureLoad(normal_material_in, coord, 0);
     let geom_n = restir_safe_normal(nm.xyz);
-    let material = nm.w;
+    let material = unpack_gbuffer_material(nm.w);
+    let body_slot = unpack_gbuffer_body_slot(nm.w);
     let origin = camera_origin();
-    let voxel_world = origin + pd.xyz;
+    let world_pos = origin + pd.xyz;
     let uv = jittered_screen_uv(vec2<u32>(coord));
     let ray_dir = view_ray(uv);
     let surf_pos = origin + ray_dir * pd.w;
@@ -78,10 +79,25 @@ fn load_surface(coord: vec2<i32>) -> SurfaceSample {
 
     let metallic = material_metallic_of(material);
     let f0 = material_f0(material);
-    let proc = evaluate_procedural_surface(material, surf_pos, geom_n, v, pd.w);
-    let diffuse_albedo = proc.albedo * (1.0 - metallic);
-    let roughness = proc.roughness;
-    let shade_n = proc.normal;
+    var proc_albedo: vec3<f32>;
+    var roughness: f32;
+    var shade_n: vec3<f32>;
+    if (body_slot != 0u) {
+        let body = dynamic_bodies[body_slot - 1u];
+        let local_hit = quat_rotate(body.inv_rotation, pd.xyz - body.pos_rel_radius.xyz);
+        let local_n = normalize(quat_rotate(body.inv_rotation, geom_n));
+        let local_v = normalize(quat_rotate(body.inv_rotation, v));
+        let proc = evaluate_procedural_surface(material, local_hit, local_n, local_v, pd.w);
+        proc_albedo = proc.albedo;
+        roughness = proc.roughness;
+        shade_n = normalize(quat_rotate(body.rotation, proc.normal));
+    } else {
+        let proc = evaluate_procedural_surface(material, world_pos, geom_n, v, pd.w);
+        proc_albedo = proc.albedo;
+        roughness = proc.roughness;
+        shade_n = proc.normal;
+    }
+    let diffuse_albedo = proc_albedo * (1.0 - metallic);
 
     return SurfaceSample(
         true,
@@ -190,7 +206,13 @@ fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) {
                 let prev_nm = textureLoad(prev_normal_material_in, prev_coord, 0);
                 let prev_n = restir_safe_normal(prev_nm.xyz);
                 let curr_pd = textureLoad(pos_depth_in, coord, 0);
-                let expected_prev_depth = length(curr_pd.xyz + camera_delta_from_prev());
+                let curr_body_slot = unpack_gbuffer_body_slot(textureLoad(normal_material_in, coord, 0).w);
+                var expected_prev_rel = curr_pd.xyz + camera_delta_from_prev();
+                if (curr_body_slot != 0u) {
+                    expected_prev_rel = dynamic_body_prev_pos_rel(curr_body_slot - 1u, curr_pd.xyz)
+                        + camera_delta_from_prev();
+                }
+                let expected_prev_depth = length(expected_prev_rel);
                 let depth_rel = abs(prev_pd.w - expected_prev_depth) / max(expected_prev_depth, 0.5);
 
                 if (dot(s.geom_n, prev_n) > 0.9 && depth_rel < 0.08) {

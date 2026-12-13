@@ -110,22 +110,22 @@ fn expand_material_def(def: &MaterialDef) -> Result<proc_macro2::TokenStream, St
     let ignition_point = option_f32(def.ignition_point);
     let signal = expand_signal(def.signal)?;
     let optical = expand_optical(def.optical);
-    let density = def.density;
-    let melting_point = def.melting_point;
-    let boiling_point = def.boiling_point;
-    let molar_mass = def.molar_mass;
-    let thermal_conductivity = def.thermal_conductivity;
-    let specific_heat = def.specific_heat;
-    let latent_heat_fusion = def.latent_heat_fusion;
-    let latent_heat_vaporization = def.latent_heat_vaporization;
-    let viscosity = def.viscosity;
-    let emissivity = def.emissivity;
-    let hardness = def.hardness;
-    let tensile_strength = def.tensile_strength;
-    let compressive_strength = def.compressive_strength;
-    let slide_angle = def.slide_angle;
-    let sound_absorption = def.sound_absorption;
-    let sound_speed = def.sound_speed;
+    let density = f32_const(def.density);
+    let melting_point = f32_const(def.melting_point);
+    let boiling_point = f32_const(def.boiling_point);
+    let molar_mass = f32_const(def.molar_mass);
+    let thermal_conductivity = f32_const(def.thermal_conductivity);
+    let specific_heat = f32_const(def.specific_heat);
+    let latent_heat_fusion = f32_const(def.latent_heat_fusion);
+    let latent_heat_vaporization = f32_const(def.latent_heat_vaporization);
+    let viscosity = f32_const(def.viscosity);
+    let emissivity = f32_const(def.emissivity);
+    let hardness = f32_const(def.hardness);
+    let tensile_strength = f32_const(def.tensile_strength);
+    let compressive_strength = f32_const(def.compressive_strength);
+    let slide_angle = f32_const(def.slide_angle);
+    let sound_absorption = f32_array(def.sound_absorption);
+    let sound_speed = f32_const(def.sound_speed);
     let granular = def.granular;
     let is_soil = def.is_soil;
     let is_farmland = def.is_farmland;
@@ -148,7 +148,7 @@ fn expand_material_def(def: &MaterialDef) -> Result<proc_macro2::TokenStream, St
             tensile_strength: #tensile_strength,
             compressive_strength: #compressive_strength,
             slide_angle: #slide_angle,
-            sound_absorption: [#(#sound_absorption),*],
+            sound_absorption: #sound_absorption,
             sound_speed: #sound_speed,
             optical: #optical,
             granular: #granular,
@@ -1185,27 +1185,27 @@ fn expand_signal(signal: SignalBehavior) -> Result<proc_macro2::TokenStream, Str
 }
 
 fn expand_optical(optical: OpticalProps) -> proc_macro2::TokenStream {
-    let albedo = optical.albedo;
-    let roughness = optical.roughness;
-    let metallic = optical.metallic;
-    let emission = optical.emission;
-    let ior = optical.ior;
-    let opacity = optical.opacity;
-    let absorption = optical.absorption;
-    let subsurface = optical.subsurface;
-    let subsurface_color = optical.subsurface_color;
-    let padding = optical._padding;
+    let albedo = f32_array(optical.albedo);
+    let roughness = f32_const(optical.roughness);
+    let metallic = f32_const(optical.metallic);
+    let emission = f32_const(optical.emission);
+    let ior = f32_const(optical.ior);
+    let opacity = f32_const(optical.opacity);
+    let absorption = f32_array(optical.absorption);
+    let subsurface = f32_const(optical.subsurface);
+    let subsurface_color = f32_array(optical.subsurface_color);
+    let padding = f32_const(optical._padding);
     quote! {
         cosmos_core::material::OpticalProps {
-            albedo: [#(#albedo),*],
+            albedo: #albedo,
             roughness: #roughness,
             metallic: #metallic,
             emission: #emission,
             ior: #ior,
             opacity: #opacity,
-            absorption: [#(#absorption),*],
+            absorption: #absorption,
             subsurface: #subsurface,
-            subsurface_color: [#(#subsurface_color),*],
+            subsurface_color: #subsurface_color,
             _padding: #padding,
         }
     }
@@ -1264,9 +1264,22 @@ fn expand_str_slice(values: &[String]) -> proc_macro2::TokenStream {
     quote! { &[#(#values),*] }
 }
 
+fn f32_const(value: f32) -> proc_macro2::TokenStream {
+    let bits = value.to_bits();
+    quote!(f32::from_bits(#bits))
+}
+
+fn f32_array<const N: usize>(values: [f32; N]) -> proc_macro2::TokenStream {
+    let items = values.into_iter().map(f32_const);
+    quote!([#(#items),*])
+}
+
 fn option_f32(value: Option<f32>) -> proc_macro2::TokenStream {
     match value {
-        Some(value) => quote!(Some(#value)),
+        Some(value) => {
+            let value = f32_const(value);
+            quote!(Some(#value))
+        }
         None => quote!(None),
     }
 }

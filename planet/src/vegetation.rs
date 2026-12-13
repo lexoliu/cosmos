@@ -1,7 +1,30 @@
+use std::f32::consts::{PI, TAU};
+
+use cosmos_core::biome::BiomeRegistry;
+use cosmos_core::coord::{CHUNK_SIZE, CHUNK_SIZE_I64, ChunkCoord, LocalPos, WorldPos};
+use cosmos_core::material::MaterialRegistry;
 use cosmos_core::vegetation::{
     CanopyAlgorithm, LSystemDef, LSystemRule, TreeGrowthStage, VegetationSpeciesDef,
 };
+use cosmos_core::voxel::MaterialId;
+use rustc_hash::FxHashSet;
 use serde::Deserialize;
+use thiserror::Error;
+
+/// Maximum radial/tangential extent of any generated tree from its surface
+/// anchor in metres. Strictly smaller than [`CHUNK_SIZE`] (`32 m`) so
+/// inspecting a chunk and its 26 immediate neighbours (`±1` chunk halo)
+/// captures every tree whose trunk, branches, or canopy can intersect it.
+pub const MAX_TREE_EXTENT_M: f32 = 28.0;
+
+const MAX_LSYSTEM_LEN: usize = 1024;
+const MAX_COLONIZATION_ATTRACTORS: usize = 192;
+const MAX_COLONIZATION_NODES: usize = 220;
+const MAX_COLONIZATION_ITERS: usize = 10;
+const GOLDEN_ANGLE_RAD: f32 = 2.399_963_2;
+
+const SALT_LSYSTEM_RNG: u64 = 0x1575_7E30_5EED_0001;
+const SALT_CANOPY_RNG: u64 = 0xCA40_9710_5EED_0002;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticVegetationSpeciesDef {
@@ -30,6 +53,194 @@ pub struct StaticLSystemDef {
 pub struct StaticLSystemRule {
     pub symbol: char,
     pub expansion: &'static str,
+}
+
+#[derive(Debug, Error)]
+pub enum VegetationLoadError {
+    #[error("failed to parse vegetation TOML: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("duplicate vegetation species '{name}'")]
+    DuplicateSpecies { name: String },
+    #[error("vegetation species '{species}' has invalid field '{field}': {reason}")]
+    InvalidField {
+        species: String,
+        field: &'static str,
+        reason: String,
+    },
+    #[error("vegetation species '{species}' references unknown biome '{biome}'")]
+    UnknownBiome { species: String, biome: String },
+    #[error("biome '{biome}' references unknown vegetation species '{species}'")]
+    UnknownSpeciesInBiome { biome: String, species: String },
+    #[error("biome '{biome}' and vegetation species '{species}' do not reference each other")]
+    BiomeSpeciesMismatch { biome: String, species: String },
+    #[error(
+        "vegetation species '{species}' field '{field}' references unknown material {material}"
+    )]
+    UnknownMaterial {
+        species: String,
+        field: &'static str,
+        material: MaterialId,
+    },
+    #[error("biome '{biome}' field '{field}' references unknown material {material}")]
+    UnknownBiomeMaterial {
+        biome: String,
+        field: &'static str,
+        material: MaterialId,
+    },
+}
+
+fn invalid_field(
+    species: &str,
+    field: &'static str,
+    reason: impl Into<String>,
+) -> VegetationLoadError {
+    VegetationLoadError::InvalidField {
+        species: species.to_owned(),
+        field,
+        reason: reason.into(),
+    }
+}
+
+/// Validate a single [`VegetationSpeciesDef`] for SI bounds and structural invariants.
+///
+/// # Errors
+///
+/// Returns [`VegetationLoadError::InvalidField`] if any field violates physical
+/// or algorithmic bounds.
+pub fn validate_species_def(entry: &VegetationSpeciesDef) -> Result<(), VegetationLoadError> {
+    if entry.name.trim().is_empty() {
+        return Err(invalid_field(&entry.name, "name", "must not be empty"));
+    }
+    if entry.min_spacing == 0 {
+        return Err(invalid_field(
+            &entry.name,
+            "min_spacing",
+            "must be strictly positive (>= 1 m)",
+        ));
+    }
+    if entry.growth_stages.is_empty() {
+        return Err(invalid_field(
+            &entry.name,
+            "growth_stages",
+            "must define at least one growth stage",
+        ));
+    }
+    for stage in &entry.growth_stages {
+        if stage.duration_ticks == 0 {
+            return Err(invalid_field(
+                &entry.name,
+                "growth_stages.duration_ticks",
+                "must be strictly positive",
+            ));
+        }
+        if !stage.min_light.is_finite() || !(0.0..=1.0).contains(&stage.min_light) {
+            return Err(invalid_field(
+                &entry.name,
+                "growth_stages.min_light",
+                format!("must be within 0..=1, got {}", stage.min_light),
+            ));
+        }
+        if !stage.water_per_tick.is_finite() || stage.water_per_tick < 0.0 {
+            return Err(invalid_field(
+                &entry.name,
+                "growth_stages.water_per_tick",
+                format!(
+                    "must be finite and non-negative, got {}",
+                    stage.water_per_tick
+                ),
+            ));
+        }
+    }
+    if entry.biomes.is_empty() {
+        return Err(invalid_field(
+            &entry.name,
+            "biomes",
+            "must reference at least one biome",
+        ));
+    }
+    let mut seen_biomes = FxHashSet::default();
+    for biome in &entry.biomes {
+        if biome.trim().is_empty() {
+            return Err(invalid_field(
+                &entry.name,
+                "biomes",
+                "biome name must not be empty",
+            ));
+        }
+        if !seen_biomes.insert(biome.as_str()) {
+            return Err(invalid_field(
+                &entry.name,
+                "biomes",
+                format!("duplicate biome reference '{biome}'"),
+            ));
+        }
+    }
+    if entry.lsystem.axiom.is_empty() {
+        return Err(invalid_field(
+            &entry.name,
+            "lsystem.axiom",
+            "must not be empty",
+        ));
+    }
+    if entry.lsystem.segment_length == 0 {
+        return Err(invalid_field(
+            &entry.name,
+            "lsystem.segment_length",
+            "must be strictly positive (>= 1 m)",
+        ));
+    }
+    if entry.lsystem.trunk_radius == 0 {
+        return Err(invalid_field(
+            &entry.name,
+            "lsystem.trunk_radius",
+            "must be strictly positive (>= 1 m)",
+        ));
+    }
+    if !entry.lsystem.branch_angle.is_finite()
+        || entry.lsystem.branch_angle <= 0.0
+        || entry.lsystem.branch_angle > PI
+    {
+        return Err(invalid_field(
+            &entry.name,
+            "lsystem.branch_angle",
+            format!(
+                "must be an SI angle in radians within (0, pi], got {}",
+                entry.lsystem.branch_angle
+            ),
+        ));
+    }
+    if !entry.lsystem.randomness.is_finite() || !(0.0..=1.0).contains(&entry.lsystem.randomness) {
+        return Err(invalid_field(
+            &entry.name,
+            "lsystem.randomness",
+            format!("must be within 0..=1, got {}", entry.lsystem.randomness),
+        ));
+    }
+    let canopy = &entry.canopy_algorithm;
+    if !canopy.influence_radius.is_finite() || canopy.influence_radius <= 0.0 {
+        return Err(invalid_field(
+            &entry.name,
+            "canopy_algorithm.influence_radius",
+            format!(
+                "must be finite and positive, got {}",
+                canopy.influence_radius
+            ),
+        ));
+    }
+    if !canopy.kill_distance.is_finite()
+        || canopy.kill_distance <= 0.0
+        || canopy.kill_distance > canopy.influence_radius
+    {
+        return Err(invalid_field(
+            &entry.name,
+            "canopy_algorithm.kill_distance",
+            format!(
+                "must be within (0, influence_radius={}], got {}",
+                canopy.influence_radius, canopy.kill_distance
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, Clone)]
@@ -79,23 +290,26 @@ impl VegetationRegistry {
 
     #[must_use]
     pub fn new(species: Vec<VegetationSpeciesDef>) -> Self {
+        Self::try_new(species).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Construct a [`VegetationRegistry`] with fail-fast field validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VegetationLoadError`] on duplicate species names or invalid SI
+    /// parameters.
+    pub fn try_new(species: Vec<VegetationSpeciesDef>) -> Result<Self, VegetationLoadError> {
+        let mut names = FxHashSet::default();
         for entry in &species {
-            assert!(
-                !entry.name.is_empty(),
-                "vegetation species name must not be empty"
-            );
-            assert!(
-                !entry.growth_stages.is_empty(),
-                "vegetation species {} must define growth stages",
-                entry.name
-            );
-            assert!(
-                !entry.biomes.is_empty(),
-                "vegetation species {} must reference biomes",
-                entry.name
-            );
+            validate_species_def(entry)?;
+            if !names.insert(entry.name.as_str()) {
+                return Err(VegetationLoadError::DuplicateSpecies {
+                    name: entry.name.clone(),
+                });
+            }
         }
-        Self { species }
+        Ok(Self { species })
     }
 
     pub fn from_toml_str(input: &str) -> Result<Self, toml::de::Error> {
@@ -106,6 +320,144 @@ impl VegetationRegistry {
 
         let parsed: VegetationTable = toml::from_str(input)?;
         Ok(Self::new(parsed.species))
+    }
+
+    /// Parse `assets/vegetation.toml` and fail-fast validate all biome and
+    /// material cross-references.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VegetationLoadError`] if parsing fails, any SI/algorithmic
+    /// bound is violated, or any biome/material cross-reference is missing or
+    /// mismatched.
+    pub fn from_toml_str_validated(
+        input: &str,
+        biomes: &BiomeRegistry,
+        materials: &MaterialRegistry,
+    ) -> Result<Self, VegetationLoadError> {
+        #[derive(Deserialize)]
+        struct VegetationTable {
+            species: Vec<VegetationSpeciesDef>,
+        }
+
+        let parsed: VegetationTable = toml::from_str(input)?;
+        let registry = Self::try_new(parsed.species)?;
+        registry.validate_against_registries(biomes, materials)?;
+        Ok(registry)
+    }
+
+    /// Validate bidirectional cross-references between `self` and `biomes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VegetationLoadError`] if any species references an unknown
+    /// biome, any biome references an unknown species, or a biome–species
+    /// mapping is asymmetric.
+    pub fn validate_biomes(&self, biomes: &BiomeRegistry) -> Result<(), VegetationLoadError> {
+        for species in &self.species {
+            validate_species_def(species)?;
+            for biome_name in &species.biomes {
+                let Some(biome) = biomes.get_by_name(biome_name) else {
+                    return Err(VegetationLoadError::UnknownBiome {
+                        species: species.name.clone(),
+                        biome: biome_name.clone(),
+                    });
+                };
+                if !biome.tree_species.iter().any(|name| name == &species.name) {
+                    return Err(VegetationLoadError::BiomeSpeciesMismatch {
+                        biome: biome.name.clone(),
+                        species: species.name.clone(),
+                    });
+                }
+            }
+        }
+        for (_, biome) in biomes.iter() {
+            for species_name in &biome.tree_species {
+                let Some(species) = self.get_by_name(species_name) else {
+                    return Err(VegetationLoadError::UnknownSpeciesInBiome {
+                        biome: biome.name.clone(),
+                        species: species_name.clone(),
+                    });
+                };
+                if !species.biomes.iter().any(|name| name == &biome.name) {
+                    return Err(VegetationLoadError::BiomeSpeciesMismatch {
+                        biome: biome.name.clone(),
+                        species: species.name.clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate all cross-references across `VegetationRegistry`,
+    /// `BiomeRegistry`, and `MaterialRegistry`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VegetationLoadError`] on any missing biome, species, or
+    /// material reference.
+    pub fn validate_against_registries(
+        &self,
+        biomes: &BiomeRegistry,
+        materials: &MaterialRegistry,
+    ) -> Result<(), VegetationLoadError> {
+        self.validate_biomes(biomes)?;
+
+        let check_material =
+            |material: MaterialId| material != 0 && materials.get(material).is_some();
+
+        for species in &self.species {
+            if !check_material(species.trunk_material) {
+                return Err(VegetationLoadError::UnknownMaterial {
+                    species: species.name.clone(),
+                    field: "trunk_material",
+                    material: species.trunk_material,
+                });
+            }
+            if species.canopy_algorithm.leaf_radius > 0 && !check_material(species.leaf_material) {
+                return Err(VegetationLoadError::UnknownMaterial {
+                    species: species.name.clone(),
+                    field: "leaf_material",
+                    material: species.leaf_material,
+                });
+            }
+            if species.leaf_material != 0 && materials.get(species.leaf_material).is_none() {
+                return Err(VegetationLoadError::UnknownMaterial {
+                    species: species.name.clone(),
+                    field: "leaf_material",
+                    material: species.leaf_material,
+                });
+            }
+        }
+
+        for (_, biome) in biomes.iter() {
+            if !check_material(biome.surface_material) {
+                return Err(VegetationLoadError::UnknownBiomeMaterial {
+                    biome: biome.name.clone(),
+                    field: "surface_material",
+                    material: biome.surface_material,
+                });
+            }
+            if !check_material(biome.subsurface_material) {
+                return Err(VegetationLoadError::UnknownBiomeMaterial {
+                    biome: biome.name.clone(),
+                    field: "subsurface_material",
+                    material: biome.subsurface_material,
+                });
+            }
+            for ore in &biome.ore_weights {
+                if !check_material(ore.material) {
+                    return Err(VegetationLoadError::UnknownBiomeMaterial {
+                        biome: biome.name.clone(),
+                        field: "ore_weights.material",
+                        material: ore.material,
+                    });
+                }
+            }
+        }
+
+        Ok(())
     }
 
     #[must_use]
@@ -127,20 +479,918 @@ impl VegetationRegistry {
     pub fn iter(&self) -> impl Iterator<Item = &VegetationSpeciesDef> {
         self.species.iter()
     }
+
+    /// Maximum `min_spacing` across all registered species (metres).
+    #[must_use]
+    pub fn max_min_spacing(&self) -> u8 {
+        self.species
+            .iter()
+            .map(|entry| entry.min_spacing)
+            .max()
+            .unwrap_or(4)
+    }
+
+    /// Minimum `min_spacing` across all registered species (metres).
+    #[must_use]
+    pub fn min_min_spacing(&self) -> u8 {
+        self.species
+            .iter()
+            .map(|entry| entry.min_spacing)
+            .min()
+            .unwrap_or(4)
+    }
+}
+
+/// A single cylindrical branch segment in the tree's local tangent frame
+/// (`+Y` aligned to planetary radial `r_hat`, origin at surface anchor).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BranchSegment {
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+    pub radius_m: f32,
+}
+
+/// A spherical leaf cluster in the tree's local tangent frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeafCluster {
+    pub center: [f32; 3],
+    pub radius_m: f32,
+}
+
+/// Deterministic 3D L-system + space-colonization tree skeleton in local
+/// tangent space (`+Y = r_hat`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeSkeleton {
+    pub segments: Vec<BranchSegment>,
+    pub leaves: Vec<LeafCluster>,
+    pub bounding_radius_m: f32,
+}
+
+/// Deterministic surface tree anchor selected by spherical Poisson-disk sampling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TreeAnchor<'a> {
+    pub world_pos: WorldPos,
+    pub r_hat: [f64; 3],
+    pub surface_radius: f64,
+    pub species: &'a VegetationSpeciesDef,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DeterministicRng {
+    state: u64,
+}
+
+impl DeterministicRng {
+    fn from_anchor(seed: u64, anchor: WorldPos, species_name: &str, salt: u64) -> Self {
+        let mut h = seed
+            ^ salt
+            ^ (anchor.x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (anchor.y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (anchor.z as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        for byte in species_name.as_bytes() {
+            h = h.wrapping_mul(0x1000_0000_01B3) ^ u64::from(*byte);
+        }
+        Self { state: mix64(h) }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        mix64(self.state)
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        // 24-bit uniform mantissa in [0, 1).
+        ((self.next_u64() >> 40) as f32) * (1.0 / ((1u32 << 24) as f32))
+    }
+
+    fn next_signed(&mut self) -> f32 {
+        self.next_f32() * 2.0 - 1.0
+    }
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Deterministically expand a species L-system grammar for `iterations` steps.
+#[must_use]
+pub fn expand_lsystem(species: &VegetationSpeciesDef, iterations: u8) -> String {
+    let mut current = species.lsystem.axiom.clone();
+    for _ in 0..iterations {
+        let mut next = String::with_capacity((current.len() * 2).min(MAX_LSYSTEM_LEN));
+        for symbol in current.chars() {
+            if next.len() >= MAX_LSYSTEM_LEN {
+                break;
+            }
+            if let Some(rule) = species
+                .lsystem
+                .rules
+                .iter()
+                .find(|rule| rule.symbol == symbol)
+            {
+                let remaining = MAX_LSYSTEM_LEN - next.len();
+                if rule.expansion.len() <= remaining {
+                    next.push_str(&rule.expansion);
+                } else {
+                    next.push_str(&rule.expansion[..remaining]);
+                    break;
+                }
+            } else {
+                next.push(symbol);
+            }
+        }
+        current = next;
+    }
+    current
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TurtleState {
+    pos: [f32; 3],
+    heading: [f32; 3],
+    right: [f32; 3],
+    forward: [f32; 3],
+    depth: u8,
+    moved: bool,
+}
+
+/// Evaluate a deterministic L-system + space-colonization tree skeleton in the
+/// local tangent frame (`+Y = r_hat`, origin `[0, 0, 0]` at `anchor`).
+#[must_use]
+pub fn generate_tree_skeleton(
+    species: &VegetationSpeciesDef,
+    seed: u64,
+    anchor: WorldPos,
+) -> TreeSkeleton {
+    let mature_stage = species
+        .growth_stages
+        .last()
+        .unwrap_or_else(|| panic!("species {} missing growth stages", species.name));
+    let mut rng = DeterministicRng::from_anchor(seed, anchor, &species.name, SALT_LSYSTEM_RNG);
+
+    let leaf_radius = f32::from(species.canopy_algorithm.leaf_radius);
+    let has_canopy =
+        species.canopy_algorithm.leaf_radius > 0 && species.canopy_algorithm.attraction_points > 0;
+    let max_skeleton_reach = (MAX_TREE_EXTENT_M - leaf_radius - 1.5).max(4.0);
+
+    let iterations = species
+        .lsystem
+        .iterations
+        .min(mature_stage.lsystem_iterations);
+    let expanded = expand_lsystem(species, iterations);
+
+    // Compute the longest continuous 'F' chain so step lengths scale cleanly to
+    // the species' mature height while guaranteeing all voxels stay strictly
+    // inside `MAX_TREE_EXTENT_M` (preventing cross-chunk horizon clipping).
+    let max_f_chain = max_lsystem_forward_chain(&expanded).max(1) as f32;
+    let target_trunk_h = f32::from(mature_stage.trunk_height.max(2));
+    let base_trunk_h = if has_canopy {
+        (target_trunk_h * 0.45).clamp(2.0, max_skeleton_reach * 0.45)
+    } else {
+        (target_trunk_h * 0.55).clamp(2.0, max_skeleton_reach * 0.55)
+    };
+    let raw_step = f32::from(species.lsystem.segment_length.max(1));
+    let crown_budget = (max_skeleton_reach - base_trunk_h).max(2.0);
+    let desired_crown_h = (target_trunk_h * 0.95).clamp(3.0, crown_budget);
+    let step_len = (desired_crown_h / max_f_chain).min(raw_step).max(0.75);
+
+    let base_radius = (f32::from(species.lsystem.trunk_radius.max(1)) * 0.45).clamp(0.45, 1.35);
+
+    let mut segments = Vec::new();
+    let mut tips = Vec::new();
+
+    // Root trunk segment rising along +Y (+r_hat) from the surface anchor.
+    let trunk_top = [0.0_f32, base_trunk_h, 0.0_f32];
+    segments.push(BranchSegment {
+        start: [0.0, 0.0, 0.0],
+        end: trunk_top,
+        radius_m: base_radius,
+    });
+
+    let init_yaw = rng.next_f32() * TAU;
+    let mut turtle = TurtleState {
+        pos: trunk_top,
+        heading: [0.0, 1.0, 0.0],
+        right: [init_yaw.cos(), 0.0, init_yaw.sin()],
+        forward: [-init_yaw.sin(), 0.0, init_yaw.cos()],
+        depth: 0,
+        moved: false,
+    };
+    let mut stack: Vec<TurtleState> = Vec::new();
+    let base_angle = species.lsystem.branch_angle;
+    let randomness = species.lsystem.randomness;
+
+    for symbol in expanded.chars() {
+        match symbol {
+            'F' => {
+                let jitter = 1.0 + rng.next_signed() * randomness * 0.25;
+                let len = (step_len * jitter).max(0.5);
+                let mut next_pos = [
+                    turtle.pos[0] + turtle.heading[0] * len,
+                    (turtle.pos[1] + turtle.heading[1] * len).max(1.0),
+                    turtle.pos[2] + turtle.heading[2] * len,
+                ];
+                let reach = vec3_len(next_pos);
+                if reach > max_skeleton_reach {
+                    let s = max_skeleton_reach / reach;
+                    next_pos = [next_pos[0] * s, next_pos[1] * s, next_pos[2] * s];
+                }
+                let radius = (base_radius * 0.76_f32.powi(i32::from(turtle.depth))).max(0.45);
+                segments.push(BranchSegment {
+                    start: turtle.pos,
+                    end: next_pos,
+                    radius_m: radius,
+                });
+                turtle.pos = next_pos;
+                turtle.moved = true;
+            }
+            '+' => {
+                let angle = base_angle * (1.0 + rng.next_signed() * randomness * 0.3);
+                rotate_turtle_pitch(&mut turtle, angle);
+                rotate_turtle_roll(&mut turtle, GOLDEN_ANGLE_RAD);
+            }
+            '-' => {
+                let angle = base_angle * (1.0 + rng.next_signed() * randomness * 0.3);
+                rotate_turtle_pitch(&mut turtle, -angle);
+                rotate_turtle_roll(&mut turtle, -GOLDEN_ANGLE_RAD);
+            }
+            '&' => {
+                let angle = base_angle * (1.0 + rng.next_signed() * randomness * 0.3);
+                rotate_turtle_yaw(&mut turtle, angle);
+            }
+            '^' => {
+                let angle = base_angle * (1.0 + rng.next_signed() * randomness * 0.3);
+                rotate_turtle_yaw(&mut turtle, -angle);
+            }
+            '\\' => rotate_turtle_roll(&mut turtle, base_angle),
+            '/' => rotate_turtle_roll(&mut turtle, -base_angle),
+            '[' => {
+                stack.push(turtle);
+                turtle.depth = turtle.depth.saturating_add(1);
+                turtle.moved = false;
+                // Spread side branches evenly in 3D azimuth.
+                rotate_turtle_roll(&mut turtle, GOLDEN_ANGLE_RAD);
+            }
+            ']' => {
+                if turtle.moved {
+                    tips.push(turtle.pos);
+                }
+                if let Some(saved) = stack.pop() {
+                    turtle = saved;
+                }
+            }
+            _ => {}
+        }
+    }
+    if turtle.moved || tips.is_empty() {
+        tips.push(turtle.pos);
+    }
+
+    // Stage 3: Runions space colonization refines canopy branch tips toward
+    // attraction points inside the crown envelope.
+    let mut leaves = Vec::new();
+    if has_canopy {
+        let mut canopy_rng =
+            DeterministicRng::from_anchor(seed, anchor, &species.name, SALT_CANOPY_RNG);
+        let colonized_tips = run_space_colonization(
+            species,
+            mature_stage,
+            &mut segments,
+            &tips,
+            base_trunk_h,
+            max_skeleton_reach,
+            &mut canopy_rng,
+        );
+
+        let effective_leaf_r = leaf_radius
+            .min(f32::from(mature_stage.canopy_radius.max(1)) + 1.0)
+            .max(1.0);
+        let min_cluster_dist_sq = (effective_leaf_r * 0.55).max(1.0).powi(2);
+
+        for tip in colonized_tips {
+            if leaves.iter().any(|existing: &LeafCluster| {
+                vec3_dist_sq(existing.center, tip) < min_cluster_dist_sq
+            }) {
+                continue;
+            }
+            leaves.push(LeafCluster {
+                center: tip,
+                radius_m: effective_leaf_r,
+            });
+        }
+    }
+
+    let mut bounding_radius_m = 0.0_f32;
+    for seg in &segments {
+        bounding_radius_m = bounding_radius_m
+            .max(vec3_len(seg.start) + seg.radius_m)
+            .max(vec3_len(seg.end) + seg.radius_m);
+    }
+    for leaf in &leaves {
+        bounding_radius_m = bounding_radius_m.max(vec3_len(leaf.center) + leaf.radius_m);
+    }
+    bounding_radius_m = bounding_radius_m.min(MAX_TREE_EXTENT_M);
+
+    TreeSkeleton {
+        segments,
+        leaves,
+        bounding_radius_m,
+    }
+}
+
+fn run_space_colonization(
+    species: &VegetationSpeciesDef,
+    mature_stage: &TreeGrowthStage,
+    segments: &mut Vec<BranchSegment>,
+    initial_tips: &[[f32; 3]],
+    base_trunk_h: f32,
+    max_skeleton_reach: f32,
+    rng: &mut DeterministicRng,
+) -> Vec<[f32; 3]> {
+    let algo = &species.canopy_algorithm;
+    let influence_r = algo.influence_radius;
+    let influence_sq = influence_r * influence_r;
+    let kill_r = algo.kill_distance;
+    let kill_sq = kill_r * kill_r;
+    let step_m = kill_r.clamp(0.75, 2.25);
+
+    // Compute crown bounding envelope from L-system tips + canopy parameters.
+    let mut min_y = f32::MAX;
+    let mut max_y = base_trunk_h;
+    let mut max_horiz = 1.0_f32;
+    for tip in initial_tips {
+        min_y = min_y.min(tip[1]);
+        max_y = max_y.max(tip[1]);
+        max_horiz = max_horiz.max((tip[0] * tip[0] + tip[2] * tip[2]).sqrt());
+    }
+    if min_y > max_y {
+        min_y = base_trunk_h;
+    }
+
+    let crown_center_y = ((min_y + max_y) * 0.5 + influence_r * 0.2)
+        .clamp(base_trunk_h + 1.0, max_skeleton_reach - 1.5);
+    let crown_ry = (((max_y - min_y) * 0.5 + influence_r * 0.55).max(2.0))
+        .min((max_skeleton_reach - crown_center_y).max(1.5));
+    let crown_rx = (max_horiz + influence_r * 0.65)
+        .max(f32::from(mature_stage.canopy_radius.max(2)))
+        .min(max_skeleton_reach * 0.85);
+
+    let attractor_count = usize::from(algo.attraction_points).min(MAX_COLONIZATION_ATTRACTORS);
+    let mut attractors: Vec<[f32; 3]> = Vec::with_capacity(attractor_count);
+    for _ in 0..attractor_count {
+        // Uniform sample inside unit sphere using spherical coordinates.
+        let z = rng.next_signed();
+        let phi = rng.next_f32() * TAU;
+        let r_xy = (1.0 - z * z).max(0.0).sqrt();
+        let rad = rng.next_f32().cbrt();
+        let px = rad * r_xy * phi.cos() * crown_rx;
+        let py = (crown_center_y + rad * z * crown_ry).max(base_trunk_h + 0.5);
+        let pz = rad * r_xy * phi.sin() * crown_rx;
+        let mut p = [px, py, pz];
+        let len = vec3_len(p);
+        if len > max_skeleton_reach {
+            let s = max_skeleton_reach / len;
+            p = [p[0] * s, p[1] * s, p[2] * s];
+        }
+        attractors.push(p);
+    }
+
+    let mut nodes: Vec<[f32; 3]> = initial_tips.to_vec();
+    if nodes.is_empty() {
+        nodes.push([0.0, base_trunk_h, 0.0]);
+    }
+    let mut has_children = vec![false; nodes.len()];
+
+    for _ in 0..MAX_COLONIZATION_ITERS {
+        if attractors.is_empty() || nodes.len() >= MAX_COLONIZATION_NODES {
+            break;
+        }
+        let mut acc_dir = vec![[0.0_f32; 3]; nodes.len()];
+        let mut acc_count = vec![0u32; nodes.len()];
+        let mut alive = vec![true; attractors.len()];
+
+        for (a_idx, &attr) in attractors.iter().enumerate() {
+            let mut nearest_idx = None;
+            let mut nearest_d2 = influence_sq;
+            for (n_idx, &node) in nodes.iter().enumerate() {
+                let d2 = vec3_dist_sq(attr, node);
+                if d2 < kill_sq {
+                    alive[a_idx] = false;
+                    nearest_idx = None;
+                    break;
+                }
+                if d2 < nearest_d2 {
+                    nearest_d2 = d2;
+                    nearest_idx = Some(n_idx);
+                }
+            }
+            if let Some(n_idx) = nearest_idx {
+                let node = nodes[n_idx];
+                let d = nearest_d2.sqrt().max(1e-5);
+                acc_dir[n_idx][0] += (attr[0] - node[0]) / d;
+                acc_dir[n_idx][1] += (attr[1] - node[1]) / d;
+                acc_dir[n_idx][2] += (attr[2] - node[2]) / d;
+                acc_count[n_idx] += 1;
+            }
+        }
+
+        let mut added = 0usize;
+        let current_len = nodes.len();
+        for n_idx in 0..current_len {
+            if acc_count[n_idx] == 0 || nodes.len() >= MAX_COLONIZATION_NODES {
+                continue;
+            }
+            let dir = vec3_normalize(acc_dir[n_idx]);
+            let parent = nodes[n_idx];
+            let mut child = [
+                parent[0] + dir[0] * step_m,
+                (parent[1] + dir[1] * step_m).max(1.0),
+                parent[2] + dir[2] * step_m,
+            ];
+            let reach = vec3_len(child);
+            if reach > max_skeleton_reach {
+                let s = max_skeleton_reach / reach;
+                child = [child[0] * s, child[1] * s, child[2] * s];
+            }
+            // Avoid stalling if a duplicate point already exists nearby.
+            if nodes
+                .iter()
+                .any(|&existing| vec3_dist_sq(existing, child) < 0.25)
+            {
+                continue;
+            }
+            has_children[n_idx] = true;
+            segments.push(BranchSegment {
+                start: parent,
+                end: child,
+                radius_m: 0.45,
+            });
+            nodes.push(child);
+            has_children.push(false);
+            added += 1;
+        }
+
+        let mut write = 0usize;
+        for read in 0..attractors.len() {
+            if alive[read] {
+                attractors[write] = attractors[read];
+                write += 1;
+            }
+        }
+        attractors.truncate(write);
+
+        if added == 0 {
+            break;
+        }
+    }
+
+    // Return terminal nodes (and outer colonized branch tips) as leaf centers.
+    let mut result: Vec<[f32; 3]> = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &pos)| (!has_children[idx]).then_some(pos))
+        .collect();
+    if result.is_empty() {
+        result.extend_from_slice(initial_tips);
+    }
+    result
+}
+
+/// Fast AABB overlap test between a tree's conservative spherical bound
+/// (`anchor ± extent_m`) and a target chunk `coord`.
+#[must_use]
+pub fn tree_may_intersect_chunk(anchor: WorldPos, extent_m: f32, coord: ChunkCoord) -> bool {
+    let r = extent_m.ceil() as i64;
+    let min_x = i64::from(coord.x) * CHUNK_SIZE_I64;
+    let min_y = i64::from(coord.y) * CHUNK_SIZE_I64;
+    let min_z = i64::from(coord.z) * CHUNK_SIZE_I64;
+    let max_x = min_x + CHUNK_SIZE_I64 - 1;
+    let max_y = min_y + CHUNK_SIZE_I64 - 1;
+    let max_z = min_z + CHUNK_SIZE_I64 - 1;
+
+    anchor.x + r >= min_x
+        && anchor.x - r <= max_x
+        && anchor.y + r >= min_y
+        && anchor.y - r <= max_y
+        && anchor.z + r >= min_z
+        && anchor.z - r <= max_z
+}
+
+/// Rasterise a [`TreeSkeleton`] oriented along the local orthonormal tangent
+/// frame `(u, r_hat, v)` around `anchor`, invoking `stamp(local, world, material, is_trunk)`
+/// only for voxels that land inside `coord`.
+pub fn rasterise_tree_in_chunk<F>(
+    skeleton: &TreeSkeleton,
+    anchor: WorldPos,
+    frame: ([f64; 3], [f64; 3], [f64; 3]),
+    trunk_material: MaterialId,
+    leaf_material: MaterialId,
+    coord: ChunkCoord,
+    mut stamp: F,
+) where
+    F: FnMut(LocalPos, WorldPos, MaterialId, bool),
+{
+    let min_x = i64::from(coord.x) * CHUNK_SIZE_I64;
+    let min_y = i64::from(coord.y) * CHUNK_SIZE_I64;
+    let min_z = i64::from(coord.z) * CHUNK_SIZE_I64;
+    let max_x = min_x + CHUNK_SIZE_I64 - 1;
+    let max_y = min_y + CHUNK_SIZE_I64 - 1;
+    let max_z = min_z + CHUNK_SIZE_I64 - 1;
+
+    // 1. Stamp trunk & branch cylinders (priority over leaves).
+    for seg in &skeleton.segments {
+        let p0 = local_to_world_f64(anchor, frame, seg.start);
+        let p1 = local_to_world_f64(anchor, frame, seg.end);
+        let r = f64::from(seg.radius_m);
+        let bx0 = (p0[0].min(p1[0]) - r).floor() as i64;
+        let bx1 = (p0[0].max(p1[0]) + r).ceil() as i64;
+        let by0 = (p0[1].min(p1[1]) - r).floor() as i64;
+        let by1 = (p0[1].max(p1[1]) + r).ceil() as i64;
+        let bz0 = (p0[2].min(p1[2]) - r).floor() as i64;
+        let bz1 = (p0[2].max(p1[2]) + r).ceil() as i64;
+
+        let cx0 = bx0.max(min_x);
+        let cx1 = bx1.min(max_x);
+        let cy0 = by0.max(min_y);
+        let cy1 = by1.min(max_y);
+        let cz0 = bz0.max(min_z);
+        let cz1 = bz1.min(max_z);
+        if cx0 > cx1 || cy0 > cy1 || cz0 > cz1 {
+            continue;
+        }
+
+        let r_sq = r * r;
+        for wz in cz0..=cz1 {
+            for wy in cy0..=cy1 {
+                for wx in cx0..=cx1 {
+                    let d2 = point_to_segment_dist_sq([wx as f64, wy as f64, wz as f64], p0, p1);
+                    if d2 <= r_sq {
+                        let lx = (wx - min_x) as u8;
+                        let ly = (wy - min_y) as u8;
+                        let lz = (wz - min_z) as u8;
+                        debug_assert!(usize::from(lx) < CHUNK_SIZE);
+                        stamp(
+                            LocalPos::new(lx, ly, lz),
+                            WorldPos {
+                                x: wx,
+                                y: wy,
+                                z: wz,
+                            },
+                            trunk_material,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Stamp space-colonized leaf spheres.
+    if leaf_material != 0 {
+        for leaf in &skeleton.leaves {
+            let c = local_to_world_f64(anchor, frame, leaf.center);
+            let r = f64::from(leaf.radius_m);
+            let cx0 = ((c[0] - r).floor() as i64).max(min_x);
+            let cx1 = ((c[0] + r).ceil() as i64).min(max_x);
+            let cy0 = ((c[1] - r).floor() as i64).max(min_y);
+            let cy1 = ((c[1] + r).ceil() as i64).min(max_y);
+            let cz0 = ((c[2] - r).floor() as i64).max(min_z);
+            let cz1 = ((c[2] + r).ceil() as i64).min(max_z);
+            if cx0 > cx1 || cy0 > cy1 || cz0 > cz1 {
+                continue;
+            }
+            let r_sq = r * r;
+            for wz in cz0..=cz1 {
+                for wy in cy0..=cy1 {
+                    for wx in cx0..=cx1 {
+                        let dx = wx as f64 - c[0];
+                        let dy = wy as f64 - c[1];
+                        let dz = wz as f64 - c[2];
+                        if dx * dx + dy * dy + dz * dz <= r_sq {
+                            let lx = (wx - min_x) as u8;
+                            let ly = (wy - min_y) as u8;
+                            let lz = (wz - min_z) as u8;
+                            stamp(
+                                LocalPos::new(lx, ly, lz),
+                                WorldPos {
+                                    x: wx,
+                                    y: wy,
+                                    z: wz,
+                                },
+                                leaf_material,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn local_to_world_f64(
+    anchor: WorldPos,
+    frame: ([f64; 3], [f64; 3], [f64; 3]),
+    local: [f32; 3],
+) -> [f64; 3] {
+    let (u, up, v) = frame;
+    let lx = f64::from(local[0]);
+    let ly = f64::from(local[1]);
+    let lz = f64::from(local[2]);
+    [
+        anchor.x as f64 + u[0] * lx + up[0] * ly + v[0] * lz,
+        anchor.y as f64 + u[1] * lx + up[1] * ly + v[1] * lz,
+        anchor.z as f64 + u[2] * lx + up[2] * ly + v[2] * lz,
+    ]
+}
+
+fn point_to_segment_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+    let ab_len_sq = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    let t = if ab_len_sq > 1e-9 {
+        ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / ab_len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = p[0] - (a[0] + ab[0] * t);
+    let dy = p[1] - (a[1] + ab[1] * t);
+    let dz = p[2] - (a[2] + ab[2] * t);
+    dx * dx + dy * dy + dz * dz
+}
+
+fn max_lsystem_forward_chain(expanded: &str) -> u32 {
+    let mut stack = Vec::new();
+    let mut current = 0u32;
+    let mut best = 0u32;
+    for ch in expanded.chars() {
+        match ch {
+            'F' => {
+                current += 1;
+                best = best.max(current);
+            }
+            '[' => stack.push(current),
+            ']' => current = stack.pop().unwrap_or(0),
+            _ => {}
+        }
+    }
+    best
+}
+
+fn rotate_turtle_pitch(turtle: &mut TurtleState, angle: f32) {
+    let (s, c) = angle.sin_cos();
+    let h = turtle.heading;
+    let r = turtle.right;
+    turtle.heading = vec3_normalize([
+        h[0] * c + r[0] * s,
+        h[1] * c + r[1] * s,
+        h[2] * c + r[2] * s,
+    ]);
+    turtle.right = vec3_normalize([
+        r[0] * c - h[0] * s,
+        r[1] * c - h[1] * s,
+        r[2] * c - h[2] * s,
+    ]);
+}
+
+fn rotate_turtle_yaw(turtle: &mut TurtleState, angle: f32) {
+    let (s, c) = angle.sin_cos();
+    let h = turtle.heading;
+    let f = turtle.forward;
+    turtle.heading = vec3_normalize([
+        h[0] * c + f[0] * s,
+        h[1] * c + f[1] * s,
+        h[2] * c + f[2] * s,
+    ]);
+    turtle.forward = vec3_normalize([
+        f[0] * c - h[0] * s,
+        f[1] * c - h[1] * s,
+        f[2] * c - h[2] * s,
+    ]);
+}
+
+fn rotate_turtle_roll(turtle: &mut TurtleState, angle: f32) {
+    let (s, c) = angle.sin_cos();
+    let r = turtle.right;
+    let f = turtle.forward;
+    turtle.right = vec3_normalize([
+        r[0] * c + f[0] * s,
+        r[1] * c + f[1] * s,
+        r[2] * c + f[2] * s,
+    ]);
+    turtle.forward = vec3_normalize([
+        f[0] * c - r[0] * s,
+        f[1] * c - r[1] * s,
+        f[2] * c - r[2] * s,
+    ]);
+}
+
+#[inline]
+fn vec3_len(v: [f32; 3]) -> f32 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+#[inline]
+fn vec3_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+#[inline]
+fn vec3_normalize(v: [f32; 3]) -> [f32; 3] {
+    let len = vec3_len(v);
+    if len > 1e-6 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::VegetationRegistry;
+    use cosmos_core::biome::BiomeRegistry;
+    use cosmos_core::coord::WorldPos;
+    use cosmos_core::material::MaterialRegistry;
+
+    use super::{
+        MAX_TREE_EXTENT_M, VegetationLoadError, VegetationRegistry, generate_tree_skeleton,
+    };
+
+    fn biomes() -> BiomeRegistry {
+        BiomeRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/biomes.toml"
+        )))
+        .expect("parse biomes.toml")
+    }
+
+    fn materials() -> MaterialRegistry {
+        MaterialRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/materials.toml"
+        )))
+        .expect("parse materials.toml")
+    }
 
     #[test]
-    fn vegetation_asset_loads() {
+    fn vegetation_asset_loads_and_cross_references_validate() {
+        let biomes = biomes();
+        let materials = materials();
+        let registry = VegetationRegistry::from_toml_str_validated(
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/vegetation.toml"
+            )),
+            &biomes,
+            &materials,
+        )
+        .expect("validate vegetation.toml against biomes.toml and materials.toml");
+        assert!(registry.len() >= 5);
+        assert!(registry.get_by_name("oak").is_some());
+        assert!(registry.get_by_name("frost_pine").is_some());
+    }
+
+    #[test]
+    fn validation_rejects_nonexistent_biome_reference_fail_fast() {
+        let biomes = biomes();
+        let materials = materials();
+        let broken = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/vegetation.toml"
+        ))
+        .replace(
+            r#"biomes = ["tundra", "boreal_forest", "snow_forest", "ice_desert", "taiga", "glacier"]"#,
+            r#"biomes = ["frozen_forest"]"#,
+        );
+        let err = VegetationRegistry::from_toml_str_validated(&broken, &biomes, &materials)
+            .expect_err("nonexistent frozen_forest must fail fast");
+        assert!(
+            matches!(
+                err,
+                VegetationLoadError::UnknownBiome { ref species, ref biome }
+                if species == "frost_pine" && biome == "frozen_forest"
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn validation_rejects_unknown_material_and_invalid_si_angle_fail_fast() {
+        let biomes = biomes();
+        let materials = materials();
+
+        let bad_mat = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/vegetation.toml"
+        ))
+        .replacen("trunk_material = 6", "trunk_material = 999", 1);
+        let err = VegetationRegistry::from_toml_str_validated(&bad_mat, &biomes, &materials)
+            .expect_err("unknown trunk_material must fail fast");
+        assert!(matches!(
+            err,
+            VegetationLoadError::UnknownMaterial {
+                field: "trunk_material",
+                material: 999,
+                ..
+            }
+        ));
+
+        let degree_angle = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/vegetation.toml"
+        ))
+        .replacen("branch_angle = 0.41888", "branch_angle = 24.0", 1);
+        let err = VegetationRegistry::from_toml_str_validated(&degree_angle, &biomes, &materials)
+            .expect_err("non-SI degree branch_angle > pi must fail fast");
+        assert!(matches!(
+            err,
+            VegetationLoadError::InvalidField {
+                field: "lsystem.branch_angle",
+                ..
+            }
+        ));
+
+        let bad_kill = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/vegetation.toml"
+        ))
+        .replacen("kill_distance = 1.4", "kill_distance = 9.0", 1);
+        let err = VegetationRegistry::from_toml_str_validated(&bad_kill, &biomes, &materials)
+            .expect_err("kill_distance > influence_radius must fail fast");
+        assert!(matches!(
+            err,
+            VegetationLoadError::InvalidField {
+                field: "canopy_algorithm.kill_distance",
+                ..
+            }
+        ));
+
+        let mismatch = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/vegetation.toml"
+        ))
+        .replace(
+            r#"biomes = ["savanna", "tropical_forest", "temperate_forest"]"#,
+            r#"biomes = ["temperate_forest"]"#,
+        );
+        let err = VegetationRegistry::from_toml_str_validated(&mismatch, &biomes, &materials)
+            .expect_err("asymmetric biome<->species reference must fail fast");
+        assert!(matches!(
+            err,
+            VegetationLoadError::BiomeSpeciesMismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn space_colonization_parameters_shape_canopy_and_cactus_has_no_leaves() {
         let registry = VegetationRegistry::from_toml_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../assets/vegetation.toml"
         )))
         .expect("parse vegetation.toml");
-        assert!(registry.len() >= 4);
-        assert!(registry.get_by_name("oak").is_some());
+        let anchor = WorldPos {
+            x: 120,
+            y: 5000,
+            z: -84,
+        };
+
+        let oak = registry.get_by_name("oak").expect("oak");
+        let skel_a = generate_tree_skeleton(oak, 42, anchor);
+        let skel_b = generate_tree_skeleton(oak, 42, anchor);
+        assert_eq!(skel_a, skel_b, "skeleton generation must be deterministic");
+        assert!(!skel_a.segments.is_empty());
+        assert!(!skel_a.leaves.is_empty());
+        assert!(
+            skel_a.bounding_radius_m <= MAX_TREE_EXTENT_M + 1e-3,
+            "tree extent {} exceeded MAX_TREE_EXTENT_M {}",
+            skel_a.bounding_radius_m,
+            MAX_TREE_EXTENT_M
+        );
+
+        // Increasing attraction_points and influence_radius alters the colonized canopy.
+        let mut dense_oak = oak.clone();
+        dense_oak.canopy_algorithm.attraction_points = 180;
+        dense_oak.canopy_algorithm.influence_radius = 9.0;
+        dense_oak.canopy_algorithm.kill_distance = 1.0;
+        let skel_dense = generate_tree_skeleton(&dense_oak, 42, anchor);
+        assert_ne!(
+            skel_a.leaves, skel_dense.leaves,
+            "space-colonization parameters must directly govern canopy geometry"
+        );
+
+        let cactus = registry.get_by_name("cactus").expect("cactus");
+        let skel_cactus = generate_tree_skeleton(cactus, 42, anchor);
+        assert!(!skel_cactus.segments.is_empty());
+        assert!(
+            skel_cactus.leaves.is_empty(),
+            "columnar cactus with leaf_radius = 0 must generate zero leaf clusters"
+        );
     }
 }

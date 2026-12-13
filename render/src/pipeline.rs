@@ -40,6 +40,8 @@ pub enum ComputeShaderKind {
     Exposure,
     /// Final HDR/LDR composite pass.
     Composite,
+    /// `ComputeTAAU` temporal anti-aliasing and upscaling pass.
+    Taau,
 }
 
 impl ComputeShaderKind {
@@ -58,6 +60,7 @@ impl ComputeShaderKind {
         Self::BloomUpsample,
         Self::Exposure,
         Self::Composite,
+        Self::Taau,
     ];
 
     /// Human-readable label for pipeline creation and diagnostics.
@@ -77,6 +80,7 @@ impl ComputeShaderKind {
             Self::BloomUpsample => "bloom_upsample",
             Self::Exposure => "exposure",
             Self::Composite => "composite",
+            Self::Taau => "taau",
         }
     }
 
@@ -85,9 +89,12 @@ impl ComputeShaderKind {
     #[must_use]
     pub const fn scale(self) -> ComputePassScale {
         match self {
-            Self::Raymarch | Self::Shadow | Self::Shade | Self::Atmosphere | Self::Composite => {
-                ComputePassScale::Full
-            }
+            Self::Raymarch
+            | Self::Shadow
+            | Self::Shade
+            | Self::Atmosphere
+            | Self::Composite
+            | Self::Taau => ComputePassScale::Full,
             Self::Gi | Self::Denoise | Self::Reflect | Self::Volumetric => ComputePassScale::Half,
             Self::BloomExtract | Self::BloomDownsample | Self::BloomUpsample => {
                 ComputePassScale::BloomMip

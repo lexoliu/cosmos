@@ -8,6 +8,10 @@ use cosmos_core::voxel::Voxel;
 use cosmos_simulate::{ActiveChunks, SimKind};
 use cosmos_voxel::{ChunkData, VoxelWorld};
 
+use crate::poi::{
+    AnomalyFieldSample, OrbitalWreckTemplate, PoiChunkMetadata, orbital_wrecks_for_planet,
+    poi_chunk_metadata, query_anomaly_field,
+};
 use crate::{
     PlanetDef, PlanetRegistry, VegetationRegistry, generate_chunk, generate_chunks_parallel,
 };
@@ -96,6 +100,9 @@ impl GameWorld {
         behaviors: BehaviorTreeRegistry,
     ) -> Self {
         validate_fauna_registries(&biomes, &pois, &creatures, &behaviors);
+        vegetation
+            .validate_biomes(&biomes)
+            .unwrap_or_else(|error| panic!("{error}"));
         Self {
             voxels: VoxelWorld::new(),
             planets,
@@ -212,6 +219,34 @@ impl GameWorld {
             &self.biomes,
             world_pos,
         ))
+    }
+
+    /// Evaluate volumetric anomaly modifiers (`AntiGravity`, `Radiation`,
+    /// `TemperatureExtreme`) at `world_pos`.
+    #[must_use]
+    pub fn query_anomaly_field(&self, world_pos: WorldPos) -> AnomalyFieldSample {
+        let (coord, _) = world_pos.to_chunk_and_local();
+        let Some(planet) = self.covering_planet(coord) else {
+            return AnomalyFieldSample::default();
+        };
+        query_anomaly_field(planet, &self.pois, world_pos)
+    }
+
+    /// Collect deterministic POI loot container, guardian spawn, and anomaly
+    /// metadata intersecting `coord`.
+    #[must_use]
+    pub fn poi_metadata_for_chunk(&self, coord: ChunkCoord) -> PoiChunkMetadata {
+        let Some(planet) = self.covering_planet(coord) else {
+            return PoiChunkMetadata::default();
+        };
+        poi_chunk_metadata(planet, &self.pois, coord)
+    }
+
+    /// Enumerate deterministic orbital shipwreck `VoxelBody` templates in
+    /// vacuum orbit around `planet`.
+    #[must_use]
+    pub fn orbital_wrecks_for_planet(&self, planet: &PlanetDef) -> Vec<OrbitalWreckTemplate> {
+        orbital_wrecks_for_planet(planet, &self.pois)
     }
 
     pub fn ensure_chunk(&mut self, coord: ChunkCoord) -> Option<&ChunkData> {

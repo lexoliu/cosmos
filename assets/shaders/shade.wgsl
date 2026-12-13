@@ -105,10 +105,11 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
-/// Bilinear-ish 4-tap upsample of a half-resolution buffer.
+/// Bilinear-ish 4-tap upsample of a half-resolution buffer within the active
+/// DRS sub-viewport.
 fn upsample_half(tex: texture_2d<f32>, coord: vec2<i32>) -> vec3<f32> {
-    let size = textureDimensions(tex);
-    let limit = vec2<i32>(i32(size.x) - 1, i32(size.y) - 1);
+    let size = half_render_size(params.width, params.height);
+    let limit = vec2<i32>(max(i32(size.x) - 1, 0), max(i32(size.y) - 1, 0));
     let lo = vec2<i32>(min(coord.x / 2, limit.x), min(coord.y / 2, limit.y));
     let hi = vec2<i32>(min(lo.x + 1, limit.x), min(lo.y + 1, limit.y));
     let a = textureLoad(tex, lo, 0).rgb;

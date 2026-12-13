@@ -80,3 +80,25 @@ fn passes_share_the_params_struct_rather_than_redeclaring_it() {
         );
     }
 }
+
+/// Every stochastic pass must draw its random samples from the shared 128x128x64
+/// STBN 3D blue-noise texture rather than per-shader white-noise integer hashes.
+#[test]
+fn stochastic_passes_sample_stbn_blue_noise() {
+    let stochastic = [
+        ("shadow", sources::SHADOW_WGSL),
+        ("gi", sources::GI_WGSL),
+        ("reflect", sources::REFLECT_WGSL),
+        ("volumetric", sources::VOLUMETRIC_WGSL),
+    ];
+    for (label, source) in stochastic {
+        assert!(
+            source.contains("//!include \"common/stbn.wgsl\""),
+            "{label}.wgsl must include common/stbn.wgsl"
+        );
+        assert!(
+            !source.contains("hash3(") && !source.contains("hash2u(") && !source.contains("hash1("),
+            "{label}.wgsl must not seed rays with uncorrelated white-noise integer hashes"
+        );
+    }
+}

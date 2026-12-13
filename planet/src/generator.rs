@@ -112,6 +112,8 @@ pub fn generate_chunk(
 
     let mut surface_radii = vec![0.0_f64; CHUNK_VOLUME];
     let mut has_surface_or_interior = false;
+    let core_upper_bound =
+        planet.radius as f64 * 0.30 + (planet.radius as f64 * 0.02).min(64.0) + 1.0;
 
     for (index, cached_surface_radius) in surface_radii.iter_mut().enumerate() {
         let local = LocalPos::from_index(index);
@@ -122,8 +124,24 @@ pub fn generate_chunk(
         if distance <= surface_radius + 2.0 {
             has_surface_or_interior = true;
         }
+        let in_sea = distance > surface_radius
+            && planet
+                .sea_level
+                .is_some_and(|sea_r| distance <= sea_r as f64 && planet.sea_material != 0);
+        let in_atmo = planet.has_atmosphere && distance < outer_atmosphere_r;
+        if distance > surface_radius && !in_sea && !in_atmo {
+            chunk.set(
+                local,
+                Voxel::VACUUM.with_temperature_kelvin(DEEP_SPACE_TEMP_K),
+            );
+            continue;
+        }
         let subsurface_radius = (surface_radius - 5.0).max(0.0);
-        let core_radius = core_radius_from_unit(planet, &terrain_noise, r_hat);
+        let core_radius = if distance <= core_upper_bound {
+            core_radius_from_unit(planet, &terrain_noise, r_hat)
+        } else {
+            0.0
+        };
         let depth_below_surface = (surface_radius - distance).floor() as i64;
         let sample =
             biome_sampler.sample_3d(planet, &planet_biomes, r_hat, distance, surface_radius);
@@ -149,10 +167,7 @@ pub fn generate_chunk(
                     sample.pressure_pa,
                 )
             }
-        } else if planet
-            .sea_level
-            .is_some_and(|sea_r| distance <= sea_r as f64 && planet.sea_material != 0)
-        {
+        } else if in_sea {
             Voxel::new(
                 VACUUM_MATERIAL_ID,
                 planet.sea_material,
@@ -160,10 +175,8 @@ pub fn generate_chunk(
                 sample.temperature_k,
                 sample.pressure_pa,
             )
-        } else if planet.has_atmosphere && distance < outer_atmosphere_r {
-            make_open_air_or_vacuum(planet, distance, sample.temperature_k)
         } else {
-            Voxel::VACUUM.with_temperature_kelvin(DEEP_SPACE_TEMP_K)
+            make_open_air_or_vacuum(planet, distance, sample.temperature_k)
         };
 
         chunk.set(local, voxel);

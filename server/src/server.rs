@@ -5715,6 +5715,16 @@ mod tests {
         };
         let _ = server.world.set_voxel_lazy(harvest_pos, Voxel::solid(4));
         let _ = server.world.set_voxel_lazy(plant_pos, Voxel::solid(3));
+        for dy in 1..=16 {
+            let _ = server.world.set_voxel_lazy(
+                WorldPos {
+                    x: plant_pos.x,
+                    y: plant_pos.y + dy,
+                    z: plant_pos.z,
+                },
+                Voxel::VACUUM,
+            );
+        }
         let (coord, harvest_local) = harvest_pos.to_chunk_and_local();
         let (_, plant_local) = plant_pos.to_chunk_and_local();
         server.agriculture.insert(
@@ -5822,6 +5832,16 @@ mod tests {
         };
         let _ = server.world.set_voxel_lazy(harvest_pos, Voxel::solid(4));
         let _ = server.world.set_voxel_lazy(plant_pos, Voxel::solid(3));
+        for dy in 1..=16 {
+            let _ = server.world.set_voxel_lazy(
+                WorldPos {
+                    x: plant_pos.x,
+                    y: plant_pos.y + dy,
+                    z: plant_pos.z,
+                },
+                Voxel::VACUUM,
+            );
+        }
         let (coord, harvest_local) = harvest_pos.to_chunk_and_local();
         let (_, plant_local) = plant_pos.to_chunk_and_local();
         server.agriculture.insert(

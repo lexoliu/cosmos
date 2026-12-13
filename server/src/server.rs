@@ -58,9 +58,9 @@ use cosmos_script::{
     SignalSampleKey, sensor_distance_ahead,
 };
 use cosmos_storage::{
-    ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerBodyPartRecord,
-    PlayerBodyRecord, PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord, ScriptRecord,
-    StorageDatabase, world_pos_key,
+    CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerBodyPartRecord, PlayerBodyRecord,
+    PlayerEquipmentRecord, PlayerPubkey, PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord,
+    ScriptRecord, StorageDatabase, encode_chunk_bundle, world_pos_key,
 };
 use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
@@ -405,6 +405,7 @@ struct ConnectedClient {
 struct PlayerState {
     player: PlayerId,
     session: SessionId,
+    public_key: PlayerPubkey,
     identity_code: IdentityCode,
     display_name: String,
     mode: ServerPlayerMode,
@@ -1344,6 +1345,7 @@ impl Server {
             .collect::<Vec<_>>();
         let player = PlayerId(self.next_player_id);
         self.next_player_id += 1;
+        let public_key = identity.public_key_bytes();
         let identity_code = identity.code();
         let display_name = identity.display_name().as_str().to_owned();
         let spawn = self
@@ -1352,7 +1354,7 @@ impl Server {
             .expect("start planet spawn point missing");
         let saved = self
             .storage
-            .load_player(session.0)
+            .load_player(public_key)
             .expect("load persisted player record");
         let (position, inventory, achievements) = if let Some(record) = saved {
             (
@@ -1378,6 +1380,7 @@ impl Server {
         self.players.push(PlayerState {
             player,
             session,
+            public_key,
             identity_code,
             display_name,
             mode: self.config.default_player_mode,
@@ -1393,7 +1396,7 @@ impl Server {
                 .expect("load persisted chat history")
                 .into_iter()
                 .map(|record| {
-                    ServerPacket::chat_broadcast(record.sender, record.content).into_routed()
+                    ServerPacket::chat_broadcast(record.sender_name, record.content).into_routed()
                 }),
         );
         if !roster.is_empty() {
@@ -1913,17 +1916,17 @@ impl Server {
         if content.trim_start().starts_with('/') {
             return self.handle_admin_chat_command(session, &content);
         }
-        let sender = self.player_for_session(session).display_name.clone();
-        let timestamp_millis = self.tick.0 * self.config.tick_millis();
+        let player_state = self.player_for_session(session);
+        let sender = player_state.display_name.clone();
+        let sender_pubkey = player_state.public_key;
+        let unix_ms = self.tick.0 * self.config.tick_millis();
         self.storage
-            .append_chat(
-                timestamp_millis,
-                &cosmos_storage::ChatRecord {
-                    timestamp_millis,
-                    sender: sender.clone(),
-                    content: content.clone(),
-                },
-            )
+            .append_chat(&cosmos_storage::ChatRecord {
+                unix_ms,
+                sender_pubkey,
+                sender_name: sender.clone(),
+                content: content.clone(),
+            })
             .expect("persist chat record");
         PacketOutcome::from_direct(vec![
             ServerPacket::chat_broadcast(sender, content).into_routed(),
@@ -2256,19 +2259,14 @@ impl Server {
 
     #[cfg(test)]
     fn reload_chunk(&mut self, coord: ChunkCoord) {
-        let Some(record) = self
+        let Some(bundle) = self
             .storage
-            .load_chunk(cosmos_storage::chunk_coord_key(coord))
+            .load_chunk_bundle(coord)
             .expect("load persisted chunk")
         else {
             return;
         };
-        let packet = ChunkDataPacket {
-            coord: record.coord,
-            compressed_bytes: record.compressed_chunk,
-        };
-        let chunk = packet.decode_chunk().expect("decode persisted chunk");
-        self.world.voxels_mut().insert_chunk(chunk);
+        self.world.voxels_mut().insert_chunk(bundle.chunk);
     }
 
     fn persist_dirty_chunks(&mut self) {
@@ -2283,11 +2281,7 @@ impl Server {
             .iter()
             .filter_map(|&coord| {
                 let chunk = self.world.voxels().get_chunk(coord)?;
-                let packet = ChunkDataPacket::encode_chunk(chunk).expect("encode dirty chunk");
-                Some(ChunkRecord {
-                    coord,
-                    compressed_chunk: packet.compressed_bytes,
-                })
+                Some(encode_chunk_bundle(chunk, None).expect("encode dirty chunk"))
             })
             .collect::<Vec<_>>();
         let batch = records
@@ -2370,19 +2364,17 @@ impl Server {
         let (unlocked, progress) = state.achievements.snapshot();
         self.storage
             .write_player(
-                state.session.0,
+                state.public_key,
                 &PlayerRecord {
                     position: state.position,
+                    rotation: [0.0, 0.0, 0.0, 1.0],
                     inventory: state.inventory.clone(),
                     selected_slot: 0,
-                    stats: PlayerStatsRecord {
-                        health: 100,
-                        hunger: 100,
-                        oxygen: 100,
-                        body_temperature: 100,
-                        radiation: 0,
-                    },
-                    body: PlayerBodyRecord::uniform(PlayerBodyPartRecord::new(100, 0)),
+                    equipment: PlayerEquipmentRecord::default(),
+                    stats: PlayerStatsRecord::default(),
+                    body: PlayerBodyRecord::uniform(PlayerBodyPartRecord::new(100.0, 0)),
+                    blueprints: Vec::new(),
+                    tech_unlocked: Vec::new(),
                     achievements: cosmos_storage::PlayerAchievementRecord { unlocked, progress },
                 },
             )
@@ -2612,14 +2604,10 @@ impl Server {
 
     fn restore_chunks(&mut self) {
         for record in self.storage.load_chunks().expect("load persisted chunks") {
-            let packet = ChunkDataPacket {
-                coord: record.coord,
-                compressed_bytes: record.compressed_chunk,
-            };
-            let chunk = packet.decode_chunk().unwrap_or_else(|error| {
+            let bundle = cosmos_storage::decode_chunk_bundle(&record).unwrap_or_else(|error| {
                 panic!("decode persisted chunk {:?}: {error}", record.coord)
             });
-            self.world.voxels_mut().insert_chunk(chunk);
+            self.world.voxels_mut().insert_chunk(bundle.chunk);
         }
         self.world.voxels_mut().clear_render_dirty();
         self.world.voxels_mut().clear_storage_dirty();
@@ -2745,11 +2733,7 @@ impl Server {
                 },
             );
             self.script_runtime
-                .validate_and_upsert_with_cache(
-                    &self.script_validator,
-                    processor,
-                    record.compiled_cache.as_deref(),
-                )
+                .validate_and_upsert_with_cache(&self.script_validator, processor, None)
                 .unwrap_or_else(|error| {
                     panic!("restore persisted script at {:?}: {error}", record.pos)
                 });
@@ -2823,10 +2807,6 @@ impl Server {
                     }),
                 }),
             },
-            compiled_cache: self
-                .script_runtime
-                .serialize_compiled_module(processor.id)
-                .expect("serialize processor compiled cache"),
             disk_pages: self.serialized_disk_pages(processor.pos),
             running,
         }
@@ -5278,7 +5258,6 @@ mod tests {
             .expect("load persisted scripts");
         assert_eq!(persisted_scripts.len(), 1);
         assert_eq!(persisted_scripts[0].1.pos, processor_pos);
-        assert!(persisted_scripts[0].1.compiled_cache.is_none());
         assert!(matches!(
             &persisted_scripts[0].1.program,
             ScriptProgram::Python(PythonSource { source_text }) if source_text == source
@@ -7308,7 +7287,6 @@ mod tests {
         script_id: ScriptId,
         editor_buffer: &str,
         program: ScriptProgram,
-        expect_compiled_cache: bool,
         expected_output: &str,
         expected_material: u16,
     ) {
@@ -7345,10 +7323,6 @@ mod tests {
             .expect("load persisted scripts");
         assert_eq!(persisted_scripts.len(), 1);
         assert_eq!(persisted_scripts[0].1.pos, processor_pos);
-        assert_eq!(
-            persisted_scripts[0].1.compiled_cache.is_some(),
-            expect_compiled_cache
-        );
         assert!(persisted_scripts[0].1.running);
         drop(server);
 
@@ -7390,7 +7364,6 @@ mod tests {
             ScriptProgram::Python(PythonSource {
                 source_text: source.into(),
             }),
-            false,
             "python-restart-ok",
             4,
         );
@@ -7419,7 +7392,6 @@ mod tests {
             ScriptProgram::Wasm(WasmComponent {
                 component_bytes: tick_wasm(module_body),
             }),
-            true,
             "wasm-restart-ok",
             6,
         );

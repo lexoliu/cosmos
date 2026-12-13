@@ -1,32 +1,43 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context;
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
-use tokio::sync::mpsc;
+use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_core::voxel::Voxel;
+use cosmos_voxel::VoxelWorld;
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, WriteTransaction};
+use rustc_hash::FxHashMap;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
-use crate::facade::{DirtyChunk, StorageCommand};
+use crate::codec::{DecodedChunkBundle, decode_chunk_bundle};
+use crate::error::{SchemaError, StorageError};
+use crate::facade::{DirtyChunk, StorageCommand, StorageFacade};
+use crate::migrations::{
+    CHAT_TABLE, CHUNK_TABLE, CREATURE_TABLE, EVENT_TABLE, MACHINE_TABLE, META_CHECKPOINT_EVENT_SEQ,
+    META_NEXT_CHAT_SEQ, META_NEXT_EVENT_SEQ, META_TABLE, META_WORLD_TICK, PLACED_VOXEL_TABLE,
+    PLAYER_TABLE, SCRIPT_TABLE, initialize_fresh_schema, read_meta_u64, read_schema_version,
+    validate_or_migrate,
+};
 use crate::record::{
-    CHUNK_KEY_LEN, ChatRecord, CreatureRecord, MachineRecord, PlayerRecord, ScriptRecord,
-    WORLD_POS_KEY_LEN, world_pos_from_key, world_pos_key,
+    CHUNK_KEY_LEN, ChatRecord, ChunkAgriRecord, ChunkRecord, CreatureRecord, MachineRecord,
+    PlayerPubkey, PlayerRecord, ScriptRecord, WORLD_POS_KEY_LEN, WorldEvent, WorldEventKind,
+    chunk_coord_from_key, chunk_coord_key, voxel_from_si, world_blake3_hash, world_pos_from_key,
+    world_pos_key,
 };
 
-const CHUNK_TABLE: TableDefinition<[u8; CHUNK_KEY_LEN], &[u8]> = TableDefinition::new("chunk");
-const SCRIPT_TABLE: TableDefinition<[u8; WORLD_POS_KEY_LEN], &[u8]> =
-    TableDefinition::new("script");
-const MACHINE_TABLE: TableDefinition<[u8; WORLD_POS_KEY_LEN], &[u8]> =
-    TableDefinition::new("machine");
-const CHAT_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("chat");
-const CREATURE_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("creature");
-const PLAYER_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("player");
-const PLACED_VOXEL_TABLE: TableDefinition<[u8; WORLD_POS_KEY_LEN], &[u8]> =
-    TableDefinition::new("placed_voxel");
-const EVENT_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("event");
+/// Default bounded capacity of `CHAT_TABLE` before oldest messages are ring-pruned.
+pub const DEFAULT_CHAT_HISTORY_LIMIT: usize = 100_000;
 
+/// Batching and retention policy for [`StorageWorker`] and [`StorageDatabase`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageBatchPolicy {
+    /// Maximum dirty chunks buffered before forcing a `CHUNK_TABLE` flush.
     pub max_dirty_chunks: usize,
+    /// Maximum interval in seconds before buffered dirty chunks are flushed.
     pub flush_interval_seconds: u64,
+    /// Maximum number of messages retained in `CHAT_TABLE`.
+    pub max_chat_history: usize,
 }
 
 impl Default for StorageBatchPolicy {
@@ -34,355 +45,555 @@ impl Default for StorageBatchPolicy {
         Self {
             max_dirty_chunks: 100,
             flush_interval_seconds: 5,
+            max_chat_history: DEFAULT_CHAT_HISTORY_LIMIT,
         }
     }
 }
 
-#[derive(Debug)]
-pub struct StorageWorker {
-    rx: mpsc::Receiver<StorageCommand>,
-    policy: StorageBatchPolicy,
-    db: StorageDatabase,
-    next_event_id: u64,
+/// World state reconstructed from the latest chunk checkpoint plus replayed `EVENT_TABLE` WAL.
+#[derive(Debug, Default)]
+pub struct RecoveredWorld {
+    /// Recovered authoritative simulation tick.
+    pub world_tick: u64,
+    /// Recovered voxel chunks (including `latent_heat_j` and `ChunkBlockEntities`).
+    pub world: VoxelWorld,
+    /// Recovered sparse per-chunk agriculture overlays.
+    pub agri: FxHashMap<ChunkCoord, ChunkAgriRecord>,
+    /// Number of WAL events replayed on top of the chunk checkpoint.
+    pub replayed_events: usize,
 }
 
-#[derive(Debug)]
+impl RecoveredWorld {
+    /// Applies a single deterministic [`WorldEvent`] onto this world state.
+    pub fn apply_event(&mut self, event: &WorldEvent) {
+        self.world_tick = self.world_tick.max(event.tick);
+        match &event.kind {
+            WorldEventKind::SetVoxel {
+                pos,
+                material,
+                fluid_type,
+                fluid_level,
+                temperature_k,
+                pressure_pa,
+            } => {
+                let voxel = voxel_from_si(
+                    *material,
+                    *fluid_type,
+                    *fluid_level,
+                    *temperature_k,
+                    *pressure_pa,
+                );
+                let _ = self.world.set_voxel(*pos, voxel);
+            }
+            WorldEventKind::ClearVoxel { pos } => {
+                let _ = self.world.set_voxel(*pos, Voxel::VACUUM);
+            }
+            WorldEventKind::SetLatentHeat { pos, joules } => {
+                let (coord, local) = pos.to_chunk_and_local();
+                let chunk = self.world.get_or_create_chunk(coord);
+                chunk.set_latent_heat_j(local, *joules);
+            }
+            WorldEventKind::SetBlockEntity { pos, entity } => {
+                let (coord, local) = pos.to_chunk_and_local();
+                let chunk = self.world.get_or_create_chunk(coord);
+                let _ = chunk.insert_block_entity(local, entity.clone());
+            }
+            WorldEventKind::RemoveBlockEntity { pos } => {
+                let (coord, local) = pos.to_chunk_and_local();
+                if let Some(chunk) = self.world.get_chunk_mut(coord) {
+                    let _ = chunk.remove_block_entity(local);
+                }
+            }
+            WorldEventKind::SetAgriState { pos, crop, soil } => {
+                let (coord, local) = pos.to_chunk_and_local();
+                let entry = self.agri.entry(coord).or_default();
+                match crop {
+                    Some(c) => {
+                        entry.crops.insert(local, c.clone());
+                    }
+                    None => {
+                        entry.crops.remove(&local);
+                    }
+                }
+                match soil {
+                    Some(s) => {
+                        entry.soils.insert(local, s.clone());
+                    }
+                    None => {
+                        entry.soils.remove(&local);
+                    }
+                }
+                if entry.crops.is_empty() && entry.soils.is_empty() {
+                    self.agri.remove(&coord);
+                }
+            }
+            WorldEventKind::TickAdvance { world_tick } => {
+                self.world_tick = self.world_tick.max(*world_tick);
+            }
+            WorldEventKind::TradeExecuted { .. } => {}
+        }
+    }
+
+    /// Computes the deterministic `blake3` digest of the recovered world state.
+    #[must_use]
+    pub fn world_hash(&self) -> blake3::Hash {
+        world_blake3_hash(self.world_tick, &self.world, &self.agri)
+    }
+}
+
+/// Handle to the `redb` database with schema validation, migrations, and WAL operations.
+#[derive(Debug, Clone)]
 pub struct StorageDatabase {
     path: PathBuf,
-    db: Database,
+    db: Arc<Database>,
+    max_chat_history: usize,
 }
 
 impl StorageDatabase {
-    pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let db = Database::create(&path)
-            .with_context(|| format!("open redb database at {}", path.display()))?;
-        let write = db.begin_write().context("begin redb write")?;
-        {
-            let _ = write.open_table(CHUNK_TABLE).context("open chunk table")?;
-            let _ = write
-                .open_table(SCRIPT_TABLE)
-                .context("open script table")?;
-            let _ = write
-                .open_table(MACHINE_TABLE)
-                .context("open machine table")?;
-            let _ = write.open_table(CHAT_TABLE).context("open chat table")?;
-            let _ = write
-                .open_table(CREATURE_TABLE)
-                .context("open creature table")?;
-            let _ = write
-                .open_table(PLAYER_TABLE)
-                .context("open player table")?;
-            let _ = write
-                .open_table(PLACED_VOXEL_TABLE)
-                .context("open placed voxel table")?;
-            let _ = write.open_table(EVENT_TABLE).context("open event table")?;
-        }
-        write.commit().context("commit redb schema init")?;
-        Ok(Self { path, db })
+    /// Opens or creates a `world.redb` database at `path`, validating `META_TABLE` schema version
+    /// and running sequential migrations if older than [`crate::migrations::CURRENT_SCHEMA_VERSION`].
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if opening `redb`, schema validation, or migration fails.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::open_with_policy(path, StorageBatchPolicy::default())
     }
 
+    /// Opens or creates a `world.redb` database using an explicit [`StorageBatchPolicy`].
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if opening `redb`, schema validation, or migration fails.
+    pub fn open_with_policy(
+        path: impl AsRef<Path>,
+        policy: StorageBatchPolicy,
+    ) -> Result<Self, StorageError> {
+        let path = path.as_ref().to_path_buf();
+        let is_brand_new = !path.exists() || path.metadata().is_ok_and(|m| m.len() == 0);
+        let db = Database::create(&path)?;
+        if is_brand_new {
+            initialize_fresh_schema(&db)?;
+        } else {
+            validate_or_migrate(&db)?;
+        }
+        Ok(Self {
+            path,
+            db: Arc::new(db),
+            max_chat_history: policy.max_chat_history,
+        })
+    }
+
+    /// Returns a copy of this handle with a custom bounded chat history capacity.
+    #[must_use]
+    pub const fn with_max_chat_history(mut self, max_chat_history: usize) -> Self {
+        self.max_chat_history = max_chat_history;
+        self
+    }
+
+    /// Filesystem path of the underlying `redb` database.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    pub fn write_chunk_batch(&self, chunks: &[DirtyChunk]) -> anyhow::Result<()> {
+    /// Reads the database schema version from `META_TABLE`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if `META_TABLE` cannot be read or `"schema_version"` is missing.
+    pub fn schema_version(&self) -> Result<u32, StorageError> {
+        read_schema_version(&self.db)?.ok_or(StorageError::Schema(SchemaError::SchemaMissing))
+    }
+
+    /// Reads the latest persisted `world_tick` from `META_TABLE`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if `META_TABLE` cannot be read or is corrupt.
+    pub fn world_tick(&self) -> Result<u64, StorageError> {
+        let read = self.db.begin_read()?;
+        let meta = read.open_table(META_TABLE)?;
+        read_meta_u64(&meta, META_WORLD_TICK)
+    }
+
+    /// Reads the next monotonic `CHAT_TABLE` sequence ID from `META_TABLE`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if `META_TABLE` cannot be read or is corrupt.
+    pub fn next_chat_seq(&self) -> Result<u64, StorageError> {
+        let read = self.db.begin_read()?;
+        let meta = read.open_table(META_TABLE)?;
+        read_meta_u64(&meta, META_NEXT_CHAT_SEQ)
+    }
+
+    /// Reads the next monotonic `EVENT_TABLE` sequence ID from `META_TABLE`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if `META_TABLE` cannot be read or is corrupt.
+    pub fn next_event_seq(&self) -> Result<u64, StorageError> {
+        let read = self.db.begin_read()?;
+        let meta = read.open_table(META_TABLE)?;
+        read_meta_u64(&meta, META_NEXT_EVENT_SEQ)
+    }
+
+    /// Reads the checkpoint WAL watermark `checkpoint_event_seq` from `META_TABLE`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if `META_TABLE` cannot be read or is corrupt.
+    pub fn checkpoint_event_seq(&self) -> Result<u64, StorageError> {
+        let read = self.db.begin_read()?;
+        let meta = read.open_table(META_TABLE)?;
+        read_meta_u64(&meta, META_CHECKPOINT_EVENT_SEQ)
+    }
+
+    /// Writes a batch of compressed dirty chunks into `CHUNK_TABLE`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the write transaction fails.
+    pub fn write_chunk_batch(&self, chunks: &[DirtyChunk]) -> Result<(), StorageError> {
         if chunks.is_empty() {
             return Ok(());
         }
-        let write = self.db.begin_write().context("begin chunk write")?;
+        let write = self.db.begin_write()?;
         {
-            let mut table = write
-                .open_table(CHUNK_TABLE)
-                .context("open chunk table for write")?;
+            let mut table = write.open_table(CHUNK_TABLE)?;
             for chunk in chunks {
-                let key = crate::record::chunk_coord_key(chunk.record.coord);
-                table
-                    .insert(key, bitcode::encode(&chunk.record).as_slice())
-                    .context("insert chunk record")?;
+                let key = chunk_coord_key(chunk.record.coord);
+                table.insert(key, chunk.record.compressed_chunk.as_slice())?;
             }
         }
-        write.commit().context("commit chunk batch")?;
+        write.commit()?;
         Ok(())
     }
 
+    /// Atomically persists a chunk checkpoint at `world_tick`, updates `META_WORLD_TICK`,
+    /// advances `META_CHECKPOINT_EVENT_SEQ`, and prunes superseded WAL events from `EVENT_TABLE`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the write transaction fails.
+    pub fn commit_checkpoint(
+        &self,
+        world_tick: u64,
+        chunks: &[DirtyChunk],
+    ) -> Result<(), StorageError> {
+        let write = self.db.begin_write()?;
+        {
+            let mut chunk_table = write.open_table(CHUNK_TABLE)?;
+            for chunk in chunks {
+                let key = chunk_coord_key(chunk.record.coord);
+                chunk_table.insert(key, chunk.record.compressed_chunk.as_slice())?;
+            }
+        }
+        let next_event_seq = {
+            let mut meta = write.open_table(META_TABLE)?;
+            let next_event_seq = read_meta_u64(&meta, META_NEXT_EVENT_SEQ)?;
+            meta.insert(META_WORLD_TICK, world_tick.to_le_bytes().as_slice())?;
+            meta.insert(
+                META_CHECKPOINT_EVENT_SEQ,
+                next_event_seq.to_le_bytes().as_slice(),
+            )?;
+            next_event_seq
+        };
+        prune_events_before(&write, next_event_seq)?;
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Writes a single programmable script record by full 24-byte `WorldPos` key.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the write transaction fails.
     pub fn write_script(
         &self,
         key: [u8; WORLD_POS_KEY_LEN],
         record: &ScriptRecord,
-    ) -> anyhow::Result<()> {
-        let write = self.db.begin_write().context("begin script write")?;
+    ) -> Result<(), StorageError> {
+        let write = self.db.begin_write()?;
         {
-            let mut table = write
-                .open_table(SCRIPT_TABLE)
-                .context("open script table for write")?;
-            table
-                .insert(key, bitcode::encode(record).as_slice())
-                .context("insert script record")?;
+            let mut table = write.open_table(SCRIPT_TABLE)?;
+            table.insert(key, bitcode::encode(record).as_slice())?;
         }
-        write.commit().context("commit script write")?;
+        write.commit()?;
         Ok(())
     }
 
-    pub fn replace_scripts(&self, scripts: &[ScriptRecord]) -> anyhow::Result<()> {
-        let write = self.db.begin_write().context("begin script batch write")?;
+    /// Replaces the contents of `SCRIPT_TABLE` with `scripts`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the write transaction fails.
+    pub fn replace_scripts(&self, scripts: &[ScriptRecord]) -> Result<(), StorageError> {
+        let write = self.db.begin_write()?;
         {
-            let mut table = write
-                .open_table(SCRIPT_TABLE)
-                .context("open script table for batch write")?;
+            let mut table = write.open_table(SCRIPT_TABLE)?;
             let mut existing = Vec::new();
-            for entry in table.iter().context("iterate script table")? {
-                let (key, _) = entry.context("read script entry")?;
+            for entry in table.iter()? {
+                let (key, _) = entry?;
                 existing.push(key.value());
             }
             for key in existing {
                 if scripts
                     .iter()
-                    .any(|record| crate::record::world_pos_key(record.pos) == key)
+                    .any(|record| world_pos_key(record.pos) == key)
                 {
                     continue;
                 }
-                table.remove(key).context("remove stale script record")?;
+                table.remove(key)?;
             }
             for record in scripts {
-                table
-                    .insert(
-                        crate::record::world_pos_key(record.pos),
-                        bitcode::encode(record).as_slice(),
-                    )
-                    .context("insert script record")?;
+                table.insert(
+                    world_pos_key(record.pos),
+                    bitcode::encode(record).as_slice(),
+                )?;
             }
         }
-        write.commit().context("commit script batch")?;
+        write.commit()?;
         Ok(())
     }
 
-    pub fn replace_machines(&self, machines: &[MachineRecord]) -> anyhow::Result<()> {
-        let write = self.db.begin_write().context("begin machine batch write")?;
+    /// Replaces the contents of `MACHINE_TABLE` with `machines`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the write transaction fails.
+    pub fn replace_machines(&self, machines: &[MachineRecord]) -> Result<(), StorageError> {
+        let write = self.db.begin_write()?;
         {
-            let mut table = write
-                .open_table(MACHINE_TABLE)
-                .context("open machine table for batch write")?;
+            let mut table = write.open_table(MACHINE_TABLE)?;
             let mut existing = Vec::new();
-            for entry in table.iter().context("iterate machine table")? {
-                let (key, _) = entry.context("read machine entry")?;
+            for entry in table.iter()? {
+                let (key, _) = entry?;
                 existing.push(key.value());
             }
             for key in existing {
                 if machines
                     .iter()
-                    .any(|record| crate::record::world_pos_key(record.pos) == key)
+                    .any(|record| world_pos_key(record.pos) == key)
                 {
                     continue;
                 }
-                table.remove(key).context("remove stale machine record")?;
+                table.remove(key)?;
             }
             for record in machines {
-                table
-                    .insert(
-                        crate::record::world_pos_key(record.pos),
-                        bitcode::encode(record).as_slice(),
-                    )
-                    .context("insert machine record")?;
+                table.insert(
+                    world_pos_key(record.pos),
+                    bitcode::encode(record).as_slice(),
+                )?;
             }
         }
-        write.commit().context("commit machine batch")?;
+        write.commit()?;
         Ok(())
     }
 
-    pub fn append_chat(&self, timestamp_millis: u64, record: &ChatRecord) -> anyhow::Result<()> {
-        let write = self.db.begin_write().context("begin chat write")?;
-        {
-            let mut table = write
-                .open_table(CHAT_TABLE)
-                .context("open chat table for write")?;
-            table
-                .insert(timestamp_millis, bitcode::encode(record).as_slice())
-                .context("insert chat record")?;
-        }
-        write.commit().context("commit chat write")?;
-        Ok(())
+    /// Appends a chat message under the next monotonic `u64` sequence ID, ring-pruning
+    /// oldest messages when `CHAT_TABLE` exceeds `max_chat_history`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the write transaction fails.
+    pub fn append_chat(&self, record: &ChatRecord) -> Result<u64, StorageError> {
+        let write = self.db.begin_write()?;
+        let seq = append_chat_in_tx(&write, record, self.max_chat_history)?;
+        write.commit()?;
+        Ok(seq)
     }
 
-    pub fn append_event(&self, event_id: u64, bytes: &[u8]) -> anyhow::Result<()> {
-        let write = self.db.begin_write().context("begin event write")?;
-        {
-            let mut table = write
-                .open_table(EVENT_TABLE)
-                .context("open event table for write")?;
-            table.insert(event_id, bytes).context("insert event")?;
-        }
-        write.commit().context("commit event write")?;
-        Ok(())
+    /// Appends a single [`WorldEvent`] to `EVENT_TABLE` under the next monotonic sequence ID.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the write transaction fails.
+    pub fn append_event(&self, event: &WorldEvent) -> Result<u64, StorageError> {
+        let next = self.append_events(std::slice::from_ref(event))?;
+        Ok(next - 1)
     }
 
-    pub fn replace_creatures(&self, creatures: &[CreatureRecord]) -> anyhow::Result<()> {
-        let write = self.db.begin_write().context("begin creature write")?;
+    /// Appends a slice of [`WorldEvent`]s to `EVENT_TABLE` atomically in one transaction,
+    /// returning the updated `next_event_seq`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the write transaction fails.
+    pub fn append_events(&self, events: &[WorldEvent]) -> Result<u64, StorageError> {
+        let write = self.db.begin_write()?;
+        let next_seq = append_events_in_tx(&write, events)?;
+        write.commit()?;
+        Ok(next_seq)
+    }
+
+    /// Replaces the contents of `CREATURE_TABLE` with `creatures`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the write transaction fails.
+    pub fn replace_creatures(&self, creatures: &[CreatureRecord]) -> Result<(), StorageError> {
+        let write = self.db.begin_write()?;
         {
-            let mut table = write
-                .open_table(CREATURE_TABLE)
-                .context("open creature table for write")?;
+            let mut table = write.open_table(CREATURE_TABLE)?;
             let mut existing = Vec::new();
-            for entry in table.iter().context("iterate creature table")? {
-                let (key, _) = entry.context("read creature entry")?;
+            for entry in table.iter()? {
+                let (key, _) = entry?;
                 existing.push(key.value());
             }
             for id in existing {
                 if creatures.iter().any(|creature| creature.id == id) {
                     continue;
                 }
-                table.remove(id).context("remove stale creature record")?;
+                table.remove(id)?;
             }
             for creature in creatures {
-                table
-                    .insert(creature.id, bitcode::encode(creature).as_slice())
-                    .context("insert creature record")?;
+                table.insert(creature.id, bitcode::encode(creature).as_slice())?;
             }
         }
-        write.commit().context("commit creature batch")?;
+        write.commit()?;
         Ok(())
     }
 
-    pub fn write_player(&self, player_id: u64, record: &PlayerRecord) -> anyhow::Result<()> {
-        let write = self.db.begin_write().context("begin player write")?;
-        {
-            let mut table = write
-                .open_table(PLAYER_TABLE)
-                .context("open player table for write")?;
-            table
-                .insert(player_id, bitcode::encode(record).as_slice())
-                .context("insert player record")?;
-        }
-        write.commit().context("commit player write")?;
-        Ok(())
-    }
-
-    pub fn replace_placed_voxels(
+    /// Persists a player record keyed by full 32-byte Ed25519 public key.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the write transaction fails.
+    pub fn write_player(
         &self,
-        positions: &[cosmos_core::coord::WorldPos],
-    ) -> anyhow::Result<()> {
-        let write = self.db.begin_write().context("begin placed voxel write")?;
+        pubkey: PlayerPubkey,
+        record: &PlayerRecord,
+    ) -> Result<(), StorageError> {
+        let write = self.db.begin_write()?;
         {
-            let mut table = write
-                .open_table(PLACED_VOXEL_TABLE)
-                .context("open placed voxel table for write")?;
+            let mut table = write.open_table(PLAYER_TABLE)?;
+            table.insert(pubkey, bitcode::encode(record).as_slice())?;
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Replaces the contents of `PLACED_VOXEL_TABLE` with full 24-byte `WorldPos` keys.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the write transaction fails.
+    pub fn replace_placed_voxels(&self, positions: &[WorldPos]) -> Result<(), StorageError> {
+        let write = self.db.begin_write()?;
+        {
+            let mut table = write.open_table(PLACED_VOXEL_TABLE)?;
             let mut existing = Vec::new();
-            for entry in table.iter().context("iterate placed voxel table")? {
-                let (key, _) = entry.context("read placed voxel entry")?;
+            for entry in table.iter()? {
+                let (key, _) = entry?;
                 existing.push(key.value());
             }
             for key in existing {
                 if positions.iter().any(|&pos| world_pos_key(pos) == key) {
                     continue;
                 }
-                table
-                    .remove(key)
-                    .context("remove stale placed voxel record")?;
+                table.remove(key)?;
             }
             for &pos in positions {
-                table
-                    .insert(world_pos_key(pos), [1u8].as_slice())
-                    .context("insert placed voxel record")?;
+                table.insert(world_pos_key(pos), [1u8].as_slice())?;
             }
         }
-        write.commit().context("commit placed voxel write")?;
+        write.commit()?;
         Ok(())
     }
 
+    /// Loads a raw compressed [`ChunkRecord`] from `CHUNK_TABLE`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading from `CHUNK_TABLE` fails.
     pub fn load_chunk(
         &self,
         key: [u8; CHUNK_KEY_LEN],
-    ) -> anyhow::Result<Option<crate::record::ChunkRecord>> {
-        let read = self.db.begin_read().context("begin chunk read")?;
-        let table = read
-            .open_table(CHUNK_TABLE)
-            .context("open chunk table for read")?;
-        let Some(value) = table.get(key).context("read chunk value")? else {
+    ) -> Result<Option<ChunkRecord>, StorageError> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(CHUNK_TABLE)?;
+        let Some(value) = table.get(key)? else {
             return Ok(None);
         };
-        let bytes = value.value();
-        Ok(Some(
-            bitcode::decode::<crate::record::ChunkRecord>(bytes).context("decode chunk record")?,
-        ))
+        Ok(Some(ChunkRecord {
+            coord: chunk_coord_from_key(key),
+            compressed_chunk: value.value().to_vec(),
+        }))
     }
 
-    pub fn load_chunks(&self) -> anyhow::Result<Vec<crate::record::ChunkRecord>> {
-        let read = self.db.begin_read().context("begin chunk scan")?;
-        let table = read
-            .open_table(CHUNK_TABLE)
-            .context("open chunk table for scan")?;
+    /// Loads and decodes a full chunk bundle (voxels, ext, `latent_heat_j`, block entities, agri).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading or decoding the chunk bundle fails.
+    pub fn load_chunk_bundle(
+        &self,
+        coord: ChunkCoord,
+    ) -> Result<Option<DecodedChunkBundle>, StorageError> {
+        let Some(record) = self.load_chunk(chunk_coord_key(coord))? else {
+            return Ok(None);
+        };
+        decode_chunk_bundle(&record).map(Some).map_err(Into::into)
+    }
+
+    /// Scans all compressed [`ChunkRecord`]s stored in `CHUNK_TABLE`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading `CHUNK_TABLE` fails.
+    pub fn load_chunks(&self) -> Result<Vec<ChunkRecord>, StorageError> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(CHUNK_TABLE)?;
         let mut records = Vec::new();
-        for entry in table.iter().context("iterate chunk table")? {
-            let (_, value) = entry.context("read chunk entry")?;
-            records.push(
-                bitcode::decode::<crate::record::ChunkRecord>(value.value())
-                    .context("decode chunk record")?,
-            );
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            records.push(ChunkRecord {
+                coord: chunk_coord_from_key(key.value()),
+                compressed_chunk: value.value().to_vec(),
+            });
         }
         Ok(records)
     }
 
-    pub fn load_creatures(&self) -> anyhow::Result<Vec<CreatureRecord>> {
-        let read = self.db.begin_read().context("begin creature read")?;
-        let table = read
-            .open_table(CREATURE_TABLE)
-            .context("open creature table for read")?;
+    /// Loads all creature snapshots from `CREATURE_TABLE`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading or decoding `CREATURE_TABLE` fails.
+    pub fn load_creatures(&self) -> Result<Vec<CreatureRecord>, StorageError> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(CREATURE_TABLE)?;
         let mut creatures = Vec::new();
-        for entry in table.iter().context("iterate creature table")? {
-            let (_, value) = entry.context("read creature entry")?;
-            creatures.push(
-                bitcode::decode::<CreatureRecord>(value.value())
-                    .context("decode creature record")?,
-            );
+        for entry in table.iter()? {
+            let (_, value) = entry?;
+            creatures.push(bitcode::decode::<CreatureRecord>(value.value())?);
         }
         Ok(creatures)
     }
 
+    /// Loads all script records from `SCRIPT_TABLE`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading or decoding `SCRIPT_TABLE` fails.
     pub fn load_scripts(
         &self,
-    ) -> anyhow::Result<Vec<([u8; WORLD_POS_KEY_LEN], crate::record::ScriptRecord)>> {
-        let read = self.db.begin_read().context("begin script read")?;
-        let table = read
-            .open_table(SCRIPT_TABLE)
-            .context("open script table for read")?;
+    ) -> Result<Vec<([u8; WORLD_POS_KEY_LEN], ScriptRecord)>, StorageError> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(SCRIPT_TABLE)?;
         let mut scripts = Vec::new();
-        for entry in table.iter().context("iterate script table")? {
-            let (key, value) = entry.context("read script entry")?;
-            scripts.push((
-                key.value(),
-                bitcode::decode::<crate::record::ScriptRecord>(value.value())
-                    .context("decode script record")?,
-            ));
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            scripts.push((key.value(), bitcode::decode::<ScriptRecord>(value.value())?));
         }
         Ok(scripts)
     }
 
-    pub fn load_machines(&self) -> anyhow::Result<Vec<MachineRecord>> {
-        let read = self.db.begin_read().context("begin machine read")?;
-        let table = read
-            .open_table(MACHINE_TABLE)
-            .context("open machine table for read")?;
+    /// Loads all machine records from `MACHINE_TABLE`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading or decoding `MACHINE_TABLE` fails.
+    pub fn load_machines(&self) -> Result<Vec<MachineRecord>, StorageError> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(MACHINE_TABLE)?;
         let mut machines = Vec::new();
-        for entry in table.iter().context("iterate machine table")? {
-            let (_, value) = entry.context("read machine entry")?;
-            machines.push(
-                bitcode::decode::<MachineRecord>(value.value()).context("decode machine record")?,
-            );
+        for entry in table.iter()? {
+            let (_, value) = entry?;
+            machines.push(bitcode::decode::<MachineRecord>(value.value())?);
         }
         Ok(machines)
     }
 
-    pub fn load_chat_history(&self, limit: usize) -> anyhow::Result<Vec<ChatRecord>> {
-        let read = self.db.begin_read().context("begin chat read")?;
-        let table = read
-            .open_table(CHAT_TABLE)
-            .context("open chat table for read")?;
+    /// Loads the most recent `limit` chat messages with their monotonic sequence IDs.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading or decoding `CHAT_TABLE` fails.
+    pub fn load_chat_entries(&self, limit: usize) -> Result<Vec<(u64, ChatRecord)>, StorageError> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(CHAT_TABLE)?;
         let mut history = Vec::new();
-        for entry in table.iter().context("iterate chat table")? {
-            let (_, value) = entry.context("read chat entry")?;
-            history
-                .push(bitcode::decode::<ChatRecord>(value.value()).context("decode chat record")?);
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            history.push((key.value(), bitcode::decode::<ChatRecord>(value.value())?));
         }
         if history.len() > limit {
             let drain = history.len() - limit;
@@ -391,59 +602,345 @@ impl StorageDatabase {
         Ok(history)
     }
 
-    pub fn replace_chat_history(&self, history: &[ChatRecord]) -> anyhow::Result<()> {
-        let write = self.db.begin_write().context("begin chat rewrite")?;
+    /// Loads the most recent `limit` chat messages in monotonic order.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading or decoding `CHAT_TABLE` fails.
+    pub fn load_chat_history(&self, limit: usize) -> Result<Vec<ChatRecord>, StorageError> {
+        Ok(self
+            .load_chat_entries(limit)?
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect())
+    }
+
+    /// Replaces `CHAT_TABLE` with `history` assigned fresh monotonic sequence IDs `0..N`,
+    /// obeying `max_chat_history` ring pruning.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the write transaction fails.
+    pub fn replace_chat_history(&self, history: &[ChatRecord]) -> Result<(), StorageError> {
+        let write = self.db.begin_write()?;
         {
-            let mut table = write
-                .open_table(CHAT_TABLE)
-                .context("open chat table for rewrite")?;
+            let mut table = write.open_table(CHAT_TABLE)?;
             let mut existing = Vec::new();
-            for entry in table.iter().context("iterate chat table for rewrite")? {
-                let (key, _) = entry.context("read chat entry for rewrite")?;
+            for entry in table.iter()? {
+                let (key, _) = entry?;
                 existing.push(key.value());
             }
             for key in existing {
-                table.remove(key).context("remove stale chat record")?;
+                table.remove(key)?;
             }
-            for record in history {
-                table
-                    .insert(record.timestamp_millis, bitcode::encode(record).as_slice())
-                    .context("insert rewritten chat record")?;
+            let start = history.len().saturating_sub(self.max_chat_history);
+            for (idx, record) in history[start..].iter().enumerate() {
+                let seq = u64::try_from(idx).map_err(|_| {
+                    StorageError::Serialization("chat sequence overflowed u64".to_owned())
+                })?;
+                table.insert(seq, bitcode::encode(record).as_slice())?;
             }
+            let next_seq = u64::try_from(history.len() - start).map_err(|_| {
+                StorageError::Serialization("chat sequence overflowed u64".to_owned())
+            })?;
+            let mut meta = write.open_table(META_TABLE)?;
+            meta.insert(META_NEXT_CHAT_SEQ, next_seq.to_le_bytes().as_slice())?;
         }
-        write.commit().context("commit chat rewrite")?;
+        write.commit()?;
         Ok(())
     }
 
-    pub fn load_player(&self, player_id: u64) -> anyhow::Result<Option<PlayerRecord>> {
-        let read = self.db.begin_read().context("begin player read")?;
-        let table = read
-            .open_table(PLAYER_TABLE)
-            .context("open player table for read")?;
-        let Some(value) = table.get(player_id).context("read player value")? else {
+    /// Loads a player record by full 32-byte Ed25519 public key.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading or decoding `PLAYER_TABLE` fails.
+    pub fn load_player(&self, pubkey: PlayerPubkey) -> Result<Option<PlayerRecord>, StorageError> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(PLAYER_TABLE)?;
+        let Some(value) = table.get(pubkey)? else {
             return Ok(None);
         };
-        Ok(Some(
-            bitcode::decode::<PlayerRecord>(value.value()).context("decode player record")?,
-        ))
+        Ok(Some(bitcode::decode::<PlayerRecord>(value.value())?))
     }
 
-    pub fn load_placed_voxels(&self) -> anyhow::Result<Vec<cosmos_core::coord::WorldPos>> {
-        let read = self.db.begin_read().context("begin placed voxel read")?;
-        let table = read
-            .open_table(PLACED_VOXEL_TABLE)
-            .context("open placed voxel table for read")?;
+    /// Loads all placed voxel coordinates from `PLACED_VOXEL_TABLE`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading `PLACED_VOXEL_TABLE` fails.
+    pub fn load_placed_voxels(&self) -> Result<Vec<WorldPos>, StorageError> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(PLACED_VOXEL_TABLE)?;
         let mut positions = Vec::new();
-        for entry in table.iter().context("iterate placed voxel table")? {
-            let (key, _) = entry.context("read placed voxel entry")?;
+        for entry in table.iter()? {
+            let (key, _) = entry?;
             positions.push(world_pos_from_key(key.value()));
         }
         Ok(positions)
     }
+
+    /// Loads pending WAL [`WorldEvent`]s at or after `META_CHECKPOINT_EVENT_SEQ`, ordered by `seq`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading or decoding `EVENT_TABLE` fails.
+    pub fn load_pending_events(&self) -> Result<Vec<(u64, WorldEvent)>, StorageError> {
+        let read = self.db.begin_read()?;
+        let meta = read.open_table(META_TABLE)?;
+        let checkpoint_seq = read_meta_u64(&meta, META_CHECKPOINT_EVENT_SEQ)?;
+        let table = read.open_table(EVENT_TABLE)?;
+        let mut events = Vec::new();
+        for entry in table.range(checkpoint_seq..)? {
+            let (key, value) = entry?;
+            events.push((key.value(), bitcode::decode::<WorldEvent>(value.value())?));
+        }
+        Ok(events)
+    }
+
+    /// Recovers the authoritative world state from the latest `CHUNK_TABLE` checkpoint
+    /// plus deterministic replay of all pending `EVENT_TABLE` WAL records.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if loading chunks, decoding bundles, or replaying WAL fails.
+    pub fn recover_world(&self) -> Result<RecoveredWorld, StorageError> {
+        let world_tick = self.world_tick()?;
+        let records = self.load_chunks()?;
+        let mut recovered = RecoveredWorld {
+            world_tick,
+            ..RecoveredWorld::default()
+        };
+
+        for record in records {
+            let bundle = decode_chunk_bundle(&record)?;
+            let coord = bundle.chunk.coord();
+            let _ = recovered.world.insert_chunk(bundle.chunk);
+            if !bundle.agri.crops.is_empty() || !bundle.agri.soils.is_empty() {
+                recovered.agri.insert(coord, bundle.agri);
+            }
+        }
+        recovered.world.clear_render_dirty();
+        recovered.world.clear_storage_dirty();
+
+        let pending_events = self.load_pending_events()?;
+        for (_, event) in &pending_events {
+            recovered.apply_event(event);
+        }
+        recovered.replayed_events = pending_events.len();
+
+        Ok(recovered)
+    }
+
+    /// Loads a chunk bundle off the Tokio async runtime via `spawn_blocking`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the blocking task panics or decoding fails.
+    pub async fn load_chunk_bundle_async(
+        &self,
+        coord: ChunkCoord,
+    ) -> Result<Option<DecodedChunkBundle>, StorageError> {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || db.load_chunk_bundle(coord))
+            .await
+            .map_err(|err| StorageError::Io(format!("spawn_blocking join error: {err}")))?
+    }
+
+    /// Recovers the world off the Tokio async runtime via `spawn_blocking`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the blocking task panics or recovery fails.
+    pub async fn recover_world_async(&self) -> Result<RecoveredWorld, StorageError> {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || db.recover_world())
+            .await
+            .map_err(|err| StorageError::Io(format!("spawn_blocking join error: {err}")))?
+    }
+}
+
+fn append_chat_in_tx(
+    write: &WriteTransaction,
+    record: &ChatRecord,
+    max_chat_history: usize,
+) -> Result<u64, StorageError> {
+    let seq = {
+        let mut meta = write.open_table(META_TABLE)?;
+        let seq = read_meta_u64(&meta, META_NEXT_CHAT_SEQ)?;
+        meta.insert(META_NEXT_CHAT_SEQ, (seq + 1).to_le_bytes().as_slice())?;
+        seq
+    };
+    {
+        let mut table = write.open_table(CHAT_TABLE)?;
+        table.insert(seq, bitcode::encode(record).as_slice())?;
+        if max_chat_history == 0 {
+            let mut keys = Vec::new();
+            for entry in table.iter()? {
+                let (k, _) = entry?;
+                keys.push(k.value());
+            }
+            for k in keys {
+                table.remove(k)?;
+            }
+        } else {
+            let len = usize::try_from(table.len()?).unwrap_or(usize::MAX);
+            if len > max_chat_history {
+                let to_prune = len - max_chat_history;
+                let mut prune_keys = Vec::with_capacity(to_prune);
+                for entry in table.iter()? {
+                    if prune_keys.len() >= to_prune {
+                        break;
+                    }
+                    let (k, _) = entry?;
+                    prune_keys.push(k.value());
+                }
+                for k in prune_keys {
+                    table.remove(k)?;
+                }
+            }
+        }
+    }
+    Ok(seq)
+}
+
+fn append_events_in_tx(
+    write: &WriteTransaction,
+    events: &[WorldEvent],
+) -> Result<u64, StorageError> {
+    let mut seq = {
+        let meta = write.open_table(META_TABLE)?;
+        read_meta_u64(&meta, META_NEXT_EVENT_SEQ)?
+    };
+    if !events.is_empty() {
+        let mut table = write.open_table(EVENT_TABLE)?;
+        for event in events {
+            table.insert(seq, bitcode::encode(event).as_slice())?;
+            seq += 1;
+        }
+        let mut meta = write.open_table(META_TABLE)?;
+        meta.insert(META_NEXT_EVENT_SEQ, seq.to_le_bytes().as_slice())?;
+    }
+    Ok(seq)
+}
+
+fn prune_events_before(write: &WriteTransaction, up_to_seq: u64) -> Result<(), StorageError> {
+    let mut table = write.open_table(EVENT_TABLE)?;
+    let mut keys = Vec::new();
+    for entry in table.range(..up_to_seq)? {
+        let (k, _) = entry?;
+        keys.push(k.value());
+    }
+    for k in keys {
+        table.remove(k)?;
+    }
+    Ok(())
+}
+
+/// Non-chunk immediate mutations batched into one `spawn_blocking` write transaction.
+#[derive(Default)]
+struct ImmediateWriteBatch {
+    events: Vec<WorldEvent>,
+    scripts: Vec<([u8; WORLD_POS_KEY_LEN], ScriptRecord)>,
+    players: Vec<(PlayerPubkey, Box<PlayerRecord>)>,
+    chats: Vec<ChatRecord>,
+    checkpoints: Vec<(u64, Vec<DirtyChunk>)>,
+}
+
+impl ImmediateWriteBatch {
+    const fn is_empty(&self) -> bool {
+        self.events.is_empty()
+            && self.scripts.is_empty()
+            && self.players.is_empty()
+            && self.chats.is_empty()
+            && self.checkpoints.is_empty()
+    }
+}
+
+fn execute_blocking_flush(
+    db: &StorageDatabase,
+    chunks: &[DirtyChunk],
+    immediate: &ImmediateWriteBatch,
+) -> Result<usize, StorageError> {
+    if chunks.is_empty() && immediate.is_empty() {
+        return Ok(0);
+    }
+
+    let mut count = 0usize;
+    let write = db.db.begin_write()?;
+
+    if !chunks.is_empty() {
+        let mut chunk_table = write.open_table(CHUNK_TABLE)?;
+        for chunk in chunks {
+            chunk_table.insert(
+                chunk_coord_key(chunk.record.coord),
+                chunk.record.compressed_chunk.as_slice(),
+            )?;
+            count += 1;
+        }
+    }
+
+    if !immediate.scripts.is_empty() {
+        let mut script_table = write.open_table(SCRIPT_TABLE)?;
+        for (key, record) in &immediate.scripts {
+            script_table.insert(*key, bitcode::encode(record).as_slice())?;
+            count += 1;
+        }
+    }
+
+    if !immediate.players.is_empty() {
+        let mut player_table = write.open_table(PLAYER_TABLE)?;
+        for (pubkey, record) in &immediate.players {
+            player_table.insert(*pubkey, bitcode::encode(record.as_ref()).as_slice())?;
+            count += 1;
+        }
+    }
+
+    for chat in &immediate.chats {
+        let _ = append_chat_in_tx(&write, chat, db.max_chat_history)?;
+        count += 1;
+    }
+
+    if !immediate.events.is_empty() {
+        let _ = append_events_in_tx(&write, &immediate.events)?;
+        count += immediate.events.len();
+    }
+
+    for (world_tick, ckpt_chunks) in &immediate.checkpoints {
+        {
+            let mut chunk_table = write.open_table(CHUNK_TABLE)?;
+            for chunk in ckpt_chunks {
+                chunk_table.insert(
+                    chunk_coord_key(chunk.record.coord),
+                    chunk.record.compressed_chunk.as_slice(),
+                )?;
+                count += 1;
+            }
+        }
+        let next_event_seq = {
+            let mut meta = write.open_table(META_TABLE)?;
+            let next_event_seq = read_meta_u64(&meta, META_NEXT_EVENT_SEQ)?;
+            meta.insert(META_WORLD_TICK, world_tick.to_le_bytes().as_slice())?;
+            meta.insert(
+                META_CHECKPOINT_EVENT_SEQ,
+                next_event_seq.to_le_bytes().as_slice(),
+            )?;
+            next_event_seq
+        };
+        prune_events_before(&write, next_event_seq)?;
+        count += 1;
+    }
+
+    write.commit()?;
+    Ok(count)
+}
+
+/// Async channel actor that executes all synchronous `redb` transactions inside
+/// `tokio::task::spawn_blocking`.
+#[derive(Debug)]
+pub struct StorageWorker {
+    rx: mpsc::Receiver<StorageCommand>,
+    policy: StorageBatchPolicy,
+    db: StorageDatabase,
+    chunk_batch: Vec<DirtyChunk>,
 }
 
 impl StorageWorker {
-    pub fn new(
+    /// Creates a new storage worker wrapping `rx`, `policy`, and `db`.
+    #[must_use]
+    pub const fn new(
         rx: mpsc::Receiver<StorageCommand>,
         policy: StorageBatchPolicy,
         db: StorageDatabase,
@@ -452,339 +949,244 @@ impl StorageWorker {
             rx,
             policy,
             db,
-            next_event_id: 0,
+            chunk_batch: Vec::new(),
         }
     }
 
+    /// Spawns the storage worker onto the active Tokio runtime and returns its [`StorageFacade`]
+    /// and join handle.
     #[must_use]
-    pub fn policy(&self) -> StorageBatchPolicy {
+    pub fn spawn(
+        db: StorageDatabase,
+        policy: StorageBatchPolicy,
+        channel_capacity: usize,
+    ) -> (StorageFacade, JoinHandle<Result<(), StorageError>>) {
+        let (tx, rx) = mpsc::channel(channel_capacity.max(1));
+        let worker = Self::new(rx, policy, db);
+        let handle = tokio::spawn(worker.run());
+        (StorageFacade::new(tx), handle)
+    }
+
+    /// Returns the active batch policy.
+    #[must_use]
+    pub const fn policy(&self) -> StorageBatchPolicy {
         self.policy
     }
 
+    /// Returns a reference to the underlying [`StorageDatabase`].
     #[must_use]
-    pub fn database(&self) -> &StorageDatabase {
+    pub const fn database(&self) -> &StorageDatabase {
         &self.db
     }
 
+    /// Receives a single command directly from the channel (primarily for unit tests).
     pub async fn recv(&mut self) -> Option<StorageCommand> {
         self.rx.recv().await
     }
 
-    pub async fn drain_once(&mut self) -> anyhow::Result<usize> {
-        let mut chunk_batch = Vec::new();
-        let mut processed = 0usize;
+    /// Runs the storage actor loop until all [`StorageFacade`] senders are dropped,
+    /// flushing any buffered chunks before exiting.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if any background `redb` flush fails.
+    pub async fn run(mut self) -> Result<(), StorageError> {
+        let flush_interval = Duration::from_secs(self.policy.flush_interval_seconds.max(1));
+
+        loop {
+            let next_cmd = if self.chunk_batch.is_empty() {
+                self.rx.recv().await
+            } else if let Ok(cmd) = tokio::time::timeout(flush_interval, self.rx.recv()).await {
+                cmd
+            } else {
+                let pending = std::mem::take(&mut self.chunk_batch);
+                self.flush_in_blocking(pending, ImmediateWriteBatch::default())
+                    .await?;
+                continue;
+            };
+
+            let Some(first_cmd) = next_cmd else {
+                break;
+            };
+
+            let mut immediate = ImmediateWriteBatch::default();
+            let mut flush_chunks = false;
+            let mut flush_acks: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
+            let mut wal_acks: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
+
+            self.ingest_command(
+                first_cmd,
+                &mut immediate,
+                &mut flush_chunks,
+                &mut flush_acks,
+                &mut wal_acks,
+            );
+
+            while self.chunk_batch.len() < self.policy.max_dirty_chunks {
+                match self.rx.try_recv() {
+                    Ok(cmd) => self.ingest_command(
+                        cmd,
+                        &mut immediate,
+                        &mut flush_chunks,
+                        &mut flush_acks,
+                        &mut wal_acks,
+                    ),
+                    Err(_) => break,
+                }
+            }
+
+            if self.chunk_batch.len() >= self.policy.max_dirty_chunks {
+                flush_chunks = true;
+            }
+
+            let chunks_to_write = if flush_chunks {
+                std::mem::take(&mut self.chunk_batch)
+            } else {
+                Vec::new()
+            };
+
+            let result = self.flush_in_blocking(chunks_to_write, immediate).await;
+            match result {
+                Ok(_) => {
+                    for ack in flush_acks.into_iter().chain(wal_acks) {
+                        let _ = ack.send(Ok(()));
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    for ack in flush_acks.into_iter().chain(wal_acks) {
+                        let _ = ack.send(Err(msg.clone()));
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        if !self.chunk_batch.is_empty() {
+            let pending = std::mem::take(&mut self.chunk_batch);
+            self.flush_in_blocking(pending, ImmediateWriteBatch::default())
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Drains currently queued commands and flushes them inside `tokio::task::spawn_blocking`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the blocking task panics or `redb` commit fails.
+    pub async fn drain_once(&mut self) -> Result<usize, StorageError> {
+        let mut immediate = ImmediateWriteBatch::default();
+        let mut flush_acks: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
+        let mut wal_acks: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
+        let mut flush_chunks = false;
         let timeout = Duration::from_secs(self.policy.flush_interval_seconds.max(1));
 
-        while chunk_batch.len() < self.policy.max_dirty_chunks {
-            let command = if chunk_batch.is_empty() {
+        while self.chunk_batch.len() < self.policy.max_dirty_chunks {
+            let command = if self.chunk_batch.is_empty() && immediate.is_empty() {
                 match tokio::time::timeout(timeout, self.rx.recv()).await {
-                    Ok(command) => command,
+                    Ok(cmd) => cmd,
                     Err(_) => break,
                 }
             } else {
                 self.rx.try_recv().ok()
             };
 
-            let Some(command) = command else {
+            let Some(cmd) = command else {
                 break;
             };
-            match command {
-                StorageCommand::WriteChunk(chunk) => chunk_batch.push(chunk),
-                StorageCommand::WriteScript { key, record } => {
-                    self.db.write_script(key, &record)?;
-                    processed += 1;
+            self.ingest_command(
+                cmd,
+                &mut immediate,
+                &mut flush_chunks,
+                &mut flush_acks,
+                &mut wal_acks,
+            );
+        }
+
+        let chunks_to_write = std::mem::take(&mut self.chunk_batch);
+        let result = self.flush_in_blocking(chunks_to_write, immediate).await;
+        match result {
+            Ok(processed) => {
+                for ack in flush_acks.into_iter().chain(wal_acks) {
+                    let _ = ack.send(Ok(()));
                 }
-                StorageCommand::AppendChat(record) => {
-                    self.db.append_chat(record.timestamp_millis, &record)?;
-                    processed += 1;
+                Ok(processed)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                for ack in flush_acks.into_iter().chain(wal_acks) {
+                    let _ = ack.send(Err(msg.clone()));
                 }
-                StorageCommand::WriteEvent(bytes) => {
-                    self.db.append_event(self.next_event_id, &bytes)?;
-                    self.next_event_id += 1;
-                    processed += 1;
-                }
+                Err(err)
             }
         }
-
-        if !chunk_batch.is_empty() {
-            self.db.write_chunk_batch(&chunk_batch)?;
-            processed += chunk_batch.len();
-        }
-
-        Ok(processed)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use cosmos_core::coord::WorldPos;
-    use cosmos_core::item::ItemStack;
-    use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram, WasmComponent};
-    use tempfile::tempdir;
-    use tokio::sync::mpsc;
-
-    use crate::facade::StorageCommand;
-    use crate::record::{
-        ChatRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord,
-        PlayerAchievementRecord, PlayerRecord, PlayerStatsRecord, ScriptRecord, chunk_coord_key,
-    };
-    use crate::worker::{StorageBatchPolicy, StorageDatabase, StorageWorker};
-
-    fn make_wasm_script_record() -> ScriptRecord {
-        ScriptRecord {
-            id: 7,
-            pos: WorldPos { x: 1, y: 2, z: 3 },
-            chip: ComputeChip::StoneLogic,
-            editor_buffer: b"(module)".to_vec(),
-            program: ScriptProgram::Wasm(WasmComponent {
-                component_bytes: b"wasm".to_vec(),
-            }),
-            compiled_cache: None,
-            disk_pages: Vec::new(),
-            running: false,
-        }
     }
 
-    fn make_python_script_record() -> ScriptRecord {
-        let source = "def tick():\n    return 1\n";
-        ScriptRecord {
-            id: 8,
-            pos: WorldPos { x: -8, y: 6, z: 4 },
-            chip: ComputeChip::SiliconControl,
-            editor_buffer: source.as_bytes().to_vec(),
-            program: ScriptProgram::Python(PythonSource {
-                source_text: source.into(),
-            }),
-            compiled_cache: None,
-            disk_pages: Vec::new(),
-            running: true,
-        }
-    }
-
-    fn make_machine_record() -> MachineRecord {
-        MachineRecord {
-            pos: WorldPos { x: 3, y: -2, z: 9 },
-            material: 6,
-            recipe: Some(1),
-            progress: 99,
-            input_buffer: vec![ItemStack {
-                item: 8,
-                count: 1,
-                durability: None,
-            }],
-            output_buffer: vec![ItemStack {
-                item: 3,
-                count: 2,
-                durability: None,
-            }],
-            powered: true,
-            temperature: 901,
+    fn ingest_command(
+        &mut self,
+        cmd: StorageCommand,
+        immediate: &mut ImmediateWriteBatch,
+        flush_chunks: &mut bool,
+        flush_acks: &mut Vec<oneshot::Sender<Result<(), String>>>,
+        wal_acks: &mut Vec<oneshot::Sender<Result<(), String>>>,
+    ) {
+        match cmd {
+            StorageCommand::WriteChunk(chunk) => {
+                self.chunk_batch.push(chunk);
+            }
+            StorageCommand::WriteEvent(event) => {
+                immediate.events.push(event);
+            }
+            StorageCommand::WriteEvents(mut events) => {
+                immediate.events.append(&mut events);
+            }
+            StorageCommand::PersistenceBatch(mut batch) => {
+                immediate.events.append(&mut batch.events);
+                if batch.is_checkpoint {
+                    let mut all_chunks = std::mem::take(&mut self.chunk_batch);
+                    all_chunks.append(&mut batch.dirty_chunks);
+                    immediate.checkpoints.push((batch.world_tick, all_chunks));
+                } else {
+                    self.chunk_batch.append(&mut batch.dirty_chunks);
+                }
+            }
+            StorageCommand::CommitCheckpoint {
+                world_tick,
+                mut chunks,
+            } => {
+                let mut all_chunks = std::mem::take(&mut self.chunk_batch);
+                all_chunks.append(&mut chunks);
+                immediate.checkpoints.push((world_tick, all_chunks));
+            }
+            StorageCommand::WriteScript { key, record } => {
+                immediate.scripts.push((key, record));
+            }
+            StorageCommand::WritePlayer { pubkey, record } => {
+                immediate.players.push((pubkey, record));
+            }
+            StorageCommand::AppendChat(record) => {
+                immediate.chats.push(record);
+            }
+            StorageCommand::Flush(ack) => {
+                *flush_chunks = true;
+                flush_acks.push(ack);
+            }
+            StorageCommand::FlushWal(ack) => {
+                wal_acks.push(ack);
+            }
         }
     }
 
-    #[tokio::test]
-    async fn worker_persists_chunk_and_script_records() {
-        let dir = tempdir().expect("tempdir");
-        let db = StorageDatabase::open(dir.path().join("storage.redb")).expect("open db");
-        let (tx, rx) = mpsc::channel(8);
-        let mut worker = StorageWorker::new(rx, StorageBatchPolicy::default(), db);
-        let wasm_script = make_wasm_script_record();
-        let python_script = make_python_script_record();
-
-        let chunk = ChunkRecord {
-            coord: cosmos_core::coord::ChunkCoord { x: 0, y: 0, z: 0 },
-            compressed_chunk: vec![1, 2, 3],
-        };
-        tx.send(StorageCommand::WriteChunk(crate::facade::DirtyChunk {
-            record: chunk.clone(),
-        }))
-        .await
-        .expect("send chunk");
-        tx.send(StorageCommand::WriteScript {
-            key: [0; crate::record::WORLD_POS_KEY_LEN],
-            record: wasm_script.clone(),
-        })
-        .await
-        .expect("send wasm script");
-        tx.send(StorageCommand::WriteScript {
-            key: [1; crate::record::WORLD_POS_KEY_LEN],
-            record: python_script.clone(),
-        })
-        .await
-        .expect("send python script");
-        worker.drain_once().await.expect("drain once");
-
-        let stored = worker
-            .database()
-            .load_chunk(chunk_coord_key(chunk.coord))
-            .expect("load chunk")
-            .expect("stored chunk");
-        assert_eq!(stored, chunk);
-        let scripts = worker.database().load_scripts().expect("load scripts");
-        assert_eq!(scripts.len(), 2);
-        assert_eq!(
-            scripts,
-            vec![
-                ([0; crate::record::WORLD_POS_KEY_LEN], wasm_script),
-                ([1; crate::record::WORLD_POS_KEY_LEN], python_script),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn worker_exposes_policy_and_receives_commands() {
-        let dir = tempdir().expect("tempdir");
-        let db = StorageDatabase::open(dir.path().join("storage.redb")).expect("open db");
-        let (tx, rx) = mpsc::channel(1);
-        let policy = StorageBatchPolicy::default();
-        let mut worker = StorageWorker::new(rx, policy, db);
-        assert_eq!(worker.policy(), policy);
-
-        tx.send(StorageCommand::AppendChat(ChatRecord {
-            timestamp_millis: 7,
-            sender: "a".into(),
-            content: "b".into(),
-        }))
-        .await
-        .expect("send command");
-        assert!(matches!(
-            worker.recv().await,
-            Some(StorageCommand::AppendChat(_))
-        ));
-    }
-
-    #[test]
-    fn database_round_trips_creature_snapshots() {
-        let dir = tempdir().expect("tempdir");
-        let db = StorageDatabase::open(dir.path().join("storage.redb")).expect("open db");
-        let creatures = vec![CreatureRecord {
-            id: 5,
-            species_name: "wolf".into(),
-            pose: cosmos_core::actor::ActorPose {
-                position: cosmos_core::coord::WorldPos { x: 1, y: 2, z: 3 },
-                facing: cosmos_core::direction::Direction::PosX,
-                eye_height: 1.0,
-            },
-            profile: cosmos_core::actor::ActorProfile {
-                movement: cosmos_core::actor::MovementProfile {
-                    speed: 4.0,
-                    can_translate: true,
-                    can_step_over_solids: true,
-                },
-                sensors: cosmos_core::actor::SensorProfile {
-                    sight_range: 16.0,
-                    interaction_range: 2.0,
-                },
-            },
-            material: 7,
-            home: cosmos_core::coord::WorldPos { x: 1, y: 2, z: 3 },
-            health: 18.0,
-            needs: CreatureNeedsRecord {
-                hunger_milli: 250,
-                thirst_milli: 125,
-                fear_milli: 50,
-                fatigue_milli: 375,
-            },
-            patrol_index: 4,
-            variation: cosmos_core::creature::BodyVariation {
-                color_jitter: 0.2,
-                size_scale: [0.9, 1.1],
-            },
-        }];
-
-        db.replace_creatures(&creatures).expect("write creatures");
-        let loaded = db.load_creatures().expect("load creatures");
-
-        assert_eq!(loaded, creatures);
-    }
-
-    #[test]
-    fn database_loads_recent_chat_history_in_order() {
-        let dir = tempdir().expect("tempdir");
-        let db = StorageDatabase::open(dir.path().join("storage.redb")).expect("open db");
-        for index in 0..3_u64 {
-            db.append_chat(
-                index,
-                &ChatRecord {
-                    timestamp_millis: index,
-                    sender: format!("player-{index}"),
-                    content: format!("message-{index}"),
-                },
-            )
-            .expect("append chat");
+    async fn flush_in_blocking(
+        &self,
+        chunks: Vec<DirtyChunk>,
+        immediate: ImmediateWriteBatch,
+    ) -> Result<usize, StorageError> {
+        if chunks.is_empty() && immediate.is_empty() {
+            return Ok(0);
         }
-
-        let history = db.load_chat_history(2).expect("load chat history");
-
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0].content, "message-1");
-        assert_eq!(history[1].content, "message-2");
-    }
-
-    #[test]
-    fn database_round_trips_player_records() {
-        let dir = tempdir().expect("tempdir");
-        let db = StorageDatabase::open(dir.path().join("storage.redb")).expect("open db");
-        let record = PlayerRecord {
-            position: cosmos_core::coord::WorldPos { x: 4, y: 5, z: 6 },
-            inventory: cosmos_core::item::Inventory::new(27),
-            selected_slot: 2,
-            stats: PlayerStatsRecord {
-                health: 95,
-                hunger: 70,
-                oxygen: 88,
-                body_temperature: 63,
-                radiation: 9,
-            },
-            body: crate::record::PlayerBodyRecord::uniform(
-                crate::record::PlayerBodyPartRecord::new(100, 0),
-            ),
-            achievements: PlayerAchievementRecord {
-                unlocked: vec![cosmos_core::achievement::AchievementId::new("lumberjack")],
-                progress: vec![(
-                    cosmos_core::achievement::AchievementId::new("lumberjack"),
-                    1,
-                )],
-            },
-        };
-
-        db.write_player(7, &record).expect("write player");
-        let loaded = db
-            .load_player(7)
-            .expect("load player")
-            .expect("stored player");
-
-        assert_eq!(loaded, record);
-    }
-
-    #[test]
-    fn database_round_trips_machine_records() {
-        let dir = tempdir().expect("tempdir");
-        let db = StorageDatabase::open(dir.path().join("storage.redb")).expect("open db");
-        let machines = vec![make_machine_record()];
-
-        db.replace_machines(&machines).expect("write machines");
-        let loaded = db.load_machines().expect("load machines");
-
-        assert_eq!(loaded, machines);
-    }
-
-    #[test]
-    fn database_round_trips_placed_voxels() {
-        let dir = tempdir().expect("tempdir");
-        let db = StorageDatabase::open(dir.path().join("storage.redb")).expect("open db");
-        let positions = vec![
-            WorldPos { x: 4, y: 5, z: 6 },
-            WorldPos { x: -3, y: 9, z: 1 },
-        ];
-
-        db.replace_placed_voxels(&positions)
-            .expect("write placed voxels");
-        let mut loaded = db.load_placed_voxels().expect("load placed voxels");
-        loaded.sort_unstable_by_key(|pos| (pos.x, pos.y, pos.z));
-        let mut expected = positions;
-        expected.sort_unstable_by_key(|pos| (pos.x, pos.y, pos.z));
-
-        assert_eq!(loaded, expected);
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || execute_blocking_flush(&db, &chunks, &immediate))
+            .await
+            .map_err(|err| StorageError::Io(format!("spawn_blocking join error: {err}")))?
     }
 }

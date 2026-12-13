@@ -23,6 +23,10 @@ const PRESENT_SHADERS: &[(&str, &str)] = &[
         sources::PRESENT_UPSCALE_BGRA8_WGSL,
     ),
     (
+        "present_upscale_rgba8.wgsl",
+        sources::PRESENT_UPSCALE_RGBA8_WGSL,
+    ),
+    (
         "present_upscale_rgba16f.wgsl",
         sources::PRESENT_UPSCALE_RGBA16F_WGSL,
     ),
@@ -46,9 +50,15 @@ fn every_shader_parses_and_validates() {
                 error.emit_to_string(&resolved)
             )
         });
-        Validator::new(ValidationFlags::all(), Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|error| panic!("{label} failed validation:\n{error:?}"));
+        // Baseline WebGPU capabilities without optional `FLOAT16` (`SHADER_F16`):
+        // `pack2x16float` uses `SHADER_FLOAT16_IN_FLOAT32` (core WGSL), whereas
+        // `enable f16;` requires `Capabilities::FLOAT16` and must fail here.
+        Validator::new(
+            ValidationFlags::all(),
+            Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        )
+        .validate(&module)
+        .unwrap_or_else(|error| panic!("{label} failed validation:\n{error:?}"));
     }
 }
 

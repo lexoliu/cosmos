@@ -41,8 +41,17 @@ pub mod sources {
     pub const GI_WGSL: &str = shader_source!("gi.wgsl");
     pub const DENOISE_WGSL: &str = shader_source!("denoise.wgsl");
     pub const REFLECT_WGSL: &str = shader_source!("reflect.wgsl");
+    pub const WATER_WGSL: &str = shader_source!("water.wgsl");
+    pub const ATMOSPHERE_LUT_WGSL: &str = shader_source!("atmosphere_lut.wgsl");
+    pub const AERIAL_PERSPECTIVE_WGSL: &str = shader_source!("aerial_perspective.wgsl");
+    pub const STARFIELD_GEN_WGSL: &str = shader_source!("starfield_gen.wgsl");
+    pub const CLOUD_NOISE_GEN_WGSL: &str = shader_source!("cloud_noise_gen.wgsl");
     pub const ATMOSPHERE_WGSL: &str = shader_source!("atmosphere.wgsl");
+    pub const CLOUDS_WGSL: &str = shader_source!("clouds.wgsl");
     pub const VOLUMETRIC_WGSL: &str = shader_source!("volumetric.wgsl");
+    pub const PARTICLE_EMIT_WGSL: &str = shader_source!("particle_emit.wgsl");
+    pub const PARTICLE_UPDATE_WGSL: &str = shader_source!("particle_update.wgsl");
+    pub const PARTICLE_RENDER_WGSL: &str = shader_source!("particle_render.wgsl");
     pub const BLOOM_WGSL: &str = shader_source!("bloom.wgsl");
     pub const BLOOM_DOWNSAMPLE_WGSL: &str = shader_source!("bloom_downsample.wgsl");
     pub const BLOOM_UPSAMPLE_WGSL: &str = shader_source!("bloom_upsample.wgsl");
@@ -121,14 +130,23 @@ pub fn resolve_includes(source: &str) -> String {
 #[must_use]
 pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
     match kind {
+        ComputeShaderKind::AtmosphereLut => sources::ATMOSPHERE_LUT_WGSL,
+        ComputeShaderKind::AerialPerspective => sources::AERIAL_PERSPECTIVE_WGSL,
+        ComputeShaderKind::StarfieldGen => sources::STARFIELD_GEN_WGSL,
+        ComputeShaderKind::CloudNoiseGen => sources::CLOUD_NOISE_GEN_WGSL,
         ComputeShaderKind::Raymarch => sources::RAYMARCH_WGSL,
         ComputeShaderKind::Shadow => sources::SHADOW_WGSL,
         ComputeShaderKind::Gi => sources::GI_WGSL,
         ComputeShaderKind::Denoise => sources::DENOISE_WGSL,
         ComputeShaderKind::Shade => sources::SHADE_WGSL,
         ComputeShaderKind::Reflect => sources::REFLECT_WGSL,
-        ComputeShaderKind::Volumetric => sources::VOLUMETRIC_WGSL,
+        ComputeShaderKind::Water => sources::WATER_WGSL,
         ComputeShaderKind::Atmosphere => sources::ATMOSPHERE_WGSL,
+        ComputeShaderKind::Clouds => sources::CLOUDS_WGSL,
+        ComputeShaderKind::Volumetric => sources::VOLUMETRIC_WGSL,
+        ComputeShaderKind::ParticleEmit => sources::PARTICLE_EMIT_WGSL,
+        ComputeShaderKind::ParticleUpdate => sources::PARTICLE_UPDATE_WGSL,
+        ComputeShaderKind::ParticleRender => sources::PARTICLE_RENDER_WGSL,
         ComputeShaderKind::BloomExtract => sources::BLOOM_WGSL,
         ComputeShaderKind::BloomDownsample => sources::BLOOM_DOWNSAMPLE_WGSL,
         ComputeShaderKind::BloomUpsample => sources::BLOOM_UPSAMPLE_WGSL,
@@ -207,7 +225,9 @@ mod tests {
             ("shadow", sources::SHADOW_WGSL),
             ("gi", sources::GI_WGSL),
             ("reflect", sources::REFLECT_WGSL),
+            ("water", sources::WATER_WGSL),
             ("volumetric", sources::VOLUMETRIC_WGSL),
+            ("particle_update", sources::PARTICLE_UPDATE_WGSL),
         ];
         for (label, source) in traversal_passes {
             assert!(

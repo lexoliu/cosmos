@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod arena;
+pub mod atmosphere;
 pub mod chunk_gpu;
 pub mod context;
 pub mod drs;
@@ -9,6 +10,7 @@ pub mod frame;
 pub mod gpu;
 pub mod impostor;
 pub mod material_gpu;
+pub mod particles;
 pub mod pipeline;
 pub mod platform;
 pub mod present;
@@ -25,6 +27,13 @@ pub use arena::{
     DEFAULT_RING_BUFFER_BYTES, DirtyWordRange, GPU_VOXEL_BUDGET_BYTES, GpuSceneArena,
     L0_MAX_DISTANCE_M, L1_MAX_DISTANCE_M, L2_MAX_DISTANCE_M, LodBandConfig, LodCounts, SceneArena,
 };
+pub use atmosphere::{
+    AtmosphereComposition, AtmosphereGpu, AtmosphereSystem, CLOUD_BASE_NOISE_SIZE,
+    CLOUD_DETAIL_NOISE_SIZE, DEFAULT_STARFIELD_SEED, DEFAULT_WEATHER_MAP_SIZE,
+    EARTH_RAYLEIGH_BETA_M1, EARTH_SURFACE_PRESSURE_PA, FROXEL_DEPTH, FROXEL_HEIGHT, FROXEL_WIDTH,
+    MULTISCATTER_LUT_SIZE, PlanetAtmosphereConfig, STARFIELD_FACE_SIZE, TRANSMITTANCE_LUT_HEIGHT,
+    TRANSMITTANCE_LUT_WIDTH, WeatherTexel,
+};
 pub use chunk_gpu::{ChunkGpu, ChunkGpuManager, ChunkUpload};
 pub use context::{RenderContext, SurfaceConfig};
 pub use drs::{
@@ -35,6 +44,10 @@ pub use error::RenderError;
 pub use gpu::{GpuContext, optional_device_features, request_device_with_optional_features};
 pub use impostor::{PlanetImpostorDesc, PlanetImpostorGpu};
 pub use material_gpu::{MaterialGpu, build_material_palette};
+pub use particles::{
+    MAX_EMITTER_COMMANDS, MAX_PARTICLES, MAX_PARTICLES_PER_TILE, PARTICLE_TILE_SIZE,
+    ParticleEmitterRequest, ParticleEmitterType, ParticleGpu, ParticleSystem,
+};
 pub use pipeline::{ComputePassScale, ComputeShaderKind};
 pub use platform::{
     BufferUploadPath, DenoiserBackend, FrameInterpolationBackend, InferenceBackend,

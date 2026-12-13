@@ -26,15 +26,18 @@ struct Params {
     camera_frac_x: f32,
     camera_frac_y: f32,
     camera_frac_z: f32,
-    _pad4: u32,
+    /// Material id treated as liquid water when opacity < 0.95 (default 4).
+    water_material_id: u32,
     camera_yaw: f32,
     camera_pitch: f32,
     camera_fov_degrees: f32,
-    _pad2: u32,
+    /// Frame delta time in seconds for dt-scaled pupil adaptation and particles.
+    delta_time_s: f32,
     sun_dir_x: f32,
     sun_dir_y: f32,
     sun_dir_z: f32,
-    _pad3: u32,
+    /// Accumulated simulation time in seconds for Gerstner waves, clouds, twinkle.
+    time_s: f32,
     /// Sub-pixel camera jitter in internal render pixels (`[-0.5, 0.5)`).
     jitter_x: f32,
     jitter_y: f32,
@@ -53,7 +56,8 @@ struct Params {
     prev_camera_yaw: f32,
     prev_camera_pitch: f32,
     prev_camera_fov_degrees: f32,
-    _pad5: u32,
+    /// Tier-driven cloud ray-march step count (32 Standard, 64 High).
+    cloud_steps: u32,
 }
 
 /// Dynamic `VoxelBody` motion region for body-relative motion vector emission.

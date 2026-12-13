@@ -1205,21 +1205,23 @@ dependencies = [
  "cosmos-voxel",
  "glam",
  "petgraph 0.8.3",
+ "proptest",
  "rayon",
  "rustc-hash 2.1.1",
  "serde",
  "thiserror 2.0.18",
- "tokio",
 ]
 
 [[package]]
 name = "cosmos-planet"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "cosmos-core",
  "cosmos-simulate",
  "cosmos-voxel",
  "fastnoise-lite",
+ "proptest",
  "rayon",
  "rustc-hash 2.1.1",
  "serde",
@@ -1321,11 +1323,12 @@ dependencies = [
 name = "cosmos-storage"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "bitcode",
+ "blake3",
  "cosmos-core",
  "cosmos-voxel",
  "redb",
+ "rustc-hash 2.1.1",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

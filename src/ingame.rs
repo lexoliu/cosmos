@@ -43,8 +43,8 @@ use cosmos_script::{
 };
 use cosmos_storage::{
     ChatRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerAchievementRecord,
-    PlayerBodyPartRecord, PlayerBodyRecord, PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord,
-    ScriptRecord,
+    PlayerBodyPartRecord, PlayerBodyRecord, PlayerEquipmentRecord, PlayerRecord, PlayerStatsRecord,
+    ScriptDiskPageRecord, ScriptRecord,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -1008,16 +1008,20 @@ impl InGameSession {
         let (unlocked, progress) = self.progress.snapshot();
         PlayerRecord {
             position: self.player_position(),
+            rotation: [0.0, 0.0, 0.0, 1.0],
             inventory: self.inventory.clone(),
             selected_slot: self.quickbar_index,
+            equipment: PlayerEquipmentRecord::default(),
             stats: PlayerStatsRecord {
-                health: self.stats.health.value(),
-                hunger: self.stats.hunger.value(),
-                oxygen: self.stats.oxygen.value(),
-                body_temperature: self.stats.body_temperature.value(),
-                radiation: self.stats.radiation.value(),
+                health: f32::from(self.stats.health.value()),
+                hunger: f32::from(self.stats.hunger.value()),
+                oxygen: f32::from(self.stats.oxygen.value()),
+                body_temperature_k: f32::from(self.stats.body_temperature.value()),
+                radiation_sv: f32::from(self.stats.radiation.value()),
             },
             body: player_body_record(self.player.body),
+            blueprints: Vec::new(),
+            tech_unlocked: Vec::new(),
             achievements: PlayerAchievementRecord { unlocked, progress },
         }
     }
@@ -1044,11 +1048,41 @@ impl InGameSession {
         );
         self.quickbar_index = record.selected_slot;
         self.stats = SurvivalStats {
-            health: SurvivalMeter::new(record.stats.health),
-            hunger: SurvivalMeter::new(record.stats.hunger),
-            oxygen: SurvivalMeter::new(record.stats.oxygen),
-            body_temperature: SurvivalMeter::new(record.stats.body_temperature),
-            radiation: SurvivalMeter::new(record.stats.radiation),
+            health: SurvivalMeter::new(
+                record
+                    .stats
+                    .health
+                    .round()
+                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
+            ),
+            hunger: SurvivalMeter::new(
+                record
+                    .stats
+                    .hunger
+                    .round()
+                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
+            ),
+            oxygen: SurvivalMeter::new(
+                record
+                    .stats
+                    .oxygen
+                    .round()
+                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
+            ),
+            body_temperature: SurvivalMeter::new(
+                record
+                    .stats
+                    .body_temperature_k
+                    .round()
+                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
+            ),
+            radiation: SurvivalMeter::new(
+                record
+                    .stats
+                    .radiation_sv
+                    .round()
+                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
+            ),
         };
         self.player.body = restore_player_body(record.body);
         self.progress = PlayerAchievements::from_snapshot(
@@ -1139,7 +1173,7 @@ impl InGameSession {
         self.chat = ChatState::new();
         for record in records {
             self.chat.push(ChatEntry {
-                sender: record.sender.clone(),
+                sender: record.sender_name.clone(),
                 content: record.content.clone(),
                 kind: ChatMessageKind::Player,
             });
@@ -1217,7 +1251,6 @@ impl InGameSession {
                         },
                     ),
                 },
-                compiled_cache: processor.processor.compiled_cache.clone(),
                 disk_pages: self.serialized_disk_pages(processor.processor.pos),
                 running: processor.processor.running,
             })
@@ -1255,18 +1288,17 @@ impl InGameSession {
                     Some(component.component_bytes.clone())
                 }
             };
-            state.processor.compiled_cache = record.compiled_cache.clone();
+            state.processor.compiled_cache = None;
             state.processor.running = record.running;
             self.next_script_id = self.next_script_id.max(record.id + 1);
             self.machine_blocks
                 .insert(record.pos, state.machine.clone());
-            let cache = state.processor.compiled_cache.as_deref();
             let compiled_cache = self
                 .script_runtime
                 .validate_and_upsert_with_cache(
                     &self.script_validator,
                     state.processor.as_instance(),
-                    cache,
+                    None,
                 )
                 .unwrap_or_else(|error| {
                     panic!("restore processor runtime at {:?}: {error}", record.pos)
@@ -4866,7 +4898,7 @@ fn player_body_record(body: PlayerBodyParts) -> PlayerBodyRecord {
 
 fn player_body_part_record(part: BodyPartState) -> PlayerBodyPartRecord {
     PlayerBodyPartRecord {
-        health: part.health,
+        health: f32::from(part.health),
         material: part.material,
     }
 }
@@ -4884,7 +4916,7 @@ fn restore_player_body(body: PlayerBodyRecord) -> PlayerBodyParts {
 
 fn restore_player_body_part(part: PlayerBodyPartRecord) -> BodyPartState {
     BodyPartState {
-        health: part.health,
+        health: part.health.round().clamp(0.0, f32::from(u16::MAX)) as u16,
         material: part.material,
     }
 }
@@ -5060,7 +5092,6 @@ mod tests {
                     source_text: source.to_owned(),
                 },
             ),
-            compiled_cache: None,
             disk_pages: Vec::new(),
             running: true,
         }

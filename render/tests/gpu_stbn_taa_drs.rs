@@ -212,7 +212,7 @@ fn zero_allocation_drs_across_repeated_scale_steps_and_sub_viewports() {
     reason = "verifies both hardware TIMESTAMP_QUERY DRS and no-timestamp CPU fallback end to end"
 )]
 fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
-    // 1. Hardware timestamp path on Tesla T4.
+    // 1. Hardware/driver timestamp path (discrete/integrated GPU or software Vulkan).
     let gpu = create_test_gpu_with_optional_features();
     let negotiated = optional_device_features(&gpu.adapter);
     let caps = PlatformCapabilities::detect(&gpu.adapter, gpu.device.features());
@@ -223,8 +223,23 @@ fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
             .contains(wgpu::Features::TIMESTAMP_QUERY)
     );
 
-    let mut presenter =
-        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb, 640, 360);
+    // Hardware GPUs finish 128x72 faster than DRS's 0.5 ms dead-band, while
+    // CPU software adapters (lavapipe) take ~1 s/frame at 640x360. Size the
+    // test viewport per adapter class so both exceed the dead-band quickly.
+    let is_cpu_adapter = gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    let (width, height) = if is_cpu_adapter {
+        (128, 72)
+    } else {
+        (640, 360)
+    };
+    let max_expected_ms = if is_cpu_adapter { 10_000.0 } else { 500.0 };
+
+    let mut presenter = ComputePresenter::new(
+        &gpu.device,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        width,
+        height,
+    );
     presenter.upload_material_palette(&gpu.device, &gpu.queue, &test_palette());
     let mut builder = S64Builder::new();
     let wall = builder.build_for_chunk_material(&solid_chunk(1));
@@ -237,18 +252,18 @@ fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
     if negotiated.contains(wgpu::Features::TIMESTAMP_QUERY) {
         assert!(
             presenter.supports_gpu_timestamps(),
-            "Tesla T4 exposes TIMESTAMP_QUERY so GpuFrameTimer must be active"
+            "adapter exposes TIMESTAMP_QUERY so GpuFrameTimer must be active"
         );
         let allocs_before = presenter.total_texture_allocations();
 
-        // Warm up and verify a positive, finite hardware GPU timestamp readout.
+        // Warm up and verify a positive, finite GPU timestamp readout.
         let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
         let gpu_ms = presenter
             .wait_gpu_frame_ms(&gpu.device, &gpu.queue)
-            .expect("GPU timestamp query must return elapsed milliseconds on Tesla T4");
+            .expect("GPU timestamp query must return elapsed milliseconds");
         assert!(
-            gpu_ms.is_finite() && gpu_ms > 0.0 && gpu_ms < 500.0,
-            "unexpected GPU frame duration from TIMESTAMP_QUERY: {gpu_ms} ms"
+            gpu_ms.is_finite() && gpu_ms > 0.0 && gpu_ms < max_expected_ms,
+            "unexpected GPU frame duration from TIMESTAMP_QUERY: {gpu_ms} ms (limit {max_expected_ms} ms)"
         );
 
         // Drive DynamicResolutionController with a deliberately ultra-tight target

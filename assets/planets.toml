@@ -4,13 +4,13 @@ planet_kind = "Starter"
 center = { x = 0, y = 0, z = 0 }
 radius = 5000
 seed = 1
-surface_material = 5
-subsurface_material = 2
-core_material = 1
+surface_material = 6
+subsurface_material = 3
+core_material = 2
 has_atmosphere = true
 atmosphere_height = 8000
 sea_level = 4992
-sea_material = 4
+sea_material = 5
 spawn_column = { x = 0, z = 0 }
 noise_params = { frequency = 0.01, amplitude = 24.0, octaves = 4, lacunarity = 2.0, gain = 0.5 }
 biome_table = ["desert", "savanna", "tropical_forest", "grassland", "temperate_forest", "swamp", "tundra", "boreal_forest", "snow_forest", "ice_desert", "taiga", "glacier"]
@@ -22,9 +22,9 @@ planet_kind = "Desert"
 center = { x = 60000, y = 0, z = 0 }
 radius = 4300
 seed = 2
-surface_material = 1
-subsurface_material = 2
-core_material = 3
+surface_material = 2
+subsurface_material = 3
+core_material = 4
 has_atmosphere = true
 atmosphere_height = 6900
 sea_level = 0
@@ -40,13 +40,13 @@ planet_kind = "Frozen"
 center = { x = -60000, y = 0, z = 0 }
 radius = 4700
 seed = 3
-surface_material = 4
-subsurface_material = 1
-core_material = 3
+surface_material = 5
+subsurface_material = 2
+core_material = 4
 has_atmosphere = true
 atmosphere_height = 7500
 sea_level = 4696
-sea_material = 4
+sea_material = 5
 spawn_column = { x = -60000, z = 0 }
 noise_params = { frequency = 0.012, amplitude = 20.0, octaves = 4, lacunarity = 2.0, gain = 0.5 }
 biome_table = ["tundra", "boreal_forest", "snow_forest", "ice_desert", "taiga", "glacier"]
@@ -58,9 +58,9 @@ planet_kind = "Volcanic"
 center = { x = 0, y = 0, z = 60000 }
 radius = 4500
 seed = 4
-surface_material = 1
-subsurface_material = 3
-core_material = 3
+surface_material = 2
+subsurface_material = 4
+core_material = 4
 has_atmosphere = true
 atmosphere_height = 7200
 sea_level = 0
@@ -76,9 +76,9 @@ planet_kind = "Radiation"
 center = { x = 0, y = 0, z = -60000 }
 radius = 4100
 seed = 5
-surface_material = 1
-subsurface_material = 3
-core_material = 3
+surface_material = 2
+subsurface_material = 4
+core_material = 4
 has_atmosphere = true
 atmosphere_height = 6600
 sea_level = 0

@@ -13,10 +13,7 @@ pub use block_entity::{
     MechanicalKind, MechanicalState, ScriptDiskPage, ScriptState, decode_block_entities,
     encode_block_entities,
 };
-pub use chunk::{
-    ChunkData, ChunkExtData, DEFAULT_PRESSURE_PASCAL, DEFAULT_PRESSURE_RAW,
-    DEFAULT_TEMPERATURE_KELVIN, DEFAULT_TEMPERATURE_RAW,
-};
+pub use chunk::{ChunkData, ChunkExtData, DEFAULT_PRESSURE_PASCAL};
 pub use dirty::{
     L1_DIRTY_ALL, L1_DIRTY_EMPTY, L1_LEAVES_PER_ROOT, L1_ROOT_CHILDREN, L1_TOTAL_SUBBLOCKS,
     L1DirtyMask, l1_clear_dirty, l1_count_dirty, l1_is_dirty, l1_is_empty, l1_iter_dirty_indices,

@@ -5,13 +5,15 @@
 use cosmos_core::coord::{CHUNK_SIZE, CHUNK_VOLUME, ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::item::{Inventory, ItemStack};
 use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram, WasmComponent};
-use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_core::voxel::{
+    DEFAULT_TEMPERATURE_KELVIN, MaterialId, Voxel, encode_pressure_pascal,
+    encode_temperature_kelvin,
+};
 use cosmos_voxel::{
     BlockEntity, BlockEntityCodecError, ChunkBlockEntities, ChunkBlockEntitiesRecord, ChunkData,
     ChunkExtData, ChunkPersistenceSink, ChunkPool, CompositeBlockEntity,
-    DEFAULT_CHUNK_POOL_CAPACITY, DEFAULT_PRESSURE_RAW, DEFAULT_TEMPERATURE_KELVIN,
-    DEFAULT_TEMPERATURE_RAW, DEFAULT_VIEW_RADIUS_CHUNKS, EvictOutcome, L1_DIRTY_ALL,
-    L1_DIRTY_EMPTY, L1_TOTAL_SUBBLOCKS, MachineState, MarketOrder, MarketOrderKind,
+    DEFAULT_CHUNK_POOL_CAPACITY, DEFAULT_PRESSURE_PASCAL, DEFAULT_VIEW_RADIUS_CHUNKS, EvictOutcome,
+    L1_DIRTY_ALL, L1_DIRTY_EMPTY, L1_TOTAL_SUBBLOCKS, MachineState, MarketOrder, MarketOrderKind,
     MarketTerminalState, MechanicalKind, MechanicalState, ScriptDiskPage, ScriptState, VoxelWorld,
     decode_block_entities, encode_block_entities, l1_clear_dirty, l1_count_dirty, l1_is_dirty,
     l1_is_empty, l1_iter_dirty_indices, l1_leaf_index, l1_merge, l1_root_index, l1_set_dirty,
@@ -20,10 +22,7 @@ use cosmos_voxel::{
 use rustc_hash::FxHashMap;
 
 const fn make_test_voxel(material: MaterialId) -> Voxel {
-    Voxel {
-        material,
-        ..Voxel::VACUUM
-    }
+    Voxel::solid(material)
 }
 
 fn sample_block_entities() -> Vec<(LocalPos, BlockEntity)> {
@@ -128,8 +127,14 @@ fn chunk_ext_data_supports_u16_fluid_ids_and_si_fixed_point_defaults() {
 
     let ext_default = ChunkExtData::new_default_boxed();
     assert!(ext_default.is_all_default());
-    assert_eq!(ext_default.temperature[0], DEFAULT_TEMPERATURE_RAW);
-    assert_eq!(ext_default.pressure[0], DEFAULT_PRESSURE_RAW);
+    assert_eq!(
+        ext_default.temperature[0],
+        encode_temperature_kelvin(DEFAULT_TEMPERATURE_KELVIN)
+    );
+    assert_eq!(
+        ext_default.pressure[0],
+        encode_pressure_pascal(DEFAULT_PRESSURE_PASCAL)
+    );
 
     // Fluid MaterialId > u8::MAX works cleanly.
     let exotic_fluid: MaterialId = 512;

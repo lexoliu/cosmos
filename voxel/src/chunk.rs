@@ -2,132 +2,27 @@
 //! enthalpy remainders, sparse block entities, and 512-bit L1 dirty tracking.
 
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
-use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_core::voxel::{
+    DEFAULT_TEMPERATURE_KELVIN, MaterialId, Voxel, decode_pressure_pascal,
+    decode_temperature_kelvin, encode_pressure_pascal, encode_temperature_kelvin,
+};
 use rustc_hash::FxHashMap;
 
 use crate::block_entity::{BlockEntity, ChunkBlockEntities};
 use crate::dirty::{L1_DIRTY_ALL, L1_DIRTY_EMPTY, L1DirtyMask, l1_set_dirty};
 use crate::pool::alloc_zeroed_material_buffer;
 
-/// Reference default chunk temperature in SI kelvin (`293.0 K`, exact fixed-point `4688`).
-pub const DEFAULT_TEMPERATURE_KELVIN: f32 = 293.0;
-
 /// Reference default chunk pressure in SI pascal (`0 Pa` = vacuum).
 pub const DEFAULT_PRESSURE_PASCAL: f32 = 0.0;
 
-/// Fixed-point raw temperature encoding of [`DEFAULT_TEMPERATURE_KELVIN`]
-/// (`round(293.0 * 16.0) = 4688`).
-pub const DEFAULT_TEMPERATURE_RAW: u16 = 4688;
+#[inline]
+fn default_temperature_raw() -> u16 {
+    encode_temperature_kelvin(DEFAULT_TEMPERATURE_KELVIN)
+}
 
-/// Fixed-point raw pressure encoding of [`DEFAULT_PRESSURE_PASCAL`] (`0`).
-pub const DEFAULT_PRESSURE_RAW: u16 = 0;
-
-/// Isolated bridge between `ChunkExtData`'s SI fixed-point storage and
-/// `cosmos-core`'s `Voxel` type.
-///
-/// Once issue #15 lands SI fixed-point `Voxel` accessors in `cosmos-core`,
-/// this module routes directly through `cosmos_core::voxel` conversion helpers.
-mod voxel_codec {
-    use cosmos_core::voxel::{MaterialId, Voxel};
-
-    use super::{DEFAULT_PRESSURE_RAW, DEFAULT_TEMPERATURE_RAW};
-
-    const TEMPERATURE_UNITS_PER_KELVIN: f32 = 16.0;
-    const PASCALS_PER_PRESSURE_UNIT: f32 = 16.0;
-
-    #[must_use]
-    pub fn encode_temperature_kelvin(kelvin: f32) -> u16 {
-        assert!(
-            kelvin.is_finite(),
-            "temperature must be finite kelvin, got {kelvin}"
-        );
-        let scaled = (kelvin.max(0.0) * TEMPERATURE_UNITS_PER_KELVIN).round();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        {
-            scaled.clamp(0.0, f32::from(u16::MAX)) as u16
-        }
-    }
-
-    #[must_use]
-    pub fn decode_temperature_kelvin(raw: u16) -> f32 {
-        f32::from(raw) / TEMPERATURE_UNITS_PER_KELVIN
-    }
-
-    #[must_use]
-    pub fn encode_pressure_pascal(pascal: f32) -> u16 {
-        assert!(
-            pascal.is_finite(),
-            "pressure must be finite pascal, got {pascal}"
-        );
-        let scaled = (pascal.max(0.0) / PASCALS_PER_PRESSURE_UNIT).round();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        {
-            scaled.clamp(0.0, f32::from(u16::MAX)) as u16
-        }
-    }
-
-    #[must_use]
-    pub fn decode_pressure_pascal(raw: u16) -> f32 {
-        f32::from(raw) * PASCALS_PER_PRESSURE_UNIT
-    }
-
-    #[must_use]
-    pub fn from_raw_fields(
-        material: MaterialId,
-        fluid_type: MaterialId,
-        fluid_level: u8,
-        temperature_raw: u16,
-        pressure_raw: u16,
-    ) -> Voxel {
-        let temperature = if temperature_raw == DEFAULT_TEMPERATURE_RAW {
-            Voxel::VACUUM.temperature
-        } else {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            {
-                decode_temperature_kelvin(temperature_raw)
-                    .round()
-                    .clamp(0.0, f32::from(u16::MAX)) as u16
-            }
-        };
-        let pressure = if pressure_raw == DEFAULT_PRESSURE_RAW {
-            0
-        } else {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            {
-                decode_pressure_pascal(pressure_raw)
-                    .round()
-                    .clamp(0.0, f32::from(u16::MAX)) as u16
-            }
-        };
-        Voxel {
-            material,
-            fluid_type: u8::try_from(fluid_type).unwrap_or(u8::MAX),
-            fluid_level,
-            temperature,
-            pressure,
-        }
-    }
-
-    #[must_use]
-    pub fn to_raw_fields(voxel: Voxel) -> (MaterialId, MaterialId, u8, u16, u16) {
-        let temperature_raw = if voxel.temperature == Voxel::VACUUM.temperature {
-            DEFAULT_TEMPERATURE_RAW
-        } else {
-            encode_temperature_kelvin(f32::from(voxel.temperature))
-        };
-        let pressure_raw = if voxel.pressure == 0 {
-            DEFAULT_PRESSURE_RAW
-        } else {
-            encode_pressure_pascal(f32::from(voxel.pressure))
-        };
-        (
-            voxel.material,
-            MaterialId::from(voxel.fluid_type),
-            voxel.fluid_level,
-            temperature_raw,
-            pressure_raw,
-        )
-    }
+#[inline]
+fn default_pressure_raw() -> u16 {
+    encode_pressure_pascal(DEFAULT_PRESSURE_PASCAL)
 }
 
 /// Optional per-chunk fluid, gas, thermal, and pressure payload.
@@ -139,15 +34,15 @@ pub struct ChunkExtData {
     pub fluid_type: [MaterialId; CHUNK_VOLUME],
     /// Liquid fill fraction (`0..=255`) or normalized gas density (`0..=255`).
     pub fluid_level: [u8; CHUNK_VOLUME],
-    /// Fixed-point temperature (`round(kelvin * 16.0)`).
+    /// Fixed-point temperature (`round(kelvin * 16.0)`), encoded via `cosmos-core`.
     pub temperature: [u16; CHUNK_VOLUME],
-    /// Fixed-point pressure (`round(pascal / 16.0)`).
+    /// Fixed-point pressure (`round(pascal / 16.0)`), encoded via `cosmos-core`.
     pub pressure: [u16; CHUNK_VOLUME],
 }
 
 impl ChunkExtData {
     /// Allocates a boxed default extension slab directly on the heap,
-    /// initialized to vacuum fluids, [`DEFAULT_TEMPERATURE_RAW`] (`293.0 K`),
+    /// initialized to vacuum fluids, `DEFAULT_TEMPERATURE_KELVIN` (`293.0 K`),
     /// and `0 Pa`, without placing a 224 KB temporary on the stack.
     #[must_use]
     pub fn new_default_boxed() -> Box<Self> {
@@ -159,7 +54,7 @@ impl ChunkExtData {
             std::ptr::write_bytes(uninit.as_mut_ptr(), 0, 1);
             uninit.assume_init()
         };
-        ext.temperature.fill(DEFAULT_TEMPERATURE_RAW);
+        ext.temperature.fill(default_temperature_raw());
         ext
     }
 
@@ -180,42 +75,41 @@ impl ChunkExtData {
     pub fn reset_to_default(&mut self) {
         self.fluid_type.fill(0);
         self.fluid_level.fill(0);
-        self.temperature.fill(DEFAULT_TEMPERATURE_RAW);
-        self.pressure.fill(DEFAULT_PRESSURE_RAW);
+        self.temperature.fill(default_temperature_raw());
+        self.pressure.fill(default_pressure_raw());
     }
 
     /// Returns `true` if every voxel in this slab holds default values.
     #[must_use]
     pub fn is_all_default(&self) -> bool {
+        let default_temp = default_temperature_raw();
+        let default_pressure = default_pressure_raw();
         self.fluid_type.iter().all(|&v| v == 0)
             && self.fluid_level.iter().all(|&v| v == 0)
-            && self
-                .temperature
-                .iter()
-                .all(|&v| v == DEFAULT_TEMPERATURE_RAW)
-            && self.pressure.iter().all(|&v| v == DEFAULT_PRESSURE_RAW)
+            && self.temperature.iter().all(|&v| v == default_temp)
+            && self.pressure.iter().all(|&v| v == default_pressure)
     }
 
     /// Returns the SI temperature in kelvin at `local_pos`.
     #[must_use]
     pub fn temperature_kelvin(&self, local_pos: LocalPos) -> f32 {
-        voxel_codec::decode_temperature_kelvin(self.temperature[local_pos.to_index()])
+        decode_temperature_kelvin(self.temperature[local_pos.to_index()])
     }
 
     /// Sets the SI temperature in kelvin at `local_pos` (clamped to fixed-point range).
     pub fn set_temperature_kelvin(&mut self, local_pos: LocalPos, kelvin: f32) {
-        self.temperature[local_pos.to_index()] = voxel_codec::encode_temperature_kelvin(kelvin);
+        self.temperature[local_pos.to_index()] = encode_temperature_kelvin(kelvin);
     }
 
     /// Returns the SI pressure in pascal at `local_pos`.
     #[must_use]
     pub fn pressure_pascal(&self, local_pos: LocalPos) -> f32 {
-        voxel_codec::decode_pressure_pascal(self.pressure[local_pos.to_index()])
+        decode_pressure_pascal(self.pressure[local_pos.to_index()])
     }
 
     /// Sets the SI pressure in pascal at `local_pos` (clamped to fixed-point range).
     pub fn set_pressure_pascal(&mut self, local_pos: LocalPos, pascal: f32) {
-        self.pressure[local_pos.to_index()] = voxel_codec::encode_pressure_pascal(pascal);
+        self.pressure[local_pos.to_index()] = encode_pressure_pascal(pascal);
     }
 }
 
@@ -377,22 +271,24 @@ impl ChunkData {
     /// Returns the SI temperature in kelvin at `local_pos`.
     #[must_use]
     pub fn temperature_kelvin(&self, local_pos: LocalPos) -> f32 {
-        self.ext.as_deref().map_or_else(
-            || voxel_codec::decode_temperature_kelvin(DEFAULT_TEMPERATURE_RAW),
-            |ext| ext.temperature_kelvin(local_pos),
-        )
+        self.ext
+            .as_deref()
+            .map_or(DEFAULT_TEMPERATURE_KELVIN, |ext| {
+                ext.temperature_kelvin(local_pos)
+            })
     }
 
     /// Sets the SI temperature in kelvin at `local_pos`, lazily allocating or
     /// reclaiming `ext` as needed.
     pub fn set_temperature_kelvin(&mut self, local_pos: LocalPos, kelvin: f32) {
-        let raw = voxel_codec::encode_temperature_kelvin(kelvin);
+        let raw = encode_temperature_kelvin(kelvin);
+        let default_temp = default_temperature_raw();
         let index = local_pos.to_index();
-        if raw != DEFAULT_TEMPERATURE_RAW {
+        if raw != default_temp {
             let ext = self.ext.get_or_insert_with(ChunkExtData::new_default_boxed);
             ext.temperature[index] = raw;
         } else if let Some(ext) = self.ext.as_deref_mut() {
-            ext.temperature[index] = DEFAULT_TEMPERATURE_RAW;
+            ext.temperature[index] = default_temp;
             if ext.is_all_default() {
                 self.ext = None;
             }
@@ -410,13 +306,14 @@ impl ChunkData {
     /// Sets the SI pressure in pascal at `local_pos`, lazily allocating or
     /// reclaiming `ext` as needed.
     pub fn set_pressure_pascal(&mut self, local_pos: LocalPos, pascal: f32) {
-        let raw = voxel_codec::encode_pressure_pascal(pascal);
+        let raw = encode_pressure_pascal(pascal);
+        let default_pressure = default_pressure_raw();
         let index = local_pos.to_index();
-        if raw != DEFAULT_PRESSURE_RAW {
+        if raw != default_pressure {
             let ext = self.ext.get_or_insert_with(ChunkExtData::new_default_boxed);
             ext.pressure[index] = raw;
         } else if let Some(ext) = self.ext.as_deref_mut() {
-            ext.pressure[index] = DEFAULT_PRESSURE_RAW;
+            ext.pressure[index] = default_pressure;
             if ext.is_all_default() {
                 self.ext = None;
             }
@@ -430,21 +327,15 @@ impl ChunkData {
         let material = self.material[index];
 
         let Some(ext) = self.ext.as_deref() else {
-            return voxel_codec::from_raw_fields(
-                material,
-                0,
-                0,
-                DEFAULT_TEMPERATURE_RAW,
-                DEFAULT_PRESSURE_RAW,
-            );
+            return Voxel::solid(material);
         };
 
-        voxel_codec::from_raw_fields(
+        Voxel::new(
             material,
             ext.fluid_type[index],
             ext.fluid_level[index],
-            ext.temperature[index],
-            ext.pressure[index],
+            decode_temperature_kelvin(ext.temperature[index]),
+            decode_pressure_pascal(ext.pressure[index]),
         )
     }
 
@@ -453,27 +344,30 @@ impl ChunkData {
     pub fn set(&mut self, local_pos: LocalPos, voxel: Voxel) -> Voxel {
         let index = local_pos.to_index();
         let prev = self.get(local_pos);
-        let (material, fluid_type, fluid_level, temperature, pressure) =
-            voxel_codec::to_raw_fields(voxel);
 
-        self.material[index] = material;
+        self.material[index] = voxel.material;
 
-        let needs_ext = fluid_type != 0
-            || fluid_level != 0
-            || temperature != DEFAULT_TEMPERATURE_RAW
-            || pressure != DEFAULT_PRESSURE_RAW;
+        let default_temp = default_temperature_raw();
+        let default_pressure = default_pressure_raw();
+        let temp_raw = encode_temperature_kelvin(voxel.temperature_kelvin());
+        let pressure_raw = encode_pressure_pascal(voxel.pressure_pascal());
+
+        let needs_ext = voxel.fluid_type != 0
+            || voxel.fluid_level != 0
+            || temp_raw != default_temp
+            || pressure_raw != default_pressure;
 
         if needs_ext {
             let ext = self.ext.get_or_insert_with(ChunkExtData::new_default_boxed);
-            ext.fluid_type[index] = fluid_type;
-            ext.fluid_level[index] = fluid_level;
-            ext.temperature[index] = temperature;
-            ext.pressure[index] = pressure;
+            ext.fluid_type[index] = voxel.fluid_type;
+            ext.fluid_level[index] = voxel.fluid_level;
+            ext.temperature[index] = temp_raw;
+            ext.pressure[index] = pressure_raw;
         } else if let Some(ext) = self.ext.as_deref_mut() {
             ext.fluid_type[index] = 0;
             ext.fluid_level[index] = 0;
-            ext.temperature[index] = DEFAULT_TEMPERATURE_RAW;
-            ext.pressure[index] = DEFAULT_PRESSURE_RAW;
+            ext.temperature[index] = default_temp;
+            ext.pressure[index] = default_pressure;
 
             if ext.is_all_default() {
                 self.ext = None;

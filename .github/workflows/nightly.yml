@@ -1,0 +1,230 @@
+# Nightly full certification gate for Cosmos (spec 10).
+#
+# Runs once daily against `main` (or manually via `workflow_dispatch` for any
+# ancestor commit of `main`). Covers every check that exceeds the 15-minute PR
+# CI budget: the full workspace Nextest suite (including the heavy world-prewarm
+# unit tests in `cosmos --lib`), 1/4/16-thread determinism, workspace doc-tests,
+# full workspace Clippy plus outstanding lint-debt reporting, and release-profile
+# benchmark compilation.
+#
+# A failing scheduled run on `main` opens or updates one tracking issue; the
+# next green run on `main` closes it automatically.
+
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 8 * * *"
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Optional commit SHA on main to certify (defaults to main HEAD).
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  RUSTUP_MAX_RETRIES: "10"
+  CARGO_INCREMENTAL: 0
+  # audiopus_sys's bundled opus CMakeLists predates CMake 3.5, which CMake 4
+  # refuses outright.
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+jobs:
+  target:
+    name: Resolve target commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: resolve
+        env:
+          INPUT_COMMIT: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.commit || '' }}
+          DEFAULT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${INPUT_COMMIT}" ]; then
+            sha="$(git rev-parse "${DEFAULT_SHA}^{commit}")"
+          else
+            if ! git cat-file -e "${INPUT_COMMIT}^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "${INPUT_COMMIT}"
+            fi
+            sha="$(git rev-parse "${INPUT_COMMIT}^{commit}")"
+            if ! git merge-base --is-ancestor "${sha}" origin/main; then
+              echo "::error::commit ${sha} is not an ancestor of origin/main"
+              exit 1
+            fi
+          fi
+          echo "Target commit: ${sha}"
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+
+  lint:
+    name: Full workspace lint
+    needs: target
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
+      - name: Install native audio and input headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: water-rs/stow@main
+        with:
+          shared-key: linux-dev
+      - name: Defect-tier Clippy gate
+        run: >
+          cargo clippy --workspace --all-targets --
+          -A missing_docs
+          -A clippy::pedantic
+          -A clippy::nursery
+          -A clippy::cargo
+          -A dead_code
+          -A clippy::too_many_arguments
+          -A clippy::large_enum_variant
+          -D warnings
+      - name: Summarize remaining lint debt
+        run: |
+          cargo clippy --workspace --all-targets --message-format short 2>&1 | tee clippy.txt || true
+          echo "### Outstanding workspace lint debt" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -oE 'warning: .*' clippy.txt | sed 's/warning: //' \
+            | sort | uniq -c | sort -rn | head -20 >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "total: $(grep -c 'warning:' clippy.txt || true)" >> "$GITHUB_STEP_SUMMARY"
+
+  test-full:
+    name: Full workspace tests
+    needs: target
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
+      - name: Install Linux runtime and headless Vulkan packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libudev-dev mesa-vulkan-drivers libvulkan1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - uses: water-rs/stow@main
+        with:
+          shared-key: linux-dev
+      - name: Run complete workspace Nextest suite
+        env:
+          WGPU_BACKEND: vulkan
+          RAYON_NUM_THREADS: "1"
+        run: cargo nextest run --workspace --no-tests warn
+      - name: Verify determinism across thread counts (1, 4, 16)
+        run: |
+          for threads in 1 4 16; do
+            RAYON_NUM_THREADS="${threads}" cargo nextest run -p cosmos-planet --lib -E 'test(/deterministic/)' --no-tests fail
+            RAYON_NUM_THREADS="${threads}" cargo nextest run -p cosmos --test test_harness_foundations -E 'test(/deterministic/)' --no-tests fail
+          done
+      - name: Run all workspace doc-tests
+        run: cargo test --doc --workspace
+
+  benches:
+    name: Release benchmarks compile
+    needs: target
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+      - name: Reclaim runner disk
+        uses: ./.github/actions/reclaim-runner-disk
+      - name: Install native audio and input headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: water-rs/stow@main
+        with:
+          shared-key: linux-bench
+      - name: Compile all release benchmarks
+        run: cargo bench --workspace --no-run
+
+  report:
+    name: Report nightly failure
+    needs: [target, lint, test-full, benches]
+    if: failure() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_SHA: ${{ needs.target.outputs.sha }}
+      LINT_RESULT: ${{ needs.lint.result }}
+      TEST_RESULT: ${{ needs.test-full.result }}
+      BENCHES_RESULT: ${{ needs.benches.result }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open or update nightly tracking issue
+        run: |
+          set -euo pipefail
+          title="Nightly CI failed on main"
+          body=$(cat <<EOF
+          Nightly certification failed on \`${TARGET_SHA}\`.
+
+          - **Run**: ${RUN_URL}
+          - **Full workspace lint**: \`${LINT_RESULT}\`
+          - **Full workspace tests**: \`${TEST_RESULT}\`
+          - **Release benchmarks compile**: \`${BENCHES_RESULT}\`
+          EOF
+          )
+          existing=$(gh issue list --state open --search "in:title \"${title}\"" --json number,title \
+            --jq ".[] | select(.title == \"${title}\") | .number" | head -n 1 || true)
+          if [ -n "${existing}" ]; then
+            gh issue edit "${existing}" --body "${body}"
+          else
+            gh issue create --title "${title}" --body "${body}" --label "area:ci,kind:bug"
+          fi
+
+  resolve:
+    name: Close nightly failure issue
+    needs: [target, lint, test-full, benches]
+    if: success() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_SHA: ${{ needs.target.outputs.sha }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Close open nightly failure issue
+        run: |
+          set -euo pipefail
+          title="Nightly CI failed on main"
+          gh issue list --state open --search "in:title \"${title}\"" --json number,title \
+            --jq ".[] | select(.title == \"${title}\") | .number" |
+            while read -r number; do
+              [ -n "${number}" ] || continue
+              gh issue close "${number}" --comment "Certified on \`${TARGET_SHA}\` by ${RUN_URL}."
+            done

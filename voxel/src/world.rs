@@ -472,27 +472,6 @@ impl VoxelWorld {
         Ok(report)
     }
 
-    /// Compatibility accessor returning whether `coord` is currently `storage_dirty`.
-    #[must_use]
-    pub fn is_edited(&self, coord: ChunkCoord) -> bool {
-        self.is_storage_dirty(coord)
-    }
-
-    /// Compatibility iterator over currently `storage_dirty` chunk coordinates.
-    pub fn edited_chunks(&self) -> impl Iterator<Item = ChunkCoord> + '_ {
-        self.storage_dirty.iter().copied()
-    }
-
-    /// Compatibility iterator over currently `render_dirty` chunk coordinates.
-    pub fn dirty_chunks(&self) -> impl Iterator<Item = ChunkCoord> + '_ {
-        self.render_dirty.keys().copied()
-    }
-
-    /// Compatibility helper clearing `render_dirty` masks.
-    pub fn clear_dirty(&mut self) {
-        self.clear_render_dirty();
-    }
-
     /// Iterates over all resident chunks.
     pub fn iter_chunks(&self) -> impl Iterator<Item = (&ChunkCoord, &ChunkData)> {
         self.chunks.iter()

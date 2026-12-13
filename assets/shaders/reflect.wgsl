@@ -62,17 +62,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let normal_material = textureLoad(normal_material_in, read, 0);
     let normal = normalize(decode_normal(normal_material.xyz));
-    let surface_material = normal_material.w;
+    let surface_material = unpack_gbuffer_material(normal_material.w);
 
     let view = normalize(pos_depth.xyz);
     let mirror = reflect(view, normal);
     let seed = stbn_vec2(gid.xy, params.frame_index, 2u);
     let refl = roughen(mirror, normal, material_roughness_of(surface_material), seed);
 
-    // Launch from the face rather than the voxel centre, otherwise the ray
-    // starts inside the surface it is reflecting off.
+    // Launch from the exact surface hit point biased slightly outward so the
+    // reflection ray clears both static voxels and rotated dynamic bodies.
     let world = camera_origin() + pos_depth.xyz;
-    let origin = world + normal * 0.5001;
+    let origin = world + normal * max(0.015, pos_depth.w * 1e-4);
     let hit = trace_scene(origin, refl, REFL_MAX_DISTANCE);
 
     var contribution: vec3<f32>;

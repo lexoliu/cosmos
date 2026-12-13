@@ -47,7 +47,7 @@ fn update_interaction_probe() {
         return;
     }
     let hit_voxel = vec3<i32>(hit.voxel.x, hit.voxel.y, hit.voxel.z);
-    let hit_normal = vec3<i32>(hit.normal.x, hit.normal.y, hit.normal.z);
+    let hit_normal = vec3<i32>(hit.local_normal.x, hit.local_normal.y, hit.local_normal.z);
     let place = hit_voxel + hit_normal;
     interaction_probe.hit_x = hit_voxel.x;
     interaction_probe.hit_y = hit_voxel.y;
@@ -89,7 +89,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Depth <= 0 marks a sky pixel for the later passes.
     var pos_depth = vec4<f32>(0.0, 0.0, 0.0, -1.0);
-    var normal_material = vec4<u32>(1u, 1u, 1u, 0u);
+    var normal_material = vec4<u32>(0u, 0u, 0u, 0u);
 
     let uv = jittered_screen_uv(gid.xy);
     let ray_dir = view_ray(uv);
@@ -98,15 +98,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var motion = vec2<f32>(0.0, 0.0);
     if (hit.hit) {
-        let world = vec3<f32>(hit.voxel) + vec3<f32>(0.5);
-        pos_depth = vec4<f32>(world - origin, hit.distance);
-        let n = encode_normal(hit.normal);
-        normal_material = vec4<u32>(n.x, n.y, n.z, hit.material);
+        // Store exact camera-relative surface hit position so shadow, GI,
+        // reflection, motion, and shading passes work accurately on both static
+        // chunks and arbitrarily rotated dynamic VoxelBody faces.
+        let surf_rel_curr = ray_dir * hit.distance;
+        pos_depth = vec4<f32>(surf_rel_curr, hit.distance);
+        let world_normal = vec3<f32>(hit.normal.x, hit.normal.y, hit.normal.z);
+        let n = encode_normal(world_normal);
+        let body_slot = select(hit.body_index + 1u, 0u, hit.body_index == SCENE_NO_BODY);
+        let packed_mat_body = pack_gbuffer_material_body(hit.material, body_slot);
+        normal_material = vec4<u32>(n.x, n.y, n.z, packed_mat_body);
 
         if (params.history_valid != 0u) {
-            // Exact surface intersection point relative to current camera.
-            let surf_rel_curr = ray_dir * hit.distance;
-            let body_disp = body_displacement_at(origin + surf_rel_curr);
+            var body_disp = vec3<f32>(0.0, 0.0, 0.0);
+            if (hit.body_index != SCENE_NO_BODY) {
+                body_disp = dynamic_body_world_displacement(hit.body_index, surf_rel_curr);
+            } else {
+                body_disp = body_displacement_at(origin + surf_rel_curr);
+            }
             // Express the previous-frame surface position relative to the
             // previous camera origin: `p_prev - cam_prev = (p_curr - body_disp) - cam_prev
             // = surf_rel_curr + (cam_curr - cam_prev) - body_disp`.

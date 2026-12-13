@@ -1212,22 +1212,23 @@ version = "0.1.0"
 dependencies = [
  "bitcode",
  "cosmos-core",
- "cosmos-physics",
  "cosmos-simulate",
  "cosmos-voxel",
  "ed25519-dalek",
  "flume",
+ "glam",
  "lz4_flex 0.13.0",
  "petgraph 0.8.3",
  "proptest",
  "quinn",
- "rayon",
+ "rand_core 0.6.4",
  "rcgen",
  "rustc-hash 2.1.1",
  "serde",
  "smallvec",
  "thiserror 2.0.18",
  "tokio",
+ "toml 0.8.23",
 ]
 
 [[package]]

@@ -122,18 +122,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let normal_material = textureLoad(normal_material_in, coord, 0);
     let geometric = safe_decode_normal(normal_material.xyz);
-    let material = normal_material.w;
+    let material = unpack_gbuffer_material(normal_material.w);
+    let body_slot = unpack_gbuffer_body_slot(normal_material.w);
+    let is_dynamic = body_slot != 0u;
     let world_pos = camera_origin() + pos_depth.xyz;
-    let voxel_pos = vec3<i32>(floor(world_pos - geometric * 0.5));
+    let voxel_pos = vec3<i32>(floor(world_pos - geometric * 0.01));
+
+    // Evaluate procedural albedo at the voxel centre for static voxels (matching
+    // `reference_pathtrace.wgsl`) and in body-local coordinates for dynamic bodies
+    // so textures stay locked to moving/rotating hulls without swimming.
+    var sample_pos = vec3<f32>(voxel_pos) + vec3<f32>(0.5);
+    var sample_normal = geometric;
+    if (is_dynamic) {
+        let body = dynamic_bodies[body_slot - 1u];
+        let local_hit = quat_rotate(body.inv_rotation, pos_depth.xyz - body.pos_rel_radius.xyz);
+        sample_normal = normalize(quat_rotate(body.inv_rotation, geometric));
+        sample_pos = local_hit - sample_normal * 0.01;
+    }
 
     let roughness = material_roughness_of(material);
     let metallic = material_metallic_of(material);
     let f0 = material_f0(material);
-    let albedo = shaded_albedo(material, world_pos, geometric);
+    let albedo = shaded_albedo(material, sample_pos, sample_normal);
     // Metals have no diffuse lobe.
     let diffuse_albedo = albedo * (1.0 - metallic);
 
-    let n = perturbed_normal(geometric, world_pos, 0.18);
+    let n = perturbed_normal(geometric, sample_pos, 0.18);
     let v = -normalize(pos_depth.xyz);
     let n_dot_v = max(dot(n, v), 1e-4);
 
@@ -141,9 +155,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // active emissive voxels, with Cook-Torrance GGX BRDF and S64 visibility).
     let direct = textureLoad(di_in, coord, 0).rgb;
 
-    // Voxel corner AO applies to near-field L2 indirect illumination only;
-    // distant L1/L0 macro-voxels shade cleanly without sub-voxel neighbour probes.
-    let ao = select(1.0, voxel_ao(voxel_pos, geometric), pos_depth.w <= 256.0);
+    // Voxel corner AO applies to near-field static L2 indirect illumination only;
+    // dynamic bodies and distant L1/L0 macro-voxels shade cleanly without static
+    // neighbour probes.
+    let ao = select(1.0, voxel_ao(voxel_pos, geometric), !is_dynamic && pos_depth.w <= 256.0);
 
     // Half-resolution ReSTIR GI (denoised) — zero fake unoccluded sky ambient so
     // sealed underground caves with zero emitters remain genuinely dark.

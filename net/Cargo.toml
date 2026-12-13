@@ -17,12 +17,16 @@ rustc-hash.workspace = true
 smallvec.workspace = true
 flume.workspace = true
 petgraph.workspace = true
-rayon.workspace = true
+glam.workspace = true
+rand_core.workspace = true
 ed25519-dalek.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
-cosmos-physics = { path = "../physics" }
 cosmos-simulate = { path = "../simulate" }
 
 [dev-dependencies]
 proptest.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

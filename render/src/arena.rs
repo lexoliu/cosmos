@@ -497,6 +497,25 @@ impl SceneArena {
         true
     }
 
+    /// Remove all resident chunks, resetting hash slots, free lists, and bump cursor
+    /// while retaining the allocated backing buffer capacity.
+    pub fn clear(&mut self) {
+        if self.slots.is_empty() && self.payload_bump_u64 == 0 {
+            return;
+        }
+        self.slots.clear();
+        for list in &mut self.free_lists {
+            list.clear();
+        }
+        self.payload_bump_u64 = 0;
+        self.lod_counts = LodCounts::default();
+        self.words[0] = 0;
+        let hash_end = self.payload_base();
+        self.words[SCENE_HEADER_WORDS..hash_end].fill(0);
+        self.dirty_ranges.clear();
+        self.full_sync_needed = true;
+    }
+
     /// Evict chunks outside the spherical L0 horizon around `camera_m`, keeping
     /// all chunks inside the sphere (including off-frustum shadow/GI/reflection
     /// neighbours) resident.
@@ -891,6 +910,11 @@ impl GpuSceneArena {
     /// Remove a chunk from the arena without flushing yet.
     pub fn remove_chunk(&mut self, coord: ChunkCoord) -> bool {
         self.arena.remove_chunk(coord)
+    }
+
+    /// Remove all resident chunks from the arena without flushing yet.
+    pub fn clear(&mut self) {
+        self.arena.clear();
     }
 
     /// Evict chunks outside the spherical L0 horizon around `camera_m`.

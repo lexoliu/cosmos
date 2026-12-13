@@ -5,11 +5,14 @@ use cosmos_core::material::MaterialRegistry;
 use cosmos_core::reaction::ReactionRegistry;
 use cosmos_voxel::VoxelWorld;
 
+/// Summary counters returned by [`step_chemistry`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ChemistryStepStats {
+    /// Number of interface chemical reactions applied this tick.
     pub applied_reactions: usize,
 }
 
+/// Steps pairwise interface chemical reactions across `active` chunks.
 pub fn step_chemistry(
     world: &mut VoxelWorld,
     active: &[ChunkCoord],

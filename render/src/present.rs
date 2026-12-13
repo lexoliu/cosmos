@@ -1,3 +1,6 @@
+//! Compute-only render graph, zero-allocation DRS texture pool, STBN sampling,
+//! temporal-spatial denoising, `ComputeTAAU`, and headless frame readback.
+
 use std::borrow::Cow;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
@@ -19,9 +22,12 @@ use crate::stbn::StbnTexture;
 use crate::upscale::{ComputeTAAU, TemporalUpscaleInputs, TemporalUpscaler};
 use crate::{DynamicResolutionController, GpuContext, QualityTier, RenderScale};
 
+/// Minimum allowed vertical camera field of view in degrees.
 pub const MIN_CAMERA_FOV_DEGREES: f32 = 60.0;
+/// Maximum allowed vertical camera field of view in degrees.
 pub const MAX_CAMERA_FOV_DEGREES: f32 = 120.0;
-pub const DEFAULT_CAMERA_FOV_DEGREES: f32 = 2.0 * 0.95 * 180.0 / std::f32::consts::PI;
+/// Default vertical camera field of view in degrees (~108.9 deg).
+pub const DEFAULT_CAMERA_FOV_DEGREES: f32 = (2.0_f32 * 0.95).to_degrees();
 
 const IN_GAME_PRESET: u32 = 1;
 
@@ -131,28 +137,40 @@ struct UpscaleParams {
     _padding: [u32; 3],
 }
 
+/// Tightly packed 8-bit sRGB RGB frame read back from an 8-bit presenter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresentedRgbFrame {
+    /// Output width in pixels.
     pub width: u32,
+    /// Output height in pixels.
     pub height: u32,
+    /// Interleaved RGB bytes (`width * height * 3`).
     pub rgb: Vec<u8>,
 }
 
 /// Raw surface-format output buffer read back from the present upscale pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresentedSurfaceBytes {
+    /// Output width in pixels.
     pub width: u32,
+    /// Output height in pixels.
     pub height: u32,
+    /// Bytes per pixel (4 for 8-bit sRGB, 8 for `Rgba16Float`).
     pub bytes_per_pixel: u32,
+    /// Padded row stride in bytes aligned to `COPY_BYTES_PER_ROW_ALIGNMENT`.
     pub bytes_per_row: u32,
+    /// Raw surface bytes (`bytes_per_row * height`).
     pub bytes: Vec<u8>,
 }
 
 /// Linear scRGB HDR frame decoded from an `Rgba16Float` surface readback.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PresentedHdrFrame {
+    /// Output width in pixels.
     pub width: u32,
+    /// Output height in pixels.
     pub height: u32,
+    /// Decoded linear scRGB RGBA float pixels (`width * height`).
     pub rgba: Vec<[f32; 4]>,
 }
 
@@ -273,6 +291,11 @@ struct GraphTextures {
 }
 
 impl GraphTextures {
+    #[expect(
+        clippy::too_many_lines,
+        clippy::similar_names,
+        reason = "explicit fixed-pool ping-pong texture declarations mirror the compute graph"
+    )]
     fn new(device: &wgpu::Device, max_width: u32, max_height: u32) -> Self {
         let width = max_width.max(1);
         let height = max_height.max(1);
@@ -527,6 +550,10 @@ struct GraphPipelines {
 }
 
 impl GraphPipelines {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "explicit bind-group layouts mirror WGSL shader bindings"
+    )]
     fn new(device: &wgpu::Device, format_kind: FormatKind) -> Self {
         let raymarch_shader = make_shader(device, "raymarch.wgsl", sources::RAYMARCH_WGSL);
         let shadow_shader = make_shader(device, "shadow.wgsl", sources::SHADOW_WGSL);
@@ -807,12 +834,12 @@ fn make_pipeline(
         layout: Some(&layout),
         module: shader,
         entry_point: Some("main"),
-        compilation_options: Default::default(),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
         cache: None,
     })
 }
 
-fn uniform_buffer_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+const fn uniform_buffer_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -825,7 +852,7 @@ fn uniform_buffer_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn storage_buffer_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+const fn storage_buffer_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -838,7 +865,10 @@ fn storage_buffer_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutE
     }
 }
 
-fn storage_texture_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
+const fn storage_texture_entry(
+    binding: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -851,7 +881,10 @@ fn storage_texture_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::Bin
     }
 }
 
-fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
+const fn texture_entry(
+    binding: u32,
+    sample_type: wgpu::TextureSampleType,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -864,7 +897,7 @@ fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::Bi
     }
 }
 
-fn texture_3d_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+const fn texture_3d_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -877,6 +910,8 @@ fn texture_3d_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// Compute-only 3D scene presenter with zero-allocation DRS, STBN blue noise,
+/// temporal-spatial denoising, `ComputeTAAU`, and GPU timestamp timing.
 #[derive(Debug)]
 pub struct ComputePresenter {
     format_kind: FormatKind,
@@ -910,6 +945,7 @@ pub struct ComputePresenter {
     exposure_state: wgpu::Buffer,
     render_target: wgpu::Texture,
     render_target_view: wgpu::TextureView,
+    /// Packed surface-format output buffer copied onto the swapchain texture.
     pub out: wgpu::Buffer,
     output_bytes_per_row: u32,
     output_width: u32,
@@ -941,7 +977,7 @@ pub struct ComputePresenter {
     exposure: f32,
 }
 
-fn align_to(value: u32, alignment: u32) -> u32 {
+const fn align_to(value: u32, alignment: u32) -> u32 {
     let rem = value % alignment;
     if rem == 0 {
         value
@@ -950,6 +986,12 @@ fn align_to(value: u32, alignment: u32) -> u32 {
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "surface extents fit in 24-bit f32 mantissa and render scale is positive"
+)]
 fn scaled_dimension(dimension: u32, render_scale: RenderScale) -> u32 {
     ((dimension as f32 * render_scale.get()).round() as u32).max(1)
 }
@@ -999,6 +1041,18 @@ fn create_render_target(
 }
 
 impl ComputePresenter {
+    /// Allocate pipelines, pre-allocated max-resolution graph textures, STBN
+    /// 3D blue noise, `ComputeTAAU`, and optional GPU timestamp queries.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `format` is not one of `Bgra8UnormSrgb`, `Rgba8UnormSrgb`, or
+    /// `Rgba16Float`.
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs all fixed-pool GPU buffers, pipelines, and presenter state once at startup"
+    )]
     pub fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
@@ -1162,7 +1216,7 @@ impl ComputePresenter {
         let default_offset = [0.5, 1.62, 0.5];
         let default_angles = [0.0, 0.0];
 
-        let mut presenter = Self {
+        let presenter = Self {
             format_kind,
             overlay_pipeline,
             overlay_bind_group_layout,
@@ -1283,7 +1337,7 @@ impl ComputePresenter {
         }
     }
 
-    fn write_overlay_params(&mut self, queue: Option<&wgpu::Queue>) {
+    fn write_overlay_params(&self, queue: Option<&wgpu::Queue>) {
         let params = self.build_params();
         if let Some(queue) = queue {
             queue.write_buffer(&self.overlay_params, 0, bytemuck::bytes_of(&params));
@@ -1326,7 +1380,7 @@ impl ComputePresenter {
         }
     }
 
-    fn write_upscale_params(&mut self, queue: Option<&wgpu::Queue>, taau_active: bool) {
+    fn write_upscale_params(&self, queue: Option<&wgpu::Queue>, taau_active: bool) {
         let (src_width, src_height) = if taau_active {
             (self.output_width, self.output_height)
         } else {
@@ -1381,6 +1435,7 @@ impl ComputePresenter {
         self.write_overlay_params(Some(queue));
     }
 
+    /// Current sampling quality tier.
     #[must_use]
     pub const fn quality(&self) -> QualityTier {
         self.quality
@@ -1521,12 +1576,16 @@ impl ComputePresenter {
     }
 
     /// Advance the frame counter the STBN sampling passes and Halton jitter use.
-    pub fn set_frame_index(&mut self, frame_index: u32) {
+    pub const fn set_frame_index(&mut self, frame_index: u32) {
         self.frame_index = frame_index;
     }
 
     /// Sub-voxel eye offset, in voxels, from the origin set by
     /// [`Self::set_camera_origin`]. Each component must be finite.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any coordinate component is NaN or infinite.
     pub fn set_camera_offset(&mut self, x: f32, y: f32, z: f32) {
         assert!(
             x.is_finite() && y.is_finite() && z.is_finite(),
@@ -1535,14 +1594,21 @@ impl ComputePresenter {
         self.camera_offset = [x, y, z];
     }
 
-    pub fn set_camera_origin(&mut self, x: i32, y: i32, z: i32) {
+    /// Set the integer voxel origin of the camera.
+    pub const fn set_camera_origin(&mut self, x: i32, y: i32, z: i32) {
         self.camera_origin = [x, y, z];
     }
 
-    pub fn set_camera_angles(&mut self, yaw_radians: f32, pitch_radians: f32) {
+    /// Set camera yaw and pitch in radians.
+    pub const fn set_camera_angles(&mut self, yaw_radians: f32, pitch_radians: f32) {
         self.camera_angles = [yaw_radians, pitch_radians];
     }
 
+    /// Set the vertical camera field of view in degrees.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `camera_fov_degrees` is outside `MIN_CAMERA_FOV_DEGREES..=MAX_CAMERA_FOV_DEGREES`.
     pub fn set_camera_fov_degrees(&mut self, camera_fov_degrees: f32) {
         assert!(
             (MIN_CAMERA_FOV_DEGREES..=MAX_CAMERA_FOV_DEGREES).contains(&camera_fov_degrees),
@@ -1551,10 +1617,16 @@ impl ComputePresenter {
         self.camera_fov_degrees = camera_fov_degrees;
     }
 
-    pub fn set_sun_direction(&mut self, x: f32, y: f32, z: f32) {
+    /// Set the directional sun vector in world space.
+    pub const fn set_sun_direction(&mut self, x: f32, y: f32, z: f32) {
         self.sun_dir = [x, y, z];
     }
 
+    /// Set the manual exposure multiplier applied on top of eye adaptation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `exposure <= 0.0`.
     pub fn set_exposure(&mut self, exposure: f32) {
         assert!(exposure > 0.0, "exposure must be positive");
         self.exposure = exposure;
@@ -1580,6 +1652,10 @@ impl ComputePresenter {
 
     /// Insert or update a single chunk's S64 payload in the persistent scene
     /// arena. Call [`Self::flush_scene_arena`] to stream dirty ranges to GPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArenaError`] if inserting the chunk exceeds the GPU voxel budget.
     pub fn upsert_chunk_s64(&mut self, coord: ChunkCoord, s64: &S64) -> Result<(), ArenaError> {
         self.legacy_scene_words = None;
         self.scene_arena.upsert_chunk(coord, s64)
@@ -1653,6 +1729,11 @@ impl ComputePresenter {
         queue.write_buffer(&self.body_motions, 0, cast_slice(data));
     }
 
+    /// Upload a legacy flat packed scene word slice (used by tests and benchmarks).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the legacy scene buffer allocation fails internally.
     pub fn upload_scene_words(
         &mut self,
         device: &wgpu::Device,
@@ -1688,6 +1769,10 @@ impl ComputePresenter {
 
     /// Upload the material palette. The registry is fixed for a session, so
     /// the client calls this once at startup rather than per frame.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `palette` is empty.
     pub fn upload_material_palette(
         &mut self,
         device: &wgpu::Device,
@@ -1805,6 +1890,10 @@ impl ComputePresenter {
         );
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "per-frame camera translation delta between adjacent frames is small and exact in f32"
+    )]
     fn camera_delta_from_prev(&self) -> [f32; 3] {
         [
             (self.camera_origin[0] - self.prev_camera_origin[0]) as f32
@@ -1816,6 +1905,8 @@ impl ComputePresenter {
         ]
     }
 
+    /// Encode all compute graph, temporal upscaling, and surface-packing passes
+    /// into `encoder`.
     pub fn encode_compute_only(
         &mut self,
         device: &wgpu::Device,
@@ -1904,14 +1995,12 @@ impl ComputePresenter {
     }
 
     fn encode_game_graph_with_ts(
-        &mut self,
+        &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         ts_span: Option<FrameTimestampSpan>,
     ) {
-        // Re-borrow only what `encode_game_graph` needs so `gpu_timer` stays
-        // disjoint from the mutable self borrow.
         let extents = ActiveSubExtents::from_render(self.render_width, self.render_height);
         self.write_bloom_mip_params(queue, extents);
         let begin_ts =
@@ -1919,6 +2008,10 @@ impl ComputePresenter {
         self.encode_game_graph_inner(device, encoder, extents, begin_ts);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "explicit bind-group wiring and dispatch sequence for the full compute render graph"
+    )]
     fn encode_game_graph_inner(
         &self,
         device: &wgpu::Device,
@@ -2637,6 +2730,8 @@ impl ComputePresenter {
         );
     }
 
+    /// Encode compute passes, copy the packed output buffer to `frame`, and
+    /// submit along with non-blocking interaction-probe and GPU-timestamp readbacks.
     pub fn encode_and_present(
         &mut self,
         device: &wgpu::Device,
@@ -2677,10 +2772,10 @@ impl ComputePresenter {
     }
 }
 
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = u32::from((bits >> 15) & 1) << 31;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let frac = u32::from(bits & 0x03FF);
+const fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) as u32 & 1) << 31;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let frac = (bits & 0x03FF) as u32;
     let f32_bits = if exp == 0 {
         if frac == 0 {
             sign
@@ -2702,6 +2797,11 @@ fn f16_to_f32(bits: u16) -> f32 {
 impl ComputePresenter {
     /// Execute the compute pipeline and read back the raw surface-formatted
     /// bytes produced by the present upscale pass.
+    ///
+    /// # Panics
+    ///
+    /// Panics if GPU buffer mapping fails or the internal callback mutex is
+    /// poisoned.
     pub fn render_to_surface_bytes(
         &mut self,
         device: &wgpu::Device,
@@ -2873,6 +2973,13 @@ impl ComputePresenter {
         (half_w, half_h, rgba)
     }
 
+    /// Execute the compute pipeline and decode the 8-bit surface buffer into
+    /// tightly packed RGB bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this presenter was not created with an 8-bit sRGB surface
+    /// format (`Bgra8UnormSrgb` or `Rgba8UnormSrgb`).
     pub fn render_to_rgb(
         &mut self,
         device: &wgpu::Device,
@@ -2915,6 +3022,10 @@ impl ComputePresenter {
 
     /// Execute the HDR compute pipeline and decode linear scRGB `Rgba16Float`
     /// surface output into `[f32; 4]` pixels.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this presenter was not created with `Rgba16Float`.
     pub fn render_to_hdr_f32(
         &mut self,
         device: &wgpu::Device,
@@ -2953,7 +3064,7 @@ impl ComputePresenter {
 
     /// Drop the retained target when leaving a session, so the next one does
     /// not start out pointing at a voxel from the previous world.
-    pub fn forget_interaction_probe(&mut self) {
+    pub const fn forget_interaction_probe(&mut self) {
         self.probe_readback.reset_latest();
     }
 }
@@ -2980,6 +3091,7 @@ fn map_read_buffer_blocking(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec
 }
 
 impl GpuContext {
+    /// Render the compute graph into `frame` and return the latest interaction probe.
     pub fn render_compute_to_surface(
         &mut self,
         frame: &wgpu::SurfaceTexture,
@@ -2990,6 +3102,7 @@ impl GpuContext {
         self.presenter.collect_interaction_probe(&self.device)
     }
 
+    /// Acquire the next swapchain frame, render the compute graph, and present it.
     pub fn present_compute(&mut self, preset: u32) -> Option<InteractionProbe> {
         let frame = self.acquire_surface_frame()?;
         let probe = self.render_compute_to_surface(&frame, preset);

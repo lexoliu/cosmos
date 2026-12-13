@@ -15,7 +15,7 @@ use crate::quality::RenderScale;
 const TIMESTAMP_SLOTS: usize = 3;
 /// Two timestamps per frame: beginning of first compute pass, end of last pass.
 const QUERIES_PER_SLOT: u32 = 2;
-const TOTAL_QUERIES: u32 = (TIMESTAMP_SLOTS as u32) * QUERIES_PER_SLOT;
+const TOTAL_QUERIES: u32 = 6; // TIMESTAMP_SLOTS * QUERIES_PER_SLOT
 /// Resolve buffer stride per slot, matching WebGPU's 256-byte resolve alignment.
 const RESOLVE_STRIDE: u64 = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
 /// Size of two `u64` GPU timestamp ticks.
@@ -24,13 +24,16 @@ const TIMESTAMP_PAIR_BYTES: u64 = 16;
 /// Which clock supplied the frame duration fed into DRS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimingSource {
+    /// Hardware `wgpu::QueryType::Timestamp` duration on the GPU timeline.
     GpuTimestamp,
+    /// Smoothed CPU frame-interval fallback when timestamps are unsupported.
     CpuFallback,
 }
 
 /// Unified per-frame outputs produced by the DRS controller (spec 05).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DrsFrameControl {
+    /// Active internal render scale (`0.5..=1.0`, or supersampled ceiling).
     pub render_scale: RenderScale,
     /// Sub-pixel camera jitter in internal render pixels (`[-0.5, 0.5)`).
     pub jitter_offset: [f32; 2],
@@ -74,6 +77,10 @@ impl BodyMotionRegion {
 
     /// Construct an active dynamic body motion region.
     #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "body IDs fit well within f32's 24-bit exact integer mantissa"
+    )]
     pub const fn active(
         body_id: u32,
         min_world_m: [f32; 3],
@@ -95,6 +102,10 @@ impl BodyMotionRegion {
 
 /// Radical inverse in `base` for 1-based `index`.
 #[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Halton bases (2, 3) and remainder digits are small integers exact in f32"
+)]
 pub fn halton_base(mut index: u32, base: u32) -> f32 {
     debug_assert!(base >= 2);
     let mut f = 1.0f32;
@@ -102,7 +113,7 @@ pub fn halton_base(mut index: u32, base: u32) -> f32 {
     let base_f = base as f32;
     while index > 0 {
         f /= base_f;
-        r += f * (index % base) as f32;
+        r = f.mul_add((index % base) as f32, r);
         index /= base;
     }
     r
@@ -112,6 +123,11 @@ pub fn halton_base(mut index: u32, base: u32) -> f32 {
 /// 8 phases at native `1.0x`, scaling inversely with pixel area up to 32 phases
 /// at `0.5x` so sub-pixel coverage converges cleanly.
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "result is clamped to 8.0..=32.0 before casting to u32"
+)]
 pub fn jitter_phase_count(render_scale: RenderScale) -> u32 {
     let scale = render_scale.get().clamp(RenderScale::MIN, 1.0);
     (8.0 / (scale * scale)).round().clamp(8.0, 32.0) as u32
@@ -138,7 +154,7 @@ pub fn halton_jitter(frame_index: u32, render_scale: RenderScale) -> [f32; 2] {
 pub fn sharpen_for_scale(render_scale: RenderScale) -> f32 {
     let scale = render_scale.get().clamp(RenderScale::MIN, 1.0);
     let t = (1.0 - scale) / (1.0 - RenderScale::MIN);
-    0.10 + 0.30 * t
+    0.30f32.mul_add(t, 0.10)
 }
 
 struct TimestampSlot {
@@ -161,7 +177,7 @@ impl TimestampSlot {
         }
     }
 
-    fn is_free(&self) -> bool {
+    const fn is_free(&self) -> bool {
         self.pending.is_none()
     }
 }
@@ -169,8 +185,11 @@ impl TimestampSlot {
 /// Active timestamp indices allocated for the currently encoded command buffer.
 #[derive(Debug, Clone, Copy)]
 pub struct FrameTimestampSpan {
+    /// Ring slot index in `0..3`.
     pub slot: usize,
+    /// Query index written at the beginning of the first compute pass.
     pub begin_index: u32,
+    /// Query index written at the end of the last compute pass.
     pub end_index: u32,
 }
 
@@ -192,7 +211,7 @@ impl std::fmt::Debug for GpuFrameTimer {
         f.debug_struct("GpuFrameTimer")
             .field("supported", &self.is_supported())
             .field("latest_gpu_ms", &self.latest_gpu_ms)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -240,11 +259,13 @@ impl GpuFrameTimer {
         }
     }
 
+    /// True when the active device exposes `wgpu::Features::TIMESTAMP_QUERY`.
     #[must_use]
     pub const fn is_supported(&self) -> bool {
         self.query_set.is_some()
     }
 
+    /// Most recently resolved GPU frame duration in milliseconds, if any.
     #[must_use]
     pub const fn latest_gpu_ms(&self) -> Option<f32> {
         self.latest_gpu_ms
@@ -252,13 +273,17 @@ impl GpuFrameTimer {
 
     /// Borrow the underlying timestamp query set, if enabled.
     #[must_use]
-    pub fn query_set(&self) -> Option<&wgpu::QuerySet> {
+    pub const fn query_set(&self) -> Option<&wgpu::QuerySet> {
         self.query_set.as_ref()
     }
 
     /// Reserve a free timestamp slot for the frame about to be encoded.
     /// Returns `None` if timestamps are unsupported or all slots are currently
     /// in flight.
+    ///
+    /// # Panics
+    ///
+    /// Never panics in practice (`TIMESTAMP_SLOTS == 3` fits in `u32`).
     pub fn begin_frame(&mut self) -> Option<FrameTimestampSpan> {
         // If a previous encode_compute_only was never submitted via
         // start_mapping (for instance a custom caller encoder), drop its
@@ -276,7 +301,8 @@ impl GpuFrameTimer {
             }
         }
         let slot = chosen?;
-        let begin_index = (slot as u32) * QUERIES_PER_SLOT;
+        let slot_u32 = u32::try_from(slot).expect("timestamp slot count fits in u32");
+        let begin_index = slot_u32 * QUERIES_PER_SLOT;
         let end_index = begin_index + 1;
         slots[slot].sequence = self.next_sequence;
         self.next_sequence += 1;
@@ -386,9 +412,14 @@ impl GpuFrameTimer {
                 let ticks: &[u64] = bytemuck::cast_slice(&view);
                 if ticks.len() >= 2 && slot.sequence > self.latest_sequence {
                     let delta_ticks = ticks[1].saturating_sub(ticks[0]);
-                    let elapsed_ms = (delta_ticks as f64 * period_ns) / 1_000_000.0;
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        clippy::cast_possible_truncation,
+                        reason = "single-frame GPU tick deltas are far below 2^52 and milliseconds fit f32"
+                    )]
+                    let elapsed_ms = ((delta_ticks as f64 * period_ns) / 1_000_000.0) as f32;
                     if elapsed_ms.is_finite() && elapsed_ms >= 0.0 {
-                        self.latest_gpu_ms = Some(elapsed_ms as f32);
+                        self.latest_gpu_ms = Some(elapsed_ms);
                         self.latest_sequence = slot.sequence;
                     }
                 }
@@ -426,8 +457,14 @@ mod tests {
             mean_x += jx;
             mean_y += jy;
         }
-        mean_x /= phases as f32;
-        mean_y /= phases as f32;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "phase count is bounded to 8..=32"
+        )]
+        {
+            mean_x /= phases as f32;
+            mean_y /= phases as f32;
+        }
         assert!(mean_x.abs() < 0.15, "jitter mean x biased: {mean_x}");
         assert!(mean_y.abs() < 0.15, "jitter mean y biased: {mean_y}");
     }

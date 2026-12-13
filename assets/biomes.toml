@@ -1,167 +1,167 @@
 [[biome]]
 name = "desert"
-surface_material = 1
-subsurface_material = 2
+surface_material = 2
+subsurface_material = 3
 vegetation_density = 0.08
 tree_species = ["cactus"]
 creature_species = ["sand_worm"]
 ore_weights = [
-  { material = 8, weight = 1.5 },
-  { material = 1, weight = 0.6 },
+  { material = 9, weight = 1.5 },
+  { material = 2, weight = 0.6 },
 ]
 base_temperature = 318.0
 precipitation = 0.04
 
 [[biome]]
 name = "savanna"
-surface_material = 2
-subsurface_material = 2
+surface_material = 3
+subsurface_material = 3
 vegetation_density = 0.3
 tree_species = ["oak"]
 creature_species = ["boar"]
 ore_weights = [
-  { material = 8, weight = 1.1 },
-  { material = 1, weight = 0.5 },
+  { material = 9, weight = 1.1 },
+  { material = 2, weight = 0.5 },
 ]
 base_temperature = 303.0
 precipitation = 0.28
 
 [[biome]]
 name = "tropical_forest"
-surface_material = 5
-subsurface_material = 2
+surface_material = 6
+subsurface_material = 3
 vegetation_density = 0.92
 tree_species = ["mangrove", "oak"]
 creature_species = ["boar", "wolf"]
 ore_weights = [
-  { material = 8, weight = 0.9 },
-  { material = 1, weight = 0.4 },
+  { material = 9, weight = 0.9 },
+  { material = 27, weight = 0.4 },
 ]
 base_temperature = 301.0
 precipitation = 0.96
 
 [[biome]]
 name = "grassland"
-surface_material = 2
-subsurface_material = 2
+surface_material = 3
+subsurface_material = 3
 vegetation_density = 0.18
 tree_species = ["birch"]
 creature_species = ["boar"]
 ore_weights = [
-  { material = 8, weight = 1.0 },
-  { material = 1, weight = 0.6 },
+  { material = 9, weight = 1.0 },
+  { material = 2, weight = 0.6 },
 ]
 base_temperature = 292.0
 precipitation = 0.24
 
 [[biome]]
 name = "temperate_forest"
-surface_material = 5
-subsurface_material = 2
+surface_material = 6
+subsurface_material = 3
 vegetation_density = 0.84
 tree_species = ["oak", "birch"]
 creature_species = ["wolf", "boar"]
 ore_weights = [
-  { material = 8, weight = 1.0 },
-  { material = 1, weight = 0.5 },
+  { material = 9, weight = 1.0 },
+  { material = 27, weight = 0.5 },
 ]
 base_temperature = 293.0
 precipitation = 0.58
 
 [[biome]]
 name = "swamp"
-surface_material = 2
-subsurface_material = 2
+surface_material = 3
+subsurface_material = 22
 vegetation_density = 0.72
 tree_species = ["mangrove"]
 creature_species = ["boar", "wolf"]
 ore_weights = [
-  { material = 8, weight = 0.8 },
-  { material = 1, weight = 0.4 },
+  { material = 9, weight = 0.8 },
+  { material = 26, weight = 0.4 },
 ]
 base_temperature = 297.0
 precipitation = 0.9
 
 [[biome]]
 name = "tundra"
-surface_material = 1
-subsurface_material = 1
+surface_material = 2
+subsurface_material = 2
 vegetation_density = 0.06
 tree_species = ["frost_pine"]
 creature_species = ["ice_bear"]
 ore_weights = [
-  { material = 8, weight = 0.8 },
-  { material = 1, weight = 0.9 },
+  { material = 9, weight = 0.8 },
+  { material = 2, weight = 0.9 },
 ]
 base_temperature = 260.0
 precipitation = 0.18
 
 [[biome]]
 name = "boreal_forest"
-surface_material = 1
-subsurface_material = 2
+surface_material = 2
+subsurface_material = 3
 vegetation_density = 0.62
 tree_species = ["frost_pine"]
 creature_species = ["wolf", "ice_bear"]
 ore_weights = [
-  { material = 8, weight = 0.9 },
-  { material = 1, weight = 0.8 },
+  { material = 9, weight = 0.9 },
+  { material = 2, weight = 0.8 },
 ]
 base_temperature = 270.0
 precipitation = 0.44
 
 [[biome]]
 name = "snow_forest"
-surface_material = 4
-subsurface_material = 1
+surface_material = 5
+subsurface_material = 2
 vegetation_density = 0.48
 tree_species = ["frost_pine"]
 creature_species = ["ice_bear", "wolf"]
 ore_weights = [
-  { material = 8, weight = 0.85 },
-  { material = 1, weight = 0.9 },
+  { material = 9, weight = 0.85 },
+  { material = 2, weight = 0.9 },
 ]
 base_temperature = 252.0
 precipitation = 0.54
 
 [[biome]]
 name = "ice_desert"
-surface_material = 4
-subsurface_material = 1
+surface_material = 5
+subsurface_material = 2
 vegetation_density = 0.02
 tree_species = ["frost_pine"]
 creature_species = ["ice_bear"]
 ore_weights = [
-  { material = 8, weight = 0.75 },
-  { material = 1, weight = 1.0 },
+  { material = 9, weight = 0.75 },
+  { material = 2, weight = 1.0 },
 ]
 base_temperature = 235.0
 precipitation = 0.08
 
 [[biome]]
 name = "taiga"
-surface_material = 1
-subsurface_material = 1
+surface_material = 2
+subsurface_material = 2
 vegetation_density = 0.38
 tree_species = ["frost_pine"]
 creature_species = ["wolf", "ice_bear"]
 ore_weights = [
-  { material = 8, weight = 0.82 },
-  { material = 1, weight = 0.88 },
+  { material = 9, weight = 0.82 },
+  { material = 2, weight = 0.88 },
 ]
 base_temperature = 246.0
 precipitation = 0.31
 
 [[biome]]
 name = "glacier"
-surface_material = 4
-subsurface_material = 4
+surface_material = 5
+subsurface_material = 5
 vegetation_density = 0.0
 tree_species = ["frost_pine"]
 creature_species = ["ice_bear"]
 ore_weights = [
-  { material = 8, weight = 0.6 },
-  { material = 1, weight = 0.8 },
+  { material = 9, weight = 0.6 },
+  { material = 2, weight = 0.8 },
 ]
 base_temperature = 220.0
 precipitation = 0.12

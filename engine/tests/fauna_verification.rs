@@ -16,7 +16,6 @@ use cosmos_core::creature::{CreatureDef, CreatureRegistry, LocomotionType, PartF
 use cosmos_core::direction::Direction;
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::voxel::Voxel;
-use cosmos_engine::compat::solid_voxel;
 use cosmos_engine::fauna::{
     ALL_BEHAVIOUR_TEMPLATES, ActionStatus, BehaviourAction, BehaviourCondition, BehaviourContext,
     BehaviourDag, BehaviourDagBuilder, BehaviourDagError, BehaviourDagRegistry, BehaviourIntent,
@@ -35,6 +34,12 @@ use cosmos_storage::StorageDatabase;
 use cosmos_voxel::VoxelWorld;
 use glam::{DVec3, Vec3};
 use tempfile::tempdir;
+
+const STONE: u16 = 2;
+const DIRT: u16 = 3;
+const IRON: u16 = 4;
+const WATER: u16 = 5;
+const FLESH: u16 = 32;
 
 fn materials() -> MaterialRegistry {
     compiled_assets::materials()
@@ -110,7 +115,7 @@ fn build_flat_floor(
 ) {
     for z in z_range {
         for x in x_range.clone() {
-            let _ = world.set_voxel(WorldPos { x, y, z }, solid_voxel(material));
+            let _ = world.set_voxel(WorldPos { x, y, z }, Voxel::solid(material));
         }
     }
 }
@@ -314,7 +319,7 @@ fn multi_voxel_body_capability_degradation_and_limb_fracture() {
         DVec3::new(10.0, 2.0, 10.0),
         &wolf.body_plan,
         &vox,
-        5,
+        FLESH,
         var_a,
         &mats,
     );
@@ -409,7 +414,7 @@ fn multi_voxel_body_capability_degradation_and_limb_fracture() {
         DVec3::new(0.0, 10.0, 0.0),
         &custom_plan,
         &custom_vox,
-        1,
+        STONE,
         var_a,
         &mats,
     );
@@ -450,7 +455,7 @@ fn multi_voxel_body_capability_degradation_and_limb_fracture() {
         DVec3::new(100.0, 0.0, 0.0),
         &wolf.body_plan,
         &vox,
-        5,
+        FLESH,
         var_a,
         &mats,
     );
@@ -472,7 +477,7 @@ fn jps_pathfinding_navigates_around_player_placed_walls_within_50k_budget() {
     let mats = materials();
     let frame = PlanetaryFrame::default();
     let mut world = VoxelWorld::new();
-    build_flat_floor(&mut world, 0..=40, 0..=24, 0, 1);
+    build_flat_floor(&mut world, 0..=40, 0..=24, 0, STONE);
 
     let start = WorldPos { x: 2, y: 1, z: 12 };
     let goal = WorldPos { x: 36, y: 1, z: 12 }; // Crosses chunk (0,0,0) -> (1,0,0)!
@@ -501,7 +506,7 @@ fn jps_pathfinding_navigates_around_player_placed_walls_within_50k_budget() {
     for y in 1..=3 {
         for z in 6..=18 {
             let wall_pos = WorldPos { x: 14, y, z };
-            let _ = world.set_voxel(wall_pos, solid_voxel(1));
+            let _ = world.set_voxel(wall_pos, Voxel::solid(STONE));
             let _ = scheduler.on_voxel_modified(wall_pos, &current_positions);
         }
     }
@@ -538,10 +543,10 @@ fn pathfinding_supports_all_five_locomotion_modes_radial_up_and_round_robin_resu
     let mut world = VoxelWorld::new();
 
     // 1. Flying over a tall wall while respecting altitude ceiling.
-    build_flat_floor(&mut world, 0..=16, 0..=8, 0, 1);
+    build_flat_floor(&mut world, 0..=16, 0..=8, 0, STONE);
     for y in 1..=4 {
         for z in 0..=8 {
-            let _ = world.set_voxel(WorldPos { x: 8, y, z }, solid_voxel(1));
+            let _ = world.set_voxel(WorldPos { x: 8, y, z }, Voxel::solid(STONE));
         }
     }
     let mut sched = PathfindingScheduler::new(50_000);
@@ -552,22 +557,22 @@ fn pathfinding_supports_all_five_locomotion_modes_radial_up_and_round_robin_resu
         LocomotionType::Flying { max_altitude: 40.0 },
     );
 
-    // 2. Burrowing: soft dirt barrier (hardness 0.2 <= 0.6) can be dug straight through,
-    // while hard iron block (hardness 4.0 > 0.6) forces routing around it.
+    // 2. Burrowing: soft dirt barrier (hardness 1.5 <= 2.0) can be dug straight through,
+    // while hard iron block (hardness 4.0 > 2.0) forces routing around it.
     let mut burrow_world = VoxelWorld::new();
     for y in 0..=4 {
         for z in 0..=8 {
-            let _ = burrow_world.set_voxel(WorldPos { x: 6, y, z }, solid_voxel(2)); // dirt
+            let _ = burrow_world.set_voxel(WorldPos { x: 6, y, z }, Voxel::solid(DIRT));
         }
     }
     // Place an iron block directly at (6, 2, 4) so burrower tunnels around iron through dirt!
-    let _ = burrow_world.set_voxel(WorldPos { x: 6, y: 2, z: 4 }, solid_voxel(3)); // iron
+    let _ = burrow_world.set_voxel(WorldPos { x: 6, y: 2, z: 4 }, Voxel::solid(IRON));
     let mut burrow_sched = PathfindingScheduler::new(50_000);
     burrow_sched.request_path(
         11,
         WorldPos { x: 3, y: 2, z: 4 },
         WorldPos { x: 9, y: 2, z: 4 },
-        LocomotionType::Burrowing { max_hardness: 0.6 },
+        LocomotionType::Burrowing { max_hardness: 2.0 },
     );
     let _ = burrow_sched.step_tick(&burrow_world, &mats, &frame);
     let burrow_path = burrow_sched.cached_path(11).expect("burrowing path");
@@ -575,21 +580,21 @@ fn pathfinding_supports_all_five_locomotion_modes_radial_up_and_round_robin_resu
         !burrow_path
             .waypoints
             .contains(&WorldPos { x: 6, y: 2, z: 4 }),
-        "burrower must not tunnel through iron (hardness 4.0 > 0.6)"
+        "burrower must not tunnel through iron (hardness 4.0 > 2.0)"
     );
     assert!(
         burrow_path
             .waypoints
             .iter()
-            .any(|&p| burrow_world.get_voxel(p).material == 2),
+            .any(|&p| burrow_world.get_voxel(p).material == DIRT),
         "burrower should tunnel through soft dirt"
     );
 
     // 3. Climbing up a vertical stone pillar.
     let mut climb_world = VoxelWorld::new();
-    build_flat_floor(&mut climb_world, 0..=10, 0..=10, 0, 1);
+    build_flat_floor(&mut climb_world, 0..=10, 0..=10, 0, STONE);
     for y in 1..=6 {
-        let _ = climb_world.set_voxel(WorldPos { x: 5, y, z: 5 }, solid_voxel(1));
+        let _ = climb_world.set_voxel(WorldPos { x: 5, y, z: 5 }, Voxel::solid(STONE));
     }
     let mut climb_sched = PathfindingScheduler::new(50_000);
     climb_sched.request_path(
@@ -610,7 +615,7 @@ fn pathfinding_supports_all_five_locomotion_modes_radial_up_and_round_robin_resu
     for z in 0..=8 {
         for y in 1..=3 {
             for x in 0..=12 {
-                let _ = aqua_world.set_voxel(WorldPos { x, y, z }, solid_voxel(4)); // water
+                let _ = aqua_world.set_voxel(WorldPos { x, y, z }, Voxel::solid(WATER));
             }
         }
     }
@@ -645,7 +650,7 @@ fn pathfinding_supports_all_five_locomotion_modes_radial_up_and_round_robin_resu
     let mut side_world = VoxelWorld::new();
     for z in 0..=8 {
         for y in 0..=8 {
-            let _ = side_world.set_voxel(WorldPos { x: 100, y, z }, solid_voxel(1));
+            let _ = side_world.set_voxel(WorldPos { x: 100, y, z }, Voxel::solid(STONE));
         }
     }
     let mut radial_sched = PathfindingScheduler::new(50_000);
@@ -669,9 +674,9 @@ fn pathfinding_supports_all_five_locomotion_modes_radial_up_and_round_robin_resu
 
     // 7. Strict round-robin budget & deterministic multi-tick frontier resumption.
     let mut tight_world = VoxelWorld::new();
-    build_flat_floor(&mut tight_world, 0..=28, 0..=24, 0, 1);
+    build_flat_floor(&mut tight_world, 0..=28, 0..=24, 0, STONE);
     for z in 3..=21 {
-        let _ = tight_world.set_voxel(WorldPos { x: 14, y: 1, z }, solid_voxel(1));
+        let _ = tight_world.set_voxel(WorldPos { x: 14, y: 1, z }, Voxel::solid(STONE));
     }
     let mut tight_sched = PathfindingScheduler::new(10); // Very tight 10 expansions/tick cap!
     for id in 1..=5_u64 {
@@ -956,7 +961,7 @@ fn senses_enforce_fov_wall_acoustic_attenuation_wind_rain_scent_photophobia_and_
                     y: 2 + dy,
                     z: 6,
                 },
-                solid_voxel(1),
+                Voxel::solid(STONE),
             );
         }
     }
@@ -984,12 +989,12 @@ fn senses_enforce_fov_wall_acoustic_attenuation_wind_rain_scent_photophobia_and_
     assert!(open_hear.heard);
     assert_eq!(open_hear.solid_voxels_crossed, 0);
 
-    // 3-metre thick dirt wall (high sound_absorption [0.3, 0.35, 0.4]) severely dampens sound.
+    // 3-metre thick dirt wall (high sound_absorption [0.3, 0.35, 0.42]) severely dampens sound.
     let mut dirt_wall_world = VoxelWorld::new();
     let mut stone_wall_world = VoxelWorld::new();
     for z in 4..=6 {
-        let _ = dirt_wall_world.set_voxel(WorldPos { x: 0, y: 2, z }, solid_voxel(2)); // dirt
-        let _ = stone_wall_world.set_voxel(WorldPos { x: 0, y: 2, z }, solid_voxel(1)); // stone
+        let _ = dirt_wall_world.set_voxel(WorldPos { x: 0, y: 2, z }, Voxel::solid(DIRT));
+        let _ = stone_wall_world.set_voxel(WorldPos { x: 0, y: 2, z }, Voxel::solid(STONE));
     }
     let (stone_trans, stone_solids) =
         compute_acoustic_wall_transmittance(head, sound.origin, &stone_wall_world, &mats);
@@ -1067,13 +1072,7 @@ fn senses_enforce_fov_wall_acoustic_attenuation_wind_rain_scent_photophobia_and_
     assert!(!is_photophobic_discomfort(0.05, &worm.senses));
 
     let mut hot_world = VoxelWorld::new();
-    let _ = hot_world.set_voxel(
-        head,
-        Voxel {
-            temperature: 360,
-            ..Voxel::VACUUM
-        },
-    );
+    let _ = hot_world.set_voxel(head, Voxel::VACUUM.with_temperature_kelvin(360.0));
     assert!(matches!(
         evaluate_thermal_comfort(head, &wolf.senses, &hot_world),
         ThermalComfort::TooHot { .. }
@@ -1093,7 +1092,7 @@ fn melee_damage_mitigates_against_target_armor_never_attacker_armor() {
     let mats = materials();
     let frame = PlanetaryFrame::default();
     let mut world = VoxelWorld::new();
-    build_flat_floor(&mut world, -8..=8, -8..=8, 0, 1);
+    build_flat_floor(&mut world, -8..=8, -8..=8, 0, STONE);
 
     let mut armoured_guardian: CreatureDef = creatures()
         .get_by_name("ice_bear")

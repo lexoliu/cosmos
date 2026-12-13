@@ -243,7 +243,7 @@ impl CreatureBody {
     ) -> Self {
         let mut voxels = BTreeMap::new();
         let mut template_voxels = BTreeSet::new();
-        let effective_material = material.max(1);
+        let effective_material = if material <= 1 { 32 } else { material };
 
         if let Some(model) = vox.models.first() {
             for v in &model.voxels {

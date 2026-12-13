@@ -1337,7 +1337,9 @@ fn build_passive_herbivore_dag() -> BehaviourDag {
     let drink_seq = b.sequence(vec![thirsty, drink]);
 
     let hungry = b.condition(HungerAboveCond { threshold: 0.65 });
-    let eat = b.action(EatAction { target_material: 5 });
+    let eat = b.action(EatAction {
+        target_material: 24,
+    });
     let eat_seq = b.sequence(vec![hungry, eat]);
 
     let wander = b.action(WanderAction { radius: 24.0 });
@@ -1363,7 +1365,9 @@ fn build_aggressive_herbivore_dag() -> BehaviourDag {
     let flee_seq = b.sequence(vec![scared, flee]);
 
     let hungry = b.condition(HungerAboveCond { threshold: 0.65 });
-    let eat = b.action(EatAction { target_material: 5 });
+    let eat = b.action(EatAction {
+        target_material: 24,
+    });
     let eat_seq = b.sequence(vec![hungry, eat]);
 
     let wander = b.action(WanderAction { radius: 20.0 });
@@ -1459,7 +1463,7 @@ fn build_flying_scout_dag() -> BehaviourDag {
 
     let can_see = b.condition(CanSeeTargetCond);
     let dive_ranged = b.action(AttackRangedAction {
-        projectile: 3,
+        projectile: 4,
         range: 18.0,
     });
     let engage_seq = b.sequence(vec![can_see, dive_ranged]);

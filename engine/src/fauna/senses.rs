@@ -13,7 +13,6 @@ use cosmos_voxel::VoxelWorld;
 use glam::{DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::compat::voxel_temperature_kelvin;
 use crate::fauna::pathfinding::PlanetaryFrame;
 
 /// Minimum perceived acoustic signal intensity required to detect a sound event.
@@ -701,7 +700,7 @@ pub fn evaluate_thermal_comfort(
     senses: &CreatureSenses,
     world: &VoxelWorld,
 ) -> ThermalComfort {
-    let temp_k = voxel_temperature_kelvin(world.get_voxel(pos));
+    let temp_k = world.get_voxel(pos).temperature_kelvin();
     let min_k = senses.temperature_preference[0].min(senses.temperature_preference[1]);
     let max_k = senses.temperature_preference[0].max(senses.temperature_preference[1]);
     if temp_k < min_k {

@@ -473,7 +473,11 @@ fn compute_chunk_face_summary(
     if let Some(chunk_data) = world.get_chunk(chunk_coord) {
         if chunk_data.is_uniform() {
             let mat = chunk_data.material[0];
-            if mat == 0 {
+            let is_gas_or_vacuum = mat == 0
+                || materials
+                    .get(mat)
+                    .is_some_and(|m| m.phase_at_293k == Phase::Gas);
+            if is_gas_or_vacuum {
                 if matches!(
                     locomotion,
                     LocomotionType::Flying { .. } | LocomotionType::Burrowing { .. }

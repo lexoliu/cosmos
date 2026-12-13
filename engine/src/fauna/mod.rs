@@ -344,7 +344,7 @@ impl FaunaManager {
             &salt,
         );
         let vox = self.templates.get_or_build(&def.body_plan).clone();
-        let material = creature_display_material_runtime(&def, 1);
+        let material = creature_display_material_runtime(&def, 32);
         #[allow(clippy::cast_precision_loss)]
         let world_dvec = DVec3::new(position.x as f64, position.y as f64, position.z as f64);
         let body = CreatureBody::from_vox(

@@ -1,3 +1,5 @@
+//! CLI tool that compares two JPEG images against mean and max channel diff thresholds.
+
 use std::path::PathBuf;
 
 use clap::Parser;

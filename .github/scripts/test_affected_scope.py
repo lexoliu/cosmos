@@ -138,6 +138,8 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertTrue(plan["run_lint"])
         self.assertFalse(plan["run_test_crates"])
         self.assertTrue(plan["run_test_client"])
+        self.assertEqual(plan["client_shard_count"], 1)
+        self.assertEqual(plan["client_shards"], [1])
         self.assertIsNone(plan["client_doctest_cmd"])
         self.assertEqual(plan["client_determinism_cmds"], [])
         self.assertEqual(
@@ -150,6 +152,8 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertEqual(plan["affected_packages"], ["cosmos"])
         self.assertFalse(plan["run_test_crates"])
         self.assertTrue(plan["run_test_client"])
+        self.assertEqual(plan["client_shard_count"], 1)
+        self.assertEqual(plan["client_shards"], [1])
         self.assertIsNone(plan["client_doctest_cmd"])
         self.assertEqual(plan["client_determinism_cmds"], [])
         self.assertEqual(
@@ -281,6 +285,8 @@ class AffectedScopeTests(unittest.TestCase):
                 self.assertEqual(len(plan["affected_packages"]), len(self.graph.packages))
                 self.assertTrue(plan["run_test_crates"])
             self.assertTrue(plan["run_test_client"])
+            self.assertEqual(plan["client_shard_count"], 2)
+            self.assertEqual(plan["client_shards"], [1, 2])
             self._assert_no_cosmos_lib_leak(plan)
             self.assertEqual(plan["client_nextest_cmds"], [expected_root_cmd])
             self.assertNotIn(
@@ -296,6 +302,8 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertEqual(plan["affected_packages"], ["cosmos"])
         self.assertFalse(plan["run_test_crates"])
         self.assertTrue(plan["run_test_client"])
+        self.assertEqual(plan["client_shard_count"], 1)
+        self.assertEqual(plan["client_shards"], [1])
         self.assertIsNone(plan["client_doctest_cmd"])
         self._assert_no_cosmos_lib_leak(plan)
         self.assertEqual(

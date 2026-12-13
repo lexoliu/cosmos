@@ -2,6 +2,7 @@
 name = "cosmos"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 
 [workspace]
@@ -24,6 +25,9 @@ members = [
 ]
 resolver = "3"
 
+[workspace.package]
+license = "MIT OR Apache-2.0"
+
 [workspace.dependencies]
 wgpu = "27"
 winit = "0.30"
@@ -34,16 +38,13 @@ egui = "0.33"
 egui-wgpu = "0.33"
 egui-winit = "0.33"
 glam = { version = "0.32", features = ["fast-math", "bytemuck"] }
-half = { version = "2", features = ["bytemuck"] }
 fastnoise-lite = "1.1"
-hecs = "0.11"
 smallvec = "1.13"
 rustc-hash = "2"
 blake3 = "1"
 quote = "1"
 proc-macro2 = "1"
 petgraph = "0.8"
-bumpalo = "3"
 rayon = "1.11"
 flume = "0.12"
 bitcode = "0.6"
@@ -54,12 +55,11 @@ toml = "0.8"
 quinn = "0.11"
 rcgen = "0.14"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "fs", "macros"] }
-chitchat = "0.10"
 redb = "3"
 kira = "0.12"
 cpal = "0.17"
 opus = "0.3"
-wasmtime = "*"
+wasmtime = "43.0.0"
 wit-component = "0.244.0"
 wit-parser = "0.244.0"
 rustpython-vm = "0.4.0"
@@ -74,11 +74,11 @@ clap = { version = "4", features = ["derive"] }
 dirs = "6"
 time = { version = "0.3", features = ["formatting", "macros"] }
 fontdb = "0.23"
-puffin = "0.20"
 criterion = "0.8"
 proptest = "1"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
+rand_pcg = { version = "0.10", default-features = false }
 data-encoding = "2"
 [dependencies]
 cosmos-core = { path = "core" }

@@ -103,7 +103,7 @@ fn expand_materials(source: &str) -> Result<proc_macro2::TokenStream, String> {
             }
         });
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn registry_len_materials(registry: &MaterialRegistry) -> usize {
@@ -118,44 +118,50 @@ fn registry_len_materials(registry: &MaterialRegistry) -> usize {
 }
 
 fn expand_material_def(def: &MaterialDef) -> proc_macro2::TokenStream {
+    let display_name_key = syn::LitStr::new(def.display_name_key.as_ref(), Span::call_site());
     let phase = expand_phase(def.phase_at_293k);
     let ignition_point = option_f32(def.ignition_point);
     let signal = expand_signal(def.signal);
     let optical = expand_optical(def.optical);
-    let density = def.density;
-    let melting_point = def.melting_point;
-    let boiling_point = def.boiling_point;
-    let thermal_conductivity = def.thermal_conductivity;
-    let specific_heat = def.specific_heat;
-    let latent_heat_fusion = def.latent_heat_fusion;
-    let latent_heat_vaporization = def.latent_heat_vaporization;
-    let viscosity = def.viscosity;
-    let hardness = def.hardness;
-    let tensile_strength = def.tensile_strength;
-    let compressive_strength = def.compressive_strength;
-    let slide_angle = def.slide_angle;
-    let sound_absorption = def.sound_absorption;
-    let sound_speed = def.sound_speed;
+    let density = f32_const(def.density);
+    let melting_point = f32_const(def.melting_point);
+    let boiling_point = f32_const(def.boiling_point);
+    let molar_mass = f32_const(def.molar_mass);
+    let thermal_conductivity = f32_const(def.thermal_conductivity);
+    let specific_heat = f32_const(def.specific_heat);
+    let latent_heat_fusion = f32_const(def.latent_heat_fusion);
+    let latent_heat_vaporization = f32_const(def.latent_heat_vaporization);
+    let viscosity = f32_const(def.viscosity);
+    let emissivity = f32_const(def.emissivity);
+    let hardness = f32_const(def.hardness);
+    let tensile_strength = f32_const(def.tensile_strength);
+    let compressive_strength = f32_const(def.compressive_strength);
+    let slide_angle = f32_const(def.slide_angle);
+    let sound_absorption = f32_array(def.sound_absorption);
+    let sound_speed = f32_const(def.sound_speed);
     let granular = def.granular;
     let is_soil = def.is_soil;
     let is_farmland = def.is_farmland;
     quote! {
         cosmos_core::material::MaterialDef {
+            display_name_key: cosmos_core::text::static_str(#display_name_key),
             density: #density,
             phase_at_293k: #phase,
             melting_point: #melting_point,
             boiling_point: #boiling_point,
             ignition_point: #ignition_point,
+            molar_mass: #molar_mass,
             thermal_conductivity: #thermal_conductivity,
             specific_heat: #specific_heat,
             latent_heat_fusion: #latent_heat_fusion,
             latent_heat_vaporization: #latent_heat_vaporization,
             viscosity: #viscosity,
+            emissivity: #emissivity,
             hardness: #hardness,
             tensile_strength: #tensile_strength,
             compressive_strength: #compressive_strength,
             slide_angle: #slide_angle,
-            sound_absorption: [#(#sound_absorption),*],
+            sound_absorption: #sound_absorption,
             sound_speed: #sound_speed,
             optical: #optical,
             granular: #granular,
@@ -185,7 +191,7 @@ fn expand_items(source: &str) -> Result<proc_macro2::TokenStream, String> {
         });
         index += 1;
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_machines(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -208,7 +214,7 @@ fn expand_machines(source: &str) -> Result<proc_macro2::TokenStream, String> {
             }
         });
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_recipes(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -234,7 +240,7 @@ fn expand_recipes(source: &str) -> Result<proc_macro2::TokenStream, String> {
             }
         });
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_crops(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -277,7 +283,7 @@ fn expand_crops(source: &str) -> Result<proc_macro2::TokenStream, String> {
             }
         });
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_achievements(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -306,7 +312,7 @@ fn expand_achievements(source: &str) -> Result<proc_macro2::TokenStream, String>
             }
         });
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_biomes(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -315,7 +321,7 @@ fn expand_biomes(source: &str) -> Result<proc_macro2::TokenStream, String> {
     for (_, biome) in registry.iter() {
         entries.push(expand_static_biome(biome));
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_planets(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -325,7 +331,7 @@ fn expand_planets(source: &str) -> Result<proc_macro2::TokenStream, String> {
     for planet in registry.iter() {
         entries.push(expand_static_planet(planet));
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_vegetation(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -335,7 +341,7 @@ fn expand_vegetation(source: &str) -> Result<proc_macro2::TokenStream, String> {
     for species in registry.iter() {
         entries.push(expand_static_species(species));
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_pois(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -344,7 +350,7 @@ fn expand_pois(source: &str) -> Result<proc_macro2::TokenStream, String> {
     for poi in registry.iter() {
         entries.push(expand_static_poi(poi));
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_creatures(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -353,7 +359,7 @@ fn expand_creatures(source: &str) -> Result<proc_macro2::TokenStream, String> {
     for creature in registry.iter() {
         entries.push(expand_static_creature(creature));
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_behavior_trees(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -363,7 +369,7 @@ fn expand_behavior_trees(source: &str) -> Result<proc_macro2::TokenStream, Strin
     for tree in registry.iter() {
         entries.push(expand_static_behavior_tree(tree)?);
     }
-    Ok(quote! { &[#(#entries),*] })
+    Ok(quote! { const { &[#(#entries),*] } })
 }
 
 fn expand_static_biome(biome: &BiomeDef) -> proc_macro2::TokenStream {
@@ -1115,6 +1121,7 @@ fn expand_phase(phase: Phase) -> proc_macro2::TokenStream {
         Phase::Solid => quote!(cosmos_core::material::Phase::Solid),
         Phase::Liquid => quote!(cosmos_core::material::Phase::Liquid),
         Phase::Gas => quote!(cosmos_core::material::Phase::Gas),
+        Phase::Plasma => quote!(cosmos_core::material::Phase::Plasma),
     }
 }
 
@@ -1189,27 +1196,27 @@ fn expand_signal(signal: SignalBehavior) -> proc_macro2::TokenStream {
 }
 
 fn expand_optical(optical: OpticalProps) -> proc_macro2::TokenStream {
-    let albedo = optical.albedo;
-    let roughness = optical.roughness;
-    let metallic = optical.metallic;
-    let emission = optical.emission;
-    let ior = optical.ior;
-    let opacity = optical.opacity;
-    let absorption = optical.absorption;
-    let subsurface = optical.subsurface;
-    let subsurface_color = optical.subsurface_color;
-    let padding = optical._padding;
+    let albedo = f32_array(optical.albedo);
+    let roughness = f32_const(optical.roughness);
+    let metallic = f32_const(optical.metallic);
+    let emission = f32_const(optical.emission);
+    let ior = f32_const(optical.ior);
+    let opacity = f32_const(optical.opacity);
+    let absorption = f32_array(optical.absorption);
+    let subsurface = f32_const(optical.subsurface);
+    let subsurface_color = f32_array(optical.subsurface_color);
+    let padding = f32_const(optical._padding);
     quote! {
         cosmos_core::material::OpticalProps {
-            albedo: [#(#albedo),*],
+            albedo: #albedo,
             roughness: #roughness,
             metallic: #metallic,
             emission: #emission,
             ior: #ior,
             opacity: #opacity,
-            absorption: [#(#absorption),*],
+            absorption: #absorption,
             subsurface: #subsurface,
-            subsurface_color: [#(#subsurface_color),*],
+            subsurface_color: #subsurface_color,
             _padding: #padding,
         }
     }
@@ -1268,8 +1275,24 @@ fn expand_str_slice(values: &[String]) -> proc_macro2::TokenStream {
     quote! { &[#(#values),*] }
 }
 
+fn f32_const(value: f32) -> proc_macro2::TokenStream {
+    let bits = value.to_bits();
+    quote!(f32::from_bits(#bits))
+}
+
+fn f32_array<const N: usize>(values: [f32; N]) -> proc_macro2::TokenStream {
+    let items = values.into_iter().map(f32_const);
+    quote!([#(#items),*])
+}
+
 fn option_f32(value: Option<f32>) -> proc_macro2::TokenStream {
-    value.map_or_else(|| quote!(None), |value| quote!(Some(#value)))
+    value.map_or_else(
+        || quote!(None),
+        |value| {
+            let value = f32_const(value);
+            quote!(Some(#value))
+        },
+    )
 }
 
 fn option_u16(value: Option<u16>) -> proc_macro2::TokenStream {

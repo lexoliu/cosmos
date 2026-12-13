@@ -1,3 +1,5 @@
+//! CLI tool that renders a preset headless GPU scene to a JPEG image.
+
 use std::path::PathBuf;
 
 use clap::Parser;

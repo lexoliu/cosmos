@@ -1,13 +1,24 @@
 use anyhow::Context;
 
+/// Headless wgpu instance, adapter, device, and queue bundle for tests.
+#[derive(Debug)]
 pub struct HeadlessGpu {
+    /// Active wgpu instance.
     pub instance: wgpu::Instance,
+    /// Selected GPU adapter.
     pub adapter: wgpu::Adapter,
+    /// Logical GPU device.
     pub device: wgpu::Device,
+    /// Command submission queue.
     pub queue: wgpu::Queue,
 }
 
 impl HeadlessGpu {
+    /// Initializes a headless high-performance wgpu device without a surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no suitable adapter is found or device creation fails.
     pub async fn new() -> anyhow::Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),

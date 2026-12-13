@@ -2,12 +2,14 @@ use cosmos_core::coord::WorldPos;
 use cosmos_core::voxel::{MaterialId, Voxel};
 use cosmos_voxel::VoxelWorld;
 
+/// Fluent builder for small deterministic [`VoxelWorld`] test fixtures.
 #[derive(Debug)]
 pub struct TestWorldBuilder {
     world: VoxelWorld,
 }
 
 impl TestWorldBuilder {
+    /// Creates an empty world builder.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -15,6 +17,11 @@ impl TestWorldBuilder {
         }
     }
 
+    /// Creates a cubic shell of `shell` material around an `interior` core.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `size < 3`.
     #[must_use]
     pub fn sealed_box(size: i64, materials: [MaterialId; 2]) -> Self {
         assert!(size >= 3, "sealed box size must be at least 3");
@@ -40,15 +47,17 @@ impl TestWorldBuilder {
             )
     }
 
+    /// Fills an inclusive axis-aligned box with solid voxels of `material`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any coordinate of `min` exceeds `max`.
     #[must_use]
     pub fn fill_box(mut self, min: WorldPos, max: WorldPos, material: MaterialId) -> Self {
         assert!(min.x <= max.x, "fill_box min.x exceeds max.x");
         assert!(min.y <= max.y, "fill_box min.y exceeds max.y");
         assert!(min.z <= max.z, "fill_box min.z exceeds max.z");
-        let voxel = Voxel {
-            material,
-            ..Voxel::VACUUM
-        };
+        let voxel = Voxel::solid(material);
         for z in min.z..=max.z {
             for y in min.y..=max.y {
                 for x in min.x..=max.x {
@@ -59,17 +68,20 @@ impl TestWorldBuilder {
         self
     }
 
+    /// Carves an inclusive axis-aligned box back to vacuum (`material = 0`).
     #[must_use]
     pub fn carve_box(self, min: WorldPos, max: WorldPos) -> Self {
         self.fill_box(min, max, 0)
     }
 
+    /// Sets a single voxel at `pos`.
     #[must_use]
     pub fn set_voxel(mut self, pos: WorldPos, voxel: Voxel) -> Self {
         let _ = self.world.set_voxel(pos, voxel);
         self
     }
 
+    /// Consumes the builder and returns the constructed [`VoxelWorld`].
     #[must_use]
     pub fn build(self) -> VoxelWorld {
         self.world

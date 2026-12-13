@@ -152,6 +152,7 @@ pub fn populated_simulation_world() -> (VoxelWorld, Vec<ChunkCoord>, MaterialReg
             }
         }
     }
-    world.clear_dirty();
+    world.clear_render_dirty();
+    world.clear_storage_dirty();
     (world, active, materials)
 }

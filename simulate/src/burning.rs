@@ -4,9 +4,12 @@ use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::material::MaterialRegistry;
 use cosmos_voxel::VoxelWorld;
 
+/// Configuration parameters for combustion ticks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BurningStepConfig {
+    /// Temperature rise applied to an actively burning voxel per tick (K).
     pub heat_gain_kelvin: f32,
+    /// Oxygen partial-pressure decrement consumed per combustion event (Pa).
     pub oxygen_pressure_cost_pa: f32,
 }
 
@@ -19,12 +22,16 @@ impl Default for BurningStepConfig {
     }
 }
 
+/// Summary counters returned by [`step_burning`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BurningStepStats {
+    /// Number of neighbouring flammable voxels heated by active fires.
     pub ignited_neighbors: usize,
+    /// Number of fuel voxels fully consumed this tick.
     pub consumed_voxels: usize,
 }
 
+/// Steps combustion across `active` chunks.
 pub fn step_burning(
     world: &mut VoxelWorld,
     active: &[ChunkCoord],
@@ -55,7 +62,11 @@ pub fn step_burning(
         let _ = world.set_voxel(*oxygen_pos, oxygen);
 
         let mut target = world.get_voxel(*ignite_pos);
-        target.set_temperature_kelvin(target.temperature_kelvin() + config.heat_gain_kelvin * 0.5);
+        target.set_temperature_kelvin(
+            config
+                .heat_gain_kelvin
+                .mul_add(0.5, target.temperature_kelvin()),
+        );
         let ignition_point = materials[target.material].ignition_point.unwrap_or(0.0);
         if ignition_point > 0.0 && target.temperature_kelvin() >= ignition_point {
             target.material = 0;
@@ -124,7 +135,7 @@ fn collect_burning_updates(
     updates
 }
 
-fn neighbors_6(world_pos: WorldPos) -> [WorldPos; 6] {
+const fn neighbors_6(world_pos: WorldPos) -> [WorldPos; 6] {
     [
         WorldPos {
             x: world_pos.x + 1,

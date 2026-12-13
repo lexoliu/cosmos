@@ -16,6 +16,7 @@
 pub enum ComputeShaderKind {
     Raymarch,
     Shadow,
+    RestirDi,
     Gi,
     Denoise,
     Shade,
@@ -35,6 +36,7 @@ impl ComputeShaderKind {
     pub const ALL: &'static [Self] = &[
         Self::Raymarch,
         Self::Shadow,
+        Self::RestirDi,
         Self::Gi,
         Self::Denoise,
         Self::Shade,
@@ -54,6 +56,7 @@ impl ComputeShaderKind {
         match self {
             Self::Raymarch => "raymarch",
             Self::Shadow => "shadow",
+            Self::RestirDi => "restir_di",
             Self::Gi => "gi",
             Self::Denoise => "denoise",
             Self::Shade => "shade",
@@ -76,6 +79,7 @@ impl ComputeShaderKind {
         match self {
             Self::Raymarch
             | Self::Shadow
+            | Self::RestirDi
             | Self::Shade
             | Self::Atmosphere
             | Self::Composite

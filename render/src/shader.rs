@@ -33,11 +33,13 @@ pub mod sources {
         pub const SKY_WGSL: &str = shader_source!("common/sky.wgsl");
         pub const TONEMAP_WGSL: &str = shader_source!("common/tonemap.wgsl");
         pub const STBN_WGSL: &str = shader_source!("common/stbn.wgsl");
+        pub const RESTIR_WGSL: &str = shader_source!("common/restir.wgsl");
     }
 
     pub const RAYMARCH_WGSL: &str = shader_source!("raymarch.wgsl");
     pub const SHADE_WGSL: &str = shader_source!("shade.wgsl");
     pub const SHADOW_WGSL: &str = shader_source!("shadow.wgsl");
+    pub const RESTIR_DI_WGSL: &str = shader_source!("restir_di.wgsl");
     pub const GI_WGSL: &str = shader_source!("gi.wgsl");
     pub const DENOISE_WGSL: &str = shader_source!("denoise.wgsl");
     pub const REFLECT_WGSL: &str = shader_source!("reflect.wgsl");
@@ -68,6 +70,7 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/sky.wgsl", sources::common::SKY_WGSL),
     ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
     ("common/stbn.wgsl", sources::common::STBN_WGSL),
+    ("common/restir.wgsl", sources::common::RESTIR_WGSL),
 ];
 
 const INCLUDE_PREFIX: &str = "//!include";
@@ -123,6 +126,7 @@ pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
     match kind {
         ComputeShaderKind::Raymarch => sources::RAYMARCH_WGSL,
         ComputeShaderKind::Shadow => sources::SHADOW_WGSL,
+        ComputeShaderKind::RestirDi => sources::RESTIR_DI_WGSL,
         ComputeShaderKind::Gi => sources::GI_WGSL,
         ComputeShaderKind::Denoise => sources::DENOISE_WGSL,
         ComputeShaderKind::Shade => sources::SHADE_WGSL,
@@ -205,6 +209,7 @@ mod tests {
             ("raymarch", sources::RAYMARCH_WGSL),
             ("shade", sources::SHADE_WGSL),
             ("shadow", sources::SHADOW_WGSL),
+            ("restir_di", sources::RESTIR_DI_WGSL),
             ("gi", sources::GI_WGSL),
             ("reflect", sources::REFLECT_WGSL),
             ("volumetric", sources::VOLUMETRIC_WGSL),

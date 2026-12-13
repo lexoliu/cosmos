@@ -87,6 +87,7 @@ fn passes_share_the_params_struct_rather_than_redeclaring_it() {
 fn stochastic_passes_sample_stbn_blue_noise() {
     let stochastic = [
         ("shadow", sources::SHADOW_WGSL),
+        ("restir_di", sources::RESTIR_DI_WGSL),
         ("gi", sources::GI_WGSL),
         ("reflect", sources::REFLECT_WGSL),
         ("volumetric", sources::VOLUMETRIC_WGSL),

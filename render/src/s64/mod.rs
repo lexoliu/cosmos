@@ -338,6 +338,91 @@ impl S64 {
             S64Lod::L0 => self.to_l0(),
         }
     }
+
+    /// Visit every non-empty `4x4x4` leaf of an `L2` tree without scanning
+    /// empty octants or empty leaves.
+    ///
+    /// Uniform `4x4x4` leaves are reported with `is_uniform = true` and `local`
+    /// set to the leaf's minimum corner; mixed-leaf voxels are reported with
+    /// `is_uniform = false` and `local` set to each non-empty voxel's position.
+    /// Non-L2 trees return immediately without visiting anything.
+    pub fn visit_l2_occupied<F>(&self, mut visit: F)
+    where
+        F: FnMut(LocalPos, MaterialId, bool),
+    {
+        let layout = S64Layout::parse(&self.data);
+        if layout.lod != S64Lod::L2 || layout.root_mask == 0 {
+            return;
+        }
+        let payload_base = layout.payload_base();
+        let mut root_bits = layout.root_mask;
+        let mut branch_rank = 0usize;
+        while root_bits != 0 {
+            let root_index = root_bits.trailing_zeros() as usize;
+            root_bits &= root_bits - 1;
+            let root_base = root_child_base(root_index);
+            let branch = layout.branch(branch_rank);
+            branch_rank += 1;
+
+            let mut leaf_bits = branch.mask;
+            let mut leaf_rank = 0usize;
+            while leaf_bits != 0 {
+                let leaf_index = leaf_bits.trailing_zeros() as usize;
+                leaf_bits &= leaf_bits - 1;
+                let global_leaf = branch.leaf_base + leaf_rank;
+                leaf_rank += 1;
+
+                let leaf_origin = [
+                    (root_base[0] + (leaf_index % ROOT_CHILD_LEAF_AXIS) * LEAF_AXIS) as u8,
+                    (root_base[1]
+                        + ((leaf_index / ROOT_CHILD_LEAF_AXIS) % ROOT_CHILD_LEAF_AXIS) * LEAF_AXIS)
+                        as u8,
+                    (root_base[2]
+                        + (leaf_index / (ROOT_CHILD_LEAF_AXIS * ROOT_CHILD_LEAF_AXIS)) * LEAF_AXIS)
+                        as u8,
+                ];
+
+                let descriptor = layout.raw_leaf_descriptor(global_leaf);
+                if descriptor & UNIFORM_LEAF_FLAG != 0 {
+                    let mat = (descriptor & 0xFFFF) as MaterialId;
+                    if mat != 0 {
+                        visit(
+                            LocalPos::new(leaf_origin[0], leaf_origin[1], leaf_origin[2]),
+                            mat,
+                            true,
+                        );
+                    }
+                } else {
+                    let payload_offset = payload_base + (descriptor & 0xFFFF_FFFF) as usize;
+                    for word_idx in 0..MIXED_LEAF_WORDS {
+                        let word = layout.words[payload_offset + word_idx];
+                        if word == 0 {
+                            continue;
+                        }
+                        for lane in 0..4usize {
+                            let mat = ((word >> (lane * 16)) & 0xFFFF) as MaterialId;
+                            if mat == 0 {
+                                continue;
+                            }
+                            let voxel_idx = word_idx * 4 + lane;
+                            let lx = (voxel_idx % LEAF_AXIS) as u8;
+                            let ly = ((voxel_idx / LEAF_AXIS) % LEAF_AXIS) as u8;
+                            let lz = (voxel_idx / (LEAF_AXIS * LEAF_AXIS)) as u8;
+                            visit(
+                                LocalPos::new(
+                                    leaf_origin[0] + lx,
+                                    leaf_origin[1] + ly,
+                                    leaf_origin[2] + lz,
+                                ),
+                                mat,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]

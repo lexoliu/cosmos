@@ -214,6 +214,73 @@ impl<'a> SceneView<'a> {
         lo | (hi << 32)
     }
 
+    /// Iterate over every resident chunk coordinate in the packed scene buffer.
+    pub fn for_each_chunk<F>(&self, mut visit: F)
+    where
+        F: FnMut(ChunkCoord, u32),
+    {
+        if self.is_empty() || self.words.len() < SCENE_HEADER_WORDS {
+            return;
+        }
+        let capacity = self.hash_capacity() as usize;
+        let hash_base = self.hash_base() as usize;
+        for index in 0..capacity {
+            let slot = hash_base + index * SCENE_HASH_SLOT_WORDS;
+            if slot + 3 >= self.words.len() {
+                break;
+            }
+            let biased = self.words[slot + 3];
+            if biased == 0 {
+                continue;
+            }
+            let coord = ChunkCoord {
+                x: self.words[slot] as i32,
+                y: self.words[slot + 1] as i32,
+                z: self.words[slot + 2] as i32,
+            };
+            visit(coord, biased - 1);
+        }
+    }
+
+    /// Reconstruct a standalone [`crate::s64::S64`] tree from a resident chunk
+    /// payload offset inside the packed scene buffer.
+    #[must_use]
+    pub fn extract_chunk_s64(&self, offset: u32) -> crate::s64::S64 {
+        let header = self.s64_word(offset);
+        let root_mask = (header & 0xFF) as u8;
+        let branch_count = ((header >> 8) & 0xF) as usize;
+        let leaf_count = ((header >> 12) & 0xFFF) as usize;
+        let stored_lod = S64Lod::from_bits(((header >> 24) & 0x3) as u8);
+
+        let total_u64 = match stored_lod {
+            S64Lod::L0 => {
+                if root_mask == 0 {
+                    1
+                } else {
+                    3
+                }
+            }
+            S64Lod::L1 => 1 + branch_count * 2 + leaf_count.div_ceil(4),
+            S64Lod::L2 => {
+                let leaves_start = 1 + branch_count * 2;
+                let mut mixed_count = 0usize;
+                for leaf_idx in 0..leaf_count {
+                    let desc = self.s64_word(offset + (leaves_start + leaf_idx) as u32);
+                    if (desc & (1u64 << 63)) == 0 {
+                        mixed_count += 1;
+                    }
+                }
+                leaves_start + leaf_count + mixed_count * 16
+            }
+        };
+
+        let mut words = Vec::with_capacity(total_u64);
+        for i in 0..total_u64 {
+            words.push(self.s64_word(offset + i as u32));
+        }
+        crate::s64::S64::new(words.into_boxed_slice())
+    }
+
     /// Payload word offset for `coord`, or [`NO_CHUNK`] when not resident.
     #[must_use]
     pub fn chunk_payload_offset(&self, coord: ChunkCoord) -> u32 {

@@ -117,3 +117,21 @@ max_stack = 16
 name = "steam_engine_parts"
 kind = "Component"
 max_stack = 16
+
+[[item]]
+name = "flesh"
+kind = "Component"
+max_stack = 64
+material = 32
+
+[[item]]
+name = "bone"
+kind = "Component"
+max_stack = 64
+material = 33
+
+[[item]]
+name = "chitin"
+kind = "Component"
+max_stack = 64
+material = 34

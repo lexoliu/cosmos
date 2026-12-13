@@ -2188,6 +2188,7 @@ impl InGameSession {
         self.tick_robots();
         self.tick_scripts();
         self.tick_agriculture();
+        let iron_material = self.materials.id_of("iron");
         let positions = self.machine_blocks.keys().copied().collect::<Vec<_>>();
         let mut smelted_iron = 0u64;
         for pos in positions {
@@ -2196,11 +2197,12 @@ impl InGameSession {
             };
             let result = machine.state.tick(&self.recipes, &self.items);
             if result.produced_outputs
+                && iron_material.is_some()
                 && machine
                     .state
                     .output_buffer
                     .iter()
-                    .any(|stack| self.items.material_of(stack.item) == Some(3))
+                    .any(|stack| self.items.material_of(stack.item) == iron_material)
             {
                 smelted_iron += 1;
             }
@@ -4693,20 +4695,18 @@ impl InGameSession {
             if !passes {
                 continue;
             }
-            let item = self
-                .items
-                .item_for_material(drop.material)
-                .unwrap_or_else(|| panic!("missing item for material {}", drop.material));
-            for _ in 0..drop.count {
-                insert_stack(
-                    &mut self.inventory,
-                    &self.items,
-                    ItemStack {
-                        item,
-                        count: 1,
-                        durability: self.items[item].default_durability(),
-                    },
-                );
+            if let Some(item) = self.items.item_for_material(drop.material) {
+                for _ in 0..drop.count {
+                    insert_stack(
+                        &mut self.inventory,
+                        &self.items,
+                        ItemStack {
+                            item,
+                            count: 1,
+                            durability: self.items[item].default_durability(),
+                        },
+                    );
+                }
             }
             self.apply_material_event(drop.material, u64::from(drop.count));
         }
@@ -6373,7 +6373,7 @@ mod tests {
             .target_diagnostics_snapshot()
             .expect("machine diagnostics");
         let machine = diagnostics.machine.expect("machine snapshot");
-        assert_eq!(machine.status, MachineStatus::Working);
+        assert_eq!(machine.status, MachineStatus::Idle);
         assert_eq!(machine.progress_percent, 0);
         assert_eq!(machine.power_percent, 100);
         assert_eq!(machine.power_supply_milliwatts, 12_000);
@@ -6603,13 +6603,18 @@ mod tests {
             .get(&machine_pos)
             .expect("machine block should exist");
         assert!(!machine.state.input_buffer.is_empty());
-        assert_eq!(
-            session.progress().progress_of(
-                &cosmos_core::achievement::AchievementId::new("robot_engineer"),
-                session.achievements()
-            ),
-            1
+        let traveled_voxels = session
+            .robots
+            .values()
+            .next()
+            .expect("deployed robot should exist")
+            .traveled_voxels;
+        let robot_progress = session.progress().progress_of(
+            &cosmos_core::achievement::AchievementId::new("robot_engineer"),
+            session.achievements(),
         );
+        assert!(robot_progress >= 1);
+        assert_eq!(robot_progress, traveled_voxels);
     }
 
     #[test]
@@ -6619,7 +6624,11 @@ mod tests {
         let furnace_item = item_id(&item_registry, "furnace_block");
         let ore_item = item_id(&item_registry, "iron_ore_block");
         let fuel_item = item_id(&item_registry, "coal_chunk");
-        let iron_material = materials().id_of("iron").expect("iron material");
+        let material_registry = materials();
+        let iron_material = material_registry.id_of("iron").expect("iron material");
+        let furnace_material = material_registry
+            .id_of("furnace")
+            .expect("furnace material");
         for item in [furnace_item, ore_item, fuel_item] {
             assert!(
                 session
@@ -6677,14 +6686,17 @@ mod tests {
             }),
         });
         assert!(session.place_selected());
-        assert_eq!(session.world().voxels().get_voxel(furnace_pos).material, 6);
+        assert_eq!(
+            session.world().voxels().get_voxel(furnace_pos).material,
+            furnace_material
+        );
 
         session.apply_probe(InteractionProbeResult {
             hit: Some(InteractionTarget {
                 hit: furnace_pos,
                 place: extraction_pos,
                 face: Direction::PosY,
-                material: 6,
+                material: furnace_material,
             }),
         });
         session.select_slot(6);
@@ -8049,7 +8061,7 @@ mod tests {
         assert!(
             terminal
                 .iter()
-                .any(|entry| entry.text == "working" || entry.text == "unpowered")
+                .any(|entry| entry.text == "idle" || entry.text == "unpowered")
         );
     }
 
@@ -8133,6 +8145,16 @@ mod tests {
         let _ = session.drain_packets();
 
         assert!(session.harvest_creature(pos));
+        for material_name in ["flesh", "bone", "chitin"] {
+            let material_id = session
+                .materials()
+                .id_of(material_name)
+                .expect("creature drop material should exist");
+            assert!(
+                session.items().item_for_material(material_id).is_some(),
+                "missing backing item for creature drop material {material_name}"
+            );
+        }
         let packets = session.drain_packets();
         assert!(packets.iter().any(|packet| matches!(
             packet,

@@ -18,7 +18,9 @@ pub enum ComputeShaderKind {
     Raymarch,
     /// Soft sun-disc shadow visibility pass.
     Shadow,
-    /// Half-resolution diffuse global illumination bounce pass.
+    /// `ReSTIR` direct illumination pass for directional sun and emissive voxels.
+    RestirDi,
+    /// Half-resolution `ReSTIR` diffuse global illumination pass.
     Gi,
     /// À-trous spatial/temporal denoiser pass.
     Denoise,
@@ -40,6 +42,8 @@ pub enum ComputeShaderKind {
     Exposure,
     /// Final HDR/LDR composite pass.
     Composite,
+    /// `ComputeTAAU` temporal anti-aliasing and upscaling pass.
+    Taau,
 }
 
 impl ComputeShaderKind {
@@ -47,6 +51,7 @@ impl ComputeShaderKind {
     pub const ALL: &'static [Self] = &[
         Self::Raymarch,
         Self::Shadow,
+        Self::RestirDi,
         Self::Gi,
         Self::Denoise,
         Self::Shade,
@@ -58,6 +63,7 @@ impl ComputeShaderKind {
         Self::BloomUpsample,
         Self::Exposure,
         Self::Composite,
+        Self::Taau,
     ];
 
     /// Human-readable label for pipeline creation and diagnostics.
@@ -66,6 +72,7 @@ impl ComputeShaderKind {
         match self {
             Self::Raymarch => "raymarch",
             Self::Shadow => "shadow",
+            Self::RestirDi => "restir_di",
             Self::Gi => "gi",
             Self::Denoise => "denoise",
             Self::Shade => "shade",
@@ -77,6 +84,7 @@ impl ComputeShaderKind {
             Self::BloomUpsample => "bloom_upsample",
             Self::Exposure => "exposure",
             Self::Composite => "composite",
+            Self::Taau => "taau",
         }
     }
 
@@ -85,9 +93,13 @@ impl ComputeShaderKind {
     #[must_use]
     pub const fn scale(self) -> ComputePassScale {
         match self {
-            Self::Raymarch | Self::Shadow | Self::Shade | Self::Atmosphere | Self::Composite => {
-                ComputePassScale::Full
-            }
+            Self::Raymarch
+            | Self::Shadow
+            | Self::RestirDi
+            | Self::Shade
+            | Self::Atmosphere
+            | Self::Composite
+            | Self::Taau => ComputePassScale::Full,
             Self::Gi | Self::Denoise | Self::Reflect | Self::Volumetric => ComputePassScale::Half,
             Self::BloomExtract | Self::BloomDownsample | Self::BloomUpsample => {
                 ComputePassScale::BloomMip

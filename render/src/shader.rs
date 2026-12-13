@@ -41,15 +41,25 @@ pub mod sources {
         pub const SKY_WGSL: &str = shader_source!("common/sky.wgsl");
         /// `AgX` tone-mapping matrices, curve, and vignette.
         pub const TONEMAP_WGSL: &str = shader_source!("common/tonemap.wgsl");
+        /// Shared Cook-Torrance GGX BRDF, solar irradiance, and MIS helpers.
+        pub const BRDF_WGSL: &str = shader_source!("common/brdf.wgsl");
+        /// Spatiotemporal blue-noise (`STBN`) sampling helpers.
+        pub const STBN_WGSL: &str = shader_source!("common/stbn.wgsl");
+        /// Shared GPU light table, Cook-Torrance BRDF, and `ReSTIR` DI/GI helpers.
+        pub const RESTIR_WGSL: &str = shader_source!("common/restir.wgsl");
     }
 
     /// Primary S64 ray-march compute shader.
     pub const RAYMARCH_WGSL: &str = shader_source!("raymarch.wgsl");
+    /// Built-in `REFERENCE_MODE` multi-bounce compute path tracer.
+    pub const REFERENCE_PATHTRACE_WGSL: &str = shader_source!("reference_pathtrace.wgsl");
     /// Direct + indirect Cook-Torrance GGX shading compute shader.
     pub const SHADE_WGSL: &str = shader_source!("shade.wgsl");
     /// Soft sun-disc shadow visibility compute shader.
     pub const SHADOW_WGSL: &str = shader_source!("shadow.wgsl");
-    /// Half-resolution single-bounce diffuse GI compute shader.
+    /// `ReSTIR` direct illumination compute shader for sun and emissive voxels.
+    pub const RESTIR_DI_WGSL: &str = shader_source!("restir_di.wgsl");
+    /// Half-resolution `ReSTIR` global illumination compute shader.
     pub const GI_WGSL: &str = shader_source!("gi.wgsl");
     /// À-trous spatial/temporal denoiser compute shader.
     pub const DENOISE_WGSL: &str = shader_source!("denoise.wgsl");
@@ -71,6 +81,8 @@ pub mod sources {
     pub const COMPOSITE_WGSL: &str = shader_source!("composite.wgsl");
     /// Linear scRGB HDR composite compute shader for `Rgba16Float` swapchains.
     pub const COMPOSITE_RGBA16F_WGSL: &str = shader_source!("composite_rgba16f.wgsl");
+    /// `ComputeTAAU` temporal upscaling compute shader.
+    pub const TAAU_WGSL: &str = shader_source!("taau.wgsl");
     /// Non-game backdrop shader for 8-bit sRGB swapchains.
     pub const PRESENT_BGRA8_WGSL: &str = shader_source!("present_bgra8.wgsl");
     /// Non-game backdrop shader for `Rgba16Float` swapchains.
@@ -93,6 +105,9 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/camera.wgsl", sources::common::CAMERA_WGSL),
     ("common/sky.wgsl", sources::common::SKY_WGSL),
     ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
+    ("common/brdf.wgsl", sources::common::BRDF_WGSL),
+    ("common/stbn.wgsl", sources::common::STBN_WGSL),
+    ("common/restir.wgsl", sources::common::RESTIR_WGSL),
 ];
 
 const INCLUDE_PREFIX: &str = "//!include";
@@ -147,6 +162,7 @@ pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
     match kind {
         ComputeShaderKind::Raymarch => sources::RAYMARCH_WGSL,
         ComputeShaderKind::Shadow => sources::SHADOW_WGSL,
+        ComputeShaderKind::RestirDi => sources::RESTIR_DI_WGSL,
         ComputeShaderKind::Gi => sources::GI_WGSL,
         ComputeShaderKind::Denoise => sources::DENOISE_WGSL,
         ComputeShaderKind::Shade => sources::SHADE_WGSL,
@@ -158,6 +174,7 @@ pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
         ComputeShaderKind::BloomUpsample => sources::BLOOM_UPSAMPLE_WGSL,
         ComputeShaderKind::Exposure => sources::EXPOSURE_WGSL,
         ComputeShaderKind::Composite => sources::COMPOSITE_WGSL,
+        ComputeShaderKind::Taau => sources::TAAU_WGSL,
     }
 }
 
@@ -165,6 +182,12 @@ pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
 #[must_use]
 pub fn resolved_source_for(kind: ComputeShaderKind) -> String {
     resolve_includes(source_for(kind))
+}
+
+/// Include-resolved source for the `REFERENCE_MODE` compute path tracer.
+#[must_use]
+pub fn resolved_reference_source() -> String {
+    resolve_includes(sources::REFERENCE_PATHTRACE_WGSL)
 }
 
 #[cfg(test)]
@@ -228,9 +251,11 @@ mod tests {
             ("raymarch", sources::RAYMARCH_WGSL),
             ("shade", sources::SHADE_WGSL),
             ("shadow", sources::SHADOW_WGSL),
+            ("restir_di", sources::RESTIR_DI_WGSL),
             ("gi", sources::GI_WGSL),
             ("reflect", sources::REFLECT_WGSL),
             ("volumetric", sources::VOLUMETRIC_WGSL),
+            ("reference_pathtrace", sources::REFERENCE_PATHTRACE_WGSL),
         ];
         for (label, source) in traversal_passes {
             assert!(
@@ -257,5 +282,14 @@ mod tests {
                 "{kind:?} still has an unexpanded include"
             );
         }
+        let reference = super::resolved_reference_source();
+        assert!(
+            !reference.contains("//!include"),
+            "reference_pathtrace still has an unexpanded include"
+        );
+        assert!(
+            reference.contains("override REFERENCE_MODE: bool = true;"),
+            "reference_pathtrace must expose the REFERENCE_MODE override"
+        );
     }
 }

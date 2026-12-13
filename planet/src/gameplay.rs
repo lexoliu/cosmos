@@ -6,7 +6,7 @@ use cosmos_core::coord::WorldPos;
 use cosmos_core::direction::Direction;
 use cosmos_core::item::{HOTBAR_SIZE, Inventory, ItemRegistry, ItemStack};
 use cosmos_core::material::MaterialRegistry;
-use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_core::voxel::{DEFAULT_TEMPERATURE_KELVIN, MaterialId, VACUUM_MATERIAL_ID, Voxel};
 use cosmos_voxel::VoxelWorld;
 
 use crate::{GameWorld, PlanetDef};
@@ -103,9 +103,9 @@ pub fn starter_inventory(
         if material == 0 {
             continue;
         }
-        let item = items
-            .item_for_material(material)
-            .unwrap_or_else(|| panic!("missing item for material {material}"));
+        let Some(item) = items.item_for_material(material) else {
+            continue;
+        };
         let leftover = inventory.insert_stack(
             items,
             ItemStack {
@@ -186,11 +186,23 @@ pub fn place_voxel_for_player(
     pos: WorldPos,
     material: MaterialId,
 ) -> bool {
-    let temperature_k = materials[material].melting_point.max(293.0);
-    let _ = world.set_voxel_lazy(
-        pos,
-        Voxel::solid(material).with_temperature_kelvin(temperature_k),
+    let _ = &materials[material];
+    let previous = world.get_voxel_lazy(pos);
+    let (ambient_temp_k, ambient_pressure_pa) = if !previous.is_vacuum() {
+        (previous.temperature_kelvin(), previous.pressure_pascal())
+    } else if let Some(ambient) = world.local_ambient_at(pos) {
+        ambient
+    } else {
+        (DEFAULT_TEMPERATURE_KELVIN, 0.0)
+    };
+    let placed = Voxel::new(
+        material,
+        VACUUM_MATERIAL_ID,
+        0,
+        ambient_temp_k,
+        ambient_pressure_pa,
     );
+    let _ = world.set_voxel_lazy(pos, placed);
     placement_creates_shelter(
         world.voxels(),
         pos,
@@ -280,5 +292,79 @@ mod tests {
             MIN_SHELTER_VOLUME,
             DEFAULT_SHELTER_RADIUS,
         ));
+    }
+
+    #[test]
+    fn place_voxel_for_player_uses_local_ambient_temperature_not_melting_point() {
+        use cosmos_core::behavior::BehaviorTreeRegistry;
+        use cosmos_core::biome::BiomeRegistry;
+        use cosmos_core::creature::CreatureRegistry;
+        use cosmos_core::material::MaterialRegistry;
+        use cosmos_core::poi::PoiRegistry;
+
+        use crate::{GameWorld, PlanetRegistry, VegetationRegistry};
+
+        let planets = PlanetRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/planets.toml"
+        )))
+        .expect("parse planets");
+        let start = planets.get_by_name("start").expect("start planet").clone();
+        let biomes = BiomeRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/biomes.toml"
+        )))
+        .expect("parse biomes");
+        let vegetation = VegetationRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/vegetation.toml"
+        )))
+        .expect("parse vegetation");
+        let pois = PoiRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/pois.toml"
+        )))
+        .expect("parse pois");
+        let creatures = CreatureRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/creatures.toml"
+        )))
+        .expect("parse creatures");
+        let behaviors = BehaviorTreeRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/behavior_trees.toml"
+        )))
+        .expect("parse behaviors");
+        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/materials.toml"
+        )))
+        .expect("parse materials");
+
+        let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
+        let spawn = start.spawn_point.expect("start spawn point");
+        let target = WorldPos {
+            x: spawn.x,
+            y: spawn.y + 4,
+            z: spawn.z,
+        };
+        let before = world.get_voxel_lazy(target);
+        let ambient_temp_k = before.temperature_kelvin();
+        let iron_id = materials.id_of("iron").expect("iron material");
+        let iron_melting_k = materials[iron_id].melting_point;
+
+        let _ = super::place_voxel_for_player(&mut world, &materials, target, iron_id);
+        let after = world.get_voxel_lazy(target);
+        let placed_temp_k = after.temperature_kelvin();
+
+        assert_eq!(after.material, iron_id);
+        assert!(
+            (placed_temp_k - ambient_temp_k).abs() < 0.1,
+            "placed voxel temp ({placed_temp_k} K) must match local ambient ({ambient_temp_k} K)"
+        );
+        assert!(
+            placed_temp_k < iron_melting_k - 500.0,
+            "placed voxel must not initialize near melting point ({iron_melting_k} K)"
+        );
     }
 }

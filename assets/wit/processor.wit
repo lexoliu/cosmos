@@ -1,0 +1,138 @@
+package cosmos:processor@0.1.0;
+
+interface types {
+    record vec3 { x: f32, y: f32, z: f32 }
+    record world-pos { x: s64, y: s64, z: s64 }
+    record orbit-elements {
+        semi-major-axis-m: f64,
+        eccentricity: f64,
+        inclination-rad: f64,
+        periapsis-m: f64,
+        apoapsis-m: f64,
+    }
+    record hohmann-plan {
+        burn1-dv: f64,
+        burn2-dv: f64,
+        transfer-time-s: f64,
+    }
+    record radar-contact { id: u64, pos: vec3, velocity: vec3 }
+    record creature-info { id: u64, species: string, pos: vec3, health: f32 }
+    enum machine-status { idle, working, blocked, unpowered }
+    enum log-level { trace, debug, info, warn, error }
+}
+
+interface sensor {
+    use types.{vec3, world-pos, radar-contact, creature-info};
+
+    distance: func() -> f32;
+    gps: func() -> world-pos;
+    velocity: func() -> vec3;
+    temperature: func() -> f32;                             // kelvin
+    pressure: func() -> f32;                                // pascal
+    voxel: func(dx: s16, dy: s16, dz: s16) -> u16;          // solid MaterialId at relative offset
+    radar: func(range-m: f32) -> list<radar-contact>;
+    creatures: func(range-m: f32) -> list<creature-info>;
+}
+
+interface actuator {
+    motor-set-angular-velocity: func(dx: s16, dy: s16, dz: s16, rad-per-s: f32);
+    piston-set-target: func(dx: s16, dy: s16, dz: s16, extension-m: f32);
+    hinge-set-angle: func(dx: s16, dy: s16, dz: s16, angle-rad: f32);
+    thruster-set-power: func(fraction: f32);
+    weapon-fire: func();
+    weapon-target-nearest-creature: func(range-m: f32);
+    weapon-target-creature: func(creature-id: u64);
+    builder-place: func(dx: s16, dy: s16, dz: s16, material-id: u16);
+    builder-remove: func(dx: s16, dy: s16, dz: s16);
+}
+
+interface radio {
+    send: func(channel: u8, payload: list<u8>);
+    recv: func(channel: u8) -> option<list<u8>>;            // non-blocking: none when queue is empty
+}
+
+interface disk {
+    read: func(addr: u32) -> list<u8>;
+    write: func(addr: u32, data: list<u8>);
+}
+
+interface system {
+    use types.{log-level};
+    tick: func() -> u64;
+    self-id: func() -> u64;
+    log: func(level: log-level, message: string);
+}
+
+interface display {
+    print: func(message: string);
+    clear: func();
+    pixel: func(x: u32, y: u32, rgba: u32);
+}
+
+interface agri {
+    soil-moisture: func(dx: s16, dy: s16, dz: s16) -> f32;
+    soil-nutrient: func(dx: s16, dy: s16, dz: s16) -> f32;
+    crop-stage: func(dx: s16, dy: s16, dz: s16) -> u8;
+    crop-harvestable: func(dx: s16, dy: s16, dz: s16) -> bool;
+    harvest: func(dx: s16, dy: s16, dz: s16);
+    plant: func(dx: s16, dy: s16, dz: s16, seed-id: u16);
+    fertilize: func(dx: s16, dy: s16, dz: s16);
+}
+
+interface signal-io {
+    read: func(dx: s16, dy: s16, dz: s16, channel: u8) -> u8;
+    write: func(dx: s16, dy: s16, dz: s16, channel: u8, value: u8);
+}
+
+interface logistics-io {
+    container-list: func(dx: s16, dy: s16, dz: s16) -> list<tuple<u16, u16>>;
+    container-insert: func(dx: s16, dy: s16, dz: s16, material-id: u16, count: u16) -> u16;
+    container-extract: func(dx: s16, dy: s16, dz: s16, material-id: u16, count: u16) -> u16;
+    belt-speed: func(dx: s16, dy: s16, dz: s16) -> f32;
+    sorter-set-filter: func(dx: s16, dy: s16, dz: s16, material-id: u16);
+}
+
+interface machine-io {
+    use types.{machine-status};
+    status: func(dx: s16, dy: s16, dz: s16) -> machine-status;
+    progress: func(dx: s16, dy: s16, dz: s16) -> f32;      // 0..1
+    set-recipe: func(dx: s16, dy: s16, dz: s16, recipe-name: string);
+}
+
+interface power-io {
+    supply: func(dx: s16, dy: s16, dz: s16) -> f32;         // watts
+    demand: func(dx: s16, dy: s16, dz: s16) -> f32;         // watts
+    satisfaction: func(dx: s16, dy: s16, dz: s16) -> f32;   // 0..1
+}
+
+interface orbit {
+    use types.{orbit-elements, hohmann-plan};
+    current: func() -> orbit-elements;
+    hohmann: func(target-altitude-m: f64) -> hohmann-plan;
+    circularize: func() -> f64;
+}
+
+interface random {
+    /// Deterministic Pcg64 seeded by (world_seed, processor_pos, tick).
+    next-u64: func() -> u64;
+    next-f32: func() -> f32;
+}
+
+world processor {
+    import sensor;
+    import actuator;
+    import radio;
+    import disk;
+    import system;
+    import display;
+    import agri;
+    import signal-io;
+    import logistics-io;
+    import machine-io;
+    import power-io;
+    import orbit;
+    import random;
+
+    /// Invoked once per 20 Hz engine tick on active processors.
+    export tick: func();
+}

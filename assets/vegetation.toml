@@ -3,8 +3,8 @@ name = "oak"
 trunk_material = 6
 leaf_material = 24
 min_spacing = 6
-biomes = ["temperate_forest", "swamp"]
-lsystem = { axiom = "FA", iterations = 3, segment_length = 2, branch_angle = 24.0, trunk_radius = 2, randomness = 0.12, rules = [
+biomes = ["savanna", "tropical_forest", "temperate_forest"]
+lsystem = { axiom = "FA", iterations = 3, segment_length = 2, branch_angle = 0.41888, trunk_radius = 2, randomness = 0.12, rules = [
   { symbol = "A", expansion = "F[+FA][-FA]FA" },
   { symbol = "F", expansion = "FF" },
 ] }
@@ -20,8 +20,8 @@ name = "birch"
 trunk_material = 6
 leaf_material = 24
 min_spacing = 4
-biomes = ["temperate_forest"]
-lsystem = { axiom = "FA", iterations = 3, segment_length = 2, branch_angle = 18.0, trunk_radius = 1, randomness = 0.08, rules = [
+biomes = ["grassland", "temperate_forest"]
+lsystem = { axiom = "FA", iterations = 3, segment_length = 2, branch_angle = 0.31416, trunk_radius = 1, randomness = 0.08, rules = [
   { symbol = "A", expansion = "F[+F][-F]FA" },
 ] }
 canopy_algorithm = { attraction_points = 72, influence_radius = 5.0, kill_distance = 1.2, leaf_radius = 2 }
@@ -37,7 +37,7 @@ trunk_material = 6
 leaf_material = 6
 min_spacing = 8
 biomes = ["desert"]
-lsystem = { axiom = "F", iterations = 2, segment_length = 2, branch_angle = 32.0, trunk_radius = 1, randomness = 0.05, rules = [
+lsystem = { axiom = "F", iterations = 2, segment_length = 2, branch_angle = 0.55851, trunk_radius = 1, randomness = 0.05, rules = [
   { symbol = "F", expansion = "FF[+F][-F]" },
 ] }
 canopy_algorithm = { attraction_points = 8, influence_radius = 2.0, kill_distance = 1.0, leaf_radius = 0 }
@@ -51,8 +51,8 @@ name = "frost_pine"
 trunk_material = 6
 leaf_material = 24
 min_spacing = 7
-biomes = ["frozen_forest"]
-lsystem = { axiom = "FA", iterations = 4, segment_length = 2, branch_angle = 14.0, trunk_radius = 2, randomness = 0.07, rules = [
+biomes = ["tundra", "boreal_forest", "snow_forest", "ice_desert", "taiga", "glacier"]
+lsystem = { axiom = "FA", iterations = 4, segment_length = 2, branch_angle = 0.24435, trunk_radius = 2, randomness = 0.07, rules = [
   { symbol = "A", expansion = "F[+A][-A]FA" },
 ] }
 canopy_algorithm = { attraction_points = 64, influence_radius = 4.0, kill_distance = 1.0, leaf_radius = 2 }
@@ -67,8 +67,8 @@ name = "mangrove"
 trunk_material = 6
 leaf_material = 24
 min_spacing = 6
-biomes = ["swamp"]
-lsystem = { axiom = "FA", iterations = 3, segment_length = 2, branch_angle = 20.0, trunk_radius = 2, randomness = 0.1, rules = [
+biomes = ["tropical_forest", "swamp"]
+lsystem = { axiom = "FA", iterations = 3, segment_length = 2, branch_angle = 0.34907, trunk_radius = 2, randomness = 0.1, rules = [
   { symbol = "A", expansion = "F[+FA][-FA]F" },
 ] }
 canopy_algorithm = { attraction_points = 80, influence_radius = 5.5, kill_distance = 1.2, leaf_radius = 3 }

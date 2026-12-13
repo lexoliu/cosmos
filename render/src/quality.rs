@@ -1,10 +1,18 @@
+//! Quality tiers, internal render scale, and dynamic resolution scaling (DRS).
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
 
+use crate::drs::{DrsFrameControl, TimingSource, halton_jitter, sharpen_for_scale};
+
+/// Validated internal render resolution multiplier in `[0.5, 2.0]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderScale(f32);
 
 impl RenderScale {
+    /// Minimum supported DRS internal resolution factor (50%).
     pub const MIN: f32 = 0.5;
+    /// Maximum supported supersampling factor (200%).
+    ///
     /// Above 1.0 the graph renders more pixels than the window has and the
     /// present pass resolves them down — plain supersampling. It is the only
     /// anti-aliasing the renderer has: everything is one sample per pixel with
@@ -12,6 +20,11 @@ impl RenderScale {
     /// reproject from there is no temporal resolve to lean on instead.
     pub const MAX: f32 = 2.0;
 
+    /// Construct a validated [`RenderScale`] within `MIN..=MAX`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `value` is outside `MIN..=MAX` or NaN.
     #[must_use]
     pub fn new(value: f32) -> Self {
         assert!(
@@ -29,13 +42,15 @@ impl RenderScale {
         Self(1.0)
     }
 
+    /// Clamp `value` into the valid `MIN..=MAX` range.
     #[must_use]
-    pub fn clamp(value: f32) -> Self {
+    pub const fn clamp(value: f32) -> Self {
         Self(value.clamp(Self::MIN, Self::MAX))
     }
 
+    /// Return the underlying scale factor.
     #[must_use]
-    pub fn get(self) -> f32 {
+    pub const fn get(self) -> f32 {
         self.0
     }
 }
@@ -121,6 +136,8 @@ pub struct DynamicResolutionController {
     ceiling: RenderScale,
     current: RenderScale,
     ema_frame_ms: f32,
+    sampling_budget_scale: f32,
+    last_timing_source: TimingSource,
 }
 
 impl DynamicResolutionController {
@@ -135,6 +152,11 @@ impl DynamicResolutionController {
     const SLOWER_THAN_TARGET_MS: f32 = 0.5;
     const FASTER_THAN_TARGET_MS: f32 = 1.5;
 
+    /// Construct a DRS controller targeting `target_frame_ms` with upper bound `ceiling`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `target_frame_ms` is non-positive or non-finite.
     #[must_use]
     pub fn new(target_frame_ms: f32, ceiling: RenderScale) -> Self {
         assert!(
@@ -146,21 +168,41 @@ impl DynamicResolutionController {
             ceiling,
             current: ceiling,
             ema_frame_ms: target_frame_ms,
+            sampling_budget_scale: 1.0,
+            last_timing_source: TimingSource::CpuFallback,
         }
     }
 
+    /// Current active internal render scale.
     #[must_use]
-    pub fn render_scale(self) -> RenderScale {
+    pub const fn render_scale(self) -> RenderScale {
         self.current
     }
 
+    /// Exponential moving average of observed frame times in milliseconds.
     #[must_use]
-    pub fn smoothed_frame_ms(self) -> f32 {
+    pub const fn smoothed_frame_ms(self) -> f32 {
         self.ema_frame_ms
+    }
+
+    /// Current sampling budget multiplier (`0.5..=1.0`).
+    #[must_use]
+    pub const fn sampling_budget_scale(self) -> f32 {
+        self.sampling_budget_scale
+    }
+
+    /// Timing source that drove the most recent DRS update.
+    #[must_use]
+    pub const fn last_timing_source(self) -> TimingSource {
+        self.last_timing_source
     }
 
     /// Re-aim at a new budget and ceiling, keeping the current resolution if it
     /// still fits under the ceiling.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `target_frame_ms` is non-positive or non-finite.
     pub fn retarget(&mut self, target_frame_ms: f32, ceiling: RenderScale) {
         assert!(
             target_frame_ms > 0.0 && target_frame_ms.is_finite(),
@@ -171,13 +213,18 @@ impl DynamicResolutionController {
         self.current = RenderScale::clamp(self.current.get().min(ceiling.get()));
     }
 
+    /// Feed a new measured frame duration in milliseconds into the controller.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `frame_ms` is negative or non-finite.
     pub fn update_from_frame_time(&mut self, frame_ms: f32) {
         assert!(
             frame_ms >= 0.0 && frame_ms.is_finite(),
             "frame time must be finite, got {frame_ms}"
         );
         self.ema_frame_ms =
-            self.ema_frame_ms * (1.0 - Self::SMOOTHING) + frame_ms * Self::SMOOTHING;
+            frame_ms.mul_add(Self::SMOOTHING, self.ema_frame_ms * (1.0 - Self::SMOOTHING));
         let error = self.ema_frame_ms - self.target_frame_ms;
         let next = if error > Self::SLOWER_THAN_TARGET_MS {
             self.current.get() - Self::ADJUST_STEP
@@ -187,6 +234,45 @@ impl DynamicResolutionController {
             self.current.get()
         };
         self.current = RenderScale::clamp(next.min(self.ceiling.get()));
+
+        // Spec 05: if hardware remains over budget even at the minimum internal
+        // resolution (0.5), smoothly reduce sampling counts before ever
+        // considering feature removal.
+        if self.current.get() <= RenderScale::MIN + f32::EPSILON
+            && error > Self::SLOWER_THAN_TARGET_MS
+        {
+            self.sampling_budget_scale = (self.sampling_budget_scale - 0.05).max(0.5);
+        } else if error < -Self::FASTER_THAN_TARGET_MS {
+            self.sampling_budget_scale = (self.sampling_budget_scale + 0.05).min(1.0);
+        }
+    }
+
+    /// Drive DRS from real GPU timestamp timing when available, falling back to
+    /// CPU frame duration only when the adapter lacks `TIMESTAMP_QUERY`.
+    /// Returns the unified frame control bundle (scale, Halton jitter, sharpen
+    /// strength, history reset, sampling budget, and timing source).
+    pub fn update_from_gpu_or_cpu_ms(
+        &mut self,
+        gpu_frame_ms: Option<f32>,
+        cpu_frame_ms: f32,
+        frame_index: u32,
+    ) -> DrsFrameControl {
+        let prev_scale = self.current.get();
+        let (timing_source, measured_ms) = match gpu_frame_ms {
+            Some(ms) if ms.is_finite() && ms >= 0.0 => (TimingSource::GpuTimestamp, ms),
+            _ => (TimingSource::CpuFallback, cpu_frame_ms),
+        };
+        self.last_timing_source = timing_source;
+        self.update_from_frame_time(measured_ms);
+        let reset_history = (self.current.get() - prev_scale).abs() > 0.25;
+        DrsFrameControl {
+            render_scale: self.current,
+            jitter_offset: halton_jitter(frame_index, self.current),
+            sharpen_strength: sharpen_for_scale(self.current),
+            reset_history,
+            sampling_budget_scale: self.sampling_budget_scale,
+            timing_source,
+        }
     }
 }
 

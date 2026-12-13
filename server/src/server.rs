@@ -7,10 +7,6 @@ use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
-use cosmos_audio::{
-    AcousticMedium, AudioListenerState, STANDARD_AIR_SOUND_SPEED_MPS, VoiceListenerTarget,
-    VoiceRouting, VoiceSenderState,
-};
 use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
 use cosmos_core::actor::{
@@ -32,12 +28,16 @@ use cosmos_core::material::MaterialRegistry;
 use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
 use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_engine::{
+    AuthoritativeSimulation, SimulationConfig, VoiceAcousticMedium, VoiceListenerState,
+    VoiceListenerTarget, VoiceRouting, VoiceSenderState, classify_voice_medium,
+};
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
 use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
 use cosmos_industry::{
     AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState,
     MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
-    machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
+    machine_power_demand_milliwatts, power_satisfaction_milli,
 };
 use cosmos_net::{
     AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ClientPacket, PlayerId, PlayerPresence,
@@ -58,9 +58,9 @@ use cosmos_script::{
     SignalSampleKey, sensor_distance_ahead,
 };
 use cosmos_storage::{
-    ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerBodyPartRecord,
-    PlayerBodyRecord, PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord, ScriptRecord,
-    StorageDatabase, world_pos_key,
+    CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerBodyPartRecord, PlayerBodyRecord,
+    PlayerEquipmentRecord, PlayerPubkey, PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord,
+    ScriptRecord, StorageDatabase, encode_chunk_bundle, world_pos_key,
 };
 use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
@@ -72,11 +72,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, MissedTickBehavior};
 use tracing::{info, warn};
 
-pub const SERVER_TICK_MILLIS: u64 = 50;
+pub const SERVER_TICK_MILLIS: u64 = cosmos_engine::TICK_INTERVAL_MILLIS;
 pub const CREATURE_RESPAWN_INTERVAL_TICKS: u64 = 180;
 pub const DIRTY_FLUSH_INTERVAL_TICKS: u64 = 100;
-const STANDARD_ATMOSPHERE_PRESSURE_PA: f32 = cosmos_core::voxel::STANDARD_ATMOSPHERE_PASCAL;
-const THIN_ATMOSPHERE_DENSITY_CUTOFF: f32 = 0.75;
 const INVITE_CODE_PREFIX: &str = "INV";
 const INVITE_ID_BYTES: usize = 8;
 const INVITE_ID_ENCODED_LEN: usize = 13;
@@ -405,6 +403,7 @@ struct ConnectedClient {
 struct PlayerState {
     player: PlayerId,
     session: SessionId,
+    public_key: PlayerPubkey,
     identity_code: IdentityCode,
     display_name: String,
     mode: ServerPlayerMode,
@@ -924,6 +923,8 @@ pub struct Server {
     config_path: PathBuf,
     file_config: ServerFileConfig,
     world: GameWorld,
+    simulation: AuthoritativeSimulation,
+    sim_config: SimulationConfig,
     active_planet: PlanetDef,
     items: ItemRegistry,
     materials: MaterialRegistry,
@@ -983,6 +984,8 @@ impl Server {
             .clone();
         let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
         world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
+        let simulation =
+            AuthoritativeSimulation::new(&materials).expect("init authoritative simulation");
         let script_validator = ScriptValidator::new().expect("create script validator");
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
         let storage = StorageDatabase::open(storage_path).expect("open server storage");
@@ -995,6 +998,8 @@ impl Server {
             config_path,
             file_config,
             world,
+            simulation,
+            sim_config: SimulationConfig::default(),
             active_planet,
             items,
             materials,
@@ -1057,6 +1062,8 @@ impl Server {
         server
             .world
             .prewarm_spawn_area(&server.active_planet, server.config.spawn_area());
+        server.simulation = AuthoritativeSimulation::new(&server.materials)
+            .expect("reinit authoritative simulation");
         server.restore_chunks();
         server.restore_placed_voxels();
         server.machine_blocks.clear();
@@ -1344,6 +1351,7 @@ impl Server {
             .collect::<Vec<_>>();
         let player = PlayerId(self.next_player_id);
         self.next_player_id += 1;
+        let public_key = identity.public_key_bytes();
         let identity_code = identity.code();
         let display_name = identity.display_name().as_str().to_owned();
         let spawn = self
@@ -1352,7 +1360,7 @@ impl Server {
             .expect("start planet spawn point missing");
         let saved = self
             .storage
-            .load_player(session.0)
+            .load_player(public_key)
             .expect("load persisted player record");
         let (position, inventory, achievements) = if let Some(record) = saved {
             (
@@ -1378,6 +1386,7 @@ impl Server {
         self.players.push(PlayerState {
             player,
             session,
+            public_key,
             identity_code,
             display_name,
             mode: self.config.default_player_mode,
@@ -1393,7 +1402,7 @@ impl Server {
                 .expect("load persisted chat history")
                 .into_iter()
                 .map(|record| {
-                    ServerPacket::chat_broadcast(record.sender, record.content).into_routed()
+                    ServerPacket::chat_broadcast(record.sender_name, record.content).into_routed()
                 }),
         );
         if !roster.is_empty() {
@@ -1546,7 +1555,7 @@ impl Server {
                 .clone();
             let target = VoiceListenerTarget::new(
                 listener.player.0,
-                AudioListenerState {
+                VoiceListenerState {
                     position: listener.position,
                     medium: self.voice_medium_at(listener.position),
                 },
@@ -1913,17 +1922,17 @@ impl Server {
         if content.trim_start().starts_with('/') {
             return self.handle_admin_chat_command(session, &content);
         }
-        let sender = self.player_for_session(session).display_name.clone();
-        let timestamp_millis = self.tick.0 * self.config.tick_millis();
+        let player_state = self.player_for_session(session);
+        let sender = player_state.display_name.clone();
+        let sender_pubkey = player_state.public_key;
+        let unix_ms = self.tick.0 * self.config.tick_millis();
         self.storage
-            .append_chat(
-                timestamp_millis,
-                &cosmos_storage::ChatRecord {
-                    timestamp_millis,
-                    sender: sender.clone(),
-                    content: content.clone(),
-                },
-            )
+            .append_chat(&cosmos_storage::ChatRecord {
+                unix_ms,
+                sender_pubkey,
+                sender_name: sender.clone(),
+                content: content.clone(),
+            })
             .expect("persist chat record");
         PacketOutcome::from_direct(vec![
             ServerPacket::chat_broadcast(sender, content).into_routed(),
@@ -2256,36 +2265,29 @@ impl Server {
 
     #[cfg(test)]
     fn reload_chunk(&mut self, coord: ChunkCoord) {
-        let Some(record) = self
+        let Some(bundle) = self
             .storage
-            .load_chunk(cosmos_storage::chunk_coord_key(coord))
+            .load_chunk_bundle(coord)
             .expect("load persisted chunk")
         else {
             return;
         };
-        let packet = ChunkDataPacket {
-            coord: record.coord,
-            compressed_bytes: record.compressed_chunk,
-        };
-        let chunk = packet.decode_chunk().expect("decode persisted chunk");
-        self.world.voxels_mut().insert_chunk(chunk);
+        self.world.voxels_mut().insert_chunk(bundle.chunk);
     }
 
     fn persist_dirty_chunks(&mut self) {
-        let dirty = self.world.voxels().dirty_chunks().collect::<Vec<_>>();
+        let dirty = self
+            .world
+            .voxels()
+            .storage_dirty()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
         let records = dirty
             .iter()
-            .map(|&coord| {
-                let chunk = self
-                    .world
-                    .voxels()
-                    .get_chunk(coord)
-                    .expect("dirty chunk must exist for persistence");
-                let packet = ChunkDataPacket::encode_chunk(chunk).expect("encode dirty chunk");
-                ChunkRecord {
-                    coord,
-                    compressed_chunk: packet.compressed_bytes,
-                }
+            .filter_map(|&coord| {
+                let chunk = self.world.voxels().get_chunk(coord)?;
+                Some(encode_chunk_bundle(chunk, None).expect("encode dirty chunk"))
             })
             .collect::<Vec<_>>();
         let batch = records
@@ -2295,7 +2297,7 @@ impl Server {
         self.storage
             .write_chunk_batch(&batch)
             .expect("persist dirty chunks");
-        self.world.voxels_mut().clear_dirty();
+        self.world.voxels_mut().clear_storage_dirty();
     }
 
     fn persist_creatures(&self) {
@@ -2368,19 +2370,17 @@ impl Server {
         let (unlocked, progress) = state.achievements.snapshot();
         self.storage
             .write_player(
-                state.session.0,
+                state.public_key,
                 &PlayerRecord {
                     position: state.position,
+                    rotation: [0.0, 0.0, 0.0, 1.0],
                     inventory: state.inventory.clone(),
                     selected_slot: 0,
-                    stats: PlayerStatsRecord {
-                        health: 100,
-                        hunger: 100,
-                        oxygen: 100,
-                        body_temperature: 100,
-                        radiation: 0,
-                    },
-                    body: PlayerBodyRecord::uniform(PlayerBodyPartRecord::new(100, 0)),
+                    equipment: PlayerEquipmentRecord::default(),
+                    stats: PlayerStatsRecord::default(),
+                    body: PlayerBodyRecord::uniform(PlayerBodyPartRecord::new(100.0, 0)),
+                    blueprints: Vec::new(),
+                    tech_unlocked: Vec::new(),
                     achievements: cosmos_storage::PlayerAchievementRecord { unlocked, progress },
                 },
             )
@@ -2491,30 +2491,12 @@ impl Server {
         }
     }
 
-    fn voice_medium_at(&mut self, position: WorldPos) -> AcousticMedium {
+    fn voice_medium_at(&mut self, position: WorldPos) -> VoiceAcousticMedium {
         let water = self
             .materials
             .id_of("water")
             .expect("materials.toml must define water");
-        let voxel = self.world.get_voxel_lazy(position);
-        if voxel.material == water {
-            return AcousticMedium::Underwater;
-        }
-        if voxel.pressure_pascal() == 0.0 {
-            return AcousticMedium::Vacuum;
-        }
-
-        let density = (voxel.pressure_pascal() / STANDARD_ATMOSPHERE_PRESSURE_PA).clamp(0.0, 1.0);
-        if density < THIN_ATMOSPHERE_DENSITY_CUTOFF {
-            AcousticMedium::ThinAtmosphere {
-                density,
-                sound_speed: STANDARD_AIR_SOUND_SPEED_MPS,
-            }
-        } else {
-            AcousticMedium::Atmosphere {
-                sound_speed: STANDARD_AIR_SOUND_SPEED_MPS,
-            }
-        }
+        classify_voice_medium(self.world.get_voxel_lazy(position), water)
     }
 
     fn robot_material(&self) -> MaterialId {
@@ -2610,16 +2592,13 @@ impl Server {
 
     fn restore_chunks(&mut self) {
         for record in self.storage.load_chunks().expect("load persisted chunks") {
-            let packet = ChunkDataPacket {
-                coord: record.coord,
-                compressed_bytes: record.compressed_chunk,
-            };
-            let chunk = packet.decode_chunk().unwrap_or_else(|error| {
+            let bundle = cosmos_storage::decode_chunk_bundle(&record).unwrap_or_else(|error| {
                 panic!("decode persisted chunk {:?}: {error}", record.coord)
             });
-            self.world.voxels_mut().insert_chunk(chunk);
+            self.world.voxels_mut().insert_chunk(bundle.chunk);
         }
-        self.world.voxels_mut().clear_dirty();
+        self.world.voxels_mut().clear_render_dirty();
+        self.world.voxels_mut().clear_storage_dirty();
     }
 
     fn restore_placed_voxels(&mut self) {
@@ -2742,11 +2721,7 @@ impl Server {
                 },
             );
             self.script_runtime
-                .validate_and_upsert_with_cache(
-                    &self.script_validator,
-                    processor,
-                    record.compiled_cache.as_deref(),
-                )
+                .validate_and_upsert_with_cache(&self.script_validator, processor, None)
                 .unwrap_or_else(|error| {
                     panic!("restore persisted script at {:?}: {error}", record.pos)
                 });
@@ -2820,10 +2795,6 @@ impl Server {
                     }),
                 }),
             },
-            compiled_cache: self
-                .script_runtime
-                .serialize_compiled_module(processor.id)
-                .expect("serialize processor compiled cache"),
             disk_pages: self.serialized_disk_pages(processor.pos),
             running,
         }
@@ -3752,8 +3723,34 @@ impl Server {
         Ok(())
     }
 
+    /// Returns read-only access to the authoritative `cosmos-engine` physics and simulation state.
+    #[must_use]
+    pub const fn simulation(&self) -> &AuthoritativeSimulation {
+        &self.simulation
+    }
+
+    /// Returns mutable access to the authoritative `cosmos-engine` physics and simulation state.
+    pub fn simulation_mut(&mut self) -> &mut AuthoritativeSimulation {
+        &mut self.simulation
+    }
+
     fn tick_once(&mut self) -> Vec<RoutedPacket<ServerPacket>> {
         self.tick = Tick(self.tick.0 + 1);
+        let _ = self.simulation.step_physics(
+            self.world.voxels(),
+            &self.materials,
+            &self.active_planet,
+            &self.sim_config,
+        );
+        let _ = self.simulation.step_voxel_simulation(
+            self.world.voxels_mut(),
+            &self.materials,
+            &self.active_planet,
+            &self.sim_config,
+            self.active_planet.seed,
+            self.tick.0,
+            None,
+        );
         let mut outgoing = self.maintain_creature_population();
         outgoing.extend(self.tick_creatures());
         outgoing.extend(self.tick_scripts());
@@ -3773,16 +3770,14 @@ impl Server {
 
     fn tick_agriculture(&mut self) {
         let active = self.agriculture.keys().copied().collect::<Vec<_>>();
-        if active.is_empty() {
-            return;
-        }
-        let _ = step_agriculture(
+        let _ = AuthoritativeSimulation::step_agriculture_chunks(
             self.world.voxels_mut(),
             &mut self.agriculture,
             &active,
             &self.crops,
             &self.materials,
             AgricultureConfig::default(),
+            None,
         );
     }
 
@@ -4480,13 +4475,13 @@ mod tests {
         CREATURE_RESPAWN_INTERVAL_TICKS, DisconnectRequest, PacketOutcome, Server, ServerConfig,
         ServerPlayerMode, ServerWeatherKind, read_message_bytes, write_message_bytes,
     };
-    use cosmos_audio::VoiceRouting;
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::direction::Direction;
     use cosmos_core::identity::DisplayName;
     use cosmos_core::item::ItemStack;
     use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
     use cosmos_core::voxel::Voxel;
+    use cosmos_engine::VoiceRouting;
     use cosmos_industry::{
         ChunkAgriData, CropState, LogisticsKind, LogisticsState, MechanicalKind, MechanicalState,
         SoilState,
@@ -5275,7 +5270,6 @@ mod tests {
             .expect("load persisted scripts");
         assert_eq!(persisted_scripts.len(), 1);
         assert_eq!(persisted_scripts[0].1.pos, processor_pos);
-        assert!(persisted_scripts[0].1.compiled_cache.is_none());
         assert!(matches!(
             &persisted_scripts[0].1.program,
             ScriptProgram::Python(PythonSource { source_text }) if source_text == source
@@ -5712,6 +5706,16 @@ mod tests {
         };
         let _ = server.world.set_voxel_lazy(harvest_pos, Voxel::solid(4));
         let _ = server.world.set_voxel_lazy(plant_pos, Voxel::solid(3));
+        for dy in 1..=16 {
+            let _ = server.world.set_voxel_lazy(
+                WorldPos {
+                    x: plant_pos.x,
+                    y: plant_pos.y + dy,
+                    z: plant_pos.z,
+                },
+                Voxel::VACUUM,
+            );
+        }
         let (coord, harvest_local) = harvest_pos.to_chunk_and_local();
         let (_, plant_local) = plant_pos.to_chunk_and_local();
         server.agriculture.insert(
@@ -5819,6 +5823,16 @@ mod tests {
         };
         let _ = server.world.set_voxel_lazy(harvest_pos, Voxel::solid(4));
         let _ = server.world.set_voxel_lazy(plant_pos, Voxel::solid(3));
+        for dy in 1..=16 {
+            let _ = server.world.set_voxel_lazy(
+                WorldPos {
+                    x: plant_pos.x,
+                    y: plant_pos.y + dy,
+                    z: plant_pos.z,
+                },
+                Voxel::VACUUM,
+            );
+        }
         let (coord, harvest_local) = harvest_pos.to_chunk_and_local();
         let (_, plant_local) = plant_pos.to_chunk_and_local();
         server.agriculture.insert(
@@ -7305,7 +7319,6 @@ mod tests {
         script_id: ScriptId,
         editor_buffer: &str,
         program: ScriptProgram,
-        expect_compiled_cache: bool,
         expected_output: &str,
         expected_material: u16,
     ) {
@@ -7342,10 +7355,6 @@ mod tests {
             .expect("load persisted scripts");
         assert_eq!(persisted_scripts.len(), 1);
         assert_eq!(persisted_scripts[0].1.pos, processor_pos);
-        assert_eq!(
-            persisted_scripts[0].1.compiled_cache.is_some(),
-            expect_compiled_cache
-        );
         assert!(persisted_scripts[0].1.running);
         drop(server);
 
@@ -7387,7 +7396,6 @@ mod tests {
             ScriptProgram::Python(PythonSource {
                 source_text: source.into(),
             }),
-            false,
             "python-restart-ok",
             4,
         );
@@ -7416,7 +7424,6 @@ mod tests {
             ScriptProgram::Wasm(WasmComponent {
                 component_bytes: tick_wasm(module_body),
             }),
-            true,
             "wasm-restart-ok",
             6,
         );

@@ -1,5 +1,6 @@
-// HDR-output variant of composite. Same AgX + vignette as composite.wgsl but
-// writes linear values into an rgba16float surface (no sRGB encode).
+// HDR-output variant of composite for Rgba16Float scRGB swap chains.
+// Bypasses LDR [0, 1] AgX clamping and writes exposure-scaled linear scRGB
+// radiance directly so highlights retain HDR headroom above 1.0.
 
 //!include "common/types.wgsl"
 //!include "common/tonemap.wgsl"
@@ -16,9 +17,10 @@ struct ExposureState {
 @group(0) @binding(2) var bloom_in: texture_2d<f32>;
 @group(0) @binding(3) var vol_in: texture_2d<f32>;
 @group(0) @binding(4) var<storage, read> exposure: ExposureState;
-@group(0) @binding(5) var ldr_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var hdr_out: texture_storage_2d<rgba16float, write>;
 
 const BLOOM_INTENSITY: f32 = 0.045;
+const MAX_F16_RADIANCE: f32 = 65504.0;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -42,13 +44,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v11 = textureLoad(vol_in, half_coord_n, 0).rgb;
     let vol = (v00 + v10 + v01 + v11) * 0.25;
     let combined = hdr + bloom * BLOOM_INTENSITY + vol;
-    let exposed = combined * exposure.value * params.exposure;
-    var ldr = agx_tonemap(exposed);
+    let exposed = max(combined * exposure.value * params.exposure, vec3<f32>(0.0));
     let uv = vec2<f32>(
         (f32(gid.x) + 0.5) / f32(params.width),
         (f32(gid.y) + 0.5) / f32(params.height),
     );
-    ldr *= vignette(uv);
-    // Float swap chains composite in linear space.
-    textureStore(ldr_out, coord, vec4<f32>(agx_display_to_linear(ldr), 1.0));
+    let scrgb = clamp(exposed * vignette(uv), vec3<f32>(0.0), vec3<f32>(MAX_F16_RADIANCE));
+    // Float swap chains composite in linear scRGB with uncapped HDR headroom.
+    textureStore(hdr_out, coord, vec4<f32>(scrgb, 1.0));
 }

@@ -27,6 +27,7 @@ use cosmos_core::coord::{CHUNK_SIZE, ChunkCoord, LocalPos};
 use cosmos_core::voxel::MaterialId;
 
 use crate::chunk_gpu::ChunkGpuManager;
+use crate::s64::S64Lod;
 
 /// Header words in front of the hash table.
 pub const SCENE_HEADER_WORDS: usize = 4;
@@ -39,6 +40,11 @@ pub const NO_CHUNK: u32 = u32::MAX;
 const ROOT_CHILD_AXIS: i32 = 16;
 /// Edge length of the cube an S64 leaf covers.
 const LEAF_AXIS: i32 = 4;
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "CHUNK_SIZE is 32"
+)]
 const CHUNK_AXIS: i32 = CHUNK_SIZE as i32;
 
 const UNIFORM_LEAF_FLAG_HI: u32 = 1 << 31;
@@ -73,6 +79,7 @@ impl SceneSample {
         Self { material, skip: 1 }
     }
 
+    /// Whether this sample hit a non-empty voxel (`material != 0`).
     #[must_use]
     pub const fn is_solid(self) -> bool {
         self.material != 0
@@ -81,7 +88,7 @@ impl SceneSample {
 
 /// Smallest power of two that is at least `2 * count`, and at least 1.
 #[must_use]
-fn hash_capacity_for(count: usize) -> usize {
+const fn hash_capacity_for(count: usize) -> usize {
     if count == 0 {
         return 0;
     }
@@ -91,10 +98,10 @@ fn hash_capacity_for(count: usize) -> usize {
 /// Chunk coordinate hash. Must stay identical to `chunk_hash` in
 /// `assets/shaders/common/scene.wgsl`.
 #[must_use]
-fn chunk_hash(coord: ChunkCoord) -> u32 {
-    let x = (coord.x as u32).wrapping_mul(HASH_X);
-    let y = (coord.y as u32).wrapping_mul(HASH_Y);
-    let z = (coord.z as u32).wrapping_mul(HASH_Z);
+pub(crate) const fn chunk_hash(coord: ChunkCoord) -> u32 {
+    let x = coord.x.cast_unsigned().wrapping_mul(HASH_X);
+    let y = coord.y.cast_unsigned().wrapping_mul(HASH_Y);
+    let z = coord.z.cast_unsigned().wrapping_mul(HASH_Z);
     let mixed = x ^ y ^ z;
     // Final avalanche so low bits of the coordinate spread across the index.
     let mixed = mixed ^ (mixed >> 15);
@@ -103,6 +110,10 @@ fn chunk_hash(coord: ChunkCoord) -> u32 {
 
 /// Pack the chunks currently resident in `chunk_gpu` into the flat scene
 /// buffer described in the module docs.
+///
+/// # Panics
+///
+/// Panics if chunk counts or payload offsets overflow `u32`.
 #[must_use]
 pub fn pack_scene_words(chunk_gpu: &ChunkGpuManager) -> Vec<u32> {
     let chunk_count = chunk_gpu.iter().count();
@@ -127,9 +138,12 @@ pub fn pack_scene_words(chunk_gpu: &ChunkGpuManager) -> Vec<u32> {
         }
 
         let offset = payload_words.len() / 2;
-        for word in source {
-            payload_words.push(*word as u32);
-            payload_words.push((word >> 32) as u32);
+        for &word in source {
+            #[expect(clippy::cast_possible_truncation, reason = "explicit low-32 split")]
+            let lo = word as u32;
+            let hi = (word >> 32) as u32;
+            payload_words.push(lo);
+            payload_words.push(hi);
         }
 
         insert_hash_slot(
@@ -160,9 +174,9 @@ fn insert_hash_slot(table: &mut [u32], capacity: usize, coord: ChunkCoord, offse
     for _ in 0..capacity {
         let slot = index * SCENE_HASH_SLOT_WORDS;
         if table[slot + 3] == 0 {
-            table[slot] = coord.x as u32;
-            table[slot + 1] = coord.y as u32;
-            table[slot + 2] = coord.z as u32;
+            table[slot] = coord.x.cast_unsigned();
+            table[slot + 1] = coord.y.cast_unsigned();
+            table[slot + 2] = coord.z.cast_unsigned();
             table[slot + 3] = offset + 1;
             return;
         }
@@ -178,44 +192,49 @@ pub struct SceneView<'a> {
 }
 
 impl<'a> SceneView<'a> {
+    /// Wrap a packed `u32` scene word slice.
     #[must_use]
     pub const fn new(words: &'a [u32]) -> Self {
         Self { words }
     }
 
+    /// Number of resident chunks declared in the scene header.
     #[must_use]
     pub fn chunk_count(&self) -> u32 {
         self.words.first().copied().unwrap_or(0)
     }
 
+    /// Whether the scene contains zero resident chunks.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.chunk_count() == 0
     }
 
-    fn hash_capacity(&self) -> u32 {
+    const fn hash_capacity(&self) -> u32 {
         self.words[1]
     }
 
-    fn hash_base(&self) -> u32 {
+    const fn hash_base(&self) -> u32 {
         self.words[2]
     }
 
-    fn payload_base(&self) -> u32 {
+    const fn payload_base(&self) -> u32 {
         self.words[3]
     }
 
     /// One S64 word, reassembled from its low and high halves.
-    fn s64_word(&self, index: u32) -> u64 {
+    const fn s64_word(&self, index: u32) -> u64 {
         let base = self.payload_base() + index * 2;
-        let lo = u64::from(self.words[base as usize]);
-        let hi = u64::from(self.words[base as usize + 1]);
+        let lo = self.words[base as usize] as u64;
+        let hi = self.words[base as usize + 1] as u64;
         lo | (hi << 32)
     }
 
     /// Payload word offset for `coord`, or [`NO_CHUNK`] when not resident.
     #[must_use]
     pub fn chunk_payload_offset(&self, coord: ChunkCoord) -> u32 {
+        const SLOT_STRIDE: u32 = 4;
+        const { assert!(SLOT_STRIDE as usize == SCENE_HASH_SLOT_WORDS) };
         let capacity = self.hash_capacity();
         if capacity == 0 {
             return NO_CHUNK;
@@ -223,14 +242,14 @@ impl<'a> SceneView<'a> {
         let mask = capacity - 1;
         let mut index = chunk_hash(coord) & mask;
         for _ in 0..capacity {
-            let slot = (self.hash_base() + index * SCENE_HASH_SLOT_WORDS as u32) as usize;
+            let slot = (self.hash_base() + index * SLOT_STRIDE) as usize;
             let biased = self.words[slot + 3];
             if biased == 0 {
                 return NO_CHUNK;
             }
-            if self.words[slot] as i32 == coord.x
-                && self.words[slot + 1] as i32 == coord.y
-                && self.words[slot + 2] as i32 == coord.z
+            if self.words[slot].cast_signed() == coord.x
+                && self.words[slot + 1].cast_signed() == coord.y
+                && self.words[slot + 2].cast_signed() == coord.z
             {
                 return biased - 1;
             }
@@ -239,15 +258,25 @@ impl<'a> SceneView<'a> {
         NO_CHUNK
     }
 
-    /// Sample the scene at a world voxel position.
+    /// Sample the scene at a world voxel position at full resident detail (`L2`
+    /// where available, or the chunk's stored `L1`/`L0` level).
     ///
     /// Walks the S64 hierarchy and reports, along with the material, how large
     /// an empty aligned cube the position sits in so a ray march can skip it.
     #[must_use]
     pub fn sample(&self, world: [i64; 3]) -> SceneSample {
+        self.sample_lod(world, S64Lod::L2)
+    }
+
+    /// Sample the scene at `world`, coarsening traversal to at least `min_lod`.
+    ///
+    /// Mirrors `sample_chunk_lod` in `assets/shaders/common/scene.wgsl`.
+    #[must_use]
+    pub fn sample_lod(&self, world: [i64; 3], min_lod: S64Lod) -> SceneSample {
         if self.is_empty() {
             return SceneSample::empty(CHUNK_AXIS);
         }
+        #[expect(clippy::cast_possible_truncation, reason = "chunk coords fit in i32")]
         let coord = ChunkCoord {
             x: div_floor(world[0], i64::from(CHUNK_AXIS)) as i32,
             y: div_floor(world[1], i64::from(CHUNK_AXIS)) as i32,
@@ -266,8 +295,10 @@ impl<'a> SceneView<'a> {
 
         let header = self.s64_word(offset);
         let root_mask = (header & 0xFF) as u32;
-        let branch_count = ((header >> 8) & 0x00FF_FFFF) as u32;
-        let leaf_count = ((header >> 32) & 0x00FF_FFFF) as u32;
+        let branch_count = ((header >> 8) & 0xF) as u32;
+        let leaf_count = ((header >> 12) & 0xFFF) as u32;
+        let stored_lod = S64Lod::from_bits(((header >> 24) & 0x3) as u8);
+        let effective_lod = stored_lod.max(min_lod);
 
         let root_index = (local[0] / ROOT_CHILD_AXIS)
             + (local[1] / ROOT_CHILD_AXIS) * 2
@@ -275,11 +306,28 @@ impl<'a> SceneView<'a> {
         if root_mask & (1 << root_index) == 0 {
             return SceneSample::empty(ROOT_CHILD_AXIS);
         }
-        let branch_rank = (root_mask & ((1u32 << root_index) - 1)).count_ones();
 
+        if effective_lod == S64Lod::L0 {
+            let material = if stored_lod == S64Lod::L0 {
+                let packed = self.s64_word(offset + 1 + (root_index / 4).cast_unsigned());
+                let shift = ((root_index % 4) * 16).cast_unsigned();
+                ((packed >> shift) & 0xFFFF) as MaterialId
+            } else {
+                let branch_rank = (root_mask & ((1u32 << root_index) - 1)).count_ones();
+                let branch_info = self.s64_word(offset + 1 + branch_rank * 2 + 1);
+                ((branch_info >> 32) & 0xFFFF) as MaterialId
+            };
+            return if material == 0 {
+                SceneSample::empty(ROOT_CHILD_AXIS)
+            } else {
+                SceneSample::solid(material)
+            };
+        }
+
+        let branch_rank = (root_mask & ((1u32 << root_index) - 1)).count_ones();
         let branch_word = offset + 1 + branch_rank * 2;
         let branch_mask = self.s64_word(branch_word);
-        let leaf_base = self.s64_word(branch_word + 1) as u32;
+        let leaf_base = (self.s64_word(branch_word + 1) & 0xFFFF_FFFF) as u32;
 
         let leaf_index = ((local[0] % ROOT_CHILD_AXIS) / LEAF_AXIS)
             + ((local[1] % ROOT_CHILD_AXIS) / LEAF_AXIS) * 4
@@ -295,6 +343,23 @@ impl<'a> SceneView<'a> {
         let leaf_rank = (branch_mask & prefix).count_ones();
 
         let leaves_start = offset + 1 + branch_count * 2;
+        if effective_lod == S64Lod::L1 {
+            let material = if stored_lod == S64Lod::L1 {
+                let global_leaf = leaf_base + leaf_rank;
+                let packed = self.s64_word(leaves_start + global_leaf / 4);
+                let shift = (global_leaf % 4) * 16;
+                ((packed >> shift) & 0xFFFF) as MaterialId
+            } else {
+                let descriptor = self.s64_word(leaves_start + leaf_base + leaf_rank);
+                ((descriptor >> 32) & 0xFFFF) as MaterialId
+            };
+            return if material == 0 {
+                SceneSample::empty(LEAF_AXIS)
+            } else {
+                SceneSample::solid(material)
+            };
+        }
+
         let descriptor = self.s64_word(leaves_start + leaf_base + leaf_rank);
         if (descriptor >> 32) as u32 & UNIFORM_LEAF_FLAG_HI != 0 {
             return SceneSample::solid((descriptor & 0xFFFF) as MaterialId);
@@ -304,10 +369,11 @@ impl<'a> SceneView<'a> {
         let voxel_index = (local[0] % LEAF_AXIS)
             + (local[1] % LEAF_AXIS) * LEAF_AXIS
             + (local[2] % LEAF_AXIS) * LEAF_AXIS * LEAF_AXIS;
-        let word = self
-            .s64_word(payload_start + (descriptor & 0xFFFF_FFFF) as u32 + (voxel_index / 4) as u32);
-        let shift = ((voxel_index % 4) * 16) as u32;
-        let material = ((word >> shift) & 0xFFFF) as MaterialId;
+        let packed = self.s64_word(
+            payload_start + (descriptor & 0xFFFF_FFFF) as u32 + (voxel_index / 4).cast_unsigned(),
+        );
+        let shift = ((voxel_index % 4) * 16).cast_unsigned();
+        let material = ((packed >> shift) & 0xFFFF) as MaterialId;
         if material == 0 {
             // Mixed leaves store empty voxels too; a single voxel is skippable.
             return SceneSample::empty(1);
@@ -322,15 +388,23 @@ impl<'a> SceneView<'a> {
     }
 }
 
-fn div_floor(value: i64, divisor: i64) -> i64 {
+const fn div_floor(value: i64, divisor: i64) -> i64 {
     value.div_euclid(divisor)
 }
 
-fn rem_floor(value: i64, divisor: i32) -> i32 {
-    value.rem_euclid(i64::from(divisor)) as i32
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "remainder modulo 32 fits in 0..32"
+)]
+const fn rem_floor(value: i64, divisor: i32) -> i32 {
+    value.rem_euclid(divisor as i64) as i32
 }
 
 /// Local position within a chunk, for cross-checking against [`crate::s64::S64`].
+///
+/// # Panics
+///
+/// Never panics because `rem_floor(world, 32)` is always in `0..32`.
 #[must_use]
 pub fn local_pos(world: [i64; 3]) -> LocalPos {
     LocalPos::new(
@@ -348,8 +422,15 @@ mod tests {
     use crate::chunk_gpu::{ChunkGpuManager, ChunkUpload};
     use crate::s64::S64Builder;
 
+    fn boxed_chunk(fill: u16) -> Box<[u16; CHUNK_VOLUME]> {
+        vec![fill; CHUNK_VOLUME]
+            .into_boxed_slice()
+            .try_into()
+            .expect("chunk volume matches")
+    }
+
     /// Build a scene buffer from `(coord, materials)` pairs.
-    fn scene_from(chunks: &[(ChunkCoord, [u16; CHUNK_VOLUME])]) -> Vec<u32> {
+    fn scene_from(chunks: &[(ChunkCoord, Box<[u16; CHUNK_VOLUME]>)]) -> Vec<u32> {
         let mut builder = S64Builder::new();
         let mut manager = ChunkGpuManager::new();
         let uploads = chunks
@@ -401,7 +482,7 @@ mod tests {
     #[test]
     fn uniform_chunk_round_trips_every_voxel() {
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
-        let words = scene_from(&[(coord, [7u16; CHUNK_VOLUME])]);
+        let words = scene_from(&[(coord, boxed_chunk(7))]);
         let view = SceneView::new(&words);
 
         assert_eq!(view.chunk_count(), 1);
@@ -422,7 +503,7 @@ mod tests {
     #[test]
     fn sparse_chunk_matches_s64_query_for_every_voxel() {
         let coord = ChunkCoord { x: -2, y: 1, z: 3 };
-        let mut materials = [0u16; CHUNK_VOLUME];
+        let mut materials = boxed_chunk(0);
         // A mix of uniform leaves, mixed leaves, and empty regions.
         for (index, slot) in materials.iter_mut().enumerate() {
             let x = index % 32;
@@ -461,7 +542,7 @@ mod tests {
     #[test]
     fn empty_regions_report_the_hierarchy_level_that_is_empty() {
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
-        let mut materials = [0u16; CHUNK_VOLUME];
+        let mut materials = boxed_chunk(0);
         // Fill only the leaf at local (0..4)^3, leaving the rest empty.
         for z in 0..4usize {
             for y in 0..4usize {
@@ -489,7 +570,7 @@ mod tests {
         let mut chunks = Vec::new();
         for x in -3..3i32 {
             for z in -3..3i32 {
-                let mut materials = [0u16; CHUNK_VOLUME];
+                let mut materials = boxed_chunk(0);
                 // Distinct material per chunk so a wrong slot is detectable.
                 let material =
                     u16::try_from(((x + 3) * 6 + (z + 3)) + 1).expect("material fits in u16");
@@ -530,7 +611,7 @@ mod tests {
             y: -1,
             z: -1,
         };
-        let words = scene_from(&[(coord, [3u16; CHUNK_VOLUME])]);
+        let words = scene_from(&[(coord, boxed_chunk(3))]);
         let view = SceneView::new(&words);
 
         // World voxel -1 belongs to chunk -1 at local 31.

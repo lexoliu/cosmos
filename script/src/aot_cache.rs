@@ -2,6 +2,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, anyhow};
 use rustc_hash::FxHashMap;
@@ -9,6 +10,7 @@ use wasmtime::Engine;
 use wasmtime::component::Component;
 
 const AOT_CACHE_FORMAT_TAG: &[u8] = b"cosmos-wasm-aot-v1";
+static TEMP_ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct Blake3Hasher(blake3::Hasher);
 
@@ -146,7 +148,8 @@ impl LocalAotCache {
     fn write_artifact_atomic(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         fs::create_dir_all(&self.cache_dir)
             .with_context(|| format!("create wasm aot cache dir {}", self.cache_dir.display()))?;
-        let tmp_path = path.with_extension(format!("cwasm.tmp.{}", std::process::id()));
+        let seq = TEMP_ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_extension(format!("cwasm.tmp.{}.{seq}", std::process::id()));
         fs::write(&tmp_path, bytes)
             .with_context(|| format!("write temp wasm aot cache {}", tmp_path.display()))?;
         #[cfg(unix)]

@@ -1,79 +1,45 @@
 use cosmos_core::coord::WorldPos;
+use cosmos_core::sim::rand_core::{Rng, SeedableRng};
+use cosmos_core::sim::{Pcg64, SimSalt, next_unit_f32};
 
-/// Deterministic PCG64 (PCG-XSL-RR-128/64) PRNG seeded by `(world_seed, processor_pos, tick)`.
+/// Deterministic `Pcg64` PRNG seeded by `(world_seed, processor_pos, tick, SimSalt::ScriptRandom)`.
 ///
-/// Both `RustPython` and `Wasmtime` route `random.next_u64` / `random.next_f32` through this single
-/// implementation so identical inputs yield identical streams on both runtimes and across
-/// thread counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Both `RustPython` and `Wasmtime` route `random.next_u64` / `random.next_f32` through this
+/// single `cosmos_core::sim::Pcg64` implementation so identical inputs yield identical streams on
+/// both runtimes and across thread counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptRng {
-    state: u128,
-    increment: u128,
+    inner: Pcg64,
 }
 
 impl ScriptRng {
-    const MULTIPLIER: u128 = 0x2360_ED05_1FC6_5DA4_4385_DF64_9FCC_F645;
-
-    /// Seeds a deterministic PCG64 stream from `(world_seed, processor_pos, tick)`.
-    ///
-    /// # Panics
-    /// Cannot panic; `blake3::Hash` is always 32 bytes.
+    /// Seeds a deterministic `Pcg64` stream from `(world_seed, processor_pos, tick)`.
     #[must_use]
     pub fn from_tick(world_seed: u64, processor_pos: WorldPos, tick: u64) -> Self {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"cosmos-script-pcg64-v1");
+        hasher.update(b"cosmos:script_rng:v1");
         hasher.update(&world_seed.to_le_bytes());
         hasher.update(&processor_pos.x.to_le_bytes());
         hasher.update(&processor_pos.y.to_le_bytes());
         hasher.update(&processor_pos.z.to_le_bytes());
         hasher.update(&tick.to_le_bytes());
-        let hash = hasher.finalize();
-        let bytes = hash.as_bytes();
-        let init_state = u128::from_le_bytes(bytes[0..16].try_into().expect("16-byte state slice"));
-        let init_stream =
-            u128::from_le_bytes(bytes[16..32].try_into().expect("16-byte stream slice"));
-        Self::from_seed(init_state, init_stream)
-    }
-
-    #[must_use]
-    const fn from_seed(init_state: u128, init_stream: u128) -> Self {
-        let increment = (init_stream << 1) | 1;
-        let mut rng = Self {
-            state: 0,
-            increment,
-        };
-        rng.step();
-        rng.state = rng.state.wrapping_add(init_state);
-        rng.step();
-        rng
-    }
-
-    #[inline]
-    const fn step(&mut self) {
-        self.state = self
-            .state
-            .wrapping_mul(Self::MULTIPLIER)
-            .wrapping_add(self.increment);
+        hasher.update(&SimSalt::ScriptRandom.as_u64().to_le_bytes());
+        let seed: [u8; 32] = *hasher.finalize().as_bytes();
+        Self {
+            inner: Pcg64::from_seed(seed),
+        }
     }
 
     /// Generates the next deterministic `u64` value.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
-    pub const fn next_u64(&mut self) -> u64 {
-        self.step();
-        let high = (self.state >> 64) as u64;
-        let low = self.state as u64;
-        let rot = (self.state >> 122) as u32;
-        (high ^ low).rotate_right(rot)
+    pub fn next_u64(&mut self) -> u64 {
+        self.inner.next_u64()
     }
 
     /// Generates the next deterministic `f32` in `[0.0, 1.0)`.
     #[must_use]
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn next_f32(&mut self) -> f32 {
-        // Use the top 24 bits for an exact uniform dyadic float in [0.0, 1.0).
-        let bits = (self.next_u64() >> 40) as u32;
-        (bits as f32) * (1.0 / ((1u32 << 24) as f32))
+        next_unit_f32(&mut self.inner)
     }
 }
 

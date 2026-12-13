@@ -1280,7 +1280,7 @@ impl HostBridgeState {
 
     // ---- random ----
 
-    pub(crate) const fn random_next_u64(&mut self) -> u64 {
+    pub(crate) fn random_next_u64(&mut self) -> u64 {
         self.rng.next_u64()
     }
 

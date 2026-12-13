@@ -54,17 +54,11 @@ fn recipes() -> RecipeRegistry {
 }
 
 const fn solid(mat: u16) -> Voxel {
-    Voxel {
-        material: mat,
-        fluid_type: 0,
-        fluid_level: 0,
-        temperature: 293,
-        pressure: 0,
-    }
+    Voxel::solid(mat)
 }
 
-/// Builds a spherical voxel planet centered at `(0, 0, 0)` with solid stone radius `radius`.
-fn build_voxel_sphere(radius: i64) -> VoxelWorld {
+/// Builds a spherical voxel planet centered at `(0, 0, 0)` with solid `mat` radius `radius`.
+fn build_voxel_sphere(radius: i64, mat: u16) -> VoxelWorld {
     let mut world = VoxelWorld::new();
     let r_sq = (radius as f64) * (radius as f64);
     for z in -radius..=radius {
@@ -74,7 +68,7 @@ fn build_voxel_sphere(radius: i64) -> VoxelWorld {
                 let cy = y as f64 + 0.5;
                 let cz = z as f64 + 0.5;
                 if cx * cx + cy * cy + cz * cz <= r_sq {
-                    world.set_voxel(WorldPos { x, y, z }, solid(1));
+                    world.set_voxel(WorldPos { x, y, z }, solid(mat));
                 }
             }
         }
@@ -95,8 +89,9 @@ fn flat_floor_world(half_extent: i64, y_floor: i64, mat: u16) -> VoxelWorld {
 #[test]
 fn spherical_great_circle_traversal_crosses_all_six_hemispheres_without_gimbal_lock() {
     let mats = materials();
+    let stone_mat = mats.id_of("stone").expect("stone");
     let radius = 20_i64;
-    let world = build_voxel_sphere(radius);
+    let world = build_voxel_sphere(radius, stone_mat);
     let gravity = GravitySource {
         center: WorldPos { x: 0, y: 0, z: 0 },
         surface_radius_m: radius as f64,
@@ -272,6 +267,10 @@ fn spherical_great_circle_traversal_crosses_all_six_hemispheres_without_gimbal_l
 #[test]
 fn auto_step_swimming_climbing_zero_g_eva_and_leg_first_fall_damage() {
     let mats = materials();
+    let stone_mat = mats.id_of("stone").expect("stone");
+    let water_mat = mats.id_of("water").expect("water");
+    let wood_mat = mats.id_of("wood").expect("wood");
+    let flesh_mat = mats.id_of("flesh").expect("flesh");
     let planet_gravity = GravitySource {
         center: WorldPos {
             x: 0,
@@ -284,15 +283,15 @@ fn auto_step_swimming_climbing_zero_g_eva_and_leg_first_fall_damage() {
     };
 
     // --- 1. 1 m ledge auto-step vs 2 m wall block ---
-    let mut world = flat_floor_world(12, -1, 1);
+    let mut world = flat_floor_world(12, -1, stone_mat);
     // 1-voxel ledge at z = -2 (player faces -Z by default).
     for x in -4..=4 {
-        world.set_voxel(WorldPos { x, y: 0, z: -2 }, solid(1));
-        world.set_voxel(WorldPos { x, y: 0, z: -3 }, solid(1));
-        world.set_voxel(WorldPos { x, y: 0, z: -4 }, solid(1));
+        world.set_voxel(WorldPos { x, y: 0, z: -2 }, solid(stone_mat));
+        world.set_voxel(WorldPos { x, y: 0, z: -3 }, solid(stone_mat));
+        world.set_voxel(WorldPos { x, y: 0, z: -4 }, solid(stone_mat));
         // 2-voxel wall at z = -5 (y = 1 and y = 2 above the y = 0 ledge).
-        world.set_voxel(WorldPos { x, y: 1, z: -5 }, solid(1));
-        world.set_voxel(WorldPos { x, y: 2, z: -5 }, solid(1));
+        world.set_voxel(WorldPos { x, y: 1, z: -5 }, solid(stone_mat));
+        world.set_voxel(WorldPos { x, y: 2, z: -5 }, solid(stone_mat));
     }
     let mut body = PlayerBody::spawn_at(WorldPos { x: 0, y: 0, z: 0 }, Some(&planet_gravity));
     body.set_forward_tangent(DVec3::NEG_Z);
@@ -321,19 +320,13 @@ fn auto_step_swimming_climbing_zero_g_eva_and_leg_first_fall_damage() {
     );
 
     // --- 2. Fluid buoyancy swimming ---
-    let mut pool = flat_floor_world(6, -5, 1);
+    let mut pool = flat_floor_world(6, -5, stone_mat);
     for z in -4..=4 {
         for y in -4..=2 {
             for x in -4..=4 {
                 pool.set_voxel(
                     WorldPos { x, y, z },
-                    Voxel {
-                        material: 4, // water
-                        fluid_type: 1,
-                        fluid_level: 255,
-                        temperature: 293,
-                        pressure: 6333,
-                    },
+                    Voxel::new(0, water_mat, 255, 293.0, 101_325.0),
                 );
             }
         }
@@ -361,9 +354,9 @@ fn auto_step_swimming_climbing_zero_g_eva_and_leg_first_fall_damage() {
     );
 
     // --- 3. Surface climbing ---
-    let mut climb_world = flat_floor_world(6, -1, 1);
+    let mut climb_world = flat_floor_world(6, -1, stone_mat);
     for y in 0..=8 {
-        climb_world.set_voxel(WorldPos { x: 0, y, z: -1 }, solid(5)); // climbable wood wall
+        climb_world.set_voxel(WorldPos { x: 0, y, z: -1 }, solid(wood_mat)); // climbable wood wall
     }
     let mut climber = PlayerBody::spawn_at(WorldPos { x: 0, y: 0, z: 0 }, Some(&planet_gravity));
     climber.set_forward_tangent(DVec3::NEG_Z);
@@ -373,7 +366,7 @@ fn auto_step_swimming_climbing_zero_g_eva_and_leg_first_fall_damage() {
             &climb_world,
             &mats,
             Some(&planet_gravity),
-            &[5],
+            &[wood_mat],
             PlayerMoveInput {
                 forward: 1.0,
                 jump: true,
@@ -441,7 +434,7 @@ fn auto_step_swimming_climbing_zero_g_eva_and_leg_first_fall_damage() {
     );
 
     // --- 5. Leg-first fall damage with spill into Torso ---
-    let drop_world = flat_floor_world(8, -1, 1);
+    let drop_world = flat_floor_world(8, -1, stone_mat);
     let mut jumper = PlayerBody::spawn_at(WorldPos { x: 0, y: 0, z: 0 }, Some(&planet_gravity));
     // Normal jump must NOT inflict fall damage.
     for _ in 0..20 {
@@ -475,7 +468,7 @@ fn auto_step_swimming_climbing_zero_g_eva_and_leg_first_fall_damage() {
 
     // High drop (40 m) must shatter legs first and spill excess damage into Torso.
     let mut faller = PlayerBody::spawn_at(WorldPos { x: 0, y: 40, z: 0 }, Some(&planet_gravity));
-    let mut parts = BodyPartMap::new_healthy(1);
+    let mut parts = BodyPartMap::new_healthy(flesh_mat);
     let mut stats = PlayerStats::default();
     let mut loadout = EquipmentLoadout::default();
     let mut total_fall_raw = 0.0_f32;
@@ -668,6 +661,7 @@ fn si_metabolic_thermal_oxygen_hunger_and_sievert_radiation_survival() {
 fn directional_limb_damage_penalties_lootable_corpse_and_bed_respawn() {
     let mats = materials();
     let item_reg = items();
+    let flesh_mat = mats.id_of("flesh").expect("flesh");
 
     // Directional hit routing on a rotated hemisphere (up = +X, right = +Z).
     let feet = DVec3::new(100.0, 0.0, 0.0);
@@ -704,7 +698,7 @@ fn directional_limb_damage_penalties_lootable_corpse_and_bed_respawn() {
     assert!((armor_damage_reduction(2000.0) - 0.9).abs() < 1e-6);
 
     // Capability penalties: legs, arms, head, torso, and medical vs food regeneration.
-    let mut parts = BodyPartMap::new_healthy(1);
+    let mut parts = BodyPartMap::new_healthy(flesh_mat);
     let mut stats = PlayerStats::default();
     let mut loadout = EquipmentLoadout::default();
 
@@ -767,7 +761,7 @@ fn directional_limb_damage_penalties_lootable_corpse_and_bed_respawn() {
 
     // Fixed-position network array round-trip in BodyPart::iter() order.
     let net_arr = parts.to_network_health_array();
-    let restored = BodyPartMap::from_network_health_array(net_arr, 1);
+    let restored = BodyPartMap::from_network_health_array(net_arr, flesh_mat);
     assert_eq!(restored.to_network_health_array(), net_arr);
 
     // Death -> lootable corpse VoxelBody -> multiplayer looting -> bed respawn -> despawn.
@@ -824,7 +818,7 @@ fn directional_limb_damage_penalties_lootable_corpse_and_bed_respawn() {
     let outcome = handle_death_and_respawn(
         PlayerId(1),
         death_pos,
-        1,
+        flesh_mat,
         respawn,
         None,
         &mut inv,
@@ -876,6 +870,13 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
     let item_reg = items();
     let recipe_reg = recipes();
 
+    let air_mat = mats.id_of("air").expect("air");
+    let stone_mat = mats.id_of("stone").expect("stone");
+    let dirt_mat = mats.id_of("dirt").expect("dirt");
+    let iron_mat = mats.id_of("iron").expect("iron");
+    let steel_mat = mats.id_of("steel").expect("steel");
+    let furnace_mat = mats.id_of("furnace").expect("furnace");
+
     let (stone_pick, _) = item_reg
         .get_by_name("stone_pickaxe")
         .expect("stone_pickaxe");
@@ -887,16 +888,16 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
     let mut world = VoxelWorld::new();
     let dirt_pos = WorldPos { x: 1, y: 0, z: 0 };
     let stone_pos = WorldPos { x: 2, y: 0, z: 0 };
-    let iron_pos = WorldPos { x: 3, y: 0, z: 0 };
-    world.set_voxel(dirt_pos, solid(2)); // dirt hardness 0.2
-    world.set_voxel(stone_pos, solid(1)); // stone hardness 1.0
-    world.set_voxel(iron_pos, solid(3)); // iron hardness 4.0
+    let steel_pos = WorldPos { x: 3, y: 0, z: 0 };
+    world.set_voxel(dirt_pos, solid(dirt_mat)); // dirt hardness 1.5 (tier 0)
+    world.set_voxel(stone_pos, solid(stone_mat)); // stone hardness 6.0 (tier 1)
+    world.set_voxel(steel_pos, solid(steel_mat)); // steel hardness 6.5 (tier 2)
 
     let mut inv = Inventory::default_player();
     let mut session = MiningSession::default();
     let actor = DVec3::new(1.5, 0.5, 0.5);
 
-    // Bare hand cannot mine stone (hardness 1.0 > tier 0 limit 0.5).
+    // Bare hand cannot mine stone (hardness 6.0 > tier 0 limit 2.5).
     assert!(matches!(
         step_mining(
             &mut session,
@@ -917,14 +918,14 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
         }
     ));
 
-    // Bare hand CAN mine dirt.
+    // Bare hand CAN mine dirt (hardness 1.5 / (1.0 * 0.5) = 3.0 s).
     let dirt_res = step_mining(
         &mut session,
         actor,
         dirt_pos,
         0,
         1.0,
-        1.0,
+        3.1,
         &mut world,
         &mats,
         &item_reg,
@@ -932,11 +933,11 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
     );
     assert!(matches!(
         dirt_res,
-        MineOutcome::Harvested { material: 2, .. }
+        MineOutcome::Harvested { material, .. } if material == dirt_mat
     ));
 
-    // Equip stone pickaxe with 1 durability left in slot 1 -> mines stone, breaks on completion,
-    // and cannot mine iron (hardness 4.0 > tier 1 limit 1.6).
+    // Equip stone pickaxe with 1 durability left in slot 0 -> mines stone, breaks on completion,
+    // and cannot mine steel (hardness 6.5 > tier 1 limit 6.0).
     let mut pick_inv = Inventory::default_player();
     assert!(
         pick_inv
@@ -954,10 +955,10 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
         step_mining(
             &mut session,
             actor,
-            iron_pos,
+            steel_pos,
             0,
             1.0,
-            5.0,
+            10.0,
             &mut world,
             &mats,
             &item_reg,
@@ -970,15 +971,15 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
         }
     ));
 
-    let stone_time = compute_mine_time_seconds(1.0, 1.0, 1, 1.0);
-    assert!((stone_time - 1.0).abs() < 1e-5);
+    let stone_time = compute_mine_time_seconds(6.0, 1.0, 1, 1.0);
+    assert!((stone_time - 6.0).abs() < 1e-5);
     let partial = step_mining(
         &mut session,
         actor,
         stone_pos,
         0,
         1.0,
-        0.5,
+        3.0,
         &mut world,
         &mats,
         &item_reg,
@@ -991,7 +992,7 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
         stone_pos,
         0,
         1.0,
-        0.5,
+        3.0,
         &mut world,
         &mats,
         &item_reg,
@@ -1000,11 +1001,11 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
     assert!(matches!(
         done,
         MineOutcome::Harvested {
-            material: 1,
+            material,
             tool_broke: true,
             remaining_durability: Some(0),
             ..
-        }
+        } if material == stone_mat
     ));
     assert_eq!(
         pick_inv.count_item(stone_pick),
@@ -1012,12 +1013,12 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
         "broken tool must be removed"
     );
     assert_eq!(
-        pick_inv.count_material(&item_reg, 1),
+        pick_inv.count_material(&item_reg, stone_mat),
         1,
         "harvested stone must enter inventory"
     );
 
-    // Iron pickaxe (tier 2, efficiency 2.0) mines iron block (hardness 4.0) in 4 / (2*1.5) = 1.333 s.
+    // Iron pickaxe (tier 2, efficiency 2.0) mines steel (hardness 6.5) in 6.5 / (2*1.5) = 2.167 s.
     assert!(
         pick_inv
             .insert_stack(
@@ -1031,26 +1032,26 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
             .is_none()
     );
     // Iron pickaxe was placed in slot 1 (slot 0 holds the harvested stone block).
-    let iron_res = step_mining(
+    let steel_res = step_mining(
         &mut session,
         actor,
-        iron_pos,
+        steel_pos,
         1,
         1.0,
-        1.4,
+        2.3,
         &mut world,
         &mats,
         &item_reg,
         &mut pick_inv,
     );
     assert!(matches!(
-        iron_res,
+        steel_res,
         MineOutcome::Harvested {
-            material: 3,
+            material,
             tool_broke: false,
             remaining_durability: Some(191),
             ..
-        }
+        } if material == steel_mat
     ));
 
     // --- 2. World-interaction machine crafting I/O + dropped item decay ---
@@ -1082,7 +1083,7 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
 
     let furnace_pos = WorldPos { x: 2, y: 0, z: 0 };
     let mut furnace = MachineState {
-        recipe: recipe_reg.first_for_machine_material(6),
+        recipe: recipe_reg.first_for_machine_material(furnace_mat),
         progress: 0,
         input_buffer: std::iter::empty().collect(),
         output_buffer: std::iter::empty().collect(),
@@ -1137,7 +1138,7 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
         &item_reg,
     )
     .expect("extract smelted iron");
-    assert_eq!(crafter_inv.count_material(&item_reg, 3), 1);
+    assert_eq!(crafter_inv.count_material(&item_reg, iron_mat), 1);
 
     let mut drops = DroppedItemRegistry::default();
     assert!(
@@ -1199,13 +1200,7 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
         for y in -5..=10 {
             air_world.set_voxel(
                 WorldPos { x, y, z: 0 },
-                Voxel {
-                    material: 0,
-                    fluid_type: 0,
-                    fluid_level: 0,
-                    temperature: 293,
-                    pressure: 6333, // ~101.3 kPa
-                },
+                Voxel::new(0, air_mat, 128, 293.0, 101_325.0),
             );
         }
     }
@@ -1258,7 +1253,7 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
     // Railgun slug destroys stone wall voxel on impact.
     let mut impact_world = VoxelWorld::new();
     let wall_pos = WorldPos { x: 8, y: 5, z: 0 };
-    impact_world.set_voxel(wall_pos, solid(1)); // stone hardness 1.0 <= railgun limit 1.6
+    impact_world.set_voxel(wall_pos, solid(stone_mat)); // stone hardness 6.0 <= railgun limit 6.0
     let slug_id = projectiles.spawn(
         PlayerId(1),
         DVec3::new(1.5, 5.5, 0.5),
@@ -1299,15 +1294,15 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
     );
 
     // --- 5. Timed voxel-destroying explosive with inverse-square impulse ---
-    let mut blast_world = flat_floor_world(6, 0, 1); // stone floor (hardness 1.0 <= TNT 2.5)
+    let mut blast_world = flat_floor_world(6, 0, stone_mat); // stone floor (hardness 6.0 <= TNT 6.0)
     let reinforced = WorldPos { x: 1, y: 0, z: 0 };
-    blast_world.set_voxel(reinforced, solid(3)); // iron (hardness 4.0 > TNT 2.5) survives!
+    blast_world.set_voxel(reinforced, solid(steel_mat)); // steel (hardness 6.5 > TNT 6.0) survives!
 
     let mut blast_bodies = BodyRegistry::new();
     let mut near_body = VoxelBody::new(901);
     near_body.position = DVec3::new(1.5, 1.5, 0.5);
     let mut c = ChunkData::new(ChunkCoord { x: 0, y: 0, z: 0 });
-    c.material[LocalPos::new(0, 0, 0).to_index()] = 1;
+    c.set_material(LocalPos::new(0, 0, 0), stone_mat);
     near_body.insert_chunk(ChunkCoord { x: 0, y: 0, z: 0 }, c);
     near_body.recompute_mass_properties(&mats);
     near_body.mass = 10.0;
@@ -1342,8 +1337,8 @@ fn hardness_tier_mining_world_crafting_melee_ballistics_and_explosives() {
     );
     assert_eq!(
         blast_world.get_voxel(reinforced).material,
-        3,
-        "hard iron voxel above max_destructible_hardness must survive"
+        steel_mat,
+        "hard steel voxel above max_destructible_hardness must survive"
     );
     let near_v = blast_bodies.get(901).expect("near body").velocity.length();
     let far_v = blast_bodies.get(902).expect("far body").velocity.length();
@@ -1717,7 +1712,9 @@ fn atomic_face_to_face_trade_rollbacks_powered_terminals_and_radio_beacons() {
 #[test]
 fn integrated_player_sim_actor_runs_full_survival_and_respawn_loop() {
     let mats = materials();
-    let world = flat_floor_world(6, -1, 1);
+    let stone_mat = mats.id_of("stone").expect("stone");
+    let flesh_mat = mats.id_of("flesh").expect("flesh");
+    let world = flat_floor_world(6, -1, stone_mat);
     let gravity = GravitySource {
         center: WorldPos {
             x: 0,
@@ -1732,7 +1729,7 @@ fn integrated_player_sim_actor_runs_full_survival_and_respawn_loop() {
     let mut actor = PlayerSimActor::spawn(
         PlayerId(42),
         WorldPos { x: 0, y: 0, z: 0 },
-        1,
+        flesh_mat,
         Some(&gravity),
     );
     actor.respawn.bed = Some(WorldPos { x: 5, y: 0, z: 5 });

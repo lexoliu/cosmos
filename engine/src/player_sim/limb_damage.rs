@@ -152,7 +152,7 @@ pub struct BodyPartMap {
 
 impl Default for BodyPartMap {
     fn default() -> Self {
-        Self::new_healthy(1)
+        Self::new_healthy(32)
     }
 }
 
@@ -651,13 +651,13 @@ impl CorpseRegistry {
         let mut voxel_body = VoxelBody::new(body_id);
         voxel_body.position = death_position;
         let mut chunk = ChunkData::new(ChunkCoord { x: 0, y: 0, z: 0 });
-        let mat = if corpse_material == 0 {
-            1
+        let mat = if corpse_material <= 1 {
+            2
         } else {
             corpse_material
         };
-        chunk.material[LocalPos::new(0, 0, 0).to_index()] = mat;
-        chunk.material[LocalPos::new(0, 1, 0).to_index()] = mat;
+        chunk.set_material(LocalPos::new(0, 0, 0), mat);
+        chunk.set_material(LocalPos::new(0, 1, 0), mat);
         voxel_body.insert_chunk(ChunkCoord { x: 0, y: 0, z: 0 }, chunk);
         voxel_body.recompute_mass_properties(materials);
         bodies.insert(voxel_body);

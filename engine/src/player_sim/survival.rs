@@ -17,8 +17,6 @@ use cosmos_core::item::{DEFAULT_INVENTORY_CAPACITY, EquipSlot, ItemStack};
 use cosmos_core::voxel::Voxel;
 use serde::{Deserialize, Serialize};
 
-use crate::compat::{voxel_pressure_pascal, voxel_temperature_kelvin};
-
 /// Default maximum health points when torso integrity is 100%.
 pub const DEFAULT_MAX_HEALTH: f32 = 100.0;
 
@@ -561,18 +559,18 @@ impl SurvivalEnvironment {
         }
     }
 
-    /// Constructs a [`SurvivalEnvironment`] directly from a world [`Voxel`] using `compat` SI
-    /// field accessors.
+    /// Constructs a [`SurvivalEnvironment`] directly from a world [`Voxel`] using `cosmos-core`
+    /// SI field accessors.
     #[must_use]
-    pub fn from_voxel(
+    pub const fn from_voxel(
         voxel: Voxel,
         breathable_gas: bool,
         head_submerged: bool,
         radiation_flux_sv_per_s: f32,
     ) -> Self {
         Self {
-            ambient_temperature_k: voxel_temperature_kelvin(voxel),
-            ambient_pressure_pa: voxel_pressure_pascal(voxel),
+            ambient_temperature_k: voxel.temperature_kelvin(),
+            ambient_pressure_pa: voxel.pressure_pascal(),
             breathable_gas,
             head_submerged,
             radiation_flux_sv_per_s: radiation_flux_sv_per_s.max(0.0),

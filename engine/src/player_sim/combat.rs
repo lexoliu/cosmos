@@ -22,7 +22,6 @@ use cosmos_voxel::{ChunkData, VoxelWorld};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
-use crate::compat::{voxel_pressure_pascal, voxel_temperature_kelvin};
 use crate::player_sim::body::{GravitySource, is_solid_voxel, normalise_pos};
 use crate::player_sim::limb_damage::{BodyPart, route_directional_hit};
 
@@ -59,15 +58,16 @@ pub const fn tool_tier_multiplier(tier: u8) -> f32 {
     }
 }
 
-/// Returns the maximum material `hardness` harvestable by a tool of `tier`.
+/// Returns the maximum material `hardness` (Mohs scale from `assets/materials.toml`)
+/// harvestable by a tool of `tier`.
 #[must_use]
 pub const fn max_harvestable_hardness(tier: u8) -> f32 {
     match tier {
-        0 => 0.5,
-        1 => 1.6,
-        2 => 4.5,
-        3 => 8.0,
-        4 => 16.0,
+        0 => 2.5,
+        1 => 6.0,
+        2 => 7.5,
+        3 => 9.0,
+        4 => 10.0,
         _ => f32::INFINITY,
     }
 }
@@ -682,7 +682,7 @@ pub struct ProjectileSpec {
 }
 
 impl ProjectileSpec {
-    /// Arrow fired from a bow (`0.05 kg`, moderate drag, breaks fragile wood/dirt).
+    /// Arrow fired from a bow (`0.05 kg`, moderate drag, breaks soft soil/leaves).
     #[must_use]
     pub const fn arrow() -> Self {
         Self {
@@ -690,9 +690,9 @@ impl ProjectileSpec {
             cross_section_m2: 0.002,
             drag_coeff: 0.45,
             damage: 28.0,
-            max_destructible_hardness: 0.4,
+            max_destructible_hardness: 1.5,
             lifetime_s: 12.0,
-            voxel_material: 5,
+            voxel_material: 6,
         }
     }
 
@@ -704,9 +704,9 @@ impl ProjectileSpec {
             cross_section_m2: 0.004,
             drag_coeff: 0.25,
             damage: 75.0,
-            max_destructible_hardness: 1.6,
+            max_destructible_hardness: 6.0,
             lifetime_s: 15.0,
-            voxel_material: 3,
+            voxel_material: 4,
         }
     }
 }
@@ -805,7 +805,7 @@ impl ProjectileManager {
         body.position = origin;
         body.velocity = velocity_mps;
         let mut chunk = ChunkData::new(ChunkCoord { x: 0, y: 0, z: 0 });
-        chunk.material[LocalPos::new(0, 0, 0).to_index()] = spec.voxel_material.max(1);
+        chunk.set_material(LocalPos::new(0, 0, 0), spec.voxel_material.max(2));
         body.insert_chunk(ChunkCoord { x: 0, y: 0, z: 0 }, chunk);
         body.recompute_mass_properties(materials);
         body.mass = spec.mass_kg.max(1e-3);
@@ -853,8 +853,8 @@ impl ProjectileManager {
             let grav_accel =
                 gravity.map_or(DVec3::ZERO, |src| src.gravity_vector(curr_vpos, curr_off));
             let local_voxel = world.get_voxel(curr_vpos);
-            let pressure_pa = f64::from(voxel_pressure_pascal(local_voxel));
-            let temp_k = f64::from(voxel_temperature_kelvin(local_voxel)).max(1.0);
+            let pressure_pa = f64::from(local_voxel.pressure_pascal());
+            let temp_k = f64::from(local_voxel.temperature_kelvin()).max(1.0);
             let rho = if pressure_pa > 0.0 {
                 (pressure_pa * AIR_MOLAR_MASS_KG_PER_MOL)
                     / (UNIVERSAL_GAS_CONSTANT_J_PER_MOL_K * temp_k)
@@ -963,7 +963,7 @@ impl ExplosiveSpec {
             reference_radius_m: 1.0,
             peak_damage: 120.0,
             peak_impulse_ns: 4_000.0,
-            max_destructible_hardness: 2.5,
+            max_destructible_hardness: 6.0,
         }
     }
 
@@ -976,7 +976,7 @@ impl ExplosiveSpec {
             reference_radius_m: 1.0,
             peak_damage: 85.0,
             peak_impulse_ns: 2_200.0,
-            max_destructible_hardness: 1.5,
+            max_destructible_hardness: 3.5,
         }
     }
 
@@ -1100,7 +1100,7 @@ impl ExplosiveManager {
         body.position = origin;
         body.velocity = velocity_mps;
         let mut chunk = ChunkData::new(ChunkCoord { x: 0, y: 0, z: 0 });
-        chunk.material[LocalPos::new(0, 0, 0).to_index()] = 1;
+        chunk.set_material(LocalPos::new(0, 0, 0), 2);
         body.insert_chunk(ChunkCoord { x: 0, y: 0, z: 0 }, chunk);
         body.recompute_mass_properties(materials);
         body.mass = 1.0;

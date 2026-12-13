@@ -39,7 +39,7 @@ pub enum SurvivalHazardBand {
 /// Converts a `0..=100` body-temperature meter into SI kelvins (`100 -> 310.15 K`).
 #[must_use]
 pub fn body_temperature_kelvin_from_meter(value: u16) -> f32 {
-    BODY_TEMP_MIN_KELVIN + (f32::from(value.min(100)) / 100.0) * BODY_TEMP_SPAN_KELVIN
+    (f32::from(value.min(100)) / 100.0).mul_add(BODY_TEMP_SPAN_KELVIN, BODY_TEMP_MIN_KELVIN)
 }
 
 /// Classifies body temperature in SI kelvins into green/yellow/red hazard bands.
@@ -276,7 +276,7 @@ pub enum MirrorPlane {
 impl MirrorPlane {
     /// Mirrors `pos` across this plane.
     #[must_use]
-    pub fn mirror(self, pos: WorldPos) -> WorldPos {
+    pub const fn mirror(self, pos: WorldPos) -> WorldPos {
         match self {
             Self::X(axis) => WorldPos {
                 x: axis - (pos.x - axis),
@@ -314,6 +314,10 @@ pub struct Blueprint {
 
 impl Blueprint {
     /// Creates a new blueprint with positive extents.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any extent in `size` is `0`.
     #[must_use]
     pub fn new(size: [u8; 3], voxels: Vec<BlueprintVoxel>) -> Self {
         assert!(
@@ -434,18 +438,18 @@ impl ChatState {
     }
 
     /// Opens the chat input box.
-    pub fn open(&mut self) {
+    pub const fn open(&mut self) {
         self.open = true;
     }
 
     /// Closes the chat input box.
-    pub fn close(&mut self) {
+    pub const fn close(&mut self) {
         self.open = false;
     }
 
     /// Returns `true` when the chat input box is focused/open.
     #[must_use]
-    pub fn is_open(&self) -> bool {
+    pub const fn is_open(&self) -> bool {
         self.open
     }
 
@@ -456,7 +460,7 @@ impl ChatState {
     }
 
     /// Mutable access to the unsent draft message.
-    pub fn draft_mut(&mut self) -> &mut String {
+    pub const fn draft_mut(&mut self) -> &mut String {
         &mut self.draft
     }
 
@@ -476,6 +480,10 @@ impl ChatState {
     }
 
     /// Opens chat pre-filled with `/w <player> `.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `player` is empty after trimming whitespace.
     pub fn begin_whisper(&mut self, player: &str) {
         let player = player.trim();
         assert!(!player.is_empty(), "whisper target cannot be empty");
@@ -534,6 +542,10 @@ impl ChatState {
     }
 
     /// Toggles mute status for `player` and pushes a localized system notice.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `player` is empty after trimming whitespace.
     pub fn toggle_mute_with_localized_feedback(
         &mut self,
         player: &str,
@@ -1252,6 +1264,10 @@ impl CompassViewModel {
 
     /// Builds a [`CompassViewModel`] with explicit `waypoints` (spawn, bed,
     /// death, custom) and optional looked-at `planet` indicator.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `camera.facing_direction()` returns a vertical direction.
     #[must_use]
     pub fn with_waypoints(
         session: &InGameSession,
@@ -1287,6 +1303,11 @@ impl CompassViewModel {
     }
 }
 
+#[expect(clippy::cast_precision_loss)]
+const fn i64_to_f32(value: i64) -> f32 {
+    value as f32
+}
+
 fn find_looked_at_planet(
     session: &InGameSession,
     camera: CameraState,
@@ -1297,9 +1318,9 @@ fn find_looked_at_planet(
     let (sp, cp) = camera.pitch_radians.sin_cos();
     let look_dir = glam::Vec3::new(sy * cp, sp, -cy * cp).normalize();
     let player = glam::Vec3::new(
-        camera.position.x as f32,
-        camera.position.y as f32,
-        camera.position.z as f32,
+        i64_to_f32(camera.position.x),
+        i64_to_f32(camera.position.y),
+        i64_to_f32(camera.position.z),
     );
 
     let mut best: Option<(f32, &str)> = None;
@@ -1309,9 +1330,9 @@ fn find_looked_at_planet(
             continue;
         }
         let center = glam::Vec3::new(
-            planet.center.x as f32,
-            planet.center.y as f32,
-            planet.center.z as f32,
+            i64_to_f32(planet.center.x),
+            i64_to_f32(planet.center.y),
+            i64_to_f32(planet.center.z),
         );
         let to_planet = center - player;
         let dist = to_planet.length();
@@ -1320,7 +1341,7 @@ fn find_looked_at_planet(
         }
         let cos_angle = look_dir.dot(to_planet / dist);
         // Angular cone covering the planet's apparent angular radius (plus 6 deg tolerance).
-        let min_cos = ((planet.radius as f32 / dist).atan() + 6.0_f32.to_radians()).cos();
+        let min_cos = ((i64_to_f32(planet.radius) / dist).atan() + 6.0_f32.to_radians()).cos();
         if cos_angle >= min_cos && best.is_none_or(|(best_cos, _)| cos_angle > best_cos) {
             best = Some((cos_angle, &planet.name));
         }
@@ -1328,18 +1349,19 @@ fn find_looked_at_planet(
 
     best.map(|(_, name)| {
         let key = format!("planet.{name}");
-        let localized = localizer.get_optional(&key).unwrap_or(name);
-        localizer.format("hud.planet_looking_at", &[("planet", localized)])
+        let planet_label = localizer.get_optional(&key).unwrap_or(name);
+        localizer.format("hud.planet_looking_at", &[("planet", planet_label)])
     })
 }
 
 fn horizontal_bearing_degrees(from: WorldPos, to: WorldPos) -> Option<u16> {
-    let dx = (to.x - from.x) as f32;
-    let dz = (to.z - from.z) as f32;
+    let dx = i64_to_f32(to.x - from.x);
+    let dz = i64_to_f32(to.z - from.z);
     if dx.abs() < 0.5 && dz.abs() < 0.5 {
         return None;
     }
     // Heading 0° = -Z (North), 90° = +X (East).
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let angle = dx.atan2(-dz).to_degrees().rem_euclid(360.0).round() as u16;
     Some(angle % 360)
 }
@@ -1375,7 +1397,7 @@ impl DebugOverlayViewModel {
             .unwrap_or(&session.active_planet().name);
         let biome_key = format!("biome.{biome_name}");
         let biome_label = localizer.get_optional(&biome_key).unwrap_or(&biome_name);
-        let pressure_kpa = pressure_pa / 1000.0;
+        let kilopascals = pressure_pa / 1000.0;
         Self {
             title: localizer.get("hud.debug").to_owned(),
             lines: vec![
@@ -1407,7 +1429,7 @@ impl DebugOverlayViewModel {
                 format!(
                     "{}: {:.1} {}",
                     localizer.get("hud.pressure"),
-                    pressure_kpa,
+                    kilopascals,
                     localizer.get("hud.kilopascal_unit")
                 ),
                 format!("{}: {}", localizer.get("hud.fps"), fps),
@@ -1423,12 +1445,12 @@ fn estimate_atmospheric_pressure_pa(session: &InGameSession) -> f32 {
         return 0.0;
     }
     let pos = session.player_position();
-    let dx = (pos.x - planet.center.x) as f32;
-    let dy = (pos.y - planet.center.y) as f32;
-    let dz = (pos.z - planet.center.z) as f32;
-    let radial = (dx * dx + dy * dy + dz * dz).sqrt();
-    let altitude = (radial - planet.radius as f32).max(0.0);
-    let scale_height = (planet.atmosphere_height as f32 * 0.1).max(800.0);
+    let dx = i64_to_f32(pos.x - planet.center.x);
+    let dy = i64_to_f32(pos.y - planet.center.y);
+    let dz = i64_to_f32(pos.z - planet.center.z);
+    let radial = dz.mul_add(dz, dy.mul_add(dy, dx * dx)).sqrt();
+    let altitude = (radial - i64_to_f32(planet.radius)).max(0.0);
+    let scale_height = (i64_to_f32(planet.atmosphere_height) * 0.1).max(800.0);
     SEA_LEVEL_PRESSURE_PA * (-altitude / scale_height).exp()
 }
 
@@ -1589,120 +1611,136 @@ impl TargetDiagnosticsViewModel {
             ));
         }
         if let Some(machine) = snapshot.machine {
-            lines.push(format!(
-                "{} {}",
-                localizer.get("hud.probe_machine"),
-                machine_status_label(machine.status, localizer),
-            ));
-            lines.push(format!(
-                "{} {}%",
-                localizer.get("hud.machine_progress"),
-                machine.progress_percent
-            ));
-            lines.push(format!(
-                "{} {}%",
-                localizer.get("hud.machine_power"),
-                machine.power_percent
-            ));
-            lines.push(format!(
-                "{} {}/{} mW",
-                localizer.get("hud.machine_power"),
-                machine.power_supply_milliwatts,
-                machine.power_demand_milliwatts,
-            ));
-            let recipe_display = if machine.recipe_name.is_empty() {
-                localizer.get("hud.machine_no_recipe")
-            } else {
-                localizer
-                    .get_optional(&format!("recipe.{}", machine.recipe_name))
-                    .unwrap_or(&machine.recipe_name)
-            };
-            lines.push(format!(
-                "{} {}",
-                localizer.get("hud.machine_recipe"),
-                recipe_display,
-            ));
-            lines.push(format!(
-                "{} {}K",
-                localizer.get("hud.machine_temperature"),
-                machine.temperature_kelvin
-            ));
+            push_machine_diagnostics(&mut lines, &machine, localizer);
         }
         if let Some(logistics) = snapshot.logistics {
-            lines.push(format!(
-                "{} {}",
-                localizer.get("hud.probe_logistics"),
-                logistics_kind_label(&logistics, localizer),
-            ));
-            lines.push(format!(
-                "{} {}",
-                localizer.get("hud.probe_powered"),
-                bool_label(
-                    logistics.powered,
-                    localizer.get("hud.probe_on"),
-                    localizer.get("hud.probe_off")
-                ),
-            ));
-            if let Some(direction) = logistics.direction {
-                lines.push(format!(
-                    "{} {}",
-                    localizer.get("hud.probe_direction"),
-                    direction_label(direction),
-                ));
-            }
-            if let Some(speed_tenths) = logistics.speed_tenths {
-                lines.push(format!(
-                    "{} {}.{}",
-                    localizer.get("hud.probe_speed"),
-                    speed_tenths / 10,
-                    speed_tenths % 10,
-                ));
-            }
-            if let Some(filter_name) = logistics.filter_name {
-                let localized_filter = localizer
-                    .get_optional(&format!("material.{filter_name}"))
-                    .unwrap_or(&filter_name);
-                lines.push(format!(
-                    "{} {}",
-                    localizer.get("hud.probe_filter"),
-                    localized_filter
-                ));
-            }
-            if let Some(capacity) = logistics.capacity {
-                let stored = logistics.stored_items.unwrap_or(0);
-                lines.push(format!(
-                    "{} {}/{}",
-                    localizer.get("hud.probe_capacity"),
-                    stored,
-                    capacity
-                ));
-            } else if let Some(stored) = logistics.stored_items {
-                lines.push(format!("{} {}", localizer.get("hud.probe_stored"), stored));
-            }
-            if let Some(fluid_only) = logistics.fluid_only {
-                lines.push(format!(
-                    "{} {}",
-                    localizer.get("hud.probe_fluid_only"),
-                    bool_label(
-                        fluid_only,
-                        localizer.get("hud.probe_yes"),
-                        localizer.get("hud.probe_no")
-                    ),
-                ));
-            }
-            if let Some(rate_tenths) = logistics.rate_tenths {
-                lines.push(format!(
-                    "{} {}.{}",
-                    localizer.get("hud.probe_speed"),
-                    rate_tenths / 10,
-                    rate_tenths % 10,
-                ));
-            }
+            push_logistics_diagnostics(&mut lines, &logistics, localizer);
         }
         Some(Self {
             title: localizer.get("hud.probe_title").to_owned(),
             lines,
         })
+    }
+}
+
+fn push_machine_diagnostics(
+    lines: &mut Vec<String>,
+    machine: &crate::ingame::TargetMachineDiagnosticsSnapshot,
+    localizer: &Localizer,
+) {
+    lines.push(format!(
+        "{} {}",
+        localizer.get("hud.probe_machine"),
+        machine_status_label(machine.status, localizer),
+    ));
+    lines.push(format!(
+        "{} {}%",
+        localizer.get("hud.machine_progress"),
+        machine.progress_percent
+    ));
+    lines.push(format!(
+        "{} {}%",
+        localizer.get("hud.machine_power"),
+        machine.power_percent
+    ));
+    lines.push(format!(
+        "{} {}/{} mW",
+        localizer.get("hud.machine_power"),
+        machine.power_supply_milliwatts,
+        machine.power_demand_milliwatts,
+    ));
+    let recipe_display = if machine.recipe_name.is_empty() {
+        localizer.get("hud.machine_no_recipe")
+    } else {
+        localizer
+            .get_optional(&format!("recipe.{}", machine.recipe_name))
+            .unwrap_or(&machine.recipe_name)
+    };
+    lines.push(format!(
+        "{} {}",
+        localizer.get("hud.machine_recipe"),
+        recipe_display,
+    ));
+    lines.push(format!(
+        "{} {}K",
+        localizer.get("hud.machine_temperature"),
+        machine.temperature_kelvin
+    ));
+}
+
+fn push_logistics_diagnostics(
+    lines: &mut Vec<String>,
+    logistics: &crate::ingame::TargetLogisticsDiagnosticsSnapshot,
+    localizer: &Localizer,
+) {
+    lines.push(format!(
+        "{} {}",
+        localizer.get("hud.probe_logistics"),
+        logistics_kind_label(logistics, localizer),
+    ));
+    lines.push(format!(
+        "{} {}",
+        localizer.get("hud.probe_powered"),
+        bool_label(
+            logistics.powered,
+            localizer.get("hud.probe_on"),
+            localizer.get("hud.probe_off")
+        ),
+    ));
+    if let Some(direction) = logistics.direction {
+        lines.push(format!(
+            "{} {}",
+            localizer.get("hud.probe_direction"),
+            direction_label(direction),
+        ));
+    }
+    if let Some(speed_tenths) = logistics.speed_tenths {
+        lines.push(format!(
+            "{} {}.{}",
+            localizer.get("hud.probe_speed"),
+            speed_tenths / 10,
+            speed_tenths % 10,
+        ));
+    }
+    if let Some(filter_name) = &logistics.filter_name {
+        let localized_filter = localizer
+            .get_optional(&format!("material.{filter_name}"))
+            .unwrap_or(filter_name);
+        lines.push(format!(
+            "{} {}",
+            localizer.get("hud.probe_filter"),
+            localized_filter
+        ));
+    }
+    if let Some(capacity) = logistics.capacity {
+        let stored = logistics.stored_items.unwrap_or(0);
+        lines.push(format!(
+            "{} {}/{}",
+            localizer.get("hud.probe_capacity"),
+            stored,
+            capacity
+        ));
+    } else if let Some(stored) = logistics.stored_items {
+        lines.push(format!("{} {}", localizer.get("hud.probe_stored"), stored));
+    }
+    if let Some(fluid_only) = logistics.fluid_only {
+        lines.push(format!(
+            "{} {}",
+            localizer.get("hud.probe_fluid_only"),
+            bool_label(
+                fluid_only,
+                localizer.get("hud.probe_yes"),
+                localizer.get("hud.probe_no")
+            ),
+        ));
+    }
+    if let Some(rate_tenths) = logistics.rate_tenths {
+        lines.push(format!(
+            "{} {}.{}",
+            localizer.get("hud.probe_speed"),
+            rate_tenths / 10,
+            rate_tenths % 10,
+        ));
     }
 }
 
@@ -1810,6 +1848,10 @@ impl SurvivalHudViewModel {
 
     /// Builds the complete HUD view model with explicit SI body temperature (K)
     /// and radiation dose (Sv) readings.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a durable quickbar item is missing a default durability in the item registry.
     #[expect(clippy::too_many_arguments)]
     #[must_use]
     pub fn from_si_readings(
@@ -1832,46 +1874,7 @@ impl SurvivalHudViewModel {
             body_temperature,
             radiation,
         } = session.stats();
-        let quickbar = session
-            .quickbar()
-            .iter()
-            .enumerate()
-            .map(|(index, &slot_index)| {
-                let stack = session
-                    .inventory()
-                    .slots()
-                    .get(slot_index)
-                    .and_then(|slot| slot.stack);
-                let item_id = stack
-                    .and_then(|stack| session.items().name_of(stack.item))
-                    .unwrap_or("empty")
-                    .to_owned();
-                let label = localizer
-                    .get_optional(&format!("item.{item_id}"))
-                    .unwrap_or(&item_id)
-                    .to_owned();
-                QuickbarSlotViewModel {
-                    index,
-                    item_id,
-                    label,
-                    count: stack.map(|stack| stack.count).unwrap_or(0),
-                    durability_percent: stack.and_then(|stack| {
-                        stack.durability.map(|durability| {
-                            let max_durability = session.items()[stack.item]
-                                .default_durability()
-                                .unwrap_or_else(|| {
-                                    panic!(
-                                        "durable quickbar item {} is missing a max value",
-                                        stack.item
-                                    )
-                                });
-                            ((durability.min(max_durability) * 100) / max_durability.max(1)) as u8
-                        })
-                    }),
-                    selected: index == session.selected_slot(),
-                }
-            })
-            .collect();
+        let quickbar = build_quickbar_view_models(session, localizer);
         let raw_selected = session.selected_item_name();
         let selected_item_name = localizer
             .get_optional(&format!("item.{raw_selected}"))
@@ -1950,6 +1953,53 @@ impl SurvivalHudViewModel {
     }
 }
 
+fn build_quickbar_view_models(
+    session: &InGameSession,
+    localizer: &Localizer,
+) -> Vec<QuickbarSlotViewModel> {
+    session
+        .quickbar()
+        .iter()
+        .enumerate()
+        .map(|(index, &slot_index)| {
+            let stack = session
+                .inventory()
+                .slots()
+                .get(slot_index)
+                .and_then(|slot| slot.stack);
+            let item_id = stack
+                .and_then(|stack| session.items().name_of(stack.item))
+                .unwrap_or("empty")
+                .to_owned();
+            let label = localizer
+                .get_optional(&format!("item.{item_id}"))
+                .unwrap_or(&item_id)
+                .to_owned();
+            QuickbarSlotViewModel {
+                index,
+                item_id,
+                label,
+                count: stack.map_or(0, |stack| stack.count),
+                durability_percent: stack.and_then(|stack| {
+                    stack.durability.map(|durability| {
+                        let max_durability = session.items()[stack.item]
+                            .default_durability()
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "durable quickbar item {} is missing a max value",
+                                    stack.item
+                                )
+                            });
+                        u8::try_from((durability.min(max_durability) * 100) / max_durability.max(1))
+                            .expect("durability percentage fits in u8")
+                    })
+                }),
+                selected: index == session.selected_slot(),
+            }
+        })
+        .collect()
+}
+
 impl PlayerRosterViewModel {
     /// Builds the sorted multiplayer roster view model.
     #[must_use]
@@ -1980,6 +2030,11 @@ impl PlayerRosterViewModel {
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 fn distance_between(a: WorldPos, b: WorldPos) -> u32 {
     let dx = (a.x - b.x) as f64;
     let dy = (a.y - b.y) as f64;
@@ -2021,7 +2076,7 @@ fn brush_shape_label(shape: BrushShape, localizer: &Localizer) -> &str {
     }
 }
 
-fn secondary_build_dimension(brush: BuildBrush) -> Option<u8> {
+const fn secondary_build_dimension(brush: BuildBrush) -> Option<u8> {
     match brush.shape {
         BrushShape::Point | BrushShape::Line | BrushShape::Plane | BrushShape::Sphere => None,
         BrushShape::Box | BrushShape::Cylinder => Some(brush.secondary),
@@ -2050,12 +2105,11 @@ fn machine_buffer_entry_view_model(
     entry: crate::ingame::MachinePanelBufferEntrySnapshot,
     localizer: &Localizer,
 ) -> MachineBufferEntryViewModel {
-    let localized = localizer
+    let item_name = localizer
         .get_optional(&format!("item.{}", entry.name))
-        .unwrap_or(&entry.name)
-        .to_owned();
+        .map_or(entry.name, str::to_owned);
     MachineBufferEntryViewModel {
-        name: localized,
+        name: item_name,
         count: entry.count,
         durability_percent: entry.durability_percent,
     }
@@ -2076,11 +2130,11 @@ fn logistics_kind_label<'a>(
     }
 }
 
-fn bool_label<'a>(value: bool, enabled: &'a str, disabled: &'a str) -> &'a str {
+const fn bool_label<'a>(value: bool, enabled: &'a str, disabled: &'a str) -> &'a str {
     if value { enabled } else { disabled }
 }
 
-fn direction_label(direction: Direction) -> &'static str {
+const fn direction_label(direction: Direction) -> &'static str {
     match direction {
         Direction::PosX => "+X",
         Direction::NegX => "-X",
@@ -2091,13 +2145,15 @@ fn direction_label(direction: Direction) -> &'static str {
     }
 }
 
-fn remaining_meter_strength(value: u16, threshold: u16) -> u8 {
+#[expect(clippy::cast_possible_truncation)]
+const fn remaining_meter_strength(value: u16, threshold: u16) -> u8 {
     if value >= threshold {
         return 0;
     }
     (((threshold - value) * 100).div_ceil(threshold)) as u8
 }
 
+#[expect(clippy::cast_possible_truncation)]
 fn accumulated_meter_strength(value: u16, threshold: u16) -> u8 {
     if value < threshold {
         return 0;
@@ -2123,6 +2179,7 @@ fn heat_warning_strength(environment_temperature_kelvin: f32) -> u8 {
     )
 }
 
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn proportional_temperature_strength(delta_kelvin: f32, max_delta: f32) -> u8 {
     if delta_kelvin <= 0.0 {
         return 0;
@@ -2239,10 +2296,10 @@ fn achievement_revealed(achievement: &AchievementDef, progress: &PlayerAchieveme
     if !achievement.hidden || progress.is_unlocked(&achievement.id) {
         return true;
     }
-    match &achievement.parent {
-        Some(parent) => progress.is_unlocked(parent),
-        None => true,
-    }
+    achievement
+        .parent
+        .as_ref()
+        .is_none_or(|parent| progress.is_unlocked(parent))
 }
 
 fn achievement_label<'a>(
@@ -2438,7 +2495,7 @@ mod tests {
                 content: "hello".into(),
             })
         );
-        assert!(state.draft().is_empty());
+        assert_eq!(state.draft(), "");
     }
 
     #[test]

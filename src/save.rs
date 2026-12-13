@@ -16,34 +16,51 @@ use zip::write::FileOptions;
 use crate::game_mode::GameMode;
 use crate::ingame::InGameSession;
 use crate::interaction::Blueprint;
+/// Placeholder player public key used for local singleplayer saves.
 pub const LOCAL_PLAYER_PUBKEY: PlayerPubkey = *b"COSMOS_LOCAL_SINGLEPLAYER_KEY_V1";
+/// Maximum number of chat history records persisted in a singleplayer save.
 pub const CHAT_HISTORY_LIMIT: usize = 100_000;
+/// Default slot name used for the primary singleplayer save directory.
 pub const DEFAULT_SAVE_NAME: &str = "singleplayer";
 const WORLD_DATABASE_FILE_NAME: &str = "world.redb";
 const SAVE_META_FILE_NAME: &str = "meta.toml";
 const SAVE_THUMBNAIL_FILE_NAME: &str = "thumbnail.jpg";
 const BLUEPRINT_EXTENSION: &str = "toml";
 
+/// Persisted metadata stored alongside a singleplayer world save (`meta.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveMeta {
+    /// Human-readable display name of the save slot.
     pub name: String,
+    /// Unix timestamp (seconds) when the save was first created.
     pub created: u64,
+    /// Unix timestamp (seconds) when the save was last played.
     pub last_played: u64,
+    /// Cumulative active play time in seconds.
     pub play_time_seconds: u64,
+    /// Deterministic world generation seed.
     pub world_seed: u64,
+    /// Active game mode for this save.
     pub game_mode: GameMode,
 }
 
+/// Summary information for an existing save slot directory on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaveSlotSummary {
+    /// Filesystem path to the save slot directory.
     pub save_dir: PathBuf,
+    /// Terminal directory name under the save root.
     pub directory_name: String,
+    /// Parsed metadata for the save slot.
     pub meta: SaveMeta,
 }
 
+/// Blueprint loaded from an exported blueprint file along with its stored name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedBlueprint {
+    /// Display name recorded inside the blueprint file.
     pub name: String,
+    /// Deserialized voxel blueprint data.
     pub blueprint: Blueprint,
 }
 
@@ -53,17 +70,30 @@ struct StoredBlueprint {
     pub blueprint: Blueprint,
 }
 
+/// Complete snapshot of persisted singleplayer state used to resume a session.
 #[derive(Debug, Clone)]
 pub struct ResumeSnapshot {
+    /// Saved player state record.
     pub player: cosmos_storage::PlayerRecord,
+    /// Saved chunk records.
     pub chunks: Vec<ChunkRecord>,
+    /// World positions of player-placed voxels (for adventure mode break rules).
     pub placed_voxels: Vec<cosmos_core::coord::WorldPos>,
+    /// Saved creature state records.
     pub creatures: Vec<CreatureRecord>,
+    /// Saved machine state records.
     pub machines: Vec<MachineRecord>,
+    /// Saved programmable processor script records.
     pub scripts: Vec<ScriptRecord>,
+    /// Saved chat history records.
     pub chat: Vec<ChatRecord>,
 }
 
+/// Returns the root directory where Cosmos singleplayer saves are stored.
+///
+/// # Panics
+///
+/// Panics if the platform local data directory cannot be resolved.
 #[must_use]
 pub fn save_root_dir() -> PathBuf {
     dirs::data_dir()
@@ -72,11 +102,17 @@ pub fn save_root_dir() -> PathBuf {
         .join("saves")
 }
 
+/// Returns the directory path for the default singleplayer save slot.
 #[must_use]
 pub fn default_singleplayer_save_dir() -> PathBuf {
     save_root_dir().join(DEFAULT_SAVE_NAME)
 }
 
+/// Returns the root directory where local user blueprints are stored.
+///
+/// # Panics
+///
+/// Panics if the platform local data directory cannot be resolved.
 #[must_use]
 pub fn blueprint_root_dir() -> PathBuf {
     dirs::data_dir()
@@ -85,6 +121,7 @@ pub fn blueprint_root_dir() -> PathBuf {
         .join("blueprints")
 }
 
+/// Returns the sanitized TOML filename for a blueprint named `name`.
 #[must_use]
 pub fn blueprint_file_name(name: &str) -> String {
     format!(
@@ -93,11 +130,13 @@ pub fn blueprint_file_name(name: &str) -> String {
     )
 }
 
+/// Returns the full path in the blueprint library for a blueprint named `name`.
 #[must_use]
 pub fn blueprint_path(name: &str) -> PathBuf {
     blueprint_root_dir().join(blueprint_file_name(name))
 }
 
+/// Ensures `path` carries the `.toml` blueprint extension.
 #[must_use]
 pub fn normalize_blueprint_path(mut path: PathBuf) -> PathBuf {
     if path.extension().and_then(std::ffi::OsStr::to_str) != Some(BLUEPRINT_EXTENSION) {
@@ -106,6 +145,11 @@ pub fn normalize_blueprint_path(mut path: PathBuf) -> PathBuf {
     path
 }
 
+/// Saves `blueprint` under `name` in the user's blueprint library directory.
+///
+/// # Errors
+///
+/// Returns an error if the directory cannot be created, serialization fails, or writing fails.
 pub fn save_blueprint(name: &str, blueprint: &Blueprint) -> anyhow::Result<PathBuf> {
     let root = blueprint_root_dir();
     save_blueprint_in(&root, name, blueprint)
@@ -124,11 +168,21 @@ fn save_blueprint_in(root: &Path, name: &str, blueprint: &Blueprint) -> anyhow::
     Ok(path)
 }
 
+/// Loads a saved blueprint by `name` from the user's blueprint library.
+///
+/// # Errors
+///
+/// Returns an error if reading or parsing the blueprint file fails.
 pub fn load_blueprint(name: &str) -> anyhow::Result<Blueprint> {
     let path = blueprint_path(name);
     load_blueprint_from_path(&path)
 }
 
+/// Exports `blueprint` with display `name` to an arbitrary target `path`.
+///
+/// # Errors
+///
+/// Returns an error if creating parent directories, serializing, or writing the file fails.
 pub fn export_blueprint(path: &Path, name: &str, blueprint: &Blueprint) -> anyhow::Result<PathBuf> {
     let path = normalize_blueprint_path(path.to_path_buf());
     if let Some(parent) = path.parent() {
@@ -145,6 +199,11 @@ pub fn export_blueprint(path: &Path, name: &str, blueprint: &Blueprint) -> anyho
     Ok(path)
 }
 
+/// Imports a blueprint file from `path`, returning both its stored name and voxel data.
+///
+/// # Errors
+///
+/// Returns an error if reading or parsing the blueprint file fails.
 pub fn import_blueprint(path: &Path) -> anyhow::Result<ImportedBlueprint> {
     let source = std::fs::read_to_string(path)
         .with_context(|| format!("read blueprint import {}", path.display()))?;
@@ -164,26 +223,35 @@ fn load_blueprint_from_path(path: &Path) -> anyhow::Result<Blueprint> {
     Ok(stored.blueprint)
 }
 
+/// Returns the `world.redb` database path inside `save_dir`.
 #[must_use]
 pub fn world_database_path(save_dir: &Path) -> PathBuf {
     save_dir.join(WORLD_DATABASE_FILE_NAME)
 }
 
+/// Returns the `meta.toml` path inside `save_dir`.
 #[must_use]
 pub fn save_meta_path(save_dir: &Path) -> PathBuf {
     save_dir.join(SAVE_META_FILE_NAME)
 }
 
+/// Returns the `thumbnail.jpg` path inside `save_dir`.
 #[must_use]
 pub fn save_thumbnail_path(save_dir: &Path) -> PathBuf {
     save_dir.join(SAVE_THUMBNAIL_FILE_NAME)
 }
 
+/// Returns `true` if `save_dir` contains a singleplayer world database.
 #[must_use]
 pub fn has_singleplayer_save(save_dir: &Path) -> bool {
     world_database_path(save_dir).exists()
 }
 
+/// Lists all valid singleplayer save slots sorted by most recently played first.
+///
+/// # Errors
+///
+/// Returns an error if the save root directory cannot be read or a save slot is missing metadata.
 pub fn list_save_slots() -> anyhow::Result<Vec<SaveSlotSummary>> {
     let root = save_root_dir();
     list_save_slots_in(&root)
@@ -223,6 +291,11 @@ fn list_save_slots_in(root: &Path) -> anyhow::Result<Vec<SaveSlotSummary>> {
     Ok(saves)
 }
 
+/// Allocates a new save slot directory and writes its initial metadata.
+///
+/// # Errors
+///
+/// Returns an error if creating the save directory or writing metadata fails.
 pub fn create_save_slot(
     requested_name: &str,
     world_seed: u64,
@@ -247,6 +320,11 @@ fn create_save_slot_in(
     Ok(save_dir)
 }
 
+/// Renames an existing save slot directory and updates its stored display name.
+///
+/// # Errors
+///
+/// Returns an error if renaming the directory, reading metadata, or writing metadata fails.
 pub fn rename_save_slot(save_dir: &Path, requested_name: &str) -> anyhow::Result<PathBuf> {
     let root = save_root_dir();
     rename_save_slot_in(&root, save_dir, requested_name)
@@ -274,11 +352,16 @@ fn rename_save_slot_in(
     }
     let mut meta = load_save_meta(&renamed_dir)?
         .unwrap_or_else(|| panic!("save slot {} is missing metadata", renamed_dir.display()));
-    meta.name = requested_name.trim().to_owned();
+    requested_name.trim().clone_into(&mut meta.name);
     save_save_meta(&renamed_dir, &meta)?;
     Ok(renamed_dir)
 }
 
+/// Permanently deletes the save slot directory at `save_dir`.
+///
+/// # Errors
+///
+/// Returns an error if removing the directory tree fails.
 pub fn delete_save_slot(save_dir: &Path) -> anyhow::Result<()> {
     delete_save_slot_in(save_dir)
 }
@@ -288,6 +371,11 @@ fn delete_save_slot_in(save_dir: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("delete save slot {}", save_dir.display()))
 }
 
+/// Picks the next unused default save name (`"Save 1"`, `"Save 2"`, ...).
+///
+/// # Panics
+///
+/// Panics if more than `u32::MAX` existing saves occupy consecutive default names.
 #[must_use]
 pub fn next_default_save_name(existing: &[SaveSlotSummary]) -> String {
     let mut index = 1u32;
@@ -302,11 +390,13 @@ pub fn next_default_save_name(existing: &[SaveSlotSummary]) -> String {
     }
 }
 
+/// Formats a Unix timestamp (seconds) as a localized date/time string.
 #[must_use]
 pub fn format_last_played(timestamp: u64) -> String {
     crate::i18n::format_local_timestamp(timestamp)
 }
 
+/// Formats an elapsed duration in seconds into a compact human-readable string.
 #[must_use]
 pub fn format_play_time(seconds: u64) -> String {
     let hours = seconds / 3600;
@@ -321,11 +411,13 @@ pub fn format_play_time(seconds: u64) -> String {
     }
 }
 
+/// Returns the sanitized `.zip` archive filename for a save named `name`.
 #[must_use]
 pub fn archive_file_name(name: &str) -> String {
     format!("{}.zip", sanitize_storage_name(name, "save"))
 }
 
+/// Ensures `path` carries the `.zip` archive extension.
 #[must_use]
 pub fn normalize_archive_path(mut path: PathBuf) -> PathBuf {
     if path.extension().and_then(std::ffi::OsStr::to_str) != Some("zip") {
@@ -334,6 +426,15 @@ pub fn normalize_archive_path(mut path: PathBuf) -> PathBuf {
     path
 }
 
+/// Exports `save_dir` (metadata, world database, and optional thumbnail) to a zip archive.
+///
+/// # Errors
+///
+/// Returns an error if reading save files, creating the archive, or writing zip entries fails.
+///
+/// # Panics
+///
+/// Panics if the world database file inside `save_dir` does not exist.
 pub fn export_save_slot(save_dir: &Path, archive_path: &Path) -> anyhow::Result<()> {
     let Some(_meta) = load_save_meta(save_dir)? else {
         anyhow::bail!("save slot {} is missing metadata", save_dir.display());
@@ -380,6 +481,11 @@ pub fn export_save_slot(save_dir: &Path, archive_path: &Path) -> anyhow::Result<
     Ok(())
 }
 
+/// Imports a save archive into a newly allocated save slot under [`save_root_dir`].
+///
+/// # Errors
+///
+/// Returns an error if reading the archive, parsing metadata, or writing slot files fails.
 pub fn import_save_slot(archive_path: &Path) -> anyhow::Result<PathBuf> {
     let root = save_root_dir();
     std::fs::create_dir_all(&root)
@@ -387,6 +493,15 @@ pub fn import_save_slot(archive_path: &Path) -> anyhow::Result<PathBuf> {
     import_save_slot_into(&root, archive_path)
 }
 
+/// Persists the current singleplayer `session` and accumulated `elapsed` play time to `save_dir`.
+///
+/// # Errors
+///
+/// Returns an error if opening the save database, writing records, or updating metadata fails.
+///
+/// # Panics
+///
+/// Panics if encoding a loaded world chunk fails.
 pub fn save_singleplayer_session(
     save_dir: &Path,
     session: &InGameSession,
@@ -434,6 +549,11 @@ pub fn save_singleplayer_session(
     Ok(())
 }
 
+/// Loads a [`ResumeSnapshot`] from `save_dir`, returning `None` if no save exists yet.
+///
+/// # Errors
+///
+/// Returns an error if opening or querying the save database fails.
 pub fn load_singleplayer_snapshot(save_dir: &Path) -> anyhow::Result<Option<ResumeSnapshot>> {
     if !has_singleplayer_save(save_dir) {
         return Ok(None);
@@ -460,6 +580,11 @@ pub fn load_singleplayer_snapshot(save_dir: &Path) -> anyhow::Result<Option<Resu
 }
 
 impl ResumeSnapshot {
+    /// Decodes and inserts all saved chunks into `world`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any saved chunk bundle fails to decode.
     pub fn restore_world(&self, world: &mut cosmos_planet::GameWorld) -> anyhow::Result<()> {
         for record in &self.chunks {
             let bundle = decode_chunk_bundle(record).context("decode saved chunk")?;
@@ -468,6 +593,7 @@ impl ResumeSnapshot {
         Ok(())
     }
 
+    /// Restores player, placed voxels, chat, creatures, machines, and scripts into `session`.
     pub fn restore_session(&self, session: &mut InGameSession) {
         session.restore_player_record(self.player.clone());
         session.restore_placed_voxels(&self.placed_voxels);
@@ -479,6 +605,7 @@ impl ResumeSnapshot {
 }
 
 impl SaveMeta {
+    /// Builds updated metadata from an optional prior record and current session parameters.
     #[must_use]
     pub fn updated(
         previous: Option<&Self>,
@@ -504,6 +631,11 @@ impl SaveMeta {
     }
 }
 
+/// Loads `meta.toml` from `save_dir`, returning `None` if the file does not exist.
+///
+/// # Errors
+///
+/// Returns an error if reading or parsing `meta.toml` fails.
 pub fn load_save_meta(save_dir: &Path) -> anyhow::Result<Option<SaveMeta>> {
     let path = save_meta_path(save_dir);
     if !path.exists() {
@@ -516,6 +648,11 @@ pub fn load_save_meta(save_dir: &Path) -> anyhow::Result<Option<SaveMeta>> {
     Ok(Some(meta))
 }
 
+/// Writes `meta` to `meta.toml` inside `save_dir`.
+///
+/// # Errors
+///
+/// Returns an error if creating the directory, serializing metadata, or writing the file fails.
 pub fn save_save_meta(save_dir: &Path, meta: &SaveMeta) -> anyhow::Result<()> {
     std::fs::create_dir_all(save_dir)
         .with_context(|| format!("create save directory {}", save_dir.display()))?;
@@ -524,6 +661,11 @@ pub fn save_save_meta(save_dir: &Path, meta: &SaveMeta) -> anyhow::Result<()> {
     std::fs::write(&path, source).with_context(|| format!("write save metadata {}", path.display()))
 }
 
+/// Writes raw `jpeg_bytes` to `thumbnail.jpg` inside `save_dir`.
+///
+/// # Errors
+///
+/// Returns an error if creating the directory or writing the thumbnail file fails.
 pub fn save_thumbnail_jpeg(save_dir: &Path, jpeg_bytes: &[u8]) -> anyhow::Result<()> {
     std::fs::create_dir_all(save_dir)
         .with_context(|| format!("create save directory {}", save_dir.display()))?;
@@ -760,7 +902,7 @@ mod tests {
             f32::from(session.player_body_parts().head.health).to_bits()
         );
         assert_eq!(snapshot.player.achievements.unlocked.len(), 0);
-        assert!(!snapshot.chunks.is_empty());
+        assert_ne!(snapshot.chunks.len(), 0);
         assert_eq!(snapshot.chat.len(), 1);
         assert_eq!(snapshot.creatures.len(), session.creature_count());
         assert_eq!(meta.name, DEFAULT_SAVE_NAME);
@@ -903,44 +1045,72 @@ mod tests {
         assert_eq!(restored.world().voxels().get_voxel(placed_pos).material, 0);
     }
 
-    #[test]
-    fn singleplayer_save_round_trips_running_python_script_state() {
-        let dir = tempdir().expect("tempdir");
-        let save_dir = dir.path().join("singleplayer");
+    fn new_test_session(game_mode: GameMode) -> InGameSession {
         let planets = compiled_assets::planets();
-        let biomes = compiled_assets::biomes();
-        let vegetation = compiled_assets::vegetation();
-        let pois = compiled_assets::pois();
-        let items = compiled_assets::items();
-        let materials = compiled_assets::materials();
-        let machines = compiled_assets::machines();
-        let recipes = compiled_assets::recipes();
-        let achievements = compiled_assets::achievements();
-        let creatures = compiled_assets::creatures();
-        let behaviors = compiled_assets::behaviors();
         let active_planet = planets
             .get_by_name("start")
             .expect("missing start planet")
             .clone();
         let mut world = GameWorld::new(
-            planets.clone(),
-            biomes.clone(),
-            vegetation.clone(),
-            pois.clone(),
-            creatures.clone(),
-            behaviors.clone(),
+            planets,
+            compiled_assets::biomes(),
+            compiled_assets::vegetation(),
+            compiled_assets::pois(),
+            compiled_assets::creatures(),
+            compiled_assets::behaviors(),
         );
         world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-        let mut session = InGameSession::new(
+        InGameSession::new(
             world,
-            active_planet.clone(),
-            GameMode::Survival,
-            items.clone(),
-            materials.clone(),
-            machines.clone(),
-            recipes.clone(),
-            achievements.clone(),
+            active_planet,
+            game_mode,
+            compiled_assets::items(),
+            compiled_assets::materials(),
+            compiled_assets::machines(),
+            compiled_assets::recipes(),
+            compiled_assets::achievements(),
+        )
+    }
+
+    fn restore_test_session(
+        snapshot: &super::ResumeSnapshot,
+        game_mode: GameMode,
+    ) -> InGameSession {
+        let planets = compiled_assets::planets();
+        let active_planet = planets
+            .get_by_name("start")
+            .expect("missing start planet")
+            .clone();
+        let mut restored_world = GameWorld::new(
+            planets,
+            compiled_assets::biomes(),
+            compiled_assets::vegetation(),
+            compiled_assets::pois(),
+            compiled_assets::creatures(),
+            compiled_assets::behaviors(),
         );
+        restored_world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
+        snapshot
+            .restore_world(&mut restored_world)
+            .expect("restore world");
+        InGameSession::new(
+            restored_world,
+            active_planet,
+            game_mode,
+            compiled_assets::items(),
+            compiled_assets::materials(),
+            compiled_assets::machines(),
+            compiled_assets::recipes(),
+            compiled_assets::achievements(),
+        )
+    }
+
+    #[test]
+    fn singleplayer_save_round_trips_running_python_script_state() {
+        let dir = tempdir().expect("tempdir");
+        let save_dir = dir.path().join("singleplayer");
+        let materials = compiled_assets::materials();
+        let mut session = new_test_session(GameMode::Survival);
         let processor_material = materials
             .id_of("processor_block")
             .expect("processor material");
@@ -997,22 +1167,7 @@ mod tests {
             }
         );
 
-        let mut restored_world =
-            GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-        restored_world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-        snapshot
-            .restore_world(&mut restored_world)
-            .expect("restore world");
-        let mut restored = InGameSession::new(
-            restored_world,
-            active_planet,
-            GameMode::Survival,
-            items,
-            materials,
-            machines,
-            recipes,
-            achievements,
-        );
+        let mut restored = restore_test_session(&snapshot, GameMode::Survival);
         restored.restore_script_records(&snapshot.scripts);
 
         assert_eq!(restored.snapshot_script_records(), snapshot.scripts);
@@ -1140,40 +1295,8 @@ mod tests {
     fn singleplayer_save_round_trips_running_wasm_script_state() {
         let dir = tempdir().expect("tempdir");
         let save_dir = dir.path().join("singleplayer");
-        let planets = compiled_assets::planets();
-        let biomes = compiled_assets::biomes();
-        let vegetation = compiled_assets::vegetation();
-        let pois = compiled_assets::pois();
-        let items = compiled_assets::items();
         let materials = compiled_assets::materials();
-        let machines = compiled_assets::machines();
-        let recipes = compiled_assets::recipes();
-        let achievements = compiled_assets::achievements();
-        let creatures = compiled_assets::creatures();
-        let behaviors = compiled_assets::behaviors();
-        let active_planet = planets
-            .get_by_name("start")
-            .expect("missing start planet")
-            .clone();
-        let mut world = GameWorld::new(
-            planets.clone(),
-            biomes.clone(),
-            vegetation.clone(),
-            pois.clone(),
-            creatures.clone(),
-            behaviors.clone(),
-        );
-        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-        let mut session = InGameSession::new(
-            world,
-            active_planet.clone(),
-            GameMode::Survival,
-            items.clone(),
-            materials.clone(),
-            machines.clone(),
-            recipes.clone(),
-            achievements.clone(),
-        );
+        let mut session = new_test_session(GameMode::Survival);
         let processor_material = materials
             .id_of("processor_block")
             .expect("processor material");
@@ -1240,27 +1363,12 @@ mod tests {
         assert_eq!(
             snapshot.scripts[0].program,
             cosmos_core::script::ScriptProgram::Wasm(cosmos_core::script::WasmComponent {
-                component_bytes: component_bytes.clone(),
+                component_bytes,
             })
         );
         assert!(snapshot.scripts[0].running);
 
-        let mut restored_world =
-            GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-        restored_world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-        snapshot
-            .restore_world(&mut restored_world)
-            .expect("restore world");
-        let mut restored = InGameSession::new(
-            restored_world,
-            active_planet,
-            GameMode::Survival,
-            items,
-            materials,
-            machines,
-            recipes,
-            achievements,
-        );
+        let mut restored = restore_test_session(&snapshot, GameMode::Survival);
         restored.restore_script_records(&snapshot.scripts);
 
         assert_eq!(restored.snapshot_script_records(), snapshot.scripts);
@@ -1287,40 +1395,9 @@ mod tests {
     fn singleplayer_save_round_trips_machine_state() {
         let dir = tempdir().expect("tempdir");
         let save_dir = dir.path().join("singleplayer");
-        let planets = compiled_assets::planets();
-        let biomes = compiled_assets::biomes();
-        let vegetation = compiled_assets::vegetation();
-        let pois = compiled_assets::pois();
         let items = compiled_assets::items();
         let materials = compiled_assets::materials();
-        let machines = compiled_assets::machines();
-        let recipes = compiled_assets::recipes();
-        let achievements = compiled_assets::achievements();
-        let creatures = compiled_assets::creatures();
-        let behaviors = compiled_assets::behaviors();
-        let active_planet = planets
-            .get_by_name("start")
-            .expect("missing start planet")
-            .clone();
-        let mut world = GameWorld::new(
-            planets.clone(),
-            biomes.clone(),
-            vegetation.clone(),
-            pois.clone(),
-            creatures.clone(),
-            behaviors.clone(),
-        );
-        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-        let mut session = InGameSession::new(
-            world,
-            active_planet.clone(),
-            GameMode::Survival,
-            items.clone(),
-            materials.clone(),
-            machines.clone(),
-            recipes.clone(),
-            achievements.clone(),
-        );
+        let mut session = new_test_session(GameMode::Survival);
         let processor_material = materials
             .id_of("processor_block")
             .expect("processor material");
@@ -1387,22 +1464,7 @@ mod tests {
                 && machine.temperature == 950
         }));
 
-        let mut restored_world =
-            GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
-        restored_world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-        snapshot
-            .restore_world(&mut restored_world)
-            .expect("restore world");
-        let mut restored = InGameSession::new(
-            restored_world,
-            active_planet,
-            GameMode::Survival,
-            items,
-            materials,
-            machines,
-            recipes,
-            achievements,
-        );
+        let mut restored = restore_test_session(&snapshot, GameMode::Survival);
         restored.restore_machine_records(&snapshot.machines);
         restored.restore_script_records(&snapshot.scripts);
 

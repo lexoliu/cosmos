@@ -206,6 +206,8 @@ pub struct PersistenceWorkerStats {
     pub wal_events_persisted: usize,
     /// Total number of script records persisted.
     pub scripts_persisted: usize,
+    /// Total number of creature records persisted to `CREATURE_TABLE`.
+    pub creatures_persisted: usize,
 }
 
 /// Executes an asynchronous persistence worker loop that commits [`PersistenceBatch`] payloads
@@ -226,6 +228,7 @@ pub async fn run_persistence_worker(
         let batch_chunks = batch.dirty_chunks.len();
         let batch_events = batch.wal_events.len();
         let batch_scripts = batch.scripts.len();
+        let batch_creatures = batch.creatures.len();
 
         tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
             let mut dirty_records = Vec::with_capacity(batch.dirty_chunks.len());
@@ -256,6 +259,12 @@ pub async fn run_persistence_worker(
                     .map_err(|err| EngineError::Storage(format!("write script record: {err}")))?;
             }
 
+            if !batch.creatures.is_empty() {
+                db_handle
+                    .replace_creatures(&batch.creatures)
+                    .map_err(|err| EngineError::Storage(format!("write creature table: {err}")))?;
+            }
+
             Ok(())
         })
         .await
@@ -265,6 +274,7 @@ pub async fn run_persistence_worker(
         stats.chunks_persisted += batch_chunks;
         stats.wal_events_persisted += batch_events;
         stats.scripts_persisted += batch_scripts;
+        stats.creatures_persisted += batch_creatures;
     }
 
     Ok(stats)

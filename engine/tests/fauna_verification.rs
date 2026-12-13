@@ -1297,3 +1297,62 @@ fn four_tier_128_chunk_lod_and_deterministic_creature_table_freeze_restore() {
         "freeze -> restore -> freeze digest must be bit-identical"
     );
 }
+
+#[tokio::test]
+async fn engine_world_steps_fauna_emits_body_snapshots_and_persists_creature_table() {
+    let mut cfg = cosmos_engine::EngineConfig::default();
+    cfg.streaming.prewarm_spawn_area = false;
+    let mut world = cosmos_engine::EngineWorld::new(cfg).expect("init EngineWorld");
+
+    let wolf = world
+        .creatures()
+        .get_by_name("wolf")
+        .expect("wolf in registry")
+        .clone();
+    let mats = world.materials().clone();
+    let id = world
+        .fauna_mut()
+        .spawn_creature(wolf, WorldPos { x: 4, y: 1, z: 4 }, 0, &mats)
+        .expect("spawn wolf in EngineWorld");
+
+    let out = world.step_tick(vec![
+        cosmos_engine::EngineCommand::RegisterPlayer {
+            player_id: cosmos_net::PlayerId(1),
+            name: "p1".to_owned(),
+            position: WorldPos { x: 4, y: 1, z: 12 },
+        },
+        cosmos_engine::EngineCommand::FlushPersistence,
+    ]);
+
+    // Multi-voxel creature body is exposed in RenderSnapshot.bodies for dynamic body rendering.
+    assert!(
+        out.render_snapshot
+            .bodies
+            .iter()
+            .any(|b| b.body_id == ((1_u64 << 48) | id) && b.mass_kg > 0.0 && b.chunk_count >= 1),
+        "active creature VoxelBody must appear in RenderSnapshot.bodies"
+    );
+
+    // PersistenceBatch carries CreatureRecord and run_persistence_worker commits it to CREATURE_TABLE.
+    let batch = out
+        .persistence_batch
+        .expect("persistence batch flushed with fauna record");
+    assert_eq!(batch.creatures.len(), 1);
+    assert_eq!(batch.creatures[0].id, id);
+
+    let dir = tempdir().expect("tempdir");
+    let db = StorageDatabase::open(dir.path().join("engine_fauna.redb")).expect("open db");
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(batch).await.expect("send persistence batch");
+    drop(tx);
+    let stats = cosmos_engine::run_persistence_worker(rx, db)
+        .await
+        .expect("run persistence worker");
+    assert_eq!(stats.creatures_persisted, 1);
+
+    let reopened = StorageDatabase::open(dir.path().join("engine_fauna.redb")).expect("reopen db");
+    let persisted = reopened.load_creatures().expect("load CREATURE_TABLE");
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].id, id);
+    assert_eq!(persisted[0].species_name, "wolf");
+}

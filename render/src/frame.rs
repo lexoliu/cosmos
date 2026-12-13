@@ -1,11 +1,19 @@
+//! Swapchain frame acquisition and clear pass helpers.
+
 use crate::GpuContext;
 
 impl GpuContext {
+    /// Acquire the next swapchain surface texture, reconfiguring on outdated or
+    /// lost surfaces and returning `None` if this frame should be skipped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the surface reports `wgpu::SurfaceError::OutOfMemory`.
     #[must_use]
     pub fn acquire_surface_frame(&mut self) -> Option<wgpu::SurfaceTexture> {
         match self.surface.get_current_texture() {
             Ok(frame) => Some(frame),
-            Err(wgpu::SurfaceError::Timeout) => None,
+            Err(wgpu::SurfaceError::Timeout | wgpu::SurfaceError::Other) => None,
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
                 self.surface.configure(&self.device, &self.surface_config);
                 None
@@ -13,10 +21,10 @@ impl GpuContext {
             Err(wgpu::SurfaceError::OutOfMemory) => {
                 panic!("surface texture acquisition failed due to out-of-memory")
             }
-            Err(wgpu::SurfaceError::Other) => None,
         }
     }
 
+    /// Acquire a surface texture, clear it to `color`, and present it.
     pub fn render_clear(&mut self, color: wgpu::Color) {
         let Some(frame) = self.acquire_surface_frame() else {
             return;

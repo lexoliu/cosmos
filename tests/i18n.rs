@@ -101,6 +101,10 @@ fn content_toml_keys_and_server_messages_translate_across_all_locales() {
     assert_eq!(zh.get("planet.start"), "泰拉");
     assert_eq!(ja.get("creature.wolf"), "オオカミ");
     assert_eq!(ko.get("achievement.lumberjack.name"), "벌목꾼");
+    assert_eq!(en.get("machine.printer_3d"), "3D Printer");
+    assert_eq!(zh.get("recipe.print_robot_chassis"), "打印机器人底盘");
+    assert_eq!(ja.get("crop.luminous_fungus"), "発光菌");
+    assert_eq!(ko.get("machine.stone_mill"), "돌맷돌");
 
     let params = vec![
         ("player".to_owned(), "Astra".to_owned()),
@@ -137,6 +141,7 @@ fn fallback_chain_and_persisted_language_switching_work() {
 fn local_timestamp_never_emits_utc_suffix() {
     let local = format_local_timestamp(1_700_000_000);
     assert!(!local.contains("UTC"));
+    assert_eq!(cosmos::save::format_last_played(1_700_000_000), local);
     assert_eq!(
         format_timestamp_with_offset(1_700_000_000, -5 * 3600),
         "2023-11-14 17:13"

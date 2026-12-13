@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
 
+use crate::drs::{DrsFrameControl, TimingSource, halton_jitter, sharpen_for_scale};
+
 /// Validated internal render resolution multiplier in `[0.5, 2.0]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderScale(f32);
@@ -95,21 +97,25 @@ pub struct QualityTier {
     /// A-trous iterations over the half-resolution GI buffer. Each doubles
     /// the filter's reach for the same 25 taps.
     pub denoise_passes: u32,
+    /// Specular reflection bounce chain depth (spec 05: 1 on Standard, 2 on High).
+    pub reflection_bounces: u32,
 }
 
 impl QualityTier {
-    /// Spec 05: soft 4 tap shadows, spatial 3 pass denoise.
+    /// Spec 05: soft 4 tap shadows, spatial 3 pass denoise, single-bounce reflections.
     pub const STANDARD: Self = Self {
         shadow_taps: 4,
         denoise_passes: 3,
+        reflection_bounces: 1,
     };
 
-    /// Spec 05: soft 16 tap shadows, spatial 5 pass denoise. The default --
-    /// the spec names High as the default and leaves DRS to give resolution
-    /// back if the frame budget slips.
+    /// Spec 05: soft 16 tap shadows, spatial 5 pass denoise, 2-bounce specular
+    /// reflections. The default -- the spec names High as the default and
+    /// leaves DRS to give resolution back if the frame budget slips.
     pub const HIGH: Self = Self {
         shadow_taps: 16,
         denoise_passes: 5,
+        reflection_bounces: 2,
     };
 }
 
@@ -134,6 +140,8 @@ pub struct DynamicResolutionController {
     ceiling: RenderScale,
     current: RenderScale,
     ema_frame_ms: f32,
+    sampling_budget_scale: f32,
+    last_timing_source: TimingSource,
 }
 
 impl DynamicResolutionController {
@@ -164,6 +172,8 @@ impl DynamicResolutionController {
             ceiling,
             current: ceiling,
             ema_frame_ms: target_frame_ms,
+            sampling_budget_scale: 1.0,
+            last_timing_source: TimingSource::CpuFallback,
         }
     }
 
@@ -177,6 +187,18 @@ impl DynamicResolutionController {
     #[must_use]
     pub const fn smoothed_frame_ms(self) -> f32 {
         self.ema_frame_ms
+    }
+
+    /// Current sampling budget multiplier (`0.5..=1.0`).
+    #[must_use]
+    pub const fn sampling_budget_scale(self) -> f32 {
+        self.sampling_budget_scale
+    }
+
+    /// Timing source that drove the most recent DRS update.
+    #[must_use]
+    pub const fn last_timing_source(self) -> TimingSource {
+        self.last_timing_source
     }
 
     /// Re-aim at a new budget and ceiling, keeping the current resolution if it
@@ -216,6 +238,45 @@ impl DynamicResolutionController {
             self.current.get()
         };
         self.current = RenderScale::clamp(next.min(self.ceiling.get()));
+
+        // Spec 05: if hardware remains over budget even at the minimum internal
+        // resolution (0.5), smoothly reduce sampling counts before ever
+        // considering feature removal.
+        if self.current.get() <= RenderScale::MIN + f32::EPSILON
+            && error > Self::SLOWER_THAN_TARGET_MS
+        {
+            self.sampling_budget_scale = (self.sampling_budget_scale - 0.05).max(0.5);
+        } else if error < -Self::FASTER_THAN_TARGET_MS {
+            self.sampling_budget_scale = (self.sampling_budget_scale + 0.05).min(1.0);
+        }
+    }
+
+    /// Drive DRS from real GPU timestamp timing when available, falling back to
+    /// CPU frame duration only when the adapter lacks `TIMESTAMP_QUERY`.
+    /// Returns the unified frame control bundle (scale, Halton jitter, sharpen
+    /// strength, history reset, sampling budget, and timing source).
+    pub fn update_from_gpu_or_cpu_ms(
+        &mut self,
+        gpu_frame_ms: Option<f32>,
+        cpu_frame_ms: f32,
+        frame_index: u32,
+    ) -> DrsFrameControl {
+        let prev_scale = self.current.get();
+        let (timing_source, measured_ms) = match gpu_frame_ms {
+            Some(ms) if ms.is_finite() && ms >= 0.0 => (TimingSource::GpuTimestamp, ms),
+            _ => (TimingSource::CpuFallback, cpu_frame_ms),
+        };
+        self.last_timing_source = timing_source;
+        self.update_from_frame_time(measured_ms);
+        let reset_history = (self.current.get() - prev_scale).abs() > 0.25;
+        DrsFrameControl {
+            render_scale: self.current,
+            jitter_offset: halton_jitter(frame_index, self.current),
+            sharpen_strength: sharpen_for_scale(self.current),
+            reset_history,
+            sampling_budget_scale: self.sampling_budget_scale,
+            timing_source,
+        }
     }
 }
 
@@ -230,8 +291,10 @@ mod tests {
     fn the_tiers_match_the_sampling_counts_spec_05_lists() {
         assert_eq!(QualityTier::STANDARD.shadow_taps, 4);
         assert_eq!(QualityTier::STANDARD.denoise_passes, 3);
+        assert_eq!(QualityTier::STANDARD.reflection_bounces, 1);
         assert_eq!(QualityTier::HIGH.shadow_taps, 16);
         assert_eq!(QualityTier::HIGH.denoise_passes, 5);
+        assert_eq!(QualityTier::HIGH.reflection_bounces, 2);
         assert_eq!(
             QualityTier::default(),
             QualityTier::HIGH,
@@ -247,6 +310,10 @@ mod tests {
         for tier in [QualityTier::STANDARD, QualityTier::HIGH] {
             assert!(tier.shadow_taps >= 1, "{tier:?} disables shadow tracing");
             assert!(tier.denoise_passes >= 1, "{tier:?} disables denoising");
+            assert!(
+                tier.reflection_bounces >= 1,
+                "{tier:?} disables specular reflections"
+            );
         }
     }
 

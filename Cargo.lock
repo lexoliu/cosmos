@@ -1082,6 +1082,7 @@ dependencies = [
  "cosmos-audio",
  "cosmos-compiled-assets",
  "cosmos-core",
+ "cosmos-engine",
  "cosmos-industry",
  "cosmos-net",
  "cosmos-physics",
@@ -1183,12 +1184,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "cosmos-engine"
+version = "0.1.0"
+dependencies = [
+ "bitcode",
+ "blake3",
+ "cosmos-compiled-assets",
+ "cosmos-core",
+ "cosmos-industry",
+ "cosmos-net",
+ "cosmos-physics",
+ "cosmos-planet",
+ "cosmos-script",
+ "cosmos-simulate",
+ "cosmos-storage",
+ "cosmos-voxel",
+ "flume",
+ "glam",
+ "lz4_flex 0.13.0",
+ "quinn",
+ "rustc-hash 2.1.1",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "wat",
+]
+
+[[package]]
 name = "cosmos-industry"
 version = "0.1.0"
 dependencies = [
  "cosmos-core",
+ "cosmos-physics",
  "cosmos-simulate",
  "cosmos-voxel",
+ "glam",
+ "petgraph 0.8.3",
  "proptest",
  "rayon",
  "rustc-hash 2.1.1",
@@ -1204,22 +1237,23 @@ version = "0.1.0"
 dependencies = [
  "bitcode",
  "cosmos-core",
- "cosmos-physics",
  "cosmos-simulate",
  "cosmos-voxel",
  "ed25519-dalek",
  "flume",
+ "glam",
  "lz4_flex 0.13.0",
  "petgraph 0.8.3",
  "proptest",
  "quinn",
- "rayon",
+ "rand_core 0.6.4",
  "rcgen",
  "rustc-hash 2.1.1",
  "serde",
  "smallvec",
  "thiserror 2.0.18",
  "tokio",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -1230,21 +1264,23 @@ dependencies = [
  "cosmos-voxel",
  "glam",
  "petgraph 0.8.3",
+ "proptest",
  "rayon",
  "rustc-hash 2.1.1",
  "serde",
  "thiserror 2.0.18",
- "tokio",
 ]
 
 [[package]]
 name = "cosmos-planet"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "cosmos-core",
  "cosmos-simulate",
  "cosmos-voxel",
  "fastnoise-lite",
+ "proptest",
  "rayon",
  "rustc-hash 2.1.1",
  "serde",
@@ -1278,13 +1314,11 @@ dependencies = [
  "blake3",
  "cosmos-core",
  "cosmos-physics",
- "cosmos-voxel",
+ "dirs",
+ "flume",
  "proptest",
- "rayon",
  "rustc-hash 2.1.1",
- "rustpython-ast",
  "rustpython-compiler",
- "rustpython-parser",
  "rustpython-vm",
  "serde",
  "thiserror 2.0.18",
@@ -1301,9 +1335,9 @@ dependencies = [
  "anyhow",
  "bitcode",
  "clap",
- "cosmos-audio",
  "cosmos-compiled-assets",
  "cosmos-core",
+ "cosmos-engine",
  "cosmos-industry",
  "cosmos-net",
  "cosmos-physics",
@@ -1346,11 +1380,12 @@ dependencies = [
 name = "cosmos-storage"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "bitcode",
+ "blake3",
  "cosmos-core",
  "cosmos-voxel",
  "redb",
+ "rustc-hash 2.1.1",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

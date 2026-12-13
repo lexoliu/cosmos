@@ -66,11 +66,17 @@ pub enum InferenceBackend {
 
 /// Detected hardware capabilities and selected rendering backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors independent hardware capability flags detected on the active wgpu adapter"
+)]
 pub struct PlatformCapabilities {
     /// Whether `MAPPABLE_PRIMARY_BUFFERS` is enabled on the device.
     pub mappable_primary_buffers: bool,
     /// Whether `SHADER_F16` is enabled on the device.
     pub shader_f16: bool,
+    /// Whether `TIMESTAMP_QUERY` is enabled on the device.
+    pub timestamp_query: bool,
     /// Whether the active adapter runs on Apple Metal.
     pub apple_family: bool,
     /// Selected S64 arena upload path.
@@ -95,10 +101,12 @@ impl PlatformCapabilities {
         let apple_family = matches!(info.backend, wgpu::Backend::Metal);
         let mappable_primary_buffers = features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
         let shader_f16 = features.contains(wgpu::Features::SHADER_F16);
+        let timestamp_query = features.contains(wgpu::Features::TIMESTAMP_QUERY);
 
         Self {
             mappable_primary_buffers,
             shader_f16,
+            timestamp_query,
             apple_family,
             upload_path: if mappable_primary_buffers {
                 BufferUploadPath::SharedMappablePrimary
@@ -152,6 +160,7 @@ mod tests {
         let caps = PlatformCapabilities {
             mappable_primary_buffers: true,
             shader_f16: true,
+            timestamp_query: true,
             apple_family: true,
             upload_path: BufferUploadPath::SharedMappablePrimary,
             ray_tracing: RayTracingBackend::MetalIntersector,

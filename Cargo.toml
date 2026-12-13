@@ -20,6 +20,7 @@ members = [
     "storage",
     "planet",
     "industry",
+    "engine",
     "test-harness",
     "server",
 ]
@@ -99,6 +100,7 @@ cosmos-net = { path = "net" }
 cosmos-script = { path = "script" }
 cosmos-planet = { path = "planet" }
 cosmos-industry = { path = "industry" }
+cosmos-engine = { path = "engine" }
 cosmos-storage = { path = "storage" }
 cosmos-server = { path = "server" }
 cosmos-asset-macros = { path = "asset-macros" }
@@ -138,7 +140,7 @@ chrono.workspace = true
 zstd.workspace = true
 rfd = "0.15"
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [dev-dependencies]
 cosmos-test-harness = { path = "test-harness" }

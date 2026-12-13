@@ -110,10 +110,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
     let pos_depth = textureLoad(pos_depth_in, coord, 0);
-    let uv = vec2<f32>(
-        (f32(gid.x) + 0.5) / f32(params.width),
-        (f32(gid.y) + 0.5) / f32(params.height),
-    );
+    let uv = jittered_screen_uv(gid.xy);
     let view = view_ray(uv);
 
     if (pos_depth.w <= 0.0) {

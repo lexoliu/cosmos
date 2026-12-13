@@ -1,2 +1,2 @@
-def tick() -> int:
-    return 0
+def tick():
+    pass

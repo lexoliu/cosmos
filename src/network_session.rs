@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
@@ -99,7 +99,13 @@ impl RemoteSessionController {
             RemoteSessionLaunch::Join(_) => None,
         };
         let server_addr = match (&launch, &hosted_server) {
-            (RemoteSessionLaunch::Host(_), Some(server)) => server.addr,
+            (RemoteSessionLaunch::Host(_), Some(server)) => {
+                if server.addr.ip().is_unspecified() {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.addr.port())
+                } else {
+                    server.addr
+                }
+            }
             (RemoteSessionLaunch::Host(_), None) => panic!("host launch requires hosted server"),
             (RemoteSessionLaunch::Join(config), None) => config.server_addr,
             (RemoteSessionLaunch::Join(_), Some(_)) => {

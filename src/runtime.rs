@@ -2,9 +2,7 @@ use egui::TextureHandle;
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
-use image::ImageEncoder;
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseScrollDelta, WindowEvent};
@@ -29,6 +27,10 @@ use crate::streaming::ChunkStreamer;
 use crate::ui::fade::{TOAST_VISIBLE_DURATION, toast_alpha};
 use crate::ui::fonts::configure_egui_fonts;
 use crate::ui::{HudOverlayState, PauseMenuAction, VisibleToast, draw_screen_ui};
+use cosmos_engine::{
+    EngineCommand, EngineConfig, EngineConsumers, EngineRuntime, ServerMode, SimulationStages,
+    TickPacing,
+};
 use cosmos_render::{DynamicResolutionController, GpuContext, RenderScale, build_material_palette};
 
 struct ActiveToast {
@@ -76,6 +78,8 @@ pub struct ClientRuntime {
     gpu: Option<GpuContext>,
     egui: Option<EguiRuntime>,
     render_bridge: RenderBridge,
+    engine_mode: Option<ServerMode>,
+    engine_consumers: Option<EngineConsumers>,
     remote_session: Option<RemoteSessionController>,
     camera: Option<CameraState>,
     save_thumbnail: Option<SaveThumbnailTexture>,
@@ -239,6 +243,8 @@ impl ClientRuntime {
             gpu: None,
             egui: None,
             render_bridge: RenderBridge::new(),
+            engine_mode: None,
+            engine_consumers: None,
             remote_session: None,
             camera: None,
             save_thumbnail: None,
@@ -756,7 +762,86 @@ impl ClientRuntime {
         window.request_redraw();
     }
 
+    fn shutdown_local_engine(&mut self) {
+        if let Some(mode) = self.engine_mode.take() {
+            let _ = mode.shutdown();
+        }
+        self.engine_consumers = None;
+    }
+
+    fn ensure_local_engine_running(&mut self) {
+        let AppScreen::InGame(session) = &self.app.screen else {
+            self.shutdown_local_engine();
+            return;
+        };
+        if session.is_remote() {
+            self.shutdown_local_engine();
+            return;
+        }
+        if self.engine_mode.is_none() {
+            let mut config = EngineConfig::headless_manual(session.active_planet().seed);
+            config.planet_name = session.active_planet().name.clone();
+            config.pacing = TickPacing::FixedRate {
+                interval: WORLD_TICK_INTERVAL,
+            };
+            config.simulation.stages = SimulationStages::ALL;
+            match EngineRuntime::spawn(config) {
+                Ok((handle, consumers)) => {
+                    let _ = handle.try_send(EngineCommand::RegisterPlayer {
+                        player_id: cosmos_net::PlayerId(1),
+                        name: self.app.local_identity.code().to_string(),
+                        position: session.player_position(),
+                    });
+                    self.engine_mode = Some(ServerMode::singleplayer(handle));
+                    self.engine_consumers = Some(consumers);
+                }
+                Err(error) => {
+                    tracing::error!(%error, "failed to spawn local cosmos-engine runtime");
+                }
+            }
+        }
+    }
+
+    fn poll_local_engine_host_upgrade(&mut self) {
+        let Some(bind_addr) = self.app.take_pending_host_bind() else {
+            return;
+        };
+        self.ensure_local_engine_running();
+        let Some(mode) = self.engine_mode.take() else {
+            return;
+        };
+        match mode.open_to_network(bind_addr, self.runtime.handle()) {
+            Ok(hosted_mode) => {
+                if let Some(bound) = hosted_mode.host_bind_addr() {
+                    tracing::info!(
+                        bind_addr = %bound,
+                        "upgraded live singleplayer session to ServerMode::Host in place"
+                    );
+                }
+                self.engine_mode = Some(hosted_mode);
+            }
+            Err(transition_err) => {
+                let (preserved, error) = transition_err.into_parts();
+                tracing::error!(%error, %bind_addr, "in-place Host listener bind failed");
+                self.engine_mode = Some(preserved);
+                if let AppScreen::InGame(session) = &mut self.app.screen {
+                    session.set_host_mode(false);
+                }
+            }
+        }
+    }
+
+    fn drain_local_engine_snapshots(&mut self) {
+        let Some(consumers) = self.engine_consumers.as_ref() else {
+            return;
+        };
+        while let Ok(snapshot) = consumers.render_rx.try_recv() {
+            let _ = self.render_bridge.apply_render_snapshot(&snapshot);
+        }
+    }
+
     fn reset_scene_upload(&mut self) {
+        self.shutdown_local_engine();
         self.render_bridge = RenderBridge::new();
         self.camera = None;
         self.save_thumbnail = None;
@@ -1008,14 +1093,13 @@ impl ClientRuntime {
         presenter.set_camera_angles(camera.yaw_radians, camera.pitch_radians);
         presenter.set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
         presenter.upload_scene_words(&gpu.device, &gpu.queue, self.render_bridge.payload_words());
-        let preset = if self.render_bridge.uploaded_chunk_count() > 0
-            && self.render_bridge.uploaded_word_count() > 0
-        {
-            1
-        } else {
-            0
-        };
-        let frame = presenter.render_to_rgb(&gpu.device, &gpu.queue, preset);
+        let (width, height) = self.window.as_ref().map_or((640, 360), |window| {
+            let size = window.inner_size();
+            (size.width.max(1), size.height.max(1))
+        });
+        let config = cosmos_render::reference::ReferenceConfig::default()
+            .with_resolution(width.min(1280), height.min(720));
+        let linear_hdr = gpu.capture_reference_screenshot(&config);
         let dir = dirs::data_dir()
             .ok_or_else(|| "data directory unavailable".to_owned())?
             .join("cosmos")
@@ -1025,15 +1109,8 @@ impl ClientRuntime {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let path = dir.join(format!("cosmos_ref_{ts}.png"));
-        let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
-        let encoder = PngEncoder::new(file);
-        encoder
-            .write_image(
-                &frame.rgb,
-                frame.width,
-                frame.height,
-                image::ExtendedColorType::Rgb8,
-            )
+        linear_hdr
+            .write_agx_png(&path, config.exposure)
             .map_err(|e| e.to_string())?;
         Ok(path)
     }
@@ -1475,6 +1552,9 @@ impl ClientRuntime {
         self.poll_gamepad(event_loop);
 
         self.poll_remote_session();
+        self.ensure_local_engine_running();
+        self.poll_local_engine_host_upgrade();
+        self.drain_local_engine_snapshots();
 
         if matches!(
             self.app.screen,

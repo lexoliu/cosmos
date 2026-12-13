@@ -4,13 +4,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use cosmos_net::ChunkDataPacket;
 use cosmos_storage::{
-    ChatRecord, ChunkRecord, CreatureRecord, DirtyChunk, MachineRecord, ScriptRecord,
-    StorageDatabase,
+    ChatRecord, ChunkRecord, CreatureRecord, DirtyChunk, MachineRecord, PlayerPubkey, ScriptRecord,
+    StorageDatabase, decode_chunk_bundle, encode_chunk_bundle,
 };
 use serde::{Deserialize, Serialize};
-use time::{OffsetDateTime, format_description::FormatItem, macros::format_description};
 use zip::ZipArchive;
 use zip::ZipWriter;
 use zip::write::FileOptions;
@@ -18,7 +16,7 @@ use zip::write::FileOptions;
 use crate::game_mode::GameMode;
 use crate::ingame::InGameSession;
 use crate::interaction::Blueprint;
-pub const LOCAL_PLAYER_ID: u64 = 1;
+pub const LOCAL_PLAYER_PUBKEY: PlayerPubkey = *b"COSMOS_LOCAL_SINGLEPLAYER_KEY_V1";
 pub const CHAT_HISTORY_LIMIT: usize = 100_000;
 pub const DEFAULT_SAVE_NAME: &str = "singleplayer";
 const WORLD_DATABASE_FILE_NAME: &str = "world.redb";
@@ -306,15 +304,7 @@ pub fn next_default_save_name(existing: &[SaveSlotSummary]) -> String {
 
 #[must_use]
 pub fn format_last_played(timestamp: u64) -> String {
-    let format: &[FormatItem<'static>] =
-        format_description!("[year]-[month]-[day] [hour]:[minute] UTC");
-    let datetime = OffsetDateTime::from_unix_timestamp(
-        i64::try_from(timestamp).expect("last played timestamp overflowed i64"),
-    )
-    .expect("invalid last played timestamp");
-    datetime
-        .format(format)
-        .expect("format last played timestamp")
+    crate::i18n::format_local_timestamp(timestamp)
 }
 
 #[must_use]
@@ -411,18 +401,12 @@ pub fn save_singleplayer_session(
         .world()
         .voxels()
         .iter_chunks()
-        .map(|(_, chunk)| {
-            let packet = ChunkDataPacket::encode_chunk(chunk).expect("encode loaded chunk");
-            DirtyChunk {
-                record: ChunkRecord {
-                    coord: packet.coord,
-                    compressed_chunk: packet.compressed_bytes,
-                },
-            }
+        .map(|(_, chunk)| DirtyChunk {
+            record: encode_chunk_bundle(chunk, None).expect("encode loaded chunk"),
         })
         .collect::<Vec<_>>();
     storage.write_chunk_batch(&chunks)?;
-    storage.write_player(LOCAL_PLAYER_ID, &session.snapshot_player_record())?;
+    storage.write_player(LOCAL_PLAYER_PUBKEY, &session.snapshot_player_record())?;
     storage.replace_placed_voxels(&session.snapshot_placed_voxels())?;
     storage.replace_creatures(&session.snapshot_creature_records())?;
     storage.replace_machines(&session.snapshot_machine_records())?;
@@ -457,7 +441,7 @@ pub fn load_singleplayer_snapshot(save_dir: &Path) -> anyhow::Result<Option<Resu
     let database_path = world_database_path(save_dir);
     let storage = StorageDatabase::open(&database_path)
         .with_context(|| format!("open save database {}", database_path.display()))?;
-    let Some(player) = storage.load_player(LOCAL_PLAYER_ID)? else {
+    let Some(player) = storage.load_player(LOCAL_PLAYER_PUBKEY)? else {
         return Ok(None);
     };
     Ok(Some(ResumeSnapshot {
@@ -478,13 +462,8 @@ pub fn load_singleplayer_snapshot(save_dir: &Path) -> anyhow::Result<Option<Resu
 impl ResumeSnapshot {
     pub fn restore_world(&self, world: &mut cosmos_planet::GameWorld) -> anyhow::Result<()> {
         for record in &self.chunks {
-            let chunk = ChunkDataPacket {
-                coord: record.coord,
-                compressed_bytes: record.compressed_chunk.clone(),
-            }
-            .decode_chunk()
-            .context("decode saved chunk")?;
-            world.insert_generated_chunk(chunk);
+            let bundle = decode_chunk_bundle(record).context("decode saved chunk")?;
+            world.insert_generated_chunk(bundle.chunk);
         }
         Ok(())
     }
@@ -640,8 +619,9 @@ fn snapshot_chat_records(session: &InGameSession) -> Vec<ChatRecord> {
         .iter()
         .enumerate()
         .map(|(index, entry)| ChatRecord {
-            timestamp_millis: u64::try_from(index).expect("chat history length overflowed u64"),
-            sender: entry.sender.clone(),
+            unix_ms: u64::try_from(index).expect("chat history length overflowed u64"),
+            sender_pubkey: LOCAL_PLAYER_PUBKEY,
+            sender_name: entry.sender.clone(),
             content: entry.content.clone(),
         })
         .collect()
@@ -776,8 +756,8 @@ mod tests {
         assert_eq!(snapshot.player.position, session.player_position());
         assert_eq!(snapshot.player.inventory, *session.inventory());
         assert_eq!(
-            snapshot.player.body.head.health,
-            session.player_body_parts().head.health
+            snapshot.player.body.head.health.to_bits(),
+            f32::from(session.player_body_parts().head.health).to_bits()
         );
         assert_eq!(snapshot.player.achievements.unlocked.len(), 0);
         assert!(!snapshot.chunks.is_empty());
@@ -978,8 +958,7 @@ mod tests {
             processor_pos,
             cosmos_core::voxel::Voxel::solid(processor_material),
         );
-        let source =
-            "def tick():\n    builder.place(1, 0, 0, 4)\n    display.print('save-restore-ok')\n";
+        let source = "def tick():\n    actuator.builder_place(1, 0, 0, 4)\n    display.print('save-restore-ok')\n";
         session.restore_script_records(&[cosmos_storage::ScriptRecord {
             id: 1,
             pos: processor_pos,
@@ -990,7 +969,6 @@ mod tests {
                     source_text: source.into(),
                 },
             ),
-            compiled_cache: None,
             disk_pages: Vec::new(),
             running: true,
         }]);
@@ -1014,7 +992,6 @@ mod tests {
                         source_text: source.into(),
                     },
                 ),
-                compiled_cache: None,
                 disk_pages: Vec::new(),
                 running: true,
             }
@@ -1119,7 +1096,6 @@ mod tests {
                     source_text: source.into(),
                 },
             ),
-            compiled_cache: None,
             disk_pages: Vec::new(),
             running: true,
         }]);
@@ -1216,11 +1192,11 @@ mod tests {
             cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let editor_buffer = r#"(module
-            (import "cosmos:processor/builder" "place" (func $builder_place (param i32 i32 i32 i32)))
-            (import "cosmos:processor/display" "print" (func $display_print (param i32 i32)))
+            (import "cosmos:processor/actuator@0.1.0" "builder-place" (func $builder_place (param i32 i32 i32 i32)))
+            (import "cosmos:processor/display@0.1.0" "print" (func $display_print (param i32 i32)))
             (memory (export "memory") 1)
             (data (i32.const 0) "wasm-save-restore-ok")
-            (func (export "cosmos:processor/guest#tick")
+            (func (export "tick")
                 i32.const 1
                 i32.const 0
                 i32.const 0
@@ -1240,7 +1216,6 @@ mod tests {
             program: cosmos_core::script::ScriptProgram::Wasm(cosmos_core::script::WasmComponent {
                 component_bytes: component_bytes.clone(),
             }),
-            compiled_cache: None,
             disk_pages: Vec::new(),
             running: true,
         }]);
@@ -1268,7 +1243,6 @@ mod tests {
                 component_bytes: component_bytes.clone(),
             })
         );
-        assert!(snapshot.scripts[0].compiled_cache.is_some());
         assert!(snapshot.scripts[0].running);
 
         let mut restored_world =
@@ -1385,7 +1359,7 @@ mod tests {
             powered: true,
             temperature: 950,
         }]);
-        let source = "def tick():\n    display.print(machine.recipe(1, 0, 0))\n";
+        let source = "def tick():\n    display.print(machine_io.status(1, 0, 0))\n";
         session.restore_script_records(&[cosmos_storage::ScriptRecord {
             id: 3,
             pos: processor_pos,
@@ -1396,7 +1370,6 @@ mod tests {
                     source_text: source.into(),
                 },
             ),
-            compiled_cache: None,
             disk_pages: Vec::new(),
             running: true,
         }]);
@@ -1439,7 +1412,7 @@ mod tests {
             matches!(
                 packet,
                 cosmos_net::ServerPacket::ScriptOutput { pos, text }
-                    if *pos == processor_pos && text == "iron_ingot"
+                    if *pos == processor_pos && text == "working"
             )
         }));
     }

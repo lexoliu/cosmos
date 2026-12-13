@@ -13,6 +13,7 @@ use cosmos_core::item::ItemRegistry;
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::poi::PoiRegistry;
 use cosmos_core::recipe::RecipeRegistry;
+use cosmos_engine::ServerModeKind;
 use cosmos_industry::MachineRegistry;
 use cosmos_planet::{
     GameWorld, PlanetDef, PlanetRegistry, SpawnArea, VegetationRegistry, generate_chunks_parallel,
@@ -208,6 +209,7 @@ pub struct CosmosApp {
     reference_screenshot_requested: bool,
     remote_session_active: bool,
     pending_remote_launch: Option<RemoteSessionLaunch>,
+    pending_host_bind: Option<SocketAddr>,
     in_game_remote_loading_phase: Option<LoadingPhase>,
 }
 
@@ -260,6 +262,7 @@ impl CosmosApp {
             reference_screenshot_requested: false,
             remote_session_active: false,
             pending_remote_launch: None,
+            pending_host_bind: None,
             in_game_remote_loading_phase: None,
         };
         if let AppScreen::StartMenu(menu) = &mut app.screen {
@@ -544,6 +547,7 @@ impl CosmosApp {
         self.paused_session = None;
         self.remote_session_active = false;
         self.pending_remote_launch = None;
+        self.pending_host_bind = None;
         self.in_game_remote_loading_phase = None;
     }
 
@@ -567,6 +571,7 @@ impl CosmosApp {
         self.screen = AppScreen::Exiting;
         self.remote_session_active = false;
         self.pending_remote_launch = None;
+        self.pending_host_bind = None;
         self.in_game_remote_loading_phase = None;
     }
 
@@ -868,41 +873,34 @@ impl CosmosApp {
 
     #[must_use]
     pub fn can_host_current_session(&self) -> bool {
-        matches!(self.screen, AppScreen::InGame(_)) && !self.remote_session_active
+        matches!(
+            &self.screen,
+            AppScreen::InGame(session) if session.server_mode() == ServerModeKind::Singleplayer
+        ) && !self.remote_session_active
     }
 
+    /// Transitions the active local session from [`ServerModeKind::Singleplayer`] to
+    /// [`ServerModeKind::Host`] in place, binding `0.0.0.0:DEFAULT_HOST_PORT` on the live
+    /// `cosmos-engine` runtime without flushing to disk, wiping memory, or degrading local movement.
     pub fn host_current_session(&mut self) {
         assert!(
             self.can_host_current_session(),
             "host current session requires a local in-game session"
         );
-        let elapsed = self.elapsed_session_time();
-        let player_position = match &self.screen {
-            AppScreen::InGame(session) => {
-                save::save_singleplayer_session(&self.save_dir, session, elapsed)
-                    .expect("save current singleplayer session before opening host");
-                session.player_position()
-            }
-            AppScreen::StartMenu(_)
-            | AppScreen::Loading(_)
-            | AppScreen::RemoteLoading(_)
-            | AppScreen::Settings(_)
-            | AppScreen::Exiting => panic!("host current session requires in-game screen"),
-        };
-        let launch = self.host_launch(
-            DisplayName::new(self.local_identity.short_code())
-                .expect("identity code must remain a valid host display name"),
-            DEFAULT_HOST_PORT,
-            save::world_database_path(&self.save_dir),
-            subscribe_region_from_center(player_position.to_chunk_and_local().0, 1),
-        );
         let AppScreen::InGame(session) = &mut self.screen else {
-            panic!("host current session requires in-game screen")
+            panic!("host current session requires in-game screen");
         };
-        session.configure_as_remote_client(self.local_identity.code());
-        self.pending_remote_launch = Some(launch);
-        self.in_game_remote_loading_phase = Some(LoadingPhase::OpenHost);
-        self.remote_session_active = true;
+        session.set_host_mode(true);
+        self.pending_host_bind = Some(SocketAddr::from(([0, 0, 0, 0], DEFAULT_HOST_PORT)));
+    }
+
+    #[must_use]
+    pub const fn pending_host_bind(&self) -> Option<SocketAddr> {
+        self.pending_host_bind
+    }
+
+    pub const fn take_pending_host_bind(&mut self) -> Option<SocketAddr> {
+        self.pending_host_bind.take()
     }
 
     pub fn complete_remote_loading(&mut self) {
@@ -935,7 +933,7 @@ impl CosmosApp {
         region: cosmos_net::SubscribeRegion,
     ) -> RemoteSessionLaunch {
         RemoteSessionLaunch::Host(HostSessionLaunch {
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            bind_addr: SocketAddr::from(([0, 0, 0, 0], port)),
             storage_path,
             player_name,
             session: next_session_id(),
@@ -962,7 +960,6 @@ mod tests {
     use crate::i18n::{Language, Localizer};
     use crate::identity::{FriendList, LocalIdentity};
     use crate::ingame::InGameSession;
-    use crate::loading::LoadingPhase;
     use crate::menu::{DEFAULT_HOST_PORT, StartMenuAction, StartMenuState};
     use crate::network_session::RemoteSessionLaunch;
     use crate::save;
@@ -1012,6 +1009,7 @@ mod tests {
             reference_screenshot_requested: false,
             remote_session_active: false,
             pending_remote_launch: None,
+            pending_host_bind: None,
             in_game_remote_loading_phase: None,
         }
     }
@@ -1044,28 +1042,41 @@ mod tests {
     }
 
     #[test]
-    fn host_current_session_uses_current_save_database() {
+    fn host_current_session_upgrades_in_place_without_disk_reload_or_loopback() {
         let tempdir = TempDir::new().expect("create tempdir");
         let save_dir = tempdir.path().join("slot");
         let mut app = test_app(save_dir.clone());
-        app.screen = AppScreen::InGame(test_session(&app));
+        let mut session = test_session(&app);
+        session.set_world_tick(420);
+        let expected_pos = session.player_position();
+        app.screen = AppScreen::InGame(session);
 
         app.host_current_session();
 
-        assert!(matches!(app.screen, AppScreen::InGame(_)));
-        let Some(RemoteSessionLaunch::Host(config)) = app.remote_loading_launch() else {
-            panic!("hosting current session must queue host launch");
+        let AppScreen::InGame(session) = &app.screen else {
+            panic!("hosting current session must remain in-game");
         };
-        assert_eq!(config.storage_path, save::world_database_path(&save_dir));
-        assert_eq!(
-            config.bind_addr,
-            std::net::SocketAddr::from(([127, 0, 0, 1], DEFAULT_HOST_PORT))
+        assert_eq!(session.server_mode(), cosmos_engine::ServerModeKind::Host);
+        assert!(
+            !session.is_remote(),
+            "in-place host must preserve local authoritative movement"
         );
-        assert!(save::world_database_path(&save_dir).exists());
-        assert_eq!(
-            app.in_game_remote_loading_phase(),
-            Some(LoadingPhase::OpenHost)
+        assert_eq!(session.world_tick(), 420);
+        assert_eq!(session.player_position(), expected_pos);
+        assert!(!app.can_host_current_session());
+        assert!(
+            !save::world_database_path(&save_dir).exists(),
+            "in-place host transition must not flush/reload via disk"
         );
+        assert_eq!(
+            app.pending_host_bind(),
+            Some(std::net::SocketAddr::from((
+                [0, 0, 0, 0],
+                DEFAULT_HOST_PORT
+            )))
+        );
+        assert!(app.remote_loading_launch().is_none());
+        assert_eq!(app.in_game_remote_loading_phase(), None);
     }
 
     #[test]
@@ -1088,6 +1099,10 @@ mod tests {
             panic!("menu host action must create host launch");
         };
         assert_eq!(config.storage_path, save::world_database_path(&save_dir));
+        assert_eq!(
+            config.bind_addr,
+            std::net::SocketAddr::from(([0, 0, 0, 0], DEFAULT_HOST_PORT))
+        );
     }
 
     #[test]

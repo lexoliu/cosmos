@@ -1,0 +1,107 @@
+# Cosmos Original Soundtrack - Space 02: "Aphelion"
+# Key: B minor9 / D Lydian | 58 BPM | 8 bars (33.1 s seamless loop)
+
+id = "space_02"
+title = "Aphelion"
+context = "space"
+variant = 1
+bpm = 58.0
+time_signature = [4, 4]
+key = "B minor9"
+bars = 8
+reverb_mix = 0.64
+reverb_decay = 0.92
+reverb_damping = 0.24
+delay_mix = 0.28
+delay_beats = 0.75
+delay_feedback = 0.50
+master_gain = 0.92
+
+[[tracks]]
+name = "Deep Space Pad"
+instrument = "analog_pad"
+channel = 0
+program = 89
+volume = 0.78
+pan = 0.0
+reverb_send = 0.85
+delay_send = 0.16
+expression = [[0.0, 0.74], [8.0, 0.94], [16.0, 1.00], [24.0, 0.90], [31.0, 0.76]]
+filter_swell = [[0.0, 0.32], [10.0, 0.62], [18.0, 0.74], [26.0, 0.52], [31.0, 0.34]]
+notes = [
+    # Bars 1-2: Bm9
+    ["B2", 0.0, 7.8, 72], ["F#3", 0.0, 7.8, 68], ["C#4", 0.0, 7.8, 64], ["D4", 0.0, 7.8, 62],
+    # Bars 3-4: Gmaj9
+    ["G2", 8.0, 7.8, 74], ["D3", 8.0, 7.8, 70], ["A3", 8.0, 7.8, 66], ["F#4", 8.0, 7.8, 62],
+    # Bars 5-6: Dmaj7/F#
+    ["F#2", 16.0, 7.8, 74], ["D3", 16.0, 7.8, 70], ["A3", 16.0, 7.8, 66], ["C#4", 16.0, 7.8, 64],
+    # Bars 7-8: A6sus4 -> F#m7
+    ["A2", 24.0, 3.9, 72], ["E3", 24.0, 3.9, 68], ["D4", 24.0, 3.9, 64],
+    ["F#2", 28.0, 3.9, 70], ["C#3", 28.0, 3.9, 66], ["A3", 28.0, 3.9, 62],
+]
+
+[[tracks]]
+name = "Aphelion Bells"
+instrument = "crystalline_bell"
+channel = 1
+program = 10
+volume = 0.72
+pan = 0.28
+reverb_send = 0.84
+delay_send = 0.64
+humanize_ms = 6.0
+notes = [
+    ["F#5", 0.5, 2.0, 68], ["C#6", 3.0, 2.0, 64], ["B5", 5.5, 2.2, 62],
+    ["A5", 8.5, 2.0, 70], ["F#5", 11.0, 2.0, 66], ["D5", 13.5, 2.2, 62],
+    ["E5", 16.5, 2.0, 70], ["A5", 19.0, 2.0, 68], ["F#5", 21.5, 2.2, 64],
+    ["D5", 24.5, 2.0, 66], ["C#5", 27.5, 2.0, 64], ["A4", 29.5, 2.2, 60],
+]
+
+[[tracks]]
+name = "Floating Rhodes"
+instrument = "electric_piano"
+channel = 2
+program = 4
+volume = 0.58
+pan = -0.22
+reverb_send = 0.72
+delay_send = 0.34
+humanize_ms = 7.0
+notes = [
+    ["D4", 1.0, 3.0, 64], ["A4", 4.5, 3.0, 62],
+    ["B4", 9.0, 3.0, 66], ["F#4", 12.5, 3.0, 62],
+    ["A4", 17.0, 3.0, 68], ["E4", 20.5, 3.0, 64],
+    ["E4", 25.0, 3.0, 64], ["C#4", 28.5, 3.0, 60],
+]
+
+[[tracks]]
+name = "Zero-G Harp"
+instrument = "plucked_harp"
+channel = 3
+program = 46
+volume = 0.50
+pan = -0.34
+reverb_send = 0.75
+delay_send = 0.54
+notes = [
+    ["B4", 2.0, 1.5, 58], ["F#5", 2.5, 1.5, 56], ["D5", 6.0, 1.6, 54],
+    ["G4", 10.0, 1.5, 60], ["D5", 10.5, 1.5, 58], ["A5", 14.0, 1.6, 56],
+    ["F#4", 18.0, 1.5, 60], ["A4", 18.5, 1.5, 58], ["E5", 22.0, 1.6, 56],
+    ["A4", 26.0, 1.5, 58], ["E5", 26.5, 1.5, 56], ["C#5", 30.0, 1.6, 54],
+]
+
+[[tracks]]
+name = "Gravity Well Sub"
+instrument = "deep_sub_bass"
+channel = 4
+program = 39
+volume = 0.76
+pan = 0.0
+reverb_send = 0.14
+delay_send = 0.0
+notes = [
+    ["B1", 0.0, 7.6, 80],
+    ["G1", 8.0, 7.6, 82],
+    ["F#1", 16.0, 7.6, 80],
+    ["A1", 24.0, 3.8, 78], ["F#1", 28.0, 3.8, 76],
+]

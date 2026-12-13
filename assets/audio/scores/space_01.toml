@@ -1,0 +1,112 @@
+# Cosmos Original Soundtrack - Space 01: "Kepler Drift"
+# Key: D Lydian (D E F# G# A B C#) | 60 BPM | 10 bars (40.0 s seamless loop)
+
+id = "space_01"
+title = "Kepler Drift"
+context = "space"
+variant = 0
+bpm = 60.0
+time_signature = [4, 4]
+key = "D Lydian"
+bars = 10
+reverb_mix = 0.62
+reverb_decay = 0.92
+reverb_damping = 0.24
+delay_mix = 0.28
+delay_beats = 0.75
+delay_feedback = 0.48
+master_gain = 0.88
+
+[[tracks]]
+name = "Nebula Shimmer Pad"
+instrument = "analog_pad"
+channel = 0
+program = 89
+volume = 0.64
+pan = 0.0
+reverb_send = 0.84
+delay_send = 0.18
+expression = [[0.0, 0.74], [10.0, 0.96], [22.0, 0.88], [32.0, 1.00], [39.0, 0.76]]
+filter_swell = [[0.0, 0.34], [12.0, 0.68], [22.0, 0.50], [32.0, 0.78], [39.0, 0.36]]
+notes = [
+    # Bars 1-2: Dmaj9 vast cosmic opening
+    ["D3", 0.0, 7.8, 72], ["A3", 0.0, 7.8, 70], ["E4", 0.0, 7.8, 66], ["F#4", 0.0, 7.8, 62],
+    # Bars 3-4: E/D luminous Lydian wonder
+    ["D3", 8.0, 7.8, 74], ["G#3", 8.0, 7.8, 68], ["B3", 8.0, 7.8, 66], ["E4", 8.0, 7.8, 64],
+    # Bars 5-6: Bm9 weightless orbit
+    ["B2", 16.0, 7.8, 72], ["F#3", 16.0, 7.8, 68], ["C#4", 16.0, 7.8, 64], ["D4", 16.0, 7.8, 62],
+    # Bars 7-8: Gmaj7#11 radiant starfield
+    ["G2", 24.0, 7.8, 74], ["D3", 24.0, 7.8, 70], ["F#3", 24.0, 7.8, 66], ["C#4", 24.0, 7.8, 62],
+    # Bars 9-10: Aadd9 serene drift home
+    ["A2", 32.0, 7.8, 74], ["E3", 32.0, 7.8, 70], ["B3", 32.0, 7.8, 66], ["C#4", 32.0, 7.8, 62],
+]
+
+[[tracks]]
+name = "Star Constellation Celesta"
+instrument = "celesta"
+channel = 1
+program = 8
+volume = 0.62
+pan = 0.30
+reverb_send = 0.80
+delay_send = 0.64
+humanize_ms = 5.0
+notes = [
+    # High shimmering starlight arpeggios
+    ["A5", 1.0, 1.2, 62], ["F#5", 2.0, 1.2, 58], ["E5", 3.5, 1.4, 60], ["C#6", 5.5, 1.6, 56],
+    ["B5", 9.0, 1.2, 64], ["G#5", 10.5, 1.2, 60], ["E5", 12.0, 1.4, 62], ["B5", 14.0, 1.6, 58],
+    ["F#5", 17.0, 1.2, 62], ["D6", 18.5, 1.4, 60], ["C#6", 20.5, 1.4, 58], ["A5", 22.0, 1.6, 56],
+    ["B5", 25.0, 1.2, 66], ["F#5", 26.5, 1.2, 62], ["C#6", 28.5, 1.4, 64], ["A5", 30.5, 1.4, 60],
+    ["E6", 33.0, 1.5, 64], ["C#6", 35.0, 1.4, 60], ["B5", 36.5, 1.4, 58], ["A5", 38.0, 1.8, 54],
+]
+
+[[tracks]]
+name = "Orbital Beacon Bell"
+instrument = "crystalline_bell"
+channel = 2
+program = 10
+volume = 0.54
+pan = -0.34
+reverb_send = 0.84
+delay_send = 0.58
+notes = [
+    ["D5", 0.0, 2.5, 64], ["A5", 4.0, 2.5, 60],
+    ["G#5", 8.0, 2.5, 64], ["E5", 12.5, 2.5, 58],
+    ["F#5", 16.0, 2.5, 62], ["A5", 20.0, 2.5, 58],
+    ["G5", 24.0, 2.5, 64], ["F#5", 28.0, 2.5, 60],
+    ["E5", 32.0, 3.0, 64], ["C#5", 36.5, 2.5, 56],
+]
+
+[[tracks]]
+name = "Weightless Piano"
+instrument = "felt_piano"
+channel = 3
+program = 0
+volume = 0.64
+pan = -0.10
+reverb_send = 0.74
+delay_send = 0.28
+humanize_ms = 8.0
+notes = [
+    ["F#4", 2.0, 3.0, 66], ["E4", 5.5, 2.2, 62],
+    ["G#4", 10.0, 3.0, 68], ["B4", 13.5, 2.2, 66],
+    ["A4", 18.0, 3.0, 66], ["F#4", 21.5, 2.2, 62],
+    ["D5", 26.0, 3.0, 70], ["C#5", 29.5, 2.2, 66],
+    ["B4", 34.0, 3.0, 66], ["A4", 37.5, 2.2, 62],
+]
+
+[[tracks]]
+name = "Cosmic Pedal"
+instrument = "deep_sub_bass"
+channel = 4
+program = 39
+volume = 0.58
+pan = 0.0
+reverb_send = 0.14
+delay_send = 0.0
+notes = [
+    ["D1", 0.0, 15.6, 82],
+    ["B1", 16.0, 7.6, 78],
+    ["G1", 24.0, 7.6, 80],
+    ["A1", 32.0, 7.6, 78],
+]

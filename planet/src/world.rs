@@ -201,6 +201,19 @@ impl GameWorld {
         self.covering_planet(coord)
     }
 
+    /// Local ambient `(temperature_k, pressure_pa)` at `world_pos` if it falls
+    /// inside a planet's domain.
+    #[must_use]
+    pub fn local_ambient_at(&self, world_pos: WorldPos) -> Option<(f32, f32)> {
+        let (coord, _) = world_pos.to_chunk_and_local();
+        let planet = self.covering_planet(coord)?;
+        Some(crate::generator::local_ambient_environment(
+            planet,
+            &self.biomes,
+            world_pos,
+        ))
+    }
+
     pub fn ensure_chunk(&mut self, coord: ChunkCoord) -> Option<&ChunkData> {
         if self.voxels.get_chunk(coord).is_none()
             && let Some(planet) = self.covering_planet(coord)
@@ -253,12 +266,12 @@ impl GameWorld {
     }
 
     fn covering_planet(&self, coord: ChunkCoord) -> Option<&PlanetDef> {
-        let chunk_origin = coord.to_world_pos(cosmos_core::coord::LocalPos::new(0, 0, 0));
+        let chunk_center = coord.to_world_pos(cosmos_core::coord::LocalPos::new(16, 16, 16));
         self.planets.iter().find(|planet| {
-            let dx = chunk_origin.x - planet.center.x;
-            let dy = chunk_origin.y - planet.center.y;
-            let dz = chunk_origin.z - planet.center.z;
-            let max_radius = planet.radius + planet.atmosphere_height + 64;
+            let dx = (chunk_center.x - planet.center.x) as f64;
+            let dy = (chunk_center.y - planet.center.y) as f64;
+            let dz = (chunk_center.z - planet.center.z) as f64;
+            let max_radius = (planet.outer_atmosphere_radius() + 64) as f64;
             dx * dx + dy * dy + dz * dz <= max_radius * max_radius
         })
     }

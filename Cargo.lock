@@ -1079,7 +1079,6 @@ dependencies = [
  "chrono",
  "clap",
  "cosmos-asset-macros",
- "cosmos-audio",
  "cosmos-compiled-assets",
  "cosmos-core",
  "cosmos-engine",

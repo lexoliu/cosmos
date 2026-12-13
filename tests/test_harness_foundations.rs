@@ -20,31 +20,13 @@ fn deterministic_replay_tracks_stable_world_checksums() {
     replay.record_input(2, (WorldPos { x: 0, y: 1, z: 0 }, 6u16));
 
     let mut expected = replay.initial_world.to_world();
-    let _ = expected.set_voxel(
-        WorldPos { x: 0, y: 0, z: 0 },
-        Voxel {
-            material: 3,
-            ..Voxel::VACUUM
-        },
-    );
+    let _ = expected.set_voxel(WorldPos { x: 0, y: 0, z: 0 }, Voxel::solid(3));
     replay.record_checkpoint(1, &expected);
-    let _ = expected.set_voxel(
-        WorldPos { x: 0, y: 1, z: 0 },
-        Voxel {
-            material: 6,
-            ..Voxel::VACUUM
-        },
-    );
+    let _ = expected.set_voxel(WorldPos { x: 0, y: 1, z: 0 }, Voxel::solid(6));
     replay.record_checkpoint(2, &expected);
 
     replay.assert_replay(|world, _tick, (pos, material)| {
-        let _ = world.set_voxel(
-            *pos,
-            Voxel {
-                material: *material,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(*pos, Voxel::solid(*material));
     });
 
     let checksum = WorldSnapshot::from_world(&expected).stable_hash();

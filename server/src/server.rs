@@ -75,7 +75,7 @@ use tracing::{info, warn};
 pub const SERVER_TICK_MILLIS: u64 = 50;
 pub const CREATURE_RESPAWN_INTERVAL_TICKS: u64 = 180;
 pub const DIRTY_FLUSH_INTERVAL_TICKS: u64 = 100;
-const STANDARD_ATMOSPHERE_PRESSURE_KPA: f32 = 101.3;
+const STANDARD_ATMOSPHERE_PRESSURE_PA: f32 = cosmos_core::voxel::STANDARD_ATMOSPHERE_PASCAL;
 const THIN_ATMOSPHERE_DENSITY_CUTOFF: f32 = 0.75;
 const INVITE_CODE_PREFIX: &str = "INV";
 const INVITE_ID_BYTES: usize = 8;
@@ -2235,14 +2235,9 @@ impl Server {
     #[cfg(test)]
     fn generate_and_modify_world(&mut self) {
         let spawn = self.active_planet.spawn_point.expect("spawn point missing");
-        let _ = self.world.set_voxel_lazy(
-            spawn,
-            Voxel {
-                material: 7,
-                temperature: 333,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = self
+            .world
+            .set_voxel_lazy(spawn, Voxel::solid(7).with_temperature_kelvin(333.0));
         self.persist_dirty_chunks();
     }
 
@@ -2414,14 +2409,9 @@ impl Server {
         self.creatures.clear();
         self.next_creature_id = 1;
         for record in records {
-            let replaced = self.world.set_voxel_lazy(
-                record.pose.position,
-                Voxel {
-                    material: record.material,
-                    temperature: 293,
-                    ..Voxel::VACUUM
-                },
-            );
+            let replaced = self
+                .world
+                .set_voxel_lazy(record.pose.position, Voxel::solid(record.material));
             // A creature's display voxel lives in the chunk as well as in the
             // creature record, so a restored chunk already carries it. Landing
             // on that same material is the round trip working; landing on
@@ -2510,12 +2500,11 @@ impl Server {
         if voxel.material == water {
             return AcousticMedium::Underwater;
         }
-        if voxel.pressure == 0 {
+        if voxel.pressure_pascal() == 0.0 {
             return AcousticMedium::Vacuum;
         }
 
-        let density =
-            (f32::from(voxel.pressure) / STANDARD_ATMOSPHERE_PRESSURE_KPA).clamp(0.0, 1.0);
+        let density = (voxel.pressure_pascal() / STANDARD_ATMOSPHERE_PRESSURE_PA).clamp(0.0, 1.0);
         if density < THIN_ATMOSPHERE_DENSITY_CUTOFF {
             AcousticMedium::ThinAtmosphere {
                 density,
@@ -2561,14 +2550,7 @@ impl Server {
 
     fn spawn_robot(&mut self, pos: WorldPos) {
         let material = self.robot_material();
-        let replaced = self.world.set_voxel_lazy(
-            pos,
-            Voxel {
-                material,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
+        let replaced = self.world.set_voxel_lazy(pos, Voxel::solid(material));
         assert!(
             replaced.material == 0,
             "server robot spawn at {pos:?} replaced non-empty voxel {}",
@@ -2998,14 +2980,7 @@ impl Server {
 
     fn spawn_creature(&mut self, def: &CreatureDef, pos: WorldPos) -> ServerCreatureState {
         let material = creature_display_material_runtime(def, self.active_planet.surface_material);
-        let replaced = self.world.set_voxel_lazy(
-            pos,
-            Voxel {
-                material,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
+        let replaced = self.world.set_voxel_lazy(pos, Voxel::solid(material));
         assert!(
             replaced.material == 0,
             "server creature spawn at {pos:?} replaced non-empty voxel {}",
@@ -3248,7 +3223,11 @@ impl Server {
             mechanical_samples,
             thruster_sample: self.processor_thrusters.get(&pos).copied(),
             orbit_sample: self.processor_orbits.get(&pos).copied(),
-            processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
+            processor_temperature_kelvin: self
+                .world
+                .get_voxel_lazy(pos)
+                .temperature_kelvin()
+                .round() as i32,
             creature_samples,
             sensed_voxels,
             signal_values,
@@ -3746,14 +3725,9 @@ impl Server {
             ));
         };
         let _ = self.world.set_voxel_lazy(origin, Voxel::VACUUM);
-        let _ = self.world.set_voxel_lazy(
-            next,
-            Voxel {
-                material: robot.material,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = self
+            .world
+            .set_voxel_lazy(next, Voxel::solid(robot.material));
         self.placed_voxels.remove(&origin);
         self.placed_voxels.insert(next);
         robot.traveled_voxels += 1;
@@ -3904,14 +3878,9 @@ impl Server {
                 continue;
             };
             let _ = self.world.set_voxel_lazy(origin, Voxel::VACUUM);
-            let _ = self.world.set_voxel_lazy(
-                next,
-                Voxel {
-                    material: creature.material,
-                    temperature: 293,
-                    ..Voxel::VACUUM
-                },
-            );
+            let _ = self
+                .world
+                .set_voxel_lazy(next, Voxel::solid(creature.material));
             self.creatures[index] = creature.clone();
             outgoing.push(
                 ServerPacket::VoxelChange(cosmos_net::VoxelChange {
@@ -4664,13 +4633,7 @@ mod tests {
             z: player_pos.z,
         };
         let material = server.active_planet.surface_material;
-        let _ = server.world.set_voxel_lazy(
-            target,
-            Voxel {
-                material,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = server.world.set_voxel_lazy(target, Voxel::solid(material));
 
         assert!(server.handle_remove_voxel(session, target).is_empty());
         assert_eq!(server.world.get_voxel_lazy(target).material, material);
@@ -4696,13 +4659,9 @@ mod tests {
             z: support.z,
         };
         let surface_material = server.active_planet.surface_material;
-        let _ = server.world.set_voxel_lazy(
-            support,
-            Voxel {
-                material: surface_material,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = server
+            .world
+            .set_voxel_lazy(support, Voxel::solid(surface_material));
         let _ = server.world.set_voxel_lazy(placed, Voxel::VACUUM);
 
         let placed_packets = server.handle_place_voxel(session, placed, surface_material);
@@ -4990,12 +4949,13 @@ mod tests {
             ServerPacket::EntityUpdate { player, .. } if player == PlayerId(2)
         )));
 
+        let stone = server.materials.id_of("stone").expect("stone material");
         let item_name = server
             .items
             .name_of(
                 server
                     .items
-                    .item_for_material(1)
+                    .item_for_material(stone)
                     .expect("material-backed item for give test"),
             )
             .expect("item name")
@@ -5361,11 +5321,7 @@ mod tests {
         };
         let _ = server.world.set_voxel_lazy(
             processor_pos,
-            Voxel {
-                material: 1,
-                temperature: 333,
-                ..Voxel::VACUUM
-            },
+            Voxel::solid(1).with_temperature_kelvin(333.0),
         );
 
         let source = "def tick():\n    display.print(str(sensor.temperature()))\n";
@@ -5499,14 +5455,7 @@ mod tests {
             0,
             "the sensor rig must start in open air"
         );
-        let _ = server.world.set_voxel_lazy(
-            obstacle_pos,
-            Voxel {
-                material: 4,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = server.world.set_voxel_lazy(obstacle_pos, Voxel::solid(4));
         let source = "def tick():\n    display.print(str(sensor.distance()))\n";
         let _ = server.handle_client_packet(
             SessionId(18),
@@ -5550,14 +5499,7 @@ mod tests {
             y: processor_pos.y,
             z: processor_pos.z,
         };
-        let _ = server.world.set_voxel_lazy(
-            crop_pos,
-            Voxel {
-                material: 3,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = server.world.set_voxel_lazy(crop_pos, Voxel::solid(3));
         let (coord, local) = crop_pos.to_chunk_and_local();
         server.agriculture.insert(
             coord,
@@ -5647,14 +5589,7 @@ mod tests {
             y: processor_pos.y,
             z: processor_pos.z,
         };
-        let _ = server.world.set_voxel_lazy(
-            crop_pos,
-            Voxel {
-                material: 3,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = server.world.set_voxel_lazy(crop_pos, Voxel::solid(3));
         let (coord, local) = crop_pos.to_chunk_and_local();
         server.agriculture.insert(
             coord,
@@ -5775,22 +5710,8 @@ mod tests {
             y: processor_pos.y,
             z: processor_pos.z,
         };
-        let _ = server.world.set_voxel_lazy(
-            harvest_pos,
-            Voxel {
-                material: 3,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
-        let _ = server.world.set_voxel_lazy(
-            plant_pos,
-            Voxel {
-                material: 2,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = server.world.set_voxel_lazy(harvest_pos, Voxel::solid(4));
+        let _ = server.world.set_voxel_lazy(plant_pos, Voxel::solid(3));
         let (coord, harvest_local) = harvest_pos.to_chunk_and_local();
         let (_, plant_local) = plant_pos.to_chunk_and_local();
         server.agriculture.insert(
@@ -5800,7 +5721,7 @@ mod tests {
                     harvest_local,
                     CropState {
                         crop_id: 0,
-                        resting_material: 2,
+                        resting_material: 3,
                         stage: 1,
                         progress: 0,
                         water_deficit: 0.0,
@@ -5826,7 +5747,7 @@ mod tests {
                 ]),
             },
         );
-        let source = "def tick():\n    agri.harvest(1, 0, 0)\n    agri.plant(2, 0, 0, 2)\n    agri.fertilize(2, 0, 0)\n    display.print('agri-act')\n";
+        let source = "def tick():\n    agri.harvest(1, 0, 0)\n    agri.plant(2, 0, 0, 3)\n    agri.fertilize(2, 0, 0)\n    display.print('agri-act')\n";
         let _ = server.handle_client_packet(
             SessionId(23),
             ClientPacket::ScriptSave {
@@ -5851,7 +5772,7 @@ mod tests {
                     if *pos == processor_pos && text == "agri-act"
             )
         }));
-        assert_eq!(server.world.get_voxel_lazy(harvest_pos).material, 2);
+        assert_eq!(server.world.get_voxel_lazy(harvest_pos).material, 3);
         let chunk = server
             .agriculture
             .get(&coord)
@@ -5862,7 +5783,7 @@ mod tests {
             .get(&plant_local)
             .expect("plant action should create crop overlay");
         assert_eq!(planted.crop_id, 0);
-        assert_eq!(planted.resting_material, 2);
+        assert_eq!(planted.resting_material, 3);
         assert_eq!(planted.stage, 0);
         assert_eq!(planted.progress, 1);
         assert_eq!(
@@ -5896,22 +5817,8 @@ mod tests {
             y: processor_pos.y,
             z: processor_pos.z,
         };
-        let _ = server.world.set_voxel_lazy(
-            harvest_pos,
-            Voxel {
-                material: 3,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
-        let _ = server.world.set_voxel_lazy(
-            plant_pos,
-            Voxel {
-                material: 2,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = server.world.set_voxel_lazy(harvest_pos, Voxel::solid(4));
+        let _ = server.world.set_voxel_lazy(plant_pos, Voxel::solid(3));
         let (coord, harvest_local) = harvest_pos.to_chunk_and_local();
         let (_, plant_local) = plant_pos.to_chunk_and_local();
         server.agriculture.insert(
@@ -5921,7 +5828,7 @@ mod tests {
                     harvest_local,
                     CropState {
                         crop_id: 0,
-                        resting_material: 2,
+                        resting_material: 3,
                         stage: 1,
                         progress: 0,
                         water_deficit: 0.0,
@@ -5962,7 +5869,7 @@ mod tests {
             "    i32.const 2\n",
             "    i32.const 0\n",
             "    i32.const 0\n",
-            "    i32.const 2\n",
+            "    i32.const 3\n",
             "    call $plant\n",
             "    i32.const 2\n",
             "    i32.const 0\n",
@@ -5996,7 +5903,7 @@ mod tests {
                     if *pos == processor_pos && text == "agri-act"
             )
         }));
-        assert_eq!(server.world.get_voxel_lazy(harvest_pos).material, 2);
+        assert_eq!(server.world.get_voxel_lazy(harvest_pos).material, 3);
         let chunk = server
             .agriculture
             .get(&coord)
@@ -6007,7 +5914,7 @@ mod tests {
             .get(&plant_local)
             .expect("plant action should create crop overlay");
         assert_eq!(planted.crop_id, 0);
-        assert_eq!(planted.resting_material, 2);
+        assert_eq!(planted.resting_material, 3);
         assert_eq!(planted.stage, 0);
         assert_eq!(planted.progress, 1);
         assert_eq!(
@@ -7008,14 +6915,9 @@ mod tests {
             y: processor_pos.y,
             z: processor_pos.z,
         };
-        let _ = server.world.set_voxel_lazy(
-            machine_pos,
-            Voxel {
-                material: furnace_material,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = server
+            .world
+            .set_voxel_lazy(machine_pos, Voxel::solid(furnace_material));
         let mut machine = server.default_machine_state(furnace_material);
         machine.state.set_recipe(None);
         server.machine_blocks.insert(machine_pos, machine);
@@ -7196,14 +7098,9 @@ mod tests {
             y: processor_pos.y,
             z: processor_pos.z,
         };
-        let _ = server.world.set_voxel_lazy(
-            machine_pos,
-            Voxel {
-                material: furnace_material,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = server
+            .world
+            .set_voxel_lazy(machine_pos, Voxel::solid(furnace_material));
         let mut machine = server.default_machine_state(furnace_material);
         machine.state.set_recipe(None);
         server.machine_blocks.insert(machine_pos, machine);
@@ -7774,11 +7671,9 @@ mod tests {
         server.players[1].position = WorldPos { x: 3, y: 0, z: 0 };
         server.players[2].position = WorldPos { x: 20, y: 0, z: 0 };
 
-        let air = Voxel {
-            pressure: 101,
-            temperature: 293,
-            ..Voxel::VACUUM
-        };
+        let air = Voxel::VACUUM
+            .with_fluid(cosmos_core::voxel::AIR_MATERIAL_ID, 128)
+            .with_pressure_pascal(cosmos_core::voxel::STANDARD_ATMOSPHERE_PASCAL);
         let _ = server.world.set_voxel_lazy(server.players[0].position, air);
         let _ = server.world.set_voxel_lazy(server.players[1].position, air);
         let _ = server.world.set_voxel_lazy(server.players[2].position, air);
@@ -7808,11 +7703,9 @@ mod tests {
 
         server.players[0].position = WorldPos { x: 0, y: 0, z: 0 };
         server.players[1].position = WorldPos { x: 2, y: 0, z: 0 };
-        let air = Voxel {
-            pressure: 101,
-            temperature: 293,
-            ..Voxel::VACUUM
-        };
+        let air = Voxel::VACUUM
+            .with_fluid(cosmos_core::voxel::AIR_MATERIAL_ID, 128)
+            .with_pressure_pascal(cosmos_core::voxel::STANDARD_ATMOSPHERE_PASCAL);
         let _ = server.world.set_voxel_lazy(server.players[0].position, air);
         let _ = server
             .world

@@ -13,7 +13,7 @@ use crate::planet::{CaveParams, NoiseParams, PlanetDef, PlanetKind, SpawnColumn}
 use crate::poi::poi_instances_for_chunk;
 use crate::vegetation::VegetationRegistry;
 
-const STANDARD_ATMOSPHERE_KPA: f32 = 101.3;
+const STANDARD_ATMOSPHERE_PA: f32 = cosmos_core::voxel::STANDARD_ATMOSPHERE_PASCAL;
 
 pub fn generate_chunk(
     planet: &PlanetDef,
@@ -69,21 +69,18 @@ pub fn generate_chunk(
         } else {
             0
         };
-        let fluid = if material == planet.sea_material && material != 0 {
-            (
-                u8::try_from(material).expect("sea material id overflowed u8"),
-                u8::MAX,
-            )
+        let (fluid_type, fluid_level) = if material == planet.sea_material && material != 0 {
+            (material, u8::MAX)
         } else {
             (0, 0)
         };
-        let voxel = Voxel {
+        let voxel = Voxel::new(
             material,
-            fluid_type: fluid.0,
-            fluid_level: fluid.1,
-            temperature: surface_sample.temperature,
-            pressure: surface_sample.pressure,
-        };
+            fluid_type,
+            fluid_level,
+            surface_sample.temperature_k,
+            surface_sample.pressure_pa,
+        );
         chunk.set(local, voxel);
     }
 
@@ -176,8 +173,8 @@ struct BiomeSampler {
 #[derive(Debug, Clone, Copy)]
 struct SurfaceSample<'a> {
     biome: &'a BiomeDef,
-    temperature: u16,
-    pressure: u16,
+    temperature_k: f32,
+    pressure_pa: f32,
 }
 
 impl BiomeSampler {
@@ -248,17 +245,14 @@ impl BiomeSampler {
             - altitude.max(0.0) * 0.35;
 
         let biome = planet_biomes.resolve(target_temperature, column.moisture_signal);
-        let pressure = atmospheric_pressure(planet, altitude)
-            .min(u16::MAX as f32)
-            .round() as u16;
-        let temperature = (target_temperature + (biome.base_temperature - planet_base) * 0.35)
-            .clamp(80.0, u16::MAX as f32)
-            .round() as u16;
+        let pressure_pa = atmospheric_pressure(planet, altitude);
+        let temperature_k =
+            (target_temperature + (biome.base_temperature - planet_base) * 0.35).max(80.0);
 
         SurfaceSample {
             biome,
-            temperature,
-            pressure,
+            temperature_k,
+            pressure_pa,
         }
     }
 }
@@ -387,11 +381,11 @@ fn atmospheric_pressure(planet: &PlanetDef, altitude: f32) -> f32 {
     }
     let scale_height = (planet.atmosphere_height as f32 * 0.55).max(1.0);
     if altitude <= 0.0 {
-        STANDARD_ATMOSPHERE_KPA + altitude.abs() * 1.4
+        STANDARD_ATMOSPHERE_PA + altitude.abs() * 1400.0
     } else if altitude > planet.atmosphere_height as f32 {
         0.0
     } else {
-        STANDARD_ATMOSPHERE_KPA * (-altitude / scale_height).exp()
+        STANDARD_ATMOSPHERE_PA * (-altitude / scale_height).exp()
     }
 }
 
@@ -475,8 +469,7 @@ fn decorate_caves(
         {
             let mut voxel = current;
             voxel.material = planet.sea_material;
-            voxel.fluid_type =
-                u8::try_from(planet.sea_material).expect("sea material id overflowed u8");
+            voxel.fluid_type = planet.sea_material;
             voxel.fluid_level = u8::MAX;
             chunk.set(local, voxel);
             continue;
@@ -1049,8 +1042,8 @@ fn stamp_anomaly(
     let base_y = surface_height_at(planet, terrain_noise, origin.x, origin.z).unwrap_or(origin.y);
     let (radius, anomaly_temp) = match effect {
         AnomalyEffect::AntiGravity { radius } => (i64::from(*radius), None),
-        AnomalyEffect::Radiation { .. } => (10, Some(420)),
-        AnomalyEffect::TemperatureExtreme { temperature } => (12, Some(*temperature as u16)),
+        AnomalyEffect::Radiation { .. } => (10, Some(420.0)),
+        AnomalyEffect::TemperatureExtreme { temperature } => (12, Some(*temperature)),
     };
     for z in -radius..=radius {
         for x in -radius..=radius {
@@ -1067,7 +1060,7 @@ fn stamp_anomaly(
             if let Some(local) = world_to_local(chunk.coord(), pos) {
                 let mut voxel = chunk.get(local);
                 if let Some(temp) = anomaly_temp {
-                    voxel.temperature = temp;
+                    voxel.set_temperature_kelvin(temp);
                 }
                 chunk.set(local, voxel);
             }
@@ -1396,7 +1389,10 @@ mod tests {
         );
         let local = LocalPos::new(16, 16, 16);
         let voxel = chunk.get(local);
-        assert!(voxel.temperature != 293 || voxel.pressure != 0);
+        assert!(
+            voxel.temperature_kelvin() != cosmos_core::voxel::DEFAULT_TEMPERATURE_KELVIN
+                || voxel.pressure_pascal() != 0.0
+        );
     }
 
     #[test]

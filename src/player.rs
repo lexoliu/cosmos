@@ -315,13 +315,7 @@ mod tests {
     const ORIGIN: WorldPos = WorldPos { x: 0, y: 0, z: 0 };
 
     fn solid_at(world: &mut VoxelWorld, x: i64, y: i64, z: i64) {
-        world.set_voxel(
-            WorldPos { x, y, z },
-            Voxel {
-                material: 1,
-                ..Voxel::VACUUM
-            },
-        );
+        world.set_voxel(WorldPos { x, y, z }, Voxel::solid(1));
     }
 
     /// A floor at y = -1 wide enough that a body walking for a second or two

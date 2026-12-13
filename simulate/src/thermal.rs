@@ -188,21 +188,22 @@ impl ChunkThermalCache {
     }
 }
 
-/// Persistent per-world thermal and phase-change runtime state.
+/// Persistent per-world thermal runtime state.
 ///
 /// Holds:
 /// - Per-active-chunk contiguous `[ThermalProps; CHUNK_VOLUME]` caches invalidated
 ///   only when chunk materials/fluids change.
 /// - Sparse sub-kelvin sensible enthalpy remainders (J) so fixed-point `Voxel`
 ///   temperature quantization never stalls small gradients or drifts total energy.
-/// - Sparse phase-change latent enthalpy accumulators (J), mirroring
-///   `ChunkData::latent_heat_j`, plus vapour/condensed phase flags and sub-quantum
-///   mass remainders for strict mass and enthalpy conservation across Solid ↔ Liquid ↔ Gas.
+/// - Sparse vapour/condensed phase flags and sub-quantum mass remainders for
+///   strict mass and enthalpy conservation across Solid ↔ Liquid ↔ Gas.
+///
+/// Phase-change latent heat remainders (`latent_heat_j`) are persisted directly
+/// on [`ChunkData::latent_heat_j`](cosmos_voxel::ChunkData::latent_heat_j).
 #[derive(Debug, Default, Clone)]
 pub struct ThermalState {
     prop_caches: FxHashMap<ChunkCoord, ChunkThermalCache>,
     sub_kelvin_energy_j: FxHashMap<ChunkCoord, FxHashMap<LocalPos, f64>>,
-    latent_heat_j: FxHashMap<ChunkCoord, FxHashMap<LocalPos, f64>>,
     vapor_voxels: FxHashMap<ChunkCoord, FxHashSet<LocalPos>>,
     condensed_voxels: FxHashMap<ChunkCoord, FxHashSet<LocalPos>>,
     mass_remainder_kg: FxHashMap<ChunkCoord, FxHashMap<LocalPos, f64>>,
@@ -227,7 +228,6 @@ impl ThermalState {
     pub fn evict_chunk(&mut self, coord: ChunkCoord) {
         self.prop_caches.remove(&coord);
         self.sub_kelvin_energy_j.remove(&coord);
-        self.latent_heat_j.remove(&coord);
         self.vapor_voxels.remove(&coord);
         self.condensed_voxels.remove(&coord);
         self.mass_remainder_kg.remove(&coord);
@@ -281,49 +281,6 @@ impl ThermalState {
                 .or_default()
                 .insert(local, joules);
         }
-    }
-
-    /// Returns the sparse latent heat accumulator (J) at `(coord, local)`.
-    #[must_use]
-    pub fn latent_heat_j(&self, coord: ChunkCoord, local: LocalPos) -> f64 {
-        self.latent_heat_j
-            .get(&coord)
-            .and_then(|map| map.get(&local))
-            .copied()
-            .unwrap_or(0.0)
-    }
-
-    /// Sets the sparse latent heat accumulator (J) at `(coord, local)`.
-    pub fn set_latent_heat_j(&mut self, coord: ChunkCoord, local: LocalPos, joules: f64) {
-        if joules.abs() <= 1e-12 || !joules.is_finite() {
-            self.clear_latent_heat_j(coord, local);
-        } else {
-            self.latent_heat_j
-                .entry(coord)
-                .or_default()
-                .insert(local, joules);
-        }
-    }
-
-    /// Clears the sparse latent heat entry at `(coord, local)`.
-    pub fn clear_latent_heat_j(&mut self, coord: ChunkCoord, local: LocalPos) {
-        if let Some(map) = self.latent_heat_j.get_mut(&coord) {
-            map.remove(&local);
-            if map.is_empty() {
-                self.latent_heat_j.remove(&coord);
-            }
-        }
-    }
-
-    /// Returns all non-zero latent heat entries for `coord` sorted by `LocalPos::to_index()`.
-    #[must_use]
-    pub fn latent_heat_entries(&self, coord: ChunkCoord) -> Vec<(LocalPos, f64)> {
-        let Some(map) = self.latent_heat_j.get(&coord) else {
-            return Vec::new();
-        };
-        let mut entries: Vec<(LocalPos, f64)> = map.iter().map(|(&pos, &j)| (pos, j)).collect();
-        entries.sort_unstable_by_key(|(pos, _)| pos.to_index());
-        entries
     }
 
     /// Returns `true` if the mobile fluid at `(coord, local)` is currently vaporised gas.
@@ -401,7 +358,6 @@ impl ThermalState {
     /// Clears all sparse thermal and phase metadata for `(coord, local)` (e.g. when voxel becomes vacuum).
     pub fn clear_voxel(&mut self, coord: ChunkCoord, local: LocalPos) {
         self.set_sub_kelvin_energy_j(coord, local, 0.0);
-        self.clear_latent_heat_j(coord, local);
         self.set_vapor(coord, local, false);
         self.set_condensed_liquid(coord, local, false);
         self.set_mass_remainder_kg(coord, local, 0.0);
@@ -419,11 +375,6 @@ impl ThermalState {
         let sub_b = self.sub_kelvin_energy_j(coord_b, local_b);
         self.set_sub_kelvin_energy_j(coord_a, local_a, sub_b);
         self.set_sub_kelvin_energy_j(coord_b, local_b, sub_a);
-
-        let lat_a = self.latent_heat_j(coord_a, local_a);
-        let lat_b = self.latent_heat_j(coord_b, local_b);
-        self.set_latent_heat_j(coord_a, local_a, lat_b);
-        self.set_latent_heat_j(coord_b, local_b, lat_a);
 
         let vap_a = self.is_vapor(coord_a, local_a);
         let vap_b = self.is_vapor(coord_b, local_b);
@@ -749,7 +700,7 @@ pub fn total_thermal_and_latent_energy_j(
                         + f64::from(def.latent_heat_vaporization.max(0.0)))
                 }
             };
-            let latent_rem = state.latent_heat_j(coord, local);
+            let latent_rem = f64::from(chunk.latent_heat_j(local));
             total_j += sensible + phase_baseline + latent_rem;
         }
     }
@@ -1461,9 +1412,23 @@ fn run_radial_convection(
                     continue;
                 }
 
-                // Exact swap of voxel payloads + sparse enthalpy/mass metadata -> exact conservation.
+                // Exact swap of voxel payloads + persisted latent heat + sparse metadata -> exact conservation.
+                let lat_low = world
+                    .get_chunk(c_low)
+                    .map_or(0.0, |chunk| chunk.latent_heat_j(l_low));
+                let lat_high = world
+                    .get_chunk(c_high)
+                    .map_or(0.0, |chunk| chunk.latent_heat_j(l_high));
                 let _ = world.set_voxel(lower_pos, upper);
                 let _ = world.set_voxel(upper_pos, lower);
+                if lat_low != 0.0 || lat_high != 0.0 {
+                    let _ = world.with_chunk_mut(c_low, |chunk| {
+                        chunk.set_latent_heat_j(l_low, lat_high);
+                    });
+                    let _ = world.with_chunk_mut(c_high, |chunk| {
+                        chunk.set_latent_heat_j(l_high, lat_low);
+                    });
+                }
                 state.swap_voxels(c_low, l_low, c_high, l_high);
                 state.invalidate_chunk(c_low);
                 if c_high != c_low {

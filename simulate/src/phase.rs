@@ -252,7 +252,7 @@ fn scan_phase_candidates(
         let Some(def) = materials.get(species) else {
             continue;
         };
-        let latent = state.latent_heat_j(coord, local);
+        let latent = f64::from(chunk.latent_heat_j(local));
         if latent.abs() > 1e-12 {
             out.push(local);
             continue;
@@ -340,7 +340,7 @@ fn apply_voxel_phase_change(
             mass,
             cap,
             t_exact: voxel_exact_temperature_k(&voxel, state, coord, local, materials),
-            latent: state.latent_heat_j(coord, local),
+            latent: read_chunk_latent_heat_j(world, coord, local),
             t_melt: f64::from(def.melting_point),
             t_boil: f64::from(cc_table.boiling_point_k(species, p_local)),
             l_fus: f64::from(def.latent_heat_fusion.max(0.0)),
@@ -374,7 +374,7 @@ fn step_solid_phase(
     let required = ctx.mass * ctx.l_fus;
     if new_latent <= 0.0 {
         let t_new = (ctx.t_melt + new_latent / ctx.cap).max(0.0);
-        state.clear_latent_heat_j(ctx.coord, ctx.local);
+        clear_chunk_latent_heat_j(world, ctx.coord, ctx.local);
         write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
         let _ = world.set_voxel(ctx.world_pos, *voxel);
         report.changed_voxels += 1;
@@ -382,7 +382,7 @@ fn step_solid_phase(
         return false;
     }
     if new_latent < required {
-        state.set_latent_heat_j(ctx.coord, ctx.local, new_latent);
+        write_chunk_latent_heat_j(world, ctx.coord, ctx.local, new_latent);
         write_exact_temperature(voxel, state, ctx.coord, ctx.local, ctx.t_melt, ctx.cap);
         let _ = world.set_voxel(ctx.world_pos, *voxel);
         report.changed_voxels += 1;
@@ -402,7 +402,7 @@ fn step_solid_phase(
         ctx.local,
         matches!(ctx.def.phase_at_293k, Phase::Gas | Phase::Plasma),
     );
-    state.clear_latent_heat_j(ctx.coord, ctx.local);
+    clear_chunk_latent_heat_j(world, ctx.coord, ctx.local);
     state.set_mass_remainder_kg(ctx.coord, ctx.local, 0.0);
     write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
     let _ = world.set_voxel(ctx.world_pos, *voxel);
@@ -440,7 +440,7 @@ fn step_liquid_freezing(
     let required = ctx.mass * ctx.l_fus;
     if new_latent >= 0.0 {
         let t_new = (ctx.t_melt + new_latent / ctx.cap).max(0.0);
-        state.clear_latent_heat_j(ctx.coord, ctx.local);
+        clear_chunk_latent_heat_j(world, ctx.coord, ctx.local);
         write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
         let _ = world.set_voxel(ctx.world_pos, *voxel);
         report.changed_voxels += 1;
@@ -448,7 +448,7 @@ fn step_liquid_freezing(
         return true;
     }
     if new_latent > -required {
-        state.set_latent_heat_j(ctx.coord, ctx.local, new_latent);
+        write_chunk_latent_heat_j(world, ctx.coord, ctx.local, new_latent);
         write_exact_temperature(voxel, state, ctx.coord, ctx.local, ctx.t_melt, ctx.cap);
         let _ = world.set_voxel(ctx.world_pos, *voxel);
         report.changed_voxels += 1;
@@ -467,14 +467,14 @@ fn step_liquid_freezing(
         voxel.fluid_level = 0;
         state.set_vapor(ctx.coord, ctx.local, false);
         state.set_condensed_liquid(ctx.coord, ctx.local, false);
-        state.clear_latent_heat_j(ctx.coord, ctx.local);
+        clear_chunk_latent_heat_j(world, ctx.coord, ctx.local);
         state.set_mass_remainder_kg(ctx.coord, ctx.local, 0.0);
         write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
         let _ = world.set_voxel(ctx.world_pos, *voxel);
         state.invalidate_chunk(ctx.coord);
         report.frozen_voxels += 1;
     } else {
-        state.set_latent_heat_j(ctx.coord, ctx.local, new_latent);
+        write_chunk_latent_heat_j(world, ctx.coord, ctx.local, new_latent);
         write_exact_temperature(voxel, state, ctx.coord, ctx.local, ctx.t_melt, ctx.cap);
         let _ = world.set_voxel(ctx.world_pos, *voxel);
     }
@@ -494,7 +494,7 @@ fn step_liquid_boiling(
     let required = ctx.mass * ctx.l_vap;
     if new_latent <= 0.0 {
         let t_new = (ctx.t_boil + new_latent / ctx.cap).max(0.0);
-        state.clear_latent_heat_j(ctx.coord, ctx.local);
+        clear_chunk_latent_heat_j(world, ctx.coord, ctx.local);
         write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
         let _ = world.set_voxel(ctx.world_pos, *voxel);
         report.changed_voxels += 1;
@@ -502,7 +502,7 @@ fn step_liquid_boiling(
         return true;
     }
     if new_latent < required {
-        state.set_latent_heat_j(ctx.coord, ctx.local, new_latent);
+        write_chunk_latent_heat_j(world, ctx.coord, ctx.local, new_latent);
         write_exact_temperature(voxel, state, ctx.coord, ctx.local, ctx.t_boil, ctx.cap);
         let _ = world.set_voxel(ctx.world_pos, *voxel);
         report.changed_voxels += 1;
@@ -532,7 +532,7 @@ fn step_liquid_boiling(
     );
     state.set_condensed_liquid(ctx.coord, ctx.local, false);
     state.set_mass_remainder_kg(ctx.coord, ctx.local, mass_rem);
-    state.clear_latent_heat_j(ctx.coord, ctx.local);
+    clear_chunk_latent_heat_j(world, ctx.coord, ctx.local);
     write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
     let _ = world.set_voxel(ctx.world_pos, *voxel);
     state.invalidate_chunk(ctx.coord);
@@ -556,7 +556,7 @@ fn step_gas_phase(
     let required = ctx.mass * ctx.l_vap;
     if new_latent >= 0.0 {
         let t_new = (ctx.t_boil + new_latent / ctx.cap).max(0.0);
-        state.clear_latent_heat_j(ctx.coord, ctx.local);
+        clear_chunk_latent_heat_j(world, ctx.coord, ctx.local);
         write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
         let _ = world.set_voxel(ctx.world_pos, *voxel);
         report.changed_voxels += 1;
@@ -564,7 +564,7 @@ fn step_gas_phase(
         return false;
     }
     if new_latent > -required {
-        state.set_latent_heat_j(ctx.coord, ctx.local, new_latent);
+        write_chunk_latent_heat_j(world, ctx.coord, ctx.local, new_latent);
         write_exact_temperature(voxel, state, ctx.coord, ctx.local, ctx.t_boil, ctx.cap);
         let _ = world.set_voxel(ctx.world_pos, *voxel);
         report.changed_voxels += 1;
@@ -591,7 +591,7 @@ fn step_gas_phase(
         matches!(ctx.def.phase_at_293k, Phase::Gas | Phase::Plasma),
     );
     state.set_mass_remainder_kg(ctx.coord, ctx.local, mass_rem);
-    state.clear_latent_heat_j(ctx.coord, ctx.local);
+    clear_chunk_latent_heat_j(world, ctx.coord, ctx.local);
     write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
     let _ = world.set_voxel(ctx.world_pos, *voxel);
     state.invalidate_chunk(ctx.coord);
@@ -644,7 +644,7 @@ pub fn melt_solid_with_overflow(
         local,
         matches!(liquid_def.phase_at_293k, Phase::Gas | Phase::Plasma),
     );
-    state.clear_latent_heat_j(coord, local);
+    clear_chunk_latent_heat_j(world, coord, local);
 
     let overflow_placed = distribute_liquid_overflow(
         world,
@@ -798,6 +798,43 @@ fn effective_local_pressure_pa(world: &VoxelWorld, world_pos: WorldPos, voxel: &
         max_neighbor_pa
     } else {
         f64_to_f32(MIN_CC_PRESSURE_PA)
+    }
+}
+
+fn read_chunk_latent_heat_j(world: &VoxelWorld, coord: ChunkCoord, local: LocalPos) -> f64 {
+    world
+        .get_chunk(coord)
+        .map_or(0.0, |chunk| f64::from(chunk.latent_heat_j(local)))
+}
+
+fn write_chunk_latent_heat_j(
+    world: &mut VoxelWorld,
+    coord: ChunkCoord,
+    local: LocalPos,
+    joules: f64,
+) {
+    if joules.abs() <= 1e-12 || !joules.is_finite() {
+        clear_chunk_latent_heat_j(world, coord, local);
+        return;
+    }
+    let val = f64_to_f32(joules);
+    if !val.is_finite() || val == 0.0 {
+        clear_chunk_latent_heat_j(world, coord, local);
+        return;
+    }
+    let _ = world.with_chunk_mut(coord, |chunk| {
+        chunk.set_latent_heat_j(local, val);
+    });
+}
+
+fn clear_chunk_latent_heat_j(world: &mut VoxelWorld, coord: ChunkCoord, local: LocalPos) {
+    if world
+        .get_chunk(coord)
+        .is_some_and(|chunk| chunk.latent_heat_j(local) != 0.0)
+    {
+        let _ = world.with_chunk_mut(coord, |chunk| {
+            chunk.clear_latent_heat_j(local);
+        });
     }
 }
 

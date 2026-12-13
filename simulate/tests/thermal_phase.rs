@@ -256,7 +256,7 @@ fn blake3_world_digest(
             hasher.update(&v.temperature_kelvin().to_bits().to_le_bytes());
             hasher.update(&v.pressure_pascal().to_bits().to_le_bytes());
             let sub_j = state.sub_kelvin_energy_j(coord, local);
-            let lat_j = state.latent_heat_j(coord, local);
+            let lat_j = chunk.latent_heat_j(local);
             let flags = u8::from(state.is_vapor(coord, local))
                 | (u8::from(state.is_condensed_liquid(coord, local)) << 1);
             hasher.update(&flags.to_le_bytes());
@@ -318,13 +318,11 @@ fn soa_thermal_props_cache_reused_across_ticks_and_invalidated_on_material_edit(
 
     // Evicting the chunk clears its cached properties and sparse per-voxel metadata.
     let local = LocalPos::new(0, 0, 0);
-    state.set_latent_heat_j(coord, local, 1234.0);
     state.set_vapor(coord, local, true);
     state.set_mass_remainder_kg(coord, local, 0.5);
     state.evict_chunk(coord);
     assert!(state.chunk_props(coord).is_none());
     assert_eq!(state.sub_kelvin_energy_j(coord, local), 0.0);
-    assert_eq!(state.latent_heat_j(coord, local), 0.0);
     assert!(!state.is_vapor(coord, local));
     assert_eq!(state.mass_remainder_kg(coord, local), 0.0);
 }
@@ -939,7 +937,10 @@ fn sealed_solid_liquid_gas_liquid_solid_cycle_conserves_mass_and_energy_within_1
 
         let v = world.get_voxel(sample_pos);
         let (phase, _) = effective_voxel_phase(&v, &state, coord, sample_local, &materials);
-        if phase == VoxelPhase::Solid && state.latent_heat_j(coord, sample_local) > 0.0 {
+        let chunk_latent = world
+            .get_chunk(coord)
+            .map_or(0.0, |c| c.latent_heat_j(sample_local));
+        if phase == VoxelPhase::Solid && chunk_latent > 0.0 {
             saw_melting_plateau = true;
         }
         if phase == VoxelPhase::Liquid {
@@ -1042,9 +1043,15 @@ fn partial_melt_reversal_conserves_energy_without_phase_hysteresis() {
 
     let _ = step_phase_change_with_state(&mut world, &mut state, &[coord], &materials, &cc_table);
     assert_eq!(world.get_voxel(pos).material, water);
-    assert!(state.latent_heat_j(coord, local) > 0.0);
+    assert!(
+        world
+            .get_chunk(coord)
+            .expect("chunk exists")
+            .latent_heat_j(local)
+            > 0.0
+    );
     let e1 = total_thermal_and_latent_energy_j(&world, &state, &[coord], &materials);
-    assert!((e1 - e0).abs() / e0 < 1e-12);
+    assert!((e1 - e0).abs() / e0 < 1e-6);
 
     // Extract 200 MJ of sensible energy (cooling past melting point back to pure solid).
     let prev_sub = state.sub_kelvin_energy_j(coord, local);
@@ -1053,9 +1060,84 @@ fn partial_melt_reversal_conserves_energy_without_phase_hysteresis() {
 
     let _ = step_phase_change_with_state(&mut world, &mut state, &[coord], &materials, &cc_table);
     assert_eq!(world.get_voxel(pos).material, water);
-    assert_eq!(state.latent_heat_j(coord, local), 0.0);
+    assert_eq!(
+        world
+            .get_chunk(coord)
+            .expect("chunk exists")
+            .latent_heat_j(local),
+        0.0
+    );
     let e_after_cool = total_thermal_and_latent_energy_j(&world, &state, &[coord], &materials);
-    assert!((e_after_cool - e_before_cool).abs() / e_before_cool < 1e-12);
+    assert!((e_after_cool - e_before_cool).abs() / e_before_cool < 1e-6);
+}
+
+#[test]
+fn partial_phase_change_latent_heat_persists_on_chunk_data_across_state_reset() {
+    let materials = si_materials();
+    let water = materials.id_of("water").expect("water");
+    let cc_table = ClausiusClapeyronTable::from_materials(&materials);
+    let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+    let pos = WorldPos { x: 3, y: 3, z: 3 };
+    let local = pos.to_chunk_and_local().1;
+
+    let mut world = VoxelWorld::new();
+    // Solid water at 320 K and 1 atm: excess above 273.15 K is ~196 MJ (< 334 MJ fusion heat).
+    let _ = world.set_voxel(
+        pos,
+        Voxel::new(water, 0, 0, 320.0, STANDARD_ATMOSPHERE_PASCAL),
+    );
+    world.clear_storage_dirty();
+
+    let mut state = ThermalState::new();
+    let e0 = total_thermal_and_latent_energy_j(&world, &state, &[coord], &materials);
+    let _ = step_phase_change_with_state(&mut world, &mut state, &[coord], &materials, &cc_table);
+
+    let persisted_latent = world
+        .get_chunk(coord)
+        .expect("chunk exists")
+        .latent_heat_j(local);
+    assert!(persisted_latent > 150_000_000.0);
+    assert!(
+        world.is_storage_dirty(coord),
+        "updating ChunkData::latent_heat_j must mark chunk storage-dirty"
+    );
+
+    // Simulate chunk eviction/reload dropping runtime ThermalState while preserving ChunkData.
+    let reloaded_chunk = world.get_chunk(coord).expect("chunk exists").clone();
+    let mut reloaded_world = VoxelWorld::new();
+    let _ = reloaded_world.insert_chunk(reloaded_chunk);
+    let mut fresh_state = ThermalState::new();
+    let e_reloaded =
+        total_thermal_and_latent_energy_j(&reloaded_world, &fresh_state, &[coord], &materials);
+    assert!((e_reloaded - e0).abs() / e0 < 1e-4);
+
+    // Supply another +180 MJ of sensible energy; together with persisted ~196 MJ it completes melting.
+    let mut v = reloaded_world.get_voxel(pos);
+    v.set_temperature_kelvin(320.0);
+    let _ = reloaded_world.set_voxel(pos, v);
+    let e_before_finish =
+        total_thermal_and_latent_energy_j(&reloaded_world, &fresh_state, &[coord], &materials);
+
+    let report = step_phase_change_with_state(
+        &mut reloaded_world,
+        &mut fresh_state,
+        &[coord],
+        &materials,
+        &cc_table,
+    );
+    assert_eq!(report.melted_voxels, 1);
+    assert_eq!(reloaded_world.get_voxel(pos).material, 0);
+    assert_eq!(reloaded_world.get_voxel(pos).fluid_type, water);
+    assert_eq!(
+        reloaded_world
+            .get_chunk(coord)
+            .expect("chunk exists")
+            .latent_heat_j(local),
+        0.0
+    );
+    let e_after_finish =
+        total_thermal_and_latent_energy_j(&reloaded_world, &fresh_state, &[coord], &materials);
+    assert!((e_after_finish - e_before_finish).abs() / e_before_finish < 1e-6);
 }
 
 #[test]

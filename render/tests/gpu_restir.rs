@@ -1,9 +1,9 @@
 //! Headless `wgpu` Tesla T4 GPU verification tests for issue #29:
 //! - GPU emissive voxel light table extraction + dynamic updates
-//! - ReSTIR DI for directional sun/celestial lights and emissive voxels
+//! - `ReSTIR` DI for directional sun/celestial lights and emissive voxels
 //!   (Walker power-weighted alias sampling, motion-vector temporal reuse,
 //!   spatial Pairwise MIS resampling, S64 visibility rays)
-//! - Half-resolution ReSTIR GI (secondary bounce tracing, direct sun/emissive
+//! - Half-resolution `ReSTIR` GI (secondary bounce tracing, direct sun/emissive
 //!   evaluation, shadow visibility, temporal/spatial reservoir reuse with
 //!   Jacobian & visibility checks, zero fake ambient sky leak)
 //! - Reference-matched verification of:
@@ -16,6 +16,14 @@
 //!   * `gi_cornell_box` (red/green indirect colour bleeding)
 //!   * `gi_outdoor` (sky hemisphere illumination in shadow)
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::suboptimal_flops,
+    clippy::significant_drop_tightening,
+    reason = "test-only CPU path-tracer reference math mirrors WGSL f32 formulas and holds shared GPU lock for test duration"
+)]
+
 use std::future::Future;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -25,8 +33,8 @@ use std::thread;
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
 use cosmos_render::{
     ComputePresenter, EmissiveLightGpu, FACE_NEG_X, FACE_NEG_Y, FACE_NEG_Z, FACE_POS_X, FACE_POS_Y,
-    FACE_POS_Z, MaterialGpu, S64, S64Builder, SUN_RADIANCE, SceneView, build_alias_table,
-    extract_chunk_emissives, luminance, sun_strength_for_dir,
+    FACE_POS_Z, MaterialGpu, QualityTier, S64, S64Builder, SUN_RADIANCE, SceneView,
+    build_alias_table, extract_chunk_emissives, luminance, sun_strength_for_dir,
 };
 
 struct ThreadWaker(thread::Thread);
@@ -52,6 +60,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 struct TestGpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    is_cpu_adapter: bool,
 }
 
 fn shared_test_gpu() -> MutexGuard<'static, TestGpu> {
@@ -69,6 +78,7 @@ fn shared_test_gpu() -> MutexGuard<'static, TestGpu> {
             force_fallback_adapter: false,
         }))
         .expect("headless GPU adapter must be available");
+        let is_cpu_adapter = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
 
         // Request ZERO optional features (no SHADER_F16) to verify pure core WGSL
         // compliance across all ReSTIR DI/GI shaders.
@@ -82,7 +92,11 @@ fn shared_test_gpu() -> MutexGuard<'static, TestGpu> {
         }))
         .expect("request_device with empty features must succeed");
         assert!(!device.features().contains(wgpu::Features::SHADER_F16));
-        Mutex::new(TestGpu { device, queue })
+        Mutex::new(TestGpu {
+            device,
+            queue,
+            is_cpu_adapter,
+        })
     })
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -443,7 +457,7 @@ fn eval_exact_direct_emissive_cpu(
     accum
 }
 
-/// Deterministic XorShift64 PRNG for the unbiased CPU path-traced reference.
+/// Deterministic `XorShift64` PRNG for the unbiased CPU path-traced reference.
 struct RefRng(u64);
 
 impl RefRng {
@@ -457,21 +471,24 @@ impl RefRng {
     }
 }
 
-fn sample_cosine_hemisphere_cpu(n: [f32; 3], u1: f32, u2: f32) -> [f32; 3] {
-    let u1 = u1.clamp(1e-4, 0.9999);
-    let r = u1.sqrt();
+fn sample_cosine_hemisphere_cpu(normal: [f32; 3], u1: f32, u2: f32) -> [f32; 3] {
+    let clamped_u1 = u1.clamp(1e-4, 0.9999);
+    let radius = clamped_u1.sqrt();
     let phi = 2.0 * std::f32::consts::PI * u2;
-    let helper = if n[1].abs() > 0.95 {
+    let helper = if normal[1].abs() > 0.95 {
         [1.0f32, 0.0, 0.0]
     } else {
         [0.0f32, 1.0, 0.0]
     };
-    let t = v_norm(v_cross(helper, n));
-    let b = v_cross(n, t);
-    let z = (1.0 - u1).sqrt();
+    let tangent = v_norm(v_cross(helper, normal));
+    let bitangent = v_cross(normal, tangent);
+    let up_z = (1.0 - clamped_u1).sqrt();
     v_norm(v_add(
-        v_add(v_mul(t, r * phi.cos()), v_mul(b, r * phi.sin())),
-        v_mul(n, z),
+        v_add(
+            v_mul(tangent, radius * phi.cos()),
+            v_mul(bitangent, radius * phi.sin()),
+        ),
+        v_mul(normal, up_z),
     ))
 }
 
@@ -664,6 +681,13 @@ fn fill_box(
     }
 }
 
+fn empty_chunk() -> Box<[u16; CHUNK_VOLUME]> {
+    vec![0u16; CHUNK_VOLUME]
+        .into_boxed_slice()
+        .try_into()
+        .expect("chunk volume matches")
+}
+
 /// Build a completely sealed 2-voxel-thick underground room inside chunk (0,0,0)
 /// with interior `x in 9..=23`, `y in 7..=19`, `z in 9..=24`.
 fn build_sealed_room(
@@ -673,8 +697,8 @@ fn build_sealed_room(
     ceil_mat: u16,
     back_mat: u16,
     front_mat: u16,
-) -> [u16; CHUNK_VOLUME] {
-    let mut voxels = [0u16; CHUNK_VOLUME];
+) -> Box<[u16; CHUNK_VOLUME]> {
+    let mut voxels = empty_chunk();
     // Outer shell (2 voxels thick on every face so no corner cracks can leak).
     fill_box(&mut voxels, 7..=25, 5..=21, 7..=26, back_mat);
     // Carve interior air cavity.
@@ -732,35 +756,36 @@ fn sealed_dark_cave_renders_dark_without_sky_leak() {
     presenter.set_camera_angles(0.0, 0.0);
     presenter.set_sun_direction(0.3, 0.92, 0.25);
 
-    for f in 0..12u32 {
+    let warmup = if gpu.is_cpu_adapter { 6u32 } else { 12u32 };
+    for f in 0..warmup {
         presenter.set_frame_index(f);
         let _ = presenter.render_to_hdr_f32(&gpu.device, &gpu.queue, 1);
     }
 
-    presenter.set_frame_index(12);
+    presenter.set_frame_index(warmup);
     let (w, h, di) = presenter.render_and_readback_di(&gpu.device, &gpu.queue);
     assert_eq!((w, h), (64, 64));
-    let max_di = di
+    let max_direct = di
         .iter()
         .flat_map(|p| [p[0], p[1], p[2]])
         .fold(0.0f32, f32::max);
     assert!(
-        max_di < 1e-4,
-        "sealed dark cave must have zero direct radiance, got max_di={max_di}"
+        max_direct < 1e-4,
+        "sealed dark cave must have zero direct radiance, got max_direct={max_direct}"
     );
 
-    presenter.set_frame_index(13);
+    presenter.set_frame_index(warmup + 1);
     let (_, _, gi) = presenter.render_and_readback_gi_denoised(&gpu.device, &gpu.queue);
-    let max_gi = gi
+    let max_indirect = gi
         .iter()
         .flat_map(|p| [p[0], p[1], p[2]])
         .fold(0.0f32, f32::max);
     assert!(
-        max_gi < 1e-4,
-        "sealed dark cave must have zero GI sky leak, got max_gi={max_gi}"
+        max_indirect < 1e-4,
+        "sealed dark cave must have zero GI sky leak, got max_indirect={max_indirect}"
     );
 
-    presenter.set_frame_index(14);
+    presenter.set_frame_index(warmup + 2);
     let (_, _, hdr_lit) = presenter.render_and_readback_hdr_lit(&gpu.device, &gpu.queue);
     let max_lit = hdr_lit
         .iter()
@@ -771,7 +796,7 @@ fn sealed_dark_cave_renders_dark_without_sky_leak() {
         "sealed dark cave pre-post-process HDR must be ~0 (no fake sky ambient), got max_lit={max_lit}"
     );
 
-    presenter.set_frame_index(15);
+    presenter.set_frame_index(warmup + 3);
     let final_hdr = presenter.render_to_hdr_f32(&gpu.device, &gpu.queue, 1);
     let center = final_hdr.rgba[32 * 64 + 32];
     assert!(
@@ -811,15 +836,16 @@ fn shade_emission_illuminates_room_directly_and_indirectly_with_dynamic_removal(
     presenter.set_camera_angles(0.0, 0.0);
     presenter.set_sun_direction(0.2, 0.95, 0.1);
 
-    for f in 0..16u32 {
+    let warmup = if gpu.is_cpu_adapter { 10u32 } else { 16u32 };
+    for f in 0..warmup {
         presenter.set_frame_index(f);
         let _ = presenter.render_to_hdr_f32(&gpu.device, &gpu.queue, 1);
     }
     assert_eq!(presenter.emissive_light_count(), 1);
 
-    presenter.set_frame_index(16);
+    presenter.set_frame_index(warmup);
     let (w, _, di) = presenter.render_and_readback_di(&gpu.device, &gpu.queue);
-    presenter.set_frame_index(17);
+    presenter.set_frame_index(warmup + 1);
     let (_, _, hdr_lit) = presenter.render_and_readback_hdr_lit(&gpu.device, &gpu.queue);
 
     // Right side of back wall (x_px in 38..48, y_px in 26..38) has direct line
@@ -912,7 +938,7 @@ fn shade_basic_cook_torrance_and_corner_ao_match_reference() {
 
     // Open stone floor (y = 8) + stone wall at z = 10 to test both open sunlit
     // Cook-Torrance shading and concave wall-floor corner AO.
-    let mut world = [0u16; CHUNK_VOLUME];
+    let mut world = empty_chunk();
     fill_box(&mut world, 0..=31, 6..=8, 0..=31, 1);
     fill_box(&mut world, 0..=31, 9..=16, 8..=10, 1);
     let s64 = builder.build_for_chunk_material(&world);
@@ -930,11 +956,12 @@ fn shade_basic_cook_torrance_and_corner_ao_match_reference() {
     presenter.set_camera_angles(0.0, -0.35);
     presenter.set_sun_direction(0.15, 0.85, 0.50);
 
-    for f in 0..16u32 {
+    let warmup = if gpu.is_cpu_adapter { 8u32 } else { 16u32 };
+    for f in 0..warmup {
         presenter.set_frame_index(f);
         let _ = presenter.render_to_hdr_f32(&gpu.device, &gpu.queue, 1);
     }
-    presenter.set_frame_index(16);
+    presenter.set_frame_index(warmup);
     let (w, _, hdr_lit) = presenter.render_and_readback_hdr_lit(&gpu.device, &gpu.queue);
 
     let view = SceneView::new(presenter.scene_arena().arena().words());
@@ -986,7 +1013,7 @@ fn shadow_directional_and_shadow_self_match_reference() {
     // 1. `shadow_directional`: sunlit floor (y = 8) with floating occluder slab
     //    at y = 14, x in 15..=18, z in 15..=20 casting a clean umbra directly
     //    onto the centre of the floor while leaving the left/right floor sunlit.
-    let mut dir_world = [0u16; CHUNK_VOLUME];
+    let mut dir_world = empty_chunk();
     fill_box(&mut dir_world, 0..=31, 7..=8, 0..=31, 4);
     fill_box(&mut dir_world, 15..=18, 14..=15, 15..=20, 1);
     let dir_s64 = builder.build_for_chunk_material(&dir_world);
@@ -1004,11 +1031,12 @@ fn shadow_directional_and_shadow_self_match_reference() {
     dir_p.set_camera_angles(0.0, -0.35);
     dir_p.set_sun_direction(0.0, 0.98, 0.20);
 
-    for f in 0..10u32 {
+    let warmup = if gpu.is_cpu_adapter { 4u32 } else { 10u32 };
+    for f in 0..warmup {
         dir_p.set_frame_index(f);
         let _ = dir_p.render_to_hdr_f32(&gpu.device, &gpu.queue, 1);
     }
-    dir_p.set_frame_index(10);
+    dir_p.set_frame_index(warmup);
     let (w, _, dir_di) = dir_p.render_and_readback_di(&gpu.device, &gpu.queue);
 
     // Centre of shadow umbra directly below slab vs sunlit ground on far left.
@@ -1023,7 +1051,7 @@ fn shadow_directional_and_shadow_self_match_reference() {
     //    leg at x in 17..=22, y in 9..=18, z in 12..=20) with low sun coming
     //    from +X so the vertical leg self-shadows both its own -X face AND the
     //    adjacent horizontal base at x < 17!
-    let mut self_world = [0u16; CHUNK_VOLUME];
+    let mut self_world = empty_chunk();
     fill_box(&mut self_world, 4..=28, 7..=8, 6..=26, 4);
     fill_box(&mut self_world, 17..=22, 9..=18, 10..=20, 1);
     let self_s64 = builder.build_for_chunk_material(&self_world);
@@ -1041,11 +1069,11 @@ fn shadow_directional_and_shadow_self_match_reference() {
     self_p.set_camera_angles(-0.25, -0.32);
     self_p.set_sun_direction(0.85, 0.52, 0.0); // sun from +X casts shadow toward -X
 
-    for f in 0..10u32 {
+    for f in 0..warmup {
         self_p.set_frame_index(f);
         let _ = self_p.render_to_hdr_f32(&gpu.device, &gpu.queue, 1);
     }
-    self_p.set_frame_index(10);
+    self_p.set_frame_index(warmup);
     let (w, _, self_di) = self_p.render_and_readback_di(&gpu.device, &gpu.queue);
 
     // Verify self-shadowed region on the -X side of the L-structure has ~0 DI,
@@ -1087,6 +1115,18 @@ fn shadow_directional_and_shadow_self_match_reference() {
         matched_shadow_px > 200 && matched_lit_px > 100,
         "shadow_self must match reference across both self-shadowed and lit faces: shadow_px={matched_shadow_px}, lit_px={matched_lit_px}"
     );
+}
+
+fn patch_luma_variance(buf: &[[f32; 4]], width: u32) -> f32 {
+    let mut lums = Vec::new();
+    for py in 26..42u32 {
+        for px in 18..46u32 {
+            let p = buf[(py * width + px) as usize];
+            lums.push(luminance([p[0], p[1], p[2]]));
+        }
+    }
+    let mean = lums.iter().sum::<f32>() / lums.len() as f32;
+    lums.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / lums.len() as f32
 }
 
 #[test]
@@ -1133,23 +1173,24 @@ fn di_many_lights_64_emissive_blocks_converge_to_reference() {
     presenter.set_camera_angles(0.0, -0.15);
     presenter.set_sun_direction(0.0, 1.0, 0.0);
 
-    // Warm up 24 frames so ReSTIR DI temporal + spatial reservoirs converge.
+    // Warm up ReSTIR DI temporal + spatial reservoirs.
+    let last_frame = if gpu.is_cpu_adapter { 12u32 } else { 24u32 };
     let mut frame_1_di = Vec::new();
-    let mut frame_24_di = Vec::new();
-    for f in 0..25u32 {
+    let mut frame_late_di = Vec::new();
+    for f in 0..=last_frame {
         presenter.set_frame_index(f);
         let (_, _, di) = presenter.render_and_readback_di(&gpu.device, &gpu.queue);
         if f == 1 {
             frame_1_di = di;
-        } else if f == 24 {
-            frame_24_di = di;
+        } else if f == last_frame {
+            frame_late_di = di;
         }
     }
     assert_eq!(presenter.emissive_light_count(), 64);
 
     // Compare converged ReSTIR DI radiance on the neutral back wall (x_px 16..48,
     // y_px 24..44) against the exact deterministic sum over all 64 emissive lights!
-    let gpu_mean = patch_mean(&frame_24_di, 64, 16, 48, 24, 44);
+    let gpu_mean = patch_mean(&frame_late_di, 64, 16, 48, 24, 44);
     let view = SceneView::new(presenter.scene_arena().arena().words());
     let ref_lights = build_ref_lights(ChunkCoord { x: 0, y: 0, z: 0 }, &s64, &palette);
     assert_eq!(ref_lights.len(), 64);
@@ -1193,24 +1234,68 @@ fn di_many_lights_64_emissive_blocks_converge_to_reference() {
         "di_many_lights ReSTIR DI must converge to the exact 64-light reference: gpu={gpu_mean:?}, ref={ref_mean:?}, rel_err={rel_err:.3}"
     );
 
-    // Spatial variance across the smooth back wall must drop after temporal warmup.
-    let variance = |buf: &[[f32; 4]]| -> f32 {
-        let mut lums = Vec::new();
-        for py in 26..42u32 {
-            for px in 18..46u32 {
-                let p = buf[(py * 64 + px) as usize];
-                lums.push(luminance([p[0], p[1], p[2]]));
-            }
-        }
-        let mean = lums.iter().sum::<f32>() / lums.len() as f32;
-        lums.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / lums.len() as f32
-    };
-    let var_early = variance(&frame_1_di);
-    let var_late = variance(&frame_24_di);
+    let var_early = patch_luma_variance(&frame_1_di, 64);
+    let var_late = patch_luma_variance(&frame_late_di, 64);
     assert!(
         var_late <= var_early * 1.15 + 0.05,
         "di_many_lights variance should stay well-controlled after temporal reuse: early={var_early:.4}, late={var_late:.4}"
     );
+}
+
+fn sample_cornell_reference_gi(
+    view: &SceneView<'_>,
+    palette: &[MaterialGpu],
+    ref_lights: &[EmissiveLightGpu],
+    dim: u32,
+) -> ([f32; 3], [f32; 3]) {
+    let s = dim / 64;
+    let mut ref_gi_left = [0.0f32; 3];
+    let mut ref_gi_right = [0.0f32; 3];
+    let mut count = 0.0f32;
+    for py in (24 * s..44 * s).step_by((4 * s) as usize) {
+        for dx in (0..8 * s).step_by((2 * s) as usize) {
+            let (_, gl, _) = trace_reference_pixel(
+                view,
+                palette,
+                ref_lights,
+                [16.5, 13.5, 23.5],
+                0.0,
+                0.0,
+                60.0,
+                [0.0, 1.0, 0.0],
+                dim,
+                dim,
+                6 * s + dx,
+                py,
+                128,
+            );
+            let (_, gr, _) = trace_reference_pixel(
+                view,
+                palette,
+                ref_lights,
+                [16.5, 13.5, 23.5],
+                0.0,
+                0.0,
+                60.0,
+                [0.0, 1.0, 0.0],
+                dim,
+                dim,
+                50 * s + dx,
+                py,
+                128,
+            );
+            for c in 0..3 {
+                ref_gi_left[c] += gl[c];
+                ref_gi_right[c] += gr[c];
+            }
+            count += 1.0;
+        }
+    }
+    for c in 0..3 {
+        ref_gi_left[c] /= count;
+        ref_gi_right[c] /= count;
+    }
+    (ref_gi_left, ref_gi_right)
 }
 
 #[test]
@@ -1228,37 +1313,48 @@ fn gi_cornell_box_color_bleeding_matches_reference() {
     fill_box(&mut cornell, 14..=17, 20..=20, 14..=17, 6);
     let s64 = builder.build_for_chunk_material(&cornell);
 
+    // On CPU software adapters (lavapipe) render at 64x64 + QualityTier::STANDARD
+    // (3 a-trous passes) so CI stays fast without blending left/right walls; on
+    // hardware GPUs run full 128x128 + QualityTier::HIGH.
+    let (dim, warmup) = if gpu.is_cpu_adapter {
+        (64u32, 12u32)
+    } else {
+        (128u32, 24u32)
+    };
     let mut presenter = setup_presenter(
         &gpu,
         &palette,
         &s64,
         wgpu::TextureFormat::Rgba16Float,
-        128,
-        128,
+        dim,
+        dim,
     );
+    if gpu.is_cpu_adapter {
+        presenter.set_quality(QualityTier::STANDARD, &gpu.queue);
+    }
     presenter.set_camera_origin(16, 13, 23);
     presenter.set_camera_offset(0.5, 0.5, 0.5);
     presenter.set_camera_angles(0.0, 0.0);
     presenter.set_sun_direction(0.0, 1.0, 0.0);
 
-    for f in 0..24u32 {
+    for f in 0..warmup {
         presenter.set_frame_index(f);
         let _ = presenter.render_to_hdr_f32(&gpu.device, &gpu.queue, 1);
     }
     assert_eq!(presenter.emissive_light_count(), 16);
 
-    presenter.set_frame_index(24);
+    presenter.set_frame_index(warmup);
     let (hw, _, gi) = presenter.render_and_readback_gi_denoised(&gpu.device, &gpu.queue);
-    presenter.set_frame_index(25);
+    presenter.set_frame_index(warmup + 1);
     let (w, _, hdr_lit) = presenter.render_and_readback_hdr_lit(&gpu.device, &gpu.queue);
 
-    // Measure half-res GI (64x64) on the neutral white back wall near the red
-    // left wall (x_half in 6..14, y_half in 24..44) vs near the green right
-    // wall (x_half in 50..58, y_half in 24..44).
-    let gi_left = patch_mean(&gi, hw, 6, 14, 24, 44);
-    let gi_right = patch_mean(&gi, hw, 50, 58, 24, 44);
-    let hdr_left = patch_mean(&hdr_lit, w, 12, 28, 48, 88);
-    let hdr_right = patch_mean(&hdr_lit, w, 100, 116, 48, 88);
+    // Measure half-res GI on the neutral white back wall near the red left wall
+    // vs near the green right wall (scaled cleanly with `dim`).
+    let s = dim / 64;
+    let gi_left = patch_mean(&gi, hw, 3 * s, 7 * s, 12 * s, 22 * s);
+    let gi_right = patch_mean(&gi, hw, 25 * s, 29 * s, 12 * s, 22 * s);
+    let hdr_left = patch_mean(&hdr_lit, w, 6 * s, 14 * s, 24 * s, 44 * s);
+    let hdr_right = patch_mean(&hdr_lit, w, 50 * s, 58 * s, 24 * s, 44 * s);
 
     assert!(
         gi_left[0] > gi_left[1] * 1.25 && gi_left[0] > gi_left[2] * 1.45 && gi_left[0] > 0.04,
@@ -1276,52 +1372,8 @@ fn gi_cornell_box_color_bleeding_matches_reference() {
     // Cross-check against CPU path-traced Cornell box reference.
     let view = SceneView::new(presenter.scene_arena().arena().words());
     let ref_lights = build_ref_lights(ChunkCoord { x: 0, y: 0, z: 0 }, &s64, &palette);
-    let mut ref_gi_left = [0.0f32; 3];
-    let mut ref_gi_right = [0.0f32; 3];
-    let mut count = 0.0f32;
-    for py in (48..88u32).step_by(8) {
-        for dx in (0..16u32).step_by(4) {
-            let (_, gl, _) = trace_reference_pixel(
-                &view,
-                &palette,
-                &ref_lights,
-                [16.5, 13.5, 23.5],
-                0.0,
-                0.0,
-                60.0,
-                [0.0, 1.0, 0.0],
-                128,
-                128,
-                12 + dx,
-                py,
-                128,
-            );
-            let (_, gr, _) = trace_reference_pixel(
-                &view,
-                &palette,
-                &ref_lights,
-                [16.5, 13.5, 23.5],
-                0.0,
-                0.0,
-                60.0,
-                [0.0, 1.0, 0.0],
-                128,
-                128,
-                100 + dx,
-                py,
-                128,
-            );
-            for c in 0..3 {
-                ref_gi_left[c] += gl[c];
-                ref_gi_right[c] += gr[c];
-            }
-            count += 1.0;
-        }
-    }
-    for c in 0..3 {
-        ref_gi_left[c] /= count;
-        ref_gi_right[c] /= count;
-    }
+    let (ref_gi_left, ref_gi_right) =
+        sample_cornell_reference_gi(&view, &palette, &ref_lights, dim);
 
     let left_err = (gi_left[0] - ref_gi_left[0]).abs() / ref_gi_left[0].max(1e-3);
     let right_err = (gi_right[1] - ref_gi_right[1]).abs() / ref_gi_right[1].max(1e-3);
@@ -1340,7 +1392,7 @@ fn gi_outdoor_sky_hemisphere_in_shadow_matches_reference() {
     // Open neutral-white ground (y = 8) with a tall vertical stone wall at
     // x in 20..=22, y in 9..=22 casting a deep sun shadow across x in 10..=19
     // while leaving the sky hemisphere open overhead!
-    let mut outdoor = [0u16; CHUNK_VOLUME];
+    let mut outdoor = empty_chunk();
     fill_box(&mut outdoor, 0..=31, 7..=8, 0..=31, 4);
     fill_box(&mut outdoor, 20..=22, 9..=22, 6..=26, 1);
     let s64 = builder.build_for_chunk_material(&outdoor);
@@ -1358,14 +1410,15 @@ fn gi_outdoor_sky_hemisphere_in_shadow_matches_reference() {
     presenter.set_camera_angles(0.0, -0.45);
     presenter.set_sun_direction(0.82, 0.57, 0.0); // wall blocks sun onto x < 20
 
-    for f in 0..20u32 {
+    let warmup = if gpu.is_cpu_adapter { 10u32 } else { 20u32 };
+    for f in 0..warmup {
         presenter.set_frame_index(f);
         let _ = presenter.render_to_hdr_f32(&gpu.device, &gpu.queue, 1);
     }
 
-    presenter.set_frame_index(20);
+    presenter.set_frame_index(warmup);
     let (w, _, di) = presenter.render_and_readback_di(&gpu.device, &gpu.queue);
-    presenter.set_frame_index(21);
+    presenter.set_frame_index(warmup + 1);
     let (_, _, hdr_lit) = presenter.render_and_readback_hdr_lit(&gpu.device, &gpu.queue);
 
     // Shadowed ground patch directly in front of camera (x_px 20..36, y_px 36..48).

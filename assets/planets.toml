@@ -3,87 +3,177 @@ name = "start"
 planet_kind = "Starter"
 center = { x = 0, y = 0, z = 0 }
 radius = 5000
+mass_kg = 3.6745e18
 seed = 1
-surface_material = 5
-subsurface_material = 2
-core_material = 1
+surface_material = 6
+subsurface_material = 3
+core_material = 2
 has_atmosphere = true
 atmosphere_height = 8000
+scale_height_m = 1200.0
+atmosphere_gas = 1
+surface_pressure_pa = 101325.0
+surface_temperature_k = 288.0
 sea_level = 4992
-sea_material = 4
+sea_material = 5
+axial_tilt_rad = 0.4091
+rotation_period_seconds = 1200.0
 spawn_column = { x = 0, z = 0 }
 noise_params = { frequency = 0.01, amplitude = 24.0, octaves = 4, lacunarity = 2.0, gain = 0.5 }
 biome_table = ["desert", "savanna", "tropical_forest", "grassland", "temperate_forest", "swamp", "tundra", "boreal_forest", "snow_forest", "ice_desert", "taiga", "glacier"]
-cave_params = { frequency = 0.035, threshold = -0.08, warp_amplitude = 0.8, min_depth = 12, max_depth = 140, lake_chance = 0.12, crystal_chance = 0.08, mushroom_chance = 0.1 }
+cave_params = { frequency = 0.035, threshold = -0.08, warp_amplitude = 12.0, min_depth = 12, max_depth = 140, lake_chance = 0.16, crystal_chance = 0.08, mushroom_chance = 0.1 }
+satellites = [
+  { name = "luna", orbit_radius_m = 22000.0, orbital_period_seconds = 7200.0, radius_m = 600, mass_kg = 8.6e15, inclination_rad = 0.089, initial_phase_rad = 0.0, surface_material = 2 },
+]
 
 [planets.desert]
 name = "desert"
 planet_kind = "Desert"
 center = { x = 60000, y = 0, z = 0 }
 radius = 4300
+mass_kg = 1.995e18
 seed = 2
-surface_material = 1
-subsurface_material = 2
-core_material = 3
+surface_material = 2
+subsurface_material = 3
+core_material = 4
 has_atmosphere = true
 atmosphere_height = 6900
-sea_level = 0
+scale_height_m = 1050.0
+atmosphere_gas = 1
+surface_pressure_pa = 68000.0
+surface_temperature_k = 318.0
 sea_material = 0
+axial_tilt_rad = 0.4363
+rotation_period_seconds = 1480.0
 spawn_column = { x = 60000, z = 0 }
 noise_params = { frequency = 0.014, amplitude = 18.0, octaves = 3, lacunarity = 2.1, gain = 0.48 }
 biome_table = ["desert", "savanna"]
-cave_params = { frequency = 0.03, threshold = -0.02, warp_amplitude = 1.2, min_depth = 18, max_depth = 120, lake_chance = 0.02, crystal_chance = 0.06, mushroom_chance = 0.0 }
+cave_params = { frequency = 0.03, threshold = -0.02, warp_amplitude = 14.0, min_depth = 18, max_depth = 120, lake_chance = 0.02, crystal_chance = 0.06, mushroom_chance = 0.0 }
+satellites = []
 
 [planets.frozen]
 name = "frozen"
 planet_kind = "Frozen"
 center = { x = -60000, y = 0, z = 0 }
 radius = 4700
+mass_kg = 2.780e18
 seed = 3
-surface_material = 4
-subsurface_material = 1
-core_material = 3
+surface_material = 16
+subsurface_material = 2
+core_material = 4
 has_atmosphere = true
 atmosphere_height = 7500
+scale_height_m = 1100.0
+atmosphere_gas = 1
+surface_pressure_pa = 85000.0
+surface_temperature_k = 205.0
 sea_level = 4696
-sea_material = 4
+sea_material = 5
+axial_tilt_rad = 0.5236
+rotation_period_seconds = 1800.0
 spawn_column = { x = -60000, z = 0 }
 noise_params = { frequency = 0.012, amplitude = 20.0, octaves = 4, lacunarity = 2.0, gain = 0.5 }
 biome_table = ["tundra", "boreal_forest", "snow_forest", "ice_desert", "taiga", "glacier"]
-cave_params = { frequency = 0.028, threshold = -0.04, warp_amplitude = 0.6, min_depth = 10, max_depth = 150, lake_chance = 0.18, crystal_chance = 0.12, mushroom_chance = 0.04 }
+cave_params = { frequency = 0.028, threshold = -0.04, warp_amplitude = 10.0, min_depth = 10, max_depth = 150, lake_chance = 0.18, crystal_chance = 0.12, mushroom_chance = 0.04 }
+satellites = []
 
 [planets.volcanic]
 name = "volcanic"
 planet_kind = "Volcanic"
 center = { x = 0, y = 0, z = 60000 }
 radius = 4500
+mass_kg = 3.186e18
 seed = 4
-surface_material = 1
-subsurface_material = 3
-core_material = 3
+surface_material = 2
+subsurface_material = 4
+core_material = 4
 has_atmosphere = true
 atmosphere_height = 7200
-sea_level = 0
+scale_height_m = 950.0
+atmosphere_gas = 13
+surface_pressure_pa = 185000.0
+surface_temperature_k = 365.0
 sea_material = 0
+axial_tilt_rad = 0.1745
+rotation_period_seconds = 960.0
 spawn_column = { x = 0, z = 60000 }
 noise_params = { frequency = 0.02, amplitude = 30.0, octaves = 5, lacunarity = 2.2, gain = 0.55 }
 biome_table = ["desert", "savanna", "ice_desert"]
-cave_params = { frequency = 0.04, threshold = -0.03, warp_amplitude = 1.1, min_depth = 8, max_depth = 160, lake_chance = 0.0, crystal_chance = 0.15, mushroom_chance = 0.0 }
+cave_params = { frequency = 0.04, threshold = -0.03, warp_amplitude = 15.0, min_depth = 8, max_depth = 160, lake_chance = 0.0, crystal_chance = 0.15, mushroom_chance = 0.0 }
+satellites = []
 
 [planets.radiation]
 name = "radiation"
 planet_kind = "Radiation"
 center = { x = 0, y = 0, z = -60000 }
 radius = 4100
+mass_kg = 1.713e18
 seed = 5
-surface_material = 1
-subsurface_material = 3
-core_material = 3
+surface_material = 2
+subsurface_material = 4
+core_material = 4
 has_atmosphere = true
 atmosphere_height = 6600
-sea_level = 0
+scale_height_m = 800.0
+atmosphere_gas = 1
+surface_pressure_pa = 32000.0
+surface_temperature_k = 312.0
 sea_material = 0
+axial_tilt_rad = 0.6109
+rotation_period_seconds = 1080.0
 spawn_column = { x = 0, z = -60000 }
 noise_params = { frequency = 0.016, amplitude = 22.0, octaves = 4, lacunarity = 2.15, gain = 0.5 }
 biome_table = ["desert", "ice_desert", "glacier"]
-cave_params = { frequency = 0.032, threshold = -0.03, warp_amplitude = 0.9, min_depth = 14, max_depth = 132, lake_chance = 0.01, crystal_chance = 0.18, mushroom_chance = 0.02 }
+cave_params = { frequency = 0.032, threshold = -0.03, warp_amplitude = 11.0, min_depth = 14, max_depth = 132, lake_chance = 0.01, crystal_chance = 0.18, mushroom_chance = 0.02 }
+satellites = []
+
+[planets.gas_giant]
+name = "gas_giant"
+planet_kind = "GasGiant"
+center = { x = 160000, y = 0, z = 0 }
+radius = 18000
+mass_kg = 1.204e20
+seed = 6
+surface_material = 2
+subsurface_material = 4
+core_material = 4
+has_atmosphere = true
+atmosphere_height = 24000
+scale_height_m = 3600.0
+atmosphere_gas = 14
+surface_pressure_pa = 1048560.0
+surface_temperature_k = 165.0
+sea_material = 0
+axial_tilt_rad = 0.0541
+rotation_period_seconds = 600.0
+noise_params = { frequency = 0.004, amplitude = 48.0, octaves = 3, lacunarity = 2.0, gain = 0.5 }
+biome_table = ["ice_desert", "glacier"]
+cave_params = { frequency = 0.02, threshold = 1.0, warp_amplitude = 0.0, min_depth = 0, max_depth = 0, lake_chance = 0.0, crystal_chance = 0.0, mushroom_chance = 0.0 }
+satellites = [
+  { name = "europa_minor", orbit_radius_m = 52000.0, orbital_period_seconds = 9600.0, radius_m = 900, mass_kg = 2.4e16, inclination_rad = 0.03, initial_phase_rad = 1.2, surface_material = 16 },
+]
+
+[planets.asteroid_belt]
+name = "asteroid_belt"
+planet_kind = "AsteroidBelt"
+center = { x = -140000, y = 0, z = 0 }
+radius = 850
+mass_kg = 4.871e15
+seed = 7
+surface_material = 2
+subsurface_material = 2
+core_material = 4
+has_atmosphere = false
+atmosphere_height = 0
+scale_height_m = 0.0
+atmosphere_gas = 0
+surface_pressure_pa = 0.0
+surface_temperature_k = 185.0
+sea_material = 0
+axial_tilt_rad = 0.7854
+rotation_period_seconds = 420.0
+spawn_column = { x = -140000, z = 0 }
+noise_params = { frequency = 0.022, amplitude = 42.0, octaves = 4, lacunarity = 2.2, gain = 0.52 }
+biome_table = ["ice_desert", "desert"]
+cave_params = { frequency = 0.045, threshold = -0.05, warp_amplitude = 8.0, min_depth = 10, max_depth = 120, lake_chance = 0.0, crystal_chance = 0.22, mushroom_chance = 0.0 }
+satellites = []

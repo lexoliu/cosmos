@@ -1,5 +1,5 @@
 //! GPU emissive voxel light table, Walker power-weighted alias sampling table,
-//! and ReSTIR DI / ReSTIR GI parameter & reservoir layouts.
+//! and `ReSTIR` DI / `ReSTIR` GI parameter & reservoir layouts.
 //!
 //! Active emissive voxels (lava, lamps, torches, bioluminescent fungi, etc.) are
 //! extracted directly from resident L2 [`S64`] chunks into a single GPU storage
@@ -30,44 +30,57 @@ pub const SUN_ANGULAR_RADIUS_RAD: f32 = 0.00465;
 /// Hard upper bound on resident GPU emissive voxel lights (`16 384 * 48 B = 768 KiB`).
 pub const MAX_GPU_EMISSIVE_LIGHTS: usize = 16_384;
 
-/// Default initial candidate count drawn per pixel in ReSTIR DI pass 0.
+/// Default initial candidate count drawn per pixel in `ReSTIR` DI pass 0.
 pub const DEFAULT_DI_INITIAL_CANDIDATES: u32 = 16;
 
-/// Default temporal reservoir M-clamp for ReSTIR DI.
+/// Default temporal reservoir M-clamp for `ReSTIR` DI.
 pub const DEFAULT_DI_MAX_TEMPORAL_M: u32 = 20;
 
-/// Default temporal reservoir M-clamp for ReSTIR GI.
+/// Default temporal reservoir M-clamp for `ReSTIR` GI.
 pub const DEFAULT_GI_MAX_TEMPORAL_M: u32 = 16;
 
-/// Exposed face bitmask flags for [`EmissiveLightGpu::face_mask`].
+/// Exposed `+X` face flag for [`EmissiveLightGpu::face_mask`].
 pub const FACE_POS_X: u32 = 1 << 0;
+/// Exposed `-X` face flag for [`EmissiveLightGpu::face_mask`].
 pub const FACE_NEG_X: u32 = 1 << 1;
+/// Exposed `+Y` face flag for [`EmissiveLightGpu::face_mask`].
 pub const FACE_POS_Y: u32 = 1 << 2;
+/// Exposed `-Y` face flag for [`EmissiveLightGpu::face_mask`].
 pub const FACE_NEG_Y: u32 = 1 << 3;
+/// Exposed `+Z` face flag for [`EmissiveLightGpu::face_mask`].
 pub const FACE_POS_Z: u32 = 1 << 4;
+/// Exposed `-Z` face flag for [`EmissiveLightGpu::face_mask`].
 pub const FACE_NEG_Z: u32 = 1 << 5;
+/// Bitmask with all six voxel faces marked exposed.
 pub const FACE_ALL: u32 = 0x3F;
 
 /// Rec. 709 relative luminance for power-weighted light importance sampling.
 #[must_use]
 pub fn luminance(rgb: [f32; 3]) -> f32 {
-    (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]).max(0.0)
+    0.0722_f32
+        .mul_add(rgb[2], 0.7152_f32.mul_add(rgb[1], 0.2126 * rgb[0]))
+        .max(0.0)
 }
 
 /// Daylight attenuation matching `sun_strength()` in `common/camera.wgsl`.
 #[must_use]
 pub fn sun_strength_for_dir(sun_dir: [f32; 3]) -> f32 {
-    let len = (sun_dir[0] * sun_dir[0] + sun_dir[1] * sun_dir[1] + sun_dir[2] * sun_dir[2]).sqrt();
+    let len = sun_dir[2]
+        .mul_add(
+            sun_dir[2],
+            sun_dir[1].mul_add(sun_dir[1], sun_dir[0] * sun_dir[0]),
+        )
+        .sqrt();
     if len <= 1e-6 {
         return 0.0;
     }
-    ((sun_dir[1] / len) * 1.4 + 0.05).clamp(0.0, 1.0)
+    (sun_dir[1] / len).mul_add(1.4, 0.05).clamp(0.0, 1.0)
 }
 
 /// Normalize a 3D vector with a safe zenith fallback for degenerate inputs.
 #[must_use]
 fn normalize_dir(v: [f32; 3]) -> [f32; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let len = v[2].mul_add(v[2], v[1].mul_add(v[1], v[0] * v[0])).sqrt();
     if len <= 1e-6 {
         [0.0, 1.0, 0.0]
     } else {
@@ -110,6 +123,8 @@ pub struct LightTableHeader {
 }
 
 impl LightTableHeader {
+    /// Build the light-table header from the current sun direction and emissive
+    /// table summary.
     #[must_use]
     pub fn for_sun(
         sun_dir: [f32; 3],
@@ -194,27 +209,35 @@ pub struct RestirParams {
     /// `1` when the light table exceeded [`MAX_GPU_EMISSIVE_LIGHTS`] and dropped
     /// lower-power emitters (enables bounce-hit emission fallback in GI).
     pub light_table_truncated: u32,
-    pub _pad0: u32,
+    /// Explicit 16-byte alignment padding matching `_pad0` in WGSL.
+    pub pad0: u32,
 }
 
-/// Per-pixel ReSTIR DI reservoir stored in GPU storage buffers (16 bytes).
+/// Per-pixel `ReSTIR` DI reservoir stored in GPU storage buffers (16 bytes).
 /// Mirrors `DiReservoir` in `assets/shaders/common/restir.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct DiReservoirGpu {
+    /// Selected light index in `light_table.lights`, or `u32::MAX` if empty.
     pub light_index: u32,
+    /// Unbiased contribution weight `W`.
     pub weight: f32,
+    /// Clamped accumulated candidate count `M`.
     pub m: u32,
+    /// Target PDF `p_hat` at this pixel's surface.
     pub target_pdf: f32,
 }
 
-/// Per-half-res-pixel ReSTIR GI reservoir stored in GPU storage buffers (48 bytes).
+/// Per-half-res-pixel `ReSTIR` GI reservoir stored in GPU storage buffers (48 bytes).
 /// Mirrors `GiReservoir` in `assets/shaders/common/restir.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct GiReservoirGpu {
+    /// `xyz` = secondary hit world pos (surface) or ray direction (sky); `w` = sample kind.
     pub sample_pos_kind: [f32; 4],
+    /// `xyz` = secondary hit normal (surface) or `-ray_dir` (sky); `w` = sample count `M`.
     pub sample_normal_m: [f32; 4],
+    /// `rgb` = outgoing radiance at secondary hit; `w` = unbiased contribution weight `W`.
     pub radiance_w: [f32; 4],
 }
 
@@ -222,10 +245,15 @@ pub struct GiReservoirGpu {
 /// evaluation and global alias-table construction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RawEmissiveVoxel {
+    /// World-space emitter centre in metres.
     pub world_center: [f32; 3],
+    /// Source material id from the chunk S64 tree.
     pub material_id: MaterialId,
+    /// 6-bit bitmask of exposed faces (`+X, -X, +Y, -Y, +Z, -Z`).
     pub face_mask: u32,
+    /// Half-extent in metres (`0.5` for a 1 m voxel, `2.0` for a `4x4x4` cluster).
     pub half_extent: f32,
+    /// Single-face area in square metres (`1.0` for a 1 m voxel, `16.0` for `4x4x4`).
     pub area_scale: f32,
 }
 
@@ -238,6 +266,10 @@ fn is_transparent_for_light(mat: MaterialId, palette: &[MaterialGpu]) -> bool {
         .is_none_or(|entry| entry.metallic_emission_opacity_ior[2] < 0.99)
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "CHUNK_SIZE is 32, so CHUNK_SIZE - 1 = 31 always fits in u8"
+)]
 fn exposed_face_mask_for_voxel(s64: &S64, local: LocalPos, palette: &[MaterialGpu]) -> u32 {
     let x = local.x;
     let y = local.y;
@@ -266,12 +298,15 @@ fn exposed_face_mask_for_voxel(s64: &S64, local: LocalPos, palette: &[MaterialGp
     mask
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "CHUNK_SIZE is 32, which always fits in u8"
+)]
 fn exposed_face_mask_for_uniform_leaf(s64: &S64, origin: [u8; 3], palette: &[MaterialGpu]) -> u32 {
     let [ox, oy, oz] = origin;
     let axis = CHUNK_SIZE as u8;
     let mut mask = 0u32;
 
-    // +X face
     if ox + 4 >= axis {
         mask |= FACE_POS_X;
     } else {
@@ -287,7 +322,6 @@ fn exposed_face_mask_for_uniform_leaf(s64: &S64, origin: [u8; 3], palette: &[Mat
             }
         }
     }
-    // -X face
     if ox == 0 {
         mask |= FACE_NEG_X;
     } else {
@@ -303,7 +337,6 @@ fn exposed_face_mask_for_uniform_leaf(s64: &S64, origin: [u8; 3], palette: &[Mat
             }
         }
     }
-    // +Y face
     if oy + 4 >= axis {
         mask |= FACE_POS_Y;
     } else {
@@ -319,7 +352,6 @@ fn exposed_face_mask_for_uniform_leaf(s64: &S64, origin: [u8; 3], palette: &[Mat
             }
         }
     }
-    // -Y face
     if oy == 0 {
         mask |= FACE_NEG_Y;
     } else {
@@ -335,7 +367,6 @@ fn exposed_face_mask_for_uniform_leaf(s64: &S64, origin: [u8; 3], palette: &[Mat
             }
         }
     }
-    // +Z face
     if oz + 4 >= axis {
         mask |= FACE_POS_Z;
     } else {
@@ -351,7 +382,6 @@ fn exposed_face_mask_for_uniform_leaf(s64: &S64, origin: [u8; 3], palette: &[Mat
             }
         }
     }
-    // -Z face
     if oz == 0 {
         mask |= FACE_NEG_Z;
     } else {
@@ -373,6 +403,12 @@ fn exposed_face_mask_for_uniform_leaf(s64: &S64, origin: [u8; 3], palette: &[Mat
 /// Extract all exposed emissive voxels (and clustered uniform `4x4x4` emissive
 /// leaves) from a single L2 [`S64`] chunk.
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    reason = "CHUNK_SIZE is 32 and resident L2 chunk coordinates sit within +/-256 m of camera"
+)]
 pub fn extract_chunk_emissives(
     coord: ChunkCoord,
     s64: &S64,
@@ -382,9 +418,10 @@ pub fn extract_chunk_emissives(
         return Vec::new();
     }
 
-    let base_x = coord.x * CHUNK_SIZE as i32;
-    let base_y = coord.y * CHUNK_SIZE as i32;
-    let base_z = coord.z * CHUNK_SIZE as i32;
+    let chunk_axis = CHUNK_SIZE as i32;
+    let base_x = coord.x * chunk_axis;
+    let base_y = coord.y * chunk_axis;
+    let base_z = coord.z * chunk_axis;
     let mut out = Vec::new();
 
     s64.visit_l2_occupied(|local, mat, is_uniform| {
@@ -459,6 +496,11 @@ pub fn extract_scene_words_emissives(
 /// Method so the GPU can draw power-weighted candidates in O(1) time.
 ///
 /// Returns the total luminous power across `lights`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "light table length is bounded by MAX_GPU_EMISSIVE_LIGHTS (16 384), exact in f64 and u32"
+)]
 pub fn build_alias_table(lights: &mut [EmissiveLightGpu]) -> f32 {
     let n = lights.len();
     if n == 0 {
@@ -513,6 +555,12 @@ pub fn build_alias_table(lights: &mut [EmissiveLightGpu]) -> f32 {
 /// Sample one index from a built alias table given uniform `u in [0, 1)`.
 /// Mirrors `sample_emissive_light` in `assets/shaders/common/restir.wgsl`.
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "clamped u in [0, 1) times bounded light count produces a non-negative in-range index"
+)]
 pub fn sample_alias_table(lights: &[EmissiveLightGpu], u: f32) -> Option<usize> {
     if lights.is_empty() {
         return None;
@@ -614,6 +662,10 @@ impl GpuLightTable {
     /// directional sun header. Returns `true` if the emissive light list
     /// generation changed since the previous frame (signalling temporal DI
     /// reservoirs to drop stale light indices).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "packed_lights is truncated to MAX_GPU_EMISSIVE_LIGHTS (16 384), fitting in u32"
+    )]
     pub fn sync(
         &mut self,
         device: &wgpu::Device,
@@ -671,6 +723,10 @@ impl GpuLightTable {
         changed
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "exposed face count is in 1..=6, exact in f32"
+    )]
     fn rebuild_packed_table(&mut self, palette: &[MaterialGpu]) {
         self.packed_lights.clear();
         self.truncated = false;
@@ -733,31 +789,37 @@ impl GpuLightTable {
         self.total_emissive_power = build_alias_table(&mut self.packed_lights);
     }
 
+    /// Underlying GPU storage buffer (`LightTableHeader` followed by `EmissiveLightGpu` entries).
     #[must_use]
     pub const fn buffer(&self) -> &wgpu::Buffer {
         &self.buffer
     }
 
+    /// Number of active emissive voxel lights currently packed for GPU sampling.
     #[must_use]
-    pub fn emissive_count(&self) -> usize {
+    pub const fn emissive_count(&self) -> usize {
         self.packed_lights.len()
     }
 
+    /// Total luminous power across all packed emissive voxel lights.
     #[must_use]
     pub const fn total_emissive_power(&self) -> f32 {
         self.total_emissive_power
     }
 
+    /// True if the scene exceeded [`MAX_GPU_EMISSIVE_LIGHTS`] and dropped lower-power emitters.
     #[must_use]
     pub const fn is_truncated(&self) -> bool {
         self.truncated
     }
 
+    /// Monotonic generation counter incremented whenever the packed light list changes.
     #[must_use]
     pub const fn generation(&self) -> u32 {
         self.generation
     }
 
+    /// Read-only slice of the packed GPU emissive light entries.
     #[must_use]
     pub fn packed_lights(&self) -> &[EmissiveLightGpu] {
         &self.packed_lights
@@ -809,7 +871,10 @@ mod tests {
     fn extract_emissives_culls_buried_voxels_and_tracks_exposed_faces() {
         let palette = test_palette();
         let mut builder = S64Builder::new();
-        let mut voxels = [0u16; CHUNK_VOLUME];
+        let mut voxels: Box<[u16; CHUNK_VOLUME]> = vec![0u16; CHUNK_VOLUME]
+            .into_boxed_slice()
+            .try_into()
+            .expect("chunk volume matches");
 
         // 1. Free-floating emissive block at (10, 10, 10) -> all 6 faces exposed.
         voxels[LocalPos::new(10, 10, 10).to_index()] = 2;
@@ -857,12 +922,18 @@ mod tests {
 
     #[test]
     fn walker_alias_table_matches_exact_power_distribution() {
+        const SAMPLES: u32 = 100_000;
         let powers = [1.0f32, 3.0, 12.0, 0.5, 7.5, 25.0, 2.0, 9.0];
         let mut lights: Vec<EmissiveLightGpu> = powers
             .iter()
             .enumerate()
             .map(|(i, &p)| EmissiveLightGpu {
-                pos_power: [i as f32, 0.0, 0.0, p],
+                pos_power: [
+                    f32::from(u16::try_from(i).expect("small index")),
+                    0.0,
+                    0.0,
+                    p,
+                ],
                 radiance_half_extent: [1.0, 1.0, 1.0, 0.5],
                 alias_prob: 1.0,
                 alias_index: 0,
@@ -875,16 +946,19 @@ mod tests {
         assert!((total - 60.0).abs() < 1e-4);
 
         // Stratified uniform sweep over [0, 1) integrates exact alias probabilities.
-        const SAMPLES: usize = 100_000;
-        let mut counts = vec![0usize; powers.len()];
+        let mut counts = vec![0u32; powers.len()];
         for i in 0..SAMPLES {
-            let u = (i as f32 + 0.5) / (SAMPLES as f32);
-            let idx = sample_alias_table(&lights, u).expect("valid index");
+            let u = (f64::from(i) + 0.5) / f64::from(SAMPLES);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "unit-interval stratified sample fits in f32"
+            )]
+            let idx = sample_alias_table(&lights, u as f32).expect("valid index");
             counts[idx] += 1;
         }
         for (i, &p) in powers.iter().enumerate() {
-            let expected = p / total;
-            let observed = (counts[i] as f32) / (SAMPLES as f32);
+            let expected = f64::from(p) / f64::from(total);
+            let observed = f64::from(counts[i]) / f64::from(SAMPLES);
             assert!(
                 (observed - expected).abs() < 2e-3,
                 "light {i}: expected prob {expected:.4}, observed {observed:.4}"

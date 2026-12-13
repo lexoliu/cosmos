@@ -1,3 +1,8 @@
+//! Compute-driven 3D voxel renderer for Cosmos.
+//!
+//! Provides the Sparse 64-Tree (S64) hierarchy, persistent GPU scene arena,
+//! and compute-only HDR/sRGB surface presentation pipeline.
+
 #![forbid(unsafe_code)]
 
 pub mod arena;
@@ -14,6 +19,7 @@ pub mod platform;
 pub mod present;
 pub mod probe;
 pub mod quality;
+pub mod reference;
 pub mod restir;
 pub mod s64;
 pub mod scene;
@@ -47,13 +53,19 @@ pub use present::{
 };
 pub use probe::{InteractionProbe, ProbeReadback};
 pub use quality::{DynamicResolutionController, QualityTier, RenderScale};
+pub use reference::{
+    DEFAULT_REFERENCE_MAX_BOUNCES, DEFAULT_REFERENCE_SPP, DEFAULT_WARMUP_FRAMES, LinearHdrImage,
+    LinearHdrMetrics, LinearHdrTolerance, ReferenceCamera, ReferenceConfig, ReferenceRenderer,
+    ReferenceSceneBuffers, ReferenceSceneData, SnapshotTest, SnapshotVerdict, agx_tonemap_rgb,
+    compare_linear_hdr, encode_diff_heatmap_png, encode_rgb8_png, luminance,
+};
 pub use restir::{
     DEFAULT_DI_INITIAL_CANDIDATES, DEFAULT_DI_MAX_TEMPORAL_M, DEFAULT_GI_MAX_TEMPORAL_M,
     DiReservoirGpu, EmissiveLightGpu, FACE_ALL, FACE_NEG_X, FACE_NEG_Y, FACE_NEG_Z, FACE_POS_X,
     FACE_POS_Y, FACE_POS_Z, GiReservoirGpu, GpuLightTable, LightTableHeader,
     MAX_GPU_EMISSIVE_LIGHTS, RawEmissiveVoxel, RestirParams, SUN_ANGULAR_RADIUS_RAD, SUN_RADIANCE,
     build_alias_table, extract_chunk_emissives, extract_scene_words_emissives,
-    is_emissive_material, luminance, sample_alias_table, sun_strength_for_dir,
+    is_emissive_material, sample_alias_table, sun_strength_for_dir,
 };
 pub use s64::{
     ChunkRebuildInput, ChunkRebuildResult, L1_DIRTY_ALL, L1_DIRTY_EMPTY, L1DirtyMask,

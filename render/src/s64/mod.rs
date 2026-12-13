@@ -1,3 +1,5 @@
+//! Sparse 64-Tree (`2^3 -> 4^3 -> 4^3`) builder, 512-bit partial rebuilds, and LOD extraction.
+
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
 use cosmos_core::voxel::MaterialId;
 use rayon::prelude::*;
@@ -60,6 +62,7 @@ pub enum S64Lod {
 }
 
 impl S64Lod {
+    /// Decode a 2-bit LOD tag from an S64 header word.
     #[must_use]
     pub const fn from_bits(bits: u8) -> Self {
         match bits {
@@ -69,6 +72,7 @@ impl S64Lod {
         }
     }
 
+    /// Encode this LOD level as a 2-bit header field value.
     #[must_use]
     pub const fn as_u64(self) -> u64 {
         self as u64
@@ -127,18 +131,26 @@ pub const fn l1_dirty_count(mask: &L1DirtyMask) -> u32 {
 /// Input item for [`rebuild_chunks_parallel`].
 #[derive(Debug, Clone, Copy)]
 pub struct ChunkRebuildInput<'a> {
+    /// World chunk coordinate being rebuilt.
     pub coord: ChunkCoord,
+    /// Previously encoded S64 tree for incremental leaf reuse, if resident.
     pub existing: Option<&'a S64>,
+    /// Flat dense `32^3` chunk material array.
     pub material: &'a [MaterialId; CHUNK_VOLUME],
+    /// 512-bit L1 dirty mask selecting which `4x4x4` leaves must be resampled.
     pub dirty_mask: L1DirtyMask,
+    /// Target S64 LOD level to emit.
     pub target_lod: S64Lod,
 }
 
 /// Output item from [`rebuild_chunks_parallel`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkRebuildResult {
+    /// World chunk coordinate that was rebuilt.
     pub coord: ChunkCoord,
+    /// Rebuilt S64 tree at the requested LOD.
     pub s64: S64,
+    /// Leaf and octant reuse statistics from the build.
     pub stats: PartialRebuildStats,
 }
 
@@ -182,14 +194,17 @@ pub fn rebuild_chunks_parallel(inputs: &[ChunkRebuildInput<'_>]) -> Vec<ChunkReb
         .collect()
 }
 
+/// Compressed 3-level hybrid Sparse 64-Tree (`2^3 -> 4^3 -> 4^3`) for one `32^3` chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct S64 {
+    /// Packed `u64` S64 words (header, branches, leaf descriptors/dominant IDs, and mixed payloads).
     pub data: Box<[u64]>,
 }
 
 impl S64 {
+    /// Wrap a pre-encoded S64 `u64` word slice.
     #[must_use]
-    pub fn new(data: Box<[u64]>) -> Self {
+    pub const fn new(data: Box<[u64]>) -> Self {
         Self { data }
     }
 
@@ -207,11 +222,15 @@ impl S64 {
 
     /// Byte size of the packed S64 payload.
     #[must_use]
-    pub fn byte_len(&self) -> usize {
+    pub const fn byte_len(&self) -> usize {
         self.data.len() * std::mem::size_of::<u64>()
     }
 
     /// Dominant non-empty `MaterialId` for `16^3` octant `root_index` (`0..8`), or `0` if empty.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `root_index >= 8`.
     #[must_use]
     pub fn octant_dominant_material(&self, root_index: usize) -> MaterialId {
         assert!(root_index < ROOT_CHILDREN, "octant index out of bounds");
@@ -222,6 +241,10 @@ impl S64 {
     /// Dominant non-empty `MaterialId` for `4^3` leaf `(root_index, leaf_index)`, or `0` if empty.
     ///
     /// On L0 trees, returns the containing octant's dominant material.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `root_index >= 8` or `leaf_index >= 64`.
     #[must_use]
     pub fn leaf_dominant_material(&self, root_index: usize, leaf_index: usize) -> MaterialId {
         assert!(root_index < ROOT_CHILDREN, "octant index out of bounds");
@@ -346,6 +369,10 @@ impl S64 {
     /// set to the leaf's minimum corner; mixed-leaf voxels are reported with
     /// `is_uniform = false` and `local` set to each non-empty voxel's position.
     /// Non-L2 trees return immediately without visiting anything.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "local voxel coordinates inside a 32^3 chunk always fit in 0..32 (u8)"
+    )]
     pub fn visit_l2_occupied<F>(&self, mut visit: F)
     where
         F: FnMut(LocalPos, MaterialId, bool),
@@ -425,6 +452,7 @@ impl S64 {
     }
 }
 
+/// Reusable scratch workspace for full and 512-bit incremental [`S64`] builds.
 #[derive(Debug, Default)]
 pub struct S64Builder {
     buffer: Vec<u64>,
@@ -434,6 +462,7 @@ pub struct S64Builder {
 }
 
 impl S64Builder {
+    /// Allocate an empty reusable [`S64Builder`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -454,7 +483,7 @@ impl S64Builder {
         match target_lod {
             S64Lod::L2 => self.build_for_chunk_material(material),
             S64Lod::L1 => self.build_l1_direct(material),
-            S64Lod::L0 => self.build_l0_direct(material),
+            S64Lod::L0 => build_l0_direct(material),
         }
     }
 
@@ -471,6 +500,10 @@ impl S64Builder {
     }
 
     /// Like [`Self::rebuild_partial`], also returning leaf/octant reuse statistics.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `existing` contains a malformed S64 header or out-of-bounds leaf offsets.
     pub fn rebuild_partial_with_stats(
         &mut self,
         existing: Option<&S64>,
@@ -502,93 +535,114 @@ impl S64Builder {
         let mut root_mask = 0u8;
         let mut octant_dominants = [0u16; ROOT_CHILDREN];
 
-        for root_index in 0..ROOT_CHILDREN {
+        for (root_index, octant_slot) in octant_dominants.iter_mut().enumerate() {
             let octant_dirty = dirty_mask[root_index];
             let prev_branch = reusable.and_then(|layout| layout.branch_for_root(root_index));
-
-            if let Some(prev_layout) = reusable
-                && octant_dirty == 0
-            {
-                stats.reused_octants += 1;
-                if let Some(prev_branch) = prev_branch {
-                    root_mask |= 1u8 << root_index;
-                    octant_dominants[root_index] = prev_branch.dominant_material;
-                    let leaf_base = self.leaves.len();
-                    let count = prev_branch.mask.count_ones() as usize;
-                    stats.reused_leaves += count;
-                    for offset in 0..count {
-                        let global_idx = prev_branch.leaf_base + offset;
-                        self.copy_leaf_from_layout(prev_layout, global_idx);
-                    }
-                    self.branches.push(BranchRecord {
-                        mask: prev_branch.mask,
-                        leaf_base,
-                        dominant_material: prev_branch.dominant_material,
-                    });
-                }
-                continue;
-            }
-
-            let root_base = root_child_base(root_index);
-            let mut branch_mask = 0u64;
-            let leaf_base = self.leaves.len();
-            let mut leaf_dominants = [0u16; LEAF_VOLUME];
-            let mut leaf_dominant_count = 0usize;
-
-            for leaf_index in 0..LEAF_VOLUME {
-                let leaf_bit = 1u64 << leaf_index;
-                let is_dirty = reusable.is_none() || (octant_dirty & leaf_bit) != 0;
-
-                if !is_dirty {
-                    if let (Some(prev_layout), Some(prev_branch)) = (reusable, prev_branch)
-                        && prev_branch.mask & leaf_bit != 0
-                    {
-                        let prev_rank = rank_bits(prev_branch.mask, leaf_index);
-                        let global_idx = prev_branch.leaf_base + prev_rank;
-                        let dominant = self.copy_leaf_from_layout(prev_layout, global_idx);
-                        branch_mask |= leaf_bit;
-                        leaf_dominants[leaf_dominant_count] = dominant;
-                        leaf_dominant_count += 1;
-                        stats.reused_leaves += 1;
-                    }
-                    continue;
-                }
-
-                stats.rebuilt_leaves += 1;
-                let leaf_materials = sample_leaf(material, root_base, leaf_index);
-                let dominant = dominant_material_of(&leaf_materials);
-                if dominant == 0 {
-                    continue;
-                }
-                branch_mask |= leaf_bit;
-                leaf_dominants[leaf_dominant_count] = dominant;
-                leaf_dominant_count += 1;
-                if let Some(uniform) = uniform_material(&leaf_materials) {
-                    self.leaves
-                        .push(LeafDescriptor::Uniform { material: uniform });
-                } else {
-                    let payload_offset = self.payload.len();
-                    self.payload.extend(pack_materials(&leaf_materials));
-                    self.leaves.push(LeafDescriptor::Mixed {
-                        payload_offset,
-                        dominant_material: dominant,
-                    });
-                }
-            }
-
-            if branch_mask != 0 {
-                let octant_dominant = dominant_material_of(&leaf_dominants[..leaf_dominant_count]);
+            if let Some(dominant) = self.rebuild_or_reuse_octant(
+                root_index,
+                octant_dirty,
+                reusable,
+                prev_branch,
+                material,
+                &mut stats,
+            ) {
                 root_mask |= 1u8 << root_index;
-                octant_dominants[root_index] = octant_dominant;
-                self.branches.push(BranchRecord {
-                    mask: branch_mask,
-                    leaf_base,
-                    dominant_material: octant_dominant,
-                });
+                *octant_slot = dominant;
             }
         }
 
         let chunk_dominant = dominant_material_of(&octant_dominants);
+        (self.serialize_l2_buffer(root_mask, chunk_dominant), stats)
+    }
+
+    fn rebuild_or_reuse_octant(
+        &mut self,
+        root_index: usize,
+        octant_dirty: u64,
+        reusable: Option<S64Layout<'_>>,
+        prev_branch: Option<BranchRecord>,
+        material: &[MaterialId; CHUNK_VOLUME],
+        stats: &mut PartialRebuildStats,
+    ) -> Option<MaterialId> {
+        if let Some(prev_layout) = reusable
+            && octant_dirty == 0
+        {
+            stats.reused_octants += 1;
+            let prev_branch = prev_branch?;
+            let leaf_base = self.leaves.len();
+            let count = prev_branch.mask.count_ones() as usize;
+            stats.reused_leaves += count;
+            for offset in 0..count {
+                self.copy_leaf_from_layout(prev_layout, prev_branch.leaf_base + offset);
+            }
+            self.branches.push(BranchRecord {
+                mask: prev_branch.mask,
+                leaf_base,
+                dominant_material: prev_branch.dominant_material,
+            });
+            return Some(prev_branch.dominant_material);
+        }
+
+        let root_base = root_child_base(root_index);
+        let mut branch_mask = 0u64;
+        let leaf_base = self.leaves.len();
+        let mut leaf_dominants = [0u16; LEAF_VOLUME];
+        let mut leaf_dominant_count = 0usize;
+
+        for leaf_index in 0..LEAF_VOLUME {
+            let leaf_bit = 1u64 << leaf_index;
+            let is_dirty = reusable.is_none() || (octant_dirty & leaf_bit) != 0;
+
+            if !is_dirty {
+                if let (Some(prev_layout), Some(prev_branch)) = (reusable, prev_branch)
+                    && prev_branch.mask & leaf_bit != 0
+                {
+                    let prev_rank = rank_bits(prev_branch.mask, leaf_index);
+                    let dominant =
+                        self.copy_leaf_from_layout(prev_layout, prev_branch.leaf_base + prev_rank);
+                    branch_mask |= leaf_bit;
+                    leaf_dominants[leaf_dominant_count] = dominant;
+                    leaf_dominant_count += 1;
+                    stats.reused_leaves += 1;
+                }
+                continue;
+            }
+
+            stats.rebuilt_leaves += 1;
+            let leaf_materials = sample_leaf(material, root_base, leaf_index);
+            let dominant = dominant_material_of(&leaf_materials);
+            if dominant == 0 {
+                continue;
+            }
+            branch_mask |= leaf_bit;
+            leaf_dominants[leaf_dominant_count] = dominant;
+            leaf_dominant_count += 1;
+            if let Some(uniform) = uniform_material(&leaf_materials) {
+                self.leaves
+                    .push(LeafDescriptor::Uniform { material: uniform });
+            } else {
+                let payload_offset = self.payload.len();
+                self.payload.extend(pack_materials(&leaf_materials));
+                self.leaves.push(LeafDescriptor::Mixed {
+                    payload_offset,
+                    dominant_material: dominant,
+                });
+            }
+        }
+
+        if branch_mask == 0 {
+            return None;
+        }
+        let octant_dominant = dominant_material_of(&leaf_dominants[..leaf_dominant_count]);
+        self.branches.push(BranchRecord {
+            mask: branch_mask,
+            leaf_base,
+            dominant_material: octant_dominant,
+        });
+        Some(octant_dominant)
+    }
+
+    fn serialize_l2_buffer(&mut self, root_mask: u8, chunk_dominant: MaterialId) -> S64 {
         self.buffer.clear();
         self.buffer
             .reserve(1 + self.branches.len() * 2 + self.leaves.len() + self.payload.len());
@@ -621,7 +675,7 @@ impl S64Builder {
             });
         }
         self.buffer.extend_from_slice(&self.payload);
-        (S64::new(self.buffer.clone().into_boxed_slice()), stats)
+        S64::new(self.buffer.clone().into_boxed_slice())
     }
 
     fn copy_leaf_from_layout(
@@ -714,32 +768,32 @@ impl S64Builder {
         }
         S64::new(self.buffer.clone().into_boxed_slice())
     }
+}
 
-    fn build_l0_direct(&mut self, material: &[MaterialId; CHUNK_VOLUME]) -> S64 {
-        let mut root_mask = 0u8;
-        let mut octant_dominants = [0u16; ROOT_CHILDREN];
+fn build_l0_direct(material: &[MaterialId; CHUNK_VOLUME]) -> S64 {
+    let mut root_mask = 0u8;
+    let mut octant_dominants = [0u16; ROOT_CHILDREN];
 
-        for (root_index, octant_slot) in octant_dominants.iter_mut().enumerate() {
-            let root_base = root_child_base(root_index);
-            let mut octant_leaves = [0u16; LEAF_VOLUME];
-            let mut octant_leaf_count = 0usize;
-            for leaf_index in 0..LEAF_VOLUME {
-                let leaf_materials = sample_leaf(material, root_base, leaf_index);
-                let dominant = dominant_material_of(&leaf_materials);
-                if dominant != 0 {
-                    octant_leaves[octant_leaf_count] = dominant;
-                    octant_leaf_count += 1;
-                }
-            }
-            if octant_leaf_count > 0 {
-                root_mask |= 1u8 << root_index;
-                *octant_slot = dominant_material_of(&octant_leaves[..octant_leaf_count]);
+    for (root_index, octant_slot) in octant_dominants.iter_mut().enumerate() {
+        let root_base = root_child_base(root_index);
+        let mut octant_leaves = [0u16; LEAF_VOLUME];
+        let mut octant_leaf_count = 0usize;
+        for leaf_index in 0..LEAF_VOLUME {
+            let leaf_materials = sample_leaf(material, root_base, leaf_index);
+            let dominant = dominant_material_of(&leaf_materials);
+            if dominant != 0 {
+                octant_leaves[octant_leaf_count] = dominant;
+                octant_leaf_count += 1;
             }
         }
-
-        let chunk_dominant = dominant_material_of(&octant_dominants);
-        pack_l0_words(root_mask, chunk_dominant, &octant_dominants)
+        if octant_leaf_count > 0 {
+            root_mask |= 1u8 << root_index;
+            *octant_slot = dominant_material_of(&octant_leaves[..octant_leaf_count]);
+        }
     }
+
+    let chunk_dominant = dominant_material_of(&octant_dominants);
+    pack_l0_words(root_mask, chunk_dominant, &octant_dominants)
 }
 
 fn pack_l0_words(
@@ -901,7 +955,7 @@ impl<'a> S64Layout<'a> {
         ((word >> shift) & 0xFFFF) as MaterialId
     }
 
-    fn payload_base(self) -> usize {
+    const fn payload_base(self) -> usize {
         1 + self.branch_count * 2 + self.leaf_count
     }
 }
@@ -969,7 +1023,7 @@ fn sample_leaf(
     leaf_materials
 }
 
-fn root_child_base(root_index: usize) -> [usize; 3] {
+const fn root_child_base(root_index: usize) -> [usize; 3] {
     [
         (root_index % ROOT_AXIS_SPLIT) * ROOT_CHILD_AXIS,
         ((root_index / ROOT_AXIS_SPLIT) % ROOT_AXIS_SPLIT) * ROOT_CHILD_AXIS,
@@ -977,13 +1031,13 @@ fn root_child_base(root_index: usize) -> [usize; 3] {
     ]
 }
 
-fn leaf_voxel_index(local: LocalPos) -> usize {
-    (usize::from(local.x) % LEAF_AXIS)
-        + ((usize::from(local.y) % LEAF_AXIS) * LEAF_AXIS)
-        + ((usize::from(local.z) % LEAF_AXIS) * LEAF_AXIS * LEAF_AXIS)
+const fn leaf_voxel_index(local: LocalPos) -> usize {
+    (local.x as usize % LEAF_AXIS)
+        + ((local.y as usize % LEAF_AXIS) * LEAF_AXIS)
+        + ((local.z as usize % LEAF_AXIS) * LEAF_AXIS * LEAF_AXIS)
 }
 
-fn rank_bits(mask: u64, child_index: usize) -> usize {
+const fn rank_bits(mask: u64, child_index: usize) -> usize {
     let prefix_mask = if child_index == 0 {
         0
     } else {
@@ -1046,10 +1100,17 @@ mod tests {
         rebuild_chunks_parallel,
     };
 
+    fn boxed_chunk(fill: u16) -> Box<[u16; super::CHUNK_VOLUME]> {
+        vec![fill; super::CHUNK_VOLUME]
+            .into_boxed_slice()
+            .try_into()
+            .expect("chunk volume matches")
+    }
+
     #[test]
     fn empty_chunk_compresses_to_header_only() {
         let mut builder = S64Builder::new();
-        let materials = [0u16; super::CHUNK_VOLUME];
+        let materials = boxed_chunk(0);
 
         let s64 = builder.build_for_chunk_material(&materials);
 
@@ -1069,7 +1130,7 @@ mod tests {
     #[test]
     fn uniform_solid_chunk_uses_uniform_leaf_records() {
         let mut builder = S64Builder::new();
-        let materials = [7u16; super::CHUNK_VOLUME];
+        let materials = boxed_chunk(7);
 
         let s64 = builder.build_for_chunk_material(&materials);
 
@@ -1086,7 +1147,7 @@ mod tests {
     #[test]
     fn mixed_leaf_serialization_round_trips_materials() {
         let mut builder = S64Builder::new();
-        let mut materials = [0u16; super::CHUNK_VOLUME];
+        let mut materials = boxed_chunk(0);
         for z in 0..4 {
             for y in 0..4 {
                 for x in 0..4 {
@@ -1111,7 +1172,7 @@ mod tests {
     #[test]
     fn sparse_materials_query_match_flat_chunk() {
         let mut builder = S64Builder::new();
-        let mut materials = [0u16; super::CHUNK_VOLUME];
+        let mut materials = boxed_chunk(0);
         let samples = [
             (LocalPos::new(1, 2, 3), 9u16),
             (LocalPos::new(15, 15, 15), 4u16),
@@ -1141,7 +1202,7 @@ mod tests {
     #[test]
     fn dominant_materials_stored_on_l0_and_l1_nodes() {
         let mut builder = S64Builder::new();
-        let mut materials = [0u16; super::CHUNK_VOLUME];
+        let mut materials = boxed_chunk(0);
 
         // Octant 0 (0..16)^3: mostly material 3, with a few voxels of material 9
         for z in 0..16u8 {
@@ -1201,7 +1262,7 @@ mod tests {
     #[test]
     fn partial_rebuild_single_voxel_touches_one_leaf_and_matches_full_build() {
         let mut builder = S64Builder::new();
-        let mut materials = [4u16; super::CHUNK_VOLUME];
+        let mut materials = boxed_chunk(4);
         // Carve a mixed pattern in multiple octants so we exercise mixed & uniform reuse.
         for x in 0..32u8 {
             materials[LocalPos::new(x, 12, 5).to_index()] = 0;
@@ -1235,7 +1296,7 @@ mod tests {
     #[test]
     fn partial_rebuild_can_empty_and_repopulate_leaves_and_octants() {
         let mut builder = S64Builder::new();
-        let mut materials = [0u16; super::CHUNK_VOLUME];
+        let mut materials = boxed_chunk(0);
         let p1 = LocalPos::new(2, 2, 2);
         let p2 = LocalPos::new(30, 30, 30);
         materials[p1.to_index()] = 6;
@@ -1261,9 +1322,9 @@ mod tests {
     #[test]
     fn parallel_partial_rebuild_matches_sequential_builds() {
         let mut builder = S64Builder::new();
-        let mut chunks: Vec<(ChunkCoord, [u16; super::CHUNK_VOLUME], super::S64)> = (0..12)
+        let mut chunks: Vec<(ChunkCoord, Box<[u16; super::CHUNK_VOLUME]>, super::S64)> = (0..12)
             .map(|i| {
-                let mut mats = [u16::try_from(i % 5 + 1).expect("mat"); super::CHUNK_VOLUME];
+                let mut mats = boxed_chunk(u16::try_from(i % 5 + 1).expect("mat"));
                 mats[LocalPos::new(3, 3, 3).to_index()] = 0;
                 let s64 = builder.build_for_chunk_material(&mats);
                 (ChunkCoord { x: i, y: 0, z: -i }, mats, s64)

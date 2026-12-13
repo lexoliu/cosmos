@@ -20,6 +20,7 @@
 //!include "common/camera.wgsl"
 //!include "common/material.wgsl"
 //!include "common/noise.wgsl"
+//!include "common/brdf.wgsl"
 
 /// Corner ambient occlusion: count occupied neighbours around the hit face.
 ///
@@ -52,21 +53,6 @@ fn voxel_ao(hit_voxel: vec3<i32>, normal: vec3<f32>) -> f32 {
     if (voxel_occupied(root - tangent_a + tangent_b)) { occupied += 1; }
     if (voxel_occupied(root - tangent_a - tangent_b)) { occupied += 1; }
     return mix(1.0, 0.55, f32(occupied) / 8.0);
-}
-
-/// Palette albedo, broken up per voxel and per texel.
-fn shaded_albedo(material: u32, world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
-    let base = material_albedo_of(material);
-    let voxel_tint = mix(0.92, 1.06, noise_hash3(floor(world_pos)));
-    let detail = surface_detail(surface_uv(world_pos, normal));
-    // Rough materials get more visible grain than polished ones.
-    let amplitude = mix(0.12, 0.42, material_roughness_of(material));
-    let modulation = clamp(1.0 + detail * amplitude, 0.55, 1.45);
-    return base * voxel_tint * modulation;
-}
-
-fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-    return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
 fn safe_decode_normal(encoded: vec3<u32>) -> vec3<f32> {

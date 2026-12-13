@@ -30,6 +30,10 @@ const PRESENT_SHADERS: &[(&str, &str)] = &[
         "present_upscale_rgba16f.wgsl",
         sources::PRESENT_UPSCALE_RGBA16F_WGSL,
     ),
+    (
+        "reference_pathtrace.wgsl",
+        sources::REFERENCE_PATHTRACE_WGSL,
+    ),
 ];
 
 fn all_shaders() -> Vec<(&'static str, &'static str)> {

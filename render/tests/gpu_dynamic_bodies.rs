@@ -200,17 +200,43 @@ fn rotated_voxel_body_renders_accurate_orientation_and_normals_without_mutating_
     );
 
     let aligned = presenter.render_to_hdr_f32(&gpu.device, &gpu.queue, 1);
-    let row = 48usize;
-    let aligned_left = aligned.rgba[row * 96 + 40];
-    let aligned_right = aligned.rgba[row * 96 + 56];
+    let patch_avg_rgba = |frame: &cosmos_render::PresentedHdrFrame,
+                          x0: usize,
+                          x1: usize,
+                          y0: usize,
+                          y1: usize|
+     -> [f32; 4] {
+        let mut sum = [0.0f32; 4];
+        let mut count = 0.0f32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = frame.rgba[y * frame.width as usize + x];
+                for c in 0..4 {
+                    sum[c] += p[c];
+                }
+                count += 1.0;
+            }
+        }
+        [
+            sum[0] / count,
+            sum[1] / count,
+            sum[2] / count,
+            sum[3] / count,
+        ]
+    };
+    // Average across multi-pixel patches on the left and right halves of the
+    // +Z face to smooth out per-texel procedural normal/albedo noise and 1-spp
+    // GI jitter across GPU and CPU (`lavapipe`) drivers.
+    let aligned_left = patch_avg_rgba(&aligned, 34, 45, 42, 54);
+    let aligned_right = patch_avg_rgba(&aligned, 51, 62, 42, 54);
     let aligned_ratio = aligned_right[0] / aligned_left[0].max(1e-4);
     assert!(
         aligned_left[0] > aligned_left[2] * 2.5 && aligned_right[0] > aligned_right[2] * 2.5,
         "axis-aligned red cube must render red: left={aligned_left:?}, right={aligned_right:?}"
     );
     assert!(
-        (0.75..=1.35).contains(&aligned_ratio),
-        "axis-aligned front face should shade roughly symmetrically: left={aligned_left:?}, right={aligned_right:?}"
+        (0.65..=1.55).contains(&aligned_ratio),
+        "axis-aligned front face should shade roughly symmetrically: left={aligned_left:?}, right={aligned_right:?}, ratio={aligned_ratio}"
     );
 
     // 2. Rotate 45 deg around Y via descriptor-only transform update.
@@ -226,14 +252,14 @@ fn rotated_voxel_body_renders_accurate_orientation_and_normals_without_mutating_
 
     let rotated = presenter.render_to_hdr_f32(&gpu.device, &gpu.queue, 1);
     drop(gpu);
-    let rot_left = rotated.rgba[row * 96 + 40];
-    let rot_right = rotated.rgba[row * 96 + 56];
+    let rot_left = patch_avg_rgba(&rotated, 36, 44, 44, 52);
+    let rot_right = patch_avg_rgba(&rotated, 52, 60, 44, 52);
     assert!(
         rot_left[0] > rot_left[2] * 2.0 && rot_right[0] > rot_right[2] * 2.0,
         "rotated cube must render red on both visible faces: left={rot_left:?}, right={rot_right:?}"
     );
     assert!(
-        rot_right[0] > rot_left[0] * 2.5,
+        rot_right[0] > rot_left[0] * 4.0,
         "45 deg rotated right face (+0.707, 0, +0.707) must be much brighter than left face (-0.707, 0, +0.707) under +X sun: left={rot_left:?}, right={rot_right:?}"
     );
 
@@ -765,25 +791,26 @@ fn reference_pathtracer_renders_rotated_dynamic_voxel_body_with_normals_and_shad
         .expect("insert static floor");
     presenter.flush_scene_arena(&gpu.device, &gpu.queue);
 
-    // 45 deg Y-rotated red dynamic cube hovering just above the floor at (16, 7.5, -10).
+    // 45 deg Y-rotated red dynamic cube resting right above the floor at (16, 7.0, -10).
     let cube = box_chunk(0, 6, 0, 6, 0, 6, 1);
     let rot_45 = quat_from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_4);
     presenter
         .upsert_dynamic_body_chunks(
             99,
-            centered_transform([16.0, 7.5, -10.0], [3.0, 3.0, 3.0], rot_45),
+            centered_transform([16.0, 7.0, -10.0], [3.0, 3.0, 3.0], rot_45),
             DYNAMIC_BODY_DEFAULT_FLAGS,
             [(ChunkCoord { x: 0, y: 0, z: 0 }, &*cube)],
         )
         .expect("insert rotated dynamic body");
 
-    presenter.set_camera_origin(16, 8, 0);
+    presenter.set_camera_origin(16, 11, -1);
     presenter.set_camera_offset(0.0, 0.0, 0.0);
-    presenter.set_camera_angles(0.0, -0.10);
+    presenter.set_camera_angles(0.0, -0.42);
     // Strong sun from +X and above so the cube's +Z rotated face (+0.707, 0, +0.707)
     // is sunlit, its -X rotated face (-0.707, 0, +0.707) is shaded, and the cube
-    // casts a directional shadow onto the static white floor just to its left (-X).
-    presenter.set_sun_direction(0.62, 0.76, 0.19);
+    // casts a large, unobstructed directional shadow across the visible white floor
+    // to its -X side.
+    presenter.set_sun_direction(0.72, 0.68, 0.14);
     presenter.set_exposure(1.0);
     presenter.flush_dynamic_bodies(&gpu.device, &gpu.queue);
 
@@ -801,25 +828,40 @@ fn reference_pathtracer_renders_rotated_dynamic_voxel_body_with_normals_and_shad
     drop(gpu);
     assert!(ref_img.all_finite());
 
+    let patch_avg_rgb = |x0: u32, x1: u32, y0: u32, y1: u32| -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let mut count = 0.0f32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = ref_img.pixel(x, y);
+                sum[0] += p[0];
+                sum[1] += p[1];
+                sum[2] += p[2];
+                count += 1.0;
+            }
+        }
+        [sum[0] / count, sum[1] / count, sum[2] / count]
+    };
+
     // Left rotated face vs right rotated face on the dynamic cube in REFERENCE_MODE.
-    let left_face = ref_img.pixel(26, 30);
-    let right_face = ref_img.pixel(38, 30);
+    let left_face = patch_avg_rgb(24, 29, 30, 36);
+    let right_face = patch_avg_rgb(33, 39, 30, 36);
     assert!(
         right_face[0] > right_face[2] * 2.0 && left_face[0] > left_face[2] * 1.5,
         "REFERENCE_MODE must render rotated dynamic body red on both faces: L={left_face:?}, R={right_face:?}"
     );
     assert!(
-        right_face[0] > left_face[0] * 2.0,
+        right_face[0] > left_face[0] * 2.5,
         "REFERENCE_MODE rotated right face must be brighter than left face under +X sun: L={left_face:?}, R={right_face:?}"
     );
 
-    // Shadow cast onto the static white floor to the -X side vs sunlit floor on the +X side.
-    // Under multi-bounce path tracing, the shadowed white floor still receives hemisphere
-    // sky GI (~1.5), while blocking direct sun drops total radiance by ~0.85 (~35%).
-    let shadowed_floor = rgb_luminance(ref_img.pixel(19, 45));
-    let lit_floor = rgb_luminance(ref_img.pixel(50, 45));
+    // Shadow cast onto the static white floor to the -X side (x=16..22, y=36..41)
+    // vs sunlit white floor on the +X side (x=46..54, y=36..41). Averaging a patch
+    // keeps variance negligible even at 8 spp on CPU (`lavapipe`).
+    let shadowed_floor = rgb_luminance(patch_avg_rgb(16, 22, 36, 41));
+    let lit_floor = rgb_luminance(patch_avg_rgb(46, 54, 36, 41));
     assert!(
-        shadowed_floor < lit_floor * 0.75 && (lit_floor - shadowed_floor) > 0.5,
+        shadowed_floor < lit_floor * 0.40 && (lit_floor - shadowed_floor) > 1.0,
         "REFERENCE_MODE dynamic body must cast directional shadow onto static floor: shadowed={shadowed_floor}, lit={lit_floor}"
     );
 }

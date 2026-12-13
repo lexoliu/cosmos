@@ -11,7 +11,7 @@ use cosmos_net::{PlayerId, SubscribeRegion, VoxelChange};
 use cosmos_physics::VoxelBody;
 use cosmos_script::{ComputeChip, ProcessorId, ScriptModule, ScriptSource};
 use cosmos_simulate::SimKind;
-use cosmos_storage::ScriptRecord;
+use cosmos_storage::{CreatureRecord, ScriptRecord};
 use cosmos_voxel::{ChunkData, L1DirtyMask};
 use glam::{DQuat, DVec3, Vec3};
 use serde::{Deserialize, Serialize};
@@ -543,6 +543,8 @@ pub struct PersistenceBatch {
     pub wal_events: Vec<EngineWalEvent>,
     /// Updated script records to persist.
     pub scripts: Vec<ScriptRecord>,
+    /// Active and frozen fauna records to persist into `CREATURE_TABLE`.
+    pub creatures: Vec<CreatureRecord>,
 }
 
 /// Lifecycle and diagnostic events emitted by `cosmos-engine` on a bounded channel.

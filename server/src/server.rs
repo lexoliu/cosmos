@@ -7,10 +7,6 @@ use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
-use cosmos_audio::{
-    AcousticMedium, AudioListenerState, STANDARD_AIR_SOUND_SPEED_MPS, VoiceListenerTarget,
-    VoiceRouting, VoiceSenderState,
-};
 use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::achievement::{AchievementRegistry, PlayerAchievements};
 use cosmos_core::actor::{
@@ -32,12 +28,16 @@ use cosmos_core::material::MaterialRegistry;
 use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
 use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_engine::{
+    AuthoritativeSimulation, SimulationConfig, VoiceAcousticMedium, VoiceListenerState,
+    VoiceListenerTarget, VoiceRouting, VoiceSenderState, classify_voice_medium,
+};
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
 use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
 use cosmos_industry::{
     AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState,
     MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
-    machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
+    machine_power_demand_milliwatts, power_satisfaction_milli,
 };
 use cosmos_net::{
     AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ClientPacket, PlayerId, PlayerPresence,
@@ -72,11 +72,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, MissedTickBehavior};
 use tracing::{info, warn};
 
-pub const SERVER_TICK_MILLIS: u64 = 50;
+pub const SERVER_TICK_MILLIS: u64 = cosmos_engine::TICK_INTERVAL_MILLIS;
 pub const CREATURE_RESPAWN_INTERVAL_TICKS: u64 = 180;
 pub const DIRTY_FLUSH_INTERVAL_TICKS: u64 = 100;
-const STANDARD_ATMOSPHERE_PRESSURE_PA: f32 = cosmos_core::voxel::STANDARD_ATMOSPHERE_PASCAL;
-const THIN_ATMOSPHERE_DENSITY_CUTOFF: f32 = 0.75;
 const INVITE_CODE_PREFIX: &str = "INV";
 const INVITE_ID_BYTES: usize = 8;
 const INVITE_ID_ENCODED_LEN: usize = 13;
@@ -925,6 +923,8 @@ pub struct Server {
     config_path: PathBuf,
     file_config: ServerFileConfig,
     world: GameWorld,
+    simulation: AuthoritativeSimulation,
+    sim_config: SimulationConfig,
     active_planet: PlanetDef,
     items: ItemRegistry,
     materials: MaterialRegistry,
@@ -984,6 +984,8 @@ impl Server {
             .clone();
         let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
         world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
+        let simulation =
+            AuthoritativeSimulation::new(&materials).expect("init authoritative simulation");
         let script_validator = ScriptValidator::new().expect("create script validator");
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
         let storage = StorageDatabase::open(storage_path).expect("open server storage");
@@ -996,6 +998,8 @@ impl Server {
             config_path,
             file_config,
             world,
+            simulation,
+            sim_config: SimulationConfig::default(),
             active_planet,
             items,
             materials,
@@ -1058,6 +1062,8 @@ impl Server {
         server
             .world
             .prewarm_spawn_area(&server.active_planet, server.config.spawn_area());
+        server.simulation = AuthoritativeSimulation::new(&server.materials)
+            .expect("reinit authoritative simulation");
         server.restore_chunks();
         server.restore_placed_voxels();
         server.machine_blocks.clear();
@@ -1549,7 +1555,7 @@ impl Server {
                 .clone();
             let target = VoiceListenerTarget::new(
                 listener.player.0,
-                AudioListenerState {
+                VoiceListenerState {
                     position: listener.position,
                     medium: self.voice_medium_at(listener.position),
                 },
@@ -2485,30 +2491,12 @@ impl Server {
         }
     }
 
-    fn voice_medium_at(&mut self, position: WorldPos) -> AcousticMedium {
+    fn voice_medium_at(&mut self, position: WorldPos) -> VoiceAcousticMedium {
         let water = self
             .materials
             .id_of("water")
             .expect("materials.toml must define water");
-        let voxel = self.world.get_voxel_lazy(position);
-        if voxel.material == water {
-            return AcousticMedium::Underwater;
-        }
-        if voxel.pressure_pascal() == 0.0 {
-            return AcousticMedium::Vacuum;
-        }
-
-        let density = (voxel.pressure_pascal() / STANDARD_ATMOSPHERE_PRESSURE_PA).clamp(0.0, 1.0);
-        if density < THIN_ATMOSPHERE_DENSITY_CUTOFF {
-            AcousticMedium::ThinAtmosphere {
-                density,
-                sound_speed: STANDARD_AIR_SOUND_SPEED_MPS,
-            }
-        } else {
-            AcousticMedium::Atmosphere {
-                sound_speed: STANDARD_AIR_SOUND_SPEED_MPS,
-            }
-        }
+        classify_voice_medium(self.world.get_voxel_lazy(position), water)
     }
 
     fn robot_material(&self) -> MaterialId {
@@ -3735,8 +3723,34 @@ impl Server {
         Ok(())
     }
 
+    /// Returns read-only access to the authoritative `cosmos-engine` physics and simulation state.
+    #[must_use]
+    pub const fn simulation(&self) -> &AuthoritativeSimulation {
+        &self.simulation
+    }
+
+    /// Returns mutable access to the authoritative `cosmos-engine` physics and simulation state.
+    pub fn simulation_mut(&mut self) -> &mut AuthoritativeSimulation {
+        &mut self.simulation
+    }
+
     fn tick_once(&mut self) -> Vec<RoutedPacket<ServerPacket>> {
         self.tick = Tick(self.tick.0 + 1);
+        let _ = self.simulation.step_physics(
+            self.world.voxels(),
+            &self.materials,
+            &self.active_planet,
+            &self.sim_config,
+        );
+        let _ = self.simulation.step_voxel_simulation(
+            self.world.voxels_mut(),
+            &self.materials,
+            &self.active_planet,
+            &self.sim_config,
+            self.active_planet.seed,
+            self.tick.0,
+            None,
+        );
         let mut outgoing = self.maintain_creature_population();
         outgoing.extend(self.tick_creatures());
         outgoing.extend(self.tick_scripts());
@@ -3756,16 +3770,14 @@ impl Server {
 
     fn tick_agriculture(&mut self) {
         let active = self.agriculture.keys().copied().collect::<Vec<_>>();
-        if active.is_empty() {
-            return;
-        }
-        let _ = step_agriculture(
+        let _ = AuthoritativeSimulation::step_agriculture_chunks(
             self.world.voxels_mut(),
             &mut self.agriculture,
             &active,
             &self.crops,
             &self.materials,
             AgricultureConfig::default(),
+            None,
         );
     }
 
@@ -4463,13 +4475,13 @@ mod tests {
         CREATURE_RESPAWN_INTERVAL_TICKS, DisconnectRequest, PacketOutcome, Server, ServerConfig,
         ServerPlayerMode, ServerWeatherKind, read_message_bytes, write_message_bytes,
     };
-    use cosmos_audio::VoiceRouting;
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::direction::Direction;
     use cosmos_core::identity::DisplayName;
     use cosmos_core::item::ItemStack;
     use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
     use cosmos_core::voxel::Voxel;
+    use cosmos_engine::VoiceRouting;
     use cosmos_industry::{
         ChunkAgriData, CropState, LogisticsKind, LogisticsState, MechanicalKind, MechanicalState,
         SoilState,

@@ -1,6 +1,7 @@
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::direction::Direction;
 use cosmos_core::voxel::MaterialId;
+use cosmos_engine::RenderSnapshot;
 use cosmos_render::{
     ArenaFlushStats, ChunkRebuildInput, ComputePresenter, InteractionProbe, PartialRebuildStats,
     S64, S64Lod, SceneArena, rebuild_chunks_parallel,
@@ -97,6 +98,63 @@ impl RenderBridge {
         let mut stats = PartialRebuildStats::default();
 
         for coord in removed {
+            if self.resident.remove(&coord).is_some() {
+                self.arena.remove_chunk(coord);
+                self.pending_gpu_ops.insert(coord, PendingGpuOp::Remove);
+                changed = true;
+            }
+        }
+
+        for result in rebuilt {
+            stats.rebuilt_leaves += result.stats.rebuilt_leaves;
+            stats.reused_leaves += result.stats.reused_leaves;
+            stats.reused_octants += result.stats.reused_octants;
+            self.arena
+                .upsert_chunk(result.coord, &result.s64)
+                .expect("scene arena exceeded GPU voxel budget");
+            self.resident.insert(result.coord, result.s64);
+            self.pending_gpu_ops
+                .insert(result.coord, PendingGpuOp::Upsert);
+            changed = true;
+        }
+
+        self.last_rebuild_stats = stats;
+        if changed {
+            self.generation += 1;
+        }
+        changed
+    }
+
+    /// Consumes an immutable copy-on-write [`RenderSnapshot`] published by `cosmos-engine`
+    /// over its bounded `flume` snapshot channel, rebuilding only dirty `4x4x4` L1 leaves
+    /// without ever locking or mutating `VoxelWorld`.
+    pub fn apply_render_snapshot(&mut self, snapshot: &RenderSnapshot) -> bool {
+        if snapshot.dirty_chunks.is_empty() && snapshot.unloaded_chunks.is_empty() {
+            return false;
+        }
+
+        let inputs: Vec<ChunkRebuildInput<'_>> = snapshot
+            .dirty_chunks
+            .iter()
+            .map(|entry| ChunkRebuildInput {
+                coord: entry.coord,
+                existing: self.resident.get(&entry.coord),
+                material: &entry.data.material,
+                dirty_mask: entry.l1_dirty_mask,
+                target_lod: S64Lod::L2,
+            })
+            .collect();
+
+        let rebuilt = if inputs.is_empty() {
+            Vec::new()
+        } else {
+            rebuild_chunks_parallel(&inputs)
+        };
+
+        let mut changed = false;
+        let mut stats = PartialRebuildStats::default();
+
+        for &coord in snapshot.unloaded_chunks.iter() {
             if self.resident.remove(&coord).is_some() {
                 self.arena.remove_chunk(coord);
                 self.pending_gpu_ops.insert(coord, PendingGpuOp::Remove);
@@ -284,5 +342,53 @@ mod tests {
                 .sample([5, 5, 5])
                 .is_solid()
         );
+    }
+
+    #[test]
+    fn apply_render_snapshot_rebuilds_only_dirty_leaves_from_cow_engine_snapshot() {
+        use cosmos_engine::{EngineCommand, EngineConfig, EngineRuntime, SimulationStages};
+
+        let mut config = EngineConfig::headless_manual(0xBEEF);
+        config.simulation.stages = SimulationStages::NONE;
+        let (handle, consumers) = EngineRuntime::spawn(config).expect("spawn cosmos-engine");
+
+        let pos = WorldPos { x: 5, y: 5, z: 5 };
+        handle
+            .send(EngineCommand::SetVoxel {
+                actor: None,
+                pos,
+                voxel: Voxel::solid(9),
+            })
+            .expect("set voxel");
+        let _ = handle.step_once().expect("step tick 1");
+        let snap1 = consumers.render_rx.recv().expect("render snapshot 1");
+
+        let mut bridge = RenderBridge::new();
+        assert!(bridge.apply_render_snapshot(&snap1));
+        assert_eq!(bridge.uploaded_chunk_count(), 1);
+        assert_eq!(
+            SceneView::new(bridge.payload_words())
+                .sample([5, 5, 5])
+                .material,
+            9
+        );
+
+        // Idle tick produces no dirty chunks -> apply_render_snapshot is a no-op.
+        let _ = handle.step_once().expect("step tick 2");
+        let snap2 = consumers.render_rx.recv().expect("render snapshot 2");
+        assert!(!bridge.apply_render_snapshot(&snap2));
+
+        // Evicting the chunk removes it from the scene arena via snapshot.unloaded_chunks.
+        handle
+            .send(EngineCommand::EvictChunk {
+                coord: ChunkCoord { x: 0, y: 0, z: 0 },
+            })
+            .expect("evict chunk");
+        let _ = handle.step_once().expect("step tick 3");
+        let snap3 = consumers.render_rx.recv().expect("render snapshot 3");
+        assert!(bridge.apply_render_snapshot(&snap3));
+        assert_eq!(bridge.uploaded_chunk_count(), 0);
+
+        handle.shutdown().expect("shutdown engine");
     }
 }

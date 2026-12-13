@@ -3,7 +3,6 @@ pub mod generator;
 pub mod planet;
 pub mod poi;
 pub mod vegetation;
-mod voxel_si;
 pub mod world;
 
 pub use gameplay::{

@@ -6,10 +6,9 @@ use cosmos_core::coord::WorldPos;
 use cosmos_core::direction::Direction;
 use cosmos_core::item::{HOTBAR_SIZE, Inventory, ItemRegistry, ItemStack};
 use cosmos_core::material::MaterialRegistry;
-use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_core::voxel::{DEFAULT_TEMPERATURE_KELVIN, MaterialId, VACUUM_MATERIAL_ID, Voxel};
 use cosmos_voxel::VoxelWorld;
 
-use crate::voxel_si;
 use crate::{GameWorld, PlanetDef};
 
 pub const MIN_SHELTER_VOLUME: usize = 27;
@@ -104,9 +103,9 @@ pub fn starter_inventory(
         if material == 0 {
             continue;
         }
-        let item = items
-            .item_for_material(material)
-            .unwrap_or_else(|| panic!("missing item for material {material}"));
+        let Some(item) = items.item_for_material(material) else {
+            continue;
+        };
         let leftover = inventory.insert_stack(
             items,
             ItemStack {
@@ -189,17 +188,20 @@ pub fn place_voxel_for_player(
 ) -> bool {
     let _ = &materials[material];
     let previous = world.get_voxel_lazy(pos);
-    let (ambient_temp_k, ambient_pressure_pa) = if !voxel_si::is_vacuum(previous) {
-        (
-            voxel_si::temperature_kelvin(previous),
-            voxel_si::pressure_pascal(previous),
-        )
+    let (ambient_temp_k, ambient_pressure_pa) = if !previous.is_vacuum() {
+        (previous.temperature_kelvin(), previous.pressure_pascal())
     } else if let Some(ambient) = world.local_ambient_at(pos) {
         ambient
     } else {
-        (voxel_si::STANDARD_AMBIENT_TEMP_K, 0.0)
+        (DEFAULT_TEMPERATURE_KELVIN, 0.0)
     };
-    let placed = voxel_si::make_voxel(material, 0, 0, ambient_temp_k, ambient_pressure_pa);
+    let placed = Voxel::new(
+        material,
+        VACUUM_MATERIAL_ID,
+        0,
+        ambient_temp_k,
+        ambient_pressure_pa,
+    );
     let _ = world.set_voxel_lazy(pos, placed);
     placement_creates_shelter(
         world.voxels(),
@@ -221,10 +223,7 @@ mod tests {
     };
 
     fn solid_voxel(material: u16) -> Voxel {
-        Voxel {
-            material,
-            ..Voxel::VACUUM
-        }
+        Voxel::solid(material)
     }
 
     #[test]
@@ -303,7 +302,7 @@ mod tests {
         use cosmos_core::material::MaterialRegistry;
         use cosmos_core::poi::PoiRegistry;
 
-        use crate::{GameWorld, PlanetRegistry, VegetationRegistry, voxel_si};
+        use crate::{GameWorld, PlanetRegistry, VegetationRegistry};
 
         let planets = PlanetRegistry::from_toml_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -350,13 +349,13 @@ mod tests {
             z: spawn.z,
         };
         let before = world.get_voxel_lazy(target);
-        let ambient_temp_k = voxel_si::temperature_kelvin(before);
+        let ambient_temp_k = before.temperature_kelvin();
         let iron_id = materials.id_of("iron").expect("iron material");
         let iron_melting_k = materials[iron_id].melting_point;
 
         let _ = super::place_voxel_for_player(&mut world, &materials, target, iron_id);
         let after = world.get_voxel_lazy(target);
-        let placed_temp_k = voxel_si::temperature_kelvin(after);
+        let placed_temp_k = after.temperature_kelvin();
 
         assert_eq!(after.material, iron_id);
         assert!(

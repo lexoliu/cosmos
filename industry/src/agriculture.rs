@@ -199,8 +199,6 @@ pub fn step_agriculture(
     config: AgricultureConfig,
 ) -> AgricultureStepStats {
     let water_material = materials.id_of("water").expect("water material missing");
-    let water_fluid_type =
-        u8::try_from(water_material).expect("water material id overflowed fluid type");
     let mut stats = AgricultureStepStats::default();
     for &coord in active {
         let Some(chunk_agri) = agriculture.get_mut(&coord) else {
@@ -209,11 +207,12 @@ pub fn step_agriculture(
         let mut stage_advances = Vec::new();
 
         for (local_pos, soil) in &mut chunk_agri.soils {
-            let soil_temp = world.get_voxel(coord.to_world_pos(*local_pos)).temperature;
-            let evaporation =
-                config.evaporation_per_tick * (f32::from(soil_temp) / 293.0).max(0.25);
+            let soil_temp = world
+                .get_voxel(coord.to_world_pos(*local_pos))
+                .temperature_kelvin();
+            let evaporation = config.evaporation_per_tick * (soil_temp / 293.0).max(0.25);
             soil.moisture = (soil.moisture - evaporation).clamp(0.0, 1.0);
-            if has_adjacent_water(world, coord, *local_pos, water_material, water_fluid_type) {
+            if has_adjacent_water(world, coord, *local_pos, water_material) {
                 let prev = soil.moisture;
                 soil.moisture = (soil.moisture + config.irrigation_gain).clamp(0.0, 1.0);
                 if soil.moisture > prev {
@@ -237,8 +236,9 @@ pub fn step_agriculture(
             let water_available = soil.moisture >= stage.water_per_tick;
             let overwatered = soil.moisture > config.overwatered_threshold;
             let nutrient_available = soil.nutrient >= stage.nutrient_per_tick;
-            let temp_ok = voxel.temperature >= stage.min_temperature
-                && voxel.temperature <= stage.max_temperature;
+            let voxel_temp = voxel.temperature_kelvin();
+            let temp_ok = voxel_temp >= f32::from(stage.min_temperature)
+                && voxel_temp <= f32::from(stage.max_temperature);
             let light_ok = light >= stage.min_light;
 
             if water_available && nutrient_available && temp_ok && light_ok {
@@ -297,7 +297,6 @@ fn has_adjacent_water(
     coord: ChunkCoord,
     local_pos: LocalPos,
     water_material: u16,
-    water_fluid_type: u8,
 ) -> bool {
     let origin = coord.to_world_pos(local_pos);
     [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)]
@@ -310,7 +309,7 @@ fn has_adjacent_water(
         .any(|pos| {
             let voxel = world.get_voxel(pos);
             voxel.material == water_material
-                || (voxel.fluid_type == water_fluid_type && voxel.fluid_level > 0)
+                || (voxel.fluid_type == water_material && voxel.fluid_level > 0)
         })
 }
 
@@ -370,15 +369,12 @@ mod tests {
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let local = LocalPos::new(1, 1, 1);
         let pos = coord.to_world_pos(local);
+        let crops = wheat_registry();
+        let mats = materials();
+        let dirt = mats.id_of("dirt").expect("dirt");
+        let iron = mats.id_of("iron").expect("iron");
         let mut world = VoxelWorld::new();
-        let _ = world.set_voxel(
-            pos,
-            Voxel {
-                material: 2,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(pos, Voxel::solid(dirt).with_temperature_kelvin(293.0));
         let mut agriculture = FxHashMap::default();
         agriculture.insert(
             coord,
@@ -387,7 +383,7 @@ mod tests {
                     local,
                     CropState {
                         crop_id: 0,
-                        resting_material: 2,
+                        resting_material: dirt,
                         stage: 0,
                         progress: 1,
                         water_deficit: 0.0,
@@ -409,15 +405,15 @@ mod tests {
             &mut world,
             &mut agriculture,
             &[coord],
-            &wheat_registry(),
-            &materials(),
+            &crops,
+            &mats,
             AgricultureConfig::default(),
         );
         assert_eq!(stats.progressed_crops, 1);
         assert_eq!(stats.stage_advances, 1);
         let crop = &agriculture[&coord].crops[&local];
         assert_eq!(crop.stage, 1);
-        assert_eq!(world.get_voxel(pos).material, 3);
+        assert_eq!(world.get_voxel(pos).material, iron);
     }
 
     #[test]
@@ -425,27 +421,18 @@ mod tests {
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let local = LocalPos::new(2, 1, 2);
         let pos = coord.to_world_pos(local);
+        let mats = materials();
+        let dirt = mats.id_of("dirt").expect("dirt");
+        let water = mats.id_of("water").expect("water");
         let mut world = VoxelWorld::new();
-        let _ = world.set_voxel(
-            pos,
-            Voxel {
-                material: 2,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(pos, Voxel::solid(dirt).with_temperature_kelvin(293.0));
         let _ = world.set_voxel(
             WorldPos {
                 x: pos.x + 1,
                 y: pos.y,
                 z: pos.z,
             },
-            Voxel {
-                material: 4,
-                fluid_type: 4,
-                fluid_level: u8::MAX,
-                ..Voxel::VACUUM
-            },
+            Voxel::solid(water).with_fluid(water, u8::MAX),
         );
         let mut agriculture = FxHashMap::default();
         agriculture.insert(
@@ -467,7 +454,7 @@ mod tests {
             &mut agriculture,
             &[coord],
             &wheat_registry(),
-            &materials(),
+            &mats,
             AgricultureConfig::default(),
         );
         assert_eq!(stats.irrigated_soils, 1);
@@ -479,15 +466,10 @@ mod tests {
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let local = LocalPos::new(3, 1, 3);
         let pos = coord.to_world_pos(local);
+        let mats = materials();
+        let dirt = mats.id_of("dirt").expect("dirt");
         let mut world = VoxelWorld::new();
-        let _ = world.set_voxel(
-            pos,
-            Voxel {
-                material: 2,
-                temperature: 260,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(pos, Voxel::solid(dirt).with_temperature_kelvin(260.0));
         let mut agriculture = FxHashMap::default();
         agriculture.insert(
             coord,
@@ -496,7 +478,7 @@ mod tests {
                     local,
                     CropState {
                         crop_id: 0,
-                        resting_material: 2,
+                        resting_material: dirt,
                         stage: 0,
                         progress: 0,
                         water_deficit: 0.0,
@@ -519,7 +501,7 @@ mod tests {
             &mut agriculture,
             &[coord],
             &wheat_registry(),
-            &materials(),
+            &mats,
             AgricultureConfig::default(),
         );
         assert_eq!(stats.progressed_crops, 0);
@@ -534,15 +516,10 @@ mod tests {
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let local = LocalPos::new(1, 1, 1);
         let pos = coord.to_world_pos(local);
+        let mats = materials();
+        let dirt = mats.id_of("dirt").expect("dirt");
         let mut world = VoxelWorld::new();
-        let _ = world.set_voxel(
-            pos,
-            Voxel {
-                material: 2,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(pos, Voxel::solid(dirt).with_temperature_kelvin(293.0));
         let mut agriculture = FxHashMap::from_iter([(
             coord,
             ChunkAgriData {
@@ -557,15 +534,15 @@ mod tests {
             },
         )]);
 
-        plant_crop(&mut world, &mut agriculture, &wheat_registry(), pos, 2).expect("plant crop");
+        plant_crop(&mut world, &mut agriculture, &wheat_registry(), pos, dirt).expect("plant crop");
 
         let crop = agriculture
             .get(&coord)
             .and_then(|chunk| chunk.crops.get(&local))
             .expect("crop should exist after planting");
         assert_eq!(crop.crop_id, 0);
-        assert_eq!(crop.resting_material, 2);
-        assert_eq!(world.get_voxel(pos).material, 2);
+        assert_eq!(crop.resting_material, dirt);
+        assert_eq!(world.get_voxel(pos).material, dirt);
     }
 
     #[test]
@@ -604,15 +581,11 @@ mod tests {
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let local = LocalPos::new(1, 1, 1);
         let pos = coord.to_world_pos(local);
+        let mats = materials();
+        let dirt = mats.id_of("dirt").expect("dirt");
+        let iron = mats.id_of("iron").expect("iron");
         let mut world = VoxelWorld::new();
-        let _ = world.set_voxel(
-            pos,
-            Voxel {
-                material: 3,
-                temperature: 293,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(pos, Voxel::solid(iron).with_temperature_kelvin(293.0));
         let mut agriculture = FxHashMap::from_iter([(
             coord,
             ChunkAgriData {
@@ -620,7 +593,7 @@ mod tests {
                     local,
                     CropState {
                         crop_id: 0,
-                        resting_material: 2,
+                        resting_material: dirt,
                         stage: 1,
                         progress: 0,
                         water_deficit: 0.0,
@@ -640,7 +613,7 @@ mod tests {
 
         harvest_crop(&mut world, &mut agriculture, &wheat_registry(), pos).expect("harvest crop");
 
-        assert_eq!(world.get_voxel(pos).material, 2);
+        assert_eq!(world.get_voxel(pos).material, dirt);
         assert!(
             agriculture
                 .get(&coord)

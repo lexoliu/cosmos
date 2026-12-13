@@ -137,10 +137,11 @@ fn walking_away_generates_new_ground_and_drops_the_old() {
     );
 }
 
-/// Terrain regenerates identically, so dropping it is free. A chunk the player
-/// has built in does not, so it must survive going out of range.
+/// Edited chunks flush to persistence before eviction so RAM stays bounded,
+/// backing buffers return to `ChunkPool`, and returning to the chunk restores
+/// voxel edits, latent heat, and sparse block entities intact.
 #[test]
-fn a_chunk_the_player_edited_is_never_evicted() {
+fn edited_chunk_flushes_before_eviction_and_reloads_intact() {
     let mut harness = harness();
     let start = ChunkCoord { x: 0, y: 8, z: 0 };
     assert!(
@@ -149,31 +150,55 @@ fn a_chunk_the_player_edited_is_never_evicted() {
     );
 
     let marker = start.to_world_pos(LocalPos::new(1, 1, 1));
-    harness.world.voxels_mut().set_voxel(
+    harness
+        .world
+        .voxels_mut()
+        .set_voxel(marker, Voxel::solid(7));
+    harness.world.voxels_mut().set_latent_heat_j(marker, 420.5);
+    harness.world.voxels_mut().insert_block_entity(
         marker,
-        Voxel {
-            material: 7,
-            ..Voxel::VACUUM
-        },
+        cosmos_voxel::BlockEntity::Sign("home base".to_owned()),
     );
-    assert!(harness.world.voxels().is_edited(start));
+    assert!(harness.world.voxels().is_storage_dirty(start));
 
     let destination = ChunkCoord { x: 10, y: 8, z: 0 };
     assert!(
-        pump(&mut harness, destination, |world| resident(
-            world,
-            destination
-        )),
-        "the destination never loaded"
+        pump(&mut harness, destination, |world| {
+            !resident(world, start) && area_around(world, destination)
+        }),
+        "edited chunk was pinned in RAM instead of flushing and evicting"
+    );
+    assert_eq!(
+        harness.world.voxels().len(),
+        AREA.chunk_count(),
+        "resident set must stay bounded even with edited chunks"
+    );
+    assert!(
+        harness.streamer.persisted_chunk_count() >= 1,
+        "dirty chunk must flush to persistence before eviction"
+    );
+    assert!(
+        harness.world.voxels().pool().stats().returned > 0,
+        "evicted chunks must return backing buffers to ChunkPool"
     );
 
+    // Returning to `start` restores the persisted chunk without losing edits.
     assert!(
-        resident(&harness.world, start),
-        "an edited chunk was evicted, losing the player's work"
+        pump(&mut harness, start, |world| resident(world, start)),
+        "returning to start chunk failed to reload it"
     );
     assert_eq!(
         harness.world.voxels().get_voxel(marker).material,
         7,
-        "the edit itself did not survive"
+        "the voxel edit did not survive persistence round-trip"
+    );
+    assert!(
+        (harness.world.voxels().latent_heat_j(marker) - 420.5).abs() < 1e-4,
+        "sparse latent heat remainder did not survive persistence round-trip"
+    );
+    assert_eq!(
+        harness.world.voxels().get_block_entity(marker),
+        Some(&cosmos_voxel::BlockEntity::Sign("home base".to_owned())),
+        "sparse block entity did not survive persistence round-trip"
     );
 }

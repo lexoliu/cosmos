@@ -76,7 +76,7 @@ fn collect_chunk_swaps(
             continue;
         }
 
-        let slide_bias = materials[voxel.material].slide_angle >= 30.0;
+        let slide_bias = materials[voxel.material].slide_angle >= 30.0_f32.to_radians();
         if !slide_bias {
             continue;
         }
@@ -139,21 +139,16 @@ mod tests {
             "/../assets/materials.toml"
         )))
         .expect("parse materials");
+        let dirt = materials.id_of("dirt").expect("dirt");
         let mut world = VoxelWorld::new();
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let start = WorldPos { x: 0, y: 1, z: 0 };
         let end = WorldPos { x: 0, y: 0, z: 0 };
-        let _ = world.set_voxel(
-            start,
-            Voxel {
-                material: 2,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(start, Voxel::solid(dirt));
 
         let stats = step_granular(&mut world, &[coord], &materials);
         assert!(stats.downward_swaps >= 1);
-        assert_eq!(world.get_voxel(end).material, 2);
+        assert_eq!(world.get_voxel(end).material, dirt);
         assert_eq!(world.get_voxel(start).material, 0);
     }
 }

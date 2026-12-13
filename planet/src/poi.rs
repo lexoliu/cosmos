@@ -3,15 +3,15 @@ use std::f64::consts::TAU;
 use cosmos_core::coord::{CHUNK_SIZE_I64, ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::creature::CreatureRegistry;
 use cosmos_core::item::{Inventory, ItemId, ItemRegistry, ItemStack};
-use cosmos_core::material::MaterialRegistry;
+use cosmos_core::material::{MaterialRegistry, Phase};
 use cosmos_core::poi::{AnomalyEffect, PoiDef, PoiRegistry, PoiStructure};
-use cosmos_core::voxel::MaterialId;
+use cosmos_core::voxel::{MAX_ENCODABLE_TEMPERATURE_KELVIN, MaterialId, VACUUM_MATERIAL_ID, Voxel};
 use cosmos_voxel::ChunkData;
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 
+use crate::generator::DEEP_SPACE_TEMP_K;
 use crate::planet::{GRAVITATIONAL_CONSTANT, PlanetDef, PlanetKind};
-use crate::voxel_si::{self, DEEP_SPACE_TEMP_K, MAX_TEMPERATURE_K};
 
 /// Edge length of one 3D POI region cell in metres (`128 m`).
 pub const POI_REGION_SIZE: i64 = 128;
@@ -21,8 +21,9 @@ pub const POI_REGION_SIZE: i64 = 128;
 /// vacuum orbit and never inside a planetary atmosphere.
 pub const MIN_ORBITAL_WRECK_CLEARANCE_M: i64 = 512;
 
-/// Material ID used for stamped ruin/wreck loot container blocks (`wood`).
-pub const LOOT_CONTAINER_MATERIAL: MaterialId = 5;
+/// Material ID used for stamped ruin/wreck loot container blocks (`wood = 6` in
+/// `assets/materials.toml`).
+pub const LOOT_CONTAINER_MATERIAL: MaterialId = 6;
 
 const SALT_POI_SELECT: u64 = 0xC02D_AA13_9E37_79B9;
 const SALT_POI_OFFSET_X: u64 = 0x51C3_F00D_0001_0001;
@@ -374,9 +375,15 @@ pub fn validate_poi_registry(
     creatures: &CreatureRegistry,
 ) -> Result<(), PoiValidationError> {
     for poi in pois.iter() {
+        let is_valid_solid_material = |material: MaterialId| {
+            material != VACUUM_MATERIAL_ID
+                && materials
+                    .get(material)
+                    .is_some_and(|def| def.phase_at_293k != Phase::Gas)
+        };
         match poi.structure {
             PoiStructure::Ruin { material, .. } | PoiStructure::Wreck { material, .. } => {
-                if material == 0 || materials.get(material).is_none() {
+                if !is_valid_solid_material(material) {
                     return Err(PoiValidationError::UnknownMaterial {
                         poi: poi.name.clone(),
                         material,
@@ -384,7 +391,7 @@ pub fn validate_poi_registry(
                 }
             }
             PoiStructure::Anomaly { effect, material } => {
-                if material == 0 || materials.get(material).is_none() {
+                if !is_valid_solid_material(material) {
                     return Err(PoiValidationError::UnknownMaterial {
                         poi: poi.name.clone(),
                         material,
@@ -412,13 +419,13 @@ pub fn validate_poi_registry(
                     AnomalyEffect::TemperatureExtreme { temperature } => {
                         if !temperature.is_finite()
                             || temperature <= 0.0
-                            || temperature > MAX_TEMPERATURE_K
+                            || temperature > MAX_ENCODABLE_TEMPERATURE_KELVIN
                         {
                             return Err(PoiValidationError::InvalidAnomaly {
                                 poi: poi.name.clone(),
                                 field: "temperature",
                                 reason: format!(
-                                    "must be within (0, {MAX_TEMPERATURE_K}] K, got {temperature}"
+                                    "must be within (0, {MAX_ENCODABLE_TEMPERATURE_KELVIN}] K, got {temperature}"
                                 ),
                             });
                         }
@@ -1522,7 +1529,7 @@ fn set_template_voxel(
 ) {
     let (coord, local) = pos.to_chunk_and_local();
     let chunk = chunks.entry(coord).or_insert_with(|| ChunkData::new(coord));
-    let voxel = voxel_si::make_voxel(material, 0, 0, DEEP_SPACE_TEMP_K, 0.0);
+    let voxel = Voxel::new(material, VACUUM_MATERIAL_ID, 0, DEEP_SPACE_TEMP_K, 0.0);
     chunk.set(local, voxel);
 }
 
@@ -1809,11 +1816,19 @@ mod tests {
         let creats = creatures();
 
         let bad_mat =
-            PoiRegistry::from_toml_str(&base.replacen("material = 1", "material = 999", 1))
+            PoiRegistry::from_toml_str(&base.replacen("material = 2", "material = 999", 1))
                 .expect("parse");
         assert!(matches!(
             validate_poi_registry(&bad_mat, &mats, &itms, &creats),
             Err(super::PoiValidationError::UnknownMaterial { material: 999, .. })
+        ));
+
+        let gas_ruin =
+            PoiRegistry::from_toml_str(&base.replacen("material = 2", "material = 1", 1))
+                .expect("parse");
+        assert!(matches!(
+            validate_poi_registry(&gas_ruin, &mats, &itms, &creats),
+            Err(super::PoiValidationError::UnknownMaterial { material: 1, .. })
         ));
 
         let bad_item =

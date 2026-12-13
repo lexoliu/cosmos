@@ -1290,7 +1290,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../assets/vegetation.toml"
         ))
-        .replacen("trunk_material = 5", "trunk_material = 999", 1);
+        .replacen("trunk_material = 6", "trunk_material = 999", 1);
         let err = VegetationRegistry::from_toml_str_validated(&bad_mat, &biomes, &materials)
             .expect_err("unknown trunk_material must fail fast");
         assert!(matches!(

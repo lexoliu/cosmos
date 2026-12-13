@@ -1,7 +1,7 @@
 [[species]]
 name = "oak"
-trunk_material = 5
-leaf_material = 2
+trunk_material = 6
+leaf_material = 24
 min_spacing = 6
 biomes = ["savanna", "tropical_forest", "temperate_forest"]
 lsystem = { axiom = "FA", iterations = 3, segment_length = 2, branch_angle = 0.41888, trunk_radius = 2, randomness = 0.12, rules = [
@@ -17,8 +17,8 @@ growth_stages = [
 
 [[species]]
 name = "birch"
-trunk_material = 5
-leaf_material = 2
+trunk_material = 6
+leaf_material = 24
 min_spacing = 4
 biomes = ["grassland", "temperate_forest"]
 lsystem = { axiom = "FA", iterations = 3, segment_length = 2, branch_angle = 0.31416, trunk_radius = 1, randomness = 0.08, rules = [
@@ -33,8 +33,8 @@ growth_stages = [
 
 [[species]]
 name = "cactus"
-trunk_material = 5
-leaf_material = 5
+trunk_material = 6
+leaf_material = 6
 min_spacing = 8
 biomes = ["desert"]
 lsystem = { axiom = "F", iterations = 2, segment_length = 2, branch_angle = 0.55851, trunk_radius = 1, randomness = 0.05, rules = [
@@ -48,8 +48,8 @@ growth_stages = [
 
 [[species]]
 name = "frost_pine"
-trunk_material = 5
-leaf_material = 4
+trunk_material = 6
+leaf_material = 24
 min_spacing = 7
 biomes = ["tundra", "boreal_forest", "snow_forest", "ice_desert", "taiga", "glacier"]
 lsystem = { axiom = "FA", iterations = 4, segment_length = 2, branch_angle = 0.24435, trunk_radius = 2, randomness = 0.07, rules = [
@@ -64,8 +64,8 @@ growth_stages = [
 
 [[species]]
 name = "mangrove"
-trunk_material = 5
-leaf_material = 2
+trunk_material = 6
+leaf_material = 24
 min_spacing = 6
 biomes = ["tropical_forest", "swamp"]
 lsystem = { axiom = "FA", iterations = 3, segment_length = 2, branch_angle = 0.34907, trunk_radius = 2, randomness = 0.1, rules = [

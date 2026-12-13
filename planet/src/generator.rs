@@ -7,7 +7,10 @@ use cosmos_core::coord::{
 };
 use cosmos_core::poi::{AnomalyEffect, PoiRegistry, PoiStructure};
 use cosmos_core::vegetation::VegetationSpeciesDef;
-use cosmos_core::voxel::Voxel;
+use cosmos_core::voxel::{
+    MAX_ENCODABLE_TEMPERATURE_KELVIN, MaterialId, STANDARD_ATMOSPHERE_PASCAL, VACUUM_MATERIAL_ID,
+    Voxel, encode_pressure_pascal,
+};
 use cosmos_voxel::ChunkData;
 use fastnoise_lite::{
     CellularDistanceFunction, CellularReturnType, DomainWarpType, FastNoiseLite, FractalType,
@@ -25,16 +28,19 @@ use crate::vegetation::{
     MAX_TREE_EXTENT_M, TreeAnchor, VegetationRegistry, generate_tree_skeleton,
     rasterise_tree_in_chunk, tree_may_intersect_chunk,
 };
-use crate::voxel_si::{self, DEEP_SPACE_TEMP_K, MAX_TEMPERATURE_K};
 
 /// Reference atmospheric pressure (1 atm) in pascals for ideal-gas density scaling.
-pub const REFERENCE_PRESSURE_PA: f32 = 101_325.0;
+pub const REFERENCE_PRESSURE_PA: f32 = STANDARD_ATMOSPHERE_PASCAL;
 /// Reference temperature (20 °C) in kelvin for ideal-gas density scaling.
 pub const REFERENCE_TEMPERATURE_K: f32 = 293.15;
 /// Standard tropospheric lapse rate (`-6.5 K/km` = `-0.0065 K/m`).
 pub const TROPOSPHERIC_LAPSE_RATE_K_PER_M: f32 = 0.0065;
 /// Equator-to-pole `cos^2(latitude)` insolation temperature span in kelvin.
 pub const POLE_EQUATOR_INSOLATION_SPAN_K: f32 = 54.0;
+/// Deep-space cosmic background temperature in kelvin for exterior vacuum voxels.
+pub const DEEP_SPACE_TEMP_K: f32 = 2.7;
+/// Material ID for emissive cave bioluminescent fungi (`assets/materials.toml`).
+pub const BIOLUMINESCENT_FUNGI_MATERIAL_ID: MaterialId = 36;
 
 const SALT_CAVE_LAKE: u64 = 0x1A4E_5EED_0001_0001;
 const SALT_CAVE_CRYSTAL: u64 = 0xC275_7A15_0002_0002;
@@ -97,7 +103,7 @@ pub fn generate_chunk(
     // outer atmosphere (or surface + amplitude on airless bodies), the entire
     // chunk is deep-space vacuum.
     if chunk_is_strictly_vacuum(planet, coord) {
-        let vacuum = voxel_si::make_vacuum(DEEP_SPACE_TEMP_K);
+        let vacuum = Voxel::VACUUM.with_temperature_kelvin(DEEP_SPACE_TEMP_K);
         for index in 0..CHUNK_VOLUME {
             chunk.set(LocalPos::from_index(index), vacuum);
         }
@@ -147,14 +153,20 @@ pub fn generate_chunk(
                 } else {
                     sample.biome.surface_material
                 };
-                voxel_si::make_voxel(material, 0, 0, sample.temperature_k, sample.pressure_pa)
+                Voxel::new(
+                    material,
+                    VACUUM_MATERIAL_ID,
+                    0,
+                    sample.temperature_k,
+                    sample.pressure_pa,
+                )
             }
         } else if planet
             .sea_level
             .is_some_and(|sea_r| distance <= sea_r as f64 && planet.sea_material != 0)
         {
-            voxel_si::make_voxel(
-                0,
+            Voxel::new(
+                VACUUM_MATERIAL_ID,
                 planet.sea_material,
                 u8::MAX,
                 sample.temperature_k,
@@ -163,7 +175,7 @@ pub fn generate_chunk(
         } else if planet.has_atmosphere && distance < outer_atmosphere_r {
             make_open_air_or_vacuum(planet, distance, sample.temperature_k)
         } else {
-            voxel_si::make_vacuum(DEEP_SPACE_TEMP_K)
+            Voxel::VACUUM.with_temperature_kelvin(DEEP_SPACE_TEMP_K)
         };
 
         chunk.set(local, voxel);
@@ -174,7 +186,6 @@ pub fn generate_chunk(
             &mut chunk,
             planet,
             biomes,
-            vegetation,
             &surface_radii,
             &biome_sampler,
             coord,
@@ -222,15 +233,15 @@ pub(crate) fn local_ambient_environment(
 
 fn make_open_air_or_vacuum(planet: &PlanetDef, distance: f64, temperature_k: f32) -> Voxel {
     if !planet.has_atmosphere || planet.atmosphere_gas == 0 {
-        return voxel_si::make_vacuum(DEEP_SPACE_TEMP_K);
+        return Voxel::VACUUM.with_temperature_kelvin(DEEP_SPACE_TEMP_K);
     }
     let pressure_pa = barometric_pressure_pa(planet, distance);
-    if voxel_si::encode_pressure_pascal(pressure_pa) == 0 {
-        return voxel_si::make_vacuum(DEEP_SPACE_TEMP_K);
+    if encode_pressure_pascal(pressure_pa) == 0 {
+        return Voxel::VACUUM.with_temperature_kelvin(DEEP_SPACE_TEMP_K);
     }
     let fluid_level = ideal_gas_fluid_level(pressure_pa, temperature_k);
-    voxel_si::make_voxel(
-        0,
+    Voxel::new(
+        VACUUM_MATERIAL_ID,
         planet.atmosphere_gas,
         fluid_level,
         temperature_k,
@@ -410,7 +421,7 @@ impl BiomeSampler {
         let altitude_above_ref_m = (distance - reference_radius).max(0.0) as f32;
         let temperature_k = (blended_surface_temp_k
             - TROPOSPHERIC_LAPSE_RATE_K_PER_M * altitude_above_ref_m)
-            .clamp(DEEP_SPACE_TEMP_K, MAX_TEMPERATURE_K);
+            .clamp(DEEP_SPACE_TEMP_K, MAX_ENCODABLE_TEMPERATURE_KELVIN);
 
         let pressure_pa = barometric_pressure_pa(planet, distance);
 
@@ -626,7 +637,6 @@ fn decorate_caves(
     chunk: &mut ChunkData,
     planet: &PlanetDef,
     biomes: &BiomeRegistry,
-    vegetation: &VegetationRegistry,
     surface_radii: &[f64],
     biome_sampler: &BiomeSampler,
     coord: ChunkCoord,
@@ -649,7 +659,7 @@ fn decorate_caves(
             continue;
         }
         if planet.sea_material != 0
-            && voxel_si::fluid_type(voxel) == planet.sea_material
+            && voxel.fluid_type == planet.sea_material
             && voxel.fluid_level > 0
         {
             continue;
@@ -676,7 +686,7 @@ fn decorate_caves(
             }
             let local = LocalPos::from_index(index);
             let current = chunk.get(local);
-            if voxel_si::fluid_type(current) == planet.sea_material && current.fluid_level > 0 {
+            if current.fluid_type == planet.sea_material && current.fluid_level > 0 {
                 continue;
             }
             let world = coord.to_world_pos(local);
@@ -706,8 +716,9 @@ fn decorate_caves(
                 ) {
                     for cell in basin {
                         let mut voxel = chunk.get(cell);
-                        voxel.material = 0;
-                        voxel_si::set_fluid(&mut voxel, planet.sea_material, u8::MAX);
+                        voxel.material = VACUUM_MATERIAL_ID;
+                        voxel.fluid_type = planet.sea_material;
+                        voxel.fluid_level = u8::MAX;
                         chunk.set(cell, voxel);
                         is_cave_air[cell.to_index()] = false;
                     }
@@ -747,7 +758,8 @@ fn decorate_caves(
                 let ore = select_ore_material(sample.biome, planet.seed, world);
                 let mut voxel = chunk.get(target);
                 voxel.material = ore;
-                voxel_si::clear_fluid(&mut voxel);
+                voxel.fluid_type = VACUUM_MATERIAL_ID;
+                voxel.fluid_level = 0;
                 chunk.set(target, voxel);
             }
         }
@@ -804,10 +816,10 @@ fn decorate_caves(
             let mushroom_roll =
                 terrain_hash(planet.seed ^ SALT_CAVE_MUSHROOM, world.x, world.y, world.z);
             if mushroom_roll < planet.cave_params.mushroom_chance {
-                let species = select_species_3d(sample.biome, vegetation, planet.seed, world);
                 let mut voxel = chunk.get(local);
-                voxel.material = species.leaf_material;
-                voxel_si::clear_fluid(&mut voxel);
+                voxel.material = BIOLUMINESCENT_FUNGI_MATERIAL_ID;
+                voxel.fluid_type = VACUUM_MATERIAL_ID;
+                voxel.fluid_level = 0;
                 chunk.set(local, voxel);
             }
         }
@@ -913,7 +925,7 @@ fn collect_enclosed_basin(
             if n_voxel.material != 0 {
                 continue;
             }
-            if voxel_si::fluid_type(n_voxel) == planet.sea_material && n_voxel.fluid_level > 0 {
+            if n_voxel.fluid_type == planet.sea_material && n_voxel.fluid_level > 0 {
                 continue;
             }
             let n_surface = surface_radii[n_local.to_index()];
@@ -965,7 +977,8 @@ fn stamp_radial_speleothem(
             continue;
         }
         voxel.material = material;
-        voxel_si::clear_fluid(&mut voxel);
+        voxel.fluid_type = VACUUM_MATERIAL_ID;
+        voxel.fluid_level = 0;
         chunk.set(target, voxel);
         placed_any = true;
     }
@@ -1343,7 +1356,7 @@ fn stamp_surface_vegetation(
                 continue;
             }
             if planet.sea_material != 0
-                && voxel_si::fluid_type(above) == planet.sea_material
+                && above.fluid_type == planet.sea_material
                 && above.fluid_level > 0
             {
                 continue;
@@ -1433,12 +1446,13 @@ fn set_trunk_if_exterior_air_or_leaves(
 ) {
     let mut voxel = chunk.get(local);
     let is_ocean = planet.sea_material != 0
-        && voxel_si::fluid_type(voxel) == planet.sea_material
+        && voxel.fluid_type == planet.sea_material
         && voxel.fluid_level > 0;
     if !is_ocean && (voxel.material == 0 || (leaf_material != 0 && voxel.material == leaf_material))
     {
         voxel.material = trunk_material;
-        voxel_si::clear_fluid(&mut voxel);
+        voxel.fluid_type = VACUUM_MATERIAL_ID;
+        voxel.fluid_level = 0;
         chunk.set(local, voxel);
     }
 }
@@ -1561,7 +1575,8 @@ fn stamp_bsp_ruin(chunk: &mut ChunkData, planet: &PlanetDef, plan: &crate::poi::
                         let mut voxel = chunk.get(local);
                         if voxel.material == 0 {
                             voxel.material = mat;
-                            voxel_si::clear_fluid(&mut voxel);
+                            voxel.fluid_type = VACUUM_MATERIAL_ID;
+                            voxel.fluid_level = 0;
                             chunk.set(local, voxel);
                         }
                     }
@@ -1572,7 +1587,8 @@ fn stamp_bsp_ruin(chunk: &mut ChunkData, planet: &PlanetDef, plan: &crate::poi::
                     | RuinVoxelKind::LootContainer(mat) => {
                         let mut voxel = chunk.get(local);
                         voxel.material = mat;
-                        voxel_si::clear_fluid(&mut voxel);
+                        voxel.fluid_type = VACUUM_MATERIAL_ID;
+                        voxel.fluid_level = 0;
                         chunk.set(local, voxel);
                     }
                     RuinVoxelKind::InteriorAir => {
@@ -1583,11 +1599,8 @@ fn stamp_bsp_ruin(chunk: &mut ChunkData, planet: &PlanetDef, plan: &crate::poi::
                             z: wz,
                         };
                         let (distance, _) = radial_distance_and_unit(planet, world);
-                        let carved = make_open_air_or_vacuum(
-                            planet,
-                            distance,
-                            voxel_si::temperature_kelvin(current),
-                        );
+                        let carved =
+                            make_open_air_or_vacuum(planet, distance, current.temperature_kelvin());
                         chunk.set(local, carved);
                     }
                 }
@@ -1601,7 +1614,8 @@ fn stamp_bsp_ruin(chunk: &mut ChunkData, planet: &PlanetDef, plan: &crate::poi::
         if container.chunk == coord {
             let mut voxel = chunk.get(container.local);
             voxel.material = container.material;
-            voxel_si::clear_fluid(&mut voxel);
+            voxel.fluid_type = VACUUM_MATERIAL_ID;
+            voxel.fluid_level = 0;
             chunk.set(container.local, voxel);
         }
     }
@@ -1655,7 +1669,8 @@ fn stamp_cave_shrine_radial(
         if let Some(local) = world_to_local(chunk.coord(), center) {
             let mut voxel = chunk.get(local);
             voxel.material = select_ore_material(sample_biome, planet.seed ^ (idx as u64), center);
-            voxel_si::clear_fluid(&mut voxel);
+            voxel.fluid_type = VACUUM_MATERIAL_ID;
+            voxel.fluid_level = 0;
             chunk.set(local, voxel);
         }
     }
@@ -1709,26 +1724,28 @@ fn stamp_volumetric_anomaly(
 
                 match zone.effect {
                     AnomalyEffect::TemperatureExtreme { temperature } => {
-                        let ambient = voxel_si::temperature_kelvin(voxel);
+                        let ambient = voxel.temperature_kelvin();
                         let target_temp = if norm <= 0.65 {
                             temperature
                         } else {
                             ambient + (temperature - ambient) * falloff
                         };
-                        voxel_si::set_temperature_kelvin(&mut voxel, target_temp);
+                        voxel.set_temperature_kelvin(target_temp);
                         if radial_h.abs() <= 2.5 && dist <= r_f64 * 0.55 && hash < 0.14 {
                             voxel.material = zone.material;
-                            voxel_si::clear_fluid(&mut voxel);
+                            voxel.fluid_type = VACUUM_MATERIAL_ID;
+                            voxel.fluid_level = 0;
                         }
                     }
                     AnomalyEffect::Radiation { intensity } => {
-                        let ambient = voxel_si::temperature_kelvin(voxel);
+                        let ambient = voxel.temperature_kelvin();
                         let elevated = (ambient + 65.0 * intensity * falloff)
-                            .clamp(DEEP_SPACE_TEMP_K, MAX_TEMPERATURE_K);
-                        voxel_si::set_temperature_kelvin(&mut voxel, elevated);
+                            .clamp(DEEP_SPACE_TEMP_K, MAX_ENCODABLE_TEMPERATURE_KELVIN);
+                        voxel.set_temperature_kelvin(elevated);
                         if radial_h.abs() <= 2.5 && dist <= r_f64 * 0.6 && hash < 0.16 {
                             voxel.material = zone.material;
-                            voxel_si::clear_fluid(&mut voxel);
+                            voxel.fluid_type = VACUUM_MATERIAL_ID;
+                            voxel.fluid_level = 0;
                         }
                     }
                     AnomalyEffect::AntiGravity { .. } => {
@@ -1740,7 +1757,8 @@ fn stamp_volumetric_anomaly(
                             && hash < 0.04
                         {
                             voxel.material = zone.material;
-                            voxel_si::clear_fluid(&mut voxel);
+                            voxel.fluid_type = VACUUM_MATERIAL_ID;
+                            voxel.fluid_level = 0;
                         }
                     }
                 }
@@ -1765,11 +1783,8 @@ fn carve_sphere(chunk: &mut ChunkData, planet: &PlanetDef, center: WorldPos, rad
                 if let Some(local) = world_to_local(chunk.coord(), pos) {
                     let current = chunk.get(local);
                     let (distance, _) = radial_distance_and_unit(planet, pos);
-                    let carved = make_open_air_or_vacuum(
-                        planet,
-                        distance,
-                        voxel_si::temperature_kelvin(current),
-                    );
+                    let carved =
+                        make_open_air_or_vacuum(planet, distance, current.temperature_kelvin());
                     chunk.set(local, carved);
                 }
             }
@@ -1794,11 +1809,12 @@ fn set_material_if_open_air(
 ) {
     let mut voxel = chunk.get(local);
     let is_ocean = planet.sea_material != 0
-        && voxel_si::fluid_type(voxel) == planet.sea_material
+        && voxel.fluid_type == planet.sea_material
         && voxel.fluid_level > 0;
     if voxel.material == 0 && !is_ocean {
         voxel.material = material;
-        voxel_si::clear_fluid(&mut voxel);
+        voxel.fluid_type = VACUUM_MATERIAL_ID;
+        voxel.fluid_level = 0;
         chunk.set(local, voxel);
     }
 }
@@ -1896,17 +1912,18 @@ mod tests {
 
     use cosmos_core::biome::{BiomeDef, BiomeOreWeight, BiomeRegistry};
     use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos, WorldPos};
+    use cosmos_core::material::MaterialRegistry;
     use cosmos_core::poi::PoiRegistry;
+    use cosmos_core::voxel::{DEFAULT_TEMPERATURE_KELVIN, PASCALS_PER_PRESSURE_UNIT};
     use cosmos_voxel::ChunkData;
     use proptest::prelude::*;
     use rustc_hash::FxHashSet;
 
     use super::{
-        CARDINAL_OFFSETS, TROPOSPHERIC_LAPSE_RATE_K_PER_M, TerrainNoise, barometric_pressure_pa,
-        biome_distance, build_cave_noise, neighbor_local, radial_cardinal_up,
-        radial_distance_and_unit, sample_cave_noise, surface_radius_from_unit,
+        BIOLUMINESCENT_FUNGI_MATERIAL_ID, CARDINAL_OFFSETS, TROPOSPHERIC_LAPSE_RATE_K_PER_M,
+        TerrainNoise, barometric_pressure_pa, biome_distance, build_cave_noise, neighbor_local,
+        radial_cardinal_up, radial_distance_and_unit, sample_cave_noise, surface_radius_from_unit,
     };
-    use crate::voxel_si;
     use crate::{
         PlanetDef, PlanetRegistry, VegetationRegistry, generate_chunk, generate_chunks_parallel,
         poi::generate_poi,
@@ -1952,9 +1969,10 @@ mod tests {
         for index in 0..CHUNK_VOLUME {
             let v = chunk.get(LocalPos::from_index(index));
             hasher.update(&v.material.to_le_bytes());
-            hasher.update(&[v.fluid_type, v.fluid_level]);
-            hasher.update(&v.temperature.to_le_bytes());
-            hasher.update(&v.pressure.to_le_bytes());
+            hasher.update(&v.fluid_type.to_le_bytes());
+            hasher.update(&[v.fluid_level]);
+            hasher.update(&v.temperature_kelvin().to_bits().to_le_bytes());
+            hasher.update(&v.pressure_pascal().to_bits().to_le_bytes());
         }
         hasher.finalize()
     }
@@ -2051,7 +2069,10 @@ mod tests {
         );
         let local = LocalPos::new(16, 16, 16);
         let voxel = chunk.get(local);
-        assert!(voxel.temperature != 293 || voxel.pressure != 0);
+        assert!(
+            (voxel.temperature_kelvin() - DEFAULT_TEMPERATURE_KELVIN).abs() > 1e-3
+                || voxel.pressure_pascal() > 0.0
+        );
     }
 
     #[test]
@@ -2124,9 +2145,7 @@ mod tests {
 
                 if voxel.material != 0 {
                     saw_solid = true;
-                } else if voxel_si::fluid_type(voxel) == planet.sea_material
-                    && voxel.fluid_level == u8::MAX
-                {
+                } else if voxel.fluid_type == planet.sea_material && voxel.fluid_level == u8::MAX {
                     // Exterior ocean water MUST stay within radial sea_level;
                     // interior water MUST lie within the cave depth band.
                     if d > surf_r {
@@ -2150,8 +2169,7 @@ mod tests {
                     // Open atmosphere above terrain & sea level (clear of tree canopy):
                     saw_air = true;
                     assert_eq!(
-                        voxel_si::fluid_type(voxel),
-                        planet.atmosphere_gas,
+                        voxel.fluid_type, planet.atmosphere_gas,
                         "open atmosphere at {world:?} must carry atmosphere_gas"
                     );
                     assert!(
@@ -2159,13 +2177,13 @@ mod tests {
                         "open atmosphere at {world:?} must have non-zero gas fluid_level"
                     );
                     assert!(
-                        !voxel_si::is_vacuum(voxel),
+                        !voxel.is_vacuum(),
                         "open atmosphere at {world:?} must not be vacuum"
                     );
                     let expected_pa = barometric_pressure_pa(planet, d);
-                    let actual_pa = voxel_si::pressure_pascal(voxel);
+                    let actual_pa = voxel.pressure_pascal();
                     assert!(
-                        (actual_pa - expected_pa).abs() <= voxel_si::PASCALS_PER_PRESSURE_UNIT,
+                        (actual_pa - expected_pa).abs() <= PASCALS_PER_PRESSURE_UNIT,
                         "barometric pressure mismatch at {world:?}: actual={actual_pa}, expected={expected_pa}"
                     );
                 }
@@ -2182,9 +2200,9 @@ mod tests {
                     let hc_data = generate_chunk(planet, &biomes, &vegetation, &pois, hc);
                     let hv = hc_data.get(hl);
                     hv.material == 0
-                        && voxel_si::fluid_type(hv) == planet.atmosphere_gas
+                        && hv.fluid_type == planet.atmosphere_gas
                         && hv.fluid_level > 0
-                        && !voxel_si::is_vacuum(hv)
+                        && !hv.is_vacuum()
                 },
                 "expected open air atmosphere above surface along {dir:?}"
             );
@@ -2203,8 +2221,8 @@ mod tests {
             let (d_low, _) = radial_distance_and_unit(planet, p_low);
             let (d_high, _) = radial_distance_and_unit(planet, p_high);
 
-            let pa_low = voxel_si::pressure_pascal(v_low);
-            let pa_high = voxel_si::pressure_pascal(v_high);
+            let pa_low = v_low.pressure_pascal();
+            let pa_high = v_high.pressure_pascal();
             let expected_ratio = (-((d_high - d_low) as f32) / planet.scale_height_m).exp();
             assert!(
                 pa_low > pa_high && pa_high > 0.0,
@@ -2216,8 +2234,8 @@ mod tests {
                 pa_high / pa_low
             );
 
-            let t_low = voxel_si::temperature_kelvin(v_low);
-            let t_high = voxel_si::temperature_kelvin(v_high);
+            let t_low = v_low.temperature_kelvin();
+            let t_high = v_high.temperature_kelvin();
             let expected_dt = -TROPOSPHERIC_LAPSE_RATE_K_PER_M * (d_high - d_low) as f32;
             let actual_dt = t_high - t_low;
             assert!(
@@ -2234,7 +2252,7 @@ mod tests {
             let (sc, sl) = space_pos.to_chunk_and_local();
             let sv = generate_chunk(planet, &biomes, &vegetation, &pois, sc).get(sl);
             assert!(
-                voxel_si::is_vacuum(sv),
+                sv.is_vacuum(),
                 "space above atmosphere along {dir:?} must be vacuum, got {sv:?}"
             );
         }
@@ -2257,7 +2275,7 @@ mod tests {
             let p = world_along(&planet, dir, sample_r);
             let (c, l) = p.to_chunk_and_local();
             let v = generate_chunk(&planet, &biomes, &vegetation, &pois, c).get(l);
-            pole_sum += voxel_si::temperature_kelvin(v);
+            pole_sum += v.temperature_kelvin();
         }
         let pole_avg = pole_sum / 2.0;
 
@@ -2271,7 +2289,7 @@ mod tests {
             let p = world_along(&planet, dir, sample_r);
             let (c, l) = p.to_chunk_and_local();
             let v = generate_chunk(&planet, &biomes, &vegetation, &pois, c).get(l);
-            eq_sum += voxel_si::temperature_kelvin(v);
+            eq_sum += v.temperature_kelvin();
         }
         let eq_avg = eq_sum / 4.0;
 
@@ -2296,7 +2314,7 @@ mod tests {
             let (c, l) = above.to_chunk_and_local();
             let v = generate_chunk(belt, &biomes, &vegetation, &pois, c).get(l);
             assert!(
-                voxel_si::is_vacuum(v),
+                v.is_vacuum(),
                 "airless asteroid_belt exterior along {dir:?} must be true vacuum"
             );
         }
@@ -2349,10 +2367,25 @@ mod tests {
         let terrain_noise = TerrainNoise::new(planet.seed, planet.noise_params);
         let cave_noise = build_cave_noise(planet.seed.wrapping_add(17), planet.cave_params);
 
+        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/materials.toml"
+        )))
+        .expect("parse materials.toml");
+        assert_eq!(
+            materials.id_of("bioluminescent_fungi"),
+            Some(BIOLUMINESCENT_FUNGI_MATERIAL_ID)
+        );
+        assert!(
+            materials[BIOLUMINESCENT_FUNGI_MATERIAL_ID].optical.emission > 0.0,
+            "bioluminescent_fungi must be emissive"
+        );
+
         let mut total_carved = 0usize;
         let mut ceiling_stalactites = 0usize;
         let mut floor_stalagmites = 0usize;
         let mut lake_pools = 0usize;
+        let mut bioluminescent_fungi_count = 0usize;
 
         for dir in six_cardinal_directions() {
             // Sample two chunks in the cave shell `[min_depth, max_depth]` along each cardinal pole.
@@ -2374,6 +2407,9 @@ mod tests {
                     if was_carved && voxel.material == 0 {
                         total_carved += 1;
                     }
+                    if was_carved && voxel.material == BIOLUMINESCENT_FUNGI_MATERIAL_ID {
+                        bioluminescent_fungi_count += 1;
+                    }
                     // A speleothem voxel was originally carved cave air, now filled with core_material.
                     if was_carved && voxel.material == planet.core_material {
                         let up = radial_cardinal_up(r_hat);
@@ -2390,7 +2426,7 @@ mod tests {
 
                     // Check connected underground lake pools.
                     if voxel.material == 0
-                        && voxel_si::fluid_type(voxel) == planet.sea_material
+                        && voxel.fluid_type == planet.sea_material
                         && voxel.fluid_level == u8::MAX
                         && seen_water.insert(local)
                     {
@@ -2402,7 +2438,7 @@ mod tests {
                                 if let Some(n) = neighbor_local(cell, dx, dy, dz) {
                                     let nv = chunk.get(n);
                                     if nv.material == 0
-                                        && voxel_si::fluid_type(nv) == planet.sea_material
+                                        && nv.fluid_type == planet.sea_material
                                         && nv.fluid_level == u8::MAX
                                         && seen_water.insert(n)
                                     {
@@ -2436,6 +2472,10 @@ mod tests {
         assert!(
             lake_pools > 0,
             "expected at least one flood-filled underground basin lake"
+        );
+        assert!(
+            bioluminescent_fungi_count > 0,
+            "expected emissive bioluminescent_fungi on cave floors"
         );
     }
 
@@ -2860,14 +2900,14 @@ mod tests {
             r_hat: [0.0, 1.0, 0.0],
             radius_m: 16.0,
             effect: cosmos_core::poi::AnomalyEffect::TemperatureExtreme { temperature: 620.0 },
-            material: 8,
+            material: 9,
         };
         let (coord, _) = zone.origin.to_chunk_and_local();
         let mut chunk = ChunkData::new(coord);
         for i in 0..CHUNK_VOLUME {
             chunk.set(
                 LocalPos::from_index(i),
-                voxel_si::make_voxel(0, 1, 128, 300.0, 68_000.0),
+                cosmos_core::voxel::Voxel::new(0, 1, 128, 300.0, 68_000.0),
             );
         }
         super::stamp_volumetric_anomaly(&mut chunk, desert, &zone);
@@ -2875,7 +2915,7 @@ mod tests {
         for i in 0..CHUNK_VOLUME {
             let local = LocalPos::from_index(i);
             let v = chunk.get(local);
-            if voxel_si::temperature_kelvin(v) > 500.0 {
+            if v.temperature_kelvin() > 500.0 {
                 heated_y_levels.insert(local.y);
             }
         }
@@ -2939,18 +2979,17 @@ mod tests {
                 if v.material != 0 {
                     prop_assert_eq!(v.fluid_type, 0);
                     prop_assert_eq!(v.fluid_level, 0);
-                } else if voxel_si::fluid_type(v) == planet.sea_material && v.fluid_level == u8::MAX {
+                } else if v.fluid_type == planet.sea_material && v.fluid_level == u8::MAX {
                     // Water must be either radial ocean (d <= sea_r && d > surf_r)
                     // or underground cave lake (d < surf_r).
                     prop_assert!(d <= sea_r + 1e-6 || d < surf_r);
-                } else if !voxel_si::is_vacuum(v) {
-                    prop_assert_eq!(voxel_si::fluid_type(v), planet.atmosphere_gas);
+                } else if !v.is_vacuum() {
+                    prop_assert_eq!(v.fluid_type, planet.atmosphere_gas);
                     prop_assert!(v.fluid_level > 0);
-                    prop_assert!(v.pressure > 0);
+                    prop_assert!(v.pressure_pascal() > 0.0);
                     let expected_pa = barometric_pressure_pa(planet, d);
                     prop_assert!(
-                        (voxel_si::pressure_pascal(v) - expected_pa).abs()
-                            <= voxel_si::PASCALS_PER_PRESSURE_UNIT
+                        (v.pressure_pascal() - expected_pa).abs() <= PASCALS_PER_PRESSURE_UNIT
                     );
                 }
             }

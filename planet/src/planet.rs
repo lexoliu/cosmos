@@ -7,9 +7,7 @@ use thiserror::Error;
 use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::WorldPos;
 use cosmos_core::material::MaterialRegistry;
-use cosmos_core::voxel::MaterialId;
-
-use crate::voxel_si::MAX_TEMPERATURE_K;
+use cosmos_core::voxel::{MAX_ENCODABLE_TEMPERATURE_KELVIN, MaterialId};
 
 /// Newtonian gravitational constant `G` in SI units (`m^3 / (kg * s^2)`).
 pub const GRAVITATIONAL_CONSTANT: f64 = 6.674_30e-11;
@@ -350,12 +348,12 @@ pub fn validate_planet_def(planet: &PlanetDef) -> Result<(), PlanetLoadError> {
     }
 
     if !planet.surface_temperature_k.is_finite()
-        || !(1.0..=MAX_TEMPERATURE_K).contains(&planet.surface_temperature_k)
+        || !(1.0..=MAX_ENCODABLE_TEMPERATURE_KELVIN).contains(&planet.surface_temperature_k)
     {
         return Err(invalid_field(
             name,
             "surface_temperature_k",
-            format!("must be finite and within 1.0..={MAX_TEMPERATURE_K} K"),
+            format!("must be finite and within 1.0..={MAX_ENCODABLE_TEMPERATURE_KELVIN} K"),
         ));
     }
 
@@ -804,14 +802,18 @@ mod tests {
         assert!((start.surface_temperature_k - 288.0).abs() < 1e-3);
         assert!((start.rotation_period_seconds - 1200.0).abs() < 1e-3);
         assert!((start.surface_gravity_m_s2() - 9.81).abs() < 0.05);
-        assert_eq!(start.surface_material, 5);
-        assert_eq!(start.core_material, 1);
+        assert_eq!(start.surface_material, 6);
+        assert_eq!(start.core_material, 2);
         assert!(start.has_atmosphere);
-        assert_eq!(start.atmosphere_gas, 1);
+        assert_eq!(start.atmosphere_gas, cosmos_core::voxel::AIR_MATERIAL_ID);
         assert_eq!(start.planet_kind, PlanetKind::Starter);
         assert!(!start.biome_table.is_empty());
         assert!(!start.satellites.is_empty());
         assert!(start.spawn_point.is_some());
+
+        let frozen = registry.get_by_name("frozen").expect("frozen planet");
+        assert_eq!(frozen.surface_material, 16);
+        assert_eq!(frozen.sea_material, 5);
 
         let gas_giant = registry.get_by_name("gas_giant").expect("gas_giant planet");
         assert_eq!(gas_giant.planet_kind, PlanetKind::GasGiant);

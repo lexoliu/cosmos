@@ -1,0 +1,36 @@
+[package]
+name = "cosmos-engine"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+cosmos-compiled-assets = { path = "../compiled-assets" }
+cosmos-core = { path = "../core" }
+cosmos-industry = { path = "../industry" }
+cosmos-net = { path = "../net" }
+cosmos-physics = { path = "../physics" }
+cosmos-planet = { path = "../planet" }
+cosmos-script = { path = "../script" }
+cosmos-simulate = { path = "../simulate" }
+cosmos-storage = { path = "../storage" }
+cosmos-voxel = { path = "../voxel" }
+
+bitcode.workspace = true
+blake3.workspace = true
+flume.workspace = true
+glam.workspace = true
+lz4_flex.workspace = true
+quinn.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+wat.workspace = true
+
+[lints]
+workspace = true

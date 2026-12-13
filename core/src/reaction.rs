@@ -78,6 +78,23 @@ pub enum ReactionLoadError {
     },
 }
 
+/// Compile-time reaction descriptor embedded into binaries by `cosmos-asset-macros`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaticReactionDef {
+    /// First reactant material id.
+    pub reactant_a: MaterialId,
+    /// Second reactant material id.
+    pub reactant_b: MaterialId,
+    /// Minimum local temperature required to trigger the reaction, in kelvin (`K`).
+    pub min_temp_k: f32,
+    /// Resulting material replacing `reactant_a`.
+    pub product_a: MaterialId,
+    /// Resulting material replacing `reactant_b`.
+    pub product_b: MaterialId,
+    /// Signed reaction enthalpy per voxel pair in joules (`J`).
+    pub enthalpy_per_voxel_j: f32,
+}
+
 /// Registry of symmetric adjacent-voxel chemical reactions.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReactionRegistry {
@@ -109,6 +126,27 @@ impl ReactionRegistry {
     pub fn new(reactions: Vec<Reaction>) -> Self {
         Self::try_new(reactions)
             .unwrap_or_else(|error| panic!("invalid reaction registry: {error}"))
+    }
+
+    /// Constructs a validated `ReactionRegistry` from compile-time static descriptors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any reaction violates `ReactionLoadError`.
+    #[must_use]
+    pub fn from_static_reactions(entries: &[StaticReactionDef]) -> Self {
+        let reactions = entries
+            .iter()
+            .map(|entry| Reaction {
+                reactant_a: entry.reactant_a,
+                reactant_b: entry.reactant_b,
+                min_temp_k: entry.min_temp_k,
+                product_a: entry.product_a,
+                product_b: entry.product_b,
+                enthalpy_per_voxel_j: entry.enthalpy_per_voxel_j,
+            })
+            .collect();
+        Self::new(reactions)
     }
 
     /// Parses and validates a `ReactionRegistry` from TOML text.

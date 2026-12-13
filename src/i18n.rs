@@ -1,16 +1,9 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset, Local};
+use cosmos_compiled_assets::{LOCALE_EN, LOCALE_JA, LOCALE_KO, LOCALE_ZH_CN};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-
-const EN_TOML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/i18n/en.toml"));
-const JA_TOML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/i18n/ja.toml"));
-const ZH_CN_TOML: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/assets/i18n/zh-CN.toml"
-));
-const KO_TOML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/i18n/ko.toml"));
 
 /// Supported client display languages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -86,32 +79,69 @@ pub enum LocalizationLoadError {
     },
 }
 
-/// Runtime key-driven localizer backed by `FxHashMap<String, String>` with
-/// `selected -> en -> key` fallback and single-pass `{param}` interpolation.
+/// Backing key-value store for a [`Localizer`].
+///
+/// Built-in locales use sorted compile-time `&'static [(&'static str, &'static str)]`
+/// tables (zero allocation and zero runtime TOML parsing); dynamically parsed TOML
+/// bundles use an `Arc<FxHashMap<String, String>>`.
+#[derive(Debug, Clone)]
+enum LocaleTable {
+    Static(&'static [(&'static str, &'static str)]),
+    Owned(Arc<FxHashMap<String, String>>),
+}
+
+impl LocaleTable {
+    #[inline]
+    fn get(&self, key: &str) -> Option<&str> {
+        match self {
+            Self::Static(entries) => entries
+                .binary_search_by_key(&key, |(entry_key, _)| *entry_key)
+                .ok()
+                .map(|index| entries[index].1),
+            Self::Owned(map) => map.get(key).map(String::as_str),
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        match self {
+            Self::Static(entries) => entries.iter().map(|(key, _)| *key).collect(),
+            Self::Owned(map) => map.keys().map(String::as_str).collect(),
+        }
+    }
+}
+
+/// Runtime key-driven localizer with `selected -> en -> key` fallback and
+/// single-pass `{param}` interpolation.
 #[derive(Debug, Clone)]
 pub struct Localizer {
     language: Language,
-    current_locale: String,
-    strings: Arc<FxHashMap<String, String>>,
-    fallback_strings: Arc<FxHashMap<String, String>>,
+    current_locale: &'static str,
+    strings: LocaleTable,
+    fallback_strings: LocaleTable,
 }
 
 impl Localizer {
-    /// Loads the built-in locale bundle for `language` with English fallback.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the built-in localization TOML files fail to parse.
+    /// Loads the built-in compile-time locale bundle for `language` with English fallback.
+    #[inline]
     #[must_use]
-    pub fn load(language: Language) -> Self {
-        let source = match language {
-            Language::English => EN_TOML,
-            Language::Japanese => JA_TOML,
-            Language::SimplifiedChinese => ZH_CN_TOML,
-            Language::Korean => KO_TOML,
+    pub const fn load(language: Language) -> Self {
+        let entries = match language {
+            Language::English => LOCALE_EN,
+            Language::Japanese => LOCALE_JA,
+            Language::SimplifiedChinese => LOCALE_ZH_CN,
+            Language::Korean => LOCALE_KO,
         };
-        Self::from_toml_sources(language, source, EN_TOML)
-            .expect("built-in localization files must parse cleanly")
+        Self {
+            language,
+            current_locale: language.locale_code(),
+            strings: LocaleTable::Static(entries),
+            fallback_strings: LocaleTable::Static(LOCALE_EN),
+        }
     }
 
     /// Parses `selected_toml` and `fallback_en_toml` into flattened key maps.
@@ -133,9 +163,9 @@ impl Localizer {
         };
         Ok(Self {
             language,
-            current_locale: language.locale_code().to_owned(),
-            strings,
-            fallback_strings: fallback,
+            current_locale: language.locale_code(),
+            strings: LocaleTable::Owned(strings),
+            fallback_strings: LocaleTable::Owned(fallback),
         })
     }
 
@@ -147,37 +177,44 @@ impl Localizer {
 
     /// Returns the active locale tag (for example `"en"` or `"zh-CN"`).
     #[must_use]
-    pub fn current_locale(&self) -> &str {
-        &self.current_locale
+    pub const fn current_locale(&self) -> &'static str {
+        self.current_locale
     }
 
     /// Resolves `key` through `selected -> en -> key` fallback.
+    #[inline]
     #[must_use]
     pub fn get<'a>(&'a self, key: &'a str) -> &'a str {
         self.strings
             .get(key)
             .or_else(|| self.fallback_strings.get(key))
-            .map_or(key, String::as_str)
+            .unwrap_or(key)
     }
 
     /// Returns `Some(&str)` if `key` exists in either the active or fallback table.
+    #[inline]
     #[must_use]
     pub fn get_optional(&self, key: &str) -> Option<&str> {
         self.strings
             .get(key)
             .or_else(|| self.fallback_strings.get(key))
-            .map(String::as_str)
     }
 
-    /// Returns the underlying active locale string table.
+    /// Returns `true` if `key` exists directly in the active locale bundle.
+    #[inline]
     #[must_use]
-    pub fn strings(&self) -> &FxHashMap<String, String> {
-        &self.strings
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.strings.contains_key(key)
+    }
+
+    /// Iterates every key defined directly in the active locale bundle.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.strings.keys().into_iter()
     }
 
     /// Iterates every key defined in the English fallback bundle.
     pub fn fallback_keys(&self) -> impl Iterator<Item = &str> {
-        self.fallback_strings.keys().map(String::as_str)
+        self.fallback_strings.keys().into_iter()
     }
 
     /// Resolves `key` and substitutes `{name}` placeholders in a single pass.
@@ -361,14 +398,14 @@ new_game = "New Game"
             let loc = Localizer::load(lang);
             for key in en.fallback_keys() {
                 assert!(
-                    loc.strings().contains_key(key),
+                    loc.contains_key(key),
                     "locale {} is missing key `{key}`",
                     lang.locale_code()
                 );
             }
-            for key in loc.strings().keys() {
+            for key in loc.keys() {
                 assert!(
-                    en.strings().contains_key(key),
+                    en.contains_key(key),
                     "locale {} has extra key `{key}` absent from en.toml",
                     lang.locale_code()
                 );

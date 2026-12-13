@@ -13,7 +13,7 @@ use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundS
 use kira::track::TrackHandle;
 use kira::{Decibels, Tween};
 
-use crate::midi::{Score, ScoreError, parse_score_toml};
+use crate::midi::{Score, ScoreError, StaticScore};
 use crate::synth::{RenderConfig, render_score};
 
 /// Standard crossfade duration between non-combat music contexts (seconds).
@@ -31,32 +31,7 @@ pub const VOICE_DUCK_GAIN: f32 = 0.45;
 /// Number of distinct composed musical variants shipped per [`MusicContext`].
 pub const VARIANTS_PER_CONTEXT: usize = 2;
 
-const EMBEDDED_SCORES: [[&str; VARIANTS_PER_CONTEXT]; 6] = [
-    [
-        include_str!("../../assets/audio/scores/peaceful_01.toml"),
-        include_str!("../../assets/audio/scores/peaceful_02.toml"),
-    ],
-    [
-        include_str!("../../assets/audio/scores/underground_01.toml"),
-        include_str!("../../assets/audio/scores/underground_02.toml"),
-    ],
-    [
-        include_str!("../../assets/audio/scores/space_01.toml"),
-        include_str!("../../assets/audio/scores/space_02.toml"),
-    ],
-    [
-        include_str!("../../assets/audio/scores/combat_01.toml"),
-        include_str!("../../assets/audio/scores/combat_02.toml"),
-    ],
-    [
-        include_str!("../../assets/audio/scores/industrial_01.toml"),
-        include_str!("../../assets/audio/scores/industrial_02.toml"),
-    ],
-    [
-        include_str!("../../assets/audio/scores/discovery_01.toml"),
-        include_str!("../../assets/audio/scores/discovery_02.toml"),
-    ],
-];
+include!(concat!(env!("OUT_DIR"), "/compiled_scores.rs"));
 
 /// Process-wide cache of synthesized looping stems indexed by `context.index() * 2 + variant`.
 static STEM_CACHE: [OnceLock<StaticSoundData>; 12] = [
@@ -341,19 +316,22 @@ impl MusicManager {
     }
 }
 
-/// Returns the embedded pure-text TOML score source for `(context, variant)`.
+/// Returns the compile-time bundled [`StaticScore`] descriptor for `(context, variant)`.
+#[inline]
 #[must_use]
-pub const fn embedded_score_toml(context: MusicContext, variant: usize) -> &'static str {
-    EMBEDDED_SCORES[context.index()][variant % VARIANTS_PER_CONTEXT]
+pub const fn compiled_score(context: MusicContext, variant: usize) -> &'static StaticScore {
+    &COMPILED_SCORES[context.index()][variant % VARIANTS_PER_CONTEXT]
 }
 
-/// Loads and validates the composed [`Score`] for `(context, variant)`.
+/// Loads and validates the compile-time bundled [`Score`] for `(context, variant)`.
 ///
 /// # Errors
 ///
-/// Returns [`ScoreError`] if the embedded score fails parsing or validation.
+/// Returns [`ScoreError`] if the compiled score fails validation.
 pub fn load_score(context: MusicContext, variant: usize) -> Result<Score, ScoreError> {
-    parse_score_toml(embedded_score_toml(context, variant))
+    let score = compiled_score(context, variant).to_score();
+    score.validate()?;
+    Ok(score)
 }
 
 /// Loads and validates all 12 original soundtrack scores (6 contexts × 2 variants).

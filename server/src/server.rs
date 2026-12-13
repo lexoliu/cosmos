@@ -48,8 +48,8 @@ use cosmos_net::{
     write_quic_frame,
 };
 use cosmos_planet::{
-    GameWorld, PlanetDef, SpawnArea, gather_event_for_material, insert_stack,
-    place_voxel_for_player, remove_voxel_for_player, starter_inventory,
+    GameWorld, PlanetDef, SpawnArea, gather_event_for_material, place_voxel_for_player,
+    remove_voxel_for_player, starter_inventory,
 };
 use cosmos_script::{
     CellOffset, ComputeChip, ContainerItemSample, CreatureSensorSample, GlobalScriptBudget,
@@ -1765,22 +1765,26 @@ impl Server {
         let mut outgoing = vec![
             ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material: 0 }).into_routed(),
         ];
-        let item = self
-            .items
-            .item_for_material(material)
-            .unwrap_or_else(|| panic!("missing item for material {material}"));
-        let durability = self.items[item].default_durability();
-        let items = self.items.clone();
-        {
+        if let Some(item) = self.items.item_for_material(material) {
+            let durability = self.items[item].default_durability();
+            let items = self.items.clone();
             let player_state = self.player_mut(player);
-            insert_stack(
-                &mut player_state.inventory,
+            let _leftover = player_state.inventory.insert_stack(
                 &items,
                 ItemStack {
                     item,
                     count: 1,
                     durability,
                 },
+            );
+        } else {
+            debug_assert!(
+                false,
+                "missing item definition for broken material {material}"
+            );
+            tracing::error!(
+                material,
+                "missing item definition for broken voxel material"
             );
         }
         if let Some(event) = gather_event_for_material(&self.materials, material) {

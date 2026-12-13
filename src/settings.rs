@@ -1239,7 +1239,7 @@ impl Default for AppSettings {
         Self {
             language: Language::English,
             graphics_quality: GraphicsQuality::default(),
-            render_scale: RenderScale::new(1.5),
+            render_scale: RenderScale::full(),
             render_distance: RenderDistance::default(),
             dynamic_resolution: true,
             hdr_enabled: true,

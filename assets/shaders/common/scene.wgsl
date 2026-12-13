@@ -770,20 +770,21 @@ fn trace_dynamic_bodies(
 }
 
 /// Hierarchical LOD-aware ray march across static L2 (<= 256 m), L1 (<= 1 km),
-/// and L0 (<= 4 km) S64 chunks.
+/// and L0 (<= 4 km) S64 chunks using exact integer-cell plane stepping.
 fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
     if (scene_is_empty()) {
         return scene_ray_miss();
     }
 
+    let origin_cell = vec3<i32>(floor(origin));
+    let origin_frac = origin - vec3<f32>(origin_cell);
     let step_sign = vec3<i32>(axis_sign(dir.x), axis_sign(dir.y), axis_sign(dir.z));
+    var voxel = origin_cell;
     var t = 0.0;
     var normal = vec3<i32>(0, 0, 0);
     var cache = empty_chunk_cache();
 
     for (var i = 0u; i < SCENE_MAX_STEPS; i += 1u) {
-        let probe = origin + dir * (t + 1e-3);
-        let voxel = vec3<i32>(floor(probe));
         let min_lod = lod_for_distance(t);
         let sample = sample_scene_cached_lod(voxel, &cache, min_lod);
         if (sample.material != 0u) {
@@ -803,36 +804,55 @@ fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> R
 
         let align_mask = ~(sample.skip - 1);
         let cell = vec3<i32>(voxel.x & align_mask, voxel.y & align_mask, voxel.z & align_mask);
+        let cell_max = cell + vec3<i32>(sample.skip - 1);
 
         var t_axis = vec3<f32>(1e30, 1e30, 1e30);
         if (abs(dir.x) > 1e-6) {
-            let bound = select(f32(cell.x), f32(cell.x + sample.skip), dir.x > 0.0);
-            t_axis.x = (bound - origin.x) / dir.x;
+            let bound = select(cell.x, cell.x + sample.skip, dir.x > 0.0);
+            t_axis.x = (f32(bound - origin_cell.x) - origin_frac.x) / dir.x;
         }
         if (abs(dir.y) > 1e-6) {
-            let bound = select(f32(cell.y), f32(cell.y + sample.skip), dir.y > 0.0);
-            t_axis.y = (bound - origin.y) / dir.y;
+            let bound = select(cell.y, cell.y + sample.skip, dir.y > 0.0);
+            t_axis.y = (f32(bound - origin_cell.y) - origin_frac.y) / dir.y;
         }
         if (abs(dir.z) > 1e-6) {
-            let bound = select(f32(cell.z), f32(cell.z + sample.skip), dir.z > 0.0);
-            t_axis.z = (bound - origin.z) / dir.z;
+            let bound = select(cell.z, cell.z + sample.skip, dir.z > 0.0);
+            t_axis.z = (f32(bound - origin_cell.z) - origin_frac.z) / dir.z;
         }
 
-        var t_next = 0.0;
         if (t_axis.x <= t_axis.y && t_axis.x <= t_axis.z) {
+            t = max(t_axis.x, t);
+            if (t > max_distance) {
+                break;
+            }
             normal = vec3<i32>(-step_sign.x, 0, 0);
-            t_next = t_axis.x;
+            voxel = vec3<i32>(
+                select(cell.x - 1, cell.x + sample.skip, dir.x > 0.0),
+                clamp(origin_cell.y + i32(floor(origin_frac.y + dir.y * t)), cell.y, cell_max.y),
+                clamp(origin_cell.z + i32(floor(origin_frac.z + dir.z * t)), cell.z, cell_max.z),
+            );
         } else if (t_axis.y <= t_axis.z) {
+            t = max(t_axis.y, t);
+            if (t > max_distance) {
+                break;
+            }
             normal = vec3<i32>(0, -step_sign.y, 0);
-            t_next = t_axis.y;
+            voxel = vec3<i32>(
+                clamp(origin_cell.x + i32(floor(origin_frac.x + dir.x * t)), cell.x, cell_max.x),
+                select(cell.y - 1, cell.y + sample.skip, dir.y > 0.0),
+                clamp(origin_cell.z + i32(floor(origin_frac.z + dir.z * t)), cell.z, cell_max.z),
+            );
         } else {
+            t = max(t_axis.z, t);
+            if (t > max_distance) {
+                break;
+            }
             normal = vec3<i32>(0, 0, -step_sign.z);
-            t_next = t_axis.z;
-        }
-
-        t = max(t_next, t + 1e-4);
-        if (t > max_distance) {
-            break;
+            voxel = vec3<i32>(
+                clamp(origin_cell.x + i32(floor(origin_frac.x + dir.x * t)), cell.x, cell_max.x),
+                clamp(origin_cell.y + i32(floor(origin_frac.y + dir.y * t)), cell.y, cell_max.y),
+                select(cell.z - 1, cell.z + sample.skip, dir.z > 0.0),
+            );
         }
     }
 

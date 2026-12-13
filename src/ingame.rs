@@ -2079,10 +2079,6 @@ impl InGameSession {
     }
 
     /// Breaks or harvests the currently targeted voxel(s), spending tool durability.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a broken voxel's material has no corresponding item definition.
     pub fn break_target(&mut self) -> bool {
         let Some(target) = self.target else {
             return false;
@@ -2115,25 +2111,40 @@ impl InGameSession {
             if !self.can_break_placed_voxel(pos) {
                 continue;
             }
+            let current_material = self.world.get_voxel_lazy(pos).material;
+            if let Some(props) = self.materials.get(current_material)
+                && matches!(
+                    props.phase_at_293k,
+                    cosmos_core::material::Phase::Gas | cosmos_core::material::Phase::Plasma
+                )
+            {
+                continue;
+            }
             let Some(material) = self.remove_world_actor_or_voxel(pos) else {
                 continue;
             };
             self.close_machine_panel_at(pos);
             self.machine_blocks.remove(&pos);
             self.mechanical_blocks.remove(&pos);
-            let item = self
-                .items
-                .item_for_material(material)
-                .unwrap_or_else(|| panic!("missing item for material {material}"));
-            insert_stack(
-                &mut self.inventory,
-                &self.items,
-                ItemStack {
-                    item,
-                    count: 1,
-                    durability: self.items[item].default_durability(),
-                },
-            );
+            if let Some(item) = self.items.item_for_material(material) {
+                let _leftover = self.inventory.insert_stack(
+                    &self.items,
+                    ItemStack {
+                        item,
+                        count: 1,
+                        durability: self.items[item].default_durability(),
+                    },
+                );
+            } else {
+                debug_assert!(
+                    false,
+                    "missing item definition for broken material {material}"
+                );
+                tracing::error!(
+                    material,
+                    "missing item definition for broken voxel material"
+                );
+            }
             self.pending_packets
                 .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
                     pos,
@@ -3151,7 +3162,10 @@ impl InGameSession {
         let Some(stack) = machine.state.output_buffer.pop() else {
             return false;
         };
-        insert_stack(&mut self.inventory, &self.items, stack);
+        if let Some(leftover) = self.inventory.insert_stack(&self.items, stack) {
+            machine.state.output_buffer.push(leftover);
+            return leftover.count < stack.count;
+        }
         true
     }
 
@@ -4755,8 +4769,7 @@ impl InGameSession {
             }
             if let Some(item) = self.items.item_for_material(drop.material) {
                 for _ in 0..drop.count {
-                    insert_stack(
-                        &mut self.inventory,
+                    let _leftover = self.inventory.insert_stack(
                         &self.items,
                         ItemStack {
                             item,
@@ -9402,6 +9415,82 @@ mod tests {
                 "player drifted vertically from y={settled_y} to y={}",
                 player_pos.y
             );
+        }
+    }
+
+    #[test]
+    fn every_solid_and_liquid_material_has_an_item_definition() {
+        let material_registry = materials();
+        let item_registry = items();
+        for (id, name, props) in material_registry.iter() {
+            if matches!(
+                props.phase_at_293k,
+                cosmos_core::material::Phase::Solid | cosmos_core::material::Phase::Liquid
+            ) {
+                assert!(
+                    item_registry.item_for_material(id).is_some(),
+                    "material {id} ({name}) is {:?} and must have a matching item in assets/items.toml",
+                    props.phase_at_293k
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn breaking_every_surface_material_succeeds_without_panicking() {
+        let (_, mut session) = survival_session();
+        let origin = session.player_position();
+        let target_pos = offset(origin, 1, 1, 0);
+        let place_pos = offset(origin, 1, 2, 0);
+        let mat_reg = materials();
+        for name in [
+            "leaves",
+            "grass",
+            "sand",
+            "gravel",
+            "clay",
+            "farmland",
+            "ice",
+            "snow",
+            "glass",
+            "ash",
+            "coal",
+            "copper_ore",
+            "copper",
+            "steel",
+            "bioluminescent_fungi",
+            "lava",
+            "oil",
+            "acid",
+        ] {
+            let mat_id = mat_reg
+                .id_of(name)
+                .unwrap_or_else(|| panic!("missing material {name}"));
+            let _ = session
+                .world_mut()
+                .set_voxel_lazy(target_pos, cosmos_core::voxel::Voxel::solid(mat_id));
+            session.apply_probe(InteractionProbeResult {
+                hit: Some(InteractionTarget {
+                    hit: target_pos,
+                    place: place_pos,
+                    face: Direction::PosY,
+                    material: mat_id,
+                }),
+            });
+            let has_free_slot = session.inventory.slots().iter().any(|s| s.stack.is_none());
+            let before = session.available_count(mat_id);
+            assert!(session.break_target(), "failed to break material {name}");
+            assert_eq!(
+                session.world().voxels().get_voxel(target_pos).material,
+                0,
+                "broken voxel for {name} should be cleared"
+            );
+            if has_free_slot || before > 0 {
+                assert!(
+                    session.available_count(mat_id) > before,
+                    "breaking {name} should add its item to inventory when space is available"
+                );
+            }
         }
     }
 }

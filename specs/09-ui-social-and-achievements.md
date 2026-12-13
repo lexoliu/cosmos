@@ -107,7 +107,7 @@ Missing keys fall back to the English locale file. If the English key is also mi
 │                                                              │
 │                                                              │
 │                         [+]  ← crosshair                     │
-│                      [interaction prompt]                    │
+│                                                              │
 │                                                              │
 │                                                              │
 │ [Chat messages]          [ selected item name ]              │
@@ -140,8 +140,7 @@ Missing keys fall back to the English locale file. If the English key is also mi
 
 - Centre crosshair for voxel targeting.
 - Hit position + face normal from ray march GPU readback (one pixel read-back per frame).
-- Context-sensitive prompt below crosshair: "Break" / "Place" / "Open" / "Harvest" / "Enter" / "Trade".
-- Target block outline rendered as wireframe overlay (compute pass).
+- Target block outline rendered as wireframe overlay (no generic Break/Place popup over ordinary terrain; diagnostics appear only when holding the Signal Probe).
 
 ### Compass
 

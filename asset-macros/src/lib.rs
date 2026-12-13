@@ -11,6 +11,7 @@ use cosmos_core::crop::CropRegistry;
 use cosmos_core::item::{ConsumableEffect, EquipSlot, ItemKind, ItemRegistry, ToolType};
 use cosmos_core::material::{MaterialDef, MaterialRegistry, OpticalProps, Phase};
 use cosmos_core::poi::{AnomalyEffect, PoiRegistry, PoiStructure};
+use cosmos_core::reaction::ReactionRegistry;
 use cosmos_core::recipe::{RecipeRegistry, RecipeSlot};
 use cosmos_core::signal::SignalBehavior;
 use cosmos_core::vegetation::{CanopyAlgorithm, TreeGrowthStage};
@@ -74,6 +75,8 @@ fn expand_asset(spec: &AssetSpec) -> Result<proc_macro2::TokenStream, syn::Error
         "pois" => expand_pois(&source),
         "creatures" => expand_creatures(&source),
         "behavior_trees" => expand_behavior_trees(&source),
+        "reactions" => expand_reactions(&source),
+        "locale" => expand_locale(&source),
         other => {
             return Err(syn::Error::new(
                 spec.kind.span(),
@@ -374,6 +377,70 @@ fn expand_behavior_trees(source: &str) -> Result<proc_macro2::TokenStream, Strin
         entries.push(expand_static_behavior_tree(tree)?);
     }
     Ok(quote! { const { &[#(#entries),*] } })
+}
+
+fn expand_reactions(source: &str) -> Result<proc_macro2::TokenStream, String> {
+    let registry = ReactionRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
+    let mut entries = Vec::new();
+    for reaction in registry.iter() {
+        let reactant_a = reaction.reactant_a;
+        let reactant_b = reaction.reactant_b;
+        let min_temp_k = f32_const(reaction.min_temp_k);
+        let product_a = reaction.product_a;
+        let product_b = reaction.product_b;
+        let enthalpy_per_voxel_j = f32_const(reaction.enthalpy_per_voxel_j);
+        entries.push(quote! {
+            cosmos_core::reaction::StaticReactionDef {
+                reactant_a: #reactant_a,
+                reactant_b: #reactant_b,
+                min_temp_k: #min_temp_k,
+                product_a: #product_a,
+                product_b: #product_b,
+                enthalpy_per_voxel_j: #enthalpy_per_voxel_j,
+            }
+        });
+    }
+    Ok(quote! { const { &[#(#entries),*] } })
+}
+
+fn expand_locale(source: &str) -> Result<proc_macro2::TokenStream, String> {
+    let parsed: toml::Value = toml::from_str(source).map_err(|error| error.to_string())?;
+    let mut pairs = Vec::new();
+    flatten_locale_value("", &parsed, &mut pairs)?;
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let entries = pairs.into_iter().map(|(key, value)| {
+        let key_lit = syn::LitStr::new(&key, Span::call_site());
+        let val_lit = syn::LitStr::new(&value, Span::call_site());
+        quote! { (#key_lit, #val_lit) }
+    });
+    Ok(quote! { const { &[#(#entries),*] } })
+}
+
+fn flatten_locale_value(
+    prefix: &str,
+    value: &toml::Value,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    match value {
+        toml::Value::Table(table) => {
+            for (key, child) in table {
+                let next = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                flatten_locale_value(&next, child, out)?;
+            }
+            Ok(())
+        }
+        toml::Value::String(text) => {
+            out.push((prefix.to_owned(), text.clone()));
+            Ok(())
+        }
+        _ => Err(format!(
+            "localization key `{prefix}` must map to a string value"
+        )),
+    }
 }
 
 fn expand_static_biome(biome: &BiomeDef) -> proc_macro2::TokenStream {

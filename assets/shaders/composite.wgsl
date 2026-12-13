@@ -30,22 +30,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
     let hdr = textureLoad(hdr_in, coord, 0).rgb;
-    // Bloom buffer is half-res; sample 4 neighbouring half-res pixels for a
-    // cheap bilinear-style upsample without needing a sampler.
-    let half_w = max(i32(params.width) / 2 - 1, 0);
-    let half_h = max(i32(params.height) / 2 - 1, 0);
-    let half_coord = vec2<i32>(min(i32(gid.x) / 2, half_w), min(i32(gid.y) / 2, half_h));
-    let half_coord_n = vec2<i32>(min(half_coord.x + 1, half_w), min(half_coord.y + 1, half_h));
-    let b00 = textureLoad(bloom_in, half_coord, 0).rgb;
-    let b10 = textureLoad(bloom_in, vec2<i32>(half_coord_n.x, half_coord.y), 0).rgb;
-    let b01 = textureLoad(bloom_in, vec2<i32>(half_coord.x, half_coord_n.y), 0).rgb;
-    let b11 = textureLoad(bloom_in, half_coord_n, 0).rgb;
-    let bloom = (b00 + b10 + b01 + b11) * 0.25;
-    let v00 = textureLoad(vol_in, half_coord, 0).rgb;
-    let v10 = textureLoad(vol_in, vec2<i32>(half_coord_n.x, half_coord.y), 0).rgb;
-    let v01 = textureLoad(vol_in, vec2<i32>(half_coord.x, half_coord_n.y), 0).rgb;
-    let v11 = textureLoad(vol_in, half_coord_n, 0).rgb;
-    let vol = (v00 + v10 + v01 + v11) * 0.25;
+    // True bilinear upsample of the half-res bloom and volumetric buffers so
+    // 2x2 pixel blocks never stair-step across god rays or bright highlights.
+    let half_size = vec2<f32>(
+        f32(max(params.width / 2u, 1u)),
+        f32(max(params.height / 2u, 1u)),
+    );
+    let half_max = vec2<i32>(max(i32(params.width) / 2 - 1, 0), max(i32(params.height) / 2 - 1, 0));
+    let half_pos = (vec2<f32>(gid.xy) + vec2<f32>(0.5, 0.5)) / vec2<f32>(f32(params.width), f32(params.height))
+        * half_size - vec2<f32>(0.5, 0.5);
+    let half_base = vec2<i32>(floor(half_pos));
+    let half_frac = fract(half_pos);
+    let c00 = clamp(half_base, vec2<i32>(0, 0), half_max);
+    let c10 = clamp(half_base + vec2<i32>(1, 0), vec2<i32>(0, 0), half_max);
+    let c01 = clamp(half_base + vec2<i32>(0, 1), vec2<i32>(0, 0), half_max);
+    let c11 = clamp(half_base + vec2<i32>(1, 1), vec2<i32>(0, 0), half_max);
+    let b00 = textureLoad(bloom_in, c00, 0).rgb;
+    let b10 = textureLoad(bloom_in, c10, 0).rgb;
+    let b01 = textureLoad(bloom_in, c01, 0).rgb;
+    let b11 = textureLoad(bloom_in, c11, 0).rgb;
+    let bloom = mix(mix(b00, b10, half_frac.x), mix(b01, b11, half_frac.x), half_frac.y);
+    let v00 = textureLoad(vol_in, c00, 0).rgb;
+    let v10 = textureLoad(vol_in, c10, 0).rgb;
+    let v01 = textureLoad(vol_in, c01, 0).rgb;
+    let v11 = textureLoad(vol_in, c11, 0).rgb;
+    let vol = mix(mix(v00, v10, half_frac.x), mix(v01, v11, half_frac.x), half_frac.y);
     let combined = hdr + bloom * BLOOM_INTENSITY + vol;
     let exposed = combined * exposure.value * params.exposure;
     var ldr = agx_tonemap(exposed);

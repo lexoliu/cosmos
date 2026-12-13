@@ -99,7 +99,7 @@ fn average_chunk_temperature(world: &VoxelWorld, coord: ChunkCoord) -> f32 {
     let mut total = 0.0f32;
     for index in 0..cosmos_core::coord::CHUNK_VOLUME {
         let local = cosmos_core::coord::LocalPos::from_index(index);
-        total += f32::from(chunk.get(local).temperature);
+        total += chunk.get(local).temperature_kelvin();
     }
     total / cosmos_core::coord::CHUNK_VOLUME as f32
 }
@@ -119,19 +119,11 @@ mod tests {
         let east = ChunkCoord { x: 1, y: 0, z: 0 };
         let _ = world.set_voxel(
             WorldPos { x: 0, y: 0, z: 0 },
-            Voxel {
-                material: 1,
-                temperature: 300,
-                ..Voxel::VACUUM
-            },
+            Voxel::solid(2).with_temperature_kelvin(300.0),
         );
         let _ = world.set_voxel(
             WorldPos { x: 32, y: 0, z: 0 },
-            Voxel {
-                material: 1,
-                temperature: 1200,
-                ..Voxel::VACUUM
-            },
+            Voxel::solid(2).with_temperature_kelvin(1200.0),
         );
         let mut state = WeatherState::new();
         step_weather(

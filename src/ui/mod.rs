@@ -20,6 +20,7 @@ pub struct ScreenUiOutcome {
     pub pause_action: PauseMenuAction,
 }
 
+#[expect(clippy::too_many_arguments)]
 pub fn draw_screen_ui(
     ctx: &egui::Context,
     app: &mut CosmosApp,

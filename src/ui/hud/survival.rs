@@ -187,7 +187,7 @@ const fn hazard_band_color(band: SurvivalHazardBand) -> Color32 {
     }
 }
 
-fn body_part_color(health_value: u16) -> Color32 {
+const fn body_part_color(health_value: u16) -> Color32 {
     match health_value {
         76..=u16::MAX => Color32::from_rgb(110, 220, 140),
         41..=75 => Color32::from_rgb(255, 214, 102),
@@ -196,17 +196,23 @@ fn body_part_color(health_value: u16) -> Color32 {
     }
 }
 
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn scale_channel(channel: u8, factor: f32) -> u8 {
+    (f32::from(channel) * factor).round().clamp(0.0, 255.0) as u8
+}
+
 fn body_part_display_color(health_value: u16, frame_index: u32) -> Color32 {
     let base = body_part_color(health_value);
     if health_value == 0 || health_value >= 50 {
         return base;
     }
+    #[expect(clippy::cast_precision_loss)]
     let phase = (frame_index as f32 * 0.18).sin().abs();
-    let damage_factor = if health_value < 25 { 0.55 } else { 0.75 };
-    let lerp = damage_factor + (1.0 - damage_factor) * phase;
+    let damage_factor: f32 = if health_value < 25 { 0.55 } else { 0.75 };
+    let lerp = (1.0 - damage_factor).mul_add(phase, damage_factor);
     Color32::from_rgb(
-        (f32::from(base.r()) * lerp).round() as u8,
-        (f32::from(base.g()) * lerp).round() as u8,
-        (f32::from(base.b()) * lerp).round() as u8,
+        scale_channel(base.r(), lerp),
+        scale_channel(base.g(), lerp),
+        scale_channel(base.b(), lerp),
     )
 }

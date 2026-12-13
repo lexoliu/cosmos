@@ -21,11 +21,7 @@ pub fn project_world_point(
     if screen_rect.width() <= 0.0 || screen_rect.height() <= 0.0 {
         return None;
     }
-    let cam_origin = Vec3::new(
-        camera.position.x as f32 + camera.eye_offset[0],
-        camera.position.y as f32 + camera.eye_offset[1],
-        camera.position.z as f32 + camera.eye_offset[2],
-    );
+    let cam_origin = world_pos_to_vec3(camera.position) + Vec3::from_array(camera.eye_offset);
     let rel = world_point - cam_origin;
 
     // Camera basis matching `render/src/present.rs` / `CameraState::direction`:
@@ -53,8 +49,8 @@ pub fn project_world_point(
         return None;
     }
 
-    let screen_x = screen_rect.center().x + ndc_x * (screen_rect.width() * 0.5);
-    let screen_y = screen_rect.center().y - ndc_y * (screen_rect.height() * 0.5);
+    let screen_x = ndc_x.mul_add(screen_rect.width() * 0.5, screen_rect.center().x);
+    let screen_y = ndc_y.mul_add(-(screen_rect.height() * 0.5), screen_rect.center().y);
     Some(Pos2::new(screen_x, screen_y))
 }
 
@@ -101,11 +97,22 @@ fn draw_voxel_wireframe(
     screen_rect: Rect,
     target: &TargetWireframeViewModel,
 ) {
-    let min = Vec3::new(
-        target.voxel.x as f32 - 0.01,
-        target.voxel.y as f32 - 0.01,
-        target.voxel.z as f32 - 0.01,
-    );
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+
+    let min = world_pos_to_vec3(target.voxel) - Vec3::splat(0.01);
     let max = min + Vec3::splat(1.02);
     let corners = [
         Vec3::new(min.x, min.y, min.z),
@@ -121,21 +128,6 @@ fn draw_voxel_wireframe(
         .iter()
         .map(|&corner| project_world_point(camera, fov_degrees, screen_rect, corner))
         .collect::<Vec<_>>();
-
-    const EDGES: [(usize, usize); 12] = [
-        (0, 1),
-        (1, 2),
-        (2, 3),
-        (3, 0),
-        (4, 5),
-        (5, 6),
-        (6, 7),
-        (7, 4),
-        (0, 4),
-        (1, 5),
-        (2, 6),
-        (3, 7),
-    ];
 
     let edge_stroke = Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(235, 245, 255, 210));
     for (a, b) in EDGES {
@@ -163,8 +155,13 @@ fn draw_voxel_wireframe(
     }
 }
 
+#[expect(clippy::cast_precision_loss)]
+const fn world_pos_to_vec3(pos: WorldPos) -> Vec3 {
+    Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32)
+}
+
 fn voxel_center(pos: WorldPos) -> Vec3 {
-    Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5)
+    world_pos_to_vec3(pos) + Vec3::splat(0.5)
 }
 
 fn draw_signal_badge(
@@ -249,7 +246,9 @@ fn draw_logistics_arrow(
     };
     if let Some(dir) = entry.direction {
         let (dx, dy, dz) = dir.offset();
-        let tip_world = center + Vec3::new(dx as f32, dy as f32, dz as f32) * 0.65;
+        #[expect(clippy::cast_precision_loss)]
+        let dir_vec = Vec3::new(dx as f32, dy as f32, dz as f32);
+        let tip_world = center + dir_vec * 0.65;
         if let Some(tip) = project_world_point(camera, fov_degrees, screen_rect, tip_world) {
             let color = Color32::from_rgb(96, 195, 255);
             painter.line_segment([start, tip], Stroke::new(2.0_f32, color));

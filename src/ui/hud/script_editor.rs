@@ -221,15 +221,15 @@ fn scan_script_identifier(source: &str, start: usize) -> usize {
     cursor
 }
 
-fn is_script_identifier_start(ch: char) -> bool {
+const fn is_script_identifier_start(ch: char) -> bool {
     ch == '_' || ch.is_ascii_alphabetic()
 }
 
-fn is_script_identifier_continue(ch: char) -> bool {
+const fn is_script_identifier_continue(ch: char) -> bool {
     is_script_identifier_start(ch) || ch.is_ascii_digit()
 }
 
-fn script_keywords(language: ScriptLanguage) -> &'static [&'static str] {
+const fn script_keywords(language: ScriptLanguage) -> &'static [&'static str] {
     match language {
         ScriptLanguage::Python => &[
             "False", "None", "True", "and", "as", "break", "class", "continue", "def", "elif",
@@ -279,104 +279,132 @@ pub fn draw_script_editor(
         let powered = session
             .script_editor_powered()
             .expect("processor editor window requires live power state");
-        ui.label(format!(
-            "{}: {} | {}: {} | {}: {} | {}: {} | {}: {} | {}: {} KB",
-            localizer.get("script_editor.runtime"),
-            editor.language.as_str(),
-            localizer.get("script_editor.chip"),
-            editor.chip.as_str(),
-            localizer.get("script_editor.power"),
-            if powered {
-                localizer.get("script_editor.on")
-            } else {
-                localizer.get("script_editor.off")
-            },
-            localizer.get("script_editor.running"),
-            editor.running,
-            localizer.get("script_editor.fuel_per_tick"),
-            editor.chip.quota().fuel_per_tick,
-            localizer.get("script_editor.memory"),
-            editor.chip.quota().max_memory_bytes / 1024,
-        ));
-        ui.horizontal(|ui| {
-            ui.label(localizer.get("script_editor.target"));
-            ui.radio_value(
-                &mut selected_language,
-                ScriptLanguage::Python,
-                localizer.get("script_editor.python"),
-            );
-            ui.radio_value(
-                &mut selected_language,
-                ScriptLanguage::Wasm,
-                localizer.get("script_editor.wasm"),
-            );
-        });
-        match selected_language {
-            ScriptLanguage::Python => {
-                ui.small(localizer.get("script_editor.python_help"));
-            }
-            ScriptLanguage::Wasm => {
-                ui.small(localizer.get("script_editor.wasm_help"));
-            }
-        }
-        ui.horizontal(|ui| {
-            if ui.button(localizer.get("script_editor.save")).clicked() {
-                let _ = session.save_script_editor();
-            }
-            if ui.button(localizer.get("script_editor.run")).clicked() {
-                let _ = session.start_script_editor();
-            }
-            if ui.button(localizer.get("script_editor.stop")).clicked() {
-                let _ = session.stop_script_editor();
-            }
-            if ui.button(localizer.get("script_editor.reset")).clicked() {
-                let _ = session.reset_script_editor();
-            }
-            if ui.button(localizer.get("script_editor.close")).clicked() {
-                session.close_script_editor();
-            }
-        });
+        draw_script_editor_header(ui, &editor, powered, localizer, &mut selected_language);
+        draw_script_editor_toolbar(ui, session, localizer);
         ui.separator();
-        if let Some(active) = session.script_editor_mut() {
-            let cache_id = highlight_cache_id();
-            let mut cache: HighlightCache = ui
-                .ctx()
-                .memory(|mem| mem.data.get_temp(cache_id).unwrap_or_default());
-            let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
-                let cached = cache.layout(selected_language, text.as_str());
-                let mut job = (*cached).clone();
-                job.wrap.max_width = wrap_width;
-                ui.fonts_mut(|fonts| fonts.layout_job(job))
-            };
-            ui.add(
-                egui::TextEdit::multiline(&mut active.editor_buffer)
-                    .font(egui::TextStyle::Monospace)
-                    .layouter(&mut layouter)
-                    .desired_rows(14)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.ctx()
-                .memory_mut(|mem| mem.data.insert_temp(cache_id, cache));
-            ui.separator();
-            ui.label(localizer.get("script_editor.terminal"));
-            egui::ScrollArea::vertical()
-                .max_height(160.0)
-                .show(ui, |ui| {
-                    for entry in &active.terminal {
-                        let color = match entry.kind {
-                            ScriptMessageKind::Info => Color32::LIGHT_GREEN,
-                            ScriptMessageKind::CompileError => Color32::LIGHT_RED,
-                            ScriptMessageKind::ValidationError => Color32::YELLOW,
-                            ScriptMessageKind::RuntimeError => Color32::RED,
-                        };
-                        ui.colored_label(color, &entry.text);
-                    }
-                });
-        }
+        draw_script_editor_body(ui, session, localizer, selected_language);
     });
     if selected_language != editor.language {
         session.set_script_editor_language(selected_language);
     }
+}
+
+fn draw_script_editor_header(
+    ui: &mut egui::Ui,
+    editor: &crate::scripting::ScriptEditorState,
+    powered: bool,
+    localizer: &Localizer,
+    selected_language: &mut ScriptLanguage,
+) {
+    ui.label(format!(
+        "{}: {} | {}: {} | {}: {} | {}: {} | {}: {} | {}: {} KB",
+        localizer.get("script_editor.runtime"),
+        editor.language.as_str(),
+        localizer.get("script_editor.chip"),
+        editor.chip.as_str(),
+        localizer.get("script_editor.power"),
+        if powered {
+            localizer.get("script_editor.on")
+        } else {
+            localizer.get("script_editor.off")
+        },
+        localizer.get("script_editor.running"),
+        editor.running,
+        localizer.get("script_editor.fuel_per_tick"),
+        editor.chip.quota().fuel_per_tick,
+        localizer.get("script_editor.memory"),
+        editor.chip.quota().max_memory_bytes / 1024,
+    ));
+    ui.horizontal(|ui| {
+        ui.label(localizer.get("script_editor.target"));
+        ui.radio_value(
+            selected_language,
+            ScriptLanguage::Python,
+            localizer.get("script_editor.python"),
+        );
+        ui.radio_value(
+            selected_language,
+            ScriptLanguage::Wasm,
+            localizer.get("script_editor.wasm"),
+        );
+    });
+    match *selected_language {
+        ScriptLanguage::Python => {
+            ui.small(localizer.get("script_editor.python_help"));
+        }
+        ScriptLanguage::Wasm => {
+            ui.small(localizer.get("script_editor.wasm_help"));
+        }
+    }
+}
+
+fn draw_script_editor_toolbar(
+    ui: &mut egui::Ui,
+    session: &mut crate::ingame::InGameSession,
+    localizer: &Localizer,
+) {
+    ui.horizontal(|ui| {
+        if ui.button(localizer.get("script_editor.save")).clicked() {
+            let _ = session.save_script_editor();
+        }
+        if ui.button(localizer.get("script_editor.run")).clicked() {
+            let _ = session.start_script_editor();
+        }
+        if ui.button(localizer.get("script_editor.stop")).clicked() {
+            let _ = session.stop_script_editor();
+        }
+        if ui.button(localizer.get("script_editor.reset")).clicked() {
+            let _ = session.reset_script_editor();
+        }
+        if ui.button(localizer.get("script_editor.close")).clicked() {
+            session.close_script_editor();
+        }
+    });
+}
+
+fn draw_script_editor_body(
+    ui: &mut egui::Ui,
+    session: &mut crate::ingame::InGameSession,
+    localizer: &Localizer,
+    selected_language: ScriptLanguage,
+) {
+    let Some(active) = session.script_editor_mut() else {
+        return;
+    };
+    let cache_id = highlight_cache_id();
+    let mut cache: HighlightCache = ui
+        .ctx()
+        .memory(|mem| mem.data.get_temp(cache_id).unwrap_or_default());
+    let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+        let cached = cache.layout(selected_language, text.as_str());
+        let mut job = (*cached).clone();
+        job.wrap.max_width = wrap_width;
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    };
+    ui.add(
+        egui::TextEdit::multiline(&mut active.editor_buffer)
+            .font(egui::TextStyle::Monospace)
+            .layouter(&mut layouter)
+            .desired_rows(14)
+            .desired_width(f32::INFINITY),
+    );
+    ui.ctx()
+        .memory_mut(|mem| mem.data.insert_temp(cache_id, cache));
+    ui.separator();
+    ui.label(localizer.get("script_editor.terminal"));
+    egui::ScrollArea::vertical()
+        .max_height(160.0)
+        .show(ui, |ui| {
+            for entry in &active.terminal {
+                let color = match entry.kind {
+                    ScriptMessageKind::Info => Color32::LIGHT_GREEN,
+                    ScriptMessageKind::CompileError => Color32::LIGHT_RED,
+                    ScriptMessageKind::ValidationError => Color32::YELLOW,
+                    ScriptMessageKind::RuntimeError => Color32::RED,
+                };
+                ui.colored_label(color, &entry.text);
+            }
+        });
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ pub fn draw_quickbar_slot(ui: &mut egui::Ui, slot: &QuickbarSlotViewModel) -> eg
     } else {
         format!("{} x{}", slot.label, slot.count)
     };
-    let column_height = 32.0 + 12.0 + 10.0 + ui.spacing().item_spacing.y * 2.0;
+    let column_height = ui.spacing().item_spacing.y.mul_add(2.0, 32.0 + 12.0 + 10.0);
     ui.allocate_ui_with_layout(
         egui::vec2(SLOT_WIDTH, column_height),
         egui::Layout::top_down(egui::Align::Center),

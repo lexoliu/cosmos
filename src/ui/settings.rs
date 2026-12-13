@@ -14,24 +14,16 @@ use cosmos_render::{MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, RenderScale}
 pub fn draw_settings(ctx: &egui::Context, app: &mut CosmosApp, localizer: &Localizer) {
     let mut draft = app.settings.clone();
     let mut go_back = false;
-    let (
-        mut awaiting_binding,
-        mut friend_code_buffer,
-        mut friend_status,
-        mut mnemonic_display,
-        mut mnemonic_input_buffer,
-        mut identity_status,
-        mut selected_category,
-    ) = match &app.screen {
-        AppScreen::Settings(state) => (
-            state.awaiting_binding,
-            state.friend_code_buffer.clone(),
-            state.friend_status.clone(),
-            state.mnemonic_display.clone(),
-            state.mnemonic_input_buffer.clone(),
-            state.identity_status.clone(),
-            state.category,
-        ),
+    let mut panel = match &app.screen {
+        AppScreen::Settings(state) => SettingsPanelState {
+            awaiting_binding: state.awaiting_binding,
+            friend_code_buffer: state.friend_code_buffer.clone(),
+            friend_status: state.friend_status.clone(),
+            mnemonic_display: state.mnemonic_display.clone(),
+            mnemonic_input_buffer: state.mnemonic_input_buffer.clone(),
+            identity_status: state.identity_status.clone(),
+            category: state.category,
+        },
         AppScreen::StartMenu(_)
         | AppScreen::Loading(_)
         | AppScreen::RemoteLoading(_)
@@ -49,7 +41,7 @@ pub fn draw_settings(ctx: &egui::Context, app: &mut CosmosApp, localizer: &Local
                 ui.heading(RichText::new(localizer.get("settings.title")).color(accent_color()));
                 ui.add_space(12.0);
 
-                draw_category_tabs(ui, localizer, &mut selected_category);
+                draw_category_tabs(ui, localizer, &mut panel.category);
 
                 ui.add_space(12.0);
                 ui.separator();
@@ -60,46 +52,14 @@ pub fn draw_settings(ctx: &egui::Context, app: &mut CosmosApp, localizer: &Local
                     .max_height(ui.available_height() - 60.0)
                     .show(ui, |ui| {
                         ui.set_max_width(600.0);
-                        match selected_category {
-                            SettingsCategory::Language => {
-                                draw_language(ui, localizer, &mut draft);
-                            }
-                            SettingsCategory::Identity => {
-                                draw_identity(
-                                    ui,
-                                    localizer,
-                                    app,
-                                    &mut friend_code_buffer,
-                                    &friend_status,
-                                    &mnemonic_display,
-                                    &mut mnemonic_input_buffer,
-                                    &identity_status,
-                                    &mut category_action,
-                                );
-                            }
-                            SettingsCategory::Graphics => {
-                                draw_graphics(ui, localizer, &mut draft, &mut category_action);
-                            }
-                            SettingsCategory::Audio => {
-                                draw_audio(ui, localizer, &mut draft);
-                            }
-                            SettingsCategory::Controls => {
-                                draw_controls(
-                                    ui,
-                                    localizer,
-                                    app,
-                                    &mut draft,
-                                    &mut awaiting_binding,
-                                    &mut category_action,
-                                );
-                            }
-                            SettingsCategory::Gameplay => {
-                                draw_gameplay(ui, localizer, &mut draft);
-                            }
-                            SettingsCategory::Accessibility => {
-                                draw_accessibility(ui, localizer, &mut draft);
-                            }
-                        }
+                        draw_selected_category(
+                            ui,
+                            localizer,
+                            app,
+                            &mut draft,
+                            &mut panel,
+                            &mut category_action,
+                        );
                     });
 
                 ui.add_space(8.0);
@@ -111,132 +71,206 @@ pub fn draw_settings(ctx: &egui::Context, app: &mut CosmosApp, localizer: &Local
             });
         });
 
-    if category_action.reset_bindings {
-        draft.controls = InputBindings::default();
-        awaiting_binding = None;
-    }
-
-    if draft != app.settings {
-        app.apply_settings(draft);
-    }
-
-    if category_action.request_reference_screenshot {
-        app.request_reference_screenshot();
-    }
-
-    if category_action.export_mnemonic {
-        mnemonic_display = Some(app.export_identity_mnemonic());
-        identity_status = Some(localizer.get("settings.mnemonic_exported").to_owned());
-    }
-    if category_action.clear_mnemonic {
-        mnemonic_display = None;
-    }
-    if category_action.import_mnemonic {
-        match app.import_identity_mnemonic(&mnemonic_input_buffer) {
-            Ok(backup_path) => {
-                mnemonic_input_buffer.clear();
-                mnemonic_display = None;
-                let mut status = localizer.get("settings.mnemonic_imported").to_owned();
-                if let Some(path) = backup_path {
-                    status.push_str(" — ");
-                    status.push_str(&localizer.format(
-                        "settings.backup_created",
-                        &[("path", &path.display().to_string())],
-                    ));
-                }
-                identity_status = Some(status);
-            }
-            Err(_) => {
-                identity_status = Some(localizer.get("settings.mnemonic_invalid").to_owned());
-            }
-        }
-    }
-    if category_action.export_keyfile
-        && let Some(path) = rfd::FileDialog::new()
-            .add_filter("Cosmos Identity Key", &["key"])
-            .set_file_name("identity.key")
-            .save_file()
-    {
-        identity_status = Some(match app.export_identity_keyfile(&path) {
-            Ok(()) => localizer.get("settings.keyfile_exported").to_owned(),
-            Err(_) => localizer.get("settings.keyfile_invalid").to_owned(),
-        });
-    }
-    if category_action.import_keyfile
-        && let Some(path) = rfd::FileDialog::new()
-            .add_filter("Cosmos Identity Key", &["key"])
-            .pick_file()
-    {
-        identity_status = Some(match app.import_identity_keyfile(&path) {
-            Ok(backup_path) => {
-                let mut status = localizer.get("settings.keyfile_imported").to_owned();
-                if let Some(backup) = backup_path {
-                    status.push_str(" — ");
-                    status.push_str(&localizer.format(
-                        "settings.backup_created",
-                        &[("path", &backup.display().to_string())],
-                    ));
-                }
-                status
-            }
-            Err(_) => localizer.get("settings.keyfile_invalid").to_owned(),
-        });
-    }
-
-    if category_action.add_friend
-        || category_action.remove_friend
-        || category_action.remove_friend_code.is_some()
-    {
-        let result = if category_action.add_friend {
-            app.add_friend_code(&friend_code_buffer)
-        } else {
-            app.remove_friend_code(
-                category_action
-                    .remove_friend_code
-                    .as_deref()
-                    .unwrap_or(friend_code_buffer.as_str()),
-            )
-        };
-        friend_status = Some(match result {
-            Ok(()) if category_action.add_friend => {
-                localizer.get("settings.friend_added").to_owned()
-            }
-            Ok(()) => localizer.get("settings.friend_removed").to_owned(),
-            Err(error) if error == "friend-already-added" => {
-                localizer.get("settings.friend_already_added").to_owned()
-            }
-            Err(error) if error == "friend-missing" => {
-                localizer.get("settings.friend_missing").to_owned()
-            }
-            Err(_) => localizer.get("settings.friend_invalid").to_owned(),
-        });
-    }
+    apply_settings_actions(app, localizer, draft, &mut panel, &category_action);
     if let AppScreen::Settings(state) = &mut app.screen {
-        state.awaiting_binding = awaiting_binding;
-        state.friend_code_buffer = friend_code_buffer;
-        state.friend_status = friend_status;
-        state.mnemonic_display = mnemonic_display;
-        state.mnemonic_input_buffer = mnemonic_input_buffer;
-        state.identity_status = identity_status;
-        state.category = selected_category;
+        state.awaiting_binding = panel.awaiting_binding;
+        state.friend_code_buffer = panel.friend_code_buffer;
+        state.friend_status = panel.friend_status;
+        state.mnemonic_display = panel.mnemonic_display;
+        state.mnemonic_input_buffer = panel.mnemonic_input_buffer;
+        state.identity_status = panel.identity_status;
+        state.category = panel.category;
     }
     if go_back {
         app.return_from_settings();
     }
 }
 
+struct SettingsPanelState {
+    awaiting_binding: Option<PendingBinding>,
+    friend_code_buffer: String,
+    friend_status: Option<String>,
+    mnemonic_display: Option<String>,
+    mnemonic_input_buffer: String,
+    identity_status: Option<String>,
+    category: SettingsCategory,
+}
+
+#[derive(Clone, Copy)]
+enum IdentityAction {
+    ExportMnemonic,
+    ClearMnemonic,
+    ImportMnemonic,
+    ExportKeyfile,
+    ImportKeyfile,
+}
+
+enum FriendAction {
+    Add,
+    RemoveTyped,
+    RemoveCode(String),
+}
+
 #[derive(Default)]
 struct CategoryAction {
-    add_friend: bool,
-    remove_friend: bool,
-    remove_friend_code: Option<String>,
-    export_mnemonic: bool,
-    clear_mnemonic: bool,
-    import_mnemonic: bool,
-    export_keyfile: bool,
-    import_keyfile: bool,
+    identity: Option<IdentityAction>,
+    friend: Option<FriendAction>,
     reset_bindings: bool,
     request_reference_screenshot: bool,
+}
+
+fn draw_selected_category(
+    ui: &mut egui::Ui,
+    localizer: &Localizer,
+    app: &CosmosApp,
+    draft: &mut AppSettings,
+    panel: &mut SettingsPanelState,
+    category_action: &mut CategoryAction,
+) {
+    match panel.category {
+        SettingsCategory::Language => draw_language(ui, localizer, draft),
+        SettingsCategory::Identity => draw_identity(ui, localizer, app, panel, category_action),
+        SettingsCategory::Graphics => draw_graphics(ui, localizer, draft, category_action),
+        SettingsCategory::Audio => draw_audio(ui, localizer, draft),
+        SettingsCategory::Controls => draw_controls(
+            ui,
+            localizer,
+            app,
+            draft,
+            &mut panel.awaiting_binding,
+            category_action,
+        ),
+        SettingsCategory::Gameplay => draw_gameplay(ui, localizer, draft),
+        SettingsCategory::Accessibility => draw_accessibility(ui, localizer, draft),
+    }
+}
+
+fn apply_settings_actions(
+    app: &mut CosmosApp,
+    localizer: &Localizer,
+    mut draft: AppSettings,
+    panel: &mut SettingsPanelState,
+    category_action: &CategoryAction,
+) {
+    if category_action.reset_bindings {
+        draft.controls = InputBindings::default();
+        panel.awaiting_binding = None;
+    }
+    if draft != app.settings {
+        app.apply_settings(draft);
+    }
+    if category_action.request_reference_screenshot {
+        app.request_reference_screenshot();
+    }
+    if let Some(identity_action) = category_action.identity {
+        apply_identity_action(app, localizer, panel, identity_action);
+    }
+    if let Some(friend_action) = &category_action.friend {
+        apply_friend_action(app, localizer, panel, friend_action);
+    }
+}
+
+fn format_backup_status(
+    localizer: &Localizer,
+    key: &str,
+    backup_path: Option<&std::path::Path>,
+) -> String {
+    let mut status = localizer.get(key).to_owned();
+    if let Some(path) = backup_path {
+        status.push_str(" — ");
+        status.push_str(&localizer.format(
+            "settings.backup_created",
+            &[("path", &path.display().to_string())],
+        ));
+    }
+    status
+}
+
+fn apply_identity_action(
+    app: &mut CosmosApp,
+    localizer: &Localizer,
+    panel: &mut SettingsPanelState,
+    action: IdentityAction,
+) {
+    match action {
+        IdentityAction::ExportMnemonic => {
+            panel.mnemonic_display = Some(app.export_identity_mnemonic());
+            panel.identity_status = Some(localizer.get("settings.mnemonic_exported").to_owned());
+        }
+        IdentityAction::ClearMnemonic => {
+            panel.mnemonic_display = None;
+        }
+        IdentityAction::ImportMnemonic => {
+            panel.identity_status = Some(
+                match app.import_identity_mnemonic(&panel.mnemonic_input_buffer) {
+                    Ok(backup_path) => {
+                        panel.mnemonic_input_buffer.clear();
+                        panel.mnemonic_display = None;
+                        format_backup_status(
+                            localizer,
+                            "settings.mnemonic_imported",
+                            backup_path.as_deref(),
+                        )
+                    }
+                    Err(_) => localizer.get("settings.mnemonic_invalid").to_owned(),
+                },
+            );
+        }
+        IdentityAction::ExportKeyfile => {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Cosmos Identity Key", &["key"])
+                .set_file_name("identity.key")
+                .save_file()
+            {
+                panel.identity_status = Some(match app.export_identity_keyfile(&path) {
+                    Ok(()) => localizer.get("settings.keyfile_exported").to_owned(),
+                    Err(_) => localizer.get("settings.keyfile_invalid").to_owned(),
+                });
+            }
+        }
+        IdentityAction::ImportKeyfile => {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Cosmos Identity Key", &["key"])
+                .pick_file()
+            {
+                panel.identity_status = Some(app.import_identity_keyfile(&path).map_or_else(
+                    |_| localizer.get("settings.keyfile_invalid").to_owned(),
+                    |backup_path| {
+                        format_backup_status(
+                            localizer,
+                            "settings.keyfile_imported",
+                            backup_path.as_deref(),
+                        )
+                    },
+                ));
+            }
+        }
+    }
+}
+
+fn apply_friend_action(
+    app: &mut CosmosApp,
+    localizer: &Localizer,
+    panel: &mut SettingsPanelState,
+    action: &FriendAction,
+) {
+    let is_add = matches!(action, FriendAction::Add);
+    let result = match action {
+        FriendAction::Add => app.add_friend_code(&panel.friend_code_buffer),
+        FriendAction::RemoveTyped => app.remove_friend_code(panel.friend_code_buffer.as_str()),
+        FriendAction::RemoveCode(code) => app.remove_friend_code(code.as_str()),
+    };
+    panel.friend_status = Some(match result {
+        Ok(()) if is_add => localizer.get("settings.friend_added").to_owned(),
+        Ok(()) => localizer.get("settings.friend_removed").to_owned(),
+        Err(error) if error == "friend-already-added" => {
+            localizer.get("settings.friend_already_added").to_owned()
+        }
+        Err(error) if error == "friend-missing" => {
+            localizer.get("settings.friend_missing").to_owned()
+        }
+        Err(_) => localizer.get("settings.friend_invalid").to_owned(),
+    });
 }
 
 fn category_label(localizer: &Localizer, category: SettingsCategory) -> &str {
@@ -276,16 +310,11 @@ fn draw_language(ui: &mut egui::Ui, localizer: &Localizer, draft: &mut AppSettin
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 fn draw_identity(
     ui: &mut egui::Ui,
     localizer: &Localizer,
     app: &CosmosApp,
-    friend_code_buffer: &mut String,
-    friend_status: &Option<String>,
-    mnemonic_display: &Option<String>,
-    mnemonic_input_buffer: &mut String,
-    identity_status: &Option<String>,
+    panel: &mut SettingsPanelState,
     action: &mut CategoryAction,
 ) {
     ui.label(RichText::new(localizer.get("settings.identity")).heading());
@@ -301,23 +330,23 @@ fn draw_identity(
             .button(localizer.get("settings.export_mnemonic"))
             .clicked()
         {
-            action.export_mnemonic = true;
+            action.identity = Some(IdentityAction::ExportMnemonic);
         }
         if ui
             .button(localizer.get("settings.export_keyfile"))
             .clicked()
         {
-            action.export_keyfile = true;
+            action.identity = Some(IdentityAction::ExportKeyfile);
         }
         if ui
             .button(localizer.get("settings.import_keyfile"))
             .clicked()
         {
-            action.import_keyfile = true;
+            action.identity = Some(IdentityAction::ImportKeyfile);
         }
     });
 
-    if let Some(phrase) = mnemonic_display {
+    if let Some(phrase) = panel.mnemonic_display.as_deref() {
         ui.add_space(6.0);
         ui.label(RichText::new(localizer.get("settings.mnemonic_phrase")).strong());
         ui.colored_label(
@@ -331,28 +360,28 @@ fn draw_identity(
             .small_button(localizer.get("script_editor.close"))
             .clicked()
         {
-            action.clear_mnemonic = true;
+            action.identity = Some(IdentityAction::ClearMnemonic);
         }
     }
 
     ui.add_space(8.0);
     ui.label(localizer.get("settings.mnemonic_input"));
     ui.add(
-        egui::TextEdit::multiline(mnemonic_input_buffer)
+        egui::TextEdit::multiline(&mut panel.mnemonic_input_buffer)
             .desired_rows(2)
             .desired_width(520.0),
     );
     if ui
         .add_enabled(
-            !mnemonic_input_buffer.trim().is_empty(),
+            !panel.mnemonic_input_buffer.trim().is_empty(),
             egui::Button::new(localizer.get("settings.import_mnemonic")),
         )
         .clicked()
     {
-        action.import_mnemonic = true;
+        action.identity = Some(IdentityAction::ImportMnemonic);
     }
 
-    if let Some(status) = identity_status {
+    if let Some(status) = panel.identity_status.as_deref() {
         ui.add_space(4.0);
         ui.small(status);
     }
@@ -360,7 +389,16 @@ fn draw_identity(
     ui.add_space(12.0);
     ui.separator();
     ui.add_space(8.0);
+    draw_friends_section(ui, localizer, app, panel, action);
+}
 
+fn draw_friends_section(
+    ui: &mut egui::Ui,
+    localizer: &Localizer,
+    app: &CosmosApp,
+    panel: &mut SettingsPanelState,
+    action: &mut CategoryAction,
+) {
     ui.label(RichText::new(localizer.get("settings.friends")).heading());
     ui.label(format!(
         "{}: {}",
@@ -369,14 +407,14 @@ fn draw_identity(
     ));
     ui.horizontal(|ui| {
         ui.label(localizer.get("settings.friend_code"));
-        ui.add(egui::TextEdit::singleline(friend_code_buffer).desired_width(300.0));
+        ui.add(egui::TextEdit::singleline(&mut panel.friend_code_buffer).desired_width(300.0));
     });
     ui.horizontal(|ui| {
         if ui.button(localizer.get("settings.add_friend")).clicked() {
-            action.add_friend = true;
+            action.friend = Some(FriendAction::Add);
         }
         if ui.button(localizer.get("settings.remove_friend")).clicked() {
-            action.remove_friend = true;
+            action.friend = Some(FriendAction::RemoveTyped);
         }
     });
     let friend_codes = app.friend_code_texts();
@@ -391,13 +429,13 @@ fn draw_identity(
                             .small_button(localizer.get("settings.remove_friend"))
                             .clicked()
                         {
-                            action.remove_friend_code = Some(code.clone());
+                            action.friend = Some(FriendAction::RemoveCode(code.clone()));
                         }
                     });
                 }
             });
     }
-    if let Some(status) = friend_status {
+    if let Some(status) = panel.friend_status.as_deref() {
         ui.add_space(4.0);
         ui.small(status);
     }

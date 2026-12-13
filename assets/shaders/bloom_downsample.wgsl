@@ -1,7 +1,8 @@
-// Generic bloom downsample: halves the active DRS input sub-viewport by
-// averaging four source taps. Uses `BloomMipParams` rather than
-// `textureDimensions` so zero-allocation DRS sub-viewports never sample outside
-// the active mip rectangle.
+// 13-tap Jimenez bloom downsample across the active DRS sub-viewport.
+//
+// Evaluates the energy-conserving 13-tap diamond/box kernel clamped to
+// `[0, src_width - 1] x [0, src_height - 1]` so zero-allocation DRS
+// sub-viewports never leak stale texels from outside the active mip rectangle.
 
 struct BloomMipParams {
     src_width: u32,
@@ -14,20 +15,37 @@ struct BloomMipParams {
 @group(0) @binding(1) var bloom_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var<uniform> mip: BloomMipParams;
 
+fn fetch_clamped(c: vec2<i32>, max_xy: vec2<i32>) -> vec3<f32> {
+    return max(textureLoad(bloom_in, clamp(c, vec2<i32>(0, 0), max_xy), 0).rgb, vec3<f32>(0.0));
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= mip.dst_width || gid.y >= mip.dst_height) {
         return;
     }
-    let max_x = max(i32(mip.src_width) - 1, 0);
-    let max_y = max(i32(mip.src_height) - 1, 0);
-    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let src = vec2<i32>(coord.x * 2, coord.y * 2);
+    let max_xy = vec2<i32>(max(i32(mip.src_width) - 1, 0), max(i32(mip.src_height) - 1, 0));
+    let center = vec2<i32>(i32(gid.x * 2u), i32(gid.y * 2u));
 
-    let s00 = textureLoad(bloom_in, vec2<i32>(min(src.x, max_x), min(src.y, max_y)), 0).rgb;
-    let s10 = textureLoad(bloom_in, vec2<i32>(min(src.x + 1, max_x), min(src.y, max_y)), 0).rgb;
-    let s01 = textureLoad(bloom_in, vec2<i32>(min(src.x, max_x), min(src.y + 1, max_y)), 0).rgb;
-    let s11 = textureLoad(bloom_in, vec2<i32>(min(src.x + 1, max_x), min(src.y + 1, max_y)), 0).rgb;
-    let avg = (s00 + s10 + s01 + s11) * 0.25;
-    textureStore(bloom_out, coord, vec4<f32>(avg, 1.0));
+    let a = fetch_clamped(center + vec2<i32>(-2, -2), max_xy);
+    let b = fetch_clamped(center + vec2<i32>(0, -2), max_xy);
+    let c = fetch_clamped(center + vec2<i32>(2, -2), max_xy);
+    let d = fetch_clamped(center + vec2<i32>(-2, 0), max_xy);
+    let e = fetch_clamped(center, max_xy);
+    let f = fetch_clamped(center + vec2<i32>(2, 0), max_xy);
+    let g = fetch_clamped(center + vec2<i32>(-2, 2), max_xy);
+    let h = fetch_clamped(center + vec2<i32>(0, 2), max_xy);
+    let i = fetch_clamped(center + vec2<i32>(2, 2), max_xy);
+    let j = fetch_clamped(center + vec2<i32>(-1, -1), max_xy);
+    let k = fetch_clamped(center + vec2<i32>(1, -1), max_xy);
+    let l = fetch_clamped(center + vec2<i32>(-1, 1), max_xy);
+    let m = fetch_clamped(center + vec2<i32>(1, 1), max_xy);
+
+    // Exact normalized weights: 0.125 + 4*0.03125 + 4*0.0625 + 4*0.125 = 1.0.
+    let down = e * 0.125
+        + (a + c + g + i) * 0.03125
+        + (b + d + f + h) * 0.0625
+        + (j + k + l + m) * 0.125;
+
+    textureStore(bloom_out, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(down, 1.0));
 }

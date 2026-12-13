@@ -97,24 +97,35 @@ pub struct QualityTier {
     /// A-trous iterations over the half-resolution GI buffer. Each doubles
     /// the filter's reach for the same 25 taps.
     pub denoise_passes: u32,
+    /// Number of mip levels in the 13-tap bloom downsample/upsample pyramid
+    /// (`4` on Standard, `6` on High per spec 05).
+    pub bloom_mips: u32,
+    /// Ray-march steps through the spherical volumetric cloud shell (`32` on
+    /// Standard, `64` on High per spec 05).
+    pub cloud_steps: u32,
     /// Specular reflection bounce chain depth (spec 05: 1 on Standard, 2 on High).
     pub reflection_bounces: u32,
 }
 
 impl QualityTier {
-    /// Spec 05: soft 4 tap shadows, spatial 3 pass denoise, single-bounce reflections.
+    /// Spec 05: 4-tap shadows, 3-pass spatial denoise, 4-mip bloom, 32 cloud steps,
+    /// single-bounce reflections.
     pub const STANDARD: Self = Self {
         shadow_taps: 4,
         denoise_passes: 3,
+        bloom_mips: 4,
+        cloud_steps: 32,
         reflection_bounces: 1,
     };
 
-    /// Spec 05: soft 16 tap shadows, spatial 5 pass denoise, 2-bounce specular
-    /// reflections. The default -- the spec names High as the default and
-    /// leaves DRS to give resolution back if the frame budget slips.
+    /// Spec 05: 16-tap shadows, 5-pass spatial denoise, 6-mip bloom, 64 cloud steps,
+    /// 2-bounce specular reflections. The default -- the spec names High as the default
+    /// and leaves DRS to give resolution back if the frame budget slips.
     pub const HIGH: Self = Self {
         shadow_taps: 16,
         denoise_passes: 5,
+        bloom_mips: 6,
+        cloud_steps: 64,
         reflection_bounces: 2,
     };
 }
@@ -291,9 +302,13 @@ mod tests {
     fn the_tiers_match_the_sampling_counts_spec_05_lists() {
         assert_eq!(QualityTier::STANDARD.shadow_taps, 4);
         assert_eq!(QualityTier::STANDARD.denoise_passes, 3);
+        assert_eq!(QualityTier::STANDARD.bloom_mips, 4);
+        assert_eq!(QualityTier::STANDARD.cloud_steps, 32);
         assert_eq!(QualityTier::STANDARD.reflection_bounces, 1);
         assert_eq!(QualityTier::HIGH.shadow_taps, 16);
         assert_eq!(QualityTier::HIGH.denoise_passes, 5);
+        assert_eq!(QualityTier::HIGH.bloom_mips, 6);
+        assert_eq!(QualityTier::HIGH.cloud_steps, 64);
         assert_eq!(QualityTier::HIGH.reflection_bounces, 2);
         assert_eq!(
             QualityTier::default(),
@@ -310,6 +325,11 @@ mod tests {
         for tier in [QualityTier::STANDARD, QualityTier::HIGH] {
             assert!(tier.shadow_taps >= 1, "{tier:?} disables shadow tracing");
             assert!(tier.denoise_passes >= 1, "{tier:?} disables denoising");
+            assert!(tier.bloom_mips >= 4, "{tier:?} disables bloom pyramid");
+            assert!(
+                tier.cloud_steps >= 16,
+                "{tier:?} disables volumetric clouds"
+            );
             assert!(
                 tier.reflection_bounces >= 1,
                 "{tier:?} disables specular reflections"

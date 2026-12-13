@@ -1,0 +1,830 @@
+//! Headless `wgpu` Tesla T4 Vulkan verification tests for issue #31:
+//! - `atmosphere_noon`, `atmosphere_sunset`, and distinct per-planet Bruneton/Hillaire LUTs
+//!   (Earth-like, Desert, Frozen, Volcanic) + 160x90x64 temporal froxel aerial perspective
+//! - `atmosphere_space`: airless world + seeded 1024^2 starfield cubemap + distant planet phases
+//! - `clouds_cumulus`: spherical-shell multi-scattered volumetric clouds driven by CPU weather map
+//! - `water_flat` & `water_depth`: wind-modulated radial Gerstner waves, Fresnel reflection,
+//!   secondary Snell refraction to submerged S64 seabed, Beer-Lambert spectral depth attenuation,
+//!   and underwater Snell's window vs Total Internal Reflection (TIR) from below
+//! - `volumetric_shaft`: S64 occluded volumetric god rays tinted by transmittance LUT
+//! - `particle_tile_binned`: 100k free-list emit/update/reclaim + race-free tile-binned
+//!   back-to-front depth sorting + G-buffer occlusion + additive HDR radiance
+//! - `bloom_emission` & `composite_hdr`: tier-scaled 4/6-mip 13-tap bloom halo + `Rgba16Float`
+//!   linear scRGB HDR output without `SHADER_F16`
+//! - `eye_adapt_cave`: 64-bin parallel histogram reduction + frame-rate-independent asymmetric
+//!   `dt`-scaled pupil adaptation (1 s dark->bright, 5 s bright->dark)
+
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::suboptimal_flops,
+    clippy::significant_drop_tightening,
+    clippy::large_stack_arrays,
+    reason = "test-only GPU verification math mirrors WGSL f32 formulas and holds shared GPU lock for test duration"
+)]
+
+use std::future::Future;
+use std::pin::pin;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread;
+
+use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
+use cosmos_render::{
+    ComputePresenter, MAX_PARTICLES, MaterialGpu, ParticleEmitterRequest, ParticleEmitterType,
+    PlanetAtmosphereConfig, PlanetImpostorDesc, PlanetImpostorGpu, QualityTier, S64Builder,
+    WeatherTexel, request_device_with_optional_features,
+};
+
+struct ThreadWaker(thread::Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+struct TestGpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+fn request_adapter() -> wgpu::Adapter {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::all(),
+        flags: wgpu::InstanceFlags::default(),
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        backend_options: wgpu::BackendOptions::default(),
+    });
+    block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .expect("headless GPU adapter must be available")
+}
+
+fn shared_test_gpu() -> MutexGuard<'static, TestGpu> {
+    static GPU: OnceLock<Mutex<TestGpu>> = OnceLock::new();
+    GPU.get_or_init(|| {
+        let adapter = request_adapter();
+        let (device, queue) = block_on(request_device_with_optional_features(
+            &adapter,
+            "cosmos #31 gpu",
+        ))
+        .expect("request_device_with_optional_features must succeed");
+        Mutex::new(TestGpu { device, queue })
+    })
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn shared_baseline_gpu_no_f16() -> MutexGuard<'static, TestGpu> {
+    static GPU: OnceLock<Mutex<TestGpu>> = OnceLock::new();
+    GPU.get_or_init(|| {
+        let adapter = request_adapter();
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("cosmos #31 baseline gpu"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::default(),
+        }))
+        .expect("request_device with empty features must succeed");
+        Mutex::new(TestGpu { device, queue })
+    })
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn water_and_scene_palette() -> Vec<MaterialGpu> {
+    vec![
+        MaterialGpu::empty(),
+        // 1: bright stone/sand seabed (warm white so Beer-Lambert R/G/B attenuation is unambiguous)
+        MaterialGpu {
+            albedo_roughness: [0.92, 0.88, 0.84, 0.85],
+            metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0, 0.0, 0.0, 0.0],
+            subsurface_color_pad: [0.0; 4],
+        },
+        // 2: dark matte basalt (for cave / occluder / bloom surround)
+        MaterialGpu {
+            albedo_roughness: [0.02, 0.02, 0.02, 0.95],
+            metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0, 0.0, 0.0, 0.0],
+            subsurface_color_pad: [0.0; 4],
+        },
+        // 3: bright emissive beacon (for bloom & HDR headroom)
+        MaterialGpu {
+            albedo_roughness: [1.0, 0.55, 0.15, 0.3],
+            metallic_emission_opacity_ior: [0.0, 18.0, 1.0, 1.5],
+            absorption_subsurface: [0.0, 0.0, 0.0, 0.0],
+            subsurface_color_pad: [0.0; 4],
+        },
+        // 4: opaque metal placeholder (matches assets/materials.toml id = 4 iron)
+        MaterialGpu {
+            albedo_roughness: [0.56, 0.57, 0.58, 0.35],
+            metallic_emission_opacity_ior: [1.0, 0.0, 1.0, 2.5],
+            absorption_subsurface: [0.0, 0.0, 0.0, 0.0],
+            subsurface_color_pad: [0.0; 4],
+        },
+        // 5: physical liquid water matching assets/materials.toml (id = 5, opacity 0.4, IOR 1.333)
+        MaterialGpu {
+            albedo_roughness: [0.08, 0.18, 0.28, 0.02],
+            metallic_emission_opacity_ior: [0.0, 0.0, 0.4, 1.333],
+            absorption_subsurface: [0.38, 0.13, 0.055, 0.0],
+            subsurface_color_pad: [0.0; 4],
+        },
+    ]
+}
+
+fn mean_rgb(pixels: &[[f32; 4]], width: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> [f32; 3] {
+    let mut sum = [0.0f64; 3];
+    let mut n = 0u64;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = pixels[(y * width + x) as usize];
+            sum[0] += f64::from(p[0]);
+            sum[1] += f64::from(p[1]);
+            sum[2] += f64::from(p[2]);
+            n += 1;
+        }
+    }
+    let inv = 1.0 / (n.max(1) as f64);
+    [
+        (sum[0] * inv) as f32,
+        (sum[1] * inv) as f32,
+        (sum[2] * inv) as f32,
+    ]
+}
+
+#[test]
+fn atmosphere_noon_sunset_and_distinct_planet_luts() {
+    let gpu = shared_test_gpu();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 96, 64);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_camera_origin(0, 20, 0);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, 0.22); // Looking slightly above horizon along -Z
+
+    // 1. atmosphere_noon on Earth-like planet: blue dominates over red (Rayleigh lambda^-4).
+    presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+    presenter.set_sun_direction(0.0, 0.92, -0.39);
+    let (w, _h, noon_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let noon_sky = mean_rgb(&noon_hdr, w, 24, 10, 72, 34);
+    assert!(
+        noon_sky[2] > noon_sky[0] * 1.6 && noon_sky[2] > 0.05,
+        "Earth noon sky must be strongly blue-dominated, got {noon_sky:?}"
+    );
+
+    // Transmittance LUT sanity: zenith transmits more blue than near-horizon,
+    // and red transmits more than blue near the horizon.
+    let earth_lut = presenter.readback_transmittance_lut(&gpu.device, &gpu.queue);
+    assert_eq!(earth_lut.len(), 256 * 64);
+    let horizon_texel = earth_lut[250]; // altitude ~0, grazing horizon optical path
+    let zenith_texel = earth_lut[4]; // altitude ~0, shortest vertical path
+    assert!(
+        zenith_texel[2] > horizon_texel[2] + 0.2,
+        "transmittance must drop sharply toward horizon: zenith={zenith_texel:?} horizon={horizon_texel:?}"
+    );
+    assert!(
+        horizon_texel[0] > horizon_texel[2] * 2.0,
+        "red must transmit much farther than blue along the horizon: {horizon_texel:?}"
+    );
+
+    // 2. atmosphere_sunset: sun low on the -Z horizon -> warm orange-red sunset glow (R > B).
+    presenter.set_sun_direction(0.0, 0.035, -0.9994);
+    presenter.set_camera_angles(0.0, 0.08);
+    let (_, _, sunset_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let sunset_sky = mean_rgb(&sunset_hdr, w, 36, 20, 60, 44);
+    assert!(
+        sunset_sky[0] > sunset_sky[2] * 1.4 && sunset_sky[0] > 0.04,
+        "Earth sunset toward horizon must be red-orange dominated (R > B), got {sunset_sky:?}"
+    );
+
+    // 3. Per-planet physically distinct skies from PlanetDef LUTs:
+    //    Desert (ochre/reddish), Frozen (cyan-blue), Volcanic (deep amber-red).
+    //    Place sun behind-above (+Z) to measure pure Rayleigh/absorption sky color
+    //    without direct white forward Mie sun-halo bias.
+    presenter.set_sun_direction(0.0, 0.80, 0.60);
+    presenter.set_camera_angles(0.0, 0.25);
+
+    presenter.set_atmosphere(PlanetAtmosphereConfig::desert());
+    let (_, _, desert_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let desert_sky = mean_rgb(&desert_hdr, w, 24, 10, 72, 34);
+
+    presenter.set_atmosphere(PlanetAtmosphereConfig::frozen());
+    let (_, _, frozen_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let frozen_sky = mean_rgb(&frozen_hdr, w, 24, 10, 72, 34);
+
+    presenter.set_atmosphere(PlanetAtmosphereConfig::volcanic());
+    let (_, _, volcanic_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let volcanic_sky = mean_rgb(&volcanic_hdr, w, 24, 10, 72, 34);
+
+    assert!(
+        desert_sky[0] > desert_sky[2],
+        "Desert dust-rich atmosphere should be warm red/ochre, got {desert_sky:?}"
+    );
+    assert!(
+        frozen_sky[2] > frozen_sky[0] * 1.6 && frozen_sky[1] > frozen_sky[0] * 1.2,
+        "Frozen N2/CH4 atmosphere should be crisp cyan-blue, got {frozen_sky:?}"
+    );
+    assert!(
+        volcanic_sky[0] > volcanic_sky[2] * 2.0,
+        "Volcanic SO2/ash atmosphere should be strongly amber-red, got {volcanic_sky:?}"
+    );
+    assert!(
+        (volcanic_sky[0] / volcanic_sky[2].max(1e-4))
+            > (frozen_sky[0] / frozen_sky[2].max(1e-4)) * 3.0,
+        "Volcanic and Frozen skies must be dramatically distinct: volcanic={volcanic_sky:?}, frozen={frozen_sky:?}"
+    );
+
+    // 4. Froxel aerial perspective: distant surface (2000 m) gathers noticeably more
+    //    aerial inscatter haze than a near surface (10 m) of the same dark material.
+    let mut builder = S64Builder::new();
+    let dark_chunk = builder.build_for_chunk_material(&[2u16; CHUNK_VOLUME]);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+    presenter.set_sun_direction(0.2, 0.85, 0.45);
+    presenter.set_camera_origin(16, 16, 4);
+    presenter.set_camera_angles(0.0, 0.0);
+
+    // Near wall at z = -1 chunk (depth ~4 m)
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &dark_chunk)
+        .expect("insert near wall");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+    presenter.reset_temporal_history();
+    let (_, _, near_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let near_col = mean_rgb(&near_hdr, w, 40, 24, 56, 40);
+
+    // Replace with far wall at z = -60 chunks (~1920 m away, inside 4 km froxel volume)
+    presenter.remove_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 });
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -60 }, &dark_chunk)
+        .expect("insert far wall");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+    presenter.reset_temporal_history();
+    let (_, _, far_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let far_col = mean_rgb(&far_hdr, w, 40, 24, 56, 40);
+
+    assert!(
+        far_col[2] > near_col[2] + 0.015,
+        "160x90x64 froxel aerial perspective must add blue distance haze to far geometry: near={near_col:?}, far={far_col:?}"
+    );
+}
+
+#[test]
+fn atmosphere_space_starfield_and_distant_planets() {
+    let gpu = shared_test_gpu();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 128, 96);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::airless());
+    presenter.set_camera_origin(0, 100, 0);
+    presenter.set_camera_angles(0.0, 0.0);
+    // Sun behind camera so field of view is pure deep space + starfield.
+    presenter.set_sun_direction(0.0, 0.2, 0.98);
+
+    let (w, h, space_a) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let (_, _, space_a_repeat) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+
+    // Deterministic seeded cubemap: identical seed & view -> identical starfield.
+    assert_eq!(
+        space_a, space_a_repeat,
+        "seeded starfield must be deterministic"
+    );
+
+    // Deep space background should be predominantly black with distinct bright star peaks.
+    let mut dark_pixels = 0usize;
+    let mut star_pixels = 0usize;
+    let mut max_star_lum = 0.0f32;
+    for px in &space_a {
+        let lum = px[0] * 0.2126 + px[1] * 0.7152 + px[2] * 0.0722;
+        if lum < 0.03 {
+            dark_pixels += 1;
+        }
+        if lum > 0.15 {
+            star_pixels += 1;
+        }
+        max_star_lum = max_star_lum.max(lum);
+    }
+    let total = (w * h) as usize;
+    assert!(
+        dark_pixels > total * 7 / 10,
+        "airless space sky must be predominantly black (dark={dark_pixels}/{total})"
+    );
+    assert!(
+        star_pixels >= 10 && max_star_lum > 0.4,
+        "1024^2 starfield cubemap must produce visible HDR stars (count={star_pixels}, max_lum={max_star_lum})"
+    );
+
+    // Different starfield seed produces a distinct star catalogue.
+    presenter.set_starfield_seed(&gpu.queue, 0xDEAD_BEEF);
+    let (_, _, space_b) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    assert_ne!(
+        space_a, space_b,
+        "changing starfield seed must regenerate cubemap"
+    );
+
+    // Distant planet sphere with half-phase illumination (sun from +X, planet straight ahead -Z).
+    presenter.set_sun_direction(1.0, 0.0, 0.0);
+    let planet_desc = PlanetImpostorDesc {
+        center_m: [0, 100, -18_000],
+        radius_m: 3_500.0,
+        albedo: [0.35, 0.60, 0.85],
+        atmosphere_height_m: 350.0,
+        atmosphere_tint: [0.35, 0.65, 1.0],
+        atmosphere_intensity: 0.9,
+    };
+    let impostor = PlanetImpostorGpu::from_desc(&planet_desc, [0, 100, 0], [0.5, 1.62, 0.5]);
+    presenter.upload_planet_impostors(&gpu.device, &gpu.queue, &[impostor]);
+    let (_, _, planet_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+
+    // Right side of the planet (+X, facing sun) must be dramatically brighter than
+    // the shadowed left side (-X, night hemisphere).
+    let sunlit_limb = mean_rgb(&planet_hdr, w, w / 2 + 4, h / 2 - 4, w / 2 + 12, h / 2 + 4);
+    let dark_limb = mean_rgb(&planet_hdr, w, w / 2 - 12, h / 2 - 4, w / 2 - 4, h / 2 + 4);
+    assert!(
+        sunlit_limb[2] > dark_limb[2] * 5.0 && sunlit_limb[2] > 0.3,
+        "distant planet must exhibit clear phase illumination: sunlit={sunlit_limb:?}, dark={dark_limb:?}"
+    );
+}
+
+#[test]
+fn clouds_cumulus_weather_map_and_multi_scattering() {
+    let gpu = shared_test_gpu();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 96, 64);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+    presenter.set_camera_origin(0, 20, 0);
+    presenter.set_camera_angles(0.0, 0.65); // Looking upward through spherical cloud shell
+    presenter.set_sun_direction(0.0, 0.78, -0.62);
+
+    // 1. Clear weather map -> clean blue sky.
+    let clear_weather = vec![WeatherTexel::clear(); 32 * 32];
+    presenter.upload_weather_map(&gpu.device, &gpu.queue, 32, 32, &clear_weather);
+    let (w, _h, clear_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let clear_mean = mean_rgb(&clear_hdr, w, 16, 12, 80, 52);
+
+    // 2. Dense cumulus weather map -> bright multi-scattered cloud radiance over sky.
+    let cumulus_weather = vec![WeatherTexel::cumulus(0.92, 0.90); 32 * 32];
+    presenter.upload_weather_map(&gpu.device, &gpu.queue, 32, 32, &cumulus_weather);
+    let (_, _, cumulus_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let cumulus_mean = mean_rgb(&cumulus_hdr, w, 16, 12, 80, 52);
+
+    // Multi-scattered cumulus clouds add bright white/warm radiance (higher R & G than blue sky).
+    assert!(
+        cumulus_mean[0] > clear_mean[0] * 1.5 && cumulus_mean[1] > clear_mean[1] * 1.3,
+        "cumulus weather map must produce bright volumetric clouds: clear={clear_mean:?}, cumulus={cumulus_mean:?}"
+    );
+
+    // 3. Silver-lining dual-lobe Henyey-Greenstein check: looking closer to the sun
+    //    through cumulus clouds scatters more brightly than looking away from the sun.
+    presenter.set_camera_angles(std::f32::consts::PI, 0.65); // Looking away from sun (+Z)
+    let (_, _, away_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let away_mean = mean_rgb(&away_hdr, w, 16, 12, 80, 52);
+    let fwd_lum = cumulus_mean[0] + cumulus_mean[1] + cumulus_mean[2];
+    let back_lum = away_mean[0] + away_mean[1] + away_mean[2];
+    assert!(
+        fwd_lum > back_lum * 1.2,
+        "dual-lobe HG phase must scatter brighter toward the sun (silver lining): fwd={cumulus_mean:?}, away={away_mean:?}"
+    );
+}
+
+#[test]
+fn water_flat_waves_fresnel_depth_refraction_and_tir() {
+    let gpu = shared_test_gpu();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 96, 64);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+    presenter.set_sun_direction(0.0, 0.90, -0.44);
+
+    // Build a stepped water tank in chunk (0, 0, -1):
+    //   - Left half (x in 0..16): shallow water (y = 14..=15 -> 2 m water over stone seabed y = 13)
+    //   - Right half (x in 16..32): deep water (y = 3..=15 -> 13 m water over stone seabed y = 2)
+    let mut tank = [0u16; CHUNK_VOLUME];
+    for z in 0..32usize {
+        for x in 0..32usize {
+            let bed_y = if x < 16 { 13usize } else { 2usize };
+            for y in 0..=bed_y {
+                tank[LocalPos::new(x as u8, y as u8, z as u8).to_index()] = 1; // stone seabed
+            }
+            for y in (bed_y + 1)..=15 {
+                tank[LocalPos::new(x as u8, y as u8, z as u8).to_index()] = 5; // liquid water
+            }
+        }
+    }
+    let mut builder = S64Builder::new();
+    let tank_s64 = builder.build_for_chunk_material(&tank);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &tank_s64)
+        .expect("insert water tank");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+
+    // 1. water_depth: look downward from above the centre divider (x=16, y=22, z=-16).
+    //    Left pixels see shallow 2 m water; right pixels see deep 13 m water.
+    presenter.set_camera_origin(16, 22, -10);
+    presenter.set_camera_offset(0.0, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, -0.75); // Looking down at water surface
+    presenter.set_wind_velocity([0.0, 0.0, 0.0]);
+    presenter.set_time_s(0.0);
+
+    let (w, h, flat_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let shallow_col = mean_rgb(&flat_hdr, w, 14, 24, 38, 48);
+    let deep_col = mean_rgb(&flat_hdr, w, 58, 24, 82, 48);
+
+    // Beer-Lambert spectral absorption attenuates red far more strongly with depth than blue:
+    // shallow seabed stays brighter/warmer while deep water turns blue-green.
+    let shallow_rb = shallow_col[0] / shallow_col[2].max(1e-4);
+    let deep_rb = deep_col[0] / deep_col[2].max(1e-4);
+    assert!(
+        shallow_col[0] > deep_col[0] * 1.8 && shallow_rb > deep_rb * 1.6,
+        "Beer-Lambert depth absorption must attenuate red faster than blue in deeper water: shallow={shallow_col:?}, deep={deep_col:?}"
+    );
+    assert!(
+        deep_col[2] > deep_col[0] * 1.5,
+        "deep water must exhibit characteristic blue-green tint, got {deep_col:?}"
+    );
+
+    // 2. water_flat vs windy radial Gerstner waves: adding strong wind + advancing time
+    //    visibly perturbs wave slopes and surface reflection/refraction.
+    presenter.set_wind_velocity([14.0, 0.0, 6.0]);
+    presenter.set_time_s(1.35);
+    let (_, _, windy_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let mut wave_diff = 0.0f32;
+    for i in 0..flat_hdr.len() {
+        wave_diff += (flat_hdr[i][0] - windy_hdr[i][0]).abs()
+            + (flat_hdr[i][1] - windy_hdr[i][1]).abs()
+            + (flat_hdr[i][2] - windy_hdr[i][2]).abs();
+    }
+    let avg_wave_diff = wave_diff / (flat_hdr.len() as f32);
+    assert!(
+        avg_wave_diff > 0.005,
+        "wind-modulated radial Gerstner waves must visibly perturb the water surface (avg_diff={avg_wave_diff})"
+    );
+
+    // 3. Underwater camera mode: Snell's window (looking steep upward) vs
+    //    Total Internal Reflection (TIR, looking upward at a shallow/grazing angle
+    //    outside the 48.6-degree critical cone from water n=1.333 to air n=1.0).
+    presenter.set_wind_velocity([0.0, 0.0, 0.0]);
+    presenter.set_camera_origin(24, 13, -16); // Inside deep water, 2.5 m below surface y=16
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+
+    // Looking nearly straight UP (pitch = +1.35 rad => ~12.6 deg from zenith, well inside Snell's window).
+    presenter.set_camera_angles(0.0, 1.35);
+    let (_, _, snell_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let snell_center = mean_rgb(&snell_hdr, w, w / 2 - 8, h / 2 - 8, w / 2 + 8, h / 2 + 8);
+
+    // Looking UP at a grazing angle (pitch = +0.35 rad => ~70 deg from zenith, beyond 48.6 deg critical angle -> TIR!).
+    presenter.set_camera_angles(0.0, 0.35);
+    let (_, _, tir_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let tir_center = mean_rgb(&tir_hdr, w, w / 2 - 8, h / 2 - 8, w / 2 + 8, h / 2 + 8);
+
+    let snell_lum = snell_center[0] + snell_center[1] + snell_center[2];
+    let tir_lum = tir_center[0] + tir_center[1] + tir_center[2];
+    assert!(
+        snell_lum > tir_lum * 1.4 && snell_lum > 0.2,
+        "Snell's window looking up from underwater must transmit bright sky whereas steep angles undergo TIR: snell={snell_center:?}, tir={tir_center:?}"
+    );
+}
+
+#[test]
+fn volumetric_shaft_occluded_and_tinted_by_transmittance() {
+    let gpu = shared_test_gpu();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 128, 72);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+
+    // Overhead roof occluder covering only the left half (x in 0..16, y = 16..24),
+    // plus a low backdrop wall (y = 0..16 at z = 0) so both halves march the exact
+    // same 30 m corridor while left air is shadowed by the roof and right air is sunlit.
+    let mut roof = [0u16; CHUNK_VOLUME];
+    for z in 0..32usize {
+        for y in 16..24usize {
+            for x in 0..16usize {
+                roof[LocalPos::new(x as u8, y as u8, z as u8).to_index()] = 2;
+            }
+        }
+    }
+    for y in 0..16usize {
+        for x in 0..32usize {
+            roof[LocalPos::new(x as u8, y as u8, 0).to_index()] = 2;
+        }
+    }
+    let mut builder = S64Builder::new();
+    let roof_s64 = builder.build_for_chunk_material(&roof);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &roof_s64)
+        .expect("insert roof occluder");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+
+    presenter.set_camera_origin(16, 10, 2);
+    presenter.set_camera_offset(0.0, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, 0.0);
+    // Sun high and slightly ahead so left-side air is blocked by the overhead roof
+    // while right-side open air catches sunlit volumetric god rays.
+    presenter.set_sun_direction(0.0, 0.90, -0.44);
+
+    let (vw, vh, vol) = presenter.render_and_readback_volumetric(&gpu.device, &gpu.queue);
+    // Sample left-of-centre (under the x in 0..16 roof) vs right-of-centre (open x in 16..32 corridor)
+    // so both regions strike the z = -32 backdrop inside chunk (0, 0, -1).
+    let shadowed_left = mean_rgb(&vol, vw, vw * 3 / 8, vh / 2 - 4, vw / 2 - 2, vh / 2 + 4);
+    let sunlit_right = mean_rgb(&vol, vw, vw / 2 + 2, vh / 2 - 4, vw * 5 / 8, vh / 2 + 4);
+
+    let left_lum = shadowed_left[0] + shadowed_left[1] + shadowed_left[2];
+    let right_lum = sunlit_right[0] + sunlit_right[1] + sunlit_right[2];
+    assert!(
+        right_lum > left_lum * 2.5 && right_lum > 0.01,
+        "volumetric god rays must shine brightly in open air vs behind occluder: left={shadowed_left:?}, right={sunlit_right:?}"
+    );
+
+    // Transmittance LUT sunset tint check: lowering the sun near the horizon shifts
+    // the volumetric shaft spectrum warmer (higher R/B ratio than high sun).
+    presenter.set_sun_direction(0.0, 0.14, -0.99);
+    let (_, _, vol_low) = presenter.render_and_readback_volumetric(&gpu.device, &gpu.queue);
+    let sunset_right = mean_rgb(&vol_low, vw, vw / 2 + 2, vh / 2 - 4, vw * 5 / 8, vh / 2 + 4);
+    let high_rb = sunlit_right[0] / sunlit_right[2].max(1e-5);
+    let low_rb = sunset_right[0] / sunset_right[2].max(1e-5);
+    assert!(
+        low_rb > high_rb * 1.15,
+        "volumetric shafts must redden at low sun via transmittance LUT: high={sunlit_right:?}, low={sunset_right:?}"
+    );
+}
+
+#[test]
+fn particle_tile_binned_depth_sort_occlusion_and_free_list_reclaim() {
+    let gpu = shared_test_gpu();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 96, 64);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::airless());
+    presenter.set_camera_origin(16, 16, 10);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, 0.0); // Looking along -Z
+    presenter.set_sun_direction(0.0, 0.2, 0.98);
+    presenter.set_delta_time_s(1.0 / 60.0);
+
+    let make_billboard = |z_world: f32, color: [f32; 4], seed: u32| ParticleEmitterRequest {
+        emitter_type: ParticleEmitterType::Smoke,
+        origin_m: [16.5, 16.5, z_world],
+        origin_spread_m: 0.0,
+        velocity_m_s: [0.0, 0.0, 0.0],
+        velocity_jitter_m_s: 0.0,
+        color,
+        size_m: 1.6,
+        life_s: 0.5,
+        drag: 0.0,
+        gravity_scale: 0.0,
+        bounce_restitution: 0.0,
+        count: 1,
+        seed,
+        additive_override: Some(false),
+    };
+
+    // Order A: emit FAR red particle (z = -2, depth 12.5 m) BEFORE NEAR blue particle (z = 4, depth 6.5 m).
+    presenter.clear_particles(&gpu.queue);
+    presenter.queue_particle_emitter(make_billboard(-2.0, [4.0, 0.05, 0.05, 1.0], 1));
+    presenter.queue_particle_emitter(make_billboard(4.0, [0.05, 0.15, 4.0, 1.0], 2));
+    let (w, h, hdr_order_a) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let center_a = hdr_order_a[((h / 2) * w + (w / 2)) as usize];
+    assert!(
+        center_a[2] > center_a[0] * 4.0 && center_a[2] > 1.5,
+        "closer blue particle must composite over farther red particle (order A): {center_a:?}"
+    );
+    let (free_after_emit, alive_after_emit) =
+        presenter.readback_particle_counters(&gpu.device, &gpu.queue);
+    assert_eq!(alive_after_emit, 2);
+    assert_eq!(free_after_emit, (MAX_PARTICLES as i32) - 2);
+
+    // Order B: emit NEAR blue particle BEFORE FAR red particle -> tile back-to-front sort must
+    // produce the EXACT same depth-ordered result with zero write races!
+    presenter.clear_particles(&gpu.queue);
+    presenter.queue_particle_emitter(make_billboard(4.0, [0.05, 0.15, 4.0, 1.0], 2));
+    presenter.queue_particle_emitter(make_billboard(-2.0, [4.0, 0.05, 0.05, 1.0], 1));
+    let (_, _, hdr_order_b) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let center_b = hdr_order_b[((h / 2) * w + (w / 2)) as usize];
+    assert!(
+        center_b[2] > center_b[0] * 4.0 && center_b[2] > 1.5,
+        "closer blue particle must composite over farther red particle regardless of emit order (order B): {center_b:?}"
+    );
+    assert!(
+        (center_a[0] - center_b[0]).abs() < 1e-2 && (center_a[2] - center_b[2]).abs() < 1e-2,
+        "tile-binned depth sort must be emit-order invariant: A={center_a:?}, B={center_b:?}"
+    );
+
+    // Advance simulation past lifetime (life_s = 0.5 s) -> dead particles return to free-list.
+    presenter.set_delta_time_s(0.25);
+    for f in 1..=4u32 {
+        presenter.set_frame_index(f);
+        let _ = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    }
+    let (free_reclaimed, alive_reclaimed) =
+        presenter.readback_particle_counters(&gpu.device, &gpu.queue);
+    assert_eq!(alive_reclaimed, 0, "expired particles must die");
+    assert_eq!(
+        free_reclaimed, MAX_PARTICLES as i32,
+        "dead particle slots must return to the 100k GPU free-list"
+    );
+
+    // G-buffer occlusion check: place solid dark wall at chunk z = -1 (depth 10.5 m)
+    // and emit a bright additive fire particle BEHIND it at z = -6 (depth 16.5 m).
+    let mut builder = S64Builder::new();
+    let dark_wall = builder.build_for_chunk_material(&[2u16; CHUNK_VOLUME]);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &dark_wall)
+        .expect("insert occluding wall");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+    presenter.set_delta_time_s(1.0 / 60.0);
+    presenter.queue_particle_emitter(ParticleEmitterRequest::preset(
+        ParticleEmitterType::Fire,
+        [16.5, 16.5, -6.0],
+        8,
+        99,
+    ));
+    let (_, _, occluded_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let occ_center = occluded_hdr[((h / 2) * w + (w / 2)) as usize];
+    assert!(
+        occ_center[0] < 0.25,
+        "particle behind solid S64 wall must be depth-rejected against G-buffer: {occ_center:?}"
+    );
+}
+
+#[test]
+fn bloom_emission_tier_scaled_and_composite_hdr_without_shader_f16() {
+    // Use baseline empty-features device (zero SHADER_F16) to verify zero `enable f16;`.
+    let gpu = shared_baseline_gpu_no_f16();
+    assert!(!gpu.device.features().contains(wgpu::Features::SHADER_F16));
+
+    // Dark matte wall with a small 2x2 emissive beacon in the exact centre.
+    let mut wall = [2u16; CHUNK_VOLUME];
+    for y in 15..=16usize {
+        for x in 15..=16usize {
+            wall[LocalPos::new(x as u8, y as u8, 31).to_index()] = 3; // high emission (18.0)
+        }
+    }
+    let mut builder = S64Builder::new();
+    let wall_s64 = builder.build_for_chunk_material(&wall);
+
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 128, 128);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::airless());
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &wall_s64)
+        .expect("insert beacon wall");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+    presenter.set_camera_origin(16, 16, 8);
+    presenter.set_camera_offset(0.0, 0.0, 0.5);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_sun_direction(0.0, 0.1, 0.99);
+    presenter.reset_exposure(&gpu.queue, 1.0);
+
+    // High tier (6-mip 13-tap pyramid) vs Standard tier (4-mip 13-tap pyramid).
+    presenter.set_quality(QualityTier::STANDARD, &gpu.queue);
+    let (bw, bh, bloom_std) = presenter.render_and_readback_bloom(&gpu.device, &gpu.queue);
+
+    presenter.set_quality(QualityTier::HIGH, &gpu.queue);
+    let (_, _, bloom_high) = presenter.render_and_readback_bloom(&gpu.device, &gpu.queue);
+
+    // Core bloom is bright above threshold; halo ring outside the 2x2 beacon has non-zero glow.
+    let core_high = bloom_high[((bh / 2) * bw + (bw / 2)) as usize];
+    let far_halo_std = mean_rgb(
+        &bloom_std,
+        bw,
+        bw / 2 + 12,
+        bh / 2 - 2,
+        bw / 2 + 18,
+        bh / 2 + 2,
+    );
+    let far_halo_high = mean_rgb(
+        &bloom_high,
+        bw,
+        bw / 2 + 12,
+        bh / 2 - 2,
+        bw / 2 + 18,
+        bh / 2 + 2,
+    );
+
+    assert!(
+        core_high[0] > 0.8,
+        "13-tap bloom extract must capture bright emissive beacon: {core_high:?}"
+    );
+    assert!(
+        far_halo_high[0] > 0.01 && far_halo_high[0] > far_halo_std[0] * 1.15,
+        "6-mip High bloom pyramid must spread wider glow halo than 4-mip Standard: std={far_halo_std:?}, high={far_halo_high:?}"
+    );
+
+    // composite_hdr: linear scRGB Rgba16Float output retains uncapped HDR radiance > 1.0.
+    let hdr_out = presenter.render_to_hdr_f32(&gpu.device, &gpu.queue, 1);
+    let center_hdr =
+        hdr_out.rgba[((hdr_out.height / 2) * hdr_out.width + (hdr_out.width / 2)) as usize];
+    assert!(
+        center_hdr[0] > 2.5 && center_hdr.iter().all(|c| c.is_finite()),
+        "composite_hdr must emit uncapped linear scRGB HDR > 1.0 on Rgba16Float: {center_hdr:?}"
+    );
+}
+
+#[test]
+fn eye_adapt_cave_64bin_histogram_and_asymmetric_dt_pupil() {
+    let gpu = shared_test_gpu();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb, 96, 64);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::airless());
+
+    let mut builder = S64Builder::new();
+    let bright_wall = builder.build_for_chunk_material(&[3u16; CHUNK_VOLUME]); // emission 18.0
+    let cave_wall = builder.build_for_chunk_material(&[2u16; CHUNK_VOLUME]); // dark matte 0.02
+
+    presenter.set_camera_origin(16, 16, 4);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_sun_direction(0.0, 0.0, -1.0); // Sun behind wall so cave wall is unlit dark
+
+    // 1. Dark -> Bright pupil contraction (TAU_BRIGHT = 1.0 s):
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &bright_wall)
+        .expect("insert bright wall");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+    presenter.reset_exposure(&gpu.queue, 1.0); // initial adapted_log_lum = log2(0.18) ~ -2.474
+    let init_log = presenter.readback_exposure_state(&gpu.device, &gpu.queue)[1];
+
+    presenter.set_delta_time_s(0.5);
+    let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
+    let after_bright_single = presenter.readback_exposure_state(&gpu.device, &gpu.queue);
+    let bright_delta_single = after_bright_single[1] - init_log;
+    assert!(
+        after_bright_single[0] < 0.7 && bright_delta_single > 1.0,
+        "64-bin histogram must contract exposure rapidly on bright scene: {after_bright_single:?}"
+    );
+
+    // Frame-rate independence check: 10 steps of dt = 0.05 s must match 1 step of dt = 0.5 s!
+    presenter.reset_exposure(&gpu.queue, 1.0);
+    presenter.set_delta_time_s(0.05);
+    for f in 1..=10u32 {
+        presenter.set_frame_index(f);
+        let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
+    }
+    let after_bright_ten = presenter.readback_exposure_state(&gpu.device, &gpu.queue);
+    assert!(
+        (after_bright_ten[1] - after_bright_single[1]).abs() < 0.08,
+        "pupil adaptation must be frame-rate independent: 1x0.5s={after_bright_single:?}, 10x0.05s={after_bright_ten:?}"
+    );
+
+    // 2. Bright -> Dark cave dilation (TAU_DARK = 5.0 s, 5x slower than contraction!):
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &cave_wall)
+        .expect("insert dark cave wall");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+    presenter.reset_exposure(&gpu.queue, 1.0); // same starting log_lum = -2.474
+
+    presenter.set_delta_time_s(0.5);
+    let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
+    let after_cave_half_s = presenter.readback_exposure_state(&gpu.device, &gpu.queue);
+    let cave_delta = (after_cave_half_s[1] - init_log).abs();
+
+    // After 0.5 s: contraction fraction is 1 - exp(-0.5/1.0) = 39.3%,
+    // whereas dark dilation fraction is 1 - exp(-0.5/5.0) = 9.5% (~4.1x slower!).
+    assert!(
+        after_cave_half_s[0] > 1.15 && bright_delta_single > cave_delta * 2.5,
+        "dark cave dilation (5s tau) must be markedly slower than bright contraction (1s tau): bright_delta={bright_delta_single}, cave_delta={cave_delta}, cave_state={after_cave_half_s:?}"
+    );
+
+    // After sustained dark cave adaptation (~10 s), exposure rises cleanly toward MAX_EXPOSURE.
+    presenter.set_delta_time_s(1.0);
+    for f in 1..=12u32 {
+        presenter.set_frame_index(f);
+        let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
+    }
+    let after_cave_adapted = presenter.readback_exposure_state(&gpu.device, &gpu.queue);
+    assert!(
+        after_cave_adapted[0] > 4.0,
+        "sustained dark cave adaptation must raise exposure significantly: {after_cave_adapted:?}"
+    );
+}

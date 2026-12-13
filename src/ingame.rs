@@ -20,7 +20,7 @@ use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_core::voxel::MaterialId;
 use cosmos_engine::{AuthoritativeSimulation, ServerModeKind, SimulationConfig};
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
-use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
+use cosmos_industry::mechanical::{set_motor_angular_velocity, set_piston_target};
 use cosmos_industry::{
     AgricultureConfig, ChunkAgriData, LogisticsKind, LogisticsState, MachineRegistry, MachineState,
     MachineStatus, MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
@@ -3542,12 +3542,14 @@ impl InGameSession {
             }
             ScriptEffect::SetMotorSpeed { offset, rpm } => {
                 let target = Self::offset_world_pos(processor_pos, offset);
-                set_motor_speed(&mut self.mechanical_blocks, target, rpm).map_err(|error| {
-                    format!(
-                        "script motor.set_speed target {:?} failed: {}",
-                        target, error
-                    )
-                })
+                set_motor_angular_velocity(&mut self.mechanical_blocks, target, rpm).map_err(
+                    |error| {
+                        format!(
+                            "script motor.set_speed target {:?} failed: {}",
+                            target, error
+                        )
+                    },
+                )
             }
             ScriptEffect::SetPistonTarget { offset, position } => {
                 let target = Self::offset_world_pos(processor_pos, offset);
@@ -6933,7 +6935,9 @@ mod tests {
         session.mechanical_blocks.insert(
             motor_pos,
             MechanicalState {
-                kind: MechanicalKind::Motor { max_rpm: 60.0 },
+                kind: MechanicalKind::Motor {
+                    max_angular_velocity_rad_per_s: 60.0,
+                },
                 signal_input: 0,
                 current_value: 0.0,
                 target_value: 0.0,
@@ -7009,7 +7013,9 @@ mod tests {
         session.mechanical_blocks.insert(
             motor_pos,
             MechanicalState {
-                kind: MechanicalKind::Motor { max_rpm: 60.0 },
+                kind: MechanicalKind::Motor {
+                    max_angular_velocity_rad_per_s: 60.0,
+                },
                 signal_input: 0,
                 current_value: 0.0,
                 target_value: 0.0,

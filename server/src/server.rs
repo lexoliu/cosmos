@@ -33,7 +33,7 @@ use cosmos_engine::{
     VoiceListenerTarget, VoiceRouting, VoiceSenderState, classify_voice_medium,
 };
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
-use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
+use cosmos_industry::mechanical::{set_motor_angular_velocity, set_piston_target};
 use cosmos_industry::{
     AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState,
     MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
@@ -3535,15 +3535,17 @@ impl Server {
                 }
                 ScriptEffect::SetMotorSpeed { offset, rpm } => {
                     let target = offset_world_pos(output.pos, offset);
-                    set_motor_speed(&mut self.mechanical_blocks, target, rpm).map_err(|error| {
-                        (
-                            output.pos,
-                            format!(
-                                "script motor.set_speed target {:?} failed: {}",
-                                target, error
-                            ),
-                        )
-                    })?;
+                    set_motor_angular_velocity(&mut self.mechanical_blocks, target, rpm).map_err(
+                        |error| {
+                            (
+                                output.pos,
+                                format!(
+                                    "script motor.set_speed target {:?} failed: {}",
+                                    target, error
+                                ),
+                            )
+                        },
+                    )?;
                 }
                 ScriptEffect::SetPistonTarget { offset, position } => {
                     let target = offset_world_pos(output.pos, offset);
@@ -5965,7 +5967,9 @@ mod tests {
         server.mechanical_blocks.insert(
             motor_pos,
             MechanicalState {
-                kind: MechanicalKind::Motor { max_rpm: 60.0 },
+                kind: MechanicalKind::Motor {
+                    max_angular_velocity_rad_per_s: 60.0,
+                },
                 signal_input: 0,
                 current_value: 0.0,
                 target_value: 0.0,
@@ -6047,7 +6051,9 @@ mod tests {
         server.mechanical_blocks.insert(
             motor_pos,
             MechanicalState {
-                kind: MechanicalKind::Motor { max_rpm: 60.0 },
+                kind: MechanicalKind::Motor {
+                    max_angular_velocity_rad_per_s: 60.0,
+                },
                 signal_input: 0,
                 current_value: 0.0,
                 target_value: 0.0,

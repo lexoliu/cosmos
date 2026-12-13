@@ -1,8 +1,16 @@
+//! Procedural planet generation, world streaming, POIs, vegetation, and shelter gameplay.
+
+/// Shelter detection and player voxel/inventory gameplay helpers.
 pub mod gameplay;
+/// Deterministic spherical chunk, terrain, cave, and climate generation.
 pub mod generator;
+/// Planetary definitions, SI validation, and registry loading.
 pub mod planet;
+/// Deterministic 3D points of interest, BSP ruins, anomalies, and orbital wrecks.
 pub mod poi;
+/// L-system and space-colonization procedural vegetation generation.
 pub mod vegetation;
+/// Authoritative planet-backed voxel world wrapper and spawn-area streaming.
 pub mod world;
 
 pub use gameplay::{

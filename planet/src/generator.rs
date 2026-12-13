@@ -90,6 +90,9 @@ impl TerrainNoise {
     }
 }
 
+/// Generate the terrain, atmosphere, sea, caves, vegetation, and static POIs
+/// for chunk `coord` on `planet`.
+#[must_use]
 pub fn generate_chunk(
     planet: &PlanetDef,
     biomes: &BiomeRegistry,
@@ -114,28 +117,82 @@ pub fn generate_chunk(
     let cave_noise = build_cave_noise(planet.seed.wrapping_add(17), planet.cave_params);
     let biome_sampler = BiomeSampler::new(planet);
     let planet_biomes = PlanetBiomes::new(planet, biomes);
-    let outer_atmosphere_r = f64::from(planet.has_atmosphere)
-        * (planet.radius + planet.atmosphere_height) as f64
-        + if planet.has_atmosphere {
-            0.0
+
+    let (surface_radii, has_surface_or_interior) = fill_chunk_terrain_and_atmosphere(
+        &mut chunk,
+        planet,
+        &terrain_noise,
+        &cave_noise,
+        &biome_sampler,
+        &planet_biomes,
+        coord,
+    );
+
+    if has_surface_or_interior {
+        decorate_caves(
+            &mut chunk,
+            planet,
+            biomes,
+            &surface_radii,
+            &biome_sampler,
+            coord,
+        );
+    }
+    stamp_surface_vegetation(
+        &mut chunk,
+        planet,
+        biomes,
+        vegetation,
+        &terrain_noise,
+        &cave_noise,
+        &surface_radii,
+        &biome_sampler,
+        has_surface_or_interior,
+        coord,
+    );
+    stamp_pois(&mut chunk, planet, biomes, pois, coord);
+    chunk
+}
+
+fn fill_chunk_terrain_and_atmosphere(
+    chunk: &mut ChunkData,
+    planet: &PlanetDef,
+    terrain_noise: &TerrainNoise,
+    cave_noise: &FastNoiseLite,
+    biome_sampler: &BiomeSampler,
+    planet_biomes: &PlanetBiomes<'_>,
+    coord: ChunkCoord,
+) -> (Vec<f64>, bool) {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "planetary radius and atmosphere height fit within f64 52-bit mantissa"
+    )]
+    let (radius_f64, outer_atmosphere_r) = (
+        planet.radius as f64,
+        if planet.has_atmosphere {
+            (planet.radius + planet.atmosphere_height) as f64
         } else {
             planet.radius as f64
-        };
+        },
+    );
 
     let mut surface_radii = vec![0.0_f64; CHUNK_VOLUME];
     let mut has_surface_or_interior = false;
-    let core_upper_bound =
-        planet.radius as f64 * 0.30 + (planet.radius as f64 * 0.02).min(64.0) + 1.0;
+    let core_upper_bound = radius_f64.mul_add(0.30, (radius_f64 * 0.02).min(64.0)) + 1.0;
 
     for (index, cached_surface_radius) in surface_radii.iter_mut().enumerate() {
         let local = LocalPos::from_index(index);
         let world = coord.to_world_pos(local);
         let (distance, r_hat) = radial_distance_and_unit(planet, world);
-        let surface_radius = surface_radius_from_unit(planet, &terrain_noise, r_hat);
+        let surface_radius = surface_radius_from_unit(planet, terrain_noise, r_hat);
         *cached_surface_radius = surface_radius;
         if distance <= surface_radius + 2.0 {
             has_surface_or_interior = true;
         }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "sea level radius fits within f64 52-bit mantissa"
+        )]
         let in_sea = distance > surface_radius
             && planet
                 .sea_level
@@ -150,17 +207,21 @@ pub fn generate_chunk(
         }
         let subsurface_radius = (surface_radius - 5.0).max(0.0);
         let core_radius = if distance <= core_upper_bound {
-            core_radius_from_unit(planet, &terrain_noise, r_hat)
+            core_radius_from_unit(planet, terrain_noise, r_hat)
         } else {
             0.0
         };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "depth below surface is bounded by planet radius in i64"
+        )]
         let depth_below_surface = (surface_radius - distance).floor() as i64;
         let sample =
-            biome_sampler.sample_3d(planet, &planet_biomes, r_hat, distance, surface_radius);
+            biome_sampler.sample_3d(planet, planet_biomes, r_hat, distance, surface_radius);
 
         let voxel = if distance <= surface_radius {
             let carve_cave = distance > core_radius
-                && should_carve_cave(planet, &cave_noise, world, depth_below_surface);
+                && should_carve_cave(planet, cave_noise, world, depth_below_surface);
             if carve_cave {
                 make_open_air_or_vacuum(planet, distance, sample.temperature_k)
             } else {
@@ -194,30 +255,7 @@ pub fn generate_chunk(
         chunk.set(local, voxel);
     }
 
-    if has_surface_or_interior {
-        decorate_caves(
-            &mut chunk,
-            planet,
-            biomes,
-            &surface_radii,
-            &biome_sampler,
-            coord,
-        );
-    }
-    stamp_surface_vegetation(
-        &mut chunk,
-        planet,
-        biomes,
-        vegetation,
-        &terrain_noise,
-        &cave_noise,
-        &surface_radii,
-        &biome_sampler,
-        has_surface_or_interior,
-        coord,
-    );
-    stamp_pois(&mut chunk, planet, biomes, pois, coord);
-    chunk
+    (surface_radii, has_surface_or_interior)
 }
 
 /// Evaluate exact terrain surface radius along unit direction `r_hat`.
@@ -270,19 +308,28 @@ fn chunk_is_strictly_vacuum(planet: &PlanetDef, coord: ChunkCoord) -> bool {
     let max_y = min_y + CHUNK_SIZE_I64 - 1;
     let max_z = min_z + CHUNK_SIZE_I64 - 1;
 
-    let closest_x = planet.center.x.clamp(min_x, max_x) - planet.center.x;
-    let closest_y = planet.center.y.clamp(min_y, max_y) - planet.center.y;
-    let closest_z = planet.center.z.clamp(min_z, max_z) - planet.center.z;
-    let min_dist_sq =
-        (closest_x as f64).powi(2) + (closest_y as f64).powi(2) + (closest_z as f64).powi(2);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "planet-relative chunk bounds fit within f64 52-bit mantissa"
+    )]
+    let (closest_x, closest_y, closest_z, radius_f64, max_sea_r, max_atmo_r) = (
+        (planet.center.x.clamp(min_x, max_x) - planet.center.x) as f64,
+        (planet.center.y.clamp(min_y, max_y) - planet.center.y) as f64,
+        (planet.center.z.clamp(min_z, max_z) - planet.center.z) as f64,
+        planet.radius as f64,
+        planet.sea_level.map_or(0.0, |sea| sea as f64),
+        if planet.has_atmosphere {
+            (planet.radius + planet.atmosphere_height) as f64
+        } else {
+            0.0
+        },
+    );
+    let min_dist_sq = closest_x.mul_add(
+        closest_x,
+        closest_y.mul_add(closest_y, closest_z * closest_z),
+    );
 
-    let max_terrain_r = planet.radius as f64 + f64::from(planet.noise_params.amplitude) + 2.0;
-    let max_sea_r = planet.sea_level.map_or(0.0, |sea| sea as f64);
-    let max_atmo_r = if planet.has_atmosphere {
-        (planet.radius + planet.atmosphere_height) as f64
-    } else {
-        0.0
-    };
+    let max_terrain_r = radius_f64 + f64::from(planet.noise_params.amplitude) + 2.0;
     let bound = max_terrain_r.max(max_sea_r).max(max_atmo_r);
     min_dist_sq > bound * bound
 }
@@ -293,9 +340,15 @@ fn sample_cave_noise(
     planet: &PlanetDef,
     world: WorldPos,
 ) -> f32 {
-    let rx = (world.x - planet.center.x) as f32;
-    let ry = (world.y - planet.center.y) as f32;
-    let rz = (world.z - planet.center.z) as f32;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "fastnoise-lite 3D sampling takes f32 coordinates"
+    )]
+    let (rx, ry, rz) = (
+        (world.x - planet.center.x) as f32,
+        (world.y - planet.center.y) as f32,
+        (world.z - planet.center.z) as f32,
+    );
     let (wx, wy, wz) = if params.warp_amplitude > 0.0 {
         cave_noise.domain_warp_3d(rx, ry, rz)
     } else {
@@ -354,6 +407,7 @@ fn build_biome_noise(seed: u64, frequency: f32) -> FastNoiseLite {
 /// coordinate, so generation is embarrassingly parallel. Chunks come back in
 /// the order the coordinates were given, which keeps generation deterministic
 /// regardless of how the work was scheduled.
+#[must_use]
 pub fn generate_chunks_parallel(
     planet: &PlanetDef,
     biomes: &BiomeRegistry,
@@ -368,9 +422,9 @@ pub fn generate_chunks_parallel(
 }
 
 struct BiomeSampler {
-    temperature_noise: FastNoiseLite,
-    moisture_noise: FastNoiseLite,
-    vegetation_noise: FastNoiseLite,
+    temperature: FastNoiseLite,
+    moisture: FastNoiseLite,
+    vegetation: FastNoiseLite,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -383,9 +437,9 @@ struct SurfaceSample<'a> {
 impl BiomeSampler {
     fn new(planet: &PlanetDef) -> Self {
         Self {
-            temperature_noise: build_biome_noise(planet.seed.wrapping_add(101), 0.0018),
-            moisture_noise: build_biome_noise(planet.seed.wrapping_add(202), 0.0032),
-            vegetation_noise: build_biome_noise(planet.seed.wrapping_add(303), 0.05),
+            temperature: build_biome_noise(planet.seed.wrapping_add(101), 0.0018),
+            moisture: build_biome_noise(planet.seed.wrapping_add(202), 0.0032),
+            vegetation: build_biome_noise(planet.seed.wrapping_add(303), 0.05),
         }
     }
 
@@ -400,40 +454,71 @@ impl BiomeSampler {
         distance: f64,
         surface_radius: f64,
     ) -> SurfaceSample<'a> {
-        let r = planet.radius as f64;
-        let sx = (r_hat[0] * r) as f32;
-        let sy = (r_hat[1] * r) as f32;
-        let sz = (r_hat[2] * r) as f32;
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "planetary radius fits in f64 and fastnoise-lite expects f32 unit-sphere samples"
+        )]
+        let (r, sx, sy, sz) = {
+            let r = planet.radius as f64;
+            (
+                (r),
+                (r_hat[0] * r) as f32,
+                (r_hat[1] * r) as f32,
+                (r_hat[2] * r) as f32,
+            )
+        };
+        let _ = r;
 
-        let temperature_signal = (self.temperature_noise.get_noise_3d(sx, sy, sz) + 1.0) * 0.5;
+        let temperature_signal = f32::midpoint(self.temperature.get_noise_3d(sx, sy, sz), 1.0);
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "sea level delta is bounded and used as normalized f32 coastal blend"
+        )]
         let ocean_influence = planet.sea_level.map_or(0.0, |sea_r| {
             ((sea_r as f64 - surface_radius + 24.0) as f32 / 48.0).clamp(0.0, 1.0)
         });
-        let moisture_signal = (((self.moisture_noise.get_noise_3d(sx, sy, sz) + 1.0) * 0.5) * 0.75
-            + ocean_influence * 0.25)
+        let moisture_signal = f32::midpoint(self.moisture.get_noise_3d(sx, sy, sz), 1.0)
+            .mul_add(0.75, ocean_influence * 0.25)
             .clamp(0.0, 1.0);
 
         let spin_axis = planet.spin_axis();
-        let sin_lat = (r_hat[0] * spin_axis[0] + r_hat[1] * spin_axis[1] + r_hat[2] * spin_axis[2])
+        let sin_lat = r_hat[0]
+            .mul_add(
+                spin_axis[0],
+                r_hat[1].mul_add(spin_axis[1], r_hat[2] * spin_axis[2]),
+            )
             .clamp(-1.0, 1.0);
-        let cos_sq_lat = (1.0 - sin_lat * sin_lat).clamp(0.0, 1.0) as f32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "cos^2(lat) is clamped to [0.0, 1.0]"
+        )]
+        let cos_sq_lat = sin_lat.mul_add(-sin_lat, 1.0).clamp(0.0, 1.0) as f32;
         // Global spherical mean of cos^2(lat) is 2/3, so centering around 2/3
         // keeps the planetary average equal to `planet.surface_temperature_k`.
         let insolation_offset_k = (cos_sq_lat - (2.0 / 3.0)) * POLE_EQUATOR_INSOLATION_SPAN_K;
 
-        let surface_temp_k =
-            planet.surface_temperature_k + insolation_offset_k + (temperature_signal - 0.5) * 32.0;
+        let surface_temp_k = (temperature_signal - 0.5)
+            .mul_add(32.0, planet.surface_temperature_k + insolation_offset_k);
 
         let biome = planet_biomes.resolve(surface_temp_k, moisture_signal);
         let blended_surface_temp_k =
-            surface_temp_k + (biome.base_temperature - planet.surface_temperature_k) * 0.35;
+            (biome.base_temperature - planet.surface_temperature_k).mul_add(0.35, surface_temp_k);
 
-        let reference_radius = planet
-            .sea_level
-            .map_or(surface_radius, |sea_r| surface_radius.max(sea_r as f64));
-        let altitude_above_ref_m = (distance - reference_radius).max(0.0) as f32;
-        let temperature_k = (blended_surface_temp_k
-            - TROPOSPHERIC_LAPSE_RATE_K_PER_M * altitude_above_ref_m)
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "altitude above surface fits in f64/f32"
+        )]
+        let altitude_above_ref_m = {
+            let reference_radius = planet
+                .sea_level
+                .map_or(surface_radius, |sea_r| surface_radius.max(sea_r as f64));
+            (distance - reference_radius).max(0.0) as f32
+        };
+        let temperature_k = TROPOSPHERIC_LAPSE_RATE_K_PER_M
+            .mul_add(-altitude_above_ref_m, blended_surface_temp_k)
             .clamp(DEEP_SPACE_TEMP_K, MAX_ENCODABLE_TEMPERATURE_KELVIN);
 
         let pressure_pa = barometric_pressure_pa(planet, distance);
@@ -498,8 +583,9 @@ impl<'a> PlanetBiomes<'a> {
 }
 
 fn biome_distance(biome: &BiomeDef, target_temperature: f32, target_moisture: f32) -> f32 {
-    (biome.base_temperature - target_temperature).abs()
-        + (biome.precipitation - target_moisture).abs() * 60.0
+    (biome.precipitation - target_moisture)
+        .abs()
+        .mul_add(60.0, (biome.base_temperature - target_temperature).abs())
 }
 
 /// Whittaker classes, indexed by `whittaker_class`. Order is
@@ -545,11 +631,22 @@ pub(crate) fn barometric_pressure_pa(planet: &PlanetDef, distance_m: f64) -> f32
     if !planet.has_atmosphere {
         return 0.0;
     }
-    let outer = (planet.radius + planet.atmosphere_height) as f64;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "planetary radius and atmosphere height fit within f64 52-bit mantissa"
+    )]
+    let (radius_f64, outer) = (
+        planet.radius as f64,
+        (planet.radius + planet.atmosphere_height) as f64,
+    );
     if distance_m >= outer {
         return 0.0;
     }
-    let altitude_m = (distance_m - planet.radius as f64).max(0.0) as f32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "altitude inside atmosphere fits in f32"
+    )]
+    let altitude_m = (distance_m - radius_f64).max(0.0) as f32;
     let scale_height = planet.scale_height_m.max(1.0);
     planet.surface_pressure_pa * (-altitude_m / scale_height).exp()
 }
@@ -561,14 +658,26 @@ fn ideal_gas_fluid_level(pressure_pa: f32, temperature_k: f32) -> u8 {
     let density_ratio =
         (pressure_pa / REFERENCE_PRESSURE_PA) * (REFERENCE_TEMPERATURE_K / temperature_k.max(1.0));
     let normalized = (density_ratio * 0.5).clamp(0.0, 1.0);
-    ((normalized * f32::from(u8::MAX)).round() as u8).max(1)
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "normalized is clamped to [0.0, 1.0] so product fits in 0..=255"
+    )]
+    let level = (normalized * f32::from(u8::MAX)).round() as u8;
+    level.max(1)
 }
 
 fn radial_distance_and_unit(planet: &PlanetDef, world: WorldPos) -> (f64, [f64; 3]) {
-    let dx = (world.x - planet.center.x) as f64;
-    let dy = (world.y - planet.center.y) as f64;
-    let dz = (world.z - planet.center.z) as f64;
-    let d = (dx * dx + dy * dy + dz * dz).sqrt();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "planet-relative coordinates fit within f64 52-bit mantissa"
+    )]
+    let (dx, dy, dz) = (
+        (world.x - planet.center.x) as f64,
+        (world.y - planet.center.y) as f64,
+        (world.z - planet.center.z) as f64,
+    );
+    let d = dx.mul_add(dx, dy.mul_add(dy, dz * dz)).sqrt();
     if d > 1e-6 {
         (d, [dx / d, dy / d, dz / d])
     } else {
@@ -603,14 +712,14 @@ fn radial_tangent_frame(r_hat: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
 
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
+        a[1].mul_add(b[2], -(a[2] * b[1])),
+        a[2].mul_add(b[0], -(a[0] * b[2])),
+        a[0].mul_add(b[1], -(a[1] * b[0])),
     ]
 }
 
 fn normalize3(v: [f64; 3]) -> [f64; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let len = v[0].mul_add(v[0], v[1].mul_add(v[1], v[2] * v[2])).sqrt();
     if len > 1e-12 {
         [v[0] / len, v[1] / len, v[2] / len]
     } else {
@@ -623,27 +732,50 @@ fn surface_radius_from_unit(
     terrain_noise: &TerrainNoise,
     r_hat: [f64; 3],
 ) -> f64 {
-    let r = planet.radius as f64;
-    let sx = (r_hat[0] * r) as f32;
-    let sy = (r_hat[1] * r) as f32;
-    let sz = (r_hat[2] * r) as f32;
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "planetary radius fits in f64 and fastnoise-lite expects f32 unit-sphere samples"
+    )]
+    let (r, sx, sy, sz) = {
+        let r = planet.radius as f64;
+        (
+            r,
+            (r_hat[0] * r) as f32,
+            (r_hat[1] * r) as f32,
+            (r_hat[2] * r) as f32,
+        )
+    };
     let (wx, wy, wz) = if planet.noise_params.amplitude > 0.0 {
         terrain_noise.warp.domain_warp_3d(sx, sy, sz)
     } else {
         (sx, sy, sz)
     };
-    r + f64::from(terrain_noise.height.get_noise_3d(wx, wy, wz))
-        * f64::from(planet.noise_params.amplitude)
+    f64::from(terrain_noise.height.get_noise_3d(wx, wy, wz))
+        .mul_add(f64::from(planet.noise_params.amplitude), r)
 }
 
 fn core_radius_from_unit(planet: &PlanetDef, terrain_noise: &TerrainNoise, r_hat: [f64; 3]) -> f64 {
-    let r = planet.radius as f64;
-    let core_base = r * 0.30;
-    let core_amp = (r * 0.02).min(64.0);
-    let sx = (r_hat[0] * core_base) as f32;
-    let sy = (r_hat[1] * core_base) as f32;
-    let sz = (r_hat[2] * core_base) as f32;
-    (core_base + f64::from(terrain_noise.core.get_noise_3d(sx, sy, sz)) * core_amp).max(0.0)
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "core radius fits in f64 and fastnoise-lite expects f32 samples"
+    )]
+    let (core_base, core_amp, sx, sy, sz) = {
+        let r = planet.radius as f64;
+        let core_base = r * 0.30;
+        let core_amp = (r * 0.02).min(64.0);
+        (
+            core_base,
+            core_amp,
+            (r_hat[0] * core_base) as f32,
+            (r_hat[1] * core_base) as f32,
+            (r_hat[2] * core_base) as f32,
+        )
+    };
+    f64::from(terrain_noise.core.get_noise_3d(sx, sy, sz))
+        .mul_add(core_amp, core_base)
+        .max(0.0)
 }
 
 fn decorate_caves(
@@ -680,6 +812,10 @@ fn decorate_caves(
         let world = coord.to_world_pos(local);
         let (distance, _) = radial_distance_and_unit(planet, world);
         let surface_radius = surface_radii[index];
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "depth below surface fits in i64"
+        )]
         let depth = (surface_radius - distance).floor() as i64;
         if depth >= planet.cave_params.min_depth && depth <= planet.cave_params.max_depth {
             is_cave_air[index] = true;
@@ -693,68 +829,107 @@ fn decorate_caves(
 
     // Pass 1: Local radial basin flood-fill for underground lakes.
     if planet.sea_material != 0 && planet.cave_params.lake_chance > 0.0 {
-        for index in 0..CHUNK_VOLUME {
-            if !is_cave_air[index] {
-                continue;
-            }
-            let local = LocalPos::from_index(index);
-            let current = chunk.get(local);
-            if current.fluid_type == planet.sea_material && current.fluid_level > 0 {
-                continue;
-            }
-            let world = coord.to_world_pos(local);
-            let (d_seed, r_hat) = radial_distance_and_unit(planet, world);
-            let up = radial_cardinal_up(r_hat);
-            if !is_snapshot_solid(&is_original_solid, local, -up.0, -up.1, -up.2) {
-                continue;
-            }
-            let lake_roll = terrain_hash(planet.seed ^ SALT_CAVE_LAKE, world.x, world.y, world.z);
-            if lake_roll >= planet.cave_params.lake_chance {
-                continue;
-            }
-            if !is_local_radial_minimum(chunk, planet, coord, local, d_seed) {
-                continue;
-            }
-
-            // Try filling progressively shallower depths until an enclosed
-            // multi-voxel basin is found inside this chunk.
-            for depth in [2.5_f64, 1.75_f64, 1.0_f64] {
-                if let Some(basin) = collect_enclosed_basin(
-                    chunk,
-                    planet,
-                    surface_radii,
-                    coord,
-                    local,
-                    d_seed + depth,
-                ) {
-                    for cell in basin {
-                        let mut voxel = chunk.get(cell);
-                        voxel.material = VACUUM_MATERIAL_ID;
-                        voxel.fluid_type = planet.sea_material;
-                        voxel.fluid_level = u8::MAX;
-                        chunk.set(cell, voxel);
-                        is_cave_air[cell.to_index()] = false;
-                    }
-                    break;
-                }
-            }
-        }
+        populate_cave_lakes(
+            chunk,
+            planet,
+            surface_radii,
+            &is_original_solid,
+            &mut is_cave_air,
+            coord,
+        );
     }
 
     // Pass 2: Radial speleothems (stalactites & stalagmites), cave ore
     // clusters, and bioluminescent floor fungi using independent salts.
-    let planet_biomes = PlanetBiomes::new(planet, biomes);
+    populate_cave_speleothems(
+        chunk,
+        planet,
+        biomes,
+        surface_radii,
+        biome_sampler,
+        &is_original_solid,
+        &is_cave_air,
+        coord,
+    );
+}
+
+fn populate_cave_lakes(
+    chunk: &mut ChunkData,
+    planet: &PlanetDef,
+    surface_radii: &[f64],
+    is_original_solid: &[bool],
+    is_cave_air: &mut [bool],
+    coord: ChunkCoord,
+) {
     for index in 0..CHUNK_VOLUME {
         if !is_cave_air[index] {
+            continue;
+        }
+        let local = LocalPos::from_index(index);
+        let current = chunk.get(local);
+        if current.fluid_type == planet.sea_material && current.fluid_level > 0 {
+            continue;
+        }
+        let world = coord.to_world_pos(local);
+        let (d_seed, r_hat) = radial_distance_and_unit(planet, world);
+        let up = radial_cardinal_up(r_hat);
+        if !is_snapshot_solid(is_original_solid, local, -up.0, -up.1, -up.2) {
+            continue;
+        }
+        let lake_roll = terrain_hash(planet.seed ^ SALT_CAVE_LAKE, world.x, world.y, world.z);
+        if lake_roll >= planet.cave_params.lake_chance {
+            continue;
+        }
+        if !is_local_radial_minimum(chunk, planet, coord, local, d_seed) {
+            continue;
+        }
+
+        // Try filling progressively shallower depths until an enclosed
+        // multi-voxel basin is found inside this chunk.
+        for depth in [2.5_f64, 1.75_f64, 1.0_f64] {
+            if let Some(basin) =
+                collect_enclosed_basin(chunk, planet, surface_radii, coord, local, d_seed + depth)
+            {
+                for cell in basin {
+                    let mut voxel = chunk.get(cell);
+                    voxel.material = VACUUM_MATERIAL_ID;
+                    voxel.fluid_type = planet.sea_material;
+                    voxel.fluid_level = u8::MAX;
+                    chunk.set(cell, voxel);
+                    is_cave_air[cell.to_index()] = false;
+                }
+                break;
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal cave decoration pass reads shared terrain snapshots"
+)]
+fn populate_cave_speleothems(
+    chunk: &mut ChunkData,
+    planet: &PlanetDef,
+    biomes: &BiomeRegistry,
+    surface_radii: &[f64],
+    biome_sampler: &BiomeSampler,
+    is_original_solid: &[bool],
+    is_cave_air: &[bool],
+    coord: ChunkCoord,
+) {
+    let planet_biomes = PlanetBiomes::new(planet, biomes);
+    for (index, &cave_air) in is_cave_air.iter().enumerate().take(CHUNK_VOLUME) {
+        if !cave_air {
             continue;
         }
         let local = LocalPos::from_index(index);
         let world = coord.to_world_pos(local);
         let (distance, r_hat) = radial_distance_and_unit(planet, world);
         let up = radial_cardinal_up(r_hat);
-        let is_floor = is_snapshot_solid(&is_original_solid, local, -up.0, -up.1, -up.2);
-        let is_ceiling = is_snapshot_solid(&is_original_solid, local, up.0, up.1, up.2);
-        let wall_target = first_snapshot_solid_neighbor(&is_original_solid, local);
+        let is_floor = is_snapshot_solid(is_original_solid, local, -up.0, -up.1, -up.2);
+        let is_ceiling = is_snapshot_solid(is_original_solid, local, up.0, up.1, up.2);
+        let wall_target = first_snapshot_solid_neighbor(is_original_solid, local);
 
         if !is_floor && !is_ceiling && wall_target.is_none() {
             continue;
@@ -783,6 +958,11 @@ fn decorate_caves(
             world.y,
             world.z,
         );
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "len_roll is in [0, 1], so product is in 0..=3"
+        )]
         let speleothem_len = 2 + ((len_roll * 3.0).floor() as u8).min(2);
 
         let mut placed_stalagmite = false;
@@ -840,35 +1020,14 @@ fn decorate_caves(
 }
 
 fn is_snapshot_solid(solid_mask: &[bool], local: LocalPos, dx: i8, dy: i8, dz: i8) -> bool {
-    let x = i16::from(local.x) + i16::from(dx);
-    let y = i16::from(local.y) + i16::from(dy);
-    let z = i16::from(local.z) + i16::from(dz);
-    if !(0..CHUNK_SIZE as i16).contains(&x)
-        || !(0..CHUNK_SIZE as i16).contains(&y)
-        || !(0..CHUNK_SIZE as i16).contains(&z)
-    {
-        return false;
-    }
-    solid_mask[LocalPos::new(x as u8, y as u8, z as u8).to_index()]
+    neighbor_local(local, dx, dy, dz).is_some_and(|target| solid_mask[target.to_index()])
 }
 
 fn first_snapshot_solid_neighbor(solid_mask: &[bool], local: LocalPos) -> Option<LocalPos> {
-    for (dx, dy, dz) in CARDINAL_OFFSETS {
-        let x = i16::from(local.x) + i16::from(dx);
-        let y = i16::from(local.y) + i16::from(dy);
-        let z = i16::from(local.z) + i16::from(dz);
-        if !(0..CHUNK_SIZE as i16).contains(&x)
-            || !(0..CHUNK_SIZE as i16).contains(&y)
-            || !(0..CHUNK_SIZE as i16).contains(&z)
-        {
-            continue;
-        }
-        let target = LocalPos::new(x as u8, y as u8, z as u8);
-        if solid_mask[target.to_index()] {
-            return Some(target);
-        }
-    }
-    None
+    CARDINAL_OFFSETS
+        .into_iter()
+        .filter_map(|(dx, dy, dz)| neighbor_local(local, dx, dy, dz))
+        .find(|target| solid_mask[target.to_index()])
 }
 
 fn is_local_radial_minimum(
@@ -915,25 +1074,12 @@ fn collect_enclosed_basin(
             return None;
         }
         for (dx, dy, dz) in CARDINAL_OFFSETS {
-            let nx = i16::from(local.x) + i16::from(dx);
-            let ny = i16::from(local.y) + i16::from(dy);
-            let nz = i16::from(local.z) + i16::from(dz);
-            let neighbor_world = WorldPos {
-                x: i64::from(coord.x) * CHUNK_SIZE_I64 + i64::from(nx),
-                y: i64::from(coord.y) * CHUNK_SIZE_I64 + i64::from(ny),
-                z: i64::from(coord.z) * CHUNK_SIZE_I64 + i64::from(nz),
-            };
+            let n_local = neighbor_local(local, dx, dy, dz)?;
+            let neighbor_world = coord.to_world_pos(n_local);
             let (nd, _) = radial_distance_and_unit(planet, neighbor_world);
             if nd > water_radius {
                 continue;
             }
-            if !(0..CHUNK_SIZE as i16).contains(&nx)
-                || !(0..CHUNK_SIZE as i16).contains(&ny)
-                || !(0..CHUNK_SIZE as i16).contains(&nz)
-            {
-                return None;
-            }
-            let n_local = LocalPos::new(nx as u8, ny as u8, nz as u8);
             let n_voxel = chunk.get(n_local);
             if n_voxel.material != 0 {
                 continue;
@@ -968,16 +1114,26 @@ fn stamp_radial_speleothem(
     let mut last_target: Option<LocalPos> = None;
 
     for step in 0..i32::from(length) {
-        let tx = (f64::from(origin.x) + dir[0] * f64::from(step)).round() as i32;
-        let ty = (f64::from(origin.y) + dir[1] * f64::from(step)).round() as i32;
-        let tz = (f64::from(origin.z) + dir[2] * f64::from(step)).round() as i32;
-        if !(0..CHUNK_SIZE as i32).contains(&tx)
-            || !(0..CHUNK_SIZE as i32).contains(&ty)
-            || !(0..CHUNK_SIZE as i32).contains(&tz)
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "speleothem local coordinates are checked against 0..CHUNK_SIZE"
+        )]
+        let (tx, ty, tz) = (
+            dir[0].mul_add(f64::from(step), f64::from(origin.x)).round() as i32,
+            dir[1].mul_add(f64::from(step), f64::from(origin.y)).round() as i32,
+            dir[2].mul_add(f64::from(step), f64::from(origin.z)).round() as i32,
+        );
+        let (Ok(ux), Ok(uy), Ok(uz)) = (u8::try_from(tx), u8::try_from(ty), u8::try_from(tz))
+        else {
+            break;
+        };
+        if usize::from(ux) >= CHUNK_SIZE
+            || usize::from(uy) >= CHUNK_SIZE
+            || usize::from(uz) >= CHUNK_SIZE
         {
             break;
         }
-        let target = LocalPos::new(tx as u8, ty as u8, tz as u8);
+        let target = LocalPos::new(ux, uy, uz);
         if last_target == Some(target) {
             continue;
         }
@@ -998,8 +1154,10 @@ fn stamp_radial_speleothem(
 }
 
 /// Enumerate all surviving spherical Poisson-disk tree anchors within the
-/// `±1` chunk (`MAX_TREE_EXTENT_M`) halo around `coord`, guaranteeing
-/// `min_spacing` across chunk boundaries and all six planetary hemispheres.
+/// `±1` chunk (`MAX_TREE_EXTENT_M`) halo around `coord`.
+///
+/// Guarantees `min_spacing` across chunk boundaries and all six planetary
+/// hemispheres.
 #[must_use]
 pub fn sample_tree_anchors_for_chunk<'a>(
     planet: &PlanetDef,
@@ -1043,15 +1201,20 @@ fn chunk_radial_bounds(planet: &PlanetDef, coord: ChunkCoord) -> (f64, f64) {
     let max_y = min_y + CHUNK_SIZE_I64 - 1;
     let max_z = min_z + CHUNK_SIZE_I64 - 1;
 
-    let cx = 0_i64.clamp(min_x, max_x) as f64;
-    let cy = 0_i64.clamp(min_y, max_y) as f64;
-    let cz = 0_i64.clamp(min_z, max_z) as f64;
-    let min_d = (cx * cx + cy * cy + cz * cz).sqrt();
-
-    let fx = min_x.abs().max(max_x.abs()) as f64;
-    let fy = min_y.abs().max(max_y.abs()) as f64;
-    let fz = min_z.abs().max(max_z.abs()) as f64;
-    let max_d = (fx * fx + fy * fy + fz * fz).sqrt();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "chunk bounds relative to planet center fit within f64 52-bit mantissa"
+    )]
+    let (cx, cy, cz, fx, fy, fz) = (
+        0_i64.clamp(min_x, max_x) as f64,
+        0_i64.clamp(min_y, max_y) as f64,
+        0_i64.clamp(min_z, max_z) as f64,
+        min_x.abs().max(max_x.abs()) as f64,
+        min_y.abs().max(max_y.abs()) as f64,
+        min_z.abs().max(max_z.abs()) as f64,
+    );
+    let min_d = cx.mul_add(cx, cy.mul_add(cy, cz * cz)).sqrt();
+    let max_d = fx.mul_add(fx, fy.mul_add(fy, fz * fz)).sqrt();
     (min_d, max_d)
 }
 
@@ -1068,18 +1231,59 @@ fn sample_tree_anchors_internal<'a>(
         return Vec::new();
     }
 
-    let surface_min = planet.radius as f64 - f64::from(planet.noise_params.amplitude) - 4.0;
-    let surface_max = planet.radius as f64 + f64::from(planet.noise_params.amplitude) + 4.0;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "planetary radius fits within f64 52-bit mantissa"
+    )]
+    let radius_f64 = planet.radius as f64;
+    let surface_min = radius_f64 - f64::from(planet.noise_params.amplitude) - 4.0;
+    let surface_max = radius_f64 + f64::from(planet.noise_params.amplitude) + 4.0;
     let halo_f = f64::from(MAX_TREE_EXTENT_M) + 2.0;
     let (chunk_min_d, chunk_max_d) = chunk_radial_bounds(planet, coord);
     if chunk_max_d < surface_min - halo_f || chunk_min_d > surface_max + halo_f {
         return Vec::new();
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "MAX_TREE_EXTENT_M is 28 m, well within i64"
+    )]
     let halo_m = MAX_TREE_EXTENT_M.ceil() as i64;
     let conflict_m = i64::from(vegetation.max_min_spacing().max(4));
     let total_pad = halo_m + conflict_m;
 
+    let candidates = collect_tree_candidates(
+        planet,
+        planet_biomes,
+        vegetation,
+        terrain_noise,
+        cave_noise,
+        biome_sampler,
+        coord,
+        total_pad,
+        surface_min,
+        surface_max,
+    );
+
+    filter_surviving_tree_anchors(&candidates, conflict_m, coord)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal candidate collection carries precomputed surface bounds and noise samplers"
+)]
+fn collect_tree_candidates<'a>(
+    planet: &PlanetDef,
+    planet_biomes: &PlanetBiomes<'_>,
+    vegetation: &'a VegetationRegistry,
+    terrain_noise: &TerrainNoise,
+    cave_noise: &FastNoiseLite,
+    biome_sampler: &BiomeSampler,
+    coord: ChunkCoord,
+    total_pad: i64,
+    surface_min: f64,
+    surface_max: f64,
+) -> FxHashMap<(i64, i64, i64), CandidateTreeAnchor<'a>> {
     let rel_min_x = i64::from(coord.x) * CHUNK_SIZE_I64 - planet.center.x - total_pad;
     let rel_max_x =
         i64::from(coord.x) * CHUNK_SIZE_I64 + CHUNK_SIZE_I64 - 1 - planet.center.x + total_pad;
@@ -1091,122 +1295,174 @@ fn sample_tree_anchors_internal<'a>(
         i64::from(coord.z) * CHUNK_SIZE_I64 + CHUNK_SIZE_I64 - 1 - planet.center.z + total_pad;
 
     let cell_size = TREE_POISSON_CELL_M;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "TREE_POISSON_CELL_M is 4, exact in f64"
+    )]
     let cell_size_f = cell_size as f64;
     let half_diag = cell_size_f * 0.866_025_403_8;
 
-    let min_cx = rel_min_x.div_euclid(cell_size);
-    let max_cx = rel_max_x.div_euclid(cell_size);
-    let min_cy = rel_min_y.div_euclid(cell_size);
-    let max_cy = rel_max_y.div_euclid(cell_size);
-    let min_cz = rel_min_z.div_euclid(cell_size);
-    let max_cz = rel_max_z.div_euclid(cell_size);
+    let cell_ranges = [
+        (rel_min_x, rel_max_x),
+        (rel_min_y, rel_max_y),
+        (rel_min_z, rel_max_z),
+    ]
+    .map(|(lo, hi)| lo.div_euclid(cell_size)..=hi.div_euclid(cell_size));
 
     let mut candidates: FxHashMap<(i64, i64, i64), CandidateTreeAnchor<'a>> = FxHashMap::default();
 
-    for cz in min_cz..=max_cz {
-        let center_z = (cz as f64 + 0.5) * cell_size_f;
-        for cy in min_cy..=max_cy {
-            let center_y = (cy as f64 + 0.5) * cell_size_f;
-            for cx in min_cx..=max_cx {
-                let center_x = (cx as f64 + 0.5) * cell_size_f;
-                let center_d =
-                    (center_x * center_x + center_y * center_y + center_z * center_z).sqrt();
-                if center_d < surface_min - half_diag - 2.0
-                    || center_d > surface_max + half_diag + 2.0
-                {
-                    continue;
-                }
-
-                // Deterministic jittered point inside 3D cell `(cx, cy, cz)`.
-                let jx = f64::from(terrain_hash(planet.seed ^ SALT_TREE_JX, cx, cy, cz));
-                let jy = f64::from(terrain_hash(planet.seed ^ SALT_TREE_JY, cx, cy, cz));
-                let jz = f64::from(terrain_hash(planet.seed ^ SALT_TREE_JZ, cx, cy, cz));
-                let px = (cx as f64 + jx) * cell_size_f;
-                let py = (cy as f64 + jy) * cell_size_f;
-                let pz = (cz as f64 + jz) * cell_size_f;
-                let pd = (px * px + py * py + pz * pz).sqrt();
-                if pd < 1.0 {
-                    continue;
-                }
-                let raw_r_hat = [px / pd, py / pd, pz / pd];
-                let raw_surf_r = surface_radius_from_unit(planet, terrain_noise, raw_r_hat);
-                if (center_d - raw_surf_r).abs() > half_diag + 3.0 {
-                    continue;
-                }
-                if planet
-                    .sea_level
-                    .is_some_and(|sea_r| raw_surf_r <= sea_r as f64 + 0.5)
-                {
-                    continue;
-                }
-
-                // Snap to exact outermost exterior solid surface voxel along `raw_r_hat`.
-                let Some((world_pos, d_solid, r_hat, surface_radius)) = snap_exterior_surface_voxel(
+    for cz in cell_ranges[2].clone() {
+        for cy in cell_ranges[1].clone() {
+            for cx in cell_ranges[0].clone() {
+                if let Some(candidate) = evaluate_tree_cell_candidate(
                     planet,
+                    planet_biomes,
+                    vegetation,
                     terrain_noise,
                     cave_noise,
-                    raw_r_hat,
-                    raw_surf_r,
-                ) else {
-                    continue;
-                };
-
-                // Enforce unique cell ownership so each surface voxel belongs to at most one cell.
-                let owner_cell = (
-                    (world_pos.x - planet.center.x).div_euclid(cell_size),
-                    (world_pos.y - planet.center.y).div_euclid(cell_size),
-                    (world_pos.z - planet.center.z).div_euclid(cell_size),
-                );
-                if owner_cell != (cx, cy, cz) {
-                    continue;
+                    biome_sampler,
+                    (cx, cy, cz),
+                    cell_size,
+                    cell_size_f,
+                    half_diag,
+                    surface_min,
+                    surface_max,
+                ) {
+                    candidates.insert(candidate.cell, candidate);
                 }
-
-                let sample =
-                    biome_sampler.sample_3d(planet, planet_biomes, r_hat, d_solid, surface_radius);
-                if sample.biome.vegetation_density <= 0.0 {
-                    continue;
-                }
-
-                let r = planet.radius as f64;
-                let noise_01 = ((biome_sampler.vegetation_noise.get_noise_3d(
-                    (r_hat[0] * r) as f32,
-                    (r_hat[1] * r) as f32,
-                    (r_hat[2] * r) as f32,
-                ) + 1.0)
-                    * 0.5)
-                    .clamp(0.0, 1.0);
-                let cell_roll = terrain_hash(planet.seed ^ SALT_TREE_DENSITY, cx, cy, cz);
-                let density_roll = cell_roll * 0.7 + noise_01 * 0.3;
-                if density_roll > sample.biome.vegetation_density {
-                    continue;
-                }
-
-                let species = select_species_3d(sample.biome, vegetation, planet.seed, world_pos);
-                let priority = terrain_hash_u64(planet.seed ^ SALT_TREE_PRIO, cx, cy, cz);
-
-                candidates.insert(
-                    owner_cell,
-                    CandidateTreeAnchor {
-                        cell: owner_cell,
-                        world_pos,
-                        r_hat,
-                        surface_radius,
-                        species,
-                        priority,
-                    },
-                );
             }
         }
     }
+    candidates
+}
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal cell evaluation uses precomputed terrain bounds and samplers"
+)]
+fn evaluate_tree_cell_candidate<'a>(
+    planet: &PlanetDef,
+    planet_biomes: &PlanetBiomes<'_>,
+    vegetation: &'a VegetationRegistry,
+    terrain_noise: &TerrainNoise,
+    cave_noise: &FastNoiseLite,
+    biome_sampler: &BiomeSampler,
+    (cx, cy, cz): (i64, i64, i64),
+    cell_size: i64,
+    cell_size_f: f64,
+    half_diag: f64,
+    surface_min: f64,
+    surface_max: f64,
+) -> Option<CandidateTreeAnchor<'a>> {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Poisson cell coordinates fit within f64 52-bit mantissa"
+    )]
+    let cell_f64 = [cx as f64, cy as f64, cz as f64];
+    let center_x = (cell_f64[0] + 0.5) * cell_size_f;
+    let center_y = (cell_f64[1] + 0.5) * cell_size_f;
+    let center_z = (cell_f64[2] + 0.5) * cell_size_f;
+    let center_d = center_x
+        .mul_add(center_x, center_y.mul_add(center_y, center_z * center_z))
+        .sqrt();
+    if center_d < surface_min - half_diag - 2.0 || center_d > surface_max + half_diag + 2.0 {
+        return None;
+    }
+
+    // Deterministic jittered point inside 3D cell `(cx, cy, cz)`.
+    let jx = f64::from(terrain_hash(planet.seed ^ SALT_TREE_JX, cx, cy, cz));
+    let jy = f64::from(terrain_hash(planet.seed ^ SALT_TREE_JY, cx, cy, cz));
+    let jz = f64::from(terrain_hash(planet.seed ^ SALT_TREE_JZ, cx, cy, cz));
+    let px = (cell_f64[0] + jx) * cell_size_f;
+    let py = (cell_f64[1] + jy) * cell_size_f;
+    let pz = (cell_f64[2] + jz) * cell_size_f;
+    let pd = px.mul_add(px, py.mul_add(py, pz * pz)).sqrt();
+    if pd < 1.0 {
+        return None;
+    }
+    let raw_r_hat = [px / pd, py / pd, pz / pd];
+    let raw_surf_r = surface_radius_from_unit(planet, terrain_noise, raw_r_hat);
+    if (center_d - raw_surf_r).abs() > half_diag + 3.0 {
+        return None;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "sea level radius fits within f64 52-bit mantissa"
+    )]
+    let under_sea = planet
+        .sea_level
+        .is_some_and(|sea_r| raw_surf_r <= sea_r as f64 + 0.5);
+    if under_sea {
+        return None;
+    }
+
+    // Snap to exact outermost exterior solid surface voxel along `raw_r_hat`.
+    let (world_pos, d_solid, r_hat, surface_radius) =
+        snap_exterior_surface_voxel(planet, terrain_noise, cave_noise, raw_r_hat, raw_surf_r)?;
+
+    // Enforce unique cell ownership so each surface voxel belongs to at most one cell.
+    let owner_cell = (
+        (world_pos.x - planet.center.x).div_euclid(cell_size),
+        (world_pos.y - planet.center.y).div_euclid(cell_size),
+        (world_pos.z - planet.center.z).div_euclid(cell_size),
+    );
+    if owner_cell != (cx, cy, cz) {
+        return None;
+    }
+
+    let sample = biome_sampler.sample_3d(planet, planet_biomes, r_hat, d_solid, surface_radius);
+    if sample.biome.vegetation_density <= 0.0 {
+        return None;
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "planetary radius fits in f64 and fastnoise-lite expects f32 samples"
+    )]
+    let (vx, vy, vz) = {
+        let r = planet.radius as f64;
+        (
+            (r_hat[0] * r) as f32,
+            (r_hat[1] * r) as f32,
+            (r_hat[2] * r) as f32,
+        )
+    };
+    let noise_01 =
+        f32::midpoint(biome_sampler.vegetation.get_noise_3d(vx, vy, vz), 1.0).clamp(0.0, 1.0);
+    let cell_roll = terrain_hash(planet.seed ^ SALT_TREE_DENSITY, cx, cy, cz);
+    let density_roll = cell_roll.mul_add(0.7, noise_01 * 0.3);
+    if density_roll > sample.biome.vegetation_density {
+        return None;
+    }
+
+    let species = select_species_3d(sample.biome, vegetation, planet.seed, world_pos);
+    let priority = terrain_hash_u64(planet.seed ^ SALT_TREE_PRIO, cx, cy, cz);
+
+    Some(CandidateTreeAnchor {
+        cell: owner_cell,
+        world_pos,
+        r_hat,
+        surface_radius,
+        species,
+        priority,
+    })
+}
+
+fn filter_surviving_tree_anchors<'a>(
+    candidates: &FxHashMap<(i64, i64, i64), CandidateTreeAnchor<'a>>,
+    conflict_m: i64,
+    coord: ChunkCoord,
+) -> Vec<TreeAnchor<'a>> {
     // Priority-dominance Poisson-disk conflict elimination: a candidate survives
     // iff no higher-priority candidate within `max(A.min_spacing, B.min_spacing)`
     // conflicts with it. Because conflict neighborhoods are symmetric and strictly
     // bounded by `conflict_m`, every chunk agrees identically on survival across
     // all chunk boundaries and hemispheres.
+    let cell_size = TREE_POISSON_CELL_M;
     let search_cells = (conflict_m + cell_size - 1) / cell_size;
     let mut survivors = Vec::new();
-    for (&cell, candidate) in &candidates {
+    for (&cell, candidate) in candidates {
         if !tree_may_intersect_chunk(candidate.world_pos, MAX_TREE_EXTENT_M, coord) {
             continue;
         }
@@ -1261,6 +1517,10 @@ fn snap_exterior_surface_voxel(
     raw_r_hat: [f64; 3],
     raw_surf_r: f64,
 ) -> Option<(WorldPos, f64, [f64; 3], f64)> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "planet-relative surface position fits in i64"
+    )]
     let mut pos = WorldPos {
         x: planet.center.x + (raw_r_hat[0] * raw_surf_r).round() as i64,
         y: planet.center.y + (raw_r_hat[1] * raw_surf_r).round() as i64,
@@ -1301,6 +1561,7 @@ fn snap_exterior_surface_voxel(
         return None;
     }
 
+    #[expect(clippy::cast_possible_truncation, reason = "surface depth fits in i64")]
     let depth = (surf_r - d).floor() as i64;
     if should_carve_cave(planet, cave_noise, pos, depth) {
         return None;
@@ -1317,17 +1578,24 @@ fn snap_exterior_surface_voxel(
     if d_above <= surf_above {
         return None;
     }
-    if planet
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "sea level radius fits within f64 52-bit mantissa"
+    )]
+    let under_sea = planet
         .sea_level
-        .is_some_and(|sea_r| d_above <= sea_r as f64 + 0.5)
-    {
+        .is_some_and(|sea_r| d_above <= sea_r as f64 + 0.5);
+    if under_sea {
         return None;
     }
 
     Some((pos, d, r_hat, surf_r))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal vegetation pass consumes precomputed terrain snapshots"
+)]
 fn stamp_surface_vegetation(
     chunk: &mut ChunkData,
     planet: &PlanetDef,
@@ -1348,35 +1616,11 @@ fn stamp_surface_vegetation(
 
     // 1. Collect exterior surface voxels in `coord` for ground cover before
     //    stamping trees so newly stamped trunks/leaves are never mistaken for ground.
-    let mut ground_cover_spots = Vec::new();
-    if has_surface_or_interior {
-        for (index, &surface_radius) in surface_radii.iter().enumerate() {
-            let local = LocalPos::from_index(index);
-            if chunk.get(local).material == 0 {
-                continue;
-            }
-            let world = coord.to_world_pos(local);
-            let (distance, r_hat) = radial_distance_and_unit(planet, world);
-            if (distance - surface_radius).abs() > 1.5 {
-                continue;
-            }
-            let up = radial_cardinal_up(r_hat);
-            let Some(above_local) = neighbor_local(local, up.0, up.1, up.2) else {
-                continue;
-            };
-            let above = chunk.get(above_local);
-            if above.material != 0 {
-                continue;
-            }
-            if planet.sea_material != 0
-                && above.fluid_type == planet.sea_material
-                && above.fluid_level > 0
-            {
-                continue;
-            }
-            ground_cover_spots.push((world, distance, r_hat, surface_radius, above_local));
-        }
-    }
+    let ground_cover_spots = if has_surface_or_interior {
+        collect_ground_cover_spots(chunk, planet, surface_radii, coord)
+    } else {
+        Vec::new()
+    };
 
     // 2. Enumerate deterministic spherical Poisson-disk tree anchors across
     //    `coord` and its 26 neighbouring chunks (`±1` / `MAX_TREE_EXTENT_M` halo),
@@ -1450,6 +1694,42 @@ fn stamp_surface_vegetation(
     }
 }
 
+fn collect_ground_cover_spots(
+    chunk: &ChunkData,
+    planet: &PlanetDef,
+    surface_radii: &[f64],
+    coord: ChunkCoord,
+) -> Vec<(WorldPos, f64, [f64; 3], f64, LocalPos)> {
+    let mut ground_cover_spots = Vec::new();
+    for (index, &surface_radius) in surface_radii.iter().enumerate() {
+        let local = LocalPos::from_index(index);
+        if chunk.get(local).material == 0 {
+            continue;
+        }
+        let world = coord.to_world_pos(local);
+        let (distance, r_hat) = radial_distance_and_unit(planet, world);
+        if (distance - surface_radius).abs() > 1.5 {
+            continue;
+        }
+        let up = radial_cardinal_up(r_hat);
+        let Some(above_local) = neighbor_local(local, up.0, up.1, up.2) else {
+            continue;
+        };
+        let above = chunk.get(above_local);
+        if above.material != 0 {
+            continue;
+        }
+        if planet.sea_material != 0
+            && above.fluid_type == planet.sea_material
+            && above.fluid_level > 0
+        {
+            continue;
+        }
+        ground_cover_spots.push((world, distance, r_hat, surface_radius, above_local));
+    }
+    ground_cover_spots
+}
+
 fn set_trunk_if_exterior_air_or_leaves(
     chunk: &mut ChunkData,
     planet: &PlanetDef,
@@ -1498,6 +1778,12 @@ fn select_species_3d<'a>(
         "biome {} must define tree species",
         biome.name
     );
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "biome species count is small and index is clamped"
+    )]
     let index = ((terrain_hash(seed ^ 0x5150_C135, world.x, world.y, world.z)
         * biome.tree_species.len() as f32)
         .floor() as usize)
@@ -1556,6 +1842,10 @@ fn stamp_bsp_ruin(chunk: &mut ChunkData, planet: &PlanetDef, plan: &crate::poi::
     let max_y = min_y + CHUNK_SIZE_I64 - 1;
     let max_z = min_z + CHUNK_SIZE_I64 - 1;
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "BSP ruin bounding radius is small and fits in i64"
+    )]
     let bound = plan.bounding_radius_m().ceil() as i64;
     let bx0 = (plan.origin.x - bound).max(min_x);
     let bx1 = (plan.origin.x + bound).min(max_x);
@@ -1570,18 +1860,35 @@ fn stamp_bsp_ruin(chunk: &mut ChunkData, planet: &PlanetDef, plan: &crate::poi::
     let (u, up, v) = radial_tangent_frame(plan.r_hat);
 
     for wz in bz0..=bz1 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "ruin-local offset fits within f64 52-bit mantissa"
+        )]
         let dz = (wz - plan.origin.z) as f64;
         for wy in by0..=by1 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "ruin-local offset fits within f64 52-bit mantissa"
+            )]
             let dy = (wy - plan.origin.y) as f64;
             for wx in bx0..=bx1 {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "ruin-local offset fits within f64 52-bit mantissa"
+                )]
                 let dx = (wx - plan.origin.x) as f64;
-                let lx = (dx * u[0] + dy * u[1] + dz * u[2]).round() as i32;
-                let ly = (dx * up[0] + dy * up[1] + dz * up[2]).round() as i32;
-                let lz = (dx * v[0] + dy * v[1] + dz * v[2]).round() as i32;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "ruin-local rotated coordinate fits in i32"
+                )]
+                let (lx, ly, lz) = (
+                    dx.mul_add(u[0], dy.mul_add(u[1], dz * u[2])).round() as i32,
+                    dx.mul_add(up[0], dy.mul_add(up[1], dz * up[2])).round() as i32,
+                    dx.mul_add(v[0], dy.mul_add(v[1], dz * v[2])).round() as i32,
+                );
 
                 let kind = plan.classify_local_voxel(planet.seed, lx, ly, lz);
-                let local =
-                    LocalPos::new((wx - min_x) as u8, (wy - min_y) as u8, (wz - min_z) as u8);
+                let local = local_pos_from_world(wx, wy, wz, min_x, min_y, min_z);
                 match kind {
                     RuinVoxelKind::Outside => {}
                     RuinVoxelKind::Foundation(mat) => {
@@ -1666,11 +1973,18 @@ fn stamp_cave_shrine_radial(
             .max((a.z - b.z).abs())
             .max(1);
         for s in 0..=steps {
-            let t = s as f64 / steps as f64;
-            let p = WorldPos {
-                x: a.x + ((b.x - a.x) as f64 * t).round() as i64,
-                y: a.y + ((b.y - a.y) as f64 * t).round() as i64,
-                z: a.z + ((b.z - a.z) as f64 * t).round() as i64,
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                reason = "corridor interpolation fits within f64 52-bit mantissa and world bounds fit in i64"
+            )]
+            let p = {
+                let t = s as f64 / steps as f64;
+                WorldPos {
+                    x: a.x + ((b.x - a.x) as f64 * t).round() as i64,
+                    y: a.y + ((b.y - a.y) as f64 * t).round() as i64,
+                    z: a.z + ((b.z - a.z) as f64 * t).round() as i64,
+                }
             };
             carve_sphere(chunk, planet, p, corridor_r);
         }
@@ -1689,6 +2003,16 @@ fn stamp_cave_shrine_radial(
     }
 }
 
+#[inline]
+fn local_pos_from_world(wx: i64, wy: i64, wz: i64, min_x: i64, min_y: i64, min_z: i64) -> LocalPos {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "coordinates are clamped within 0..CHUNK_SIZE"
+    )]
+    LocalPos::new((wx - min_x) as u8, (wy - min_y) as u8, (wz - min_z) as u8)
+}
+
 fn stamp_volumetric_anomaly(
     chunk: &mut ChunkData,
     planet: &PlanetDef,
@@ -1702,80 +2026,119 @@ fn stamp_volumetric_anomaly(
     let max_y = min_y + CHUNK_SIZE_I64 - 1;
     let max_z = min_z + CHUNK_SIZE_I64 - 1;
 
-    let r_i64 = zone.radius_m.ceil() as i64;
-    let bx0 = (zone.origin.x - r_i64).max(min_x);
-    let bx1 = (zone.origin.x + r_i64).min(max_x);
-    let by0 = (zone.origin.y - r_i64).max(min_y);
-    let by1 = (zone.origin.y + r_i64).min(max_y);
-    let bz0 = (zone.origin.z - r_i64).max(min_z);
-    let bz1 = (zone.origin.z + r_i64).min(max_z);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "anomaly radius is bounded within [8, 28] m"
+    )]
+    let radius_ceil = zone.radius_m.ceil() as i64;
+    let bx0 = (zone.origin.x - radius_ceil).max(min_x);
+    let bx1 = (zone.origin.x + radius_ceil).min(max_x);
+    let by0 = (zone.origin.y - radius_ceil).max(min_y);
+    let by1 = (zone.origin.y + radius_ceil).min(max_y);
+    let bz0 = (zone.origin.z - radius_ceil).max(min_z);
+    let bz1 = (zone.origin.z + radius_ceil).min(max_z);
     if bx0 > bx1 || by0 > by1 || bz0 > bz1 {
         return;
     }
 
-    let r_f64 = f64::from(zone.radius_m);
-    let r_sq = r_f64 * r_f64;
+    let radius_f64 = f64::from(zone.radius_m);
+    let r_sq = radius_f64 * radius_f64;
 
     for wz in bz0..=bz1 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "anomaly-local coordinate offset fits in f64 52-bit mantissa"
+        )]
         let dz = (wz - zone.origin.z) as f64;
         for wy in by0..=by1 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "anomaly-local coordinate offset fits in f64 52-bit mantissa"
+            )]
             let dy = (wy - zone.origin.y) as f64;
             for wx in bx0..=bx1 {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "anomaly-local coordinate offset fits in f64 52-bit mantissa"
+                )]
                 let dx = (wx - zone.origin.x) as f64;
-                let d_sq = dx * dx + dy * dy + dz * dz;
+                let d_sq = dx.mul_add(dx, dy.mul_add(dy, dz * dz));
                 if d_sq > r_sq {
                     continue;
                 }
                 let dist = d_sq.sqrt();
-                let norm = (dist / r_f64.max(1e-3)).clamp(0.0, 1.0) as f32;
-                let falloff = (1.0 - norm * norm).max(0.05);
-                let radial_h = dx * zone.r_hat[0] + dy * zone.r_hat[1] + dz * zone.r_hat[2];
-                let local =
-                    LocalPos::new((wx - min_x) as u8, (wy - min_y) as u8, (wz - min_z) as u8);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "norm is clamped to [0.0, 1.0]"
+                )]
+                let norm = (dist / radius_f64.max(1e-3)).clamp(0.0, 1.0) as f32;
+                let falloff = norm.mul_add(-norm, 1.0).max(0.05);
+                let radial_h =
+                    dx.mul_add(zone.r_hat[0], dy.mul_add(zone.r_hat[1], dz * zone.r_hat[2]));
+                let local = local_pos_from_world(wx, wy, wz, min_x, min_y, min_z);
                 let mut voxel = chunk.get(local);
                 let hash = terrain_hash(planet.seed ^ 0xA40A_1101, wx, wy, wz);
-
-                match zone.effect {
-                    AnomalyEffect::TemperatureExtreme { temperature } => {
-                        let ambient = voxel.temperature_kelvin();
-                        let target_temp = if norm <= 0.65 {
-                            temperature
-                        } else {
-                            ambient + (temperature - ambient) * falloff
-                        };
-                        voxel.set_temperature_kelvin(target_temp);
-                        if radial_h.abs() <= 2.5 && dist <= r_f64 * 0.55 && hash < 0.14 {
-                            voxel.material = zone.material;
-                            voxel.fluid_type = VACUUM_MATERIAL_ID;
-                            voxel.fluid_level = 0;
-                        }
-                    }
-                    AnomalyEffect::Radiation { intensity } => {
-                        let ambient = voxel.temperature_kelvin();
-                        let elevated = (ambient + 65.0 * intensity * falloff)
-                            .clamp(DEEP_SPACE_TEMP_K, MAX_ENCODABLE_TEMPERATURE_KELVIN);
-                        voxel.set_temperature_kelvin(elevated);
-                        if radial_h.abs() <= 2.5 && dist <= r_f64 * 0.6 && hash < 0.16 {
-                            voxel.material = zone.material;
-                            voxel.fluid_type = VACUUM_MATERIAL_ID;
-                            voxel.fluid_level = 0;
-                        }
-                    }
-                    AnomalyEffect::AntiGravity { .. } => {
-                        // Levitating mineral crystal shards suspended in open air along +r_hat.
-                        if voxel.material == 0
-                            && radial_h >= 2.5
-                            && radial_h <= r_f64 * 0.75
-                            && dist <= r_f64 * 0.75
-                            && hash < 0.04
-                        {
-                            voxel.material = zone.material;
-                            voxel.fluid_type = VACUUM_MATERIAL_ID;
-                            voxel.fluid_level = 0;
-                        }
-                    }
-                }
+                apply_anomaly_to_voxel(
+                    &mut voxel, zone, radius_f64, dist, norm, falloff, radial_h, hash,
+                );
                 chunk.set(local, voxel);
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal per-voxel anomaly modifier carries precomputed radial falloff"
+)]
+fn apply_anomaly_to_voxel(
+    voxel: &mut Voxel,
+    zone: &crate::poi::AnomalyRegion,
+    radius_f64: f64,
+    dist: f64,
+    norm: f32,
+    falloff: f32,
+    radial_h: f64,
+    hash: f32,
+) {
+    match zone.effect {
+        AnomalyEffect::TemperatureExtreme { temperature } => {
+            let ambient = voxel.temperature_kelvin();
+            let target_temp = if norm <= 0.65 {
+                temperature
+            } else {
+                (temperature - ambient).mul_add(falloff, ambient)
+            };
+            voxel.set_temperature_kelvin(target_temp);
+            if radial_h.abs() <= 2.5 && dist <= radius_f64 * 0.55 && hash < 0.14 {
+                voxel.material = zone.material;
+                voxel.fluid_type = VACUUM_MATERIAL_ID;
+                voxel.fluid_level = 0;
+            }
+        }
+        AnomalyEffect::Radiation { intensity } => {
+            let ambient = voxel.temperature_kelvin();
+            let elevated = (65.0 * intensity)
+                .mul_add(falloff, ambient)
+                .clamp(DEEP_SPACE_TEMP_K, MAX_ENCODABLE_TEMPERATURE_KELVIN);
+            voxel.set_temperature_kelvin(elevated);
+            if radial_h.abs() <= 2.5 && dist <= radius_f64 * 0.6 && hash < 0.16 {
+                voxel.material = zone.material;
+                voxel.fluid_type = VACUUM_MATERIAL_ID;
+                voxel.fluid_level = 0;
+            }
+        }
+        AnomalyEffect::AntiGravity { .. } => {
+            // Levitating mineral crystal shards suspended in open air along +r_hat.
+            if voxel.material == 0
+                && radial_h >= 2.5
+                && radial_h <= radius_f64 * 0.75
+                && dist <= radius_f64 * 0.75
+                && hash < 0.04
+            {
+                voxel.material = zone.material;
+                voxel.fluid_type = VACUUM_MATERIAL_ID;
+                voxel.fluid_level = 0;
             }
         }
     }
@@ -1833,16 +2196,19 @@ fn set_material_if_open_air(
 }
 
 fn neighbor_local(local: LocalPos, dx: i8, dy: i8, dz: i8) -> Option<LocalPos> {
-    let x = i16::from(local.x) + i16::from(dx);
-    let y = i16::from(local.y) + i16::from(dy);
-    let z = i16::from(local.z) + i16::from(dz);
-    if !(0..CHUNK_SIZE as i16).contains(&x)
-        || !(0..CHUNK_SIZE as i16).contains(&y)
-        || !(0..CHUNK_SIZE as i16).contains(&z)
-    {
-        return None;
-    }
-    Some(LocalPos::new(x as u8, y as u8, z as u8))
+    let x = local
+        .x
+        .checked_add_signed(dx)
+        .filter(|&v| usize::from(v) < CHUNK_SIZE)?;
+    let y = local
+        .y
+        .checked_add_signed(dy)
+        .filter(|&v| usize::from(v) < CHUNK_SIZE)?;
+    let z = local
+        .z
+        .checked_add_signed(dz)
+        .filter(|&v| usize::from(v) < CHUNK_SIZE)?;
+    Some(LocalPos::new(x, y, z))
 }
 
 fn select_ore_material(biome: &BiomeDef, seed: u64, world: WorldPos) -> u16 {
@@ -1865,11 +2231,11 @@ fn select_ore_material(biome: &BiomeDef, seed: u64, world: WorldPos) -> u16 {
         .material
 }
 
-fn terrain_hash_u64(seed: u64, x: i64, y: i64, z: i64) -> u64 {
+const fn terrain_hash_u64(seed: u64, x: i64, y: i64, z: i64) -> u64 {
     let mut hash = seed
-        ^ (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ (z as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ^ x.cast_unsigned().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ y.cast_unsigned().wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ z.cast_unsigned().wrapping_mul(0x94D0_49BB_1331_11EB);
     hash ^= hash >> 30;
     hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     hash ^= hash >> 27;
@@ -1878,7 +2244,13 @@ fn terrain_hash_u64(seed: u64, x: i64, y: i64, z: i64) -> u64 {
 }
 
 fn terrain_hash(seed: u64, x: i64, y: i64, z: i64) -> f32 {
-    (terrain_hash_u64(seed, x, y, z) as f64 / u64::MAX as f64) as f32
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "terrain hash normalizes full u64 to [0, 1] f32"
+    )]
+    let normalized = (terrain_hash_u64(seed, x, y, z) as f64 / u64::MAX as f64) as f32;
+    normalized
 }
 
 /// Resolve a planet's spawn altitude against the terrain it actually
@@ -1902,10 +2274,19 @@ pub fn resolve_spawn_point(planet: &PlanetDef, column: SpawnColumn) -> Option<Wo
         distance <= surface_radius_from_unit(planet, &terrain_noise, r_hat)
     };
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "noise amplitude is bounded below half planet radius"
+    )]
     let amplitude = planet.noise_params.amplitude.ceil() as i64 + 1;
     let dx = column.x - planet.center.x;
     let dz = column.z - planet.center.z;
     let radial_sq = dx * dx + dz * dz;
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "planetary radius squared fits within f64 52-bit mantissa and square root fits in i64"
+    )]
     let base =
         planet.center.y + ((planet.radius * planet.radius - radial_sq).max(0) as f64).sqrt() as i64;
 
@@ -2008,6 +2389,10 @@ mod tests {
     }
 
     fn world_along(planet: &PlanetDef, dir: [f64; 3], radial_dist: f64) -> WorldPos {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "planet-relative radial probe fits in i64"
+        )]
         WorldPos {
             x: planet.center.x + (dir[0] * radial_dist).round() as i64,
             y: planet.center.y + (dir[1] * radial_dist).round() as i64,
@@ -2134,6 +2519,10 @@ mod tests {
         let biomes = biomes();
         let vegetation = vegetation();
         let pois = pois();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "starter sea level fits within f64 52-bit mantissa"
+        )]
         let sea_r = planet.sea_level.expect("starter sea level") as f64;
         let terrain_noise = TerrainNoise::new(planet.seed, planet.noise_params);
 
@@ -2142,133 +2531,201 @@ mod tests {
             .chain(mid_latitude_directions());
 
         for dir in all_dirs {
-            // 1. Sample surface shell chunk along `dir`.
-            let surface_pos = world_along(planet, dir, planet.radius as f64);
-            let (surface_coord, _) = surface_pos.to_chunk_and_local();
-            let surface_chunk = generate_chunk(planet, &biomes, &vegetation, &pois, surface_coord);
-
-            let mut saw_solid = false;
-            let mut saw_air = false;
-            for index in 0..CHUNK_VOLUME {
-                let local = LocalPos::from_index(index);
-                let world = surface_coord.to_world_pos(local);
-                let (d, r_hat) = radial_distance_and_unit(planet, world);
-                let surf_r = surface_radius_from_unit(planet, &terrain_noise, r_hat);
-                let voxel = surface_chunk.get(local);
-
-                if voxel.material != 0 {
-                    saw_solid = true;
-                } else if voxel.fluid_type == planet.sea_material && voxel.fluid_level == u8::MAX {
-                    // Exterior ocean water MUST stay within radial sea_level;
-                    // interior water MUST lie within the cave depth band.
-                    if d > surf_r {
-                        assert!(
-                            d <= sea_r + 1e-6,
-                            "exterior ocean water at {world:?} (d={d:.2}, surf={surf_r:.2}, sea={sea_r}) exceeded radial sea_level"
-                        );
-                    } else {
-                        let depth = (surf_r - d).floor() as i64;
-                        assert!(
-                            depth >= planet.cave_params.min_depth
-                                && depth <= planet.cave_params.max_depth,
-                            "interior water at {world:?} (depth={depth}) fell outside cave depth band"
-                        );
-                    }
-                } else if d > surf_r + 1e-6 && d <= sea_r - 1e-6 {
-                    panic!(
-                        "non-solid exterior voxel below radial sea_level at {world:?} (d={d:.2}, surf={surf_r:.2}, sea={sea_r}) was not filled with sea_material: {voxel:?}"
-                    );
-                } else if d > surf_r + 16.0 && d > sea_r + 1.0 {
-                    // Open atmosphere above terrain & sea level (clear of tree canopy):
-                    saw_air = true;
-                    assert_eq!(
-                        voxel.fluid_type, planet.atmosphere_gas,
-                        "open atmosphere at {world:?} must carry atmosphere_gas"
-                    );
-                    assert!(
-                        voxel.fluid_level > 0,
-                        "open atmosphere at {world:?} must have non-zero gas fluid_level"
-                    );
-                    assert!(
-                        !voxel.is_vacuum(),
-                        "open atmosphere at {world:?} must not be vacuum"
-                    );
-                    let expected_pa = barometric_pressure_pa(planet, d);
-                    let actual_pa = voxel.pressure_pascal();
-                    assert!(
-                        (actual_pa - expected_pa).abs() <= PASCALS_PER_PRESSURE_UNIT,
-                        "barometric pressure mismatch at {world:?}: actual={actual_pa}, expected={expected_pa}"
-                    );
-                }
-            }
-            assert!(
-                saw_solid,
-                "expected solid terrain near surface along {dir:?}"
-            );
-            assert!(
-                saw_air || {
-                    // If the surface chunk happened to sit slightly inward, sample 40 m higher.
-                    let high_pos = world_along(planet, dir, planet.radius as f64 + 60.0);
-                    let (hc, hl) = high_pos.to_chunk_and_local();
-                    let hc_data = generate_chunk(planet, &biomes, &vegetation, &pois, hc);
-                    let hv = hc_data.get(hl);
-                    hv.material == 0
-                        && hv.fluid_type == planet.atmosphere_gas
-                        && hv.fluid_level > 0
-                        && !hv.is_vacuum()
-                },
-                "expected open air atmosphere above surface along {dir:?}"
-            );
-
-            // 2. Sample two altitudes along the same radial ray to verify
-            //    barometric decay and `-6.5 K/km` tropospheric lapse rate.
-            let r_low = planet.radius as f64 + 200.0;
-            let r_high = planet.radius as f64 + 1400.0;
-            let p_low = world_along(planet, dir, r_low);
-            let p_high = world_along(planet, dir, r_high);
-            let (c_low, l_low) = p_low.to_chunk_and_local();
-            let (c_high, l_high) = p_high.to_chunk_and_local();
-            let v_low = generate_chunk(planet, &biomes, &vegetation, &pois, c_low).get(l_low);
-            let v_high = generate_chunk(planet, &biomes, &vegetation, &pois, c_high).get(l_high);
-
-            let (d_low, _) = radial_distance_and_unit(planet, p_low);
-            let (d_high, _) = radial_distance_and_unit(planet, p_high);
-
-            let pa_low = v_low.pressure_pascal();
-            let pa_high = v_high.pressure_pascal();
-            let expected_ratio = (-((d_high - d_low) as f32) / planet.scale_height_m).exp();
-            assert!(
-                pa_low > pa_high && pa_high > 0.0,
-                "pressure must decay with radial altitude along {dir:?}: low={pa_low}, high={pa_high}"
-            );
-            assert!(
-                ((pa_high / pa_low) - expected_ratio).abs() < 0.02,
-                "barometric ratio mismatch along {dir:?}: actual={}, expected={expected_ratio}",
-                pa_high / pa_low
-            );
-
-            let t_low = v_low.temperature_kelvin();
-            let t_high = v_high.temperature_kelvin();
-            let expected_dt = -TROPOSPHERIC_LAPSE_RATE_K_PER_M * (d_high - d_low) as f32;
-            let actual_dt = t_high - t_low;
-            assert!(
-                (actual_dt - expected_dt).abs() < 0.25,
-                "tropospheric lapse rate mismatch along {dir:?}: actual_dt={actual_dt:.3} K, expected_dt={expected_dt:.3} K"
-            );
-
-            // 3. Above outer atmosphere radius must be true vacuum.
-            let space_pos = world_along(
+            verify_radial_direction(
                 planet,
+                &biomes,
+                &vegetation,
+                &pois,
+                &terrain_noise,
+                sea_r,
                 dir,
-                (planet.radius + planet.atmosphere_height) as f64 + 128.0,
-            );
-            let (sc, sl) = space_pos.to_chunk_and_local();
-            let sv = generate_chunk(planet, &biomes, &vegetation, &pois, sc).get(sl);
-            assert!(
-                sv.is_vacuum(),
-                "space above atmosphere along {dir:?} must be vacuum, got {sv:?}"
             );
         }
+    }
+
+    fn verify_radial_direction(
+        planet: &PlanetDef,
+        biomes: &BiomeRegistry,
+        vegetation: &VegetationRegistry,
+        pois: &PoiRegistry,
+        terrain_noise: &TerrainNoise,
+        sea_r: f64,
+        dir: [f64; 3],
+    ) {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "starter planet radius and atmosphere height fit within f64 52-bit mantissa"
+        )]
+        let (radius_f64, outer_atmo_f64) = (
+            planet.radius as f64,
+            (planet.radius + planet.atmosphere_height) as f64,
+        );
+
+        verify_surface_chunk_along_dir(
+            planet,
+            biomes,
+            vegetation,
+            pois,
+            terrain_noise,
+            sea_r,
+            radius_f64,
+            dir,
+        );
+        verify_atmosphere_column_along_dir(
+            planet,
+            biomes,
+            vegetation,
+            pois,
+            radius_f64,
+            outer_atmo_f64,
+            dir,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper checks surface, sea level, and open air in one chunk"
+    )]
+    fn verify_surface_chunk_along_dir(
+        planet: &PlanetDef,
+        biomes: &BiomeRegistry,
+        vegetation: &VegetationRegistry,
+        pois: &PoiRegistry,
+        terrain_noise: &TerrainNoise,
+        sea_r: f64,
+        radius_f64: f64,
+        dir: [f64; 3],
+    ) {
+        let surface_pos = world_along(planet, dir, radius_f64);
+        let (surface_coord, _) = surface_pos.to_chunk_and_local();
+        let surface_chunk = generate_chunk(planet, biomes, vegetation, pois, surface_coord);
+
+        let mut saw_solid = false;
+        let mut saw_air = false;
+        for index in 0..CHUNK_VOLUME {
+            let local = LocalPos::from_index(index);
+            let world = surface_coord.to_world_pos(local);
+            let (d, r_hat) = radial_distance_and_unit(planet, world);
+            let surf_r = surface_radius_from_unit(planet, terrain_noise, r_hat);
+            let voxel = surface_chunk.get(local);
+
+            if voxel.material != 0 {
+                saw_solid = true;
+            } else if voxel.fluid_type == planet.sea_material && voxel.fluid_level == u8::MAX {
+                if d > surf_r {
+                    assert!(
+                        d <= sea_r + 1e-6,
+                        "exterior ocean water at {world:?} (d={d:.2}, surf={surf_r:.2}, sea={sea_r}) exceeded radial sea_level"
+                    );
+                } else {
+                    #[expect(clippy::cast_possible_truncation, reason = "cave depth fits in i64")]
+                    let depth = (surf_r - d).floor() as i64;
+                    assert!(
+                        depth >= planet.cave_params.min_depth
+                            && depth <= planet.cave_params.max_depth,
+                        "interior water at {world:?} (depth={depth}) fell outside cave depth band"
+                    );
+                }
+            } else if d > surf_r + 1e-6 && d <= sea_r - 1e-6 {
+                panic!(
+                    "non-solid exterior voxel below radial sea_level at {world:?} (d={d:.2}, surf={surf_r:.2}, sea={sea_r}) was not filled with sea_material: {voxel:?}"
+                );
+            } else if d > surf_r + 16.0 && d > sea_r + 1.0 {
+                saw_air = true;
+                assert_eq!(
+                    voxel.fluid_type, planet.atmosphere_gas,
+                    "open atmosphere at {world:?} must carry atmosphere_gas"
+                );
+                assert!(
+                    voxel.fluid_level > 0,
+                    "open atmosphere at {world:?} must have non-zero gas fluid_level"
+                );
+                assert!(
+                    !voxel.is_vacuum(),
+                    "open atmosphere at {world:?} must not be vacuum"
+                );
+                let expected_pa = barometric_pressure_pa(planet, d);
+                let actual_pa = voxel.pressure_pascal();
+                assert!(
+                    (actual_pa - expected_pa).abs() <= PASCALS_PER_PRESSURE_UNIT,
+                    "barometric pressure mismatch at {world:?}: actual={actual_pa}, expected={expected_pa}"
+                );
+            }
+        }
+        assert!(
+            saw_solid,
+            "expected solid terrain near surface along {dir:?}"
+        );
+        assert!(
+            saw_air || {
+                let high_pos = world_along(planet, dir, radius_f64 + 60.0);
+                let (hc, hl) = high_pos.to_chunk_and_local();
+                let hc_data = generate_chunk(planet, biomes, vegetation, pois, hc);
+                let hv = hc_data.get(hl);
+                hv.material == 0
+                    && hv.fluid_type == planet.atmosphere_gas
+                    && hv.fluid_level > 0
+                    && !hv.is_vacuum()
+            },
+            "expected open air atmosphere above surface along {dir:?}"
+        );
+    }
+
+    fn verify_atmosphere_column_along_dir(
+        planet: &PlanetDef,
+        biomes: &BiomeRegistry,
+        vegetation: &VegetationRegistry,
+        pois: &PoiRegistry,
+        radius_f64: f64,
+        outer_atmo_f64: f64,
+        dir: [f64; 3],
+    ) {
+        let r_low = radius_f64 + 200.0;
+        let r_high = radius_f64 + 1400.0;
+        let p_low = world_along(planet, dir, r_low);
+        let p_high = world_along(planet, dir, r_high);
+        let (c_low, l_low) = p_low.to_chunk_and_local();
+        let (c_high, l_high) = p_high.to_chunk_and_local();
+        let v_low = generate_chunk(planet, biomes, vegetation, pois, c_low).get(l_low);
+        let v_high = generate_chunk(planet, biomes, vegetation, pois, c_high).get(l_high);
+
+        let (d_low, _) = radial_distance_and_unit(planet, p_low);
+        let (d_high, _) = radial_distance_and_unit(planet, p_high);
+
+        let pressure_low = v_low.pressure_pascal();
+        let pressure_high = v_high.pressure_pascal();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "altitude delta is ~1200 m and fits in f32"
+        )]
+        let delta_d = (d_high - d_low) as f32;
+        let expected_ratio = (-delta_d / planet.scale_height_m).exp();
+        assert!(
+            pressure_low > pressure_high && pressure_high > 0.0,
+            "pressure must decay with radial altitude along {dir:?}: low={pressure_low}, high={pressure_high}"
+        );
+        assert!(
+            ((pressure_high / pressure_low) - expected_ratio).abs() < 0.02,
+            "barometric ratio mismatch along {dir:?}: actual={}, expected={expected_ratio}",
+            pressure_high / pressure_low
+        );
+
+        let t_low = v_low.temperature_kelvin();
+        let t_high = v_high.temperature_kelvin();
+        let expected_dt = -TROPOSPHERIC_LAPSE_RATE_K_PER_M * delta_d;
+        let actual_dt = t_high - t_low;
+        assert!(
+            (actual_dt - expected_dt).abs() < 0.25,
+            "tropospheric lapse rate mismatch along {dir:?}: actual_dt={actual_dt:.3} K, expected_dt={expected_dt:.3} K"
+        );
+
+        let space_pos = world_along(planet, dir, outer_atmo_f64 + 128.0);
+        let (sc, sl) = space_pos.to_chunk_and_local();
+        let sv = generate_chunk(planet, biomes, vegetation, pois, sc).get(sl);
+        assert!(
+            sv.is_vacuum(),
+            "space above atmosphere along {dir:?} must be vacuum, got {sv:?}"
+        );
     }
 
     #[test]
@@ -2281,6 +2738,10 @@ mod tests {
         let biomes = biomes();
         let vegetation = vegetation();
         let pois = pois();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "starter planet radius fits within f64 52-bit mantissa"
+        )]
         let sample_r = planet.radius as f64 + 300.0;
 
         let mut pole_sum = 0.0_f32;
@@ -2323,7 +2784,12 @@ mod tests {
         let pois = pois();
 
         for dir in six_cardinal_directions() {
-            let above = world_along(belt, dir, belt.radius as f64 + 80.0);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "belt radius fits within f64 52-bit mantissa"
+            )]
+            let above_r = belt.radius as f64 + 80.0;
+            let above = world_along(belt, dir, above_r);
             let (c, l) = above.to_chunk_and_local();
             let v = generate_chunk(belt, &biomes, &vegetation, &pois, c).get(l);
             assert!(
@@ -2394,102 +2860,139 @@ mod tests {
             "bioluminescent_fungi must be emissive"
         );
 
-        let mut total_carved = 0usize;
-        let mut ceiling_stalactites = 0usize;
-        let mut floor_stalagmites = 0usize;
-        let mut lake_pools = 0usize;
-        let mut bioluminescent_fungi_count = 0usize;
-
+        let mut stats = CaveFeatureStats::default();
         for dir in six_cardinal_directions() {
             // Sample two chunks in the cave shell `[min_depth, max_depth]` along each cardinal pole.
             for depth_offset in [48.0_f64, 80.0_f64] {
-                let pos = world_along(&planet, dir, planet.radius as f64 - depth_offset);
-                let (coord, _) = pos.to_chunk_and_local();
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "starter planet radius fits within f64 52-bit mantissa"
+                )]
+                let probe_r = planet.radius as f64 - depth_offset;
+                let probe_pos = world_along(&planet, dir, probe_r);
+                let (coord, _) = probe_pos.to_chunk_and_local();
                 let chunk = generate_chunk(&planet, &biomes, &vegetation, &pois, coord);
-
-                let mut seen_water = FxHashSet::default();
-                for index in 0..CHUNK_VOLUME {
-                    let local = LocalPos::from_index(index);
-                    let world = coord.to_world_pos(local);
-                    let (d, r_hat) = radial_distance_and_unit(&planet, world);
-                    let surf_r = surface_radius_from_unit(&planet, &terrain_noise, r_hat);
-                    let depth = (surf_r - d).floor() as i64;
-                    let voxel = chunk.get(local);
-
-                    let was_carved = super::should_carve_cave(&planet, &cave_noise, world, depth);
-                    if was_carved && voxel.material == 0 {
-                        total_carved += 1;
-                    }
-                    if was_carved && voxel.material == BIOLUMINESCENT_FUNGI_MATERIAL_ID {
-                        bioluminescent_fungi_count += 1;
-                    }
-                    // A speleothem voxel was originally carved cave air, now filled with core_material.
-                    if was_carved && voxel.material == planet.core_material {
-                        let up = radial_cardinal_up(r_hat);
-                        let outward_solid = neighbor_local(local, up.0, up.1, up.2)
-                            .is_some_and(|n| chunk.get(n).material != 0);
-                        let inward_solid = neighbor_local(local, -up.0, -up.1, -up.2)
-                            .is_some_and(|n| chunk.get(n).material != 0);
-                        if outward_solid && !inward_solid {
-                            ceiling_stalactites += 1;
-                        } else if inward_solid && !outward_solid {
-                            floor_stalagmites += 1;
-                        }
-                    }
-
-                    // Check connected underground lake pools.
-                    if voxel.material == 0
-                        && voxel.fluid_type == planet.sea_material
-                        && voxel.fluid_level == u8::MAX
-                        && seen_water.insert(local)
-                    {
-                        let mut pool_size = 0usize;
-                        let mut queue = VecDeque::from([local]);
-                        while let Some(cell) = queue.pop_front() {
-                            pool_size += 1;
-                            for (dx, dy, dz) in CARDINAL_OFFSETS {
-                                if let Some(n) = neighbor_local(cell, dx, dy, dz) {
-                                    let nv = chunk.get(n);
-                                    if nv.material == 0
-                                        && nv.fluid_type == planet.sea_material
-                                        && nv.fluid_level == u8::MAX
-                                        && seen_water.insert(n)
-                                    {
-                                        queue.push_back(n);
-                                    }
-                                }
-                            }
-                        }
-                        assert!(
-                            pool_size >= 2,
-                            "underground cave lake must be a flood-filled basin (>=2 voxels), found isolated {pool_size} voxel at {world:?}"
-                        );
-                        lake_pools += 1;
-                    }
-                }
+                inspect_cave_chunk_features(
+                    &planet,
+                    &terrain_noise,
+                    &cave_noise,
+                    &chunk,
+                    coord,
+                    &mut stats,
+                );
             }
         }
 
         assert!(
-            total_carved > 500,
-            "expected substantial carved cave tunnels across poles, got {total_carved}"
+            stats.total_carved > 500,
+            "expected substantial carved cave tunnels across poles, got {}",
+            stats.total_carved
         );
         assert!(
-            ceiling_stalactites > 0,
+            stats.ceiling_stalactites > 0,
             "expected radial ceiling stalactites to be placed"
         );
         assert!(
-            floor_stalagmites > 0,
+            stats.floor_stalagmites > 0,
             "expected radial floor stalagmites to be placed"
         );
         assert!(
-            lake_pools > 0,
+            stats.lake_pools > 0,
             "expected at least one flood-filled underground basin lake"
         );
         assert!(
-            bioluminescent_fungi_count > 0,
+            stats.bioluminescent_fungi_count > 0,
             "expected emissive bioluminescent_fungi on cave floors"
         );
+    }
+
+    #[derive(Default)]
+    struct CaveFeatureStats {
+        total_carved: usize,
+        ceiling_stalactites: usize,
+        floor_stalagmites: usize,
+        lake_pools: usize,
+        bioluminescent_fungi_count: usize,
+    }
+
+    fn inspect_cave_chunk_features(
+        planet: &PlanetDef,
+        terrain_noise: &TerrainNoise,
+        cave_noise: &fastnoise_lite::FastNoiseLite,
+        chunk: &ChunkData,
+        coord: ChunkCoord,
+        stats: &mut CaveFeatureStats,
+    ) {
+        let mut seen_water = FxHashSet::default();
+        for index in 0..CHUNK_VOLUME {
+            let local = LocalPos::from_index(index);
+            let world = coord.to_world_pos(local);
+            let (d, r_hat) = radial_distance_and_unit(planet, world);
+            let surf_r = surface_radius_from_unit(planet, terrain_noise, r_hat);
+            #[expect(clippy::cast_possible_truncation, reason = "cave depth fits in i64")]
+            let depth = (surf_r - d).floor() as i64;
+            let voxel = chunk.get(local);
+
+            let was_carved = super::should_carve_cave(planet, cave_noise, world, depth);
+            if was_carved && voxel.material == 0 {
+                stats.total_carved += 1;
+            }
+            if was_carved && voxel.material == BIOLUMINESCENT_FUNGI_MATERIAL_ID {
+                stats.bioluminescent_fungi_count += 1;
+            }
+            if was_carved && voxel.material == planet.core_material {
+                let up = radial_cardinal_up(r_hat);
+                let outward_solid = neighbor_local(local, up.0, up.1, up.2)
+                    .is_some_and(|n| chunk.get(n).material != 0);
+                let inward_solid = neighbor_local(local, -up.0, -up.1, -up.2)
+                    .is_some_and(|n| chunk.get(n).material != 0);
+                if outward_solid && !inward_solid {
+                    stats.ceiling_stalactites += 1;
+                } else if inward_solid && !outward_solid {
+                    stats.floor_stalagmites += 1;
+                }
+            }
+
+            if voxel.material == 0
+                && voxel.fluid_type == planet.sea_material
+                && voxel.fluid_level == u8::MAX
+                && seen_water.insert(local)
+            {
+                let pool_size =
+                    measure_cave_pool(chunk, planet.sea_material, local, &mut seen_water);
+                assert!(
+                    pool_size >= 2,
+                    "underground cave lake must be a flood-filled basin (>=2 voxels), found isolated {pool_size} voxel at {world:?}"
+                );
+                stats.lake_pools += 1;
+            }
+        }
+    }
+
+    fn measure_cave_pool(
+        chunk: &ChunkData,
+        sea_material: u16,
+        seed: LocalPos,
+        seen_water: &mut FxHashSet<LocalPos>,
+    ) -> usize {
+        let mut pool_size = 0usize;
+        let mut queue = VecDeque::from([seed]);
+        while let Some(cell) = queue.pop_front() {
+            pool_size += 1;
+            for (dx, dy, dz) in CARDINAL_OFFSETS {
+                if let Some(n) = neighbor_local(cell, dx, dy, dz) {
+                    let nv = chunk.get(n);
+                    if nv.material == 0
+                        && nv.fluid_type == sea_material
+                        && nv.fluid_level == u8::MAX
+                        && seen_water.insert(n)
+                    {
+                        queue.push_back(n);
+                    }
+                }
+            }
+        }
+        pool_size
     }
 
     #[test]
@@ -2500,13 +3003,14 @@ mod tests {
         let vegetation = vegetation();
         let pois = pois();
 
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "starter planet radius fits within f64 52-bit mantissa"
+        )]
+        let radius_f64 = planet.radius as f64;
         let coords: Vec<ChunkCoord> = six_cardinal_directions()
             .into_iter()
-            .map(|dir| {
-                world_along(planet, dir, planet.radius as f64)
-                    .to_chunk_and_local()
-                    .0
-            })
+            .map(|dir| world_along(planet, dir, radius_f64).to_chunk_and_local().0)
             .collect();
 
         let serial_hashes: Vec<blake3::Hash> = coords
@@ -2558,106 +3062,28 @@ mod tests {
         let biomes = biomes();
         let vegetation = vegetation();
         let terrain_noise = TerrainNoise::new(planet.seed, planet.noise_params);
-        let sea_r = planet.sea_level.expect("starter sea level") as f64;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "starter sea level and radius fit within f64 52-bit mantissa"
+        )]
+        let (sea_r, radius_f64) = (
+            planet.sea_level.expect("starter sea level") as f64,
+            planet.radius as f64,
+        );
 
         let mut total_hemispheres_with_trees = 0usize;
 
         for dir in six_cardinal_directions() {
-            let base_pos = world_along(planet, dir, planet.radius as f64);
-            let (base_chunk, _) = base_pos.to_chunk_and_local();
-
-            // Sample a 2x2x2 cluster of adjacent chunks straddling chunk seams.
-            let mut per_chunk_anchors = Vec::new();
-            let mut unique_anchors = std::collections::BTreeMap::new();
-            for dz in 0..=1 {
-                for dy in 0..=1 {
-                    for dx in 0..=1 {
-                        let coord = ChunkCoord {
-                            x: base_chunk.x + dx,
-                            y: base_chunk.y + dy,
-                            z: base_chunk.z + dz,
-                        };
-                        let anchors = super::sample_tree_anchors_for_chunk(
-                            planet,
-                            &biomes,
-                            &vegetation,
-                            coord,
-                        );
-                        for anchor in &anchors {
-                            let key = (anchor.world_pos.x, anchor.world_pos.y, anchor.world_pos.z);
-                            if let Some(prev_species) = unique_anchors.insert(key, *anchor) {
-                                assert_eq!(
-                                    prev_species.species.name, anchor.species.name,
-                                    "adjacent chunks must agree on species for shared anchor {key:?}"
-                                );
-                            }
-                        }
-                        per_chunk_anchors.push((coord, anchors));
-                    }
-                }
-            }
-
-            if !unique_anchors.is_empty() {
+            if verify_hemisphere_tree_spacing(
+                planet,
+                &biomes,
+                &vegetation,
+                &terrain_noise,
+                sea_r,
+                radius_f64,
+                dir,
+            ) {
                 total_hemispheres_with_trees += 1;
-            }
-
-            // Every surviving anchor must lie on the true exterior planetary surface above sea level.
-            let list: Vec<_> = unique_anchors.values().copied().collect();
-            for anchor in &list {
-                let (d, r_hat) = radial_distance_and_unit(planet, anchor.world_pos);
-                let surf_r = surface_radius_from_unit(planet, &terrain_noise, r_hat);
-                assert!(
-                    d <= surf_r + 1e-6 && (surf_r - d) <= 1.5,
-                    "tree anchor at {:?} is not on exterior surface (d={d:.2}, surf_r={surf_r:.2})",
-                    anchor.world_pos
-                );
-                assert!(
-                    surf_r > sea_r,
-                    "tree anchor at {:?} spawned underwater (surf_r={surf_r:.2}, sea_r={sea_r})",
-                    anchor.world_pos
-                );
-            }
-
-            // Pairwise `min_spacing` check across ALL anchors, including pairs across chunk seams.
-            for i in 0..list.len() {
-                for j in (i + 1)..list.len() {
-                    let a = list[i];
-                    let b = list[j];
-                    let req = i64::from(a.species.min_spacing.max(b.species.min_spacing));
-                    let dx = a.world_pos.x - b.world_pos.x;
-                    let dy = a.world_pos.y - b.world_pos.y;
-                    let dz = a.world_pos.z - b.world_pos.z;
-                    let dist_sq = dx * dx + dy * dy + dz * dz;
-                    assert!(
-                        dist_sq >= req * req,
-                        "min_spacing violation across seam along {dir:?}: {:?} ({}) and {:?} ({}) dist={:.2} < {req}",
-                        a.world_pos,
-                        a.species.name,
-                        b.world_pos,
-                        b.species.name,
-                        (dist_sq as f64).sqrt()
-                    );
-                }
-            }
-
-            // Every anchor inside chunk C must also appear in every adjacent chunk that its halo overlaps.
-            for (coord, anchors) in &per_chunk_anchors {
-                for anchor in anchors {
-                    let (owner_chunk, _) = anchor.world_pos.to_chunk_and_local();
-                    if owner_chunk == *coord {
-                        let back = super::sample_tree_anchors_for_chunk(
-                            planet,
-                            &biomes,
-                            &vegetation,
-                            owner_chunk,
-                        );
-                        assert!(
-                            back.iter().any(|a| a.world_pos == anchor.world_pos),
-                            "owner chunk {owner_chunk:?} must agree on its own anchor {:?}",
-                            anchor.world_pos
-                        );
-                    }
-                }
             }
         }
 
@@ -2665,6 +3091,107 @@ mod tests {
             total_hemispheres_with_trees, 6,
             "trees must spawn across all 6 hemispheres (including negative coordinates)"
         );
+    }
+
+    fn verify_hemisphere_tree_spacing(
+        planet: &PlanetDef,
+        biomes: &BiomeRegistry,
+        vegetation: &VegetationRegistry,
+        terrain_noise: &TerrainNoise,
+        sea_r: f64,
+        radius_f64: f64,
+        dir: [f64; 3],
+    ) -> bool {
+        let base_pos = world_along(planet, dir, radius_f64);
+        let (base_chunk, _) = base_pos.to_chunk_and_local();
+
+        let mut per_chunk_anchors = Vec::new();
+        let mut unique_anchors = std::collections::BTreeMap::new();
+        for dz in 0..=1 {
+            for dy in 0..=1 {
+                for dx in 0..=1 {
+                    let coord = ChunkCoord {
+                        x: base_chunk.x + dx,
+                        y: base_chunk.y + dy,
+                        z: base_chunk.z + dz,
+                    };
+                    let anchors =
+                        super::sample_tree_anchors_for_chunk(planet, biomes, vegetation, coord);
+                    for anchor in &anchors {
+                        let key = (anchor.world_pos.x, anchor.world_pos.y, anchor.world_pos.z);
+                        if let Some(prev_species) = unique_anchors.insert(key, *anchor) {
+                            assert_eq!(
+                                prev_species.species.name, anchor.species.name,
+                                "adjacent chunks must agree on species for shared anchor {key:?}"
+                            );
+                        }
+                    }
+                    per_chunk_anchors.push((coord, anchors));
+                }
+            }
+        }
+
+        let list: Vec<_> = unique_anchors.values().copied().collect();
+        for anchor in &list {
+            let (d, r_hat) = radial_distance_and_unit(planet, anchor.world_pos);
+            let surf_r = surface_radius_from_unit(planet, terrain_noise, r_hat);
+            assert!(
+                d <= surf_r + 1e-6 && (surf_r - d) <= 1.5,
+                "tree anchor at {:?} is not on exterior surface (d={d:.2}, surf_r={surf_r:.2})",
+                anchor.world_pos
+            );
+            assert!(
+                surf_r > sea_r,
+                "tree anchor at {:?} spawned underwater (surf_r={surf_r:.2}, sea_r={sea_r})",
+                anchor.world_pos
+            );
+        }
+
+        for i in 0..list.len() {
+            for j in (i + 1)..list.len() {
+                let a = list[i];
+                let b = list[j];
+                let req = i64::from(a.species.min_spacing.max(b.species.min_spacing));
+                let dx = a.world_pos.x - b.world_pos.x;
+                let dy = a.world_pos.y - b.world_pos.y;
+                let dz = a.world_pos.z - b.world_pos.z;
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "tree spacing squared fits within f64 52-bit mantissa"
+                )]
+                let dist = (dist_sq as f64).sqrt();
+                assert!(
+                    dist_sq >= req * req,
+                    "min_spacing violation across seam along {dir:?}: {:?} ({}) and {:?} ({}) dist={dist:.2} < {req}",
+                    a.world_pos,
+                    a.species.name,
+                    b.world_pos,
+                    b.species.name,
+                );
+            }
+        }
+
+        for (coord, anchors) in &per_chunk_anchors {
+            for anchor in anchors {
+                let (owner_chunk, _) = anchor.world_pos.to_chunk_and_local();
+                if owner_chunk == *coord {
+                    let back = super::sample_tree_anchors_for_chunk(
+                        planet,
+                        biomes,
+                        vegetation,
+                        owner_chunk,
+                    );
+                    assert!(
+                        back.iter().any(|a| a.world_pos == anchor.world_pos),
+                        "owner chunk {owner_chunk:?} must agree on its own anchor {:?}",
+                        anchor.world_pos
+                    );
+                }
+            }
+        }
+
+        !unique_anchors.is_empty()
     }
 
     #[test]
@@ -2680,8 +3207,13 @@ mod tests {
         // crosses into a neighbouring chunk across a 0..32 seam.
         let mut verified_crossings = 0usize;
 
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "starter planet radius fits within f64 52-bit mantissa"
+        )]
+        let radius_f64 = planet.radius as f64;
         'search: for dir in six_cardinal_directions() {
-            let base_pos = world_along(planet, dir, planet.radius as f64);
+            let base_pos = world_along(planet, dir, radius_f64);
             let (base_chunk, _) = base_pos.to_chunk_and_local();
             for offset in -1..=1 {
                 let coord = ChunkCoord {
@@ -2775,9 +3307,14 @@ mod tests {
         let vegetation = vegetation();
         let pois = pois();
 
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "starter planet radius fits within f64 52-bit mantissa"
+        )]
+        let radius_f64 = planet.radius as f64;
         // Check +X and -Y poles where local radial normal diverges 90° and 180° from +Y.
         for dir in [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0]] {
-            let base_pos = world_along(planet, dir, planet.radius as f64);
+            let base_pos = world_along(planet, dir, radius_f64);
             let (base_chunk, _) = base_pos.to_chunk_and_local();
             let anchors =
                 super::sample_tree_anchors_for_chunk(planet, &biomes, &vegetation, base_chunk);
@@ -2787,6 +3324,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected a surface tree anchor near {dir:?}"));
 
             // Inspect 3 metres outward along local +r_hat from the anchor.
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "3 m radial offset fits in i64"
+            )]
             let outward_probe = WorldPos {
                 x: anchor.world_pos.x + (anchor.r_hat[0] * 3.0).round() as i64,
                 y: anchor.world_pos.y + (anchor.r_hat[1] * 3.0).round() as i64,
@@ -2811,9 +3352,14 @@ mod tests {
         let vegetation = vegetation();
         let terrain_noise = TerrainNoise::new(planet.seed, planet.noise_params);
 
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "starter planet radius fits within f64 52-bit mantissa"
+        )]
+        let deep_r = planet.radius as f64 - 70.0;
         for dir in six_cardinal_directions() {
             // Sample a deep cave chunk well below surface_radius (depth ~ 70 m).
-            let deep_pos = world_along(planet, dir, planet.radius as f64 - 70.0);
+            let deep_pos = world_along(planet, dir, deep_r);
             let (deep_chunk, _) = deep_pos.to_chunk_and_local();
             let anchors =
                 super::sample_tree_anchors_for_chunk(planet, &biomes, &vegetation, deep_chunk);
@@ -2866,8 +3412,14 @@ mod tests {
         let instance = found_ruin.expect("expected to locate a surface_ruin on starter planet");
         let plan = crate::poi::generate_bsp_ruin_plan(planet, &instance).expect("bsp ruin plan");
         assert!(plan.rooms.len() >= 2);
-        assert!(!plan.loot_containers.is_empty());
-        assert!(!plan.guardian_spawns.is_empty());
+        assert!(
+            !plan.loot_containers.is_empty(),
+            "surface_ruin must include loot containers"
+        );
+        assert!(
+            !plan.guardian_spawns.is_empty(),
+            "surface_ruin must include guardian spawns"
+        );
 
         let container = &plan.loot_containers[0];
         let chunk = generate_chunk(planet, &biomes, &vegetation, &pois, container.chunk);
@@ -2939,10 +3491,14 @@ mod tests {
         );
 
         // 2. Verify orbital wrecks NEVER stamp static solid blocks inside the atmosphere.
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "starter planet radius and atmosphere height fit within f64 52-bit mantissa"
+        )]
         let atmo_mid_r = start.radius as f64 + (start.atmosphere_height as f64 / 3.0);
         for dir in six_cardinal_directions() {
-            let pos = world_along(start, dir, atmo_mid_r);
-            let (c, _) = pos.to_chunk_and_local();
+            let probe_pos = world_along(start, dir, atmo_mid_r);
+            let (c, _) = probe_pos.to_chunk_and_local();
             let chunk = generate_chunk(start, &biomes, &vegetation, &pois, c);
             for i in 0..CHUNK_VOLUME {
                 assert_eq!(
@@ -2968,12 +3524,19 @@ mod tests {
             let biomes = biomes();
             let vegetation = vegetation();
             let pois = pois();
-            let sea_r = planet.sea_level.expect("starter sea level") as f64;
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "starter sea level and radius fit within f64 52-bit mantissa"
+            )]
+            let (sea_r, radius_f64) = (
+                planet.sea_level.expect("starter sea level") as f64,
+                planet.radius as f64,
+            );
             let terrain_noise = TerrainNoise::new(planet.seed, planet.noise_params);
 
-            let sin_phi = (1.0 - cos_phi * cos_phi).max(0.0).sqrt();
+            let sin_phi = cos_phi.mul_add(-cos_phi, 1.0).max(0.0).sqrt();
             let dir = [sin_phi * theta.cos(), cos_phi, sin_phi * theta.sin()];
-            let sample_pos = world_along(planet, dir, planet.radius as f64 + radial_offset);
+            let sample_pos = world_along(planet, dir, radius_f64 + radial_offset);
             let (coord, _) = sample_pos.to_chunk_and_local();
 
             let chunk_a = generate_chunk(planet, &biomes, &vegetation, &pois, coord);

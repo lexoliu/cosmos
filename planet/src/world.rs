@@ -33,8 +33,16 @@ impl SpawnArea {
     /// megabyte of CPU voxel data, so the cap is what keeps a careless setting
     /// from exhausting memory before the LOD bands in spec 05 exist.
     pub const MAX_HORIZONTAL_RADIUS: u8 = 12;
+    /// Widest vertical chunk reach we will accept around the spawn point.
     pub const MAX_VERTICAL_RADIUS: u8 = 6;
 
+    /// Construct a validated [`SpawnArea`] with horizontal and vertical chunk
+    /// radii.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `horizontal_radius > Self::MAX_HORIZONTAL_RADIUS` or
+    /// `vertical_radius > Self::MAX_VERTICAL_RADIUS`.
     #[must_use]
     pub const fn new(horizontal_radius: u8, vertical_radius: u8) -> Self {
         assert!(
@@ -51,11 +59,13 @@ impl SpawnArea {
         }
     }
 
+    /// Horizontal radius in chunks.
     #[must_use]
     pub const fn horizontal_radius(self) -> i32 {
         self.horizontal_radius as i32
     }
 
+    /// Vertical radius in chunks.
     #[must_use]
     pub const fn vertical_radius(self) -> i32 {
         self.vertical_radius as i32
@@ -73,10 +83,17 @@ impl SpawnArea {
     /// the distance at which terrain stops existing and the sky begins.
     #[must_use]
     pub const fn horizontal_reach_voxels(self) -> u32 {
-        (self.horizontal_radius as u32) * cosmos_core::coord::CHUNK_SIZE as u32
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "CHUNK_SIZE is 32, well within u32"
+        )]
+        let chunk_size = cosmos_core::coord::CHUNK_SIZE as u32;
+        (self.horizontal_radius as u32) * chunk_size
     }
 }
 
+/// Authoritative planet-backed voxel world bundling terrain, registries, and
+/// simulation activation tracking.
 #[derive(Debug)]
 pub struct GameWorld {
     voxels: VoxelWorld,
@@ -90,6 +107,13 @@ pub struct GameWorld {
 }
 
 impl GameWorld {
+    /// Construct a new [`GameWorld`] after cross-validating fauna and vegetation
+    /// registries against biomes and POIs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any creature, biome, POI, or vegetation cross-reference is
+    /// invalid.
     #[must_use]
     pub fn new(
         planets: PlanetRegistry,
@@ -118,6 +142,10 @@ impl GameWorld {
     /// Chunks to load around the spawn point, ordered farthest-first so a
     /// consumer popping off the end fills in the player's immediate
     /// surroundings before the horizon.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `planet.spawn_point` is `None`.
     #[must_use]
     pub fn spawn_area_chunk_coords(planet: &PlanetDef, area: SpawnArea) -> Vec<ChunkCoord> {
         let spawn = planet
@@ -151,6 +179,7 @@ impl GameWorld {
         coords
     }
 
+    /// Number of resident chunks currently loaded in the voxel world.
     #[must_use]
     pub fn len(&self) -> usize {
         self.voxels.len()
@@ -162,46 +191,55 @@ impl GameWorld {
         self.voxels.is_empty()
     }
 
+    /// Borrow the underlying [`VoxelWorld`].
     #[must_use]
-    pub fn voxels(&self) -> &VoxelWorld {
+    pub const fn voxels(&self) -> &VoxelWorld {
         &self.voxels
     }
 
+    /// Mutably borrow the underlying [`VoxelWorld`].
     #[must_use]
-    pub fn voxels_mut(&mut self) -> &mut VoxelWorld {
+    pub const fn voxels_mut(&mut self) -> &mut VoxelWorld {
         &mut self.voxels
     }
 
+    /// Borrow the simulation [`ActiveChunks`] tracker.
     #[must_use]
-    pub fn active_chunks(&self) -> &ActiveChunks {
+    pub const fn active_chunks(&self) -> &ActiveChunks {
         &self.active
     }
 
+    /// Borrow the loaded [`BiomeRegistry`].
     #[must_use]
-    pub fn biomes(&self) -> &BiomeRegistry {
+    pub const fn biomes(&self) -> &BiomeRegistry {
         &self.biomes
     }
 
+    /// Borrow the loaded [`VegetationRegistry`].
     #[must_use]
-    pub fn vegetation(&self) -> &VegetationRegistry {
+    pub const fn vegetation(&self) -> &VegetationRegistry {
         &self.vegetation
     }
 
+    /// Borrow the loaded [`PoiRegistry`].
     #[must_use]
-    pub fn pois(&self) -> &PoiRegistry {
+    pub const fn pois(&self) -> &PoiRegistry {
         &self.pois
     }
 
+    /// Borrow the loaded [`CreatureRegistry`].
     #[must_use]
-    pub fn creatures(&self) -> &CreatureRegistry {
+    pub const fn creatures(&self) -> &CreatureRegistry {
         &self.creatures
     }
 
+    /// Borrow the loaded [`BehaviorTreeRegistry`].
     #[must_use]
-    pub fn behaviors(&self) -> &BehaviorTreeRegistry {
+    pub const fn behaviors(&self) -> &BehaviorTreeRegistry {
         &self.behaviors
     }
 
+    /// Return the [`PlanetDef`] covering `coord`, if any.
     #[cfg(test)]
     #[must_use]
     pub fn active_planet_for_chunk(&self, coord: ChunkCoord) -> Option<&PlanetDef> {
@@ -249,6 +287,8 @@ impl GameWorld {
         orbital_wrecks_for_planet(planet, &self.pois)
     }
 
+    /// Ensure chunk `coord` is generated and resident if it lies inside a
+    /// planet's domain, returning a shared reference to it.
     pub fn ensure_chunk(&mut self, coord: ChunkCoord) -> Option<&ChunkData> {
         if self.voxels.get_chunk(coord).is_none()
             && let Some(planet) = self.covering_planet(coord)
@@ -260,18 +300,23 @@ impl GameWorld {
         self.voxels.get_chunk(coord)
     }
 
+    /// Read the voxel at `world_pos`, lazily generating its chunk if needed.
     pub fn get_voxel_lazy(&mut self, world_pos: WorldPos) -> Voxel {
         let (coord, _) = world_pos.to_chunk_and_local();
         let _ = self.ensure_chunk(coord);
         self.voxels.get_voxel(world_pos)
     }
 
+    /// Write `voxel` at `world_pos`, lazily generating its chunk if needed, and
+    /// return the previous voxel value.
     pub fn set_voxel_lazy(&mut self, world_pos: WorldPos, voxel: Voxel) -> Voxel {
         let (coord, _) = world_pos.to_chunk_and_local();
         let _ = self.ensure_chunk(coord);
         self.voxels.set_voxel(world_pos, voxel)
     }
 
+    /// Generate and insert all chunks in `area` around `planet`'s spawn point
+    /// in parallel.
     pub fn prewarm_spawn_area(&mut self, planet: &PlanetDef, area: SpawnArea) {
         let generated = generate_chunks_parallel(
             planet,
@@ -285,6 +330,8 @@ impl GameWorld {
         }
     }
 
+    /// Insert a pre-generated [`ChunkData`] and activate simulation domains for
+    /// non-uniform chunks.
     pub fn insert_generated_chunk(&mut self, chunk: ChunkData) {
         self.register_generated_chunk(&chunk);
         self.voxels.insert_chunk(chunk);
@@ -303,11 +350,17 @@ impl GameWorld {
     fn covering_planet(&self, coord: ChunkCoord) -> Option<&PlanetDef> {
         let chunk_center = coord.to_world_pos(cosmos_core::coord::LocalPos::new(16, 16, 16));
         self.planets.iter().find(|planet| {
-            let dx = (chunk_center.x - planet.center.x) as f64;
-            let dy = (chunk_center.y - planet.center.y) as f64;
-            let dz = (chunk_center.z - planet.center.z) as f64;
-            let max_radius = (planet.outer_atmosphere_radius() + 64) as f64;
-            dx * dx + dy * dy + dz * dz <= max_radius * max_radius
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "planet-relative distances and radii fit within f64 52-bit mantissa"
+            )]
+            let (dx, dy, dz, max_radius) = (
+                (chunk_center.x - planet.center.x) as f64,
+                (chunk_center.y - planet.center.y) as f64,
+                (chunk_center.z - planet.center.z) as f64,
+                (planet.outer_atmosphere_radius() + 64) as f64,
+            );
+            dx.mul_add(dx, dy.mul_add(dy, dz * dz)) <= max_radius * max_radius
         })
     }
 }

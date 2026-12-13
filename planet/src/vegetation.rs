@@ -11,10 +11,12 @@ use rustc_hash::FxHashSet;
 use serde::Deserialize;
 use thiserror::Error;
 
-/// Maximum radial/tangential extent of any generated tree from its surface
-/// anchor in metres. Strictly smaller than [`CHUNK_SIZE`] (`32 m`) so
-/// inspecting a chunk and its 26 immediate neighbours (`±1` chunk halo)
-/// captures every tree whose trunk, branches, or canopy can intersect it.
+/// Maximum radial or tangential extent of any generated tree from its surface
+/// anchor in metres.
+///
+/// Strictly smaller than [`CHUNK_SIZE`] (`32 m`) so inspecting a chunk and its
+/// 26 immediate neighbours (`±1` chunk halo) captures every tree whose trunk,
+/// branches, or canopy can intersect it.
 pub const MAX_TREE_EXTENT_M: f32 = 28.0;
 
 const MAX_LSYSTEM_LEN: usize = 1024;
@@ -26,65 +28,121 @@ const GOLDEN_ANGLE_RAD: f32 = 2.399_963_2;
 const SALT_LSYSTEM_RNG: u64 = 0x1575_7E30_5EED_0001;
 const SALT_CANOPY_RNG: u64 = 0xCA40_9710_5EED_0002;
 
+/// Compile-time static representation of a [`VegetationSpeciesDef`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticVegetationSpeciesDef {
+    /// Unique species name.
     pub name: &'static str,
+    /// Material ID used for trunk and branch voxels.
     pub trunk_material: u16,
+    /// Material ID used for leaf canopy voxels (`0` if leafless).
     pub leaf_material: u16,
+    /// L-system grammar and turtle geometry parameters.
     pub lsystem: StaticLSystemDef,
+    /// Space-colonization canopy parameters.
     pub canopy_algorithm: CanopyAlgorithm,
+    /// Ordered growth stage definitions from sapling to mature tree.
     pub growth_stages: &'static [TreeGrowthStage],
+    /// Biome names where this species can spawn.
     pub biomes: &'static [&'static str],
+    /// Minimum Poisson-disk spacing between trees of this species in metres.
     pub min_spacing: u8,
 }
 
+/// Compile-time static representation of an [`LSystemDef`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticLSystemDef {
+    /// Initial axiom string before expansion.
     pub axiom: &'static str,
+    /// Production rules applied during each iteration.
     pub rules: &'static [StaticLSystemRule],
+    /// Maximum number of L-system expansion iterations.
     pub iterations: u8,
+    /// Nominal step length per `'F'` command in metres.
     pub segment_length: u8,
+    /// Base branching turn angle in radians.
     pub branch_angle: f32,
+    /// Nominal trunk radius parameter in metres.
     pub trunk_radius: u8,
+    /// Stochastic angular and length jitter factor (`0.0..=1.0`).
     pub randomness: f32,
 }
 
+/// Compile-time static representation of an [`LSystemRule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StaticLSystemRule {
+    /// Grammar symbol matched by this rule.
     pub symbol: char,
+    /// Replacement string substituted for `symbol`.
     pub expansion: &'static str,
 }
 
+/// Fail-fast validation or TOML parsing error when loading [`VegetationRegistry`].
 #[derive(Debug, Error)]
 pub enum VegetationLoadError {
+    /// TOML deserialization failure.
     #[error("failed to parse vegetation TOML: {0}")]
     Toml(#[from] toml::de::Error),
+    /// Two species definitions shared the same name.
     #[error("duplicate vegetation species '{name}'")]
-    DuplicateSpecies { name: String },
+    DuplicateSpecies {
+        /// Duplicated species name.
+        name: String,
+    },
+    /// A species field violated physical or algorithmic bounds.
     #[error("vegetation species '{species}' has invalid field '{field}': {reason}")]
     InvalidField {
+        /// Name of the invalid species.
         species: String,
+        /// Name of the invalid field.
         field: &'static str,
+        /// Explanation of the violated invariant.
         reason: String,
     },
+    /// A species referenced a biome absent from [`BiomeRegistry`].
     #[error("vegetation species '{species}' references unknown biome '{biome}'")]
-    UnknownBiome { species: String, biome: String },
+    UnknownBiome {
+        /// Referencing species name.
+        species: String,
+        /// Missing biome name.
+        biome: String,
+    },
+    /// A biome referenced a vegetation species absent from [`VegetationRegistry`].
     #[error("biome '{biome}' references unknown vegetation species '{species}'")]
-    UnknownSpeciesInBiome { biome: String, species: String },
+    UnknownSpeciesInBiome {
+        /// Referencing biome name.
+        biome: String,
+        /// Missing species name.
+        species: String,
+    },
+    /// A biome and vegetation species did not list each other symmetrically.
     #[error("biome '{biome}' and vegetation species '{species}' do not reference each other")]
-    BiomeSpeciesMismatch { biome: String, species: String },
+    BiomeSpeciesMismatch {
+        /// Biome name in the mismatched pair.
+        biome: String,
+        /// Species name in the mismatched pair.
+        species: String,
+    },
+    /// A species referenced a material ID absent from [`MaterialRegistry`].
     #[error(
         "vegetation species '{species}' field '{field}' references unknown material {material}"
     )]
     UnknownMaterial {
+        /// Referencing species name.
         species: String,
+        /// Field containing the unknown material ID.
         field: &'static str,
+        /// Unrecognized material ID.
         material: MaterialId,
     },
+    /// A biome referenced a material ID absent from [`MaterialRegistry`].
     #[error("biome '{biome}' field '{field}' references unknown material {material}")]
     UnknownBiomeMaterial {
+        /// Referencing biome name.
         biome: String,
+        /// Field containing the unknown material ID.
         field: &'static str,
+        /// Unrecognized material ID.
         material: MaterialId,
     },
 }
@@ -118,6 +176,14 @@ pub fn validate_species_def(entry: &VegetationSpeciesDef) -> Result<(), Vegetati
             "must be strictly positive (>= 1 m)",
         ));
     }
+    validate_growth_stages_and_biomes(entry)?;
+    validate_lsystem_and_canopy(entry)?;
+    Ok(())
+}
+
+fn validate_growth_stages_and_biomes(
+    entry: &VegetationSpeciesDef,
+) -> Result<(), VegetationLoadError> {
     if entry.growth_stages.is_empty() {
         return Err(invalid_field(
             &entry.name,
@@ -175,6 +241,10 @@ pub fn validate_species_def(entry: &VegetationSpeciesDef) -> Result<(), Vegetati
             ));
         }
     }
+    Ok(())
+}
+
+fn validate_lsystem_and_canopy(entry: &VegetationSpeciesDef) -> Result<(), VegetationLoadError> {
     if entry.lsystem.axiom.is_empty() {
         return Err(invalid_field(
             &entry.name,
@@ -243,12 +313,19 @@ pub fn validate_species_def(entry: &VegetationSpeciesDef) -> Result<(), Vegetati
     Ok(())
 }
 
+/// Registry of validated procedural vegetation species definitions.
 #[derive(Debug, Default, Clone)]
 pub struct VegetationRegistry {
     species: Vec<VegetationSpeciesDef>,
 }
 
 impl VegetationRegistry {
+    /// Construct a [`VegetationRegistry`] from compile-time static species
+    /// definitions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any static species fails validation or has a duplicate name.
     #[must_use]
     pub fn from_static_species(species: &'static [StaticVegetationSpeciesDef]) -> Self {
         Self::new(
@@ -288,6 +365,11 @@ impl VegetationRegistry {
         )
     }
 
+    /// Construct a [`VegetationRegistry`] from validated species definitions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if validation fails or duplicate species names are present.
     #[must_use]
     pub fn new(species: Vec<VegetationSpeciesDef>) -> Self {
         Self::try_new(species).unwrap_or_else(|error| panic!("{error}"))
@@ -312,6 +394,17 @@ impl VegetationRegistry {
         Ok(Self { species })
     }
 
+    /// Parse a vegetation registry from a TOML string and validate species
+    /// fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`toml::de::Error`] if TOML parsing fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any parsed species violates [`validate_species_def`] or has a
+    /// duplicate name.
     pub fn from_toml_str(input: &str) -> Result<Self, toml::de::Error> {
         #[derive(Deserialize)]
         struct VegetationTable {
@@ -460,22 +553,25 @@ impl VegetationRegistry {
         Ok(())
     }
 
+    /// Look up a vegetation species definition by unique name.
     #[must_use]
     pub fn get_by_name(&self, name: &str) -> Option<&VegetationSpeciesDef> {
         self.species.iter().find(|entry| entry.name == name)
     }
 
+    /// Number of registered vegetation species.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.species.len()
     }
 
     /// Whether this holds nothing at all.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.species.is_empty()
     }
 
+    /// Iterate over all registered vegetation species definitions.
     pub fn iter(&self) -> impl Iterator<Item = &VegetationSpeciesDef> {
         self.species.iter()
     }
@@ -505,15 +601,20 @@ impl VegetationRegistry {
 /// (`+Y` aligned to planetary radial `r_hat`, origin at surface anchor).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BranchSegment {
+    /// Segment start position in local tangent metres.
     pub start: [f32; 3],
+    /// Segment end position in local tangent metres.
     pub end: [f32; 3],
+    /// Cylinder radius in metres.
     pub radius_m: f32,
 }
 
 /// A spherical leaf cluster in the tree's local tangent frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LeafCluster {
+    /// Cluster sphere center in local tangent metres.
     pub center: [f32; 3],
+    /// Cluster sphere radius in metres.
     pub radius_m: f32,
 }
 
@@ -521,17 +622,24 @@ pub struct LeafCluster {
 /// tangent space (`+Y = r_hat`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TreeSkeleton {
+    /// Trunk and branch cylindrical segments.
     pub segments: Vec<BranchSegment>,
+    /// Terminal leaf canopy spheres.
     pub leaves: Vec<LeafCluster>,
+    /// Conservative spherical bounding radius around the local origin in metres.
     pub bounding_radius_m: f32,
 }
 
 /// Deterministic surface tree anchor selected by spherical Poisson-disk sampling.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TreeAnchor<'a> {
+    /// World voxel coordinate of the surface anchor.
     pub world_pos: WorldPos,
+    /// Outward planetary unit normal at `world_pos`.
     pub r_hat: [f64; 3],
+    /// Local terrain surface radius from the planet center in metres.
     pub surface_radius: f64,
+    /// Selected vegetation species definition.
     pub species: &'a VegetationSpeciesDef,
 }
 
@@ -544,32 +652,37 @@ impl DeterministicRng {
     fn from_anchor(seed: u64, anchor: WorldPos, species_name: &str, salt: u64) -> Self {
         let mut h = seed
             ^ salt
-            ^ (anchor.x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (anchor.y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-            ^ (anchor.z as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ^ anchor.x.cast_unsigned().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ anchor.y.cast_unsigned().wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ anchor.z.cast_unsigned().wrapping_mul(0x94D0_49BB_1331_11EB);
         for byte in species_name.as_bytes() {
             h = h.wrapping_mul(0x1000_0000_01B3) ^ u64::from(*byte);
         }
         Self { state: mix64(h) }
     }
 
-    fn next_u64(&mut self) -> u64 {
+    const fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         mix64(self.state)
     }
 
     fn next_f32(&mut self) -> f32 {
         // 24-bit uniform mantissa in [0, 1).
-        ((self.next_u64() >> 40) as f32) * (1.0 / ((1u32 << 24) as f32))
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "24-bit shifted mantissa fits exactly in f32"
+        )]
+        let mantissa = (self.next_u64() >> 40) as f32;
+        mantissa * (1.0 / 16_777_216.0_f32)
     }
 
     fn next_signed(&mut self) -> f32 {
-        self.next_f32() * 2.0 - 1.0
+        self.next_f32().mul_add(2.0, -1.0)
     }
 }
 
 #[inline]
-fn mix64(mut x: u64) -> u64 {
+const fn mix64(mut x: u64) -> u64 {
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 27;
@@ -621,6 +734,10 @@ struct TurtleState {
 
 /// Evaluate a deterministic L-system + space-colonization tree skeleton in the
 /// local tangent frame (`+Y = r_hat`, origin `[0, 0, 0]` at `anchor`).
+///
+/// # Panics
+///
+/// Panics if `species.growth_stages` is empty.
 #[must_use]
 pub fn generate_tree_skeleton(
     species: &VegetationSpeciesDef,
@@ -647,6 +764,10 @@ pub fn generate_tree_skeleton(
     // Compute the longest continuous 'F' chain so step lengths scale cleanly to
     // the species' mature height while guaranteeing all voxels stay strictly
     // inside `MAX_TREE_EXTENT_M` (preventing cross-chunk horizon clipping).
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "forward chain length <= MAX_LSYSTEM_LEN (1024), exact in f32"
+    )]
     let max_f_chain = max_lsystem_forward_chain(&expanded).max(1) as f32;
     let target_trunk_h = f32::from(mature_stage.trunk_height.max(2));
     let base_trunk_h = if has_canopy {
@@ -658,13 +779,9 @@ pub fn generate_tree_skeleton(
     let crown_budget = (max_skeleton_reach - base_trunk_h).max(2.0);
     let desired_crown_h = (target_trunk_h * 0.95).clamp(3.0, crown_budget);
     let step_len = (desired_crown_h / max_f_chain).min(raw_step).max(0.75);
-
     let base_radius = (f32::from(species.lsystem.trunk_radius.max(1)) * 0.45).clamp(0.45, 1.35);
 
     let mut segments = Vec::new();
-    let mut tips = Vec::new();
-
-    // Root trunk segment rising along +Y (+r_hat) from the surface anchor.
     let trunk_top = [0.0_f32, base_trunk_h, 0.0_f32];
     segments.push(BranchSegment {
         start: [0.0, 0.0, 0.0],
@@ -672,84 +789,17 @@ pub fn generate_tree_skeleton(
         radius_m: base_radius,
     });
 
-    let init_yaw = rng.next_f32() * TAU;
-    let mut turtle = TurtleState {
-        pos: trunk_top,
-        heading: [0.0, 1.0, 0.0],
-        right: [init_yaw.cos(), 0.0, init_yaw.sin()],
-        forward: [-init_yaw.sin(), 0.0, init_yaw.cos()],
-        depth: 0,
-        moved: false,
-    };
-    let mut stack: Vec<TurtleState> = Vec::new();
-    let base_angle = species.lsystem.branch_angle;
-    let randomness = species.lsystem.randomness;
-
-    for symbol in expanded.chars() {
-        match symbol {
-            'F' => {
-                let jitter = 1.0 + rng.next_signed() * randomness * 0.25;
-                let len = (step_len * jitter).max(0.5);
-                let mut next_pos = [
-                    turtle.pos[0] + turtle.heading[0] * len,
-                    (turtle.pos[1] + turtle.heading[1] * len).max(1.0),
-                    turtle.pos[2] + turtle.heading[2] * len,
-                ];
-                let reach = vec3_len(next_pos);
-                if reach > max_skeleton_reach {
-                    let s = max_skeleton_reach / reach;
-                    next_pos = [next_pos[0] * s, next_pos[1] * s, next_pos[2] * s];
-                }
-                let radius = (base_radius * 0.76_f32.powi(i32::from(turtle.depth))).max(0.45);
-                segments.push(BranchSegment {
-                    start: turtle.pos,
-                    end: next_pos,
-                    radius_m: radius,
-                });
-                turtle.pos = next_pos;
-                turtle.moved = true;
-            }
-            '+' => {
-                let angle = base_angle * (1.0 + rng.next_signed() * randomness * 0.3);
-                rotate_turtle_pitch(&mut turtle, angle);
-                rotate_turtle_roll(&mut turtle, GOLDEN_ANGLE_RAD);
-            }
-            '-' => {
-                let angle = base_angle * (1.0 + rng.next_signed() * randomness * 0.3);
-                rotate_turtle_pitch(&mut turtle, -angle);
-                rotate_turtle_roll(&mut turtle, -GOLDEN_ANGLE_RAD);
-            }
-            '&' => {
-                let angle = base_angle * (1.0 + rng.next_signed() * randomness * 0.3);
-                rotate_turtle_yaw(&mut turtle, angle);
-            }
-            '^' => {
-                let angle = base_angle * (1.0 + rng.next_signed() * randomness * 0.3);
-                rotate_turtle_yaw(&mut turtle, -angle);
-            }
-            '\\' => rotate_turtle_roll(&mut turtle, base_angle),
-            '/' => rotate_turtle_roll(&mut turtle, -base_angle),
-            '[' => {
-                stack.push(turtle);
-                turtle.depth = turtle.depth.saturating_add(1);
-                turtle.moved = false;
-                // Spread side branches evenly in 3D azimuth.
-                rotate_turtle_roll(&mut turtle, GOLDEN_ANGLE_RAD);
-            }
-            ']' => {
-                if turtle.moved {
-                    tips.push(turtle.pos);
-                }
-                if let Some(saved) = stack.pop() {
-                    turtle = saved;
-                }
-            }
-            _ => {}
-        }
-    }
-    if turtle.moved || tips.is_empty() {
-        tips.push(turtle.pos);
-    }
+    let tips = interpret_lsystem_turtle(
+        &expanded,
+        trunk_top,
+        step_len,
+        base_radius,
+        species.lsystem.branch_angle,
+        species.lsystem.randomness,
+        max_skeleton_reach,
+        &mut rng,
+        &mut segments,
+    );
 
     // Stage 3: Runions space colonization refines canopy branch tips toward
     // attraction points inside the crown envelope.
@@ -803,6 +853,101 @@ pub fn generate_tree_skeleton(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal L-system turtle pass carries precomputed skeleton bounds"
+)]
+fn interpret_lsystem_turtle(
+    expanded: &str,
+    trunk_top: [f32; 3],
+    step_len: f32,
+    base_radius: f32,
+    base_angle: f32,
+    randomness: f32,
+    max_skeleton_reach: f32,
+    rng: &mut DeterministicRng,
+    segments: &mut Vec<BranchSegment>,
+) -> Vec<[f32; 3]> {
+    let mut tips = Vec::new();
+    let init_yaw = rng.next_f32() * TAU;
+    let mut turtle = TurtleState {
+        pos: trunk_top,
+        heading: [0.0, 1.0, 0.0],
+        right: [init_yaw.cos(), 0.0, init_yaw.sin()],
+        forward: [-init_yaw.sin(), 0.0, init_yaw.cos()],
+        depth: 0,
+        moved: false,
+    };
+    let mut stack: Vec<TurtleState> = Vec::new();
+
+    for symbol in expanded.chars() {
+        match symbol {
+            'F' => {
+                let jitter = (rng.next_signed() * randomness).mul_add(0.25, 1.0);
+                let len = (step_len * jitter).max(0.5);
+                let mut next_pos = [
+                    turtle.heading[0].mul_add(len, turtle.pos[0]),
+                    turtle.heading[1].mul_add(len, turtle.pos[1]).max(1.0),
+                    turtle.heading[2].mul_add(len, turtle.pos[2]),
+                ];
+                let reach = vec3_len(next_pos);
+                if reach > max_skeleton_reach {
+                    let s = max_skeleton_reach / reach;
+                    next_pos = [next_pos[0] * s, next_pos[1] * s, next_pos[2] * s];
+                }
+                let radius = (base_radius * 0.76_f32.powi(i32::from(turtle.depth))).max(0.45);
+                segments.push(BranchSegment {
+                    start: turtle.pos,
+                    end: next_pos,
+                    radius_m: radius,
+                });
+                turtle.pos = next_pos;
+                turtle.moved = true;
+            }
+            '+' => {
+                let angle = base_angle * (rng.next_signed() * randomness).mul_add(0.3, 1.0);
+                rotate_turtle_pitch(&mut turtle, angle);
+                rotate_turtle_roll(&mut turtle, GOLDEN_ANGLE_RAD);
+            }
+            '-' => {
+                let angle = base_angle * (rng.next_signed() * randomness).mul_add(0.3, 1.0);
+                rotate_turtle_pitch(&mut turtle, -angle);
+                rotate_turtle_roll(&mut turtle, -GOLDEN_ANGLE_RAD);
+            }
+            '&' => {
+                let angle = base_angle * (rng.next_signed() * randomness).mul_add(0.3, 1.0);
+                rotate_turtle_yaw(&mut turtle, angle);
+            }
+            '^' => {
+                let angle = base_angle * (rng.next_signed() * randomness).mul_add(0.3, 1.0);
+                rotate_turtle_yaw(&mut turtle, -angle);
+            }
+            '\\' => rotate_turtle_roll(&mut turtle, base_angle),
+            '/' => rotate_turtle_roll(&mut turtle, -base_angle),
+            '[' => {
+                stack.push(turtle);
+                turtle.depth = turtle.depth.saturating_add(1);
+                turtle.moved = false;
+                // Spread side branches evenly in 3D azimuth.
+                rotate_turtle_roll(&mut turtle, GOLDEN_ANGLE_RAD);
+            }
+            ']' => {
+                if turtle.moved {
+                    tips.push(turtle.pos);
+                }
+                if let Some(saved) = stack.pop() {
+                    turtle = saved;
+                }
+            }
+            _ => {}
+        }
+    }
+    if turtle.moved || tips.is_empty() {
+        tips.push(turtle.pos);
+    }
+    tips
+}
+
 fn run_space_colonization(
     species: &VegetationSpeciesDef,
     mature_stage: &TreeGrowthStage,
@@ -819,46 +964,15 @@ fn run_space_colonization(
     let kill_sq = kill_r * kill_r;
     let step_m = kill_r.clamp(0.75, 2.25);
 
-    // Compute crown bounding envelope from L-system tips + canopy parameters.
-    let mut min_y = f32::MAX;
-    let mut max_y = base_trunk_h;
-    let mut max_horiz = 1.0_f32;
-    for tip in initial_tips {
-        min_y = min_y.min(tip[1]);
-        max_y = max_y.max(tip[1]);
-        max_horiz = max_horiz.max((tip[0] * tip[0] + tip[2] * tip[2]).sqrt());
-    }
-    if min_y > max_y {
-        min_y = base_trunk_h;
-    }
-
-    let crown_center_y = ((min_y + max_y) * 0.5 + influence_r * 0.2)
-        .clamp(base_trunk_h + 1.0, max_skeleton_reach - 1.5);
-    let crown_ry = (((max_y - min_y) * 0.5 + influence_r * 0.55).max(2.0))
-        .min((max_skeleton_reach - crown_center_y).max(1.5));
-    let crown_rx = (max_horiz + influence_r * 0.65)
-        .max(f32::from(mature_stage.canopy_radius.max(2)))
-        .min(max_skeleton_reach * 0.85);
-
-    let attractor_count = usize::from(algo.attraction_points).min(MAX_COLONIZATION_ATTRACTORS);
-    let mut attractors: Vec<[f32; 3]> = Vec::with_capacity(attractor_count);
-    for _ in 0..attractor_count {
-        // Uniform sample inside unit sphere using spherical coordinates.
-        let z = rng.next_signed();
-        let phi = rng.next_f32() * TAU;
-        let r_xy = (1.0 - z * z).max(0.0).sqrt();
-        let rad = rng.next_f32().cbrt();
-        let px = rad * r_xy * phi.cos() * crown_rx;
-        let py = (crown_center_y + rad * z * crown_ry).max(base_trunk_h + 0.5);
-        let pz = rad * r_xy * phi.sin() * crown_rx;
-        let mut p = [px, py, pz];
-        let len = vec3_len(p);
-        if len > max_skeleton_reach {
-            let s = max_skeleton_reach / len;
-            p = [p[0] * s, p[1] * s, p[2] * s];
-        }
-        attractors.push(p);
-    }
+    let mut attractors = sample_crown_attractors(
+        algo.attraction_points,
+        influence_r,
+        f32::from(mature_stage.canopy_radius.max(2)),
+        initial_tips,
+        base_trunk_h,
+        max_skeleton_reach,
+        rng,
+    );
 
     let mut nodes: Vec<[f32; 3]> = initial_tips.to_vec();
     if nodes.is_empty() {
@@ -870,80 +984,17 @@ fn run_space_colonization(
         if attractors.is_empty() || nodes.len() >= MAX_COLONIZATION_NODES {
             break;
         }
-        let mut acc_dir = vec![[0.0_f32; 3]; nodes.len()];
-        let mut acc_count = vec![0u32; nodes.len()];
-        let mut alive = vec![true; attractors.len()];
-
-        for (a_idx, &attr) in attractors.iter().enumerate() {
-            let mut nearest_idx = None;
-            let mut nearest_d2 = influence_sq;
-            for (n_idx, &node) in nodes.iter().enumerate() {
-                let d2 = vec3_dist_sq(attr, node);
-                if d2 < kill_sq {
-                    alive[a_idx] = false;
-                    nearest_idx = None;
-                    break;
-                }
-                if d2 < nearest_d2 {
-                    nearest_d2 = d2;
-                    nearest_idx = Some(n_idx);
-                }
-            }
-            if let Some(n_idx) = nearest_idx {
-                let node = nodes[n_idx];
-                let d = nearest_d2.sqrt().max(1e-5);
-                acc_dir[n_idx][0] += (attr[0] - node[0]) / d;
-                acc_dir[n_idx][1] += (attr[1] - node[1]) / d;
-                acc_dir[n_idx][2] += (attr[2] - node[2]) / d;
-                acc_count[n_idx] += 1;
-            }
-        }
-
-        let mut added = 0usize;
-        let current_len = nodes.len();
-        for n_idx in 0..current_len {
-            if acc_count[n_idx] == 0 || nodes.len() >= MAX_COLONIZATION_NODES {
-                continue;
-            }
-            let dir = vec3_normalize(acc_dir[n_idx]);
-            let parent = nodes[n_idx];
-            let mut child = [
-                parent[0] + dir[0] * step_m,
-                (parent[1] + dir[1] * step_m).max(1.0),
-                parent[2] + dir[2] * step_m,
-            ];
-            let reach = vec3_len(child);
-            if reach > max_skeleton_reach {
-                let s = max_skeleton_reach / reach;
-                child = [child[0] * s, child[1] * s, child[2] * s];
-            }
-            // Avoid stalling if a duplicate point already exists nearby.
-            if nodes
-                .iter()
-                .any(|&existing| vec3_dist_sq(existing, child) < 0.25)
-            {
-                continue;
-            }
-            has_children[n_idx] = true;
-            segments.push(BranchSegment {
-                start: parent,
-                end: child,
-                radius_m: 0.45,
-            });
-            nodes.push(child);
-            has_children.push(false);
-            added += 1;
-        }
-
-        let mut write = 0usize;
-        for read in 0..attractors.len() {
-            if alive[read] {
-                attractors[write] = attractors[read];
-                write += 1;
-            }
-        }
-        attractors.truncate(write);
-
+        let mut added = step_space_colonization(
+            &mut attractors,
+            &mut nodes,
+            &mut has_children,
+            segments,
+            influence_sq,
+            kill_sq,
+            step_m,
+            max_skeleton_reach,
+        );
+        let _ = &mut added;
         if added == 0 {
             break;
         }
@@ -961,10 +1012,159 @@ fn run_space_colonization(
     result
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal space-colonization step mutates shared branch state"
+)]
+fn step_space_colonization(
+    attractors: &mut Vec<[f32; 3]>,
+    nodes: &mut Vec<[f32; 3]>,
+    has_children: &mut Vec<bool>,
+    segments: &mut Vec<BranchSegment>,
+    influence_sq: f32,
+    kill_sq: f32,
+    step_m: f32,
+    max_skeleton_reach: f32,
+) -> usize {
+    let mut acc_dir = vec![[0.0_f32; 3]; nodes.len()];
+    let mut acc_count = vec![0u32; nodes.len()];
+    let mut alive = vec![true; attractors.len()];
+
+    for (a_idx, &attr) in attractors.iter().enumerate() {
+        let mut nearest_idx = None;
+        let mut nearest_d2 = influence_sq;
+        for (n_idx, &node) in nodes.iter().enumerate() {
+            let d2 = vec3_dist_sq(attr, node);
+            if d2 < kill_sq {
+                alive[a_idx] = false;
+                nearest_idx = None;
+                break;
+            }
+            if d2 < nearest_d2 {
+                nearest_d2 = d2;
+                nearest_idx = Some(n_idx);
+            }
+        }
+        if let Some(n_idx) = nearest_idx {
+            let node = nodes[n_idx];
+            let d = nearest_d2.sqrt().max(1e-5);
+            acc_dir[n_idx][0] += (attr[0] - node[0]) / d;
+            acc_dir[n_idx][1] += (attr[1] - node[1]) / d;
+            acc_dir[n_idx][2] += (attr[2] - node[2]) / d;
+            acc_count[n_idx] += 1;
+        }
+    }
+
+    let mut added = 0usize;
+    let current_len = nodes.len();
+    for n_idx in 0..current_len {
+        if acc_count[n_idx] == 0 || nodes.len() >= MAX_COLONIZATION_NODES {
+            continue;
+        }
+        let dir = vec3_normalize(acc_dir[n_idx]);
+        let parent = nodes[n_idx];
+        let mut child = [
+            dir[0].mul_add(step_m, parent[0]),
+            dir[1].mul_add(step_m, parent[1]).max(1.0),
+            dir[2].mul_add(step_m, parent[2]),
+        ];
+        let reach = vec3_len(child);
+        if reach > max_skeleton_reach {
+            let s = max_skeleton_reach / reach;
+            child = [child[0] * s, child[1] * s, child[2] * s];
+        }
+        // Avoid stalling if a duplicate point already exists nearby.
+        if nodes
+            .iter()
+            .any(|&existing| vec3_dist_sq(existing, child) < 0.25)
+        {
+            continue;
+        }
+        has_children[n_idx] = true;
+        segments.push(BranchSegment {
+            start: parent,
+            end: child,
+            radius_m: 0.45,
+        });
+        nodes.push(child);
+        has_children.push(false);
+        added += 1;
+    }
+
+    let mut write = 0usize;
+    for read in 0..attractors.len() {
+        if alive[read] {
+            attractors[write] = attractors[read];
+            write += 1;
+        }
+    }
+    attractors.truncate(write);
+    added
+}
+
+fn sample_crown_attractors(
+    attraction_points: u16,
+    influence_r: f32,
+    min_canopy_radius: f32,
+    initial_tips: &[[f32; 3]],
+    base_trunk_h: f32,
+    max_skeleton_reach: f32,
+    rng: &mut DeterministicRng,
+) -> Vec<[f32; 3]> {
+    let mut min_y = f32::MAX;
+    let mut max_y = base_trunk_h;
+    let mut max_horiz = 1.0_f32;
+    for tip in initial_tips {
+        min_y = min_y.min(tip[1]);
+        max_y = max_y.max(tip[1]);
+        max_horiz = max_horiz.max(tip[0].hypot(tip[2]));
+    }
+    if min_y > max_y {
+        min_y = base_trunk_h;
+    }
+
+    let crown_center_y = influence_r
+        .mul_add(0.2, f32::midpoint(min_y, max_y))
+        .clamp(base_trunk_h + 1.0, max_skeleton_reach - 1.5);
+    let crown_vert_radius = ((max_y - min_y).mul_add(0.5, influence_r * 0.55).max(2.0))
+        .min((max_skeleton_reach - crown_center_y).max(1.5));
+    let crown_horiz_radius = influence_r
+        .mul_add(0.65, max_horiz)
+        .max(min_canopy_radius)
+        .min(max_skeleton_reach * 0.85);
+
+    let attractor_count = usize::from(attraction_points).min(MAX_COLONIZATION_ATTRACTORS);
+    let mut attractors: Vec<[f32; 3]> = Vec::with_capacity(attractor_count);
+    for _ in 0..attractor_count {
+        // Uniform sample inside unit sphere using spherical coordinates.
+        let z = rng.next_signed();
+        let phi = rng.next_f32() * TAU;
+        let r_xy = z.mul_add(-z, 1.0).max(0.0).sqrt();
+        let rad = rng.next_f32().cbrt();
+        let px = rad * r_xy * phi.cos() * crown_horiz_radius;
+        let py = (rad * z)
+            .mul_add(crown_vert_radius, crown_center_y)
+            .max(base_trunk_h + 0.5);
+        let pz = rad * r_xy * phi.sin() * crown_horiz_radius;
+        let mut p = [px, py, pz];
+        let len = vec3_len(p);
+        if len > max_skeleton_reach {
+            let s = max_skeleton_reach / len;
+            p = [p[0] * s, p[1] * s, p[2] * s];
+        }
+        attractors.push(p);
+    }
+    attractors
+}
+
 /// Fast AABB overlap test between a tree's conservative spherical bound
 /// (`anchor ± extent_m`) and a target chunk `coord`.
 #[must_use]
 pub fn tree_may_intersect_chunk(anchor: WorldPos, extent_m: f32, coord: ChunkCoord) -> bool {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "tree extent is bounded by MAX_TREE_EXTENT_M (28 m)"
+    )]
     let r = extent_m.ceil() as i64;
     let min_x = i64::from(coord.x) * CHUNK_SIZE_I64;
     let min_y = i64::from(coord.y) * CHUNK_SIZE_I64;
@@ -979,6 +1179,18 @@ pub fn tree_may_intersect_chunk(anchor: WorldPos, extent_m: f32, coord: ChunkCoo
         && anchor.y - r <= max_y
         && anchor.z + r >= min_z
         && anchor.z - r <= max_z
+}
+
+#[inline]
+fn local_pos_in_chunk(wx: i64, wy: i64, wz: i64, min_x: i64, min_y: i64, min_z: i64) -> LocalPos {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "coordinates are clamped within 0..CHUNK_SIZE"
+    )]
+    let (lx, ly, lz) = ((wx - min_x) as u8, (wy - min_y) as u8, (wz - min_z) as u8);
+    debug_assert!(usize::from(lx) < CHUNK_SIZE);
+    LocalPos::new(lx, ly, lz)
 }
 
 /// Rasterise a [`TreeSkeleton`] oriented along the local orthonormal tangent
@@ -1001,18 +1213,54 @@ pub fn rasterise_tree_in_chunk<F>(
     let max_x = min_x + CHUNK_SIZE_I64 - 1;
     let max_y = min_y + CHUNK_SIZE_I64 - 1;
     let max_z = min_z + CHUNK_SIZE_I64 - 1;
+    let bounds = (min_x, max_x, min_y, max_y, min_z, max_z);
 
-    // 1. Stamp trunk & branch cylinders (priority over leaves).
-    for seg in &skeleton.segments {
+    rasterise_branch_segments(
+        &skeleton.segments,
+        anchor,
+        frame,
+        trunk_material,
+        bounds,
+        &mut stamp,
+    );
+    if leaf_material != 0 {
+        rasterise_leaf_clusters(
+            &skeleton.leaves,
+            anchor,
+            frame,
+            leaf_material,
+            bounds,
+            &mut stamp,
+        );
+    }
+}
+
+fn rasterise_branch_segments<F>(
+    segments: &[BranchSegment],
+    anchor: WorldPos,
+    frame: ([f64; 3], [f64; 3], [f64; 3]),
+    trunk_material: MaterialId,
+    (min_x, max_x, min_y, max_y, min_z, max_z): (i64, i64, i64, i64, i64, i64),
+    stamp: &mut F,
+) where
+    F: FnMut(LocalPos, WorldPos, MaterialId, bool),
+{
+    for seg in segments {
         let p0 = local_to_world_f64(anchor, frame, seg.start);
         let p1 = local_to_world_f64(anchor, frame, seg.end);
         let r = f64::from(seg.radius_m);
-        let bx0 = (p0[0].min(p1[0]) - r).floor() as i64;
-        let bx1 = (p0[0].max(p1[0]) + r).ceil() as i64;
-        let by0 = (p0[1].min(p1[1]) - r).floor() as i64;
-        let by1 = (p0[1].max(p1[1]) + r).ceil() as i64;
-        let bz0 = (p0[2].min(p1[2]) - r).floor() as i64;
-        let bz1 = (p0[2].max(p1[2]) + r).ceil() as i64;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "world tree coordinates fit in i64"
+        )]
+        let (bx0, bx1, by0, by1, bz0, bz1) = (
+            (p0[0].min(p1[0]) - r).floor() as i64,
+            (p0[0].max(p1[0]) + r).ceil() as i64,
+            (p0[1].min(p1[1]) - r).floor() as i64,
+            (p0[1].max(p1[1]) + r).ceil() as i64,
+            (p0[2].min(p1[2]) - r).floor() as i64,
+            (p0[2].max(p1[2]) + r).ceil() as i64,
+        );
 
         let cx0 = bx0.max(min_x);
         let cx1 = bx1.min(max_x);
@@ -1028,14 +1276,14 @@ pub fn rasterise_tree_in_chunk<F>(
         for wz in cz0..=cz1 {
             for wy in cy0..=cy1 {
                 for wx in cx0..=cx1 {
-                    let d2 = point_to_segment_dist_sq([wx as f64, wy as f64, wz as f64], p0, p1);
-                    if d2 <= r_sq {
-                        let lx = (wx - min_x) as u8;
-                        let ly = (wy - min_y) as u8;
-                        let lz = (wz - min_z) as u8;
-                        debug_assert!(usize::from(lx) < CHUNK_SIZE);
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "voxel coordinates near planet surface fit in f64 52-bit mantissa"
+                    )]
+                    let pt = [wx as f64, wy as f64, wz as f64];
+                    if point_to_segment_dist_sq(pt, p0, p1) <= r_sq {
                         stamp(
-                            LocalPos::new(lx, ly, lz),
+                            local_pos_in_chunk(wx, wy, wz, min_x, min_y, min_z),
                             WorldPos {
                                 x: wx,
                                 y: wy,
@@ -1049,43 +1297,56 @@ pub fn rasterise_tree_in_chunk<F>(
             }
         }
     }
+}
 
-    // 2. Stamp space-colonized leaf spheres.
-    if leaf_material != 0 {
-        for leaf in &skeleton.leaves {
-            let c = local_to_world_f64(anchor, frame, leaf.center);
-            let r = f64::from(leaf.radius_m);
-            let cx0 = ((c[0] - r).floor() as i64).max(min_x);
-            let cx1 = ((c[0] + r).ceil() as i64).min(max_x);
-            let cy0 = ((c[1] - r).floor() as i64).max(min_y);
-            let cy1 = ((c[1] + r).ceil() as i64).min(max_y);
-            let cz0 = ((c[2] - r).floor() as i64).max(min_z);
-            let cz1 = ((c[2] + r).ceil() as i64).min(max_z);
-            if cx0 > cx1 || cy0 > cy1 || cz0 > cz1 {
-                continue;
-            }
-            let r_sq = r * r;
-            for wz in cz0..=cz1 {
-                for wy in cy0..=cy1 {
-                    for wx in cx0..=cx1 {
-                        let dx = wx as f64 - c[0];
-                        let dy = wy as f64 - c[1];
-                        let dz = wz as f64 - c[2];
-                        if dx * dx + dy * dy + dz * dz <= r_sq {
-                            let lx = (wx - min_x) as u8;
-                            let ly = (wy - min_y) as u8;
-                            let lz = (wz - min_z) as u8;
-                            stamp(
-                                LocalPos::new(lx, ly, lz),
-                                WorldPos {
-                                    x: wx,
-                                    y: wy,
-                                    z: wz,
-                                },
-                                leaf_material,
-                                false,
-                            );
-                        }
+fn rasterise_leaf_clusters<F>(
+    leaves: &[LeafCluster],
+    anchor: WorldPos,
+    frame: ([f64; 3], [f64; 3], [f64; 3]),
+    leaf_material: MaterialId,
+    (min_x, max_x, min_y, max_y, min_z, max_z): (i64, i64, i64, i64, i64, i64),
+    stamp: &mut F,
+) where
+    F: FnMut(LocalPos, WorldPos, MaterialId, bool),
+{
+    for leaf in leaves {
+        let c = local_to_world_f64(anchor, frame, leaf.center);
+        let r = f64::from(leaf.radius_m);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "world tree coordinates fit in i64"
+        )]
+        let (cx0, cx1, cy0, cy1, cz0, cz1) = (
+            ((c[0] - r).floor() as i64).max(min_x),
+            ((c[0] + r).ceil() as i64).min(max_x),
+            ((c[1] - r).floor() as i64).max(min_y),
+            ((c[1] + r).ceil() as i64).min(max_y),
+            ((c[2] - r).floor() as i64).max(min_z),
+            ((c[2] + r).ceil() as i64).min(max_z),
+        );
+        if cx0 > cx1 || cy0 > cy1 || cz0 > cz1 {
+            continue;
+        }
+        let r_sq = r * r;
+        for wz in cz0..=cz1 {
+            for wy in cy0..=cy1 {
+                for wx in cx0..=cx1 {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "voxel coordinates near planet surface fit in f64 52-bit mantissa"
+                    )]
+                    let (dx, dy, dz) = (wx as f64 - c[0], wy as f64 - c[1], wz as f64 - c[2]);
+                    if dx.mul_add(dx, dy.mul_add(dy, dz * dz)) <= r_sq {
+                        stamp(
+                            local_pos_in_chunk(wx, wy, wz, min_x, min_y, min_z),
+                            WorldPos {
+                                x: wx,
+                                y: wy,
+                                z: wz,
+                            },
+                            leaf_material,
+                            false,
+                        );
                     }
                 }
             }
@@ -1102,26 +1363,31 @@ fn local_to_world_f64(
     let lx = f64::from(local[0]);
     let ly = f64::from(local[1]);
     let lz = f64::from(local[2]);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "tree anchor coordinates fit in f64 52-bit mantissa"
+    )]
+    let (ax, ay, az) = (anchor.x as f64, anchor.y as f64, anchor.z as f64);
     [
-        anchor.x as f64 + u[0] * lx + up[0] * ly + v[0] * lz,
-        anchor.y as f64 + u[1] * lx + up[1] * ly + v[1] * lz,
-        anchor.z as f64 + u[2] * lx + up[2] * ly + v[2] * lz,
+        v[0].mul_add(lz, up[0].mul_add(ly, u[0].mul_add(lx, ax))),
+        v[1].mul_add(lz, up[1].mul_add(ly, u[1].mul_add(lx, ay))),
+        v[2].mul_add(lz, up[2].mul_add(ly, u[2].mul_add(lx, az))),
     ]
 }
 
 fn point_to_segment_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
     let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
-    let ab_len_sq = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    let ab_len_sq = ab[0].mul_add(ab[0], ab[1].mul_add(ab[1], ab[2] * ab[2]));
     let t = if ab_len_sq > 1e-9 {
-        ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / ab_len_sq).clamp(0.0, 1.0)
+        (ap[0].mul_add(ab[0], ap[1].mul_add(ab[1], ap[2] * ab[2])) / ab_len_sq).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let dx = p[0] - (a[0] + ab[0] * t);
-    let dy = p[1] - (a[1] + ab[1] * t);
-    let dz = p[2] - (a[2] + ab[2] * t);
-    dx * dx + dy * dy + dz * dz
+    let dx = p[0] - ab[0].mul_add(t, a[0]);
+    let dy = p[1] - ab[1].mul_add(t, a[1]);
+    let dz = p[2] - ab[2].mul_add(t, a[2]);
+    dx.mul_add(dx, dy.mul_add(dy, dz * dz))
 }
 
 fn max_lsystem_forward_chain(expanded: &str) -> u32 {
@@ -1147,14 +1413,14 @@ fn rotate_turtle_pitch(turtle: &mut TurtleState, angle: f32) {
     let h = turtle.heading;
     let r = turtle.right;
     turtle.heading = vec3_normalize([
-        h[0] * c + r[0] * s,
-        h[1] * c + r[1] * s,
-        h[2] * c + r[2] * s,
+        h[0].mul_add(c, r[0] * s),
+        h[1].mul_add(c, r[1] * s),
+        h[2].mul_add(c, r[2] * s),
     ]);
     turtle.right = vec3_normalize([
-        r[0] * c - h[0] * s,
-        r[1] * c - h[1] * s,
-        r[2] * c - h[2] * s,
+        r[0].mul_add(c, -(h[0] * s)),
+        r[1].mul_add(c, -(h[1] * s)),
+        r[2].mul_add(c, -(h[2] * s)),
     ]);
 }
 
@@ -1163,14 +1429,14 @@ fn rotate_turtle_yaw(turtle: &mut TurtleState, angle: f32) {
     let h = turtle.heading;
     let f = turtle.forward;
     turtle.heading = vec3_normalize([
-        h[0] * c + f[0] * s,
-        h[1] * c + f[1] * s,
-        h[2] * c + f[2] * s,
+        h[0].mul_add(c, f[0] * s),
+        h[1].mul_add(c, f[1] * s),
+        h[2].mul_add(c, f[2] * s),
     ]);
     turtle.forward = vec3_normalize([
-        f[0] * c - h[0] * s,
-        f[1] * c - h[1] * s,
-        f[2] * c - h[2] * s,
+        f[0].mul_add(c, -(h[0] * s)),
+        f[1].mul_add(c, -(h[1] * s)),
+        f[2].mul_add(c, -(h[2] * s)),
     ]);
 }
 
@@ -1179,20 +1445,20 @@ fn rotate_turtle_roll(turtle: &mut TurtleState, angle: f32) {
     let r = turtle.right;
     let f = turtle.forward;
     turtle.right = vec3_normalize([
-        r[0] * c + f[0] * s,
-        r[1] * c + f[1] * s,
-        r[2] * c + f[2] * s,
+        r[0].mul_add(c, f[0] * s),
+        r[1].mul_add(c, f[1] * s),
+        r[2].mul_add(c, f[2] * s),
     ]);
     turtle.forward = vec3_normalize([
-        f[0] * c - r[0] * s,
-        f[1] * c - r[1] * s,
-        f[2] * c - r[2] * s,
+        f[0].mul_add(c, -(r[0] * s)),
+        f[1].mul_add(c, -(r[1] * s)),
+        f[2].mul_add(c, -(r[2] * s)),
     ]);
 }
 
 #[inline]
 fn vec3_len(v: [f32; 3]) -> f32 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+    v[0].mul_add(v[0], v[1].mul_add(v[1], v[2] * v[2])).sqrt()
 }
 
 #[inline]
@@ -1200,7 +1466,7 @@ fn vec3_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
-    dx * dx + dy * dy + dz * dz
+    dx.mul_add(dx, dy.mul_add(dy, dz * dz))
 }
 
 #[inline]
@@ -1365,8 +1631,11 @@ mod tests {
         let skel_a = generate_tree_skeleton(oak, 42, anchor);
         let skel_b = generate_tree_skeleton(oak, 42, anchor);
         assert_eq!(skel_a, skel_b, "skeleton generation must be deterministic");
-        assert!(!skel_a.segments.is_empty());
-        assert!(!skel_a.leaves.is_empty());
+        assert!(
+            !skel_a.segments.is_empty(),
+            "oak must generate trunk segments"
+        );
+        assert!(!skel_a.leaves.is_empty(), "oak must generate leaf clusters");
         assert!(
             skel_a.bounding_radius_m <= MAX_TREE_EXTENT_M + 1e-3,
             "tree extent {} exceeded MAX_TREE_EXTENT_M {}",
@@ -1387,7 +1656,10 @@ mod tests {
 
         let cactus = registry.get_by_name("cactus").expect("cactus");
         let skel_cactus = generate_tree_skeleton(cactus, 42, anchor);
-        assert!(!skel_cactus.segments.is_empty());
+        assert!(
+            !skel_cactus.segments.is_empty(),
+            "cactus must generate stem segments"
+        );
         assert!(
             skel_cactus.leaves.is_empty(),
             "columnar cactus with leaf_radius = 0 must generate zero leaf clusters"

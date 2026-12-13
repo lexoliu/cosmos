@@ -12,18 +12,27 @@ use cosmos_core::voxel::{MAX_ENCODABLE_TEMPERATURE_KELVIN, MaterialId};
 /// Newtonian gravitational constant `G` in SI units (`m^3 / (kg * s^2)`).
 pub const GRAVITATIONAL_CONSTANT: f64 = 6.674_30e-11;
 
+/// Archetype classification for a planetary body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PlanetKind {
+    /// Temperate starter world with breathable atmosphere and surface oceans.
     Starter,
+    /// Arid world with extreme diurnal temperature swings.
     Desert,
+    /// Cryogenic world with ice crusts and sub-freezing oceans.
     Frozen,
+    /// Tectonically active world with magma oceans and high surface heat.
     Volcanic,
+    /// High-pressure gas giant with deep atmospheric envelope.
     GasGiant,
+    /// Airless rocky belt body.
     AsteroidBelt,
+    /// High-radiation world with intense ionizing anomalies.
     Radiation,
 }
 
 impl PlanetKind {
+    /// Canonical lowercase snake-case identifier tag for this archetype.
     #[must_use]
     pub const fn tag(self) -> &'static str {
         match self {
@@ -37,6 +46,7 @@ impl PlanetKind {
         }
     }
 
+    /// All seven supported [`PlanetKind`] archetypes in canonical order.
     #[must_use]
     pub const fn all() -> [Self; 7] {
         [
@@ -51,49 +61,81 @@ impl PlanetKind {
     }
 }
 
+/// Fractal noise parameters governing radial terrain elevation displacement.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct NoiseParams {
+    /// Base spatial frequency in cycles per metre (`> 0.0`).
     pub frequency: f32,
+    /// Maximum radial elevation displacement in metres (`>= 0.0`).
     pub amplitude: f32,
+    /// Number of fractal octaves (`>= 1`).
     pub octaves: u8,
+    /// Frequency multiplier between successive octaves (`> 0.0`).
     pub lacunarity: f32,
+    /// Amplitude decay multiplier per octave (`0.0..=1.0`).
     pub gain: f32,
 }
 
+/// Parameters governing 3D domain-warped cave carving and underground features.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CaveParams {
+    /// Base cellular noise frequency in cycles per metre (`> 0.0`).
     pub frequency: f32,
+    /// Normalized cellular distance threshold above which rock is carved into cave air.
     pub threshold: f32,
+    /// Domain warp displacement amplitude in metres (`>= 0.0`).
     pub warp_amplitude: f32,
+    /// Minimum depth below the surface in metres before caves can form.
     pub min_depth: i64,
+    /// Maximum depth below the surface in metres where caves can form.
     pub max_depth: i64,
+    /// Probability (`0.0..=1.0`) of generating basin lakes on cave floors.
     pub lake_chance: f32,
+    /// Probability (`0.0..=1.0`) of spawning mineral crystal clusters on cave surfaces.
     pub crystal_chance: f32,
+    /// Probability (`0.0..=1.0`) of spawning bioluminescent fungi on cave surfaces.
     pub mushroom_chance: f32,
 }
 
 /// Natural satellite orbiting a parent planet, expressed in SI units.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SatelliteDef {
+    /// Unique satellite name within its parent planet.
     pub name: String,
+    /// Orbital semi-major radius from the parent planet's center in metres.
     pub orbit_radius_m: f64,
+    /// Orbital period around the parent planet in seconds.
     pub orbital_period_seconds: f32,
+    /// Satellite body radius in metres.
     pub radius_m: i64,
+    /// Satellite mass in kilograms.
     pub mass_kg: f64,
+    /// Orbital inclination relative to the parent equatorial plane in radians (`0..=pi`).
     pub inclination_rad: f32,
+    /// Initial orbital phase angle at `t = 0` in radians.
     pub initial_phase_rad: f32,
+    /// Dominant surface material ID for the satellite body.
     pub surface_material: MaterialId,
 }
 
+/// Compile-time static representation of a [`SatelliteDef`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StaticSatelliteDef {
+    /// Unique satellite name within its parent planet.
     pub name: &'static str,
+    /// Orbital semi-major radius from the parent planet's center in metres.
     pub orbit_radius_m: f64,
+    /// Orbital period around the parent planet in seconds.
     pub orbital_period_seconds: f32,
+    /// Satellite body radius in metres.
     pub radius_m: i64,
+    /// Satellite mass in kilograms.
     pub mass_kg: f64,
+    /// Orbital inclination relative to the parent equatorial plane in radians (`0..=pi`).
     pub inclination_rad: f32,
+    /// Initial orbital phase angle at `t = 0` in radians.
     pub initial_phase_rad: f32,
+    /// Dominant surface material ID for the satellite body.
     pub surface_material: MaterialId,
 }
 
@@ -106,23 +148,34 @@ pub struct StaticSatelliteDef {
 /// than written down and left to go stale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnColumn {
+    /// World X coordinate of the spawn surface column.
     pub x: i64,
+    /// World Z coordinate of the spawn surface column.
     pub z: i64,
 }
 
+/// Complete physical, climatic, terrain, and orbital specification of a planet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlanetDef {
+    /// Unique planetary identifier name.
     pub name: String,
+    /// Archetype classification.
     pub planet_kind: PlanetKind,
+    /// Center coordinate of the planet in the shared `i64` voxel universe.
     pub center: WorldPos,
     /// Mean surface radius in voxels (= metres).
     pub radius: i64,
     /// Planetary mass in kilograms (`g = G * mass_kg / r^2`).
     pub mass_kg: f64,
+    /// Deterministic world-generation seed.
     pub seed: u64,
+    /// Default surface crust material ID.
     pub surface_material: MaterialId,
+    /// Default subsurface rock material ID.
     pub subsurface_material: MaterialId,
+    /// Planetary core material ID.
     pub core_material: MaterialId,
+    /// Whether the planet retains an atmospheric envelope.
     pub has_atmosphere: bool,
     /// Vertical extent of the atmosphere above `radius`, in metres.
     pub atmosphere_height: i64,
@@ -136,15 +189,21 @@ pub struct PlanetDef {
     pub surface_temperature_k: f32,
     /// Radial distance of sea level from `center` in metres (`None` = dry).
     pub sea_level: Option<i64>,
+    /// Liquid material ID filling basins below `sea_level` (`0` when dry).
     pub sea_material: MaterialId,
     /// Axial obliquity in radians (`0..=pi`).
     pub axial_tilt_rad: f32,
     /// Sidereal rotation period in seconds.
     pub rotation_period_seconds: f32,
+    /// Fractal terrain elevation noise configuration.
     pub noise_params: NoiseParams,
+    /// Ordered list of biome names sampled across this planet's climate space.
     pub biome_table: Vec<String>,
+    /// 3D cave generation configuration.
     pub cave_params: CaveParams,
+    /// Optional authored surface column for resolving a player spawn point.
     pub spawn_column: Option<SpawnColumn>,
+    /// Natural satellites orbiting this planet.
     #[serde(default)]
     pub satellites: Vec<SatelliteDef>,
     /// Resolved from `spawn_column` against generated terrain when the
@@ -157,6 +216,10 @@ impl PlanetDef {
     /// Surface gravitational acceleration `g = G * M / r^2` in `m/s^2`.
     #[must_use]
     pub fn surface_gravity_m_s2(&self) -> f64 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "planetary radius in metres fits well within f64 52-bit mantissa"
+        )]
         let r = self.radius as f64;
         GRAVITATIONAL_CONSTANT * self.mass_kg / (r * r)
     }
@@ -179,61 +242,115 @@ impl PlanetDef {
     }
 }
 
+/// Compile-time static representation of a [`PlanetDef`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StaticPlanetDef {
+    /// Unique planetary identifier name.
     pub name: &'static str,
+    /// Archetype classification.
     pub planet_kind: PlanetKind,
+    /// Center coordinate of the planet in the shared `i64` voxel universe.
     pub center: WorldPos,
+    /// Mean surface radius in voxels (= metres).
     pub radius: i64,
+    /// Planetary mass in kilograms.
     pub mass_kg: f64,
+    /// Deterministic world-generation seed.
     pub seed: u64,
+    /// Default surface crust material ID.
     pub surface_material: MaterialId,
+    /// Default subsurface rock material ID.
     pub subsurface_material: MaterialId,
+    /// Planetary core material ID.
     pub core_material: MaterialId,
+    /// Whether the planet retains an atmospheric envelope.
     pub has_atmosphere: bool,
+    /// Vertical extent of the atmosphere above `radius`, in metres.
     pub atmosphere_height: i64,
+    /// Barometric scale height `H` in metres.
     pub scale_height_m: f32,
+    /// Dominant atmospheric gas material (`0` when airless).
     pub atmosphere_gas: MaterialId,
+    /// Mean surface atmospheric pressure in pascals.
     pub surface_pressure_pa: f32,
+    /// Mean surface reference temperature in kelvin.
     pub surface_temperature_k: f32,
+    /// Radial distance of sea level from `center` in metres (`None` = dry).
     pub sea_level: Option<i64>,
+    /// Liquid material ID filling basins below `sea_level`.
     pub sea_material: MaterialId,
+    /// Axial obliquity in radians (`0..=pi`).
     pub axial_tilt_rad: f32,
+    /// Sidereal rotation period in seconds.
     pub rotation_period_seconds: f32,
+    /// Fractal terrain elevation noise configuration.
     pub noise_params: NoiseParams,
+    /// Static biome name table sampled across this planet's climate space.
     pub biome_table: &'static [&'static str],
+    /// 3D cave generation configuration.
     pub cave_params: CaveParams,
+    /// Optional authored surface column for resolving a player spawn point.
     pub spawn_column: Option<SpawnColumn>,
+    /// Static list of natural satellites orbiting this planet.
     pub satellites: &'static [StaticSatelliteDef],
 }
 
+/// Fail-fast validation or TOML parsing error when loading [`PlanetRegistry`].
 #[derive(Debug, Error)]
 pub enum PlanetLoadError {
+    /// TOML deserialization failure.
     #[error("failed to parse planets TOML: {0}")]
     Toml(#[from] toml::de::Error),
+    /// A planet field violated physical or structural bounds.
     #[error("planet '{planet}' has invalid field '{field}': {reason}")]
     InvalidField {
+        /// Name of the invalid planet.
         planet: String,
+        /// Name of the invalid field.
         field: &'static str,
+        /// Explanation of the violated invariant.
         reason: String,
     },
+    /// A satellite field violated physical or structural bounds.
     #[error("planet '{planet}' satellite '{satellite}' has invalid field '{field}': {reason}")]
     InvalidSatelliteField {
+        /// Name of the parent planet.
         planet: String,
+        /// Name of the invalid satellite.
         satellite: String,
+        /// Name of the invalid field.
         field: &'static str,
+        /// Explanation of the violated invariant.
         reason: String,
     },
+    /// A planet referenced a biome name absent from [`BiomeRegistry`].
     #[error("planet '{planet}' references unknown biome '{biome}'")]
-    UnknownBiome { planet: String, biome: String },
+    UnknownBiome {
+        /// Name of the referencing planet.
+        planet: String,
+        /// Missing biome name.
+        biome: String,
+    },
+    /// A planet field referenced a material ID absent from [`MaterialRegistry`].
     #[error("planet '{planet}' field '{field}' references unknown material id {material}")]
     UnknownMaterial {
+        /// Name of the referencing planet.
         planet: String,
+        /// Field containing the unknown material ID.
         field: &'static str,
+        /// Unrecognized material ID.
         material: MaterialId,
     },
+    /// A planet's authored spawn column had no traversable surface voxel.
     #[error("planet '{planet}' spawn column ({x}, {z}) has no surface to stand on")]
-    UnresolvableSpawn { planet: String, x: i64, z: i64 },
+    UnresolvableSpawn {
+        /// Name of the planet whose spawn failed to resolve.
+        planet: String,
+        /// Spawn column world X coordinate.
+        x: i64,
+        /// Spawn column world Z coordinate.
+        z: i64,
+    },
 }
 
 fn invalid_field(planet: &str, field: &'static str, reason: impl Into<String>) -> PlanetLoadError {
@@ -258,6 +375,14 @@ fn invalid_satellite(
     }
 }
 
+/// Validate all physical, atmospheric, terrain, cave, and orbital invariants on
+/// `planet`.
+///
+/// # Errors
+///
+/// Returns [`PlanetLoadError::InvalidField`] or
+/// [`PlanetLoadError::InvalidSatelliteField`] if any parameter is non-finite or
+/// out of SI bounds.
 pub fn validate_planet_def(planet: &PlanetDef) -> Result<(), PlanetLoadError> {
     let name = planet.name.as_str();
     if name.is_empty() {
@@ -273,20 +398,24 @@ pub fn validate_planet_def(planet: &PlanetDef) -> Result<(), PlanetLoadError> {
             "must be finite and strictly positive",
         ));
     }
-    if planet.surface_material == 0 {
-        return Err(invalid_field(name, "surface_material", "must be non-zero"));
-    }
-    if planet.subsurface_material == 0 {
-        return Err(invalid_field(
-            name,
-            "subsurface_material",
-            "must be non-zero",
-        ));
-    }
-    if planet.core_material == 0 {
-        return Err(invalid_field(name, "core_material", "must be non-zero"));
+    for (field, id) in [
+        ("surface_material", planet.surface_material),
+        ("subsurface_material", planet.subsurface_material),
+        ("core_material", planet.core_material),
+    ] {
+        if id == 0 {
+            return Err(invalid_field(name, field, "must be non-zero"));
+        }
     }
 
+    validate_atmosphere(planet, name)?;
+    validate_climate_and_sea(planet, name)?;
+    validate_noise_and_caves(planet, name)?;
+    validate_satellites(planet, name)?;
+    Ok(())
+}
+
+fn validate_atmosphere(planet: &PlanetDef, name: &str) -> Result<(), PlanetLoadError> {
     if planet.has_atmosphere {
         if planet.atmosphere_height <= 0 {
             return Err(invalid_field(
@@ -346,7 +475,10 @@ pub fn validate_planet_def(planet: &PlanetDef) -> Result<(), PlanetLoadError> {
             ));
         }
     }
+    Ok(())
+}
 
+fn validate_climate_and_sea(planet: &PlanetDef, name: &str) -> Result<(), PlanetLoadError> {
     if !planet.surface_temperature_k.is_finite()
         || !(1.0..=MAX_ENCODABLE_TEMPERATURE_KELVIN).contains(&planet.surface_temperature_k)
     {
@@ -359,7 +491,12 @@ pub fn validate_planet_def(planet: &PlanetDef) -> Result<(), PlanetLoadError> {
 
     match planet.sea_level {
         Some(sea_r) => {
-            let max_sea = planet.radius + planet.noise_params.amplitude.ceil().max(0.0) as i64 + 64;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "noise amplitude is bounded below half planet radius"
+            )]
+            let amp_ceil = planet.noise_params.amplitude.ceil().max(0.0) as i64;
+            let max_sea = planet.radius + amp_ceil + 64;
             if sea_r <= 0 || sea_r > max_sea {
                 return Err(invalid_field(
                     name,
@@ -400,7 +537,10 @@ pub fn validate_planet_def(planet: &PlanetDef) -> Result<(), PlanetLoadError> {
             "must be finite and strictly positive",
         ));
     }
+    Ok(())
+}
 
+fn validate_noise_and_caves(planet: &PlanetDef, name: &str) -> Result<(), PlanetLoadError> {
     let noise = planet.noise_params;
     if !noise.frequency.is_finite() || noise.frequency <= 0.0 {
         return Err(invalid_field(
@@ -409,10 +549,12 @@ pub fn validate_planet_def(planet: &PlanetDef) -> Result<(), PlanetLoadError> {
             "must be finite and strictly positive",
         ));
     }
-    if !noise.amplitude.is_finite()
-        || noise.amplitude < 0.0
-        || noise.amplitude >= planet.radius as f32 * 0.5
-    {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "planet radius bound comparison tolerates f32 precision"
+    )]
+    let half_radius = planet.radius as f32 * 0.5;
+    if !noise.amplitude.is_finite() || noise.amplitude < 0.0 || noise.amplitude >= half_radius {
         return Err(invalid_field(
             name,
             "noise_params.amplitude",
@@ -487,7 +629,10 @@ pub fn validate_planet_def(planet: &PlanetDef) -> Result<(), PlanetLoadError> {
             ));
         }
     }
+    Ok(())
+}
 
+fn validate_satellites(planet: &PlanetDef, name: &str) -> Result<(), PlanetLoadError> {
     for sat in &planet.satellites {
         if sat.name.is_empty() {
             return Err(invalid_satellite(
@@ -513,6 +658,10 @@ pub fn validate_planet_def(planet: &PlanetDef) -> Result<(), PlanetLoadError> {
                 "must be finite and strictly positive",
             ));
         }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "planetary and satellite radii fit well within f64 52-bit mantissa"
+        )]
         let min_orbit = (planet.radius + sat.radius_m) as f64;
         if !sat.orbit_radius_m.is_finite() || sat.orbit_radius_m <= min_orbit {
             return Err(invalid_satellite(
@@ -559,6 +708,8 @@ pub fn validate_planet_def(planet: &PlanetDef) -> Result<(), PlanetLoadError> {
     Ok(())
 }
 
+/// Registry of validated planetary definitions indexed by insertion order and
+/// name.
 #[derive(Debug, Default, Clone)]
 pub struct PlanetRegistry {
     planets: Vec<PlanetDef>,
@@ -566,6 +717,13 @@ pub struct PlanetRegistry {
 }
 
 impl PlanetRegistry {
+    /// Build a [`PlanetRegistry`] from compile-time static planet definitions,
+    /// validating bounds and resolving spawn points.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any static planet definition fails validation or spawn
+    /// resolution.
     #[must_use]
     pub fn from_static_planets(planets: &'static [StaticPlanetDef]) -> Self {
         let mut ordered = planets.to_vec();
@@ -658,6 +816,12 @@ impl PlanetRegistry {
         Ok(())
     }
 
+    /// Parse and validate planets from a TOML string and resolve spawn points.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanetLoadError`] on TOML syntax errors, invalid planet or
+    /// satellite bounds, or unresolvable spawn columns.
     pub fn from_toml_str(input: &str) -> Result<Self, PlanetLoadError> {
         #[derive(Deserialize)]
         struct PlanetTable {
@@ -671,7 +835,7 @@ impl PlanetRegistry {
         let mut planets = Vec::with_capacity(ordered.len());
         let mut by_name = FxHashMap::default();
         for (index, (name, mut def)) in ordered.into_iter().enumerate() {
-            def.name = name.clone();
+            def.name.clone_from(&name);
             validate_planet_def(&def)?;
             by_name.insert(name, index);
             planets.push(def);
@@ -683,6 +847,11 @@ impl PlanetRegistry {
     }
 
     /// Fail-fast cross-reference validation against loaded biome and material registries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanetLoadError::UnknownBiome`] or
+    /// [`PlanetLoadError::UnknownMaterial`] if any reference is missing.
     pub fn validate_references(
         &self,
         biomes: &BiomeRegistry,
@@ -737,21 +906,25 @@ impl PlanetRegistry {
         Ok(())
     }
 
+    /// Number of planets in the registry.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.planets.len()
     }
 
+    /// Whether the registry contains no planets.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.planets.is_empty()
     }
 
+    /// Look up a planet definition by registry index.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<&PlanetDef> {
         self.planets.get(index)
     }
 
+    /// Look up a planet definition by unique planet name.
     #[must_use]
     pub fn get_by_name(&self, name: &str) -> Option<&PlanetDef> {
         self.by_name
@@ -759,6 +932,7 @@ impl PlanetRegistry {
             .and_then(|&index| self.planets.get(index))
     }
 
+    /// Iterate over all registered planet definitions in deterministic order.
     pub fn iter(&self) -> impl Iterator<Item = &PlanetDef> {
         self.planets.iter()
     }
@@ -807,8 +981,14 @@ mod tests {
         assert!(start.has_atmosphere);
         assert_eq!(start.atmosphere_gas, cosmos_core::voxel::AIR_MATERIAL_ID);
         assert_eq!(start.planet_kind, PlanetKind::Starter);
-        assert!(!start.biome_table.is_empty());
-        assert!(!start.satellites.is_empty());
+        assert!(
+            !start.biome_table.is_empty(),
+            "start planet must define biomes"
+        );
+        assert!(
+            !start.satellites.is_empty(),
+            "start planet must define satellites"
+        );
         assert!(start.spawn_point.is_some());
 
         let frozen = registry.get_by_name("frozen").expect("frozen planet");
@@ -836,6 +1016,10 @@ mod tests {
         let column = start.spawn_column.expect("start spawn column");
         assert_eq!(spawn.x, column.x);
         assert_eq!(spawn.z, column.z);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "start planet noise amplitude is small and fits in i64"
+        )]
         let amplitude = start.noise_params.amplitude.ceil() as i64 + 2;
         assert!(
             (start.radius - amplitude..=start.radius + amplitude).contains(&spawn.y),

@@ -10,5 +10,11 @@ thiserror.workspace = true
 kira.workspace = true
 cpal.workspace = true
 opus.workspace = true
+flume.workspace = true
+glam.workspace = true
+rustc-hash.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
+
+[lints]
+workspace = true

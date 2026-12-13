@@ -120,7 +120,9 @@ fn industry_state_types_construct_cleanly() {
     assert!(matches!(logistics.kind, LogisticsKind::Container { .. }));
 
     let mechanical = MechanicalState {
-        kind: MechanicalKind::Motor { max_rpm: 100.0 },
+        kind: MechanicalKind::Motor {
+            max_angular_velocity_rad_per_s: 100.0,
+        },
         signal_input: 12,
         current_value: 5.0,
         target_value: 10.0,

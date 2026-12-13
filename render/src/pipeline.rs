@@ -1,19 +1,21 @@
 //! Inventory of the compute passes the render graph actually runs.
 //!
-//! This list used to be a wish list. It declared eighteen passes — denoise,
-//! clouds, water, subsurface scattering, aerial perspective, an atmosphere LUT
-//! — whose WGSL files were empty `@compute` stubs that no pipeline was ever
-//! created from, while omitting two bloom passes the graph really does
-//! dispatch. `render_shader_compile` then "validated" the stubs, which compile
-//! trivially, so the suite stayed green over a graph that was half fiction.
-//!
-//! Everything named here is built in `GraphPipelines::new` and dispatched in
+//! Everything named here is built in `GraphPipelines::new`,
+//! `AtmosphereSystem::new`, or `ParticleSystem::new` and dispatched in
 //! `ComputePresenter::encode_game_graph`. Passes from spec 05 that are not yet
 //! written are tracked in the specs, not mocked up here.
 
 /// A compute pass in the graph, and the shader it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ComputeShaderKind {
+    /// Precomputes per-planet 256x64 transmittance and 32x32 multi-scattering LUTs.
+    AtmosphereLut,
+    /// Updates the 160x90x64 temporal froxel aerial-perspective volume.
+    AerialPerspective,
+    /// Startup generator for the deterministic 1024^2 starfield cubemap.
+    StarfieldGen,
+    /// Startup generator for tileable 128^3/32^3 volumetric cloud noise volumes.
+    CloudNoiseGen,
     /// Primary S64 ray-march writing the G-buffer and centre interaction probe.
     Raymarch,
     /// Soft sun-disc shadow visibility pass.
@@ -30,10 +32,20 @@ pub enum ComputeShaderKind {
     Sss,
     /// Direct + indirect Cook-Torrance GGX shading resolve pass.
     Shade,
+    /// Physical water surface waves, Fresnel reflection, Snell refraction, and underwater TIR.
+    Water,
+    /// Bruneton LUT sky, temporal froxel aerial perspective, starfield, and planet impostors.
+    Atmosphere,
+    /// Spherical-shell multi-scattered volumetric clouds driven by CPU weather map.
+    Clouds,
     /// Half-resolution volumetric sun shaft pass.
     Volumetric,
-    /// Analytical Rayleigh/Mie sky, aerial perspective, and planet impostors.
-    Atmosphere,
+    /// GPU compute particle emission from the 100k free-list pool.
+    ParticleEmit,
+    /// GPU compute particle simulation (radial gravity, wind, S64 collision, reclaim).
+    ParticleUpdate,
+    /// 16x16 screen-tile-binned back-to-front depth-sorted HDR particle render.
+    ParticleRender,
     /// Bright-pass bloom threshold extraction.
     BloomExtract,
     /// Bloom mip-chain downsample filter.
@@ -51,6 +63,10 @@ pub enum ComputeShaderKind {
 impl ComputeShaderKind {
     /// Every pass the graph runs, in dispatch order.
     pub const ALL: &'static [Self] = &[
+        Self::AtmosphereLut,
+        Self::AerialPerspective,
+        Self::StarfieldGen,
+        Self::CloudNoiseGen,
         Self::Raymarch,
         Self::Shadow,
         Self::RestirDi,
@@ -59,8 +75,13 @@ impl ComputeShaderKind {
         Self::Reflect,
         Self::Sss,
         Self::Shade,
-        Self::Volumetric,
+        Self::Water,
         Self::Atmosphere,
+        Self::Clouds,
+        Self::Volumetric,
+        Self::ParticleEmit,
+        Self::ParticleUpdate,
+        Self::ParticleRender,
         Self::BloomExtract,
         Self::BloomDownsample,
         Self::BloomUpsample,
@@ -73,6 +94,10 @@ impl ComputeShaderKind {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::AtmosphereLut => "atmosphere_lut",
+            Self::AerialPerspective => "aerial_perspective",
+            Self::StarfieldGen => "starfield_gen",
+            Self::CloudNoiseGen => "cloud_noise_gen",
             Self::Raymarch => "raymarch",
             Self::Shadow => "shadow",
             Self::RestirDi => "restir_di",
@@ -81,8 +106,13 @@ impl ComputeShaderKind {
             Self::Reflect => "reflect",
             Self::Sss => "sss",
             Self::Shade => "shade",
-            Self::Volumetric => "volumetric",
+            Self::Water => "water",
             Self::Atmosphere => "atmosphere",
+            Self::Clouds => "clouds",
+            Self::Volumetric => "volumetric",
+            Self::ParticleEmit => "particle_emit",
+            Self::ParticleUpdate => "particle_update",
+            Self::ParticleRender => "particle_render",
             Self::BloomExtract => "bloom_extract",
             Self::BloomDownsample => "bloom_downsample",
             Self::BloomUpsample => "bloom_upsample",
@@ -102,13 +132,22 @@ impl ComputeShaderKind {
             | Self::RestirDi
             | Self::Sss
             | Self::Shade
+            | Self::Water
             | Self::Atmosphere
+            | Self::Clouds
+            | Self::ParticleRender
             | Self::Composite
             | Self::Taau => ComputePassScale::Full,
             Self::Gi | Self::Denoise | Self::Reflect | Self::Volumetric => ComputePassScale::Half,
             Self::BloomExtract | Self::BloomDownsample | Self::BloomUpsample => {
                 ComputePassScale::BloomMip
             }
+            Self::AtmosphereLut
+            | Self::AerialPerspective
+            | Self::StarfieldGen
+            | Self::CloudNoiseGen
+            | Self::ParticleEmit
+            | Self::ParticleUpdate => ComputePassScale::FixedVolume,
             Self::Exposure => ComputePassScale::Single,
         }
     }
@@ -123,6 +162,8 @@ pub enum ComputePassScale {
     Half,
     /// Sized by the bloom mip the dispatch targets.
     BloomMip,
-    /// A single workgroup, for passes that reduce to one value.
+    /// Fixed-resolution LUT, froxel grid, cubemap, noise volume, or particle pool.
+    FixedVolume,
+    /// Parallel histogram + single-workgroup 64-bin reduction.
     Single,
 }

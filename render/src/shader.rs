@@ -75,10 +75,28 @@ pub mod sources {
     pub const REFLECT_WGSL: &str = shader_source!("reflect.wgsl");
     /// Full-resolution inward S64 subsurface scattering compute shader.
     pub const SSS_WGSL: &str = shader_source!("sss.wgsl");
-    /// Atmosphere, aerial perspective, and planet impostor compute shader.
+    /// Physically-based water surface waves, refraction, absorption, and TIR shader.
+    pub const WATER_WGSL: &str = shader_source!("water.wgsl");
+    /// Per-planet Bruneton/Hillaire transmittance and multi-scattering LUT precompute shader.
+    pub const ATMOSPHERE_LUT_WGSL: &str = shader_source!("atmosphere_lut.wgsl");
+    /// 160x90x64 temporal froxel aerial-perspective compute shader.
+    pub const AERIAL_PERSPECTIVE_WGSL: &str = shader_source!("aerial_perspective.wgsl");
+    /// Deterministic startup 1024^2 starfield cubemap compute shader.
+    pub const STARFIELD_GEN_WGSL: &str = shader_source!("starfield_gen.wgsl");
+    /// Startup tileable 128^3/32^3 volumetric cloud noise generator shader.
+    pub const CLOUD_NOISE_GEN_WGSL: &str = shader_source!("cloud_noise_gen.wgsl");
+    /// Bruneton LUT sky, froxel aerial perspective, starfield, and planet impostor shader.
     pub const ATMOSPHERE_WGSL: &str = shader_source!("atmosphere.wgsl");
+    /// Spherical-shell multi-scattered volumetric clouds compute shader.
+    pub const CLOUDS_WGSL: &str = shader_source!("clouds.wgsl");
     /// Half-resolution volumetric sun shaft compute shader.
     pub const VOLUMETRIC_WGSL: &str = shader_source!("volumetric.wgsl");
+    /// 100k free-list GPU compute particle emission shader.
+    pub const PARTICLE_EMIT_WGSL: &str = shader_source!("particle_emit.wgsl");
+    /// GPU compute particle simulation (gravity, wind, S64 collision) shader.
+    pub const PARTICLE_UPDATE_WGSL: &str = shader_source!("particle_update.wgsl");
+    /// 16x16 screen-tile-binned depth-sorted HDR particle render shader.
+    pub const PARTICLE_RENDER_WGSL: &str = shader_source!("particle_render.wgsl");
     /// Bloom threshold extraction compute shader.
     pub const BLOOM_WGSL: &str = shader_source!("bloom.wgsl");
     /// Bloom mip-chain downsample compute shader.
@@ -177,6 +195,10 @@ pub fn resolve_includes(source: &str) -> String {
 #[must_use]
 pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
     match kind {
+        ComputeShaderKind::AtmosphereLut => sources::ATMOSPHERE_LUT_WGSL,
+        ComputeShaderKind::AerialPerspective => sources::AERIAL_PERSPECTIVE_WGSL,
+        ComputeShaderKind::StarfieldGen => sources::STARFIELD_GEN_WGSL,
+        ComputeShaderKind::CloudNoiseGen => sources::CLOUD_NOISE_GEN_WGSL,
         ComputeShaderKind::Raymarch => sources::RAYMARCH_WGSL,
         ComputeShaderKind::Shadow => sources::SHADOW_WGSL,
         ComputeShaderKind::RestirDi => sources::RESTIR_DI_WGSL,
@@ -185,8 +207,13 @@ pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
         ComputeShaderKind::Reflect => sources::REFLECT_WGSL,
         ComputeShaderKind::Sss => sources::SSS_WGSL,
         ComputeShaderKind::Shade => sources::SHADE_WGSL,
-        ComputeShaderKind::Volumetric => sources::VOLUMETRIC_WGSL,
+        ComputeShaderKind::Water => sources::WATER_WGSL,
         ComputeShaderKind::Atmosphere => sources::ATMOSPHERE_WGSL,
+        ComputeShaderKind::Clouds => sources::CLOUDS_WGSL,
+        ComputeShaderKind::Volumetric => sources::VOLUMETRIC_WGSL,
+        ComputeShaderKind::ParticleEmit => sources::PARTICLE_EMIT_WGSL,
+        ComputeShaderKind::ParticleUpdate => sources::PARTICLE_UPDATE_WGSL,
+        ComputeShaderKind::ParticleRender => sources::PARTICLE_RENDER_WGSL,
         ComputeShaderKind::BloomExtract => sources::BLOOM_WGSL,
         ComputeShaderKind::BloomDownsample => sources::BLOOM_DOWNSAMPLE_WGSL,
         ComputeShaderKind::BloomUpsample => sources::BLOOM_UPSAMPLE_WGSL,
@@ -273,7 +300,9 @@ mod tests {
             ("gi", sources::GI_WGSL),
             ("reflect", sources::REFLECT_WGSL),
             ("sss", sources::SSS_WGSL),
+            ("water", sources::WATER_WGSL),
             ("volumetric", sources::VOLUMETRIC_WGSL),
+            ("particle_update", sources::PARTICLE_UPDATE_WGSL),
             ("reference_pathtrace", sources::REFERENCE_PATHTRACE_WGSL),
         ];
         for (label, source) in traversal_passes {

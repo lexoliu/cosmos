@@ -94,6 +94,7 @@ fn stochastic_passes_sample_stbn_blue_noise() {
         ("restir_di", sources::RESTIR_DI_WGSL),
         ("gi", sources::GI_WGSL),
         ("reflect", sources::REFLECT_WGSL),
+        ("clouds", sources::CLOUDS_WGSL),
         ("volumetric", sources::VOLUMETRIC_WGSL),
     ];
     for (label, source) in stochastic {

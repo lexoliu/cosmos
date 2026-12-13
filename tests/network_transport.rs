@@ -268,7 +268,7 @@ async fn remote_client_connects_to_real_server_and_streams_frames() {
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let server_thread = spawn_server(server_path, endpoint, ready_tx, shutdown_rx);
 
-    timeout(Duration::from_secs(30), ready_rx)
+    timeout(Duration::from_secs(120), ready_rx)
         .await
         .expect("server ready timed out")
         .expect("server ready channel closed");

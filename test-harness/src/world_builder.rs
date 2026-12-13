@@ -45,10 +45,7 @@ impl TestWorldBuilder {
         assert!(min.x <= max.x, "fill_box min.x exceeds max.x");
         assert!(min.y <= max.y, "fill_box min.y exceeds max.y");
         assert!(min.z <= max.z, "fill_box min.z exceeds max.z");
-        let voxel = Voxel {
-            material,
-            ..Voxel::VACUUM
-        };
+        let voxel = Voxel::solid(material);
         for z in min.z..=max.z {
             for y in min.y..=max.y {
                 for x in min.x..=max.x {

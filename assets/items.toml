@@ -1,62 +1,62 @@
 [[item]]
 name = "stone_block"
-kind = { Block = { material = 1 } }
-max_stack = 64
-material = 1
-
-[[item]]
-name = "dirt_block"
 kind = { Block = { material = 2 } }
 max_stack = 64
 material = 2
 
 [[item]]
-name = "iron_block"
+name = "dirt_block"
 kind = { Block = { material = 3 } }
 max_stack = 64
 material = 3
 
 [[item]]
-name = "water_block"
+name = "iron_block"
 kind = { Block = { material = 4 } }
-max_stack = 16
+max_stack = 64
 material = 4
 
 [[item]]
-name = "wood_block"
+name = "water_block"
 kind = { Block = { material = 5 } }
-max_stack = 64
+max_stack = 16
 material = 5
 
 [[item]]
-name = "furnace_block"
+name = "wood_block"
 kind = { Block = { material = 6 } }
-max_stack = 16
+max_stack = 64
 material = 6
 
 [[item]]
-name = "pump_block"
+name = "furnace_block"
 kind = { Block = { material = 7 } }
 max_stack = 16
 material = 7
 
 [[item]]
-name = "iron_ore_block"
+name = "pump_block"
 kind = { Block = { material = 8 } }
-max_stack = 64
+max_stack = 16
 material = 8
 
 [[item]]
-name = "service_robot_unit"
+name = "iron_ore_block"
 kind = { Block = { material = 9 } }
-max_stack = 8
+max_stack = 64
 material = 9
 
 [[item]]
-name = "processor_block"
+name = "service_robot_unit"
 kind = { Block = { material = 10 } }
 max_stack = 8
 material = 10
+
+[[item]]
+name = "processor_block"
+kind = { Block = { material = 11 } }
+max_stack = 8
+material = 11
 
 [[item]]
 name = "stone_logic_chip"

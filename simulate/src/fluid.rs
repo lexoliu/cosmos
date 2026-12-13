@@ -148,7 +148,7 @@ fn collect_lateral_equalizations(
                 }
                 let props = &materials[voxel.material];
                 let transfer_scale =
-                    ((1.0 / props.viscosity.max(1.0)) * dt_seconds * 20.0).clamp(0.1, 1.0);
+                    ((1.0 / (1.0 + props.viscosity / 0.01)) * dt_seconds * 20.0).clamp(0.1, 1.0);
                 for (dx, dz) in horizontal_offsets {
                     let neighbor_pos = WorldPos {
                         x: pos.x + i64::from(dx),
@@ -254,7 +254,7 @@ fn apply_transfers(world: &mut VoxelWorld, transfers: &[FluidTransfer]) {
         }
         let transfer_material = from.material;
         let transfer_fluid_type = from.fluid_type;
-        let transfer_temperature = from.temperature;
+        let transfer_temperature = from.temperature_kelvin();
         from.fluid_level -= transfer.amount;
         if from.fluid_level == 0 {
             from.fluid_type = 0;
@@ -263,7 +263,7 @@ fn apply_transfers(world: &mut VoxelWorld, transfers: &[FluidTransfer]) {
         if to.material == 0 {
             to.material = transfer_material;
             to.fluid_type = transfer_fluid_type.max(1);
-            to.temperature = transfer_temperature;
+            to.set_temperature_kelvin(transfer_temperature);
         }
         to.fluid_level = to.fluid_level.saturating_add(transfer.amount);
         let _ = world.set_voxel(transfer.from, from);
@@ -344,18 +344,11 @@ mod tests {
     #[test]
     fn fluid_flows_downward_first() {
         let materials = test_materials();
+        let water = materials.id_of("water").expect("water");
         let mut world = VoxelWorld::new();
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let source = WorldPos { x: 0, y: 1, z: 0 };
-        let _ = world.set_voxel(
-            source,
-            Voxel {
-                material: 4,
-                fluid_type: 4,
-                fluid_level: 200,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(source, Voxel::solid(water).with_fluid(water, 200));
 
         let stats = step_fluid(
             &mut world,
@@ -382,39 +375,19 @@ mod tests {
     #[test]
     fn pressure_equalization_flattens_connected_surface() {
         let materials = test_materials();
+        let stone = materials.id_of("stone").expect("stone");
+        let water = materials.id_of("water").expect("water");
         let mut world = VoxelWorld::new();
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
-        let _ = world.set_voxel(
-            WorldPos { x: 0, y: -1, z: 0 },
-            Voxel {
-                material: 1,
-                ..Voxel::VACUUM
-            },
-        );
-        let _ = world.set_voxel(
-            WorldPos { x: 1, y: -1, z: 0 },
-            Voxel {
-                material: 1,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(WorldPos { x: 0, y: -1, z: 0 }, Voxel::solid(stone));
+        let _ = world.set_voxel(WorldPos { x: 1, y: -1, z: 0 }, Voxel::solid(stone));
         let _ = world.set_voxel(
             WorldPos { x: 0, y: 0, z: 0 },
-            Voxel {
-                material: 4,
-                fluid_type: 4,
-                fluid_level: 255,
-                ..Voxel::VACUUM
-            },
+            Voxel::solid(water).with_fluid(water, 255),
         );
         let _ = world.set_voxel(
             WorldPos { x: 1, y: 0, z: 0 },
-            Voxel {
-                material: 4,
-                fluid_type: 4,
-                fluid_level: 0,
-                ..Voxel::VACUUM
-            },
+            Voxel::solid(water).with_fluid(water, 0),
         );
 
         let stats = step_fluid(
@@ -434,16 +407,12 @@ mod tests {
         #[test]
         fn sealed_fluid_pair_conserves_total_volume(left in any::<u8>(), right in any::<u8>()) {
             let materials = test_materials();
+            let stone = materials.id_of("stone").expect("stone");
+            let water = materials.id_of("water").expect("water");
             let mut world = VoxelWorld::new();
             let coord = ChunkCoord { x: 0, y: 0, z: 0 };
             for x in [-1_i64, 0, 1, 2] {
-                let _ = world.set_voxel(
-                    WorldPos { x, y: -1, z: 0 },
-                    Voxel {
-                        material: 1,
-                        ..Voxel::VACUUM
-                    },
-                );
+                let _ = world.set_voxel(WorldPos { x, y: -1, z: 0 }, Voxel::solid(stone));
             }
             for wall in [
                 WorldPos { x: -1, y: 0, z: 0 },
@@ -453,31 +422,15 @@ mod tests {
                 WorldPos { x: 1, y: 0, z: -1 },
                 WorldPos { x: 1, y: 0, z: 1 },
             ] {
-                let _ = world.set_voxel(
-                    wall,
-                    Voxel {
-                        material: 1,
-                        ..Voxel::VACUUM
-                    },
-                );
+                let _ = world.set_voxel(wall, Voxel::solid(stone));
             }
             let _ = world.set_voxel(
                 WorldPos { x: 0, y: 0, z: 0 },
-                Voxel {
-                    material: 4,
-                    fluid_type: 4,
-                    fluid_level: left,
-                    ..Voxel::VACUUM
-                },
+                Voxel::solid(water).with_fluid(water, left),
             );
             let _ = world.set_voxel(
                 WorldPos { x: 1, y: 0, z: 0 },
-                Voxel {
-                    material: 4,
-                    fluid_type: 4,
-                    fluid_level: right,
-                    ..Voxel::VACUUM
-                },
+                Voxel::solid(water).with_fluid(water, right),
             );
 
             let total_before = u16::from(left) + u16::from(right);

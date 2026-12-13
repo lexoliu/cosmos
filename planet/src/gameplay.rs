@@ -186,14 +186,10 @@ pub fn place_voxel_for_player(
     pos: WorldPos,
     material: MaterialId,
 ) -> bool {
-    let temperature = materials[material].melting_point.max(293.0) as u16;
+    let temperature_k = materials[material].melting_point.max(293.0);
     let _ = world.set_voxel_lazy(
         pos,
-        Voxel {
-            material,
-            temperature,
-            ..Voxel::VACUUM
-        },
+        Voxel::solid(material).with_temperature_kelvin(temperature_k),
     );
     placement_creates_shelter(
         world.voxels(),
@@ -215,10 +211,7 @@ mod tests {
     };
 
     fn solid_voxel(material: u16) -> Voxel {
-        Voxel {
-            material,
-            ..Voxel::VACUUM
-        }
+        Voxel::solid(material)
     }
 
     #[test]

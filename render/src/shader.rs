@@ -23,34 +23,63 @@ macro_rules! shader_source {
     };
 }
 
+/// Embedded WGSL source constants for compute passes and presentation variants.
 pub mod sources {
+    /// Shared WGSL include modules expanded via `//!include`.
     pub mod common {
+        /// Shared `Params`, `InteractionProbe`, and normal encoding helpers.
         pub const TYPES_WGSL: &str = shader_source!("common/types.wgsl");
+        /// Procedural 3D noise and surface detail helpers.
         pub const NOISE_WGSL: &str = shader_source!("common/noise.wgsl");
+        /// Shared S64 scene buffer decode and LOD-aware ray traversal.
         pub const SCENE_WGSL: &str = shader_source!("common/scene.wgsl");
+        /// GPU material optical palette lookups.
         pub const MATERIAL_WGSL: &str = shader_source!("common/material.wgsl");
+        /// Camera basis, view ray generation, and sun direction helpers.
         pub const CAMERA_WGSL: &str = shader_source!("common/camera.wgsl");
+        /// Analytical Rayleigh/Mie sky and aerial perspective functions.
         pub const SKY_WGSL: &str = shader_source!("common/sky.wgsl");
+        /// `AgX` tone-mapping matrices, curve, and vignette.
         pub const TONEMAP_WGSL: &str = shader_source!("common/tonemap.wgsl");
     }
 
+    /// Primary S64 ray-march compute shader.
     pub const RAYMARCH_WGSL: &str = shader_source!("raymarch.wgsl");
+    /// Direct + indirect Cook-Torrance GGX shading compute shader.
     pub const SHADE_WGSL: &str = shader_source!("shade.wgsl");
+    /// Soft sun-disc shadow visibility compute shader.
     pub const SHADOW_WGSL: &str = shader_source!("shadow.wgsl");
+    /// Half-resolution single-bounce diffuse GI compute shader.
     pub const GI_WGSL: &str = shader_source!("gi.wgsl");
+    /// À-trous spatial/temporal denoiser compute shader.
     pub const DENOISE_WGSL: &str = shader_source!("denoise.wgsl");
+    /// Half-resolution specular reflection compute shader.
     pub const REFLECT_WGSL: &str = shader_source!("reflect.wgsl");
+    /// Atmosphere, aerial perspective, and planet impostor compute shader.
     pub const ATMOSPHERE_WGSL: &str = shader_source!("atmosphere.wgsl");
+    /// Half-resolution volumetric sun shaft compute shader.
     pub const VOLUMETRIC_WGSL: &str = shader_source!("volumetric.wgsl");
+    /// Bloom threshold extraction compute shader.
     pub const BLOOM_WGSL: &str = shader_source!("bloom.wgsl");
+    /// Bloom mip-chain downsample compute shader.
     pub const BLOOM_DOWNSAMPLE_WGSL: &str = shader_source!("bloom_downsample.wgsl");
+    /// Bloom mip-chain upsample blend compute shader.
     pub const BLOOM_UPSAMPLE_WGSL: &str = shader_source!("bloom_upsample.wgsl");
+    /// Pupil eye-adaptation exposure reduction compute shader.
     pub const EXPOSURE_WGSL: &str = shader_source!("exposure.wgsl");
+    /// LDR `AgX` composite compute shader for 8-bit sRGB swapchains.
     pub const COMPOSITE_WGSL: &str = shader_source!("composite.wgsl");
+    /// Linear scRGB HDR composite compute shader for `Rgba16Float` swapchains.
     pub const COMPOSITE_RGBA16F_WGSL: &str = shader_source!("composite_rgba16f.wgsl");
+    /// Non-game backdrop shader for 8-bit sRGB swapchains.
     pub const PRESENT_BGRA8_WGSL: &str = shader_source!("present_bgra8.wgsl");
+    /// Non-game backdrop shader for `Rgba16Float` swapchains.
     pub const PRESENT_RGBA16F_WGSL: &str = shader_source!("present_rgba16f.wgsl");
+    /// Present upscale and `BGRA8` byte-order packing compute shader.
     pub const PRESENT_UPSCALE_BGRA8_WGSL: &str = shader_source!("present_upscale_bgra8.wgsl");
+    /// Present upscale and `RGBA8` byte-order packing compute shader.
+    pub const PRESENT_UPSCALE_RGBA8_WGSL: &str = shader_source!("present_upscale_rgba8.wgsl");
+    /// Present upscale and `Rgba16Float` half-float packing compute shader.
     pub const PRESENT_UPSCALE_RGBA16F_WGSL: &str = shader_source!("present_upscale_rgba16f.wgsl");
 }
 
@@ -81,8 +110,10 @@ fn include_source(name: &str) -> &'static str {
     INCLUDES
         .iter()
         .find(|(include, _)| *include == name)
-        .map(|(_, source)| *source)
-        .unwrap_or_else(|| panic!("shader include {name:?} is not a known common module"))
+        .map_or_else(
+            || panic!("shader include {name:?} is not a known common module"),
+            |(_, source)| *source,
+        )
 }
 
 /// Expand every `//!include` directive in `source`.
@@ -96,24 +127,21 @@ pub fn resolve_includes(source: &str) -> String {
     let mut expanded = Vec::new();
     let mut out = String::with_capacity(source.len());
     for line in source.lines() {
-        match include_target(line) {
-            Some(name) => {
-                if expanded.contains(&name) {
-                    continue;
-                }
-                expanded.push(name);
-                out.push_str(include_source(name));
-                out.push('\n');
+        if let Some(name) = include_target(line) {
+            if expanded.contains(&name) {
+                continue;
             }
-            None => {
-                out.push_str(line);
-                out.push('\n');
-            }
+            expanded.push(name);
+            out.push_str(include_source(name));
+        } else {
+            out.push_str(line);
         }
+        out.push('\n');
     }
     out
 }
 
+/// Raw embedded WGSL source for compute pass `kind` before include expansion.
 #[must_use]
 pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
     match kind {

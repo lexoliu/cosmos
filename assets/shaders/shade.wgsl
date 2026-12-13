@@ -166,8 +166,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let direct = (diffuse_albedo / 3.14159265 + specular) * sun;
 
     // Hemisphere ambient, sampled from the same sky the atmosphere pass draws
-    // so a surface is not lit by one sky and seen against another.
-    let ao = voxel_ao(voxel_pos, geometric);
+    // so a surface is not lit by one sky and seen against another. Voxel corner
+    // AO applies to near-field L2 geometry only; distant L1/L0 macro-voxels
+    // shade cleanly without sub-voxel neighbour probes.
+    let ao = select(1.0, voxel_ao(voxel_pos, geometric), pos_depth.w <= 256.0);
     let sky_ambient = sky_radiance_indirect(n);
     let ground_ambient = sky_radiance_indirect(vec3<f32>(n.x, -abs(n.y) - 0.2, n.z)) * 0.35;
     let hemisphere = mix(ground_ambient, sky_ambient, clamp(0.5 + 0.5 * n.y, 0.0, 1.0));

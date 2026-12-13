@@ -733,7 +733,7 @@ def compute_affected_scope(
     run_lint = bool(clippy_cmds)
     run_test_crates = bool(crates_nextest_cmds or crates_doctest_cmd or crates_determinism_cmds)
     run_test_client = bool(client_nextest_cmds or client_doctest_cmd or client_determinism_cmds)
-    client_shard_count = 2 if (run_test_client and root_sel.all_targets) else 1
+    client_shard_count = 4 if (run_test_client and root_sel.all_targets) else 1
     client_shards = list(range(1, client_shard_count + 1))
 
     return {

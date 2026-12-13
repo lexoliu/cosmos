@@ -17,6 +17,12 @@ pub use codec::{
     DecodedChunkBundle, MAX_DECOMPRESSED_CHUNK_BYTES, ZSTD_COMPRESSION_LEVEL, decode_chunk_bundle,
     encode_chunk_bundle, rle_decode_u8, rle_decode_u16, rle_encode_u8, rle_encode_u16,
 };
+pub use cosmos_voxel::block_entity::{
+    BlockEntity, ChunkBlockEntities, ChunkBlockEntitiesRecord, CompositeBlockEntity,
+    MachineState as BlockEntityMachineState, MarketOrder, MarketOrderKind, MarketTerminalState,
+    MechanicalKind as BlockEntityMechanicalKind, MechanicalState as BlockEntityMechanicalState,
+    ScriptDiskPage, ScriptState,
+};
 pub use error::{CodecError, SchemaError, StorageError};
 pub use facade::{DirtyChunk, PersistenceBatch, StorageCommand, StorageFacade, StorageQueueClosed};
 pub use migrations::{
@@ -24,14 +30,12 @@ pub use migrations::{
     migrate_v2_to_v3,
 };
 pub use record::{
-    BlockEntityFacetRecord, BlockEntityRecord, BlockEntitySlotRecord, CHUNK_KEY_LEN, ChatRecord,
-    ChunkAgriRecord, ChunkBlockEntitiesRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord,
-    CropStateRecord, MachineBlockStateRecord, MachineRecord, MarketTerminalStateRecord,
-    MechanicalBlockStateRecord, MechanicalKindRecord, PLAYER_PUBKEY_LEN, PlayerAchievementRecord,
+    CHUNK_KEY_LEN, ChatRecord, ChunkAgriRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord,
+    CropStateRecord, MachineRecord, PLAYER_PUBKEY_LEN, PlayerAchievementRecord,
     PlayerBodyPartRecord, PlayerBodyRecord, PlayerEquipmentRecord, PlayerPubkey, PlayerRecord,
-    PlayerStatsRecord, ScriptBlockStateRecord, ScriptDiskPageRecord, ScriptKey, ScriptRecord,
-    SoilStateRecord, WORLD_POS_KEY_LEN, WorldEvent, WorldEventKind, chunk_coord_from_key,
-    chunk_coord_key, voxel_from_si, world_blake3_hash, world_pos_from_key, world_pos_key,
+    PlayerStatsRecord, ScriptDiskPageRecord, ScriptKey, ScriptRecord, SoilStateRecord,
+    WORLD_POS_KEY_LEN, WorldEvent, WorldEventKind, chunk_coord_from_key, chunk_coord_key,
+    voxel_from_si, world_blake3_hash, world_pos_from_key, world_pos_key,
 };
 pub use worker::{
     DEFAULT_CHAT_HISTORY_LIMIT, RecoveredWorld, StorageBatchPolicy, StorageDatabase, StorageWorker,

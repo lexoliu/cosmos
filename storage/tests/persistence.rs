@@ -7,7 +7,6 @@ use cosmos_core::script::{ComputeChip, PythonSource, ScriptProgram};
 use cosmos_core::voxel::Voxel;
 use cosmos_voxel::ChunkData;
 use redb::{Database, TableDefinition};
-use rustc_hash::FxHashMap;
 use tempfile::tempdir;
 
 use cosmos_storage::migrations::{
@@ -16,12 +15,11 @@ use cosmos_storage::migrations::{
     legacy_player_pubkey, legacy_world_pos_key_v1,
 };
 use cosmos_storage::{
-    BlockEntityFacetRecord, BlockEntityRecord, BlockEntitySlotRecord, ChatRecord, ChunkAgriRecord,
-    ChunkBlockEntitiesRecord, ChunkRecord, CodecError, CropStateRecord, DirtyChunk,
-    MachineBlockStateRecord, MarketTerminalStateRecord, MechanicalBlockStateRecord,
-    MechanicalKindRecord, PLAYER_PUBKEY_LEN, PlayerAchievementRecord, PlayerBodyPartRecord,
-    PlayerBodyRecord, PlayerEquipmentRecord, PlayerPubkey, PlayerRecord, PlayerStatsRecord,
-    RecoveredWorld, SchemaError, ScriptBlockStateRecord, ScriptRecord, SoilStateRecord,
+    BlockEntity, BlockEntityMachineState, BlockEntityMechanicalKind, BlockEntityMechanicalState,
+    ChatRecord, ChunkAgriRecord, ChunkRecord, CodecError, CompositeBlockEntity, CropStateRecord,
+    DirtyChunk, MarketTerminalState, PLAYER_PUBKEY_LEN, PlayerAchievementRecord,
+    PlayerBodyPartRecord, PlayerBodyRecord, PlayerEquipmentRecord, PlayerPubkey, PlayerRecord,
+    PlayerStatsRecord, RecoveredWorld, SchemaError, ScriptRecord, ScriptState, SoilStateRecord,
     StorageBatchPolicy, StorageDatabase, StorageError, StorageWorker, WorldEvent, WorldEventKind,
     decode_chunk_bundle, encode_chunk_bundle, rle_decode_u8, rle_decode_u16, rle_encode_u8,
     rle_encode_u16, world_pos_key,
@@ -382,7 +380,7 @@ fn rle_and_zstd_round_trip_full_chunk_bundle_and_compress_uniform_chunks() {
     // 1. Uniform chunk compresses to a handful of bytes.
     let mut uniform = ChunkData::new(ChunkCoord { x: 0, y: 0, z: 0 });
     uniform.fill_material(7);
-    let encoded_uniform = encode_chunk_bundle(&uniform, None, None, None).expect("encode uniform");
+    let encoded_uniform = encode_chunk_bundle(&uniform, None).expect("encode uniform");
     assert!(
         encoded_uniform.compressed_chunk.len() < 128,
         "expected uniform RLE+zstd chunk < 128 bytes, got {}",
@@ -412,18 +410,16 @@ fn rle_and_zstd_round_trip_full_chunk_bundle_and_compress_uniform_chunks() {
         }
     }
 
-    let mut latent_heat_j = FxHashMap::default();
-    latent_heat_j.insert(LocalPos::new(2, 3, 4), 14_250.5);
-    latent_heat_j.insert(LocalPos::new(30, 1, 29), -8_120.25);
+    chunk.set_latent_heat_j(LocalPos::new(2, 3, 4), 14_250.5);
+    chunk.set_latent_heat_j(LocalPos::new(30, 1, 29), -8_120.25);
 
-    let mut block_entities = ChunkBlockEntitiesRecord::default();
-    block_entities.entities.insert(
+    chunk.insert_block_entity(
         LocalPos::new(4, 5, 6),
-        BlockEntityRecord::Sign("Airlock B".to_owned()),
+        BlockEntity::Sign("Airlock B".to_owned()),
     );
-    block_entities.entities.insert(
+    chunk.insert_block_entity(
         LocalPos::new(8, 9, 10),
-        BlockEntityRecord::Machine(MachineBlockStateRecord {
+        BlockEntity::Machine(BlockEntityMachineState {
             material: 12,
             recipe: Some(4),
             progress: 17,
@@ -437,39 +433,32 @@ fn rle_and_zstd_round_trip_full_chunk_bundle_and_compress_uniform_chunks() {
             temperature_k: 850.5,
         }),
     );
-    block_entities.entities.insert(
+    chunk.insert_block_entity(
         LocalPos::new(11, 12, 13),
-        BlockEntityRecord::Composite(vec![
-            BlockEntitySlotRecord {
-                slot: "processor".to_owned(),
-                facet: BlockEntityFacetRecord::Processor(ScriptBlockStateRecord {
-                    id: 99,
-                    chip: ComputeChip::CryoCompute,
-                    editor_buffer: b"def tick():\n    pass\n".to_vec(),
-                    program: ScriptProgram::Python(PythonSource {
-                        source_text: "def tick():\n    pass\n".to_owned(),
-                    }),
-                    disk_pages: vec![],
-                    running: true,
+        BlockEntity::Composite(Box::new(CompositeBlockEntity {
+            processor: Some(ScriptState {
+                id: 99,
+                chip: ComputeChip::CryoCompute,
+                editor_buffer: b"def tick():\n    pass\n".to_vec(),
+                program: ScriptProgram::Python(PythonSource {
+                    source_text: "def tick():\n    pass\n".to_owned(),
                 }),
-            },
-            BlockEntitySlotRecord {
-                slot: "actuator".to_owned(),
-                facet: BlockEntityFacetRecord::Mechanical(MechanicalBlockStateRecord {
-                    kind: MechanicalKindRecord::Piston { max_extension: 4 },
-                    signal_input: 15,
-                    current_value: 2.5,
-                    target_value: 4.0,
-                }),
-            },
-            BlockEntitySlotRecord {
-                slot: "terminal".to_owned(),
-                facet: BlockEntityFacetRecord::MarketTerminal(MarketTerminalStateRecord {
-                    terminal_id: 501,
-                    owner_pubkey: Some([9u8; PLAYER_PUBKEY_LEN]),
-                }),
-            },
-        ]),
+                disk_pages: vec![],
+                running: true,
+            }),
+            mechanical: Some(BlockEntityMechanicalState {
+                kind: BlockEntityMechanicalKind::Piston { max_extension_m: 4 },
+                signal_input: 15,
+                current_value: 2.5,
+                target_value: 4.0,
+            }),
+            market_terminal: Some(MarketTerminalState {
+                owner_pubkey: Some([9u8; PLAYER_PUBKEY_LEN]),
+                orders: vec![],
+                escrow_currency: 250,
+            }),
+            ..CompositeBlockEntity::default()
+        })),
     );
 
     let mut agri = ChunkAgriRecord::default();
@@ -493,18 +482,10 @@ fn rle_and_zstd_round_trip_full_chunk_bundle_and_compress_uniform_chunks() {
         },
     );
 
-    let encoded = encode_chunk_bundle(
-        &chunk,
-        Some(&latent_heat_j),
-        Some(&block_entities),
-        Some(&agri),
-    )
-    .expect("encode complex chunk");
+    let encoded = encode_chunk_bundle(&chunk, Some(&agri)).expect("encode complex chunk");
     let decoded = decode_chunk_bundle(&encoded).expect("decode complex chunk");
 
     assert_eq!(decoded.chunk, chunk);
-    assert_eq!(decoded.latent_heat_j, latent_heat_j);
-    assert_eq!(decoded.block_entities, block_entities);
     assert_eq!(decoded.agri, agri);
 
     // 3. Direct RLE edge cases (checkerboard literals + extended runs + invalid input rejection).
@@ -535,10 +516,9 @@ fn rle_and_zstd_round_trip_full_chunk_bundle_and_compress_uniform_chunks() {
     ));
 
     // Reject non-finite f32 in latent_heat_j fail-fast.
-    let mut nan_latent = FxHashMap::default();
-    nan_latent.insert(LocalPos::new(0, 0, 0), f32::NAN);
-    let bad_bundle =
-        encode_chunk_bundle(&uniform, Some(&nan_latent), None, None).expect("encode nan");
+    let mut bad_chunk = uniform;
+    bad_chunk.latent_heat_j = Some(std::iter::once((LocalPos::new(0, 0, 0), f32::NAN)).collect());
+    let bad_bundle = encode_chunk_bundle(&bad_chunk, None).expect("encode nan");
     assert!(matches!(
         decode_chunk_bundle(&bad_bundle),
         Err(CodecError::BitcodeDecode(_))
@@ -581,10 +561,10 @@ async fn simulated_crash_drop_recovers_exact_blake3_world_hash_from_checkpoint_a
         let _ = live.world.insert_chunk(chunk1.clone());
 
         let dirty0 = DirtyChunk {
-            record: encode_chunk_bundle(&chunk0, None, None, None).expect("encode c0"),
+            record: encode_chunk_bundle(&chunk0, None).expect("encode c0"),
         };
         let dirty1 = DirtyChunk {
-            record: encode_chunk_bundle(&chunk1, None, None, None).expect("encode c1"),
+            record: encode_chunk_bundle(&chunk1, None).expect("encode c1"),
         };
         facade
             .commit_checkpoint(10, vec![dirty0, dirty1])
@@ -616,10 +596,7 @@ async fn simulated_crash_drop_recovers_exact_blake3_world_hash_from_checkpoint_a
                 tick: 13,
                 kind: WorldEventKind::SetBlockEntity {
                     pos: WorldPos { x: 5, y: 8, z: 12 },
-                    entity: BlockEntityRecord::Container {
-                        inventory: Inventory::new(27),
-                        capacity: 27,
-                    },
+                    entity: BlockEntity::Container(Inventory::new(27)),
                 },
             },
             WorldEvent {
@@ -666,9 +643,7 @@ async fn simulated_crash_drop_recovers_exact_blake3_world_hash_from_checkpoint_a
         // while WAL events are persisted durably to EVENT_TABLE.
         let modified_chunk = live.world.get_chunk(c0).expect("modified c0");
         facade
-            .enqueue_dirty_chunk(
-                encode_chunk_bundle(modified_chunk, None, None, None).expect("encode dirty"),
-            )
+            .enqueue_dirty_chunk(encode_chunk_bundle(modified_chunk, None).expect("encode dirty"))
             .await
             .expect("enqueue dirty chunk");
         facade.enqueue_events(events).await.expect("enqueue events");
@@ -709,7 +684,7 @@ async fn storage_worker_executes_and_flushes_cleanly_on_shutdown() {
 
     let mut chunk = ChunkData::new(ChunkCoord { x: 2, y: 0, z: -1 });
     chunk.fill_material(11);
-    let record = encode_chunk_bundle(&chunk, None, None, None).expect("encode chunk");
+    let record = encode_chunk_bundle(&chunk, None).expect("encode chunk");
     let pubkey = [0x42u8; PLAYER_PUBKEY_LEN];
     let player = sample_player(77, 100.0);
 

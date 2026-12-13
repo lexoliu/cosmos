@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cosmos_core::coord::{ChunkCoord, LocalPos, WorldPos};
+use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::voxel::Voxel;
 use cosmos_voxel::VoxelWorld;
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, WriteTransaction};
@@ -20,10 +20,10 @@ use crate::migrations::{
     validate_or_migrate,
 };
 use crate::record::{
-    CHUNK_KEY_LEN, ChatRecord, ChunkAgriRecord, ChunkBlockEntitiesRecord, ChunkRecord,
-    CreatureRecord, MachineRecord, PlayerPubkey, PlayerRecord, ScriptRecord, WORLD_POS_KEY_LEN,
-    WorldEvent, WorldEventKind, chunk_coord_from_key, chunk_coord_key, voxel_from_si,
-    world_blake3_hash, world_pos_from_key, world_pos_key,
+    CHUNK_KEY_LEN, ChatRecord, ChunkAgriRecord, ChunkRecord, CreatureRecord, MachineRecord,
+    PlayerPubkey, PlayerRecord, ScriptRecord, WORLD_POS_KEY_LEN, WorldEvent, WorldEventKind,
+    chunk_coord_from_key, chunk_coord_key, voxel_from_si, world_blake3_hash, world_pos_from_key,
+    world_pos_key,
 };
 
 /// Default bounded capacity of `CHAT_TABLE` before oldest messages are ring-pruned.
@@ -55,12 +55,8 @@ impl Default for StorageBatchPolicy {
 pub struct RecoveredWorld {
     /// Recovered authoritative simulation tick.
     pub world_tick: u64,
-    /// Recovered voxel chunks.
+    /// Recovered voxel chunks (including `latent_heat_j` and `ChunkBlockEntities`).
     pub world: VoxelWorld,
-    /// Recovered sparse phase-change enthalpy remainders.
-    pub latent_heat: FxHashMap<ChunkCoord, FxHashMap<LocalPos, f32>>,
-    /// Recovered sparse per-chunk block entities.
-    pub block_entities: FxHashMap<ChunkCoord, ChunkBlockEntitiesRecord>,
     /// Recovered sparse per-chunk agriculture overlays.
     pub agri: FxHashMap<ChunkCoord, ChunkAgriRecord>,
     /// Number of WAL events replayed on top of the chunk checkpoint.
@@ -94,35 +90,18 @@ impl RecoveredWorld {
             }
             WorldEventKind::SetLatentHeat { pos, joules } => {
                 let (coord, local) = pos.to_chunk_and_local();
-                if *joules == 0.0 {
-                    if let Some(entries) = self.latent_heat.get_mut(&coord) {
-                        entries.remove(&local);
-                        if entries.is_empty() {
-                            self.latent_heat.remove(&coord);
-                        }
-                    }
-                } else {
-                    self.latent_heat
-                        .entry(coord)
-                        .or_default()
-                        .insert(local, *joules);
-                }
+                let chunk = self.world.get_or_create_chunk(coord);
+                chunk.set_latent_heat_j(local, *joules);
             }
             WorldEventKind::SetBlockEntity { pos, entity } => {
                 let (coord, local) = pos.to_chunk_and_local();
-                self.block_entities
-                    .entry(coord)
-                    .or_default()
-                    .entities
-                    .insert(local, entity.clone());
+                let chunk = self.world.get_or_create_chunk(coord);
+                let _ = chunk.insert_block_entity(local, entity.clone());
             }
             WorldEventKind::RemoveBlockEntity { pos } => {
                 let (coord, local) = pos.to_chunk_and_local();
-                if let Some(be) = self.block_entities.get_mut(&coord) {
-                    be.entities.remove(&local);
-                    if be.entities.is_empty() {
-                        self.block_entities.remove(&coord);
-                    }
+                if let Some(chunk) = self.world.get_chunk_mut(coord) {
+                    let _ = chunk.remove_block_entity(local);
                 }
             }
             WorldEventKind::SetAgriState { pos, crop, soil } => {
@@ -158,13 +137,7 @@ impl RecoveredWorld {
     /// Computes the deterministic `blake3` digest of the recovered world state.
     #[must_use]
     pub fn world_hash(&self) -> blake3::Hash {
-        world_blake3_hash(
-            self.world_tick,
-            &self.world,
-            &self.latent_heat,
-            &self.block_entities,
-            &self.agri,
-        )
+        world_blake3_hash(self.world_tick, &self.world, &self.agri)
     }
 }
 
@@ -737,19 +710,12 @@ impl StorageDatabase {
             let bundle = decode_chunk_bundle(&record)?;
             let coord = bundle.chunk.coord();
             let _ = recovered.world.insert_chunk(bundle.chunk);
-            if !bundle.latent_heat_j.is_empty() {
-                recovered.latent_heat.insert(coord, bundle.latent_heat_j);
-            }
-            if !bundle.block_entities.entities.is_empty() {
-                recovered
-                    .block_entities
-                    .insert(coord, bundle.block_entities);
-            }
             if !bundle.agri.crops.is_empty() || !bundle.agri.soils.is_empty() {
                 recovered.agri.insert(coord, bundle.agri);
             }
         }
-        recovered.world.clear_dirty();
+        recovered.world.clear_render_dirty();
+        recovered.world.clear_storage_dirty();
 
         let pending_events = self.load_pending_events()?;
         for (_, event) in &pending_events {

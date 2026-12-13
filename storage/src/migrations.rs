@@ -526,7 +526,7 @@ pub fn migrate_v2_to_v3(db: &Database) -> Result<(), StorageError> {
                         reason: "failed to convert legacy chunk material box".to_owned(),
                     })?;
                 let chunk = ChunkData::from_parts(legacy.coord, material, None);
-                let bundle = encode_chunk_bundle(&chunk, None, None, None)?;
+                let bundle = encode_chunk_bundle(&chunk, None)?;
                 upgrades.push((key.value(), bundle.compressed_chunk));
             }
         }

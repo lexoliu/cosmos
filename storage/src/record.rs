@@ -8,6 +8,7 @@ use cosmos_core::item::{Inventory, ItemStack};
 use cosmos_core::script::{ComputeChip, ScriptProgram};
 use cosmos_core::voxel::{MaterialId, Voxel};
 use cosmos_voxel::VoxelWorld;
+use cosmos_voxel::block_entity::BlockEntity;
 use rustc_hash::FxHashMap;
 
 /// Byte length of an encoded [`ChunkCoord`] key in `CHUNK_TABLE` (`3 × i32 LE`).
@@ -113,148 +114,6 @@ pub struct ChunkAgriRecord {
     pub crops: FxHashMap<LocalPos, CropStateRecord>,
     /// Managed soil plots indexed by local voxel position.
     pub soils: FxHashMap<LocalPos, SoilStateRecord>,
-}
-
-/// Persisted state for a machine block entity.
-#[derive(Debug, Clone, PartialEq, Encode, Decode)]
-pub struct MachineBlockStateRecord {
-    /// Machine block material ID.
-    pub material: MaterialId,
-    /// Active recipe ID, if any.
-    pub recipe: Option<u16>,
-    /// Current recipe progress in ticks.
-    pub progress: u32,
-    /// Buffered input item stacks.
-    pub input_buffer: Vec<ItemStack>,
-    /// Buffered output item stacks.
-    pub output_buffer: Vec<ItemStack>,
-    /// Whether the machine is currently powered.
-    pub powered: bool,
-    /// Internal machine temperature in kelvin.
-    pub temperature_k: f32,
-}
-
-/// Persisted kind parameters for a mechanical block entity.
-#[derive(Debug, Clone, PartialEq, Encode, Decode)]
-pub enum MechanicalKindRecord {
-    /// Linear piston with maximum extension in metres.
-    Piston {
-        /// Maximum linear extension in metres.
-        max_extension: u8,
-    },
-    /// Rotary motor with maximum angular velocity in rad/s.
-    Motor {
-        /// Maximum angular velocity in radians per second.
-        max_angular_velocity_rad_per_s: f32,
-    },
-    /// Articulated hinge with maximum angle in radians.
-    Hinge {
-        /// Maximum articulation angle in radians.
-        max_angle_rad: f32,
-    },
-    /// Continuous rotator.
-    Rotator,
-}
-
-/// Persisted state for a mechanical block entity.
-#[derive(Debug, Clone, PartialEq, Encode, Decode)]
-pub struct MechanicalBlockStateRecord {
-    /// Mechanical variant and physical limits.
-    pub kind: MechanicalKindRecord,
-    /// Latest 16-channel or scalar signal input.
-    pub signal_input: u16,
-    /// Current kinematic extension/angle/RPM value.
-    pub current_value: f32,
-    /// Commanded target extension/angle/RPM value.
-    pub target_value: f32,
-}
-
-/// Persisted programmable processor block state (no native machine-code caches).
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
-pub struct ScriptBlockStateRecord {
-    /// Unique processor ID.
-    pub id: u64,
-    /// Installed compute chip tier.
-    pub chip: ComputeChip,
-    /// Editable UTF-8 source buffer displayed in the editor.
-    pub editor_buffer: Vec<u8>,
-    /// Executable Python source or validated Wasm component bytes.
-    pub program: ScriptProgram,
-    /// Persistent script disk pages.
-    pub disk_pages: Vec<ScriptDiskPageRecord>,
-    /// Whether the processor is actively running.
-    pub running: bool,
-}
-
-/// Persisted state for a planetary market terminal block entity.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
-pub struct MarketTerminalStateRecord {
-    /// Terminal identifier.
-    pub terminal_id: u64,
-    /// Optional owner public key.
-    pub owner_pubkey: Option<PlayerPubkey>,
-}
-
-/// Non-composite facet payload inside a composite block entity.
-#[derive(Debug, Clone, PartialEq, Encode, Decode)]
-pub enum BlockEntityFacetRecord {
-    /// Storage container inventory and slot capacity.
-    Container {
-        /// Stored inventory.
-        inventory: Inventory,
-        /// Maximum capacity in stacks/items.
-        capacity: u16,
-    },
-    /// Programmable script processor.
-    Processor(ScriptBlockStateRecord),
-    /// Industrial processing machine.
-    Machine(MachineBlockStateRecord),
-    /// Articulated mechanical actuator.
-    Mechanical(MechanicalBlockStateRecord),
-    /// Trade/market terminal.
-    MarketTerminal(MarketTerminalStateRecord),
-    /// Player-editable sign text.
-    Sign(String),
-}
-
-/// Named sub-entity entry inside a composite block entity.
-#[derive(Debug, Clone, PartialEq, Encode, Decode)]
-pub struct BlockEntitySlotRecord {
-    /// Slot name (e.g. `"processor"`, `"machine"`).
-    pub slot: String,
-    /// Sub-entity facet payload.
-    pub facet: BlockEntityFacetRecord,
-}
-
-/// Sparse per-block entity payload aligned with `ChunkBlockEntities`.
-#[derive(Debug, Clone, PartialEq, Encode, Decode)]
-pub enum BlockEntityRecord {
-    /// Storage container inventory and slot capacity.
-    Container {
-        /// Stored inventory.
-        inventory: Inventory,
-        /// Maximum capacity in stacks/items.
-        capacity: u16,
-    },
-    /// Programmable script processor.
-    Processor(ScriptBlockStateRecord),
-    /// Industrial processing machine.
-    Machine(MachineBlockStateRecord),
-    /// Articulated mechanical actuator.
-    Mechanical(MechanicalBlockStateRecord),
-    /// Trade/market terminal.
-    MarketTerminal(MarketTerminalStateRecord),
-    /// Player-editable sign text.
-    Sign(String),
-    /// Named-slot composition hosting multiple block entity facets on one voxel.
-    Composite(Vec<BlockEntitySlotRecord>),
-}
-
-/// Sparse per-chunk block entity overlay persisted alongside chunk voxel data.
-#[derive(Debug, Default, Clone, PartialEq, Encode, Decode)]
-pub struct ChunkBlockEntitiesRecord {
-    /// Active block entities indexed by local voxel position.
-    pub entities: FxHashMap<LocalPos, BlockEntityRecord>,
 }
 
 /// Persistent script flash/disk page record.
@@ -536,7 +395,7 @@ pub enum WorldEventKind {
         /// Absolute world coordinate.
         pos: WorldPos,
         /// Block entity payload.
-        entity: BlockEntityRecord,
+        entity: BlockEntity,
     },
     /// Remove a block entity at a world position.
     RemoveBlockEntity {
@@ -590,14 +449,13 @@ pub fn voxel_from_si(
     )
 }
 
-/// Computes a deterministic `blake3` digest over a world's chunks, sparse overlays, and tick.
+/// Computes a deterministic `blake3` digest over a world's chunks (including `latent_heat_j`
+/// and `ChunkBlockEntities`), agriculture overlays, and authoritative tick.
 #[must_use]
 #[allow(clippy::implicit_hasher)]
 pub fn world_blake3_hash(
     world_tick: u64,
     world: &VoxelWorld,
-    latent_heat: &FxHashMap<ChunkCoord, FxHashMap<LocalPos, f32>>,
-    block_entities: &FxHashMap<ChunkCoord, ChunkBlockEntitiesRecord>,
     agri: &FxHashMap<ChunkCoord, ChunkAgriRecord>,
 ) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
@@ -632,38 +490,18 @@ pub fn world_blake3_hash(
                 hasher.update(&[0u8]);
             }
         }
-    }
 
-    let mut latent_coords: Vec<_> = latent_heat
-        .iter()
-        .filter(|(_, entries)| !entries.is_empty())
-        .collect();
-    latent_coords.sort_by_key(|(c, _)| (c.x, c.y, c.z));
-    hasher.update(&(latent_coords.len() as u64).to_le_bytes());
-    for (coord, entries) in latent_coords {
-        hasher.update(&chunk_coord_key(*coord));
-        let mut sorted: Vec<_> = entries.iter().map(|(&p, &j)| (p, j)).collect();
-        sorted.sort_by_key(|(p, _)| p.to_index());
-        hasher.update(&(sorted.len() as u64).to_le_bytes());
-        for (pos, joules) in sorted {
+        let latent = chunk.latent_heat_entries();
+        hasher.update(&(latent.len() as u64).to_le_bytes());
+        for (pos, joules) in latent {
             hasher.update(&[pos.x, pos.y, pos.z]);
             hasher.update(&joules.to_bits().to_le_bytes());
         }
-    }
 
-    let mut be_coords: Vec<_> = block_entities
-        .iter()
-        .filter(|(_, be)| !be.entities.is_empty())
-        .collect();
-    be_coords.sort_by_key(|(c, _)| (c.x, c.y, c.z));
-    hasher.update(&(be_coords.len() as u64).to_le_bytes());
-    for (coord, be) in be_coords {
-        hasher.update(&chunk_coord_key(*coord));
-        let mut sorted: Vec<_> = be.entities.iter().map(|(&p, e)| (p, e.clone())).collect();
-        sorted.sort_by_key(|(p, _)| p.to_index());
-        let encoded = bitcode::encode(&sorted);
-        hasher.update(&(encoded.len() as u64).to_le_bytes());
-        hasher.update(&encoded);
+        let entities = chunk.block_entity_entries();
+        let encoded_entities = bitcode::encode(&entities);
+        hasher.update(&(encoded_entities.len() as u64).to_le_bytes());
+        hasher.update(&encoded_entities);
     }
 
     let mut agri_coords: Vec<_> = agri

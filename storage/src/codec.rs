@@ -2,14 +2,13 @@ use std::io::Read;
 
 use bitcode::{Decode, Encode};
 use cosmos_core::coord::{CHUNK_SIZE, CHUNK_VOLUME, ChunkCoord, LocalPos};
+use cosmos_voxel::block_entity::{BlockEntity, ChunkBlockEntitiesRecord};
+use cosmos_voxel::pool::alloc_zeroed_material_buffer;
 use cosmos_voxel::{ChunkData, ChunkExtData};
 use rustc_hash::FxHashMap;
 
 use crate::error::CodecError;
-use crate::record::{
-    BlockEntityRecord, ChunkAgriRecord, ChunkBlockEntitiesRecord, ChunkRecord, CropStateRecord,
-    SoilStateRecord,
-};
+use crate::record::{ChunkAgriRecord, ChunkRecord, CropStateRecord, SoilStateRecord};
 
 /// Default zstd compression level used for chunk persistence.
 pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
@@ -22,12 +21,8 @@ const CHUNK_WIRE_VERSION: u8 = 1;
 /// Full persisted chunk state decoded from a [`ChunkRecord`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedChunkBundle {
-    /// Core voxel materials and optional extended fluid/thermal/pressure arrays.
+    /// Chunk voxel data together with its `latent_heat_j` and `ChunkBlockEntities` overlays.
     pub chunk: ChunkData,
-    /// Sparse sub-step phase-transition enthalpy accumulator in joules.
-    pub latent_heat_j: FxHashMap<LocalPos, f32>,
-    /// Sparse per-chunk block entity overlay.
-    pub block_entities: ChunkBlockEntitiesRecord,
     /// Sparse per-chunk agriculture crop and soil overlay.
     pub agri: ChunkAgriRecord,
 }
@@ -47,7 +42,7 @@ struct ChunkWirePayload {
     material_rle: Vec<u8>,
     ext: Option<ChunkExtWirePayload>,
     latent_heat_j: Vec<(LocalPos, f32)>,
-    block_entities: Vec<(LocalPos, BlockEntityRecord)>,
+    block_entities: Vec<(LocalPos, BlockEntity)>,
     crops: Vec<(LocalPos, CropStateRecord)>,
     soils: Vec<(LocalPos, SoilStateRecord)>,
 }
@@ -281,16 +276,15 @@ pub fn rle_decode_u8(bytes: &[u8], expected_len: usize) -> Result<Vec<u8>, Codec
     Ok(out)
 }
 
-/// Encodes a chunk and its sparse overlays (`latent_heat_j`, block entities, agriculture)
-/// using an RLE pre-pass followed by `zstd` compression.
+/// Encodes a [`ChunkData`] and optional [`ChunkAgriRecord`] via RLE + `zstd`.
+///
+/// Persists materials, [`ChunkExtData`], sparse `latent_heat_j`, and sparse
+/// [`cosmos_voxel::ChunkBlockEntities`] together inside a single compressed bundle.
 ///
 /// # Errors
 /// Returns [`CodecError::Zstd`] if compression fails.
-#[allow(clippy::implicit_hasher)]
 pub fn encode_chunk_bundle(
     chunk: &ChunkData,
-    latent_heat_j: Option<&FxHashMap<LocalPos, f32>>,
-    block_entities: Option<&ChunkBlockEntitiesRecord>,
     agri: Option<&ChunkAgriRecord>,
 ) -> Result<ChunkRecord, CodecError> {
     let material_rle = rle_encode_u16(chunk.material.as_slice());
@@ -302,17 +296,8 @@ pub fn encode_chunk_bundle(
         pressure: rle_encode_u16(&ext.pressure),
     });
 
-    let mut latent_vec = latent_heat_j
-        .map_or_default(|map| map.iter().map(|(&pos, &j)| (pos, j)).collect::<Vec<_>>());
-    latent_vec.sort_by_key(|(pos, _)| pos.to_index());
-
-    let mut entity_vec = block_entities.map_or_default(|be| {
-        be.entities
-            .iter()
-            .map(|(pos, entity)| (*pos, entity.clone()))
-            .collect::<Vec<_>>()
-    });
-    entity_vec.sort_by_key(|(pos, _)| pos.to_index());
+    let latent_heat_j = chunk.latent_heat_entries();
+    let block_entities = chunk.block_entity_entries();
 
     let mut crop_vec = agri.map_or_default(|a| {
         a.crops
@@ -335,8 +320,8 @@ pub fn encode_chunk_bundle(
         coord: chunk.coord(),
         material_rle,
         ext,
-        latent_heat_j: latent_vec,
-        block_entities: entity_vec,
+        latent_heat_j,
+        block_entities,
         crops: crop_vec,
         soils: soil_vec,
     };
@@ -351,60 +336,26 @@ pub fn encode_chunk_bundle(
     })
 }
 
-fn box_array_u16(
-    vec: Vec<u16>,
-    field: &'static str,
-) -> Result<Box<[u16; CHUNK_VOLUME]>, CodecError> {
-    vec.into_boxed_slice()
-        .try_into()
-        .map_err(|boxed: Box<[u16]>| CodecError::LengthMismatch {
-            field,
-            expected: CHUNK_VOLUME,
-            actual: boxed.len(),
-        })
-}
-
-fn box_array_u8(vec: Vec<u8>, field: &'static str) -> Result<Box<[u8; CHUNK_VOLUME]>, CodecError> {
-    vec.into_boxed_slice()
-        .try_into()
-        .map_err(|boxed: Box<[u8]>| CodecError::LengthMismatch {
-            field,
-            expected: CHUNK_VOLUME,
-            actual: boxed.len(),
-        })
-}
-
 fn decode_chunk_ext(ext_payload: &ChunkExtWirePayload) -> Result<Box<ChunkExtData>, CodecError> {
-    let fluid_type = box_array_u16(
-        rle_decode_u16(&ext_payload.fluid_type, CHUNK_VOLUME)?,
-        "fluid_type",
-    )?;
-    let fluid_level = box_array_u8(
-        rle_decode_u8(&ext_payload.fluid_level, CHUNK_VOLUME)?,
-        "fluid_level",
-    )?;
-    let temperature = box_array_u16(
-        rle_decode_u16(&ext_payload.temperature, CHUNK_VOLUME)?,
-        "temperature",
-    )?;
-    let pressure = box_array_u16(
-        rle_decode_u16(&ext_payload.pressure, CHUNK_VOLUME)?,
-        "pressure",
-    )?;
+    let fluid_type = rle_decode_u16(&ext_payload.fluid_type, CHUNK_VOLUME)?;
+    let fluid_level = rle_decode_u8(&ext_payload.fluid_level, CHUNK_VOLUME)?;
+    let temperature = rle_decode_u16(&ext_payload.temperature, CHUNK_VOLUME)?;
+    let pressure = rle_decode_u16(&ext_payload.pressure, CHUNK_VOLUME)?;
 
-    Ok(Box::new(ChunkExtData {
-        fluid_type: *fluid_type,
-        fluid_level: *fluid_level,
-        temperature: *temperature,
-        pressure: *pressure,
-    }))
+    let mut ext = ChunkExtData::new_default_boxed();
+    ext.fluid_type.copy_from_slice(&fluid_type);
+    ext.fluid_level.copy_from_slice(&fluid_level);
+    ext.temperature.copy_from_slice(&temperature);
+    ext.pressure.copy_from_slice(&pressure);
+    Ok(ext)
 }
 
-/// Decompresses `zstd` + RLE streams and reconstructs the chunk and its sparse overlays.
+/// Decompresses `zstd` + RLE streams and reconstructs the [`ChunkData`] (with `latent_heat_j`
+/// and `ChunkBlockEntities`) plus its [`ChunkAgriRecord`] overlay.
 ///
 /// # Errors
-/// Returns [`CodecError`] if zstd decompression, payload size bounds, bitcode decoding, or RLE
-/// reconstruction fails.
+/// Returns [`CodecError`] if zstd decompression, payload size bounds, bitcode decoding, RLE
+/// reconstruction, or bounds/finite validation fails.
 pub fn decode_chunk_bundle(record: &ChunkRecord) -> Result<DecodedChunkBundle, CodecError> {
     let mut decoder = zstd::stream::Decoder::new(record.compressed_chunk.as_slice())
         .map_err(|err| CodecError::Zstd(err.to_string()))?;
@@ -436,13 +387,10 @@ pub fn decode_chunk_bundle(record: &ChunkRecord) -> Result<DecodedChunkBundle, C
         )));
     }
 
-    let material = box_array_u16(
-        rle_decode_u16(&payload.material_rle, CHUNK_VOLUME)?,
-        "material",
-    )?;
+    let material_vec = rle_decode_u16(&payload.material_rle, CHUNK_VOLUME)?;
+    let mut material = alloc_zeroed_material_buffer();
+    material.copy_from_slice(&material_vec);
     let ext = payload.ext.as_ref().map(decode_chunk_ext).transpose()?;
-
-    let chunk = ChunkData::from_parts(payload.coord, material, ext);
 
     let mut latent_heat_j = FxHashMap::default();
     for (pos, joules) in payload.latent_heat_j {
@@ -455,16 +403,11 @@ pub fn decode_chunk_bundle(record: &ChunkRecord) -> Result<DecodedChunkBundle, C
         }
     }
 
-    let mut entities = FxHashMap::default();
-    for (pos, entity) in payload.block_entities {
-        validate_local_pos(pos, "block_entities")?;
-        validate_block_entity(&entity)?;
-        if entities.insert(pos, entity).is_some() {
-            return Err(CodecError::BitcodeDecode(format!(
-                "duplicate block_entity entry at {pos:?}"
-            )));
-        }
+    let block_entities_map = ChunkBlockEntitiesRecord {
+        entries: payload.block_entities,
     }
+    .into_map()
+    .map_err(|err| CodecError::BitcodeDecode(err.to_string()))?;
 
     let mut crops = FxHashMap::default();
     for (pos, crop) in payload.crops {
@@ -490,10 +433,16 @@ pub fn decode_chunk_bundle(record: &ChunkRecord) -> Result<DecodedChunkBundle, C
         }
     }
 
+    let chunk = ChunkData::from_parts_full(
+        payload.coord,
+        material,
+        ext,
+        (!latent_heat_j.is_empty()).then_some(latent_heat_j),
+        (!block_entities_map.is_empty()).then(|| Box::new(block_entities_map)),
+    );
+
     Ok(DecodedChunkBundle {
         chunk,
-        latent_heat_j,
-        block_entities: ChunkBlockEntitiesRecord { entities },
         agri: ChunkAgriRecord { crops, soils },
     })
 }
@@ -517,42 +466,4 @@ fn validate_finite(value: f32, field: &'static str) -> Result<(), CodecError> {
         )));
     }
     Ok(())
-}
-
-fn validate_block_entity(entity: &BlockEntityRecord) -> Result<(), CodecError> {
-    match entity {
-        BlockEntityRecord::Machine(m) => validate_finite(m.temperature_k, "machine.temperature_k"),
-        BlockEntityRecord::Mechanical(m) => {
-            validate_finite(m.current_value, "mechanical.current_value")?;
-            validate_finite(m.target_value, "mechanical.target_value")?;
-            match m.kind {
-                crate::record::MechanicalKindRecord::Motor {
-                    max_angular_velocity_rad_per_s,
-                } => validate_finite(
-                    max_angular_velocity_rad_per_s,
-                    "mechanical.max_angular_velocity_rad_per_s",
-                ),
-                crate::record::MechanicalKindRecord::Hinge { max_angle_rad } => {
-                    validate_finite(max_angle_rad, "mechanical.max_angle_rad")
-                }
-                _ => Ok(()),
-            }
-        }
-        BlockEntityRecord::Composite(slots) => {
-            for slot in slots {
-                match &slot.facet {
-                    crate::record::BlockEntityFacetRecord::Machine(m) => {
-                        validate_finite(m.temperature_k, "composite.machine.temperature_k")?;
-                    }
-                    crate::record::BlockEntityFacetRecord::Mechanical(m) => {
-                        validate_finite(m.current_value, "composite.mechanical.current_value")?;
-                        validate_finite(m.target_value, "composite.mechanical.target_value")?;
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
 }

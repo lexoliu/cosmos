@@ -11,13 +11,15 @@ use rustc_hash::FxHashSet;
 
 use cosmos_core::coord::WorldPos;
 use cosmos_core::material::MaterialRegistry;
-use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_core::voxel::{
+    DEFAULT_TEMPERATURE_KELVIN, MaterialId, STANDARD_ATMOSPHERE_PASCAL, Voxel,
+};
 use cosmos_physics::{
     BodyRegistry, CollisionMaterial, GRAVITATIONAL_CONSTANT, GravityField, GravitySource,
-    KeplerOrbit, MediumSample, OnRailsConfig, OrbitalMode, PhysicsStep, UniformMedium, VoxelBody,
-    VoxelWorldMedium, accumulate_chunks_mass, obb_sat_overlap, point_mass_inertia,
-    resolve_body_vs_body_impulses, soi_radius, step_on_rails_with_soi, update_orbital_mode,
-    voxel_self_inertia,
+    KeplerOrbit, MediumSample, MediumSampler, OnRailsConfig, OrbitalMode, PhysicsStep,
+    UniformMedium, VoxelBody, VoxelWorldMedium, accumulate_chunks_mass, obb_sat_overlap,
+    point_mass_inertia, resolve_body_vs_body_impulses, soi_radius, step_on_rails_with_soi,
+    update_orbital_mode, voxel_self_inertia,
 };
 use cosmos_voxel::VoxelWorld;
 
@@ -278,9 +280,13 @@ fn radial_buoyancy_lifts_wood_and_sinks_iron_in_arbitrary_radial_direction() {
     for x in -2..=2 {
         for y in -2..=2 {
             for z in -2..=2 {
-                let mut v = Voxel::VACUUM;
-                v.fluid_type = u8::try_from(water).expect("water id fits u8");
-                v.fluid_level = 255;
+                let v = Voxel::new(
+                    0,
+                    water,
+                    255,
+                    DEFAULT_TEMPERATURE_KELVIN,
+                    STANDARD_ATMOSPHERE_PASCAL,
+                );
                 world.set_voxel(WorldPos { x, y, z }, v);
             }
         }
@@ -316,6 +322,43 @@ fn radial_buoyancy_lifts_wood_and_sinks_iron_in_arbitrary_radial_direction() {
         "iron should sink radially inward, vel={:?}",
         iron_body.velocity
     );
+}
+
+#[test]
+fn voxel_world_medium_samples_gas_and_plasma_with_exact_si_scaling() {
+    let materials = load_materials();
+    let air = materials.id_of("air").expect("air");
+    let plasma = materials.id_of("solar_plasma").expect("solar_plasma");
+    let air_rho = f64::from(materials[air].density);
+    let plasma_rho = f64::from(materials[plasma].density);
+
+    let mut world = VoxelWorld::new();
+    world.set_voxel(
+        WorldPos { x: 1, y: 0, z: 0 },
+        Voxel::new(
+            0,
+            air,
+            255,
+            DEFAULT_TEMPERATURE_KELVIN,
+            STANDARD_ATMOSPHERE_PASCAL,
+        ),
+    );
+    world.set_voxel(
+        WorldPos { x: 2, y: 0, z: 0 },
+        Voxel::new(0, plasma, 128, 3000.0, STANDARD_ATMOSPHERE_PASCAL),
+    );
+
+    let medium = VoxelWorldMedium::new(&world, &materials, DVec3::new(3.0, 0.0, 0.0));
+    let s_air = medium.sample_medium(DVec3::new(1.5, 0.5, 0.5));
+    let s_plasma = medium.sample_medium(DVec3::new(2.5, 0.5, 0.5));
+    let s_vac = medium.sample_medium(DVec3::new(5.5, 0.5, 0.5));
+
+    let expected_air = 2.0 * air_rho;
+    let expected_plasma = plasma_rho * (256.0 / 255.0);
+    assert!((s_air.density_kg_m3 - expected_air).abs() < 1e-12);
+    assert_eq!(s_air.velocity_m_s, DVec3::new(3.0, 0.0, 0.0));
+    assert!((s_plasma.density_kg_m3 - expected_plasma).abs() < 1e-12);
+    assert_eq!(s_vac, MediumSample::VACUUM);
 }
 
 #[test]
@@ -392,13 +435,7 @@ fn rotated_body_vs_world_floor_generates_spin_and_bounces() {
     let mut world = VoxelWorld::new();
     for x in -4..=4 {
         for z in -4..=4 {
-            world.set_voxel(
-                WorldPos { x, y: -1, z },
-                Voxel {
-                    material: stone,
-                    ..Voxel::VACUUM
-                },
-            );
+            world.set_voxel(WorldPos { x, y: -1, z }, Voxel::solid(stone));
         }
     }
 
@@ -439,13 +476,7 @@ fn flat_2x2x2_cube_vs_world_floor_bounces_without_spurious_spin() {
     let mut world = VoxelWorld::new();
     for x in -2..=4 {
         for z in -2..=4 {
-            world.set_voxel(
-                WorldPos { x, y: -1, z },
-                Voxel {
-                    material: stone,
-                    ..Voxel::VACUUM
-                },
-            );
+            world.set_voxel(WorldPos { x, y: -1, z }, Voxel::solid(stone));
         }
     }
 

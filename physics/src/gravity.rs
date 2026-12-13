@@ -4,7 +4,6 @@ use glam::DVec3;
 
 use cosmos_core::coord::WorldPos;
 use cosmos_core::material::{MaterialRegistry, Phase};
-use cosmos_core::voxel::MaterialId;
 use cosmos_voxel::VoxelWorld;
 
 /// Newtonian gravitational constant `G` in SI units (`m³ / (kg · s²)`).
@@ -292,8 +291,7 @@ impl MediumSampler for VoxelWorldMedium<'_> {
         if voxel.material != 0 || voxel.fluid_type == 0 || voxel.fluid_level == 0 {
             return MediumSample::VACUUM;
         }
-        let fluid_id = MaterialId::from(voxel.fluid_type);
-        let Some(mat) = self.materials.get(fluid_id) else {
+        let Some(mat) = self.materials.get(voxel.fluid_type) else {
             return MediumSample::VACUUM;
         };
         let base_density = f64::from(mat.density);
@@ -302,7 +300,9 @@ impl MediumSampler for VoxelWorldMedium<'_> {
         }
         let density_kg_m3 = match mat.phase_at_293k {
             Phase::Liquid => base_density * (f64::from(voxel.fluid_level) / 255.0),
-            Phase::Gas => base_density * (f64::from(voxel.fluid_level) / 128.0),
+            Phase::Gas | Phase::Plasma => {
+                base_density * (f64::from(voxel.fluid_level) * (2.0 / 255.0))
+            }
             Phase::Solid => 0.0,
         };
         MediumSample {

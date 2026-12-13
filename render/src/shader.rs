@@ -41,12 +41,16 @@ pub mod sources {
         pub const SKY_WGSL: &str = shader_source!("common/sky.wgsl");
         /// `AgX` tone-mapping matrices, curve, and vignette.
         pub const TONEMAP_WGSL: &str = shader_source!("common/tonemap.wgsl");
+        /// Shared Cook-Torrance GGX BRDF, solar irradiance, and MIS helpers.
+        pub const BRDF_WGSL: &str = shader_source!("common/brdf.wgsl");
         /// Spatiotemporal blue-noise (`STBN`) sampling helpers.
         pub const STBN_WGSL: &str = shader_source!("common/stbn.wgsl");
     }
 
     /// Primary S64 ray-march compute shader.
     pub const RAYMARCH_WGSL: &str = shader_source!("raymarch.wgsl");
+    /// Built-in `REFERENCE_MODE` multi-bounce compute path tracer.
+    pub const REFERENCE_PATHTRACE_WGSL: &str = shader_source!("reference_pathtrace.wgsl");
     /// Direct + indirect Cook-Torrance GGX shading compute shader.
     pub const SHADE_WGSL: &str = shader_source!("shade.wgsl");
     /// Soft sun-disc shadow visibility compute shader.
@@ -97,6 +101,7 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/camera.wgsl", sources::common::CAMERA_WGSL),
     ("common/sky.wgsl", sources::common::SKY_WGSL),
     ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
+    ("common/brdf.wgsl", sources::common::BRDF_WGSL),
     ("common/stbn.wgsl", sources::common::STBN_WGSL),
 ];
 
@@ -173,6 +178,12 @@ pub fn resolved_source_for(kind: ComputeShaderKind) -> String {
     resolve_includes(source_for(kind))
 }
 
+/// Include-resolved source for the `REFERENCE_MODE` compute path tracer.
+#[must_use]
+pub fn resolved_reference_source() -> String {
+    resolve_includes(sources::REFERENCE_PATHTRACE_WGSL)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -237,6 +248,7 @@ mod tests {
             ("gi", sources::GI_WGSL),
             ("reflect", sources::REFLECT_WGSL),
             ("volumetric", sources::VOLUMETRIC_WGSL),
+            ("reference_pathtrace", sources::REFERENCE_PATHTRACE_WGSL),
         ];
         for (label, source) in traversal_passes {
             assert!(
@@ -263,5 +275,14 @@ mod tests {
                 "{kind:?} still has an unexpanded include"
             );
         }
+        let reference = super::resolved_reference_source();
+        assert!(
+            !reference.contains("//!include"),
+            "reference_pathtrace still has an unexpanded include"
+        );
+        assert!(
+            reference.contains("override REFERENCE_MODE: bool = true;"),
+            "reference_pathtrace must expose the REFERENCE_MODE override"
+        );
     }
 }

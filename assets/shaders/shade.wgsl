@@ -23,17 +23,7 @@
 //!include "common/sky.wgsl"
 //!include "common/material.wgsl"
 //!include "common/noise.wgsl"
-
-/// Direct solar irradiance, in the same arbitrary units as the sky in
-/// `common/sky.wgsl`.
-///
-/// What matters is the ratio between this and `SKY_INTENSITY`, because eye
-/// adaptation normalises the absolute level away. It used to sit below the sky,
-/// so the sky was the brightest thing in frame by a wide margin: adaptation
-/// pulled exposure up to expose the ground and the sky clipped to white, taking
-/// the frame's colour with it. A sunlit diffuse surface should out-radiate the
-/// zenith sky by a few times over, which is what this ratio now gives.
-const SUN_RADIANCE: vec3<f32> = vec3<f32>(10.8, 9.8, 8.2);
+//!include "common/brdf.wgsl"
 
 /// Corner ambient occlusion: count occupied neighbours around the hit face.
 ///
@@ -66,43 +56,6 @@ fn voxel_ao(hit_voxel: vec3<i32>, normal: vec3<f32>) -> f32 {
     if (voxel_occupied(root - tangent_a + tangent_b)) { occupied += 1; }
     if (voxel_occupied(root - tangent_a - tangent_b)) { occupied += 1; }
     return mix(1.0, 0.55, f32(occupied) / 8.0);
-}
-
-/// Palette albedo, broken up per voxel and per texel.
-///
-/// The palette gives a material one flat colour; these two modulations are
-/// what stop a stone wall reading as a single grey rectangle. Both are
-/// multiplicative around 1.0, so the material's authored colour still governs.
-fn shaded_albedo(material: u32, world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
-    let base = material_albedo_of(material);
-    let voxel_tint = mix(0.92, 1.06, noise_hash3(floor(world_pos)));
-    let detail = surface_detail(surface_uv(world_pos, normal));
-    // Rough materials get more visible grain than polished ones.
-    let amplitude = mix(0.12, 0.42, material_roughness_of(material));
-    let modulation = clamp(1.0 + detail * amplitude, 0.55, 1.45);
-    return base * voxel_tint * modulation;
-}
-
-/// GGX normal distribution.
-fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
-    let a = roughness * roughness;
-    let a2 = a * a;
-    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    return a2 / max(3.14159265 * d * d, 1e-4);
-}
-
-/// Smith height-correlated visibility term, already divided by the
-/// `4 * n_dot_l * n_dot_v` denominator of the specular BRDF.
-fn visibility_smith(n_dot_l: f32, n_dot_v: f32, roughness: f32) -> f32 {
-    let a = roughness * roughness;
-    let a2 = a * a;
-    let lambda_v = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
-    let lambda_l = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
-    return 0.5 / max(lambda_v + lambda_l, 1e-4);
-}
-
-fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-    return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
 /// Bilinear-ish 4-tap upsample of a half-resolution buffer within the active

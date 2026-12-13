@@ -16,6 +16,7 @@ use crate::impostor::PlanetImpostorGpu;
 use crate::material_gpu::MaterialGpu;
 use crate::platform::UpscalerBackend;
 use crate::probe::{InteractionProbe, ProbeReadback};
+use crate::reference::{LinearHdrImage, ReferenceCamera, ReferenceConfig, ReferenceRenderer};
 use crate::s64::S64;
 use crate::shader::{resolve_includes, sources};
 use crate::stbn::StbnTexture;
@@ -30,6 +31,11 @@ pub const MAX_CAMERA_FOV_DEGREES: f32 = 120.0;
 pub const DEFAULT_CAMERA_FOV_DEGREES: f32 = (2.0_f32 * 0.95).to_degrees();
 
 const IN_GAME_PRESET: u32 = 1;
+const LARGE_VOXEL_PRESET: u32 = 2;
+
+const fn is_scene_preset(preset: u32) -> bool {
+    preset == IN_GAME_PRESET || preset == LARGE_VOXEL_PRESET
+}
 
 /// Iterations the a-trous filter is allocated for. The highest tier's count --
 /// buffers are made once at this size so a quality change is a uniform write
@@ -39,7 +45,7 @@ const MAX_DENOISE_PASSES: u32 = QualityTier::HIGH.denoise_passes;
 /// Mirrors `Params` in `assets/shaders/common/types.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct Params {
+pub(crate) struct Params {
     width: u32,
     height: u32,
     preset: u32,
@@ -82,6 +88,58 @@ struct Params {
     prev_camera_pitch: f32,
     prev_camera_fov_degrees: f32,
     _pad5: u32,
+}
+
+impl Params {
+    pub(crate) const fn for_reference(
+        width: u32,
+        height: u32,
+        camera: &ReferenceCamera,
+        exposure: f32,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            preset: IN_GAME_PRESET,
+            frame_index: 0,
+            exposure,
+            shadow_taps: 1,
+            denoise_passes: 0,
+            motion_stride_words: 0,
+            camera_x: camera.origin[0],
+            camera_y: camera.origin[1],
+            camera_z: camera.origin[2],
+            history_valid: 0,
+            camera_frac_x: camera.offset[0],
+            camera_frac_y: camera.offset[1],
+            camera_frac_z: camera.offset[2],
+            _pad4: 0,
+            camera_yaw: camera.yaw_radians,
+            camera_pitch: camera.pitch_radians,
+            camera_fov_degrees: camera.fov_degrees,
+            _pad2: 0,
+            sun_dir_x: camera.sun_direction[0],
+            sun_dir_y: camera.sun_direction[1],
+            sun_dir_z: camera.sun_direction[2],
+            _pad3: 0,
+            jitter_x: 0.0,
+            jitter_y: 0.0,
+            prev_jitter_x: 0.0,
+            prev_jitter_y: 0.0,
+            prev_camera_x: camera.origin[0],
+            prev_camera_y: camera.origin[1],
+            prev_camera_z: camera.origin[2],
+            prev_width: width,
+            prev_camera_frac_x: camera.offset[0],
+            prev_camera_frac_y: camera.offset[1],
+            prev_camera_frac_z: camera.offset[2],
+            prev_height: height,
+            prev_camera_yaw: camera.yaw_radians,
+            prev_camera_pitch: camera.pitch_radians,
+            prev_camera_fov_degrees: camera.fov_degrees,
+            _pad5: 0,
+        }
+    }
 }
 
 /// Mirrors `DenoiseParams` in `assets/shaders/denoise.wgsl`.
@@ -275,12 +333,12 @@ struct GraphTextures {
     _normal_material: [wgpu::Texture; 2],
     _shadow_mask: wgpu::Texture,
     _hdr_a: wgpu::Texture,
-    _hdr_b: wgpu::Texture,
+    hdr_b: wgpu::Texture,
     _bloom_mip0: wgpu::Texture,
     _bloom_mip1: wgpu::Texture,
     _bloom_mip2: wgpu::Texture,
     _bloom_up1: wgpu::Texture,
-    _bloom_up0: wgpu::Texture,
+    bloom_up0: wgpu::Texture,
     gi: wgpu::Texture,
     _gi_history: [wgpu::Texture; 2],
     gi_denoised: wgpu::Texture,
@@ -502,12 +560,12 @@ impl GraphTextures {
             _normal_material: [nm_a, nm_b],
             _shadow_mask: shadow_mask,
             _hdr_a: hdr_a,
-            _hdr_b: hdr_b,
+            hdr_b,
             _bloom_mip0: bloom_mip0,
             _bloom_mip1: bloom_mip1,
             _bloom_mip2: bloom_mip2,
             _bloom_up1: bloom_up1,
-            _bloom_up0: bloom_up0,
+            bloom_up0,
             gi,
             _gi_history: [gi_hist_a, gi_hist_b],
             gi_denoised,
@@ -1202,7 +1260,9 @@ impl ComputePresenter {
         let exposure_state = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("graph exposure state"),
             size: 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: true,
         });
         {
@@ -1278,7 +1338,7 @@ impl ComputePresenter {
     }
 
     fn should_use_taau(&self, preset: u32) -> bool {
-        preset == IN_GAME_PRESET
+        is_scene_preset(preset)
             && self.temporal_upscaling_enabled
             && self.render_scale.get() <= 1.0 + f32::EPSILON
     }
@@ -1927,7 +1987,7 @@ impl ComputePresenter {
         let begin_ts =
             ts_span.and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.begin_index)));
 
-        if preset == IN_GAME_PRESET {
+        if is_scene_preset(preset) {
             // Copy query_set pointer cleanly via split borrow avoidance:
             // `begin_ts` borrows `self.gpu_timer`, so invoke graph with a
             // separate helper that does not borrow `self.gpu_timer`.
@@ -1980,7 +2040,7 @@ impl ComputePresenter {
         }
 
         // Commit current camera & ping-pong index for next frame's reprojection.
-        if preset == IN_GAME_PRESET {
+        if is_scene_preset(preset) {
             self.prev_camera_origin = self.camera_origin;
             self.prev_camera_offset = self.camera_offset;
             self.prev_camera_angles = self.camera_angles;
@@ -3056,6 +3116,264 @@ impl ComputePresenter {
         }
     }
 
+    /// Snapshot the current camera and sun state for [`ReferenceRenderer`].
+    #[must_use]
+    pub const fn reference_camera(&self) -> ReferenceCamera {
+        ReferenceCamera {
+            origin: self.camera_origin,
+            offset: self.camera_offset,
+            yaw_radians: self.camera_angles[0],
+            pitch_radians: self.camera_angles[1],
+            fov_degrees: self.camera_fov_degrees,
+            sun_direction: self.sun_dir,
+        }
+    }
+
+    /// Active GPU scene storage buffer (either legacy packed words or persistent arena).
+    #[must_use]
+    pub fn scene_storage_buffer(&self) -> &wgpu::Buffer {
+        self.active_scene_buffer()
+    }
+
+    /// Uploaded GPU material palette storage buffer.
+    #[must_use]
+    pub const fn material_palette_buffer(&self) -> &wgpu::Buffer {
+        &self.material_palette
+    }
+
+    /// Uploaded GPU planet impostors storage buffer.
+    #[must_use]
+    pub const fn planet_impostors_buffer(&self) -> &wgpu::Buffer {
+        &self.planet_impostors
+    }
+
+    /// Output swapchain dimensions `(width, height)`.
+    #[must_use]
+    pub const fn output_dimensions(&self) -> (u32, u32) {
+        (self.output_width, self.output_height)
+    }
+
+    /// Internal render dimensions `(width, height)` after `RenderScale`.
+    #[must_use]
+    pub const fn render_dimensions(&self) -> (u32, u32) {
+        (self.render_width, self.render_height)
+    }
+
+    fn readback_rgba16f_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut encoder: wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        label: &str,
+    ) -> LinearHdrImage {
+        let bytes_per_row = align_to(width * 8, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let size = u64::from(bytes_per_row) * u64::from(height);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mapped_clone = mapped.clone();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            *mapped_clone
+                .lock()
+                .expect("texture readback callback lock poisoned") = Some(result);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        mapped
+            .lock()
+            .expect("texture readback result lock poisoned")
+            .take()
+            .expect("texture readback callback did not run")
+            .expect("texture readback failed");
+
+        let bytes = slice.get_mapped_range();
+        let mut pixels = Vec::with_capacity((width as usize) * (height as usize));
+        for y in 0..height {
+            let row_start = (y * bytes_per_row) as usize;
+            let row = &bytes[row_start..row_start + (width * 8) as usize];
+            for px in row.as_chunks::<8>().0 {
+                let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                let g = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                let b = f16_to_f32(u16::from_le_bytes([px[4], px[5]]));
+                pixels.push([r, g, b]);
+            }
+        }
+        drop(bytes);
+        readback.unmap();
+
+        LinearHdrImage::new(width, height, pixels)
+    }
+
+    /// Execute the real-time compute graph and read back the pre-post-processing
+    /// linear-HDR radiance buffer (`hdr_b`, directly after shading and
+    /// atmosphere, before bloom, eye adaptation, tone mapping, and upscaling).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `preset` is not a voxel scene preset or if GPU buffer mapping fails.
+    pub fn render_to_linear_hdr(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        preset: u32,
+    ) -> LinearHdrImage {
+        assert!(
+            is_scene_preset(preset),
+            "linear-HDR radiance capture requires a voxel scene preset (got {preset})"
+        );
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("linear hdr readback encoder"),
+        });
+        self.encode_compute_only(device, queue, &mut encoder, preset);
+        let image = Self::readback_rgba16f_texture(
+            device,
+            queue,
+            encoder,
+            &self.graph_textures.hdr_b,
+            self.render_width,
+            self.render_height,
+            "graph hdr_b readback",
+        );
+        self.gpu_timer.start_mapping();
+        image
+    }
+
+    /// Execute the real-time compute graph and read back the half-resolution
+    /// bloom pyramid output (`bloom_up0`) for dedicated post-processing assertions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `preset` is not a voxel scene preset or if GPU buffer mapping fails.
+    pub fn render_and_read_bloom(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        preset: u32,
+    ) -> LinearHdrImage {
+        assert!(
+            is_scene_preset(preset),
+            "bloom readback requires a voxel scene preset (got {preset})"
+        );
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("bloom readback encoder"),
+        });
+        self.encode_compute_only(device, queue, &mut encoder, preset);
+        let (bw, bh) =
+            ActiveSubExtents::from_render(self.render_width, self.render_height).bloom_mip0;
+        let image = Self::readback_rgba16f_texture(
+            device,
+            queue,
+            encoder,
+            &self.graph_textures.bloom_up0,
+            bw,
+            bh,
+            "graph bloom_up0 readback",
+        );
+        self.gpu_timer.start_mapping();
+        image
+    }
+
+    /// Read back the current persisted eye-adaptation exposure multiplier.
+    ///
+    /// # Panics
+    ///
+    /// Panics if GPU staging buffer mapping fails.
+    #[must_use]
+    pub fn read_exposure_state(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> f32 {
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("exposure state readback"),
+            size: 16,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("exposure readback encoder"),
+        });
+        encoder.copy_buffer_to_buffer(&self.exposure_state, 0, &readback, 0, 16);
+        queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mapped_clone = mapped.clone();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            *mapped_clone
+                .lock()
+                .expect("exposure readback callback lock poisoned") = Some(result);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        mapped
+            .lock()
+            .expect("exposure readback result lock poisoned")
+            .take()
+            .expect("exposure readback callback did not run")
+            .expect("exposure readback failed");
+
+        let bytes = slice.get_mapped_range();
+        let state: &[f32] = cast_slice(&bytes);
+        let value = state[0];
+        drop(bytes);
+        readback.unmap();
+        value
+    }
+
+    /// Reset the persisted eye-adaptation state (useful for deterministic step
+    /// response tests and camera teleports).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `value` is not finite and strictly positive.
+    pub fn reset_exposure_state(&self, queue: &wgpu::Queue, value: f32) {
+        assert!(
+            value.is_finite() && value > 0.0,
+            "exposure state must be positive and finite"
+        );
+        let data: [f32; 4] = [value, 0.0, 0.0, 0.0];
+        queue.write_buffer(&self.exposure_state, 0, cast_slice(&data));
+    }
+
+    /// Capture a high-quality path-traced reference frame of the currently
+    /// loaded scene, camera, material palette, and planet impostors (used by
+    /// Screenshot Mode and reference validation).
+    #[must_use]
+    pub fn capture_reference_screenshot(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        config: &ReferenceConfig,
+    ) -> LinearHdrImage {
+        let renderer = ReferenceRenderer::new(device);
+        renderer.render_presenter_scene(device, queue, self, config)
+    }
+
     /// The freshest interaction probe the GPU has handed back, without waiting
     /// for the frame in flight. See [`ProbeReadback`] for why this never blocks.
     pub fn collect_interaction_probe(&mut self, device: &wgpu::Device) -> InteractionProbe {
@@ -3108,6 +3426,13 @@ impl GpuContext {
         let probe = self.render_compute_to_surface(&frame, preset);
         frame.present();
         Some(probe)
+    }
+    /// Render the active world through the built-in `REFERENCE_MODE` compute
+    /// path tracer for pause-menu Screenshot Mode.
+    #[must_use]
+    pub fn capture_reference_screenshot(&self, config: &ReferenceConfig) -> LinearHdrImage {
+        self.presenter
+            .capture_reference_screenshot(&self.device, &self.queue, config)
     }
 
     /// Poll hardware GPU timestamps and update DRS with zero texture allocations.

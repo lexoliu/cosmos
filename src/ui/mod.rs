@@ -35,6 +35,7 @@ pub fn draw_screen_ui(
 ) -> ScreenUiOutcome {
     let localizer = app.localizer.clone();
     let local_identity_code = app.local_identity.code();
+    let local_pubkey = app.local_identity.public_key().to_bytes();
     let friends = app.friends.clone();
     let can_host_current_session = app.can_host_current_session();
     let in_game_remote_loading_phase = app.in_game_remote_loading_phase();
@@ -81,6 +82,7 @@ pub fn draw_screen_ui(
                     localizer: &localizer,
                     friends: &friends,
                     local_identity_code,
+                    local_pubkey,
                     crosshair_style,
                     gameplay_settings,
                 },

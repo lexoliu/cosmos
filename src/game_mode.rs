@@ -1,18 +1,25 @@
-use crate::i18n::GameModeStrings;
-
-use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
+
+use crate::i18n::Localizer;
+
+/// Playable game mode ruleset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
 pub enum GameMode {
+    /// Scarce resources, survival stats, and hazards enabled.
     #[default]
     Survival,
+    /// Unrestricted building with full material access.
     Creative,
+    /// Guided scripting and robotics sandbox.
     Educational,
+    /// Exploration-focused progression with world hazards.
     Adventure,
 }
 
 impl GameMode {
+    /// All supported game modes in display order.
     pub const ALL: [Self; 4] = [
         Self::Survival,
         Self::Creative,
@@ -20,6 +27,7 @@ impl GameMode {
         Self::Adventure,
     ];
 
+    /// Cycles forward to the next game mode.
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
@@ -30,6 +38,7 @@ impl GameMode {
         }
     }
 
+    /// Cycles backward to the previous game mode.
     #[must_use]
     pub const fn previous(self) -> Self {
         match self {
@@ -40,16 +49,13 @@ impl GameMode {
         }
     }
 
+    /// Returns the localized display label for this game mode.
     #[must_use]
-    pub fn label(self, strings: &GameModeStrings) -> &str {
-        match self {
-            Self::Survival => &strings.survival,
-            Self::Creative => &strings.creative,
-            Self::Educational => &strings.educational,
-            Self::Adventure => &strings.adventure,
-        }
+    pub fn label(self, localizer: &Localizer) -> &str {
+        localizer.get(self.i18n_key())
     }
 
+    /// Returns the short key suffix (`survival`, `creative`, ...).
     #[must_use]
     pub const fn label_key(self) -> &'static str {
         match self {
@@ -57,6 +63,17 @@ impl GameMode {
             Self::Creative => "creative",
             Self::Educational => "educational",
             Self::Adventure => "adventure",
+        }
+    }
+
+    /// Returns the full dotted localization key (`game_mode.*`).
+    #[must_use]
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Survival => "game_mode.survival",
+            Self::Creative => "game_mode.creative",
+            Self::Educational => "game_mode.educational",
+            Self::Adventure => "game_mode.adventure",
         }
     }
 }

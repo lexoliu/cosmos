@@ -16,6 +16,7 @@ pub mod survival;
 pub mod target;
 pub mod toasts;
 pub mod warning;
+pub mod world_overlays;
 
 use std::time::Duration;
 
@@ -32,54 +33,86 @@ use crate::settings::CrosshairStyle;
 pub use pause_menu::PauseMenuAction;
 pub use toasts::VisibleToast;
 
+/// Visibility toggles for non-essential HUD sub-panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HudOverlayState {
+    /// Hide non-essential HUD chrome (F1).
     pub minimal_hud: bool,
+    /// Show build tools & blueprint panel (F2).
     pub show_build_tools: bool,
+    /// Show multiplayer roster panel (F5).
     pub show_players: bool,
+    /// Show achievement progression tree (F4).
     pub show_achievements: bool,
 }
 
 impl HudOverlayState {
+    /// Toggles minimal HUD mode.
     pub fn toggle_minimal_hud(&mut self) {
         self.minimal_hud = !self.minimal_hud;
     }
 
+    /// Toggles build tools panel.
     pub fn toggle_build_tools(&mut self) {
         self.show_build_tools = !self.show_build_tools;
     }
 
+    /// Toggles multiplayer roster panel.
     pub fn toggle_players(&mut self) {
         self.show_players = !self.show_players;
     }
 
+    /// Toggles achievement tree panel.
     pub fn toggle_achievements(&mut self) {
         self.show_achievements = !self.show_achievements;
     }
 }
 
+/// Read-only per-frame inputs required to render the in-game HUD.
+#[derive(Debug)]
 pub struct InGameHudContext<'a> {
+    /// Active camera state.
     pub camera: Option<CameraState>,
+    /// Whether F3 debug overlay is visible.
     pub debug_overlay_visible: bool,
+    /// Toggleable HUD panel flags.
     pub hud_overlay: &'a mut HudOverlayState,
+    /// Smoothed frame rate.
     pub smoothed_fps: f32,
+    /// Active achievement unlock toasts.
     pub visible_toasts: &'a [VisibleToast],
+    /// Elapsed ages for each chat history line.
     pub chat_message_ages: &'a [Duration],
+    /// Monotonic frame counter.
     pub frame_index: u32,
+    /// Whether singleplayer -> host promotion is available.
     pub can_host_current_session: bool,
+    /// Whether pause menu is open.
     pub pause_menu_visible: bool,
+    /// Remote loading overlay phase, if active.
     pub in_game_remote_loading_phase: Option<LoadingPhase>,
+    /// Active localizer.
     pub localizer: &'a Localizer,
+    /// Local client friend list.
     pub friends: &'a FriendList,
+    /// Local player identity code.
     pub local_identity_code: cosmos_core::identity::IdentityCode,
+    /// Local player Ed25519 public key bytes.
+    pub local_pubkey: [u8; 32],
+    /// Active crosshair style.
     pub crosshair_style: CrosshairStyle,
+    /// Active gameplay settings.
     pub gameplay_settings: crate::settings::GameplaySettings,
 }
 
+/// Output produced by [`show_in_game`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InGameHudOutcome {
+    /// Pause menu action clicked this frame.
     pub pause_action: PauseMenuAction,
 }
 
+/// Renders all active in-game HUD overlays and panels.
 pub fn show_in_game(
     ctx: &egui::Context,
     app: &mut CosmosApp,
@@ -90,7 +123,6 @@ pub fn show_in_game(
     };
 
     let localizer = hud_ctx.localizer;
-    let hud_strings = &localizer.strings().hud;
     let hud = SurvivalHudViewModel::from_session(
         session,
         hud_ctx.camera,
@@ -105,15 +137,15 @@ pub fn show_in_game(
         hud_ctx.friends,
     );
     let debug_overlay = hud_ctx.debug_overlay_visible.then(|| {
-        DebugOverlayViewModel::from_session(
-            session,
-            hud_ctx.smoothed_fps.round() as u16,
-            hud_strings,
-        )
+        DebugOverlayViewModel::from_session(session, hud_ctx.smoothed_fps.round() as u16, localizer)
     });
-    let machine_panel = MachinePanelViewModel::from_session(session, hud_strings);
+    let machine_panel = MachinePanelViewModel::from_session(session, localizer);
     let achievement_menu = hud_ctx.hud_overlay.show_achievements.then(|| {
-        AchievementMenuViewModel::from_progress(session.achievements(), session.progress())
+        AchievementMenuViewModel::from_localized_progress(
+            session.achievements(),
+            session.progress(),
+            localizer,
+        )
     });
     assert_eq!(
         hud_ctx.chat_message_ages.len(),
@@ -146,6 +178,12 @@ pub fn show_in_game(
     let minimal = hud_ctx.hud_overlay.minimal_hud;
 
     if !minimal {
+        world_overlays::draw_world_overlays(
+            ctx,
+            hud_ctx.camera,
+            hud_ctx.gameplay_settings.camera_fov_degrees,
+            &hud.world_overlays,
+        );
         warning::draw_warning_overlay(ctx, &hud.warning_overlay, hud_ctx.frame_index);
         survival::draw_survival_cluster(ctx, &hud, hud_ctx.frame_index);
     }
@@ -160,7 +198,7 @@ pub fn show_in_game(
     }
 
     if hud_ctx.hud_overlay.show_build_tools {
-        build_tools::draw_build_tools(ctx, session, &hud, localizer);
+        build_tools::draw_build_tools(ctx, session, &hud, localizer, hud_ctx.local_pubkey);
     }
 
     if !minimal {
@@ -178,7 +216,7 @@ pub fn show_in_game(
     }
 
     if hud_ctx.hud_overlay.show_players {
-        roster::draw_player_roster(ctx, session, &hud, hud_strings);
+        roster::draw_player_roster(ctx, session, &hud, localizer);
     }
 
     if let Some(menu) = achievement_menu {
@@ -253,14 +291,6 @@ mod tests {
     }
 }
 
-/// The bottom-left and bottom-centre clusters are laid out by egui, not by
-/// arithmetic anyone can check by reading the source: each sizes itself to
-/// its content and then anchors to the same screen edge. They overlapped in
-/// the shipped build -- the quickbar capped its width at 640 while everything
-/// else positioned against 468, so it ran underneath the survival meters.
-///
-/// egui runs headlessly, so the rectangles it actually produced can be
-/// measured rather than assumed.
 #[cfg(test)]
 mod layout_tests {
     use crate::camera::CameraState;
@@ -273,8 +303,7 @@ mod layout_tests {
     use cosmos_compiled_assets as compiled_assets;
     use cosmos_core::identity::IdentityCode;
     use cosmos_planet::{GameWorld, SpawnArea};
-    /// Window sizes to lay the HUD out at. The narrow end is where two
-    /// bottom-anchored clusters are most likely to meet in the middle.
+
     const WINDOW_SIZES: [(f32, f32); 4] = [
         (1024.0, 640.0),
         (1280.0, 720.0),
@@ -326,21 +355,12 @@ mod layout_tests {
         )
     }
 
-    /// One window size, and the two bottom-anchored rectangles egui produced
-    /// for it.
     struct MeasuredLayout {
         size: (f32, f32),
         survival: egui::Rect,
         quickbar: egui::Rect,
     }
 
-    /// Lay both bottom clusters out at every window size and report the
-    /// rectangles egui gave them.
-    ///
-    /// Two passes per size: the first sizes the auto-sized areas, the second
-    /// positions them against those sizes, which is when the anchored
-    /// rectangles become final. One session serves every size -- generating a
-    /// spawn area costs far more than laying the HUD out does.
     fn bottom_cluster_rects() -> (usize, Vec<MeasuredLayout>) {
         let mut session = session_for_hud();
         let hud = hud_view_model(&mut session);
@@ -389,10 +409,6 @@ mod layout_tests {
         }
     }
 
-    /// The rest of the HUD -- the chat panel's overlap check, the compass --
-    /// positions against `quickbar_cluster_width`. That figure is only worth
-    /// anything if egui lays the row out to match it, which is exactly what a
-    /// hardcoded constant failed to do.
     #[test]
     fn the_quickbar_measures_the_width_the_rest_of_the_hud_assumes() {
         let (slot_count, measured) = bottom_cluster_rects();

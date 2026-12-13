@@ -1,11 +1,11 @@
-use egui::{FontData, FontDefinitions, FontFamily, TextureHandle};
+use egui::TextureHandle;
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
 use image::codecs::jpeg::JpegEncoder;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
@@ -13,7 +13,6 @@ use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 use crate::app::{AppScreen, CosmosApp};
 use crate::camera::{CameraMove, CameraState};
 use crate::game_mode::GameMode;
-use crate::i18n::Language;
 use crate::interaction::AchievementToastViewModel;
 use crate::loading::LoadingPhase;
 use crate::network_session::{RemoteEvent, RemoteSessionController};
@@ -21,12 +20,12 @@ use crate::player::{MoveIntent, PlayerBody};
 use crate::render_bridge::RenderBridge;
 use crate::save;
 use crate::settings::{
-    BindingAction, CharacterBinding, GamepadBindingAction, GamepadButtonBinding, InputBindings,
+    BindingAction, GamepadBindingAction, GamepadButtonBinding, InputBinding, InputBindings,
     PendingBinding,
 };
 use crate::streaming::ChunkStreamer;
 use crate::ui::fade::{TOAST_VISIBLE_DURATION, toast_alpha};
-use crate::ui::fonts::load_japanese_font;
+use crate::ui::fonts::configure_egui_fonts;
 use crate::ui::{HudOverlayState, PauseMenuAction, VisibleToast, draw_screen_ui};
 use cosmos_engine::{
     EngineCommand, EngineConfig, EngineConsumers, EngineRuntime, ServerMode, SimulationStages,
@@ -157,22 +156,16 @@ enum MovementSlot {
 }
 
 /// Which movement slot a key drives, if any.
-///
-/// Jump is on Space rather than a rebindable binding because
-/// `CharacterBinding` only accepts ASCII alphanumerics; it sits with the other
-/// fixed named-key controls (Escape, F1-F5) until that widens.
 fn movement_slot(bindings: &InputBindings, key: &Key) -> Option<MovementSlot> {
-    if *key == Key::Named(NamedKey::Space) {
-        return Some(MovementSlot::Jump);
-    }
     [
+        (BindingAction::Jump, MovementSlot::Jump),
         (BindingAction::MoveForward, MovementSlot::Forward),
         (BindingAction::MoveBackward, MovementSlot::Backward),
         (BindingAction::MoveLeft, MovementSlot::Left),
         (BindingAction::MoveRight, MovementSlot::Right),
     ]
     .into_iter()
-    .find_map(|(action, slot)| bindings.binding(action).matches(key).then_some(slot))
+    .find_map(|(action, slot)| bindings.binding(action).matches_key(key).then_some(slot))
 }
 
 /// What the interface is doing that would justify taking input from the game.
@@ -284,6 +277,8 @@ impl ClientRuntime {
             Button::RightTrigger => Some(GamepadButtonBinding::RightTrigger),
             Button::LeftTrigger2 => Some(GamepadButtonBinding::LeftTrigger2),
             Button::RightTrigger2 => Some(GamepadButtonBinding::RightTrigger2),
+            Button::LeftThumb => Some(GamepadButtonBinding::LeftThumb),
+            Button::RightThumb => Some(GamepadButtonBinding::RightThumb),
             Button::Select => Some(GamepadButtonBinding::Select),
             Button::Start => Some(GamepadButtonBinding::Start),
             Button::DPadUp => Some(GamepadButtonBinding::DPadUp),
@@ -477,6 +472,14 @@ impl ClientRuntime {
             PauseMenuAction::None => {}
             PauseMenuAction::Resume => {
                 self.pause_menu_visible = false;
+            }
+            PauseMenuAction::OpenSettings => {
+                self.pause_menu_visible = false;
+                self.app.open_settings_from_game();
+            }
+            PauseMenuAction::ReferenceScreenshot => {
+                self.pause_menu_visible = false;
+                self.capture_and_notify_reference_screenshot();
             }
             PauseMenuAction::HostGame => {
                 self.app.host_current_session();
@@ -681,64 +684,55 @@ impl ClientRuntime {
 
         let title = match &self.app.screen {
             AppScreen::StartMenu(menu) => {
-                let strings = &self.app.localizer.strings().menu;
+                let localizer = &self.app.localizer;
                 let language_label = self.current_language_label();
                 format!(
                     "{} — {} — {} — {}",
-                    strings.title,
-                    menu.selected().label(strings),
-                    menu.selected_mode()
-                        .label(&self.app.localizer.strings().game_mode),
+                    localizer.get("menu.title"),
+                    menu.selected().label(localizer),
+                    menu.selected_mode().label(localizer),
                     language_label
                 )
             }
             AppScreen::Loading(session) => {
-                let strings = &self.app.localizer.strings().loading;
+                let localizer = &self.app.localizer;
                 let state = session.state();
                 format!(
                     "{} — {} {}/{}",
-                    strings.title,
-                    state.label(
-                        &strings.generate_world,
-                        &strings.open_host,
-                        &strings.connect_server,
-                        &strings.sync_world,
-                    ),
+                    localizer.get("loading.title"),
+                    state.localized_label(localizer),
                     state.completed_steps(),
                     state.total_steps()
                 )
             }
             AppScreen::RemoteLoading(state) => {
-                let strings = &self.app.localizer.strings().loading;
+                let localizer = &self.app.localizer;
                 let loading = state.state();
                 format!(
                     "{} — {} {}/{}",
-                    strings.title,
-                    loading.label(
-                        &strings.generate_world,
-                        &strings.open_host,
-                        &strings.connect_server,
-                        &strings.sync_world,
-                    ),
+                    localizer.get("loading.title"),
+                    loading.localized_label(localizer),
                     loading.completed_steps(),
                     loading.total_steps()
                 )
             }
             AppScreen::InGame(session) => {
+                let localizer = &self.app.localizer;
                 format!(
                     "{} — {} — {}",
-                    self.app.localizer.strings().menu.title,
+                    localizer.get("menu.title"),
                     session.active_planet().name,
-                    session
-                        .game_mode()
-                        .label(&self.app.localizer.strings().game_mode),
+                    session.game_mode().label(localizer),
                 )
             }
             AppScreen::Settings(_) => {
-                let strings = &self.app.localizer.strings().settings;
-                format!("{} — {}", strings.title, self.current_language_label())
+                format!(
+                    "{} — {}",
+                    self.app.localizer.get("settings.title"),
+                    self.current_language_label()
+                )
             }
-            AppScreen::Exiting => self.app.localizer.strings().menu.title.clone(),
+            AppScreen::Exiting => self.app.localizer.get("menu.title").to_owned(),
         };
         window.set_title(&title);
     }
@@ -1062,6 +1056,65 @@ impl ClientRuntime {
         Some(jpeg)
     }
 
+    fn capture_and_notify_reference_screenshot(&mut self) {
+        let result = self.capture_reference_screenshot_png();
+        if let AppScreen::InGame(session) = &mut self.app.screen {
+            match result {
+                Ok(path) => {
+                    session.push_system_message(self.app.localizer.format(
+                        "system.reference_screenshot_saved",
+                        &[("path", &path.display().to_string())],
+                    ));
+                }
+                Err(error) => {
+                    session.push_system_message(
+                        self.app
+                            .localizer
+                            .format("system.reference_screenshot_failed", &[("error", &error)]),
+                    );
+                }
+            }
+        }
+    }
+
+    fn capture_reference_screenshot_png(&mut self) -> Result<std::path::PathBuf, String> {
+        let Some(gpu) = &mut self.gpu else {
+            return Err("GPU context unavailable".to_owned());
+        };
+        let Some(camera) = self.camera else {
+            return Err("camera unavailable".to_owned());
+        };
+        let presenter = &mut gpu.presenter;
+        presenter.set_camera_origin(
+            i32::try_from(camera.position.x).map_err(|e| e.to_string())?,
+            i32::try_from(camera.position.y).map_err(|e| e.to_string())?,
+            i32::try_from(camera.position.z).map_err(|e| e.to_string())?,
+        );
+        presenter.set_camera_angles(camera.yaw_radians, camera.pitch_radians);
+        presenter.set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
+        presenter.upload_scene_words(&gpu.device, &gpu.queue, self.render_bridge.payload_words());
+        let (width, height) = self.window.as_ref().map_or((640, 360), |window| {
+            let size = window.inner_size();
+            (size.width.max(1), size.height.max(1))
+        });
+        let config = cosmos_render::reference::ReferenceConfig::default()
+            .with_resolution(width.min(1280), height.min(720));
+        let linear_hdr = gpu.capture_reference_screenshot(&config);
+        let dir = dirs::data_dir()
+            .ok_or_else(|| "data directory unavailable".to_owned())?
+            .join("cosmos")
+            .join("screenshots");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let path = dir.join(format!("cosmos_ref_{ts}.png"));
+        linear_hdr
+            .write_agx_png(&path, config.exposure)
+            .map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+
     fn sync_save_thumbnail_texture(&mut self, ctx: &egui::Context) {
         let selected_thumbnail_path = match &self.app.screen {
             AppScreen::StartMenu(menu) => menu
@@ -1119,7 +1172,7 @@ impl ClientRuntime {
                     }
                 }
                 _ => {
-                    if let Some(binding) = CharacterBinding::from_key(key) {
+                    if let Some(binding) = InputBinding::from_key(key) {
                         self.app.rebind_control(action, binding);
                         if let AppScreen::Settings(state) = &mut self.app.screen {
                             state.awaiting_binding = None;
@@ -1133,32 +1186,44 @@ impl ClientRuntime {
         if pending_binding.is_some() {
             return;
         }
-        if matches!(self.app.screen, AppScreen::InGame(_)) && *key == Key::Named(NamedKey::F3) {
-            self.debug_overlay_visible = !self.debug_overlay_visible;
-            if let Some(window) = &self.window {
-                window.request_redraw();
-            }
-            return;
-        }
         if matches!(self.app.screen, AppScreen::InGame(_)) {
-            let handled = match key {
-                Key::Named(NamedKey::F1) => {
-                    self.hud_overlay.toggle_minimal_hud();
-                    true
+            let controls = &self.app.settings.controls;
+            if controls
+                .binding(BindingAction::ToggleDebugOverlay)
+                .matches_key(key)
+            {
+                self.debug_overlay_visible = !self.debug_overlay_visible;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
                 }
-                Key::Named(NamedKey::F2) => {
-                    self.hud_overlay.toggle_build_tools();
-                    true
-                }
-                Key::Named(NamedKey::F4) => {
-                    self.hud_overlay.toggle_achievements();
-                    true
-                }
-                Key::Named(NamedKey::F5) => {
-                    self.hud_overlay.toggle_players();
-                    true
-                }
-                _ => false,
+                return;
+            }
+            let handled = if controls
+                .binding(BindingAction::ToggleMinimalHud)
+                .matches_key(key)
+            {
+                self.hud_overlay.toggle_minimal_hud();
+                true
+            } else if controls
+                .binding(BindingAction::ToggleBuildTools)
+                .matches_key(key)
+            {
+                self.hud_overlay.toggle_build_tools();
+                true
+            } else if controls
+                .binding(BindingAction::ToggleAchievements)
+                .matches_key(key)
+            {
+                self.hud_overlay.toggle_achievements();
+                true
+            } else if controls
+                .binding(BindingAction::TogglePlayers)
+                .matches_key(key)
+            {
+                self.hud_overlay.toggle_players();
+                true
+            } else {
+                false
             };
             if handled {
                 if let Some(window) = &self.window {
@@ -1181,13 +1246,21 @@ impl ClientRuntime {
             AppScreen::Loading(_) | AppScreen::RemoteLoading(_) => InputAction::None,
             AppScreen::InGame(session) => match key {
                 Key::Named(NamedKey::Escape) if session.chat().is_open() => InputAction::Activate,
-                Key::Named(NamedKey::Escape) => InputAction::TogglePauseMenu,
+                _ if self
+                    .app
+                    .settings
+                    .controls
+                    .binding(BindingAction::PauseMenu)
+                    .matches_key(key) =>
+                {
+                    InputAction::TogglePauseMenu
+                }
                 _ if self
                     .app
                     .settings
                     .controls
                     .binding(BindingAction::OpenChat)
-                    .matches(key)
+                    .matches_key(key)
                     && !session.chat().is_open() =>
                 {
                     InputAction::OpenChat
@@ -1197,7 +1270,7 @@ impl ClientRuntime {
                     .settings
                     .controls
                     .binding(BindingAction::ToggleScriptEditor)
-                    .matches(key)
+                    .matches_key(key)
                     && !session.chat().is_open() =>
                 {
                     InputAction::ToggleScriptEditor
@@ -1207,7 +1280,7 @@ impl ClientRuntime {
                     .settings
                     .controls
                     .binding(BindingAction::MoveForward)
-                    .matches(key)
+                    .matches_key(key)
                     && !session.chat().is_open() =>
                 {
                     InputAction::Move(CameraMove::Forward)
@@ -1217,7 +1290,7 @@ impl ClientRuntime {
                     .settings
                     .controls
                     .binding(BindingAction::MoveBackward)
-                    .matches(key)
+                    .matches_key(key)
                     && !session.chat().is_open() =>
                 {
                     InputAction::Move(CameraMove::Backward)
@@ -1227,7 +1300,7 @@ impl ClientRuntime {
                     .settings
                     .controls
                     .binding(BindingAction::MoveLeft)
-                    .matches(key)
+                    .matches_key(key)
                     && !session.chat().is_open() =>
                 {
                     InputAction::Move(CameraMove::Left)
@@ -1237,7 +1310,7 @@ impl ClientRuntime {
                     .settings
                     .controls
                     .binding(BindingAction::MoveRight)
-                    .matches(key)
+                    .matches_key(key)
                     && !session.chat().is_open() =>
                 {
                     InputAction::Move(CameraMove::Right)
@@ -1271,12 +1344,16 @@ impl ClientRuntime {
                 }
                 _ => InputAction::None,
             },
-            AppScreen::Settings(_) => match key {
-                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape) => {
-                    InputAction::ReturnToMenu
+            AppScreen::Settings(_) => {
+                if matches!(
+                    key,
+                    Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape)
+                ) {
+                    self.app.return_from_settings();
+                    self.update_window_title();
                 }
-                _ => InputAction::None,
-            },
+                return;
+            }
             AppScreen::Exiting => InputAction::Exit,
         };
 
@@ -1702,6 +1779,9 @@ impl ClientRuntime {
 
         frame.present();
         self.apply_pause_menu_action(event_loop, pause_action);
+        if self.app.take_reference_screenshot_requested() {
+            self.capture_and_notify_reference_screenshot();
+        }
         self.update_window_title();
     }
 }
@@ -1738,14 +1818,9 @@ impl ApplicationHandler for ClientRuntime {
             return;
         }
 
-        self.app.set_language(Language::English);
-
-        // The HUD lays its clusters out against fixed offsets sized for a
-        // normal game window; at winit's small default the chat area, the
-        // quickbar cluster and the survival panel overlapped into one
-        // translucent slab across the lower half of the screen.
+        // Preserve persisted language from settings.toml across restarts.
         let attrs = WindowAttributes::default()
-            .with_title(self.app.localizer.strings().menu.title.clone())
+            .with_title(self.app.localizer.get("menu.title").to_owned())
             .with_inner_size(winit::dpi::LogicalSize::new(
                 DEFAULT_WINDOW_WIDTH,
                 DEFAULT_WINDOW_HEIGHT,
@@ -1772,24 +1847,7 @@ impl ApplicationHandler for ClientRuntime {
         );
 
         let egui_ctx = egui::Context::default();
-        if let Some(japanese_font) = load_japanese_font() {
-            let mut fonts = FontDefinitions::default();
-            fonts.font_data.insert(
-                "japanese-ui".into(),
-                std::sync::Arc::new(FontData::from_owned(japanese_font)),
-            );
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, "japanese-ui".into());
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .insert(0, "japanese-ui".into());
-            egui_ctx.set_fonts(fonts);
-        }
+        configure_egui_fonts(&egui_ctx);
         crate::ui::visuals::apply_game_theme(&egui_ctx);
         let egui_state = EguiState::new(
             egui_ctx.clone(),
@@ -1921,26 +1979,45 @@ impl ApplicationHandler for ClientRuntime {
                 state: ElementState::Pressed,
                 button,
                 ..
-            } if !egui_response => {
-                if self.in_game_inputs_locked() {
+            } => {
+                if let AppScreen::Settings(state) = &mut self.app.screen
+                    && let Some(PendingBinding::Keyboard(action)) = state.awaiting_binding
+                {
+                    if let Some(binding) = InputBinding::from_mouse_button(button) {
+                        self.app.rebind_control(action, binding);
+                        if let AppScreen::Settings(settings_state) = &mut self.app.screen {
+                            settings_state.awaiting_binding = None;
+                        }
+                    }
                     return;
                 }
+                if egui_response || self.in_game_inputs_locked() {
+                    return;
+                }
+                let primary = self
+                    .app
+                    .settings
+                    .controls
+                    .binding(BindingAction::PrimaryAction)
+                    .matches_mouse(button);
+                let secondary = self
+                    .app
+                    .settings
+                    .controls
+                    .binding(BindingAction::SecondaryAction)
+                    .matches_mouse(button);
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     if session.chat().is_open() {
                         return;
                     }
-                    match button {
-                        MouseButton::Left => {
-                            let _ = session.break_target();
-                            self.render_bridge
-                                .sync_world(session.world_mut().voxels_mut());
-                        }
-                        MouseButton::Right => {
-                            let _ = session.interact_target();
-                            self.render_bridge
-                                .sync_world(session.world_mut().voxels_mut());
-                        }
-                        _ => {}
+                    if primary {
+                        let _ = session.break_target();
+                        self.render_bridge
+                            .sync_world(session.world_mut().voxels_mut());
+                    } else if secondary {
+                        let _ = session.interact_target();
+                        self.render_bridge
+                            .sync_world(session.world_mut().voxels_mut());
                     }
                 }
             }

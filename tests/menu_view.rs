@@ -115,3 +115,33 @@ fn start_menu_view_model_surfaces_network_form_fields() {
     assert_eq!(vm.host_port_value, "45678");
     assert_eq!(vm.network_error.as_deref(), Some("bind failed"));
 }
+
+#[test]
+fn start_menu_join_server_captures_invitation_code_and_local_time() {
+    let mut state = StartMenuState::default();
+    state.select(StartMenuAction::JoinServer);
+    state
+        .invitation_code_buffer_mut()
+        .push_str("  INV-7K3M-P2NX  ");
+    state.replace_saves(vec![SaveSlotSummary {
+        save_dir: PathBuf::from("/tmp/save-1"),
+        directory_name: "save-1".into(),
+        meta: SaveMeta {
+            name: "Save 1".into(),
+            created: 1,
+            last_played: 1_700_000_000,
+            play_time_seconds: 60,
+            world_seed: 1,
+            game_mode: cosmos::game_mode::GameMode::Survival,
+        },
+    }]);
+
+    let localizer = Localizer::load(Language::English);
+    let vm = StartMenuViewModel::from_state(&state, &localizer);
+    assert_eq!(vm.invitation_code_label, "Invitation Code");
+    assert_eq!(
+        state.normalized_invitation_code().as_deref(),
+        Some("INV-7K3M-P2NX")
+    );
+    assert!(!vm.save_slots[0].last_played.contains("UTC"));
+}

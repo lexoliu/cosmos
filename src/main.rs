@@ -5,7 +5,7 @@ mod runtime;
 mod ui;
 
 pub(crate) use cosmos::{
-    camera, game_mode, i18n, identity, ingame, interaction, loading, menu, menu_view,
+    blueprint, camera, game_mode, i18n, identity, ingame, interaction, loading, menu, menu_view,
     network_session, player, save, scripting, settings, streaming, world_time,
 };
 

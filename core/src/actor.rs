@@ -209,13 +209,9 @@ mod tests {
         let mut creature = actor(true, 8.0);
         let mut machine = actor(false, 6.0);
         let mut world = TestWorld::default();
-        world.voxels.insert(
-            WorldPos { x: 3, y: 0, z: 0 },
-            Voxel {
-                material: 1,
-                ..Voxel::VACUUM
-            },
-        );
+        world
+            .voxels
+            .insert(WorldPos { x: 3, y: 0, z: 0 }, Voxel::solid(1));
 
         assert_eq!(
             try_move_actor(&mut player, &world, Direction::PosX),

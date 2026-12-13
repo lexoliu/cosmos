@@ -12,12 +12,11 @@ use cosmos_physics::VoxelBody;
 use cosmos_script::{ComputeChip, ProcessorId, ScriptModule, ScriptSource};
 use cosmos_simulate::SimKind;
 use cosmos_storage::ScriptRecord;
-use cosmos_voxel::ChunkData;
+use cosmos_voxel::{ChunkData, L1DirtyMask};
 use glam::{DQuat, DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::checksum::WorldDigest;
-use crate::compat::L1DirtyMask;
 
 /// Inbound commands accepted by the authoritative `cosmos-engine` game thread over a bounded
 /// channel.

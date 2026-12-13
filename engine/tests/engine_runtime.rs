@@ -8,8 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cosmos_core::coord::{ChunkCoord, LocalPos, WorldPos};
-use cosmos_core::voxel::Voxel;
-use cosmos_engine::compat::{l1_leaf_index, l1_root_index};
+use cosmos_core::voxel::{AIR_MATERIAL_ID, STANDARD_ATMOSPHERE_PASCAL, Voxel};
 use cosmos_engine::{
     AcousticMediumKind, AudioCue, ChannelCapacities, EngineCommand, EngineConfig, EngineError,
     EngineEvent, EngineRuntime, ServerMode, ServerModeKind, SimulationStages, TickPacing,
@@ -21,24 +20,20 @@ use cosmos_physics::VoxelBody;
 use cosmos_script::{ComputeChip, ProcessorId, ScriptLanguage, ScriptModule, ScriptSource};
 use cosmos_simulate::SimKind;
 use cosmos_storage::{StorageDatabase, chunk_coord_key};
-use cosmos_voxel::ChunkData;
+use cosmos_voxel::{BlockEntity, ChunkData, l1_leaf_index, l1_root_index};
 use glam::{DVec3, Vec3};
 use tempfile::tempdir;
+
+const STONE_ID: u16 = 2;
+const DIRT_ID: u16 = 3;
+const WATER_ID: u16 = 5;
+const WOOD_ID: u16 = 6;
 
 fn make_test_body(id: u64, position: DVec3) -> VoxelBody {
     let mut body = VoxelBody::new(id);
     body.position = position;
     let mut chunk = ChunkData::new(ChunkCoord { x: 0, y: 0, z: 0 });
-    chunk.set(
-        LocalPos::new(0, 0, 0),
-        Voxel {
-            material: 1,
-            fluid_type: 0,
-            fluid_level: 0,
-            temperature: 293,
-            pressure: 0,
-        },
-    );
+    chunk.set(LocalPos::new(0, 0, 0), Voxel::solid(STONE_ID));
     body.insert_chunk(ChunkCoord { x: 0, y: 0, z: 0 }, chunk);
     body
 }
@@ -80,13 +75,7 @@ fn run_deterministic_replay(seed: u64, extra_mutation: bool) -> (cosmos_engine::
         .send(EngineCommand::SetVoxel {
             actor: None,
             pos: WorldPos { x: 2, y: 100, z: 3 },
-            voxel: Voxel {
-                material: 1,
-                fluid_type: 0,
-                fluid_level: 0,
-                temperature: 950,
-                pressure: 0,
-            },
+            voxel: Voxel::solid(STONE_ID).with_temperature_kelvin(950.0),
         })
         .expect("set hot stone");
     handle
@@ -97,26 +86,14 @@ fn run_deterministic_replay(seed: u64, extra_mutation: bool) -> (cosmos_engine::
                 y: 100,
                 z: 3,
             },
-            voxel: Voxel {
-                material: 2,
-                fluid_type: 0,
-                fluid_level: 0,
-                temperature: 293,
-                pressure: 0,
-            },
+            voxel: Voxel::solid(DIRT_ID),
         })
         .expect("set negative coord voxel");
     handle
         .send(EngineCommand::SetVoxel {
             actor: None,
             pos: WorldPos { x: 2, y: 101, z: 3 },
-            voxel: Voxel {
-                material: 4,
-                fluid_type: 4,
-                fluid_level: 180,
-                temperature: 300,
-                pressure: 0,
-            },
+            voxel: Voxel::new(0, WATER_ID, 180, 300.0, 0.0),
         })
         .expect("set fluid voxel");
 
@@ -138,13 +115,7 @@ fn run_deterministic_replay(seed: u64, extra_mutation: bool) -> (cosmos_engine::
             .send(EngineCommand::SetVoxel {
                 actor: None,
                 pos: WorldPos { x: 5, y: 100, z: 5 },
-                voxel: Voxel {
-                    material: 1,
-                    fluid_type: 0,
-                    fluid_level: 0,
-                    temperature: 293,
-                    pressure: 0,
-                },
+                voxel: Voxel::solid(STONE_ID),
             })
             .expect("extra voxel");
     }
@@ -249,26 +220,14 @@ fn cow_render_snapshot_reuses_unchanged_chunks_and_sets_l1_dirty_mask() {
         .send(EngineCommand::SetVoxel {
             actor: None,
             pos: pos_a,
-            voxel: Voxel {
-                material: 1,
-                fluid_type: 0,
-                fluid_level: 0,
-                temperature: 293,
-                pressure: 0,
-            },
+            voxel: Voxel::solid(STONE_ID),
         })
         .expect("set pos_a");
     handle
         .send(EngineCommand::SetVoxel {
             actor: None,
             pos: pos_b,
-            voxel: Voxel {
-                material: 2,
-                fluid_type: 0,
-                fluid_level: 0,
-                temperature: 293,
-                pressure: 0,
-            },
+            voxel: Voxel::solid(DIRT_ID),
         })
         .expect("set pos_b");
 
@@ -302,13 +261,7 @@ fn cow_render_snapshot_reuses_unchanged_chunks_and_sets_l1_dirty_mask() {
         .send(EngineCommand::SetVoxel {
             actor: None,
             pos: WorldPos { x: 8, y: 8, z: 8 },
-            voxel: Voxel {
-                material: 3,
-                fluid_type: 0,
-                fluid_level: 0,
-                temperature: 293,
-                pressure: 0,
-            },
+            voxel: Voxel::solid(WOOD_ID),
         })
         .expect("set chunk A again");
     let _ = handle.step_once().expect("step tick 2");
@@ -416,32 +369,20 @@ fn audio_snapshot_classifies_vacuum_gas_and_liquid_and_forwards_cues() {
         .send(EngineCommand::SetVoxel {
             actor: None,
             pos: listener_pos,
-            voxel: Voxel {
-                material: 0,
-                fluid_type: 0,
-                fluid_level: 0,
-                temperature: 293,
-                pressure: 100,
-            },
+            voxel: Voxel::new(AIR_MATERIAL_ID, 0, 0, 293.0, STANDARD_ATMOSPHERE_PASCAL),
         })
         .expect("set pressurized air");
     let _ = handle.step_once().expect("step gas tick");
     let audio_gas = consumers.audio_rx.recv().expect("audio gas");
     assert_eq!(audio_gas.listener.medium, AcousticMediumKind::Gas);
-    assert!(audio_gas.listener.local_pressure_pa > 0.0);
+    assert!(audio_gas.listener.local_pressure_pa > 100_000.0);
 
     // Tick 3: Underwater immersion at listener.
     handle
         .send(EngineCommand::SetVoxel {
             actor: None,
             pos: listener_pos,
-            voxel: Voxel {
-                material: 4,
-                fluid_type: 4,
-                fluid_level: 255,
-                temperature: 290,
-                pressure: 100,
-            },
+            voxel: Voxel::new(0, WATER_ID, 255, 290.0, STANDARD_ATMOSPHERE_PASCAL),
         })
         .expect("set water");
     let _ = handle.step_once().expect("step liquid tick");
@@ -475,26 +416,14 @@ fn client_broadcast_spatially_filters_and_emits_1hz_time_sync() {
         .send(EngineCommand::SetVoxel {
             actor: None,
             pos: near_pos,
-            voxel: Voxel {
-                material: 1,
-                fluid_type: 0,
-                fluid_level: 0,
-                temperature: 293,
-                pressure: 0,
-            },
+            voxel: Voxel::solid(STONE_ID),
         })
         .expect("set near");
     handle
         .send(EngineCommand::SetVoxel {
             actor: None,
             pos: far_pos,
-            voxel: Voxel {
-                material: 2,
-                fluid_type: 0,
-                fluid_level: 0,
-                temperature: 293,
-                pressure: 0,
-            },
+            voxel: Voxel::solid(DIRT_ID),
         })
         .expect("set far");
 
@@ -750,16 +679,14 @@ fn reach_validation_rejects_out_of_range_mutations_and_persistence_round_trips()
 fn rle_chunk_codecs_round_trip_uniform_and_extended_chunks() {
     let coord = ChunkCoord { x: -3, y: 2, z: 7 };
     let mut chunk = ChunkData::new(coord);
+    let pos = LocalPos::new(1, 2, 3);
     chunk.set(
-        LocalPos::new(1, 2, 3),
-        Voxel {
-            material: 4,
-            fluid_type: 4,
-            fluid_level: 210,
-            temperature: 512,
-            pressure: 90,
-        },
+        pos,
+        Voxel::new(STONE_ID, WATER_ID, 210, 512.5, STANDARD_ATMOSPHERE_PASCAL),
     );
+    chunk.set_latent_heat_j(pos, 12_345.5);
+    chunk.insert_block_entity(pos, BlockEntity::Sign("sector-7".to_owned()));
+    chunk.clear_l1_dirty_mask();
 
     let zstd_rec = encode_chunk_rle_zstd(&chunk).expect("encode zstd");
     let decoded_zstd = decode_chunk_rle_zstd(&zstd_rec).expect("decode zstd");
@@ -822,13 +749,7 @@ fn streaming_and_safe_eviction_flushes_edited_chunks_before_dropping() {
         .send(EngineCommand::SetVoxel {
             actor: None,
             pos: edited_pos,
-            voxel: Voxel {
-                material: 5,
-                fluid_type: 0,
-                fluid_level: 0,
-                temperature: 293,
-                pressure: 0,
-            },
+            voxel: Voxel::solid(WATER_ID),
         })
         .expect("mutate loaded chunk");
     let _ = handle.step_once().expect("step mutate");

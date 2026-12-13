@@ -3,25 +3,31 @@ use cosmos_voxel::VoxelWorld;
 use glam::Vec3;
 use rustc_hash::FxHashMap;
 
+/// Per-chunk wind field maintained by the weather subsystem.
 #[derive(Debug, Default, Clone)]
 pub struct WeatherState {
+    /// Current 3D wind vector (m/s) per simulated chunk.
     pub wind: FxHashMap<ChunkCoord, Vec3>,
 }
 
 impl WeatherState {
+    /// Creates an empty weather state.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Returns the wind vector (m/s) at `coord`, defaulting to `Vec3::ZERO`.
     #[must_use]
     pub fn wind_at(&self, coord: ChunkCoord) -> Vec3 {
         self.wind.get(&coord).copied().unwrap_or(Vec3::ZERO)
     }
 }
 
+/// Configuration parameters for a weather tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WeatherStepConfig {
+    /// Gain converting inter-chunk temperature gradients to wind velocity.
     pub convection_constant: f32,
 }
 
@@ -33,6 +39,7 @@ impl Default for WeatherStepConfig {
     }
 }
 
+/// Updates chunk wind vectors from inter-chunk thermal gradients.
 pub fn step_weather(
     world: &VoxelWorld,
     active: &[ChunkCoord],
@@ -101,7 +108,9 @@ fn average_chunk_temperature(world: &VoxelWorld, coord: ChunkCoord) -> f32 {
         let local = cosmos_core::coord::LocalPos::from_index(index);
         total += chunk.get(local).temperature_kelvin();
     }
-    total / cosmos_core::coord::CHUNK_VOLUME as f32
+    #[allow(clippy::cast_precision_loss)]
+    let denom = cosmos_core::coord::CHUNK_VOLUME as f32;
+    total / denom
 }
 
 #[cfg(test)]

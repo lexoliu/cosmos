@@ -26,6 +26,7 @@
 //!include "common/material.wgsl"
 //!include "common/noise.wgsl"
 //!include "common/brdf.wgsl"
+//!include "common/kulla_conty.wgsl"
 //!include "common/importance_sample.wgsl"
 //!include "common/stbn.wgsl"
 //!include "procedural_tex.wgsl"

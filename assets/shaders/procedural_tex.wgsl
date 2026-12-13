@@ -66,10 +66,10 @@ fn fbm_3d(p: vec3<f32>) -> f32 {
 }
 
 /// Ridged 3D cellular/crack field in `[0, 1]` where narrow valleys form stone
-/// cracks and brick-like micro-grooves.
+/// cracks and brick-like micro-grooves, balanced around mean ~0.5.
 fn ridged_3d(p: vec3<f32>) -> f32 {
-    let v = abs(value_noise_3d(p) * 2.0 - 1.0);
-    return smoothstep(0.0, 0.55, v);
+    let v = abs(value_noise_3d(p) * 2.0 - 1.0) * 2.0;
+    return smoothstep(0.0, 0.65, v);
 }
 
 /// Smooth triplanar axis blend weights (exponent 4) for directional surface
@@ -79,13 +79,20 @@ fn triplanar_weights(n: vec3<f32>) -> vec3<f32> {
     return a / (a.x + a.y + a.z);
 }
 
-/// Seamless 3D triplanar height field in `[0, 1]`.
+/// Seamless 3D triplanar height field in `[0, 1]` with octave band-limiting.
 ///
 /// Evaluated strictly in continuous 3D world space (isotropic 3D FBM + ridged
-/// cracks + gentle triplanar-consistent strata) so any two adjacent voxel faces
-/// meeting at a shared 90-degree edge or corner evaluate the identical scalar
-/// field with zero seam discontinuity.
-fn procedural_height_3d(world_pos: vec3<f32>, material: u32) -> f32 {
+/// cracks + fine micro-grain) so any two adjacent voxel faces meeting at a
+/// shared 90-degree edge or corner evaluate the identical scalar field with
+/// zero seam discontinuity. High-frequency octaves relax smoothly toward 0.5
+/// with distance (`fine_w`, `crack_w`) to prevent Nyquist aliasing on mid/far
+/// terrain at native resolution.
+fn procedural_height_3d_lod(
+    world_pos: vec3<f32>,
+    material: u32,
+    fine_w: f32,
+    crack_w: f32,
+) -> f32 {
     let mat_phase = vec3<f32>(
         f32(material & 15u) * 13.7,
         f32((material >> 4u) & 15u) * 23.1,
@@ -93,9 +100,20 @@ fn procedural_height_3d(world_pos: vec3<f32>, material: u32) -> f32 {
     );
     let p = world_pos + mat_phase;
     let broad = fbm_3d(p * 2.6);
-    let cracks = ridged_3d(p * 5.8 + vec3<f32>(3.1, 5.7, 9.2));
-    let fine = value_noise_3d(p * 11.5);
+    var cracks = 0.5;
+    if (crack_w > 1e-3) {
+        cracks = mix(0.5, ridged_3d(p * 5.8 + vec3<f32>(3.1, 5.7, 9.2)), crack_w);
+    }
+    var fine = 0.5;
+    if (fine_w > 1e-3) {
+        fine = mix(0.5, value_noise_3d(p * 11.5), fine_w);
+    }
     return clamp(broad * 0.52 + cracks * 0.34 + fine * 0.14, 0.0, 1.0);
+}
+
+/// Full-detail seamless 3D height field in `[0, 1]`.
+fn procedural_height_3d(world_pos: vec3<f32>, material: u32) -> f32 {
+    return procedural_height_3d_lod(world_pos, material, 1.0, 1.0);
 }
 
 /// Orthonormal tangent frame `(T, B)` for a surface normal `n`.
@@ -125,9 +143,11 @@ fn parallax_occlusion_3d(
     view_dir: vec3<f32>,
     material: u32,
     height_scale: f32,
+    fine_w: f32,
+    crack_w: f32,
 ) -> PomResult {
     if (height_scale <= 1e-4) {
-        return PomResult(world_pos, procedural_height_3d(world_pos, material));
+        return PomResult(world_pos, procedural_height_3d_lod(world_pos, material, fine_w, crack_w));
     }
 
     let n_dot_v = clamp(dot(geom_n, view_dir), 0.0, 1.0);
@@ -144,7 +164,7 @@ fn parallax_occlusion_3d(
 
     var curr_pos = world_pos;
     var curr_layer = 0.0;
-    var curr_depth = 1.0 - procedural_height_3d(curr_pos, material);
+    var curr_depth = 1.0 - procedural_height_3d_lod(curr_pos, material, fine_w, crack_w);
     var prev_depth = curr_depth;
     var prev_pos = curr_pos;
 
@@ -156,7 +176,7 @@ fn parallax_occlusion_3d(
         prev_depth = curr_depth;
         curr_pos -= delta_pos;
         curr_layer += step_depth;
-        curr_depth = 1.0 - procedural_height_3d(curr_pos, material);
+        curr_depth = 1.0 - procedural_height_3d_lod(curr_pos, material, fine_w, crack_w);
     }
 
     // Linear interpolation between the hit layer and the previous layer.
@@ -165,13 +185,13 @@ fn parallax_occlusion_3d(
     let denom = after_diff - before_diff;
     let weight = select(0.0, clamp(after_diff / denom, 0.0, 1.0), abs(denom) > 1e-5);
     let final_pos = mix(curr_pos, prev_pos, weight);
-    let final_height = procedural_height_3d(final_pos, material);
+    let final_height = procedural_height_3d_lod(final_pos, material, fine_w, crack_w);
     return PomResult(final_pos, final_height);
 }
 
 /// Isotropic 4-tap tetrahedral finite-difference 3D normal perturbation.
 ///
-/// Computes the 3D gradient of `procedural_height_3d`, projects it onto the
+/// Computes the 3D gradient of `procedural_height_3d_lod`, projects it onto the
 /// tangent plane of `geom_n` (guaranteeing zero tangent-axis seams), and tilts
 /// the normal by `bump_strength`.
 fn procedural_normal_3d(
@@ -179,6 +199,8 @@ fn procedural_normal_3d(
     geom_n: vec3<f32>,
     material: u32,
     bump_strength: f32,
+    fine_w: f32,
+    crack_w: f32,
 ) -> vec3<f32> {
     if (bump_strength <= 1e-4) {
         return geom_n;
@@ -189,15 +211,21 @@ fn procedural_normal_3d(
     const K3: vec3<f32> = vec3<f32>(1.0, 1.0, 1.0);
     const EPS: f32 = 0.022;
 
-    let h0 = procedural_height_3d(pos + K0 * EPS, material);
-    let h1 = procedural_height_3d(pos + K1 * EPS, material);
-    let h2 = procedural_height_3d(pos + K2 * EPS, material);
-    let h3 = procedural_height_3d(pos + K3 * EPS, material);
+    let h0 = procedural_height_3d_lod(pos + K0 * EPS, material, fine_w, crack_w);
+    let h1 = procedural_height_3d_lod(pos + K1 * EPS, material, fine_w, crack_w);
+    let h2 = procedural_height_3d_lod(pos + K2 * EPS, material, fine_w, crack_w);
+    let h3 = procedural_height_3d_lod(pos + K3 * EPS, material, fine_w, crack_w);
     let grad = (K0 * h0 + K1 * h1 + K2 * h2 + K3 * h3) / (4.0 * EPS);
 
-    // Project onto surface tangent plane so normal never inverts or tilts axially.
+    // Project onto surface tangent plane so normal never inverts or tilts axially,
+    // and cap extreme ridge slopes so micro-detail preserves diffuse energy balance.
     let tangent_grad = grad - geom_n * dot(grad, geom_n);
-    let perturbed = normalize(geom_n - tangent_grad * bump_strength);
+    var offset = tangent_grad * bump_strength;
+    let slope_len = length(offset);
+    if (slope_len > 0.38) {
+        offset *= 0.38 / slope_len;
+    }
+    let perturbed = normalize(geom_n - offset);
     return select(geom_n, perturbed, dot(perturbed, geom_n) > 0.1);
 }
 
@@ -214,28 +242,53 @@ fn evaluate_procedural_surface(
     let base_roughness = material_roughness_of(material);
     let metallic = material_metallic_of(material);
 
-    // Smooth distance attenuation prevents sub-pixel aliasing on distant L1/L0 LODs.
-    let detail_fade = 1.0 - smoothstep(48.0, 192.0, distance);
-    let pom_fade = 1.0 - smoothstep(18.0, 64.0, distance);
+    // Distance-based octave band-limiting keeps close-up stone/wood crisp while
+    // eliminating sub-pixel Nyquist aliasing on mid- and far-field terrain.
+    let fine_fade = 1.0 - smoothstep(4.0, 9.0, distance);
+    let crack_fade = 1.0 - smoothstep(6.0, 14.0, distance);
+    let detail_fade = 1.0 - smoothstep(10.0, 28.0, distance);
+    let pom_fade = 1.0 - smoothstep(8.0, 22.0, distance);
 
     // Rough matte materials (stone, dirt, wood) get full craggy POM + bump detail;
     // polished metals and smooth ice keep reflections crisp.
     let surface_relief = smoothstep(0.15, 0.85, base_roughness) * (1.0 - metallic * 0.75);
     let height_scale = 0.065 * surface_relief * pom_fade;
-    let bump_strength = 0.24 * surface_relief * detail_fade;
+    // Scaled for the ~4-8x spatial frequency of `procedural_height_3d` so surface
+    // normals tilt realistically (~10-18 deg) without darkening diffuse lighting.
+    let bump_strength = 0.055 * surface_relief * detail_fade;
 
-    let pom = parallax_occlusion_3d(world_pos, geom_n, view_dir, material, height_scale);
-    let shaded_n = procedural_normal_3d(pom.pos, geom_n, material, bump_strength);
+    let pom = parallax_occlusion_3d(
+        world_pos,
+        geom_n,
+        view_dir,
+        material,
+        height_scale,
+        fine_fade,
+        crack_fade,
+    );
+    let shaded_n = procedural_normal_3d(
+        pom.pos,
+        geom_n,
+        material,
+        bump_strength,
+        fine_fade,
+        crack_fade,
+    );
 
-    // Seamless 3D macro + micro albedo variation (no per-voxel step discontinuities).
-    let macro_var = fbm_3d(pom.pos * 0.85) * 2.0 - 1.0;
-    let height_centered = pom.height * 2.0 - 1.0;
+    // Seamless 3D macro + micro albedo variation (mean-preserving around 1.0,
+    // with zero per-voxel step discontinuities).
+    let macro_var = (fbm_3d(pom.pos * 0.85) - 0.5) * 2.0;
+    let height_centered = (pom.height - 0.5) * 2.0;
     let tri_w = triplanar_weights(geom_n);
-    // Subtle triplanar micro-grain consistent with the 3D field.
-    let micro_3d = value_noise_3d(pom.pos * (vec3<f32>(7.5) + tri_w * 0.5)) * 2.0 - 1.0;
+    // Subtle triplanar micro-grain consistent with the 3D field, band-limited in
+    // mid/far distance to avoid pixel-to-pixel shimmer at native resolution.
+    var micro_3d = 0.0;
+    if (fine_fade > 1e-3) {
+        micro_3d = ((value_noise_3d(pom.pos * (vec3<f32>(7.5) + tri_w * 0.5)) - 0.5) * 2.0) * fine_fade;
+    }
 
     let albedo_amp = mix(0.05, 0.28, base_roughness) * (1.0 - metallic * 0.85) * detail_fade;
-    let cavity_ao = mix(1.0, mix(0.84, 1.08, pom.height), surface_relief * detail_fade);
+    let cavity_ao = mix(1.0, mix(0.93, 1.07, pom.height), surface_relief * detail_fade);
     let albedo_mod = clamp(
         (1.0 + (macro_var * 0.45 + height_centered * 0.35 + micro_3d * 0.20) * albedo_amp)
             * cavity_ao,

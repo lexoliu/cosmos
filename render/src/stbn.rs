@@ -17,12 +17,20 @@ use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
 
+/// Width of the 3D STBN blue-noise texture in texels.
 pub const STBN_WIDTH: u32 = 128;
+/// Height of the 3D STBN blue-noise texture in texels.
 pub const STBN_HEIGHT: u32 = 128;
+/// Temporal depth (frame slice count) of the 3D STBN blue-noise texture.
 pub const STBN_DEPTH: u32 = 64;
+/// Number of decorrelated channels stored per texel (`Rgba8Unorm`).
 pub const STBN_CHANNELS: usize = 4;
+/// Number of channels as `u32` for `wgpu` stride arithmetic.
+const STBN_CHANNELS_U32: u32 = 4;
+/// Total number of texels in the `128×128×64` STBN volume.
 pub const STBN_TEXEL_COUNT: usize =
     (STBN_WIDTH as usize) * (STBN_HEIGHT as usize) * (STBN_DEPTH as usize);
+/// Total byte size of the tightly packed `Rgba8Unorm` STBN volume.
 pub const STBN_BYTE_LEN: usize = STBN_TEXEL_COUNT * STBN_CHANNELS;
 
 /// Void-and-Cluster spatial tile resolution. A 64×64 Void-and-Cluster mask has
@@ -72,8 +80,15 @@ impl StbnVolume {
     }
 
     /// Deterministically generate a fresh 128×128×64 `Rgba8Unorm` STBN volume.
+    ///
+    /// # Panics
+    ///
+    /// Never panics in practice (all slice indices `< 64` fit in `u32`).
     #[must_use]
     pub fn generate() -> Self {
+        const FINE_PERMUTATIONS: [[u32; 4]; 4] =
+            [[0, 2, 3, 1], [1, 3, 2, 0], [2, 0, 1, 3], [3, 1, 0, 2]];
+
         // Generate four independent 64×64 Void-and-Cluster rank tables in parallel.
         let base_ranks: Vec<Vec<u32>> = CHANNEL_SEEDS
             .par_iter()
@@ -85,9 +100,7 @@ impl StbnVolume {
         // using a deterministic per-texel permutation from the companion channel.
         // Every rank in `0..16384` appears exactly once (exact uniformity) with
         // zero wrap discontinuities and seamless toroidal periodicity.
-        const FINE_PERMUTATIONS: [[u32; 4]; 4] =
-            [[0, 2, 3, 1], [1, 3, 2, 0], [2, 0, 1, 3], [3, 1, 0, 2]];
-        let total_ranks = (STBN_WIDTH * STBN_HEIGHT) as f64;
+        let total_ranks = f64::from(STBN_WIDTH * STBN_HEIGHT);
         let spatial_128: Vec<Vec<f64>> = (0..STBN_CHANNELS)
             .into_par_iter()
             .map(|ch| {
@@ -116,7 +129,7 @@ impl StbnVolume {
         data.par_chunks_mut(slice_bytes)
             .enumerate()
             .for_each(|(z, slice)| {
-                let z_f = z as f64;
+                let z_f = f64::from(u32::try_from(z).expect("slice index < 64"));
                 for y in 0..STBN_HEIGHT as usize {
                     for x in 0..STBN_WIDTH as usize {
                         let idx2d = y * STBN_WIDTH as usize + x;
@@ -128,8 +141,14 @@ impl StbnVolume {
                             // - Preserves spatial Void-and-Cluster blue-noise energy
                             // - Strongly negative temporal lag-1 autocorrelation (~ -0.41)
                             // - O(1/N^2) Kronecker low-discrepancy temporal convergence
-                            let val = (base + z_f * TEMPORAL_STEPS[ch]).rem_euclid(1.0);
-                            slice[out_base + ch] = (val * 255.0).round().clamp(0.0, 255.0) as u8;
+                            let val = z_f.mul_add(TEMPORAL_STEPS[ch], base).rem_euclid(1.0);
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                clippy::cast_sign_loss,
+                                reason = "value is clamped to 0.0..=255.0 before casting to u8"
+                            )]
+                            let byte = (val * 255.0).round().clamp(0.0, 255.0) as u8;
+                            slice[out_base + ch] = byte;
                         }
                     }
                 }
@@ -194,7 +213,7 @@ impl StbnTexture {
 
         // 128 * 4 = 512 bytes per row, already a multiple of COPY_BYTES_PER_ROW_ALIGNMENT (256).
         debug_assert_eq!(
-            (STBN_WIDTH * STBN_CHANNELS as u32) % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT,
+            (STBN_WIDTH * STBN_CHANNELS_U32) % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT,
             0
         );
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -233,7 +252,7 @@ impl StbnTexture {
             &volume.data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(STBN_WIDTH * STBN_CHANNELS as u32),
+                bytes_per_row: Some(STBN_WIDTH * STBN_CHANNELS_U32),
                 rows_per_image: Some(STBN_HEIGHT),
             },
             wgpu::Extent3d {
@@ -255,7 +274,7 @@ impl StbnTexture {
                 buffer: &staging,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(STBN_WIDTH * STBN_CHANNELS as u32),
+                    bytes_per_row: Some(STBN_WIDTH * STBN_CHANNELS_U32),
                     rows_per_image: Some(STBN_HEIGHT),
                 },
             },
@@ -273,22 +292,24 @@ impl StbnTexture {
         );
     }
 
+    /// Borrow the 3D texture view for shader binding at `@binding(14)`.
     #[must_use]
     pub const fn view(&self) -> &wgpu::TextureView {
         &self.view
     }
 
+    /// True once the initial STBN staging copy has been recorded or uploaded.
     #[must_use]
-    pub fn is_uploaded(&self) -> bool {
+    pub const fn is_uploaded(&self) -> bool {
         self.pending_upload.is_none()
     }
 }
 
-/// Fast deterministic SplitMix64 PRNG for initial Void-and-Cluster seeding.
+/// Fast deterministic `SplitMix64` PRNG for initial Void-and-Cluster seeding.
 struct SplitMix64(u64);
 
 impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
+    const fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -297,7 +318,7 @@ impl SplitMix64 {
     }
 
     fn next_usize(&mut self, bound: usize) -> usize {
-        (self.next_u64() as usize) % bound
+        usize::try_from(self.next_u64() % (bound as u64)).expect("remainder fits in usize")
     }
 }
 
@@ -309,9 +330,10 @@ fn gaussian_kernel() -> [[f32; KERNEL_SIDE]; KERNEL_SIDE] {
     let inv_two_sigma_sq = 1.0 / (2.0 * VC_SIGMA * VC_SIGMA);
     for dy in -VC_RADIUS..=VC_RADIUS {
         for dx in -VC_RADIUS..=VC_RADIUS {
-            let d2 = (dx * dx + dy * dy) as f32;
-            k[(dy + VC_RADIUS) as usize][(dx + VC_RADIUS) as usize] =
-                (-d2 * inv_two_sigma_sq).exp();
+            let d2 = f32::from(i16::try_from(dx * dx + dy * dy).expect("radius^2 fits i16"));
+            let ky = usize::try_from(dy + VC_RADIUS).expect("kernel y >= 0");
+            let kx = usize::try_from(dx + VC_RADIUS).expect("kernel x >= 0");
+            k[ky][kx] = (-d2 * inv_two_sigma_sq).exp();
         }
     }
     k
@@ -321,7 +343,7 @@ fn gaussian_kernel() -> [[f32; KERNEL_SIDE]; KERNEL_SIDE] {
 struct VcGrid {
     occupied: [bool; VC_PIXELS],
     energy: [f32; VC_PIXELS],
-    /// Per-row cached (min_energy_unoccupied, min_x, max_energy_occupied, max_x).
+    /// Per-row cached `(min_energy_unoccupied, min_x, max_energy_occupied, max_x)`.
     row_min_val: [f32; VC_SIZE],
     row_min_x: [usize; VC_SIZE],
     row_max_val: [f32; VC_SIZE],
@@ -337,6 +359,10 @@ impl VcGrid {
         let mut rng = SplitMix64(seed ^ 0x517C_C1B7_2722_0A95);
         let mut energy = [0.0f32; VC_PIXELS];
         for e in &mut energy {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "top 24 bits of u64 are exact in f32 mantissa"
+            )]
             let frac = ((rng.next_u64() >> 40) as f32) / 16_777_216.0;
             *e = frac * 1e-6;
         }
@@ -388,16 +414,18 @@ impl VcGrid {
         }
         self.occupied[idx] = state;
         let sign = if state { 1.0f32 } else { -1.0f32 };
-        let xi = x as i32;
-        let yi = y as i32;
-        let n = VC_SIZE as i32;
+        let xi = i32::try_from(x).expect("VC x fits i32");
+        let yi = i32::try_from(y).expect("VC y fits i32");
+        let n = i32::try_from(VC_SIZE).expect("VC_SIZE fits i32");
         for dy in -VC_RADIUS..=VC_RADIUS {
-            let ny = (yi + dy).rem_euclid(n) as usize;
+            let ny = usize::try_from((yi + dy).rem_euclid(n)).expect("wrapped y >= 0");
             let row_base = ny * VC_SIZE;
-            let k_row = &self.kernel[(dy + VC_RADIUS) as usize];
+            let ky = usize::try_from(dy + VC_RADIUS).expect("kernel y >= 0");
+            let k_row = &self.kernel[ky];
             for dx in -VC_RADIUS..=VC_RADIUS {
-                let nx = (xi + dx).rem_euclid(n) as usize;
-                self.energy[row_base + nx] += sign * k_row[(dx + VC_RADIUS) as usize];
+                let nx = usize::try_from((xi + dx).rem_euclid(n)).expect("wrapped x >= 0");
+                let kx = usize::try_from(dx + VC_RADIUS).expect("kernel x >= 0");
+                self.energy[row_base + nx] = sign.mul_add(k_row[kx], self.energy[row_base + nx]);
             }
             self.refresh_row(ny);
         }
@@ -474,7 +502,7 @@ fn generate_void_and_cluster_ranks(seed: u64) -> Vec<u32> {
     for r in (0..initial_ones).rev() {
         let (cx, cy) = p1.tightest_cluster();
         p1.set_pixel(cx, cy, false);
-        rank[cy * VC_SIZE + cx] = r as u32;
+        rank[cy * VC_SIZE + cx] = u32::try_from(r).expect("VC rank fits u32");
     }
 
     // Phase 2: Fill largest voids from `initial_ones` up to half the grid.
@@ -482,7 +510,7 @@ fn generate_void_and_cluster_ranks(seed: u64) -> Vec<u32> {
     for r in initial_ones..half {
         let (vx, vy) = grid.largest_void();
         grid.set_pixel(vx, vy, true);
-        rank[vy * VC_SIZE + vx] = r as u32;
+        rank[vy * VC_SIZE + vx] = u32::try_from(r).expect("VC rank fits u32");
     }
 
     // Phase 3: Invert the grid and remove tightest clusters of zeros from `half` to `VC_PIXELS`.
@@ -497,7 +525,7 @@ fn generate_void_and_cluster_ranks(seed: u64) -> Vec<u32> {
     for r in half..VC_PIXELS {
         let (cx, cy) = inv.tightest_cluster();
         inv.set_pixel(cx, cy, false);
-        rank[cy * VC_SIZE + cx] = r as u32;
+        rank[cy * VC_SIZE + cx] = u32::try_from(r).expect("VC rank fits u32");
     }
 
     rank
@@ -531,9 +559,9 @@ mod tests {
                     for i in 0..4 {
                         let vi = f64::from(s[i]);
                         sums[i] += vi;
-                        sq_sums[i] += vi * vi;
+                        sq_sums[i] = vi.mul_add(vi, sq_sums[i]);
                         for j in (i + 1)..4 {
-                            cross[i][j] += vi * f64::from(s[j]);
+                            cross[i][j] = vi.mul_add(f64::from(s[j]), cross[i][j]);
                         }
                     }
                     count += 1.0;
@@ -545,7 +573,7 @@ mod tests {
         let mut vars = [0.0f64; 4];
         for i in 0..4 {
             means[i] = sums[i] / count;
-            vars[i] = sq_sums[i] / count - means[i] * means[i];
+            vars[i] = means[i].mul_add(-means[i], sq_sums[i] / count);
             assert!(
                 (means[i] - 0.5).abs() < 0.015,
                 "channel {i} mean {} drifted from 0.5",
@@ -561,7 +589,7 @@ mod tests {
         // Pairwise channel Pearson correlations must be near zero.
         for i in 0..4 {
             for j in (i + 1)..4 {
-                let cov = cross[i][j] / count - means[i] * means[j];
+                let cov = means[i].mul_add(-means[j], cross[i][j] / count);
                 let corr = cov / (vars[i] * vars[j]).sqrt();
                 assert!(
                     corr.abs() < 0.05,
@@ -606,19 +634,21 @@ mod tests {
                             let vy = f64::from(vol.sample_rgba(bx + dx, by + dy + 1, z)[0]);
                             sum += v;
                             let vc = v - 0.5;
-                            spatial_cov += vc * (vx - 0.5) + vc * (vy - 0.5);
-                            spatial_var += 2.0 * vc * vc;
+                            spatial_cov += vc.mul_add(vy - 0.5, vc * (vx - 0.5));
+                            spatial_var = (2.0 * vc).mul_add(vc, spatial_var);
                         }
                     }
                     block_means.push(sum / 16.0);
                 }
             }
-            let mean = block_means.iter().sum::<f64>() / block_means.len() as f64;
+            let block_count =
+                f64::from(u32::try_from(block_means.len()).expect("block count fits u32"));
+            let mean = block_means.iter().sum::<f64>() / block_count;
             let var = block_means
                 .iter()
                 .map(|m| (m - mean) * (m - mean))
                 .sum::<f64>()
-                / block_means.len() as f64;
+                / block_count;
             let spatial_lag1 = spatial_cov / spatial_var;
             let limit = if z == 0 {
                 white_block_var * 0.20
@@ -647,8 +677,8 @@ mod tests {
                     .map(|z| f64::from(vol.sample_rgba(x, y, z)[0]) - 0.5)
                     .collect();
                 for z in 0..(STBN_DEPTH as usize - 1) {
-                    cov_sum += series[z] * series[z + 1];
-                    var_sum += series[z] * series[z];
+                    cov_sum = series[z].mul_add(series[z + 1], cov_sum);
+                    var_sum = series[z].mul_add(series[z], var_sum);
                 }
                 let mean8 = series[0..8].iter().sum::<f64>() / 8.0;
                 eight_frame_means.push(mean8);
@@ -661,8 +691,9 @@ mod tests {
         );
 
         let white_8_var = (1.0 / 12.0) / 8.0;
-        let stbn_8_var =
-            eight_frame_means.iter().map(|m| m * m).sum::<f64>() / eight_frame_means.len() as f64;
+        let sample_count =
+            f64::from(u32::try_from(eight_frame_means.len()).expect("sample count fits u32"));
+        let stbn_8_var = eight_frame_means.iter().map(|m| m * m).sum::<f64>() / sample_count;
         assert!(
             stbn_8_var < white_8_var * 0.20,
             "8-frame temporal average variance {stbn_8_var:.6} must beat white noise (< {:.6})",

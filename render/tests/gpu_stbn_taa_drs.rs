@@ -126,8 +126,11 @@ fn test_palette() -> Vec<MaterialGpu> {
     ]
 }
 
-fn solid_chunk(material: u16) -> [u16; CHUNK_VOLUME] {
-    [material; CHUNK_VOLUME]
+fn solid_chunk(material: u16) -> Box<[u16; CHUNK_VOLUME]> {
+    vec![material; CHUNK_VOLUME]
+        .into_boxed_slice()
+        .try_into()
+        .expect("chunk length matches CHUNK_VOLUME")
 }
 
 fn rgb_at(frame: &cosmos_render::PresentedRgbFrame, x: u32, y: u32) -> [u8; 3] {
@@ -142,11 +145,11 @@ fn zero_allocation_drs_across_repeated_scale_steps_and_sub_viewports() {
     let mut builder = S64Builder::new();
 
     // Floor + wall split so top pixels see sky and bottom/centre pixels see the red wall.
-    let mut wall_voxels = [0u16; CHUNK_VOLUME];
-    for z in 0..32usize {
-        for x in 0..32usize {
-            for y in 0..16usize {
-                wall_voxels[LocalPos::new(x as u8, y as u8, z as u8).to_index()] = 1;
+    let mut wall_voxels = solid_chunk(0);
+    for z in 0..32u8 {
+        for x in 0..32u8 {
+            for y in 0..16u8 {
+                wall_voxels[LocalPos::new(x, y, z).to_index()] = 1;
             }
         }
     }
@@ -171,11 +174,18 @@ fn zero_allocation_drs_across_repeated_scale_steps_and_sub_viewports() {
 
     let scales = [0.5f32, 1.0, 0.65, 0.85, 0.5, 0.72, 1.0, 0.65];
     for (frame_idx, &scale) in scales.iter().enumerate() {
-        presenter.set_frame_index(frame_idx as u32);
+        presenter.set_frame_index(u32::try_from(frame_idx).expect("frame_idx fits u32"));
         presenter.set_render_scale(&gpu.device, &gpu.queue, RenderScale::new(scale));
         let (rw, rh) = presenter.render_extent();
-        let expected_w = ((128.0 * scale).round() as u32).max(1);
-        let expected_h = ((72.0 * scale).round() as u32).max(1);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "scaled test dimensions are positive integers <= 128"
+        )]
+        let (expected_w, expected_h) = (
+            ((128.0 * scale).round() as u32).max(1),
+            ((72.0 * scale).round() as u32).max(1),
+        );
         assert_eq!((rw, rh), (expected_w, expected_h));
 
         let rgb = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
@@ -205,8 +215,12 @@ fn zero_allocation_drs_across_repeated_scale_steps_and_sub_viewports() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies both hardware TIMESTAMP_QUERY DRS and no-timestamp CPU fallback end to end"
+)]
 fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
-    // 1. Hardware timestamp path on Tesla T4.
+    // 1. Hardware/driver timestamp path (discrete/integrated GPU or software Vulkan).
     let gpu = create_test_gpu_with_optional_features();
     let negotiated = optional_device_features(&gpu.adapter);
     let caps = PlatformCapabilities::detect(&gpu.adapter, gpu.device.features());
@@ -217,8 +231,23 @@ fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
             .contains(wgpu::Features::TIMESTAMP_QUERY)
     );
 
-    let mut presenter =
-        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb, 640, 360);
+    // Hardware GPUs finish 128x72 faster than DRS's 0.5 ms dead-band, while
+    // CPU software adapters (lavapipe) take ~1 s/frame at 640x360. Size the
+    // test viewport per adapter class so both exceed the dead-band quickly.
+    let is_cpu_adapter = gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    let (width, height) = if is_cpu_adapter {
+        (128, 72)
+    } else {
+        (640, 360)
+    };
+    let max_expected_ms = if is_cpu_adapter { 10_000.0 } else { 500.0 };
+
+    let mut presenter = ComputePresenter::new(
+        &gpu.device,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        width,
+        height,
+    );
     presenter.upload_material_palette(&gpu.device, &gpu.queue, &test_palette());
     let mut builder = S64Builder::new();
     let wall = builder.build_for_chunk_material(&solid_chunk(1));
@@ -231,18 +260,18 @@ fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
     if negotiated.contains(wgpu::Features::TIMESTAMP_QUERY) {
         assert!(
             presenter.supports_gpu_timestamps(),
-            "Tesla T4 exposes TIMESTAMP_QUERY so GpuFrameTimer must be active"
+            "adapter exposes TIMESTAMP_QUERY so GpuFrameTimer must be active"
         );
         let allocs_before = presenter.total_texture_allocations();
 
-        // Warm up and verify a positive, finite hardware GPU timestamp readout.
+        // Warm up and verify a positive, finite GPU timestamp readout.
         let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
         let gpu_ms = presenter
             .wait_gpu_frame_ms(&gpu.device, &gpu.queue)
-            .expect("GPU timestamp query must return elapsed milliseconds on Tesla T4");
+            .expect("GPU timestamp query must return elapsed milliseconds");
         assert!(
-            gpu_ms.is_finite() && gpu_ms > 0.0 && gpu_ms < 500.0,
-            "unexpected GPU frame duration from TIMESTAMP_QUERY: {gpu_ms} ms"
+            gpu_ms.is_finite() && gpu_ms > 0.0 && gpu_ms < max_expected_ms,
+            "unexpected GPU frame duration from TIMESTAMP_QUERY: {gpu_ms} ms (limit {max_expected_ms} ms)"
         );
 
         // Drive DynamicResolutionController with a deliberately ultra-tight target
@@ -390,7 +419,7 @@ fn stbn_temporal_spatial_denoiser_converges_1spp_gi() {
     // - Neutral grey floor (y = 8) that the camera views directly
     // - Bright red left wall (x <= 12) and sky above so 1-spp hemisphere GI rays
     //   sample a mix of bright blue sky and red wall bounce -> genuine 1-spp noise!
-    let mut room = [0u16; CHUNK_VOLUME];
+    let mut room = solid_chunk(0);
     for z in 0..32u8 {
         for x in 0..32u8 {
             room[LocalPos::new(x, 8, z).to_index()] = 4; // neutral grey floor
@@ -440,7 +469,7 @@ fn stbn_temporal_spatial_denoiser_converges_1spp_gi() {
                     let idx = (y * hw + x) as usize;
                     for c in 0..3 {
                         let d = gi[idx][c] - prev[idx][c];
-                        sq_err += d * d;
+                        sq_err = d.mul_add(d, sq_err);
                     }
                     n += 3.0;
                 }
@@ -456,7 +485,7 @@ fn stbn_temporal_spatial_denoiser_converges_1spp_gi() {
     }
 
     assert!(
-        late_delta < early_delta * 0.55 + 1e-4,
+        late_delta < early_delta.mul_add(0.55, 1e-4),
         "temporal-spatial denoiser must converge 1-spp GI over time: early_rmse={early_delta:.5}, late_rmse={late_delta:.5}"
     );
 }
@@ -470,7 +499,7 @@ fn compute_taau_converges_drs_and_prevents_disocclusion_ghosting() {
     // Background: solid bright BLUE wall at chunk (0, 0, -2) (world z = -33..-64).
     let blue_wall = builder.build_for_chunk_material(&solid_chunk(3));
     // Foreground occluder: narrow bright RED pillar at x in 14..18, z in 24..28 of chunk (0, 0, -1).
-    let mut pillar = [0u16; CHUNK_VOLUME];
+    let mut pillar = solid_chunk(0);
     for y in 0..32u8 {
         for z in 24..28u8 {
             for x in 14..18u8 {

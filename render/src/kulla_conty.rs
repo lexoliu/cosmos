@@ -16,6 +16,15 @@
 //! git) and uploaded to `wgpu::TextureFormat::R16Float` GPU textures on the
 //! first encoded frame.
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::suboptimal_flops,
+    reason = "deterministic 32x32 QMC LUT integration and IEEE-754 binary16 bit packing use bounded indices and mirror WGSL f32 formulas"
+)]
+
 use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
@@ -387,7 +396,7 @@ fn integrate_directional_albedo(mu: f32, alpha: f32, sample_count: u32) -> f32 {
 /// Van der Corput radical inverse in base 2.
 fn radical_inverse_vdc(mut bits: u32) -> f32 {
     bits = bits.reverse_bits();
-    (bits as f64 * 2.328_306_436_538_696_3e-10) as f32
+    (f64::from(bits) * 2.328_306_436_538_696_3e-10) as f32
 }
 
 /// Smith GGX masking-shadowing `Lambda(cos_theta, alpha)`.
@@ -415,7 +424,7 @@ fn sample_ggx_vndf_local(v: [f32; 3], alpha: f32, u1: f32, u2: f32) -> [f32; 3] 
     let phi = std::f32::consts::TAU * u2;
     let p1 = r * phi.cos();
     let p2_raw = r * phi.sin();
-    let s = 0.5 * (1.0 + vh[2]);
+    let s = 1.0_f32.midpoint(vh[2]);
     let p2 = (1.0 - s) * (1.0 - p1 * p1).max(0.0).sqrt() + s * p2_raw;
 
     let nz = (1.0 - p1 * p1 - p2 * p2).max(0.0).sqrt();

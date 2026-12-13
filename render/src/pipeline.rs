@@ -14,20 +14,37 @@
 /// A compute pass in the graph, and the shader it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ComputeShaderKind {
+    /// Primary S64 ray-march writing the G-buffer and centre interaction probe.
     Raymarch,
+    /// Soft sun-disc shadow visibility pass.
     Shadow,
+    /// `ReSTIR` direct illumination pass for directional sun and emissive voxels.
+    RestirDi,
+    /// Half-resolution `ReSTIR` diffuse global illumination pass.
     Gi,
+    /// À-trous spatial/temporal denoiser pass.
     Denoise,
+    /// Half-resolution GGX VNDF + Kulla-Conty specular reflection trace pass.
     Reflect,
+    /// Full-resolution subsurface scattering thickness & transmission pass.
     Sss,
+    /// Direct + indirect Cook-Torrance GGX shading resolve pass.
     Shade,
+    /// Half-resolution volumetric sun shaft pass.
     Volumetric,
+    /// Analytical Rayleigh/Mie sky, aerial perspective, and planet impostors.
     Atmosphere,
+    /// Bright-pass bloom threshold extraction.
     BloomExtract,
+    /// Bloom mip-chain downsample filter.
     BloomDownsample,
+    /// Bloom mip-chain progressive upsample blend.
     BloomUpsample,
+    /// Pupil eye-adaptation exposure reduction pass.
     Exposure,
+    /// Final HDR/LDR composite pass.
     Composite,
+    /// `ComputeTAAU` temporal anti-aliasing and upscaling pass.
     Taau,
 }
 
@@ -36,6 +53,7 @@ impl ComputeShaderKind {
     pub const ALL: &'static [Self] = &[
         Self::Raymarch,
         Self::Shadow,
+        Self::RestirDi,
         Self::Gi,
         Self::Denoise,
         Self::Reflect,
@@ -51,11 +69,13 @@ impl ComputeShaderKind {
         Self::Taau,
     ];
 
+    /// Human-readable label for pipeline creation and diagnostics.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Raymarch => "raymarch",
             Self::Shadow => "shadow",
+            Self::RestirDi => "restir_di",
             Self::Gi => "gi",
             Self::Denoise => "denoise",
             Self::Reflect => "reflect",
@@ -79,6 +99,7 @@ impl ComputeShaderKind {
         match self {
             Self::Raymarch
             | Self::Shadow
+            | Self::RestirDi
             | Self::Sss
             | Self::Shade
             | Self::Atmosphere
@@ -93,6 +114,7 @@ impl ComputeShaderKind {
     }
 }
 
+/// Dispatch resolution category for a compute render-graph pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComputePassScale {
     /// One thread per pixel of the internal render target.

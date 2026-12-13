@@ -16,6 +16,7 @@ use crate::platform::UpscalerBackend;
 use crate::shader::{resolve_includes, sources};
 
 /// Per-frame semantic inputs consumed by any [`TemporalUpscaler`] backend.
+#[derive(Debug)]
 pub struct TemporalUpscaleInputs<'a> {
     /// Post-composite color buffer (LDR `rgba8unorm` or HDR `rgba16float`)
     /// containing the active sub-viewport `render_extent` at `(0, 0)`.
@@ -55,8 +56,8 @@ pub struct TemporalUpscaleInputs<'a> {
     pub is_hdr: bool,
 }
 
-/// Cross-platform interface for temporal upscalers (`ComputeTAAU`, MetalFX,
-/// DLSS, DirectSR).
+/// Cross-platform interface for temporal upscalers (`ComputeTAAU`, `MetalFX`,
+/// `DLSS`, `DirectSR`).
 pub trait TemporalUpscaler: std::fmt::Debug {
     /// Identify which upscaler backend this instance runs.
     fn backend(&self) -> UpscalerBackend;
@@ -112,7 +113,7 @@ struct TaauParams {
 ///
 /// Uses closest-depth 3×3 velocity dilation, unjittered Lanczos/Gaussian
 /// current-frame reconstruction, 5-tap Catmull-Rom history reprojection, and
-/// YCoCg neighbourhood variance clipping with depth/normal disocclusion gating.
+/// `YCoCg` neighbourhood variance clipping with depth/normal disocclusion gating.
 #[derive(Debug)]
 pub struct ComputeTAAU {
     pipeline: wgpu::ComputePipeline,
@@ -129,6 +130,8 @@ pub struct ComputeTAAU {
 }
 
 impl ComputeTAAU {
+    /// Allocate the `ComputeTAAU` compute pipeline and output-resolution
+    /// ping-pong history textures once at `(output_width, output_height)`.
     #[must_use]
     pub fn new(device: &wgpu::Device, output_width: u32, output_height: u32) -> Self {
         let output_width = output_width.max(1);
@@ -202,7 +205,7 @@ impl ComputeTAAU {
             layout: Some(&pipeline_layout),
             module: &shader,
             entry_point: Some("main"),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
 
@@ -358,7 +361,10 @@ impl TemporalUpscaler for ComputeTAAU {
     }
 }
 
-fn tex2d_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
+const fn tex2d_entry(
+    binding: u32,
+    sample_type: wgpu::TextureSampleType,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,

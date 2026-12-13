@@ -18,12 +18,13 @@ use cosmos_core::material::MaterialRegistry;
 use cosmos_core::recipe::{RecipeId, RecipeRegistry};
 use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_core::voxel::MaterialId;
+use cosmos_engine::{AuthoritativeSimulation, ServerModeKind, SimulationConfig};
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
 use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
 use cosmos_industry::{
     AgricultureConfig, ChunkAgriData, LogisticsKind, LogisticsState, MachineRegistry, MachineState,
     MachineStatus, MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
-    machine_power_demand_milliwatts, power_satisfaction_milli, step_agriculture,
+    machine_power_demand_milliwatts, power_satisfaction_milli,
 };
 use cosmos_net::{
     ClientPacket, PlayerId, PlayerPresence, PredictedInput, PredictedState, PredictionHistory,
@@ -43,8 +44,8 @@ use cosmos_script::{
 };
 use cosmos_storage::{
     ChatRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerAchievementRecord,
-    PlayerBodyPartRecord, PlayerBodyRecord, PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord,
-    ScriptRecord,
+    PlayerBodyPartRecord, PlayerBodyRecord, PlayerEquipmentRecord, PlayerRecord, PlayerStatsRecord,
+    ScriptDiskPageRecord, ScriptRecord,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -207,14 +208,7 @@ fn move_materialized_actor<A: WorldActor>(
     match step_actor_towards(actor, world, target) {
         MoveOutcome::Moved(next) => {
             let _ = world.set_voxel_lazy(origin, cosmos_core::voxel::Voxel::VACUUM);
-            let _ = world.set_voxel_lazy(
-                next,
-                cosmos_core::voxel::Voxel {
-                    material,
-                    temperature: 293,
-                    ..cosmos_core::voxel::Voxel::VACUUM
-                },
-            );
+            let _ = world.set_voxel_lazy(next, cosmos_core::voxel::Voxel::solid(material));
             pending_packets.push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
                 pos: origin,
                 material: 0,
@@ -232,6 +226,8 @@ fn move_materialized_actor<A: WorldActor>(
 #[derive(Debug)]
 pub struct InGameSession {
     world: GameWorld,
+    simulation: AuthoritativeSimulation,
+    sim_config: SimulationConfig,
     active_planet: PlanetDef,
     game_mode: GameMode,
     items: ItemRegistry,
@@ -275,7 +271,7 @@ pub struct InGameSession {
     toasts: VecDeque<AchievementToastViewModel>,
     pending_packets: Vec<ServerPacket>,
     pending_client_packets: Vec<ClientPacket>,
-    session_mode: SessionMode,
+    server_mode: ServerModeKind,
     stats: SurvivalStats,
     scent_trail: VecDeque<WorldPos>,
     machine_panel: Option<MachinePanelState>,
@@ -283,12 +279,6 @@ pub struct InGameSession {
     remote_input_tick: u64,
     remote_prediction: PredictionHistory,
     pending_remote_authoritative_ticks: VecDeque<Tick>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionMode {
-    Local,
-    Remote,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -497,8 +487,12 @@ impl InGameSession {
         let crops = cosmos_compiled_assets::crops();
         let script_validator = ScriptValidator::new().expect("create local script validator");
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
+        let simulation =
+            AuthoritativeSimulation::new(&materials).expect("init authoritative simulation");
         let mut session = Self {
             world,
+            simulation,
+            sim_config: SimulationConfig::default(),
             active_planet,
             game_mode,
             items,
@@ -542,7 +536,7 @@ impl InGameSession {
             toasts: VecDeque::new(),
             pending_packets: Vec::new(),
             pending_client_packets: Vec::new(),
-            session_mode: SessionMode::Local,
+            server_mode: ServerModeKind::Singleplayer,
             stats: Self::initial_stats(game_mode),
             scent_trail: VecDeque::new(),
             machine_panel: None,
@@ -910,10 +904,47 @@ impl InGameSession {
         self.extract_from_machine(panel.pos)
     }
 
-    /// Whether this session's world is owned by a remote server.
+    /// Active `cosmos-engine` runtime mode (`Singleplayer`, `Host`, or `Client`).
     #[must_use]
-    pub fn is_remote(&self) -> bool {
-        self.session_mode == SessionMode::Remote
+    pub const fn server_mode(&self) -> ServerModeKind {
+        self.server_mode
+    }
+
+    /// Whether this session is hosting a live in-place multiplayer server.
+    #[must_use]
+    pub const fn is_hosting(&self) -> bool {
+        matches!(self.server_mode, ServerModeKind::Host)
+    }
+
+    /// Transitions an authoritative session between [`ServerModeKind::Singleplayer`] and
+    /// [`ServerModeKind::Host`] in place without resetting world state or degrading local movement.
+    pub fn set_host_mode(&mut self, hosting: bool) {
+        assert!(
+            !self.is_remote(),
+            "remote client sessions cannot toggle in-place hosting"
+        );
+        self.server_mode = if hosting {
+            ServerModeKind::Host
+        } else {
+            ServerModeKind::Singleplayer
+        };
+    }
+
+    /// Returns read-only access to the authoritative `cosmos-engine` physics & simulation state.
+    #[must_use]
+    pub const fn simulation(&self) -> &AuthoritativeSimulation {
+        &self.simulation
+    }
+
+    /// Returns mutable access to the authoritative `cosmos-engine` physics & simulation state.
+    pub fn simulation_mut(&mut self) -> &mut AuthoritativeSimulation {
+        &mut self.simulation
+    }
+
+    /// Whether this session's world is owned by a remote server (`ServerModeKind::Client`).
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        matches!(self.server_mode, ServerModeKind::Client)
     }
 
     /// Place the player at `position`, for the client-side body to drive.
@@ -1015,16 +1046,20 @@ impl InGameSession {
         let (unlocked, progress) = self.progress.snapshot();
         PlayerRecord {
             position: self.player_position(),
+            rotation: [0.0, 0.0, 0.0, 1.0],
             inventory: self.inventory.clone(),
             selected_slot: self.quickbar_index,
+            equipment: PlayerEquipmentRecord::default(),
             stats: PlayerStatsRecord {
-                health: self.stats.health.value(),
-                hunger: self.stats.hunger.value(),
-                oxygen: self.stats.oxygen.value(),
-                body_temperature: self.stats.body_temperature.value(),
-                radiation: self.stats.radiation.value(),
+                health: f32::from(self.stats.health.value()),
+                hunger: f32::from(self.stats.hunger.value()),
+                oxygen: f32::from(self.stats.oxygen.value()),
+                body_temperature_k: f32::from(self.stats.body_temperature.value()),
+                radiation_sv: f32::from(self.stats.radiation.value()),
             },
             body: player_body_record(self.player.body),
+            blueprints: Vec::new(),
+            tech_unlocked: Vec::new(),
             achievements: PlayerAchievementRecord { unlocked, progress },
         }
     }
@@ -1051,11 +1086,41 @@ impl InGameSession {
         );
         self.quickbar_index = record.selected_slot;
         self.stats = SurvivalStats {
-            health: SurvivalMeter::new(record.stats.health),
-            hunger: SurvivalMeter::new(record.stats.hunger),
-            oxygen: SurvivalMeter::new(record.stats.oxygen),
-            body_temperature: SurvivalMeter::new(record.stats.body_temperature),
-            radiation: SurvivalMeter::new(record.stats.radiation),
+            health: SurvivalMeter::new(
+                record
+                    .stats
+                    .health
+                    .round()
+                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
+            ),
+            hunger: SurvivalMeter::new(
+                record
+                    .stats
+                    .hunger
+                    .round()
+                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
+            ),
+            oxygen: SurvivalMeter::new(
+                record
+                    .stats
+                    .oxygen
+                    .round()
+                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
+            ),
+            body_temperature: SurvivalMeter::new(
+                record
+                    .stats
+                    .body_temperature_k
+                    .round()
+                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
+            ),
+            radiation: SurvivalMeter::new(
+                record
+                    .stats
+                    .radiation_sv
+                    .round()
+                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
+            ),
         };
         self.player.body = restore_player_body(record.body);
         self.progress = PlayerAchievements::from_snapshot(
@@ -1108,11 +1173,7 @@ impl InGameSession {
             let def = self.find_creature_def(&record.species_name);
             let replaced = self.world.set_voxel_lazy(
                 record.pose.position,
-                cosmos_core::voxel::Voxel {
-                    material: record.material,
-                    temperature: 293,
-                    ..cosmos_core::voxel::Voxel::VACUUM
-                },
+                cosmos_core::voxel::Voxel::solid(record.material),
             );
             assert!(
                 replaced.material == 0
@@ -1150,7 +1211,7 @@ impl InGameSession {
         self.chat = ChatState::new();
         for record in records {
             self.chat.push(ChatEntry {
-                sender: record.sender.clone(),
+                sender: record.sender_name.clone(),
                 content: record.content.clone(),
                 kind: ChatMessageKind::Player,
             });
@@ -1228,7 +1289,6 @@ impl InGameSession {
                         },
                     ),
                 },
-                compiled_cache: processor.processor.compiled_cache.clone(),
                 disk_pages: self.serialized_disk_pages(processor.processor.pos),
                 running: processor.processor.running,
             })
@@ -1243,11 +1303,7 @@ impl InGameSession {
         for record in records {
             let replaced = self.world.set_voxel_lazy(
                 record.pos,
-                cosmos_core::voxel::Voxel {
-                    material: processor_material,
-                    temperature: 293,
-                    ..cosmos_core::voxel::Voxel::VACUUM
-                },
+                cosmos_core::voxel::Voxel::solid(processor_material),
             );
             assert!(
                 replaced.material == 0 || replaced.material == processor_material,
@@ -1270,18 +1326,17 @@ impl InGameSession {
                     Some(component.component_bytes.clone())
                 }
             };
-            state.processor.compiled_cache = record.compiled_cache.clone();
+            state.processor.compiled_cache = None;
             state.processor.running = record.running;
             self.next_script_id = self.next_script_id.max(record.id + 1);
             self.machine_blocks
                 .insert(record.pos, state.machine.clone());
-            let cache = state.processor.compiled_cache.as_deref();
             let compiled_cache = self
                 .script_runtime
                 .validate_and_upsert_with_cache(
                     &self.script_validator,
                     state.processor.as_instance(),
-                    cache,
+                    None,
                 )
                 .unwrap_or_else(|error| {
                     panic!("restore processor runtime at {:?}: {error}", record.pos)
@@ -1423,8 +1478,8 @@ impl InGameSession {
             return false;
         };
         match command {
-            ChatCommand::Say { content } => match self.session_mode {
-                SessionMode::Local => {
+            ChatCommand::Say { content } => match self.server_mode {
+                ServerModeKind::Singleplayer | ServerModeKind::Host => {
                     self.chat.push(ChatEntry {
                         sender: sender.to_owned(),
                         content: content.clone(),
@@ -1433,7 +1488,7 @@ impl InGameSession {
                     self.pending_packets
                         .push(ServerPacket::chat_broadcast(sender, content));
                 }
-                SessionMode::Remote => {
+                ServerModeKind::Client => {
                     self.pending_client_packets
                         .push(ClientPacket::chat(content));
                 }
@@ -1696,7 +1751,7 @@ impl InGameSession {
     }
 
     pub fn move_player(&mut self, direction: Direction) -> bool {
-        let remote_tick = if self.session_mode == SessionMode::Remote {
+        let remote_tick = if self.is_remote() {
             self.remote_input_tick = self.remote_input_tick.wrapping_add(1);
             let tick = Tick(self.remote_input_tick);
             self.pending_client_packets
@@ -1716,7 +1771,7 @@ impl InGameSession {
         let Some(target) = self.target else {
             return false;
         };
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             let mut queued = false;
             for pos in self.build_target_positions(target.hit, target.face) {
                 if !can_interact_with(&self.player, pos) {
@@ -1786,7 +1841,7 @@ impl InGameSession {
         if material == 0 {
             return false;
         }
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             let placements = self.collect_placeable_positions(
                 self.build_target_positions(target.place, target.face)
                     .into_iter()
@@ -1815,7 +1870,7 @@ impl InGameSession {
         if !can_interact_with(&self.player, target.hit) {
             return false;
         }
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             if target.material == self.processor_material() {
                 if self.selected_chip().is_some() {
                     return false;
@@ -1843,10 +1898,25 @@ impl InGameSession {
     }
 
     pub fn tick_world(&mut self) -> bool {
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             return false;
         }
         self.world_tick = self.world_tick.wrapping_add(1);
+        let bodies_stepped = self.simulation.step_physics(
+            self.world.voxels(),
+            &self.materials,
+            &self.active_planet,
+            &self.sim_config,
+        );
+        let sim_updates = self.simulation.step_voxel_simulation(
+            self.world.voxels_mut(),
+            &self.materials,
+            &self.active_planet,
+            &self.sim_config,
+            self.active_planet.seed,
+            self.world_tick,
+            None,
+        );
         self.maintain_creature_population();
         let creature_changed = self.tick_creatures();
         self.tick_robots();
@@ -1872,7 +1942,10 @@ impl InGameSession {
         if smelted_iron > 0 {
             self.apply_event("smelt_ingot", smelted_iron);
         }
-        creature_changed || !self.pending_packets.is_empty()
+        bodies_stepped > 0
+            || sim_updates > 0
+            || creature_changed
+            || !self.pending_packets.is_empty()
     }
 
     #[must_use]
@@ -1906,13 +1979,15 @@ impl InGameSession {
         let voxel = if material == 0 {
             cosmos_core::voxel::Voxel::VACUUM
         } else {
-            cosmos_core::voxel::Voxel {
+            cosmos_core::voxel::Voxel::new(
                 material,
-                temperature: previous.temperature.max(293),
-                pressure: previous.pressure,
-                fluid_type: previous.fluid_type,
-                fluid_level: previous.fluid_level,
-            }
+                previous.fluid_type,
+                previous.fluid_level,
+                previous
+                    .temperature_kelvin()
+                    .max(cosmos_core::voxel::DEFAULT_TEMPERATURE_KELVIN),
+                previous.pressure_pascal(),
+            )
         };
         let _ = self.world.set_voxel_lazy(pos, voxel);
         if material == processor_material {
@@ -1929,11 +2004,7 @@ impl InGameSession {
         let def = self.find_creature_def(&spawn.species_name);
         let replaced = self.world.set_voxel_lazy(
             spawn.pose.position,
-            cosmos_core::voxel::Voxel {
-                material: spawn.material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(spawn.material),
         );
         assert!(
             replaced.material == 0 || replaced.material == spawn.material,
@@ -1980,11 +2051,7 @@ impl InGameSession {
                 .set_voxel_lazy(origin, cosmos_core::voxel::Voxel::VACUUM);
             let _ = self.world.set_voxel_lazy(
                 update.pose.position,
-                cosmos_core::voxel::Voxel {
-                    material: creature.actor.material,
-                    temperature: 293,
-                    ..cosmos_core::voxel::Voxel::VACUUM
-                },
+                cosmos_core::voxel::Voxel::solid(creature.actor.material),
             );
         }
         creature.actor.set_pose(update.pose);
@@ -2016,11 +2083,7 @@ impl InGameSession {
         let processor_material = self.processor_material();
         let replaced = self.world.set_voxel_lazy(
             script.pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         assert!(
             replaced.material == 0 || replaced.material == processor_material,
@@ -2199,9 +2262,7 @@ impl InGameSession {
                 self.pending_remote_authoritative_ticks.push_back(*tick);
             }
             ServerPacket::EntityUpdate { player, position } => {
-                if self.session_mode == SessionMode::Remote
-                    && self.remote_player_id == Some(*player)
-                {
+                if self.is_remote() && self.remote_player_id == Some(*player) {
                     let authoritative_position = WorldPos {
                         x: position.x.round() as i64,
                         y: position.y.round() as i64,
@@ -2298,7 +2359,7 @@ impl InGameSession {
                 }
             },
         };
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             self.ensure_processor_block(editor.pos);
             let processor = self
                 .processor_blocks
@@ -2378,7 +2439,7 @@ impl InGameSession {
         let Some(editor) = self.script_editor.clone() else {
             return false;
         };
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             if !self.save_script_editor() {
                 return false;
             }
@@ -2416,7 +2477,7 @@ impl InGameSession {
         let Some(editor) = self.script_editor.clone() else {
             return false;
         };
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             self.pending_client_packets
                 .push(ClientPacket::ScriptStop { pos: editor.pos });
             self.script_editor
@@ -2620,7 +2681,7 @@ impl InGameSession {
     }
 
     pub fn configure_as_remote_client(&mut self, identity_code: IdentityCode) {
-        self.session_mode = SessionMode::Remote;
+        self.server_mode = ServerModeKind::Client;
         self.remote_identity_code = Some(identity_code);
         self.remote_player_id = None;
         self.creatures.clear();
@@ -2772,14 +2833,9 @@ impl InGameSession {
 
     fn deploy_robot(&mut self, pos: WorldPos) -> bool {
         let material = self.robot_material();
-        let _ = self.world.set_voxel_lazy(
-            pos,
-            cosmos_core::voxel::Voxel {
-                material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
-        );
+        let _ = self
+            .world
+            .set_voxel_lazy(pos, cosmos_core::voxel::Voxel::solid(material));
         let id = self.next_actor_id;
         self.next_actor_id += 1;
         self.robots
@@ -2850,7 +2906,7 @@ impl InGameSession {
         &self,
         target: InteractionTarget,
     ) -> Option<TargetActionPromptKind> {
-        if self.session_mode == SessionMode::Local
+        if !self.is_remote()
             && can_interact_with(&self.player, target.hit)
             && self.creature_id_at(target.hit).is_some()
         {
@@ -2866,7 +2922,7 @@ impl InGameSession {
         if !can_interact_with(&self.player, pos) {
             return false;
         }
-        if self.session_mode == SessionMode::Remote {
+        if self.is_remote() {
             return true;
         }
         if pos == direct_hit && self.creature_id_at(pos).is_some() {
@@ -2880,8 +2936,8 @@ impl InGameSession {
         if !can_interact_with(&self.player, target.hit) {
             return None;
         }
-        match self.session_mode {
-            SessionMode::Remote => {
+        match self.server_mode {
+            ServerModeKind::Client => {
                 if target.material == self.processor_material() {
                     return (self.selected_chip().is_none())
                         .then_some(TargetActionPromptKind::Program);
@@ -2890,7 +2946,7 @@ impl InGameSession {
                     return Some(TargetActionPromptKind::Open);
                 }
             }
-            SessionMode::Local => {
+            ServerModeKind::Singleplayer | ServerModeKind::Host => {
                 if self.robot_id_at(target.hit).is_some() {
                     return Some(TargetActionPromptKind::ToggleMode);
                 }
@@ -3270,7 +3326,11 @@ impl InGameSession {
             mechanical_samples,
             thruster_sample: self.processor_thrusters.get(&pos).copied(),
             orbit_sample: self.processor_orbits.get(&pos).copied(),
-            processor_temperature_kelvin: i32::from(self.world.get_voxel_lazy(pos).temperature),
+            processor_temperature_kelvin: self
+                .world
+                .get_voxel_lazy(pos)
+                .temperature_kelvin()
+                .round() as i32,
             creature_samples,
             sensed_voxels,
             signal_values,
@@ -3316,14 +3376,9 @@ impl InGameSession {
                 if self.world.get_voxel_lazy(target).material != 0 {
                     return Err(format!("script place target {:?} is occupied", target));
                 }
-                let _ = self.world.set_voxel_lazy(
-                    target,
-                    cosmos_core::voxel::Voxel {
-                        material,
-                        temperature: 293,
-                        ..cosmos_core::voxel::Voxel::VACUUM
-                    },
-                );
+                let _ = self
+                    .world
+                    .set_voxel_lazy(target, cosmos_core::voxel::Voxel::solid(material));
                 self.placed_voxels.insert(target);
                 self.pending_packets
                     .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
@@ -3723,16 +3778,14 @@ impl InGameSession {
 
     fn tick_agriculture(&mut self) {
         let active = self.agriculture.keys().copied().collect::<Vec<_>>();
-        if active.is_empty() {
-            return;
-        }
-        let _ = step_agriculture(
+        let _ = AuthoritativeSimulation::step_agriculture_chunks(
             self.world.voxels_mut(),
             &mut self.agriculture,
             &active,
             &self.crops,
             &self.materials,
             AgricultureConfig::default(),
+            None,
         );
     }
 
@@ -3806,11 +3859,7 @@ impl InGameSession {
         };
         let _ = self.world.set_voxel_lazy(
             ground,
-            cosmos_core::voxel::Voxel {
-                material: self.active_planet.surface_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(self.active_planet.surface_material),
         );
         let _ = self
             .world
@@ -3854,11 +3903,7 @@ impl InGameSession {
                         };
                         let _ = self.world.set_voxel_lazy(
                             ground,
-                            cosmos_core::voxel::Voxel {
-                                material: self.active_planet.surface_material,
-                                temperature: 293,
-                                ..cosmos_core::voxel::Voxel::VACUUM
-                            },
+                            cosmos_core::voxel::Voxel::solid(self.active_planet.surface_material),
                         );
                         let _ = self
                             .world
@@ -3886,11 +3931,9 @@ impl InGameSession {
                         };
                         let _ = self.world.set_voxel_lazy(
                             pos,
-                            cosmos_core::voxel::Voxel {
-                                material: self.active_planet.subsurface_material,
-                                temperature: 293,
-                                ..cosmos_core::voxel::Voxel::VACUUM
-                            },
+                            cosmos_core::voxel::Voxel::solid(
+                                self.active_planet.subsurface_material,
+                            ),
                         );
                         self.spawn_creature(def, pos);
                         return true;
@@ -3906,11 +3949,7 @@ impl InGameSession {
                         };
                         let _ = self.world.set_voxel_lazy(
                             pos,
-                            cosmos_core::voxel::Voxel {
-                                material: self.active_planet.sea_material,
-                                temperature: 293,
-                                ..cosmos_core::voxel::Voxel::VACUUM
-                            },
+                            cosmos_core::voxel::Voxel::solid(self.active_planet.sea_material),
                         );
                         self.spawn_creature(def, pos);
                         return true;
@@ -4179,14 +4218,9 @@ impl InGameSession {
 
     fn spawn_creature(&mut self, def: &CreatureDef, pos: WorldPos) {
         let material = creature_display_material_runtime(def, self.active_planet.surface_material);
-        let replaced = self.world.set_voxel_lazy(
-            pos,
-            cosmos_core::voxel::Voxel {
-                material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
-        );
+        let replaced = self
+            .world
+            .set_voxel_lazy(pos, cosmos_core::voxel::Voxel::solid(material));
         assert!(
             replaced.material == 0 || matches!(def.locomotion, LocomotionType::Burrowing { .. }),
             "creature spawn at {pos:?} replaced non-empty voxel {}",
@@ -4916,7 +4950,7 @@ fn player_body_record(body: PlayerBodyParts) -> PlayerBodyRecord {
 
 fn player_body_part_record(part: BodyPartState) -> PlayerBodyPartRecord {
     PlayerBodyPartRecord {
-        health: part.health,
+        health: f32::from(part.health),
         material: part.material,
     }
 }
@@ -4934,7 +4968,7 @@ fn restore_player_body(body: PlayerBodyRecord) -> PlayerBodyParts {
 
 fn restore_player_body_part(part: PlayerBodyPartRecord) -> BodyPartState {
     BodyPartState {
-        health: part.health,
+        health: part.health.round().clamp(0.0, f32::from(u16::MAX)) as u16,
         material: part.material,
     }
 }
@@ -5075,13 +5109,9 @@ mod tests {
         let _ = session
             .world_mut()
             .set_voxel_lazy(pos, cosmos_core::voxel::Voxel::VACUUM);
-        let _ = session.world_mut().set_voxel_lazy(
-            ground,
-            cosmos_core::voxel::Voxel {
-                material: surface_material,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
-        );
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(ground, cosmos_core::voxel::Voxel::solid(surface_material));
         let before = session.creatures.keys().copied().collect::<Vec<_>>();
         session.spawn_creature(&def, pos);
         let id = *session
@@ -5114,7 +5144,6 @@ mod tests {
                     source_text: source.to_owned(),
                 },
             ),
-            compiled_cache: None,
             disk_pages: Vec::new(),
             running: true,
         }
@@ -5181,13 +5210,9 @@ mod tests {
         );
         let origin = session.player_position();
         let hit = offset(origin, 0, 1, 0);
-        let _ = session.world_mut().set_voxel_lazy(
-            hit,
-            cosmos_core::voxel::Voxel {
-                material: 5,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
-        );
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(hit, cosmos_core::voxel::Voxel::solid(5));
         session.apply_probe(InteractionProbeResult {
             hit: Some(InteractionTarget {
                 hit,
@@ -5222,10 +5247,7 @@ mod tests {
         let wood_place = offset(origin, 0, 2, 0);
         let _ = session.world_mut().set_voxel_lazy(
             wood_hit,
-            cosmos_core::voxel::Voxel {
-                material: active_planet.surface_material,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
         );
         session.apply_probe(InteractionProbeResult {
             hit: Some(InteractionTarget {
@@ -5276,10 +5298,7 @@ mod tests {
         let target_pos = offset(session.player_position(), 0, 1, 0);
         let _ = session.world_mut().set_voxel_lazy(
             target_pos,
-            cosmos_core::voxel::Voxel {
-                material: active_planet.surface_material,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
         );
         session.apply_probe(InteractionProbeResult {
             hit: Some(InteractionTarget {
@@ -5317,10 +5336,7 @@ mod tests {
         let placed_pos = offset(session.player_position(), 1, 1, 0);
         let _ = session.world_mut().set_voxel_lazy(
             support_pos,
-            cosmos_core::voxel::Voxel {
-                material: active_planet.surface_material,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
         );
         let _ = session
             .world_mut()
@@ -5468,10 +5484,7 @@ mod tests {
         for pos in [left, right] {
             let _ = session.world_mut().set_voxel_lazy(
                 pos,
-                cosmos_core::voxel::Voxel {
-                    material: active_planet.surface_material,
-                    ..cosmos_core::voxel::Voxel::VACUUM
-                },
+                cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
             );
         }
         session.set_build_symmetry(Some(MirrorPlane::X(origin.x)));
@@ -5515,10 +5528,7 @@ mod tests {
         for pos in [first, second] {
             let _ = session.world_mut().set_voxel_lazy(
                 pos,
-                cosmos_core::voxel::Voxel {
-                    material: active_planet.surface_material,
-                    ..cosmos_core::voxel::Voxel::VACUUM
-                },
+                cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
             );
         }
 
@@ -5633,10 +5643,7 @@ mod tests {
         let target_pos = offset(session.player_position(), 0, 1, 0);
         let _ = session.world_mut().set_voxel_lazy(
             target_pos,
-            cosmos_core::voxel::Voxel {
-                material: active_planet.surface_material,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
         );
         session.apply_probe(InteractionProbeResult {
             hit: Some(InteractionTarget {
@@ -5726,11 +5733,7 @@ mod tests {
         let target_pos = offset(session.player_position(), 0, 2, 0);
         let _ = session.world_mut().set_voxel_lazy(
             target_pos,
-            cosmos_core::voxel::Voxel {
-                material: active_planet.surface_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
         );
         session.signal_state.voxels.insert(
             target_pos,
@@ -5784,14 +5787,9 @@ mod tests {
         session.select_slot(8);
         let pump_material = session.materials.id_of("pump").expect("pump material");
         let machine_pos = offset(session.player_position(), 0, 2, 0);
-        let _ = session.world_mut().set_voxel_lazy(
-            machine_pos,
-            cosmos_core::voxel::Voxel {
-                material: pump_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
-        );
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(machine_pos, cosmos_core::voxel::Voxel::solid(pump_material));
         let mut machine = session.default_machine_state(machine_pos, pump_material);
         machine.state.powered = true;
         session.machine_blocks.insert(machine_pos, machine);
@@ -5845,11 +5843,7 @@ mod tests {
         let ore_item = item_id(&session.items, "iron_ore_block");
         let _ = session.world_mut().set_voxel_lazy(
             target_pos,
-            cosmos_core::voxel::Voxel {
-                material: active_planet.surface_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
         );
         session.logistics_blocks.insert(
             target_pos,
@@ -6042,13 +6036,9 @@ mod tests {
         });
         assert!(session.place_selected());
 
-        let _ = session.world_mut().set_voxel_lazy(
-            ore_pos,
-            cosmos_core::voxel::Voxel {
-                material: ore_material,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
-        );
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(ore_pos, cosmos_core::voxel::Voxel::solid(ore_material));
 
         for _ in 0..4 {
             let _ = session.tick_world();
@@ -6296,11 +6286,7 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         assert!(session.open_processor_editor(processor_pos));
         let editor = session
@@ -6347,11 +6333,7 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         assert!(session.open_processor_editor(processor_pos));
         session.set_script_editor_language(ScriptLanguage::Wasm);
@@ -6402,11 +6384,7 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let sensor_range = session
             .creatures
@@ -6467,21 +6445,12 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let obstacle_pos = offset(processor_pos, 0, 0, 2);
-        let _ = session.world_mut().set_voxel_lazy(
-            obstacle_pos,
-            cosmos_core::voxel::Voxel {
-                material: 4,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
-        );
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(obstacle_pos, cosmos_core::voxel::Voxel::solid(4));
 
         assert!(session.open_processor_editor(processor_pos));
         let editor = session
@@ -6521,21 +6490,12 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let crop_pos = offset(processor_pos, 1, 0, 0);
-        let _ = session.world_mut().set_voxel_lazy(
-            crop_pos,
-            cosmos_core::voxel::Voxel {
-                material: 3,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
-        );
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(crop_pos, cosmos_core::voxel::Voxel::solid(3));
         let (coord, local) = crop_pos.to_chunk_and_local();
         session.agriculture.insert(
             coord,
@@ -6544,7 +6504,7 @@ mod tests {
                     local,
                     CropState {
                         crop_id: 0,
-                        resting_material: 2,
+                        resting_material: 3,
                         stage: 1,
                         progress: 0,
                         water_deficit: 0.0,
@@ -6602,21 +6562,12 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let crop_pos = offset(processor_pos, 1, 0, 0);
-        let _ = session.world_mut().set_voxel_lazy(
-            crop_pos,
-            cosmos_core::voxel::Voxel {
-                material: 3,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
-        );
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(crop_pos, cosmos_core::voxel::Voxel::solid(3));
         let (coord, local) = crop_pos.to_chunk_and_local();
         session.agriculture.insert(
             coord,
@@ -6625,7 +6576,7 @@ mod tests {
                     local,
                     CropState {
                         crop_id: 0,
-                        resting_material: 2,
+                        resting_material: 3,
                         stage: 1,
                         progress: 0,
                         water_deficit: 0.0,
@@ -6731,30 +6682,16 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let harvest_pos = offset(processor_pos, 1, 0, 0);
         let plant_pos = offset(processor_pos, 2, 0, 0);
-        let _ = session.world_mut().set_voxel_lazy(
-            harvest_pos,
-            cosmos_core::voxel::Voxel {
-                material: 3,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
-        );
-        let _ = session.world_mut().set_voxel_lazy(
-            plant_pos,
-            cosmos_core::voxel::Voxel {
-                material: 2,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
-        );
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(harvest_pos, cosmos_core::voxel::Voxel::solid(4));
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(plant_pos, cosmos_core::voxel::Voxel::solid(3));
         let (harvest_coord, harvest_local) = harvest_pos.to_chunk_and_local();
         let (_, plant_local) = plant_pos.to_chunk_and_local();
         session.agriculture.insert(
@@ -6764,7 +6701,7 @@ mod tests {
                     harvest_local,
                     CropState {
                         crop_id: 0,
-                        resting_material: 2,
+                        resting_material: 3,
                         stage: 1,
                         progress: 0,
                         water_deficit: 0.0,
@@ -6795,7 +6732,7 @@ mod tests {
         let editor = session
             .script_editor_mut()
             .expect("processor editor should remain open");
-        editor.editor_buffer = "def tick():\n    agri.harvest(1, 0, 0)\n    agri.plant(2, 0, 0, 2)\n    agri.fertilize(2, 0, 0)\n    display.print('agri-act')\n".to_owned();
+        editor.editor_buffer = "def tick():\n    agri.harvest(1, 0, 0)\n    agri.plant(2, 0, 0, 3)\n    agri.fertilize(2, 0, 0)\n    display.print('agri-act')\n".to_owned();
 
         assert!(session.save_script_editor());
         assert!(session.start_script_editor());
@@ -6806,10 +6743,10 @@ mod tests {
             .expect("processor editor should remain open");
         assert!(editor.running);
         assert!(editor.terminal.iter().any(|entry| entry.text == "agri-act"));
-        assert_eq!(session.world_mut().get_voxel_lazy(harvest_pos).material, 2);
+        assert_eq!(session.world_mut().get_voxel_lazy(harvest_pos).material, 3);
         assert_eq!(
             session.world_mut().get_voxel_lazy(plant_pos).material,
-            2,
+            3,
             "stage-0 wheat material should be applied"
         );
         let chunk = session
@@ -6822,7 +6759,7 @@ mod tests {
             .get(&plant_local)
             .expect("plant action should create crop overlay");
         assert_eq!(planted.crop_id, 0);
-        assert_eq!(planted.resting_material, 2);
+        assert_eq!(planted.resting_material, 3);
         assert_eq!(planted.stage, 0);
         assert_eq!(planted.progress, 1);
         assert!(!planted.harvestable);
@@ -6856,30 +6793,16 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let harvest_pos = offset(processor_pos, 1, 0, 0);
         let plant_pos = offset(processor_pos, 2, 0, 0);
-        let _ = session.world_mut().set_voxel_lazy(
-            harvest_pos,
-            cosmos_core::voxel::Voxel {
-                material: 3,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
-        );
-        let _ = session.world_mut().set_voxel_lazy(
-            plant_pos,
-            cosmos_core::voxel::Voxel {
-                material: 2,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
-        );
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(harvest_pos, cosmos_core::voxel::Voxel::solid(4));
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(plant_pos, cosmos_core::voxel::Voxel::solid(3));
         let (coord, harvest_local) = harvest_pos.to_chunk_and_local();
         let (_, plant_local) = plant_pos.to_chunk_and_local();
         session.agriculture.insert(
@@ -6889,7 +6812,7 @@ mod tests {
                     harvest_local,
                     CropState {
                         crop_id: 0,
-                        resting_material: 2,
+                        resting_material: 3,
                         stage: 1,
                         progress: 0,
                         water_deficit: 0.0,
@@ -6937,7 +6860,7 @@ mod tests {
             "    i32.const 2\n",
             "    i32.const 0\n",
             "    i32.const 0\n",
-            "    i32.const 2\n",
+            "    i32.const 3\n",
             "    call $plant\n",
             "    i32.const 2\n",
             "    i32.const 0\n",
@@ -6959,7 +6882,7 @@ mod tests {
             .expect("processor editor should remain open");
         assert!(editor.running);
         assert!(editor.terminal.iter().any(|entry| entry.text == "agri-act"));
-        assert_eq!(session.world_mut().get_voxel_lazy(harvest_pos).material, 2);
+        assert_eq!(session.world_mut().get_voxel_lazy(harvest_pos).material, 3);
         let chunk = session
             .agriculture
             .get(&coord)
@@ -6970,7 +6893,7 @@ mod tests {
             .get(&plant_local)
             .expect("plant action should create crop overlay");
         assert_eq!(planted.crop_id, 0);
-        assert_eq!(planted.resting_material, 2);
+        assert_eq!(planted.resting_material, 3);
         assert_eq!(planted.stage, 0);
         assert_eq!(planted.progress, 1);
         assert_eq!(
@@ -7003,11 +6926,7 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let motor_pos = offset(processor_pos, 1, 0, 0);
         let piston_pos = offset(processor_pos, 2, 0, 0);
@@ -7083,11 +7002,7 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let motor_pos = offset(processor_pos, 1, 0, 0);
         let piston_pos = offset(processor_pos, 2, 0, 0);
@@ -7187,11 +7102,7 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         session.processor_thrusters.insert(
             processor_pos,
@@ -7263,11 +7174,7 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         session.processor_thrusters.insert(
             processor_pos,
@@ -7366,11 +7273,7 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let ore_material = session.iron_ore_material();
         let ore_item = session
@@ -7479,11 +7382,7 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let ore_material = session.iron_ore_material();
         let ore_item = session
@@ -7691,11 +7590,7 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let sensor_range = session
             .creatures
@@ -7773,11 +7668,7 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let distance_sq = {
             let dx = target_pos.x - processor_pos.x;
@@ -7834,11 +7725,7 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         let furnace_material = session
             .materials
@@ -7847,11 +7734,7 @@ mod tests {
         let machine_pos = offset(processor_pos, 1, 0, 0);
         let _ = session.world_mut().set_voxel_lazy(
             machine_pos,
-            cosmos_core::voxel::Voxel {
-                material: furnace_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(furnace_material),
         );
         let mut machine = session.default_machine_state(machine_pos, furnace_material);
         machine.state.set_recipe(None);
@@ -8328,10 +8211,7 @@ mod tests {
         let target_pos = offset(session.player_position(), 0, 1, 0);
         let _ = session.world_mut().set_voxel_lazy(
             target_pos,
-            cosmos_core::voxel::Voxel {
-                material: active_planet.surface_material,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
         );
 
         session.configure_as_remote_client(IdentityCode::from_bytes([3; 8]));
@@ -8376,10 +8256,7 @@ mod tests {
         let place_pos = offset(target_pos, 0, 1, 0);
         let _ = session.world_mut().set_voxel_lazy(
             target_pos,
-            cosmos_core::voxel::Voxel {
-                material: active_planet.surface_material,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(active_planet.surface_material),
         );
         let _ = session
             .world_mut()
@@ -8430,11 +8307,7 @@ mod tests {
         let processor_material = session.processor_material();
         let _ = session.world_mut().set_voxel_lazy(
             processor_pos,
-            cosmos_core::voxel::Voxel {
-                material: processor_material,
-                temperature: 293,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(processor_material),
         );
         session.configure_as_remote_client(IdentityCode::from_bytes([5; 8]));
         assert!(session.open_processor_editor(processor_pos));
@@ -8593,11 +8466,7 @@ mod tests {
         let mut chunk = cosmos_voxel::ChunkData::new(coord);
         chunk.set(
             local,
-            cosmos_core::voxel::Voxel {
-                material: 9,
-                temperature: 333,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
+            cosmos_core::voxel::Voxel::solid(9).with_temperature_kelvin(333.0),
         );
 
         session.apply_server_packet(&ServerPacket::ChunkData(

@@ -2,11 +2,15 @@
 name = "cosmos-voxel"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 
 [dependencies]
+bitcode.workspace = true
 thiserror.workspace = true
 serde.workspace = true
-glam.workspace = true
 rustc-hash.workspace = true
 cosmos-core = { path = "../core" }
+
+[lints]
+workspace = true

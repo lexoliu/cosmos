@@ -23,41 +23,85 @@ macro_rules! shader_source {
     };
 }
 
+/// Embedded WGSL source constants for compute passes and presentation variants.
 pub mod sources {
+    /// Shared WGSL include modules expanded via `//!include`.
     pub mod common {
+        /// Shared `Params`, `InteractionProbe`, and normal encoding helpers.
         pub const TYPES_WGSL: &str = shader_source!("common/types.wgsl");
+        /// Procedural 3D noise and surface detail helpers.
         pub const NOISE_WGSL: &str = shader_source!("common/noise.wgsl");
+        /// Shared S64 scene buffer decode and LOD-aware ray traversal.
         pub const SCENE_WGSL: &str = shader_source!("common/scene.wgsl");
+        /// GPU material optical palette lookups.
         pub const MATERIAL_WGSL: &str = shader_source!("common/material.wgsl");
-        pub const BRDF_WGSL: &str = shader_source!("common/brdf.wgsl");
-        pub const IMPORTANCE_SAMPLE_WGSL: &str = shader_source!("common/importance_sample.wgsl");
+        /// Camera basis, view ray generation, and sun direction helpers.
         pub const CAMERA_WGSL: &str = shader_source!("common/camera.wgsl");
+        /// Analytical Rayleigh/Mie sky and aerial perspective functions.
         pub const SKY_WGSL: &str = shader_source!("common/sky.wgsl");
+        /// `AgX` tone-mapping matrices, curve, and vignette.
         pub const TONEMAP_WGSL: &str = shader_source!("common/tonemap.wgsl");
+        /// Shared Cook-Torrance GGX BRDF, solar irradiance, and MIS helpers.
+        pub const BRDF_WGSL: &str = shader_source!("common/brdf.wgsl");
+        /// Kulla-Conty 32x32 `R16Float` multi-scattering LUT bindings and lookup helpers.
+        pub const KULLA_CONTY_WGSL: &str = shader_source!("common/kulla_conty.wgsl");
+        /// Heitz (2018) GGX VNDF importance sampling and PDF utilities.
+        pub const IMPORTANCE_SAMPLE_WGSL: &str = shader_source!("common/importance_sample.wgsl");
+        /// Spatiotemporal blue-noise (`STBN`) sampling helpers.
         pub const STBN_WGSL: &str = shader_source!("common/stbn.wgsl");
+        /// Shared GPU light table, Cook-Torrance BRDF, and `ReSTIR` DI/GI helpers.
+        pub const RESTIR_WGSL: &str = shader_source!("common/restir.wgsl");
+        /// Shared inward S64 thickness + Beer-Lambert subsurface scattering helpers.
+        pub const SSS_WGSL: &str = shader_source!("common/sss.wgsl");
     }
 
+    /// Seamless 3D triplanar procedural textures, tetrahedral normal perturbation, and POM.
     pub const PROCEDURAL_TEX_WGSL: &str = shader_source!("procedural_tex.wgsl");
+    /// Primary S64 ray-march compute shader.
     pub const RAYMARCH_WGSL: &str = shader_source!("raymarch.wgsl");
+    /// Built-in `REFERENCE_MODE` multi-bounce compute path tracer.
+    pub const REFERENCE_PATHTRACE_WGSL: &str = shader_source!("reference_pathtrace.wgsl");
+    /// Direct + indirect Cook-Torrance GGX shading compute shader.
     pub const SHADE_WGSL: &str = shader_source!("shade.wgsl");
+    /// Soft sun-disc shadow visibility compute shader.
     pub const SHADOW_WGSL: &str = shader_source!("shadow.wgsl");
+    /// `ReSTIR` direct illumination compute shader for sun and emissive voxels.
+    pub const RESTIR_DI_WGSL: &str = shader_source!("restir_di.wgsl");
+    /// Half-resolution `ReSTIR` global illumination compute shader.
     pub const GI_WGSL: &str = shader_source!("gi.wgsl");
+    /// À-trous spatial/temporal denoiser compute shader.
     pub const DENOISE_WGSL: &str = shader_source!("denoise.wgsl");
+    /// Half-resolution GGX VNDF + Kulla-Conty specular reflection compute shader.
     pub const REFLECT_WGSL: &str = shader_source!("reflect.wgsl");
+    /// Full-resolution inward S64 subsurface scattering compute shader.
     pub const SSS_WGSL: &str = shader_source!("sss.wgsl");
+    /// Atmosphere, aerial perspective, and planet impostor compute shader.
     pub const ATMOSPHERE_WGSL: &str = shader_source!("atmosphere.wgsl");
+    /// Half-resolution volumetric sun shaft compute shader.
     pub const VOLUMETRIC_WGSL: &str = shader_source!("volumetric.wgsl");
+    /// Bloom threshold extraction compute shader.
     pub const BLOOM_WGSL: &str = shader_source!("bloom.wgsl");
+    /// Bloom mip-chain downsample compute shader.
     pub const BLOOM_DOWNSAMPLE_WGSL: &str = shader_source!("bloom_downsample.wgsl");
+    /// Bloom mip-chain upsample blend compute shader.
     pub const BLOOM_UPSAMPLE_WGSL: &str = shader_source!("bloom_upsample.wgsl");
+    /// Pupil eye-adaptation exposure reduction compute shader.
     pub const EXPOSURE_WGSL: &str = shader_source!("exposure.wgsl");
+    /// LDR `AgX` composite compute shader for 8-bit sRGB swapchains.
     pub const COMPOSITE_WGSL: &str = shader_source!("composite.wgsl");
+    /// Linear scRGB HDR composite compute shader for `Rgba16Float` swapchains.
     pub const COMPOSITE_RGBA16F_WGSL: &str = shader_source!("composite_rgba16f.wgsl");
+    /// `ComputeTAAU` temporal upscaling compute shader.
     pub const TAAU_WGSL: &str = shader_source!("taau.wgsl");
+    /// Non-game backdrop shader for 8-bit sRGB swapchains.
     pub const PRESENT_BGRA8_WGSL: &str = shader_source!("present_bgra8.wgsl");
+    /// Non-game backdrop shader for `Rgba16Float` swapchains.
     pub const PRESENT_RGBA16F_WGSL: &str = shader_source!("present_rgba16f.wgsl");
+    /// Present upscale and `BGRA8` byte-order packing compute shader.
     pub const PRESENT_UPSCALE_BGRA8_WGSL: &str = shader_source!("present_upscale_bgra8.wgsl");
+    /// Present upscale and `RGBA8` byte-order packing compute shader.
     pub const PRESENT_UPSCALE_RGBA8_WGSL: &str = shader_source!("present_upscale_rgba8.wgsl");
+    /// Present upscale and `Rgba16Float` half-float packing compute shader.
     pub const PRESENT_UPSCALE_RGBA16F_WGSL: &str = shader_source!("present_upscale_rgba16f.wgsl");
 }
 
@@ -68,15 +112,18 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/noise.wgsl", sources::common::NOISE_WGSL),
     ("common/scene.wgsl", sources::common::SCENE_WGSL),
     ("common/material.wgsl", sources::common::MATERIAL_WGSL),
+    ("common/camera.wgsl", sources::common::CAMERA_WGSL),
+    ("common/sky.wgsl", sources::common::SKY_WGSL),
+    ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
     ("common/brdf.wgsl", sources::common::BRDF_WGSL),
+    ("common/kulla_conty.wgsl", sources::common::KULLA_CONTY_WGSL),
     (
         "common/importance_sample.wgsl",
         sources::common::IMPORTANCE_SAMPLE_WGSL,
     ),
-    ("common/camera.wgsl", sources::common::CAMERA_WGSL),
-    ("common/sky.wgsl", sources::common::SKY_WGSL),
-    ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
     ("common/stbn.wgsl", sources::common::STBN_WGSL),
+    ("common/restir.wgsl", sources::common::RESTIR_WGSL),
+    ("common/sss.wgsl", sources::common::SSS_WGSL),
     ("procedural_tex.wgsl", sources::PROCEDURAL_TEX_WGSL),
 ];
 
@@ -95,8 +142,10 @@ fn include_source(name: &str) -> &'static str {
     INCLUDES
         .iter()
         .find(|(include, _)| *include == name)
-        .map(|(_, source)| *source)
-        .unwrap_or_else(|| panic!("shader include {name:?} is not a known common module"))
+        .map_or_else(
+            || panic!("shader include {name:?} is not a known common module"),
+            |(_, source)| *source,
+        )
 }
 
 /// Expand every `//!include` directive in `source`.
@@ -110,29 +159,27 @@ pub fn resolve_includes(source: &str) -> String {
     let mut expanded = Vec::new();
     let mut out = String::with_capacity(source.len());
     for line in source.lines() {
-        match include_target(line) {
-            Some(name) => {
-                if expanded.contains(&name) {
-                    continue;
-                }
-                expanded.push(name);
-                out.push_str(include_source(name));
-                out.push('\n');
+        if let Some(name) = include_target(line) {
+            if expanded.contains(&name) {
+                continue;
             }
-            None => {
-                out.push_str(line);
-                out.push('\n');
-            }
+            expanded.push(name);
+            out.push_str(include_source(name));
+        } else {
+            out.push_str(line);
         }
+        out.push('\n');
     }
     out
 }
 
+/// Raw embedded WGSL source for compute pass `kind` before include expansion.
 #[must_use]
 pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
     match kind {
         ComputeShaderKind::Raymarch => sources::RAYMARCH_WGSL,
         ComputeShaderKind::Shadow => sources::SHADOW_WGSL,
+        ComputeShaderKind::RestirDi => sources::RESTIR_DI_WGSL,
         ComputeShaderKind::Gi => sources::GI_WGSL,
         ComputeShaderKind::Denoise => sources::DENOISE_WGSL,
         ComputeShaderKind::Reflect => sources::REFLECT_WGSL,
@@ -153,6 +200,12 @@ pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
 #[must_use]
 pub fn resolved_source_for(kind: ComputeShaderKind) -> String {
     resolve_includes(source_for(kind))
+}
+
+/// Include-resolved source for the `REFERENCE_MODE` compute path tracer.
+#[must_use]
+pub fn resolved_reference_source() -> String {
+    resolve_includes(sources::REFERENCE_PATHTRACE_WGSL)
 }
 
 #[cfg(test)]
@@ -216,10 +269,12 @@ mod tests {
             ("raymarch", sources::RAYMARCH_WGSL),
             ("shade", sources::SHADE_WGSL),
             ("shadow", sources::SHADOW_WGSL),
+            ("restir_di", sources::RESTIR_DI_WGSL),
             ("gi", sources::GI_WGSL),
             ("reflect", sources::REFLECT_WGSL),
             ("sss", sources::SSS_WGSL),
             ("volumetric", sources::VOLUMETRIC_WGSL),
+            ("reference_pathtrace", sources::REFERENCE_PATHTRACE_WGSL),
         ];
         for (label, source) in traversal_passes {
             assert!(
@@ -246,5 +301,14 @@ mod tests {
                 "{kind:?} still has an unexpanded include"
             );
         }
+        let reference = super::resolved_reference_source();
+        assert!(
+            !reference.contains("//!include"),
+            "reference_pathtrace still has an unexpanded include"
+        );
+        assert!(
+            reference.contains("override REFERENCE_MODE: bool = true;"),
+            "reference_pathtrace must expose the REFERENCE_MODE override"
+        );
     }
 }

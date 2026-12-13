@@ -82,6 +82,10 @@ impl MaterialGpu {
 ///
 /// Ids are dense from 0 upward in the registry, but any gap is filled with the
 /// empty entry so the buffer stays directly indexable by id.
+///
+/// # Panics
+///
+/// Panics if `registry.len()` exceeds `MaterialId::MAX as usize + 1`.
 #[must_use]
 pub fn build_material_palette(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
     let count = registry.len();

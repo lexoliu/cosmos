@@ -5,12 +5,16 @@ use cosmos_core::material::MaterialRegistry;
 use cosmos_core::voxel::Voxel;
 use cosmos_voxel::VoxelWorld;
 
+/// Summary counters returned by [`step_granular`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct GranularStepStats {
+    /// Number of vertical falling swaps applied.
     pub downward_swaps: usize,
+    /// Number of diagonal slope-slide swaps applied.
     pub diagonal_swaps: usize,
 }
 
+/// Steps falling and sliding granular solids across `active` chunks.
 pub fn step_granular(
     world: &mut VoxelWorld,
     active: &[ChunkCoord],

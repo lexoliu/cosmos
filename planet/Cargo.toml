@@ -15,3 +15,7 @@ rayon.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
 cosmos-simulate = { path = "../simulate" }
+
+[dev-dependencies]
+blake3.workspace = true
+proptest.workspace = true

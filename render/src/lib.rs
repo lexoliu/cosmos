@@ -8,6 +8,7 @@
 pub mod arena;
 pub mod chunk_gpu;
 pub mod context;
+pub mod drs;
 pub mod error;
 pub mod frame;
 pub mod gpu;
@@ -21,6 +22,8 @@ pub mod quality;
 pub mod s64;
 pub mod scene;
 pub mod shader;
+pub mod stbn;
+pub mod upscale;
 
 pub use arena::{
     ArenaError, ArenaFlushStats, DEFAULT_INITIAL_HASH_CAPACITY, DEFAULT_INITIAL_PAYLOAD_WORDS,
@@ -29,6 +32,10 @@ pub use arena::{
 };
 pub use chunk_gpu::{ChunkGpu, ChunkGpuManager, ChunkUpload};
 pub use context::{RenderContext, SurfaceConfig};
+pub use drs::{
+    BodyMotionRegion, DrsFrameControl, FrameTimestampSpan, GpuFrameTimer, TimingSource,
+    halton_base, halton_jitter, jitter_phase_count, sharpen_for_scale,
+};
 pub use error::RenderError;
 pub use gpu::{GpuContext, optional_device_features, request_device_with_optional_features};
 pub use impostor::{PlanetImpostorDesc, PlanetImpostorGpu};
@@ -52,3 +59,8 @@ pub use s64::{
 pub use scene::{
     NO_CHUNK, SCENE_HASH_SLOT_WORDS, SCENE_HEADER_WORDS, SceneSample, SceneView, pack_scene_words,
 };
+pub use stbn::{
+    STBN_BYTE_LEN, STBN_CHANNELS, STBN_DEPTH, STBN_HEIGHT, STBN_TEXEL_COUNT, STBN_WIDTH,
+    StbnTexture, StbnVolume,
+};
+pub use upscale::{ComputeTAAU, TemporalUpscaleInputs, TemporalUpscaler};

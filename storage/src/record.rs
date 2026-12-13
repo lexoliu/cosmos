@@ -1,150 +1,311 @@
 use bitcode::{Decode, Encode};
 use cosmos_core::achievement::AchievementId;
 use cosmos_core::actor::{ActorPose, ActorProfile};
-use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_core::coord::{ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::creature::BodyVariation;
+use cosmos_core::crop::CropId;
 use cosmos_core::item::{Inventory, ItemStack};
 use cosmos_core::script::{ComputeChip, ScriptProgram};
-use cosmos_core::voxel::MaterialId;
+use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_voxel::VoxelWorld;
+use cosmos_voxel::block_entity::BlockEntity;
+use rustc_hash::FxHashMap;
 
+/// Byte length of an encoded [`ChunkCoord`] key in `CHUNK_TABLE` (`3 × i32 LE`).
 pub const CHUNK_KEY_LEN: usize = 12;
-pub const WORLD_POS_KEY_LEN: usize = 15;
 
+/// Byte length of an encoded [`WorldPos`] key in block tables (`3 × i64 LE`).
+pub const WORLD_POS_KEY_LEN: usize = 24;
+
+/// Byte length of an Ed25519 public key in `PLAYER_TABLE`.
+pub const PLAYER_PUBKEY_LEN: usize = 32;
+
+/// Canonical 32-byte Ed25519 public key identifying a player across storage and networking.
+pub type PlayerPubkey = [u8; PLAYER_PUBKEY_LEN];
+
+/// Encodes a [`ChunkCoord`] as 12 little-endian bytes (`x`, `y`, `z`).
 #[must_use]
 pub fn chunk_coord_key(coord: ChunkCoord) -> [u8; CHUNK_KEY_LEN] {
     let mut key = [0u8; CHUNK_KEY_LEN];
-    key[0..4].copy_from_slice(&coord.x.to_be_bytes());
-    key[4..8].copy_from_slice(&coord.y.to_be_bytes());
-    key[8..12].copy_from_slice(&coord.z.to_be_bytes());
+    key[0..4].copy_from_slice(&coord.x.to_le_bytes());
+    key[4..8].copy_from_slice(&coord.y.to_le_bytes());
+    key[8..12].copy_from_slice(&coord.z.to_le_bytes());
     key
 }
 
+/// Decodes a 12-byte little-endian `CHUNK_TABLE` key into a [`ChunkCoord`].
+#[must_use]
+pub const fn chunk_coord_from_key(key: [u8; CHUNK_KEY_LEN]) -> ChunkCoord {
+    ChunkCoord {
+        x: i32::from_le_bytes([key[0], key[1], key[2], key[3]]),
+        y: i32::from_le_bytes([key[4], key[5], key[6], key[7]]),
+        z: i32::from_le_bytes([key[8], key[9], key[10], key[11]]),
+    }
+}
+
+/// Encodes a full [`WorldPos`] as 24 little-endian bytes (`x`, `y`, `z`).
 #[must_use]
 pub fn world_pos_key(pos: WorldPos) -> [u8; WORLD_POS_KEY_LEN] {
-    let (chunk, local) = pos.to_chunk_and_local();
     let mut key = [0u8; WORLD_POS_KEY_LEN];
-    key[0..CHUNK_KEY_LEN].copy_from_slice(&chunk_coord_key(chunk));
-    key[12] = local.x;
-    key[13] = local.y;
-    key[14] = local.z;
+    key[0..8].copy_from_slice(&pos.x.to_le_bytes());
+    key[8..16].copy_from_slice(&pos.y.to_le_bytes());
+    key[16..24].copy_from_slice(&pos.z.to_le_bytes());
     key
 }
 
+/// Decodes a 24-byte little-endian block table key into a [`WorldPos`].
 #[must_use]
-pub fn world_pos_from_key(key: [u8; WORLD_POS_KEY_LEN]) -> WorldPos {
-    let chunk = ChunkCoord {
-        x: i32::from_be_bytes([key[0], key[1], key[2], key[3]]),
-        y: i32::from_be_bytes([key[4], key[5], key[6], key[7]]),
-        z: i32::from_be_bytes([key[8], key[9], key[10], key[11]]),
-    };
-    let local = cosmos_core::coord::LocalPos::new(key[12], key[13], key[14]);
-    chunk.to_world_pos(local)
+pub const fn world_pos_from_key(key: [u8; WORLD_POS_KEY_LEN]) -> WorldPos {
+    WorldPos {
+        x: i64::from_le_bytes([
+            key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+        ]),
+        y: i64::from_le_bytes([
+            key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
+        ]),
+        z: i64::from_le_bytes([
+            key[16], key[17], key[18], key[19], key[20], key[21], key[22], key[23],
+        ]),
+    }
 }
 
+/// Compressed chunk bundle stored in `CHUNK_TABLE`.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ChunkRecord {
+    /// Coordinate of the stored chunk.
     pub coord: ChunkCoord,
+    /// RLE + `zstd`-compressed chunk payload (`ChunkData`, `ChunkExtData`, `latent_heat_j`,
+    /// `ChunkBlockEntities`, and `ChunkAgriData`).
     pub compressed_chunk: Vec<u8>,
 }
 
+/// Persisted crop growth state inside a chunk's agriculture overlay.
+#[derive(Debug, Clone, PartialEq, Encode, Decode)]
+pub struct CropStateRecord {
+    /// Crop definition ID in `CropRegistry`.
+    pub crop_id: CropId,
+    /// Soil or resting material ID beneath the crop.
+    pub resting_material: MaterialId,
+    /// Current growth stage index.
+    pub stage: u8,
+    /// Ticks accumulated toward the next stage.
+    pub progress: u32,
+    /// Accumulated water stress.
+    pub water_deficit: f32,
+    /// Accumulated nutrient stress.
+    pub nutrient_deficit: f32,
+    /// Whether the crop can currently be harvested.
+    pub harvestable: bool,
+}
+
+/// Persisted soil moisture and nutrient state inside a chunk's agriculture overlay.
+#[derive(Debug, Clone, PartialEq, Encode, Decode)]
+pub struct SoilStateRecord {
+    /// Normalized moisture fraction `[0, 1]`.
+    pub moisture: f32,
+    /// Normalized nutrient fraction `[0, 1]`.
+    pub nutrient: f32,
+}
+
+/// Sparse per-chunk agriculture overlay persisted alongside chunk voxel data.
+#[derive(Debug, Default, Clone, PartialEq, Encode, Decode)]
+pub struct ChunkAgriRecord {
+    /// Active crops indexed by local voxel position.
+    pub crops: FxHashMap<LocalPos, CropStateRecord>,
+    /// Managed soil plots indexed by local voxel position.
+    pub soils: FxHashMap<LocalPos, SoilStateRecord>,
+}
+
+/// Persistent script flash/disk page record.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ScriptDiskPageRecord {
+    /// Virtual page address.
     pub addr: u64,
+    /// Raw page bytes.
     pub data: Vec<u8>,
 }
 
+/// Persisted programmable processor record stored in `SCRIPT_TABLE`.
+///
+/// Native Wasmtime AOT caches are intentionally excluded so untrusted machine code
+/// is never stored in or loaded from `world.redb`.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ScriptRecord {
+    /// Unique script/processor identifier.
     pub id: u64,
+    /// World voxel coordinate of the processor block.
     pub pos: WorldPos,
+    /// Installed compute chip tier.
     pub chip: ComputeChip,
+    /// Editable UTF-8 source buffer shown in the UI.
     pub editor_buffer: Vec<u8>,
+    /// Executable program (`Python` source or validated `Wasm` component bytes).
     pub program: ScriptProgram,
-    pub compiled_cache: Option<Vec<u8>>,
+    /// Persistent script disk pages.
     pub disk_pages: Vec<ScriptDiskPageRecord>,
+    /// Whether the processor is enabled.
     pub running: bool,
 }
 
+/// Persisted standalone machine record stored in `MACHINE_TABLE`.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct MachineRecord {
+    /// World voxel coordinate of the machine.
     pub pos: WorldPos,
+    /// Machine block material ID.
     pub material: MaterialId,
+    /// Active recipe ID, if any.
     pub recipe: Option<u16>,
+    /// Current recipe progress in ticks.
     pub progress: u32,
+    /// Input item buffer.
     pub input_buffer: Vec<ItemStack>,
+    /// Output item buffer.
     pub output_buffer: Vec<ItemStack>,
+    /// Whether the machine is powered.
     pub powered: bool,
+    /// Fixed-point machine temperature.
     pub temperature: u16,
 }
 
+/// Persisted chat message stored in `CHAT_TABLE` under a monotonic `u64` sequence key.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ChatRecord {
-    pub timestamp_millis: u64,
-    pub sender: String,
+    /// Unix timestamp in milliseconds when the message was accepted by the server.
+    pub unix_ms: u64,
+    /// Full 32-byte Ed25519 public key of the sender.
+    pub sender_pubkey: PlayerPubkey,
+    /// Display name at send time.
+    pub sender_name: String,
+    /// UTF-8 message body.
     pub content: String,
 }
 
+/// Persisted player achievement unlocks and progress counters.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct PlayerAchievementRecord {
+    /// Unlocked achievement IDs.
     pub unlocked: Vec<AchievementId>,
+    /// Progress counters per achievement ID.
     pub progress: Vec<(AchievementId, u64)>,
 }
 
+/// Persisted creature needs in milli-units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 pub struct CreatureNeedsRecord {
+    /// Hunger milli-level.
     pub hunger_milli: u16,
+    /// Thirst milli-level.
     pub thirst_milli: u16,
+    /// Fear milli-level.
     pub fear_milli: u16,
+    /// Fatigue milli-level.
     pub fatigue_milli: u16,
 }
 
+/// Persisted multi-voxel creature state stored in `CREATURE_TABLE`.
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 pub struct CreatureRecord {
+    /// Unique creature ID.
     pub id: u64,
+    /// Species identifier key.
     pub species_name: String,
+    /// Current pose.
     pub pose: ActorPose,
+    /// Movement and sensor profile.
     pub profile: ActorProfile,
+    /// Primary creature material ID.
     pub material: MaterialId,
+    /// Home anchor coordinate.
     pub home: WorldPos,
+    /// Current health.
     pub health: f32,
+    /// Survival needs.
     pub needs: CreatureNeedsRecord,
+    /// Current patrol waypoint index.
     pub patrol_index: usize,
+    /// Procedural body variation parameters.
     pub variation: BodyVariation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
-pub struct PlayerStatsRecord {
-    pub health: u16,
-    pub hunger: u16,
-    pub oxygen: u16,
-    pub body_temperature: u16,
-    pub radiation: u16,
+/// Persisted 5-slot armour and utility equipment worn by a player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
+pub struct PlayerEquipmentRecord {
+    /// Head/helmet slot.
+    pub helmet: Option<ItemStack>,
+    /// Chest/suit slot.
+    pub suit: Option<ItemStack>,
+    /// Legs slot.
+    pub legs: Option<ItemStack>,
+    /// Boots/feet slot.
+    pub boots: Option<ItemStack>,
+    /// Backpack utility slot.
+    pub backpack: Option<ItemStack>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+/// Persisted SI `f32` survival stats for a player.
+#[derive(Debug, Clone, Copy, PartialEq, Encode, Decode)]
+pub struct PlayerStatsRecord {
+    /// Health points (`0.0..=100.0`).
+    pub health: f32,
+    /// Satiation (`0.0..=100.0`).
+    pub hunger: f32,
+    /// Oxygen reserve (`0.0..=100.0`).
+    pub oxygen: f32,
+    /// Core body temperature in kelvin (nominal `310.15 K`).
+    pub body_temperature_k: f32,
+    /// Accumulated equivalent radiation dose in sieverts (Sv).
+    pub radiation_sv: f32,
+}
+
+impl Default for PlayerStatsRecord {
+    fn default() -> Self {
+        Self {
+            health: 100.0,
+            hunger: 100.0,
+            oxygen: 100.0,
+            body_temperature_k: 310.15,
+            radiation_sv: 0.0,
+        }
+    }
+}
+
+/// Persisted health and material of a single player body part.
+#[derive(Debug, Clone, Copy, PartialEq, Encode, Decode)]
 pub struct PlayerBodyPartRecord {
-    pub health: u16,
+    /// Part health (`0.0` = destroyed).
+    pub health: f32,
+    /// Part material (flesh, bone, cybernetic).
     pub material: MaterialId,
 }
 
 impl PlayerBodyPartRecord {
+    /// Constructs a body part record from health and material ID.
     #[must_use]
-    pub const fn new(health: u16, material: MaterialId) -> Self {
+    pub const fn new(health: f32, material: MaterialId) -> Self {
         Self { health, material }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+/// Persisted 6-part body state for a player.
+#[derive(Debug, Clone, Copy, PartialEq, Encode, Decode)]
 pub struct PlayerBodyRecord {
+    /// Head state.
     pub head: PlayerBodyPartRecord,
+    /// Torso state.
     pub torso: PlayerBodyPartRecord,
+    /// Left arm state.
     pub left_arm: PlayerBodyPartRecord,
+    /// Right arm state.
     pub right_arm: PlayerBodyPartRecord,
+    /// Left leg state.
     pub left_leg: PlayerBodyPartRecord,
+    /// Right leg state.
     pub right_leg: PlayerBodyPartRecord,
 }
 
 impl PlayerBodyRecord {
+    /// Creates a body record with identical initial state on all six parts.
     #[must_use]
     pub const fn uniform(part: PlayerBodyPartRecord) -> Self {
         Self {
@@ -158,19 +319,209 @@ impl PlayerBodyRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+/// Persisted player state stored in `PLAYER_TABLE` under `[u8; 32]` Ed25519 public key.
+#[derive(Debug, Clone, PartialEq, Encode, Decode)]
 pub struct PlayerRecord {
+    /// World voxel position.
     pub position: WorldPos,
+    /// Orientation quaternion `[x, y, z, w]`.
+    pub rotation: [f32; 4],
+    /// Player inventory including hotbar and cursor stack.
     pub inventory: Inventory,
+    /// Currently selected hotbar slot index.
     pub selected_slot: usize,
+    /// 5-slot armour/utility equipment.
+    pub equipment: PlayerEquipmentRecord,
+    /// SI survival stats.
     pub stats: PlayerStatsRecord,
+    /// Per-limb body state.
     pub body: PlayerBodyRecord,
+    /// Saved blueprint identifiers or names.
+    pub blueprints: Vec<String>,
+    /// Unlocked technology node identifiers.
+    pub tech_unlocked: Vec<String>,
+    /// Achievement unlocks and counters.
     pub achievements: PlayerAchievementRecord,
 }
 
+/// World-coordinate key wrapper for scripts.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ScriptKey {
+    /// World voxel coordinate.
     pub pos: WorldPos,
+}
+
+/// Write-ahead log entry stored in `EVENT_TABLE` under a monotonic `u64` sequence key.
+#[derive(Debug, Clone, PartialEq, Encode, Decode)]
+pub struct WorldEvent {
+    /// Authoritative simulation tick at which the event occurred.
+    pub tick: u64,
+    /// Event payload.
+    pub kind: WorldEventKind,
+}
+
+/// Deterministic world mutation recorded in the `EVENT_TABLE` write-ahead log.
+#[derive(Debug, Clone, PartialEq, Encode, Decode)]
+pub enum WorldEventKind {
+    /// Set a voxel's material, fluid, temperature (K), and pressure (Pa).
+    SetVoxel {
+        /// Absolute world coordinate.
+        pos: WorldPos,
+        /// Solid material ID (`0` = no solid block).
+        material: MaterialId,
+        /// Fluid/gas material ID (`0` = none).
+        fluid_type: MaterialId,
+        /// Normalized fluid/gas level (`0..=255`).
+        fluid_level: u8,
+        /// Temperature in kelvin.
+        temperature_k: f32,
+        /// Pressure in pascals.
+        pressure_pa: f32,
+    },
+    /// Clear a voxel to vacuum.
+    ClearVoxel {
+        /// Absolute world coordinate.
+        pos: WorldPos,
+    },
+    /// Update sparse sub-step latent heat accumulator at a world position.
+    SetLatentHeat {
+        /// Absolute world coordinate.
+        pos: WorldPos,
+        /// Enthalpy remainder in joules (`0.0` removes the entry).
+        joules: f32,
+    },
+    /// Insert or update a block entity at a world position.
+    SetBlockEntity {
+        /// Absolute world coordinate.
+        pos: WorldPos,
+        /// Block entity payload.
+        entity: BlockEntity,
+    },
+    /// Remove a block entity at a world position.
+    RemoveBlockEntity {
+        /// Absolute world coordinate.
+        pos: WorldPos,
+    },
+    /// Insert, update, or clear crop/soil state at a world position.
+    SetAgriState {
+        /// Absolute world coordinate.
+        pos: WorldPos,
+        /// Updated crop state, if any.
+        crop: Option<CropStateRecord>,
+        /// Updated soil state, if any.
+        soil: Option<SoilStateRecord>,
+    },
+    /// Advance authoritative `world_tick`.
+    TickAdvance {
+        /// New authoritative tick value.
+        world_tick: u64,
+    },
+    /// Executed player trade entry persisted for auditability.
+    TradeExecuted {
+        /// Seller Ed25519 public key.
+        seller_pubkey: PlayerPubkey,
+        /// Buyer Ed25519 public key.
+        buyer_pubkey: PlayerPubkey,
+        /// Traded item ID.
+        item_id: u16,
+        /// Quantity traded.
+        count: u16,
+        /// Total trade price.
+        price: u64,
+    },
+}
+
+/// Converts SI voxel parameters into a [`Voxel`].
+#[must_use]
+pub fn voxel_from_si(
+    material: MaterialId,
+    fluid_type: MaterialId,
+    fluid_level: u8,
+    temperature_k: f32,
+    pressure_pa: f32,
+) -> Voxel {
+    Voxel::new(
+        material,
+        fluid_type,
+        fluid_level,
+        temperature_k,
+        pressure_pa,
+    )
+}
+
+/// Computes a deterministic `blake3` digest over a world's chunks (including `latent_heat_j`
+/// and `ChunkBlockEntities`), agriculture overlays, and authoritative tick.
+#[must_use]
+#[allow(clippy::implicit_hasher)]
+pub fn world_blake3_hash(
+    world_tick: u64,
+    world: &VoxelWorld,
+    agri: &FxHashMap<ChunkCoord, ChunkAgriRecord>,
+) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&world_tick.to_le_bytes());
+
+    let mut chunks: Vec<_> = world.iter_chunks().collect();
+    chunks.sort_by_key(|(coord, _)| (coord.x, coord.y, coord.z));
+
+    hasher.update(&(chunks.len() as u64).to_le_bytes());
+    for (coord, chunk) in chunks {
+        hasher.update(&coord.x.to_le_bytes());
+        hasher.update(&coord.y.to_le_bytes());
+        hasher.update(&coord.z.to_le_bytes());
+        for &m in chunk.material.as_slice() {
+            hasher.update(&m.to_le_bytes());
+        }
+        match chunk.ext.as_deref() {
+            Some(ext) => {
+                hasher.update(&[1u8]);
+                for &ft in &ext.fluid_type {
+                    hasher.update(&ft.to_le_bytes());
+                }
+                hasher.update(&ext.fluid_level);
+                for &t in &ext.temperature {
+                    hasher.update(&t.to_le_bytes());
+                }
+                for &p in &ext.pressure {
+                    hasher.update(&p.to_le_bytes());
+                }
+            }
+            None => {
+                hasher.update(&[0u8]);
+            }
+        }
+
+        let latent = chunk.latent_heat_entries();
+        hasher.update(&(latent.len() as u64).to_le_bytes());
+        for (pos, joules) in latent {
+            hasher.update(&[pos.x, pos.y, pos.z]);
+            hasher.update(&joules.to_bits().to_le_bytes());
+        }
+
+        let entities = chunk.block_entity_entries();
+        let encoded_entities = bitcode::encode(&entities);
+        hasher.update(&(encoded_entities.len() as u64).to_le_bytes());
+        hasher.update(&encoded_entities);
+    }
+
+    let mut agri_coords: Vec<_> = agri
+        .iter()
+        .filter(|(_, a)| !a.crops.is_empty() || !a.soils.is_empty())
+        .collect();
+    agri_coords.sort_by_key(|(c, _)| (c.x, c.y, c.z));
+    hasher.update(&(agri_coords.len() as u64).to_le_bytes());
+    for (coord, a) in agri_coords {
+        hasher.update(&chunk_coord_key(*coord));
+        let mut crops: Vec<_> = a.crops.iter().map(|(&p, c)| (p, c.clone())).collect();
+        crops.sort_by_key(|(p, _)| p.to_index());
+        let mut soils: Vec<_> = a.soils.iter().map(|(&p, s)| (p, s.clone())).collect();
+        soils.sort_by_key(|(p, _)| p.to_index());
+        let encoded = bitcode::encode(&(crops, soils));
+        hasher.update(&(encoded.len() as u64).to_le_bytes());
+        hasher.update(&encoded);
+    }
+
+    hasher.finalize()
 }
 
 #[cfg(test)]
@@ -182,9 +533,10 @@ mod tests {
 
     use super::{
         CHUNK_KEY_LEN, ChatRecord, ChunkRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord,
-        PlayerAchievementRecord, PlayerBodyPartRecord, PlayerBodyRecord, PlayerRecord,
-        PlayerStatsRecord, ScriptKey, ScriptRecord, WORLD_POS_KEY_LEN, chunk_coord_key,
-        world_pos_from_key, world_pos_key,
+        PLAYER_PUBKEY_LEN, PlayerAchievementRecord, PlayerBodyPartRecord, PlayerBodyRecord,
+        PlayerEquipmentRecord, PlayerRecord, PlayerStatsRecord, ScriptKey, ScriptRecord,
+        WORLD_POS_KEY_LEN, chunk_coord_from_key, chunk_coord_key, world_pos_from_key,
+        world_pos_key,
     };
 
     fn make_python_script_record(source: &str) -> ScriptRecord {
@@ -196,13 +548,13 @@ mod tests {
             program: ScriptProgram::Python(PythonSource {
                 source_text: source.into(),
             }),
-            compiled_cache: None,
             disk_pages: Vec::new(),
             running: false,
         }
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn records_round_trip_with_bitcode() {
         let chunk = ChunkRecord {
             coord: ChunkCoord { x: 1, y: 2, z: 3 },
@@ -216,13 +568,13 @@ mod tests {
             program: ScriptProgram::Wasm(WasmComponent {
                 component_bytes: vec![0, 97, 115, 109],
             }),
-            compiled_cache: Some(vec![1, 2, 3]),
             disk_pages: Vec::new(),
             running: true,
         };
         let chat = ChatRecord {
-            timestamp_millis: 42,
-            sender: "lexoliu".to_owned(),
+            unix_ms: 42,
+            sender_pubkey: [7u8; PLAYER_PUBKEY_LEN],
+            sender_name: "lexoliu".to_owned(),
             content: "hello".to_owned(),
         };
         let machine = MachineRecord {
@@ -283,41 +635,14 @@ mod tests {
                 y: 11,
                 z: 12,
             },
+            rotation: [0.0, 0.0, 0.0, 1.0],
             inventory: Inventory::new(27),
             selected_slot: 3,
-            stats: PlayerStatsRecord {
-                health: 100,
-                hunger: 80,
-                oxygen: 90,
-                body_temperature: 76,
-                radiation: 4,
-            },
-            body: PlayerBodyRecord {
-                head: PlayerBodyPartRecord {
-                    health: 95,
-                    material: 1,
-                },
-                torso: PlayerBodyPartRecord {
-                    health: 88,
-                    material: 2,
-                },
-                left_arm: PlayerBodyPartRecord {
-                    health: 70,
-                    material: 3,
-                },
-                right_arm: PlayerBodyPartRecord {
-                    health: 67,
-                    material: 4,
-                },
-                left_leg: PlayerBodyPartRecord {
-                    health: 92,
-                    material: 5,
-                },
-                right_leg: PlayerBodyPartRecord {
-                    health: 84,
-                    material: 6,
-                },
-            },
+            equipment: PlayerEquipmentRecord::default(),
+            stats: PlayerStatsRecord::default(),
+            body: PlayerBodyRecord::uniform(PlayerBodyPartRecord::new(100.0, 1)),
+            blueprints: vec!["starter_hut".to_owned()],
+            tech_unlocked: vec!["smelting".to_owned()],
             achievements: PlayerAchievementRecord {
                 unlocked: vec![cosmos_core::achievement::AchievementId::new("lumberjack")],
                 progress: vec![(
@@ -330,56 +655,56 @@ mod tests {
             pos: WorldPos { x: 4, y: 5, z: 6 },
         };
 
-        let chunk_bytes = bitcode::encode(&chunk);
-        let script_bytes = bitcode::encode(&script);
-        let chat_bytes = bitcode::encode(&chat);
-        let machine_bytes = bitcode::encode(&machine);
-        let creature_bytes = bitcode::encode(&creature);
-        let player_bytes = bitcode::encode(&player);
-        let key_bytes = bitcode::encode(&key);
-
         assert_eq!(
-            bitcode::decode::<ChunkRecord>(&chunk_bytes).expect("decode chunk"),
+            bitcode::decode::<ChunkRecord>(&bitcode::encode(&chunk)).expect("decode chunk"),
             chunk
         );
         assert_eq!(
-            bitcode::decode::<ScriptRecord>(&script_bytes).expect("decode script"),
+            bitcode::decode::<ScriptRecord>(&bitcode::encode(&script)).expect("decode script"),
             script
         );
         assert_eq!(
-            bitcode::decode::<ChatRecord>(&chat_bytes).expect("decode chat"),
+            bitcode::decode::<ChatRecord>(&bitcode::encode(&chat)).expect("decode chat"),
             chat
         );
         assert_eq!(
-            bitcode::decode::<MachineRecord>(&machine_bytes).expect("decode machine"),
+            bitcode::decode::<MachineRecord>(&bitcode::encode(&machine)).expect("decode machine"),
             machine
         );
         assert_eq!(
-            bitcode::decode::<CreatureRecord>(&creature_bytes).expect("decode creature"),
+            bitcode::decode::<CreatureRecord>(&bitcode::encode(&creature))
+                .expect("decode creature"),
             creature
         );
         assert_eq!(
-            bitcode::decode::<PlayerRecord>(&player_bytes).expect("decode player"),
+            bitcode::decode::<PlayerRecord>(&bitcode::encode(&player)).expect("decode player"),
             player
         );
         assert_eq!(
-            bitcode::decode::<ScriptKey>(&key_bytes).expect("decode key"),
+            bitcode::decode::<ScriptKey>(&bitcode::encode(&key)).expect("decode key"),
             key
         );
     }
 
     #[test]
-    fn coordinate_keys_have_stable_width() {
-        assert_eq!(
-            chunk_coord_key(ChunkCoord { x: 1, y: 2, z: 3 }).len(),
-            CHUNK_KEY_LEN
-        );
-        assert_eq!(
-            world_pos_key(WorldPos { x: 4, y: 5, z: 6 }).len(),
-            WORLD_POS_KEY_LEN
-        );
-        let pos = WorldPos { x: 4, y: 5, z: 6 };
-        assert_eq!(world_pos_from_key(world_pos_key(pos)), pos);
+    fn coordinate_keys_have_stable_width_and_full_i64_range() {
+        let coord = ChunkCoord {
+            x: -1024,
+            y: 2048,
+            z: i32::MIN,
+        };
+        let ckey = chunk_coord_key(coord);
+        assert_eq!(ckey.len(), CHUNK_KEY_LEN);
+        assert_eq!(chunk_coord_from_key(ckey), coord);
+
+        let pos = WorldPos {
+            x: i64::MIN + 7,
+            y: 0,
+            z: i64::MAX - 9,
+        };
+        let wkey = world_pos_key(pos);
+        assert_eq!(wkey.len(), WORLD_POS_KEY_LEN);
+        assert_eq!(world_pos_from_key(wkey), pos);
     }
 
     #[test]

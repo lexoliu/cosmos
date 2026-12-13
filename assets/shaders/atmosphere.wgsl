@@ -152,8 +152,11 @@ fn evaluate_atmosphere_sky(view: vec3<f32>, background: vec3<f32>) -> vec3<f32> 
     let planet_center = atmo.planet_center_radius.xyz;
     let bottom_r = max(atmo.planet_center_radius.w, 1.0);
     let top_r = max(atmo.atmo_radii_scales.x, bottom_r + 1.0);
-    let origin_p = -planet_center;
-    let cam_r = length(origin_p);
+    var origin_p = -planet_center;
+    let raw_r = length(origin_p);
+    let cam_up = select(vec3<f32>(0.0, 1.0, 0.0), origin_p / raw_r, raw_r > 1e-4);
+    let cam_r = max(raw_r, bottom_r + 1.0);
+    origin_p = cam_up * cam_r;
 
     let atmo_hit = atmo_intersect_sphere(origin_p, view, vec3<f32>(0.0), top_r);
     if (atmo_hit.y <= 0.0) {

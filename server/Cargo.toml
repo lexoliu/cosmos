@@ -2,6 +2,7 @@
 name = "cosmos-server"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 
 [dependencies]
@@ -10,7 +11,7 @@ cosmos-voxel = { path = "../voxel" }
 cosmos-simulate = { path = "../simulate" }
 cosmos-physics = { path = "../physics" }
 cosmos-net = { path = "../net" }
-cosmos-audio = { path = "../audio" }
+cosmos-engine = { path = "../engine" }
 cosmos-script = { path = "../script" }
 cosmos-storage = { path = "../storage" }
 cosmos-planet = { path = "../planet" }

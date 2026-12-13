@@ -1,12 +1,18 @@
+//! Quality tiers, internal render scale, and dynamic resolution scaling (DRS).
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
 
 use crate::drs::{DrsFrameControl, TimingSource, halton_jitter, sharpen_for_scale};
 
+/// Validated internal render resolution multiplier in `[0.5, 2.0]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderScale(f32);
 
 impl RenderScale {
+    /// Minimum supported DRS internal resolution factor (50%).
     pub const MIN: f32 = 0.5;
+    /// Maximum supported supersampling factor (200%).
+    ///
     /// Above 1.0 the graph renders more pixels than the window has and the
     /// present pass resolves them down — plain supersampling. It is the only
     /// anti-aliasing the renderer has: everything is one sample per pixel with
@@ -14,6 +20,11 @@ impl RenderScale {
     /// reproject from there is no temporal resolve to lean on instead.
     pub const MAX: f32 = 2.0;
 
+    /// Construct a validated [`RenderScale`] within `MIN..=MAX`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `value` is outside `MIN..=MAX` or NaN.
     #[must_use]
     pub fn new(value: f32) -> Self {
         assert!(
@@ -31,13 +42,15 @@ impl RenderScale {
         Self(1.0)
     }
 
+    /// Clamp `value` into the valid `MIN..=MAX` range.
     #[must_use]
-    pub fn clamp(value: f32) -> Self {
+    pub const fn clamp(value: f32) -> Self {
         Self(value.clamp(Self::MIN, Self::MAX))
     }
 
+    /// Return the underlying scale factor.
     #[must_use]
-    pub fn get(self) -> f32 {
+    pub const fn get(self) -> f32 {
         self.0
     }
 }
@@ -90,25 +103,30 @@ pub struct QualityTier {
     /// Ray-march steps through the spherical volumetric cloud shell (`32` on
     /// Standard, `64` on High per spec 05).
     pub cloud_steps: u32,
+    /// Specular reflection bounce chain depth (spec 05: 1 on Standard, 2 on High).
+    pub reflection_bounces: u32,
 }
 
 impl QualityTier {
-    /// Spec 05: 4-tap shadows, 3-pass spatial denoise, 4-mip bloom, 32 cloud steps.
+    /// Spec 05: 4-tap shadows, 3-pass spatial denoise, 4-mip bloom, 32 cloud steps,
+    /// single-bounce reflections.
     pub const STANDARD: Self = Self {
         shadow_taps: 4,
         denoise_passes: 3,
         bloom_mips: 4,
         cloud_steps: 32,
+        reflection_bounces: 1,
     };
 
-    /// Spec 05: 16-tap shadows, 5-pass spatial denoise, 6-mip bloom, 64 cloud steps.
-    /// The default -- the spec names High as the default and leaves DRS to give
-    /// resolution back if the frame budget slips.
+    /// Spec 05: 16-tap shadows, 5-pass spatial denoise, 6-mip bloom, 64 cloud steps,
+    /// 2-bounce specular reflections. The default -- the spec names High as the default
+    /// and leaves DRS to give resolution back if the frame budget slips.
     pub const HIGH: Self = Self {
         shadow_taps: 16,
         denoise_passes: 5,
         bloom_mips: 6,
         cloud_steps: 64,
+        reflection_bounces: 2,
     };
 }
 
@@ -149,6 +167,11 @@ impl DynamicResolutionController {
     const SLOWER_THAN_TARGET_MS: f32 = 0.5;
     const FASTER_THAN_TARGET_MS: f32 = 1.5;
 
+    /// Construct a DRS controller targeting `target_frame_ms` with upper bound `ceiling`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `target_frame_ms` is non-positive or non-finite.
     #[must_use]
     pub fn new(target_frame_ms: f32, ceiling: RenderScale) -> Self {
         assert!(
@@ -165,28 +188,36 @@ impl DynamicResolutionController {
         }
     }
 
+    /// Current active internal render scale.
     #[must_use]
-    pub fn render_scale(self) -> RenderScale {
+    pub const fn render_scale(self) -> RenderScale {
         self.current
     }
 
+    /// Exponential moving average of observed frame times in milliseconds.
     #[must_use]
-    pub fn smoothed_frame_ms(self) -> f32 {
+    pub const fn smoothed_frame_ms(self) -> f32 {
         self.ema_frame_ms
     }
 
+    /// Current sampling budget multiplier (`0.5..=1.0`).
     #[must_use]
-    pub fn sampling_budget_scale(self) -> f32 {
+    pub const fn sampling_budget_scale(self) -> f32 {
         self.sampling_budget_scale
     }
 
+    /// Timing source that drove the most recent DRS update.
     #[must_use]
-    pub fn last_timing_source(self) -> TimingSource {
+    pub const fn last_timing_source(self) -> TimingSource {
         self.last_timing_source
     }
 
     /// Re-aim at a new budget and ceiling, keeping the current resolution if it
     /// still fits under the ceiling.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `target_frame_ms` is non-positive or non-finite.
     pub fn retarget(&mut self, target_frame_ms: f32, ceiling: RenderScale) {
         assert!(
             target_frame_ms > 0.0 && target_frame_ms.is_finite(),
@@ -197,13 +228,18 @@ impl DynamicResolutionController {
         self.current = RenderScale::clamp(self.current.get().min(ceiling.get()));
     }
 
+    /// Feed a new measured frame duration in milliseconds into the controller.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `frame_ms` is negative or non-finite.
     pub fn update_from_frame_time(&mut self, frame_ms: f32) {
         assert!(
             frame_ms >= 0.0 && frame_ms.is_finite(),
             "frame time must be finite, got {frame_ms}"
         );
         self.ema_frame_ms =
-            self.ema_frame_ms * (1.0 - Self::SMOOTHING) + frame_ms * Self::SMOOTHING;
+            frame_ms.mul_add(Self::SMOOTHING, self.ema_frame_ms * (1.0 - Self::SMOOTHING));
         let error = self.ema_frame_ms - self.target_frame_ms;
         let next = if error > Self::SLOWER_THAN_TARGET_MS {
             self.current.get() - Self::ADJUST_STEP
@@ -268,10 +304,12 @@ mod tests {
         assert_eq!(QualityTier::STANDARD.denoise_passes, 3);
         assert_eq!(QualityTier::STANDARD.bloom_mips, 4);
         assert_eq!(QualityTier::STANDARD.cloud_steps, 32);
+        assert_eq!(QualityTier::STANDARD.reflection_bounces, 1);
         assert_eq!(QualityTier::HIGH.shadow_taps, 16);
         assert_eq!(QualityTier::HIGH.denoise_passes, 5);
         assert_eq!(QualityTier::HIGH.bloom_mips, 6);
         assert_eq!(QualityTier::HIGH.cloud_steps, 64);
+        assert_eq!(QualityTier::HIGH.reflection_bounces, 2);
         assert_eq!(
             QualityTier::default(),
             QualityTier::HIGH,
@@ -291,6 +329,10 @@ mod tests {
             assert!(
                 tier.cloud_steps >= 16,
                 "{tier:?} disables volumetric clouds"
+            );
+            assert!(
+                tier.reflection_bounces >= 1,
+                "{tier:?} disables specular reflections"
             );
         }
     }

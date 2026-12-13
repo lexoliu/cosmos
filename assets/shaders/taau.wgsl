@@ -72,9 +72,9 @@ fn clamp_output(c: vec2<i32>) -> vec2<i32> {
 
 fn decode_normal_u32(encoded: vec3<u32>) -> vec3<f32> {
     let n = vec3<f32>(
-        f32(i32(encoded.x) - 1),
-        f32(i32(encoded.y) - 1),
-        f32(i32(encoded.z) - 1),
+        bitcast<f32>(encoded.x),
+        bitcast<f32>(encoded.y),
+        bitcast<f32>(encoded.z),
     );
     let len = length(n);
     return select(vec3<f32>(0.0, 1.0, 0.0), n / len, len > 1e-4);

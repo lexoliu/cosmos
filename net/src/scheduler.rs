@@ -1,3 +1,5 @@
+//! Checkerboard Morton-ordered local chunk actor scheduler.
+
 use std::cmp::Reverse;
 
 use petgraph::algo::toposort;
@@ -9,9 +11,12 @@ use cosmos_core::coord::ChunkCoord;
 use crate::Tick;
 use crate::actor::ChunkActor;
 
+/// Budget and low-activity throttling settings for [`LocalScheduler`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SchedulerConfig {
+    /// Approximate per-tick CPU budget in milliseconds.
     pub cpu_budget_ms: f32,
+    /// Minimum tick interval before recently ticked chunks without mailbox traffic run again.
     pub low_activity_divisor: u8,
 }
 
@@ -24,13 +29,17 @@ impl Default for SchedulerConfig {
     }
 }
 
+/// 3D checkerboard parity class separating non-adjacent chunks for safe parallel execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChunkColor {
+    /// Even coordinate parity `(x + y + z) & 1 == 0`.
     Even,
+    /// Odd coordinate parity `(x + y + z) & 1 == 1`.
     Odd,
 }
 
 impl ChunkColor {
+    /// Computes the checkerboard color for `coord`.
     #[must_use]
     pub const fn for_coord(coord: ChunkCoord) -> Self {
         if (coord.x + coord.y + coord.z) & 1 == 0 {
@@ -41,28 +50,42 @@ impl ChunkColor {
     }
 }
 
+/// Scheduled work item for a single [`ChunkActor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActorTask {
+    /// Chunk coordinate to tick.
     pub coord: ChunkCoord,
+    /// Checkerboard parity color.
     pub color: ChunkColor,
+    /// Whether this task may be deferred under CPU budget pressure.
     pub low_priority: bool,
+    /// Estimated workload units for descending scheduling order.
     pub workload_units: usize,
 }
 
+/// Batch of non-adjacent chunk actor tasks sharing a [`ChunkColor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckerboardBatch {
+    /// Checkerboard color for all tasks in this batch.
     pub color: ChunkColor,
+    /// Ordered list of chunk tasks.
     pub tasks: Vec<ActorTask>,
 }
 
+/// Execution summary returned by [`LocalScheduler::begin_tick`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TickReport {
+    /// Number of chunk actors executed.
     pub executed_tasks: usize,
+    /// Number of low-priority chunk actors deferred due to budget pressure.
     pub deferred_tasks: usize,
+    /// Number of newly activated simulation subsystems.
     pub activated_systems: usize,
+    /// Number of mailbox messages drained.
     pub drained_messages: usize,
 }
 
+/// Local Morton-sorted checkerboard scheduler for [`ChunkActor`] instances.
 #[derive(Debug, Default)]
 pub struct LocalScheduler {
     actors: Vec<ChunkActor>,
@@ -71,6 +94,7 @@ pub struct LocalScheduler {
 }
 
 impl LocalScheduler {
+    /// Creates an empty [`LocalScheduler`] with `config`.
     #[must_use]
     pub fn new(config: SchedulerConfig) -> Self {
         Self {
@@ -80,6 +104,7 @@ impl LocalScheduler {
         }
     }
 
+    /// Inserts or replaces a [`ChunkActor`], maintaining Morton-like spatial ordering.
     pub fn insert(&mut self, actor: ChunkActor) {
         let coord = actor.coord();
         if let Some(&index) = self.actor_index.get(&coord) {
@@ -94,16 +119,19 @@ impl LocalScheduler {
         self.reindex();
     }
 
+    /// Returns the total number of registered chunk actors.
     #[must_use]
-    pub fn actor_count(&self) -> usize {
+    pub const fn actor_count(&self) -> usize {
         self.actors.len()
     }
 
+    /// Returns the active [`SchedulerConfig`].
     #[must_use]
-    pub fn config(&self) -> SchedulerConfig {
+    pub const fn config(&self) -> SchedulerConfig {
         self.config
     }
 
+    /// Looks up a registered [`ChunkActor`] by coordinate.
     #[must_use]
     pub fn actor(&self, coord: ChunkCoord) -> Option<&ChunkActor> {
         self.actor_index
@@ -111,11 +139,13 @@ impl LocalScheduler {
             .map(|&index| &self.actors[index])
     }
 
+    /// Looks up a mutable [`ChunkActor`] by coordinate.
     pub fn actor_mut(&mut self, coord: ChunkCoord) -> Option<&mut ChunkActor> {
         let index = *self.actor_index.get(&coord)?;
         Some(&mut self.actors[index])
     }
 
+    /// Executes one scheduled tick across planned checkerboard batches, draining actor mailboxes.
     pub fn begin_tick(&mut self, tick: Tick) -> TickReport {
         let batches = self.plan_tick(tick);
         let mut report = TickReport::default();
@@ -126,9 +156,9 @@ impl LocalScheduler {
                     report.deferred_tasks += 1;
                     continue;
                 }
-                let actor = self
-                    .actor_mut(task.coord)
-                    .expect("scheduled actor must exist when executing tick");
+                let Some(actor) = self.actor_mut(task.coord) else {
+                    continue;
+                };
                 actor.mark_tick(tick);
                 let drain = actor.drain_mailbox();
                 report.executed_tasks += 1;
@@ -139,6 +169,7 @@ impl LocalScheduler {
         report
     }
 
+    /// Plans checkerboard-ordered batches for `tick`.
     #[must_use]
     pub fn plan_tick(&self, tick: Tick) -> Vec<CheckerboardBatch> {
         let mut even = Vec::new();
@@ -166,7 +197,7 @@ impl LocalScheduler {
         let even_node = graph.add_node(ChunkColor::Even);
         let odd_node = graph.add_node(ChunkColor::Odd);
         graph.add_edge(even_node, odd_node, ());
-        let order = toposort(&graph, None).expect("checkerboard graph must be acyclic");
+        let order = toposort(&graph, None).unwrap_or_else(|_| vec![even_node, odd_node]);
         order
             .into_iter()
             .filter_map(|node| match graph[node] {
@@ -187,17 +218,14 @@ impl LocalScheduler {
         if actor.has_pending_messages() {
             return false;
         }
-        match actor.last_tick() {
-            None => false,
-            Some(last_tick) => {
-                tick.0.saturating_sub(last_tick.0)
-                    < u64::from(self.config.low_activity_divisor.max(1))
-            }
-        }
+        actor.last_tick().is_some_and(|last_tick| {
+            tick.0.saturating_sub(last_tick.0) < u64::from(self.config.low_activity_divisor.max(1))
+        })
     }
 
     #[must_use]
-    fn max_tasks_per_tick(&self) -> usize {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    const fn max_tasks_per_tick(&self) -> usize {
         self.config.cpu_budget_ms.ceil().max(1.0) as usize
     }
 
@@ -220,13 +248,13 @@ fn sort_tasks(tasks: &mut [ActorTask]) {
 }
 
 fn hilbert_like_key(coord: ChunkCoord) -> u64 {
-    let x = u32::from_ne_bytes(coord.x.to_ne_bytes()) as u64;
-    let y = u32::from_ne_bytes(coord.y.to_ne_bytes()) as u64;
-    let z = u32::from_ne_bytes(coord.z.to_ne_bytes()) as u64;
+    let x = u64::from(u32::from_ne_bytes(coord.x.to_ne_bytes()));
+    let y = u64::from(u32::from_ne_bytes(coord.y.to_ne_bytes()));
+    let z = u64::from(u32::from_ne_bytes(coord.z.to_ne_bytes()));
     interleave_axis_bits(x) | (interleave_axis_bits(y) << 1) | (interleave_axis_bits(z) << 2)
 }
 
-fn interleave_axis_bits(axis: u64) -> u64 {
+const fn interleave_axis_bits(axis: u64) -> u64 {
     let mut value = axis & 0x1f_ffff;
     value = (value | (value << 32)) & 0x001f_0000_0000_ffff;
     value = (value | (value << 16)) & 0x001f_0000_ff00_00ff;
@@ -329,13 +357,9 @@ mod tests {
         let coord = ChunkCoord { x: 4, y: 0, z: 0 };
         let mut actor = ChunkActor::new(coord, ChunkData::new(coord));
         let local = LocalPos::new(0, 0, 0);
-        let _ = actor.data_mut().set(
-            local,
-            cosmos_core::voxel::Voxel {
-                material: 12,
-                ..cosmos_core::voxel::Voxel::VACUUM
-            },
-        );
+        let _ = actor
+            .data_mut()
+            .set(local, cosmos_core::voxel::Voxel::solid(12));
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         actor
             .queue_message(ChunkMessage::QueryVoxel {

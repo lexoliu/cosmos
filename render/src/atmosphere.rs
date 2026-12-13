@@ -14,19 +14,30 @@ use wgpu::util::DeviceExt as _;
 
 use crate::shader::{resolve_includes, sources};
 
+/// Width of the Bruneton/Hillaire atmospheric transmittance LUT (`mu_s` axis).
 pub const TRANSMITTANCE_LUT_WIDTH: u32 = 256;
+/// Height of the Bruneton/Hillaire atmospheric transmittance LUT (altitude axis).
 pub const TRANSMITTANCE_LUT_HEIGHT: u32 = 64;
+/// Side length of the square Hillaire multi-scattering LUT (`32x32`).
 pub const MULTISCATTER_LUT_SIZE: u32 = 32;
 
+/// Horizontal resolution of the temporal aerial-perspective froxel volume.
 pub const FROXEL_WIDTH: u32 = 160;
+/// Vertical resolution of the temporal aerial-perspective froxel volume.
 pub const FROXEL_HEIGHT: u32 = 90;
+/// Depth slice count of the temporal aerial-perspective froxel volume.
 pub const FROXEL_DEPTH: u32 = 64;
 
+/// Face resolution of the startup-generated deterministic starfield cubemap.
 pub const STARFIELD_FACE_SIZE: u32 = 1024;
+/// Default deterministic seed for the procedural starfield cubemap.
 pub const DEFAULT_STARFIELD_SEED: u32 = 0xC050_5101;
 
+/// Edge length of the tileable 3D Perlin-Worley base cloud noise volume.
 pub const CLOUD_BASE_NOISE_SIZE: u32 = 128;
+/// Edge length of the tileable 3D high-frequency Worley detail cloud noise volume.
 pub const CLOUD_DETAIL_NOISE_SIZE: u32 = 32;
+/// Default edge length of the CPU-uploaded 2D weather cloud-water map.
 pub const DEFAULT_WEATHER_MAP_SIZE: u32 = 128;
 
 /// Standard sea-level atmospheric pressure in Pascals (1 atm).
@@ -58,10 +69,15 @@ pub enum AtmosphereComposition {
     /// Explicit per-channel Rayleigh, Mie, and absorption coefficients (at
     /// Earth reference scale height 8 km, 1 atm).
     Custom {
+        /// RGB Rayleigh scattering coefficients (m⁻¹ at 1 atm, 8 km reference height).
         rayleigh_beta: [f32; 3],
+        /// RGB Mie aerosol scattering coefficients (m⁻¹).
         mie_scattering: [f32; 3],
+        /// Scalar Mie extinction coefficient (m⁻¹).
         mie_extinction: f32,
+        /// Henyey-Greenstein forward scattering asymmetry `g` in `(-1, 1)`.
         mie_g: f32,
+        /// RGB ozone or trace-gas absorption coefficients (m⁻¹).
         ozone_absorption: [f32; 3],
     },
 }
@@ -117,7 +133,7 @@ impl PlanetAtmosphereConfig {
             surface_pressure_pa: EARTH_SURFACE_PRESSURE_PA,
             composition: AtmosphereComposition::EarthLike,
             ground_albedo: 0.25,
-            solar_irradiance: [16.0, 15.4, 14.5],
+            solar_irradiance: [6.4, 6.1, 5.7],
             wind_velocity_m_s: [4.5, 0.0, 2.0],
             cloud_base_altitude_m: 900.0,
             cloud_top_altitude_m: 2_200.0,
@@ -137,7 +153,7 @@ impl PlanetAtmosphereConfig {
             surface_pressure_pa: 82_000.0,
             composition: AtmosphereComposition::Desert,
             ground_albedo: 0.35,
-            solar_irradiance: [17.0, 15.6, 13.8],
+            solar_irradiance: [6.8, 6.1, 5.2],
             wind_velocity_m_s: [9.0, 0.0, 3.5],
             cloud_base_altitude_m: 1_200.0,
             cloud_top_altitude_m: 2_100.0,
@@ -157,7 +173,7 @@ impl PlanetAtmosphereConfig {
             surface_pressure_pa: 68_000.0,
             composition: AtmosphereComposition::Frozen,
             ground_albedo: 0.55,
-            solar_irradiance: [14.5, 15.0, 15.8],
+            solar_irradiance: [5.8, 6.0, 6.4],
             wind_velocity_m_s: [7.0, 0.0, -4.0],
             cloud_base_altitude_m: 700.0,
             cloud_top_altitude_m: 1_700.0,
@@ -177,7 +193,7 @@ impl PlanetAtmosphereConfig {
             surface_pressure_pa: 185_000.0,
             composition: AtmosphereComposition::Volcanic,
             ground_albedo: 0.12,
-            solar_irradiance: [16.5, 14.5, 12.0],
+            solar_irradiance: [6.6, 5.8, 4.8],
             wind_velocity_m_s: [11.0, 0.0, 6.0],
             cloud_base_altitude_m: 600.0,
             cloud_top_altitude_m: 2_400.0,
@@ -198,7 +214,7 @@ impl PlanetAtmosphereConfig {
             surface_pressure_pa: 0.0,
             composition: AtmosphereComposition::Airless,
             ground_albedo: 0.15,
-            solar_irradiance: [16.0, 15.4, 14.5],
+            solar_irradiance: [6.4, 6.1, 5.7],
             wind_velocity_m_s: [0.0, 0.0, 0.0],
             cloud_base_altitude_m: 0.0,
             cloud_top_altitude_m: 0.0,
@@ -253,15 +269,22 @@ impl PlanetAtmosphereConfig {
     /// Pack into camera-relative GPU uniform layout matching `AtmosphereParams`
     /// in `assets/shaders/common/sky.wgsl`.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_precision_loss,
+        reason = "packs per-composition optical constants and camera-relative planet offset into AtmosphereGpu"
+    )]
     pub fn to_gpu(&self, camera_origin_m: [i32; 3], camera_offset_m: [f32; 3]) -> AtmosphereGpu {
         let rel_center = [
             (self.planet_center_m[0] - i64::from(camera_origin_m[0])) as f32 - camera_offset_m[0],
             (self.planet_center_m[1] - i64::from(camera_origin_m[1])) as f32 - camera_offset_m[1],
             (self.planet_center_m[2] - i64::from(camera_origin_m[2])) as f32 - camera_offset_m[2],
         ];
-        let cam_dist = (rel_center[0] * rel_center[0]
-            + rel_center[1] * rel_center[1]
-            + rel_center[2] * rel_center[2])
+        let cam_dist = rel_center[0]
+            .mul_add(
+                rel_center[0],
+                rel_center[1].mul_add(rel_center[1], rel_center[2] * rel_center[2]),
+            )
             .sqrt();
         let bottom_r = self.planet_radius_m.max(1.0);
         let altitude = (cam_dist - bottom_r).max(0.0);
@@ -424,13 +447,23 @@ impl PlanetAtmosphereConfig {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct AtmosphereGpu {
+    /// `xyz` = camera-relative planet centre (m), `w` = solid planet radius (m).
     pub planet_center_radius: [f32; 4],
+    /// `x` = atmosphere top radius (m), `y` = Rayleigh scale height (m),
+    /// `z` = Mie scale height (m), `w` = Mie anisotropy `g`.
     pub atmo_radii_scales: [f32; 4],
+    /// `rgb` = Rayleigh scattering coefficient (m⁻¹), `w` = density multiplier.
     pub rayleigh_scattering: [f32; 4],
+    /// `rgb` = Mie scattering coefficient (m⁻¹), `w` = Mie extinction coefficient (m⁻¹).
     pub mie_scattering_extinction: [f32; 4],
+    /// `rgb` = ozone / trace-gas absorption (m⁻¹), `w` = ground albedo.
     pub ozone_absorption_ground: [f32; 4],
+    /// `rgb` = top-of-atmosphere solar irradiance, `w` = camera altitude (m).
     pub solar_irradiance_alt: [f32; 4],
+    /// `xyz` = wind velocity (m/s), `w` = atmosphere active flag (`1.0` or `0.0`).
     pub wind_and_flags: [f32; 4],
+    /// `x` = cloud base altitude (m), `y` = cloud top altitude (m),
+    /// `z` = coverage bias, `w` = density multiplier.
     pub cloud_shell: [f32; 4],
 }
 
@@ -450,6 +483,7 @@ pub struct WeatherTexel {
 }
 
 impl WeatherTexel {
+    /// Cloud-free weather cell (`coverage = 0`, `water_density = 0`).
     #[must_use]
     pub const fn clear() -> Self {
         Self {
@@ -460,7 +494,13 @@ impl WeatherTexel {
         }
     }
 
+    /// Cumulus weather cell with normalized `coverage` and `water_density` in `[0, 1]`.
     #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "values are clamped to [0.0, 1.0] before scaling to u8 [0, 255]"
+    )]
     pub const fn cumulus(coverage: f32, water_density: f32) -> Self {
         Self {
             coverage: (coverage.clamp(0.0, 1.0) * 255.0) as u8,
@@ -534,6 +574,14 @@ pub struct AtmosphereSystem {
 }
 
 impl AtmosphereSystem {
+    /// Allocate Bruneton LUT textures, ping-pong temporal froxel volumes,
+    /// deterministic starfield cubemap, 3D cloud noise volumes, and compute
+    /// pipelines for planetary atmosphere and volumetric cloud rendering.
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "explicit GPU texture, sampler, bind-group layout, and compute pipeline creation"
+    )]
     pub fn new(device: &wgpu::Device) -> Self {
         let config = PlanetAtmosphereConfig::default();
         let initial_gpu = config.to_gpu([0, 0, 0], [0.5, 1.62, 0.5]);
@@ -594,8 +642,8 @@ impl AtmosphereSystem {
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             (tex, view)
         };
-        let (froxel_a, froxel_a_view) = make_froxel("aerial froxels a 160x90x64");
-        let (froxel_b, froxel_b_view) = make_froxel("aerial froxels b 160x90x64");
+        let (froxel_even, froxel_even_view) = make_froxel("aerial froxels a 160x90x64");
+        let (froxel_odd, froxel_odd_view) = make_froxel("aerial froxels b 160x90x64");
 
         let starfield_cube = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("starfield cubemap 1024x1024x6 r11g11b10f"),
@@ -710,7 +758,7 @@ impl AtmosphereSystem {
                 layout: Some(&transmittance_pl),
                 module: &lut_shader,
                 entry_point: Some("main"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             });
         let multiscatter_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -734,7 +782,7 @@ impl AtmosphereSystem {
                 layout: Some(&multiscatter_pl),
                 module: &lut_shader,
                 entry_point: Some("multiscatter_main"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             });
 
@@ -766,7 +814,7 @@ impl AtmosphereSystem {
             layout: Some(&froxel_pl),
             module: &froxel_shader,
             entry_point: Some("main"),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
 
@@ -802,7 +850,7 @@ impl AtmosphereSystem {
             layout: Some(&starfield_pl),
             module: &starfield_shader,
             entry_point: Some("main"),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
 
@@ -830,7 +878,7 @@ impl AtmosphereSystem {
                 layout: Some(&cloud_noise_pl),
                 module: &cloud_noise_shader,
                 entry_point: Some("main"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             });
         let cloud_detail_pipeline =
@@ -839,7 +887,7 @@ impl AtmosphereSystem {
                 layout: Some(&cloud_noise_pl),
                 module: &cloud_noise_shader,
                 entry_point: Some("detail_main"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             });
 
@@ -854,8 +902,8 @@ impl AtmosphereSystem {
             transmittance_view,
             multiscatter_lut,
             multiscatter_view,
-            froxels: [froxel_a, froxel_b],
-            froxel_views: [froxel_a_view, froxel_b_view],
+            froxels: [froxel_even, froxel_odd],
+            froxel_views: [froxel_even_view, froxel_odd_view],
             starfield_cube,
             starfield_view,
             starfield_staging,
@@ -883,6 +931,7 @@ impl AtmosphereSystem {
         }
     }
 
+    /// Current planetary atmosphere configuration.
     #[must_use]
     pub const fn config(&self) -> PlanetAtmosphereConfig {
         self.config
@@ -917,6 +966,10 @@ impl AtmosphereSystem {
     }
 
     /// Upload a CPU-authoritative weather cloud-water field (from `cosmos-simulate`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `texels.len()` does not equal `width.max(1) * height.max(1)`.
     pub fn upload_weather_map(
         &mut self,
         device: &wgpu::Device,
@@ -960,13 +1013,35 @@ impl AtmosphereSystem {
     }
 
     /// Update camera-relative atmosphere uniforms for the current frame.
+    ///
+    /// When `use_default_planet_frame` is true (the caller has not explicitly
+    /// configured a `PlanetAtmosphereConfig`), cameras located near the
+    /// starter planet shell (`radius ~ 5000 m` centered at `[0, 0, 0]` in
+    /// `assets/planets.toml`) automatically anchor the planet center at
+    /// `[0, 0, 0]`, while small synthetic scenes near the world origin keep
+    /// sea level at `y = 0` (`center = [0, -5000, 0]`).
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "distance check from world origin only determines starter-planet shell vs local scene"
+    )]
     pub fn write_frame_params(
         &self,
         queue: &wgpu::Queue,
         camera_origin_m: [i32; 3],
         camera_offset_m: [f32; 3],
+        use_default_planet_frame: bool,
     ) {
-        let gpu = self.config.to_gpu(camera_origin_m, camera_offset_m);
+        let mut cfg = self.config;
+        if use_default_planet_frame {
+            let cx = camera_origin_m[0] as f32 + camera_offset_m[0];
+            let cy = camera_origin_m[1] as f32 + camera_offset_m[1];
+            let cz = camera_origin_m[2] as f32 + camera_offset_m[2];
+            let dist_from_origin = cx.mul_add(cx, cy.mul_add(cy, cz * cz)).sqrt();
+            if dist_from_origin > cfg.planet_radius_m * 0.5 {
+                cfg.planet_center_m = [0, 0, 0];
+            }
+        }
+        let gpu = cfg.to_gpu(camera_origin_m, camera_offset_m);
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&gpu));
     }
 
@@ -1213,66 +1288,79 @@ impl AtmosphereSystem {
         self.froxel_index = curr_idx;
     }
 
+    /// GPU uniform buffer storing [`AtmosphereGpu`] for the active frame.
     #[must_use]
     pub const fn params_buffer(&self) -> &wgpu::Buffer {
         &self.params_buffer
     }
 
+    /// 256×64 `Rgba16Float` Bruneton transmittance LUT texture.
     #[must_use]
     pub const fn transmittance_texture(&self) -> &wgpu::Texture {
         &self.transmittance_lut
     }
 
+    /// Texture view for the 256×64 Bruneton transmittance LUT.
     #[must_use]
     pub const fn transmittance_view(&self) -> &wgpu::TextureView {
         &self.transmittance_view
     }
 
+    /// 32×32 `Rgba16Float` Hillaire multi-scattering LUT texture.
     #[must_use]
     pub const fn multiscatter_texture(&self) -> &wgpu::Texture {
         &self.multiscatter_lut
     }
 
+    /// Texture view for the 32×32 Hillaire multi-scattering LUT.
     #[must_use]
     pub const fn multiscatter_view(&self) -> &wgpu::TextureView {
         &self.multiscatter_view
     }
 
+    /// Texture view for the current ping-pong 160×90×64 temporal froxel volume.
     #[must_use]
-    pub fn active_froxel_view(&self) -> &wgpu::TextureView {
+    pub const fn active_froxel_view(&self) -> &wgpu::TextureView {
         &self.froxel_views[self.froxel_index]
     }
 
+    /// Texture for the current ping-pong 160×90×64 temporal froxel volume.
     #[must_use]
-    pub fn active_froxel_texture(&self) -> &wgpu::Texture {
+    pub const fn active_froxel_texture(&self) -> &wgpu::Texture {
         &self.froxels[self.froxel_index]
     }
 
+    /// Cube texture view for the deterministic 1024² starfield cubemap.
     #[must_use]
     pub const fn starfield_view(&self) -> &wgpu::TextureView {
         &self.starfield_view
     }
 
+    /// 3D texture view for the 128³ Perlin-Worley base cloud noise volume.
     #[must_use]
     pub const fn cloud_base_view(&self) -> &wgpu::TextureView {
         &self.cloud_base_view
     }
 
+    /// 3D texture view for the 32³ Worley detail cloud noise volume.
     #[must_use]
     pub const fn cloud_detail_view(&self) -> &wgpu::TextureView {
         &self.cloud_detail_view
     }
 
+    /// 2D texture view for the CPU-uploaded weather cloud-water map.
     #[must_use]
     pub const fn weather_view(&self) -> &wgpu::TextureView {
         &self.weather_view
     }
 
+    /// Clamped bilinear/trilinear sampler for LUTs, froxels, and cubemaps.
     #[must_use]
     pub const fn linear_clamp_sampler(&self) -> &wgpu::Sampler {
         &self.linear_clamp_sampler
     }
 
+    /// Repeating trilinear sampler for tileable 3D cloud noise and weather maps.
     #[must_use]
     pub const fn linear_repeat_sampler(&self) -> &wgpu::Sampler {
         &self.linear_repeat_sampler
@@ -1302,7 +1390,7 @@ fn create_weather_texture(
     (tex, view)
 }
 
-fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+const fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -1315,7 +1403,7 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn tex_2d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+const fn tex_2d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -1328,7 +1416,7 @@ fn tex_2d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn tex_3d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+const fn tex_3d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -1341,7 +1429,7 @@ fn tex_3d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+const fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -1350,7 +1438,7 @@ fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn storage_2d_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
+const fn storage_2d_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -1363,7 +1451,7 @@ fn storage_2d_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGrou
     }
 }
 
-fn storage_3d_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
+const fn storage_3d_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,

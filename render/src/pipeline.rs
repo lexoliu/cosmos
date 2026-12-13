@@ -8,28 +8,55 @@
 /// A compute pass in the graph, and the shader it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ComputeShaderKind {
+    /// Precomputes per-planet 256x64 transmittance and 32x32 multi-scattering LUTs.
     AtmosphereLut,
+    /// Updates the 160x90x64 temporal froxel aerial-perspective volume.
     AerialPerspective,
+    /// Startup generator for the deterministic 1024^2 starfield cubemap.
     StarfieldGen,
+    /// Startup generator for tileable 128^3/32^3 volumetric cloud noise volumes.
     CloudNoiseGen,
+    /// Primary S64 ray-march writing the G-buffer and centre interaction probe.
     Raymarch,
+    /// Soft sun-disc shadow visibility pass.
     Shadow,
+    /// `ReSTIR` direct illumination pass for directional sun and emissive voxels.
+    RestirDi,
+    /// Half-resolution `ReSTIR` diffuse global illumination pass.
     Gi,
+    /// À-trous spatial/temporal denoiser pass.
     Denoise,
-    Shade,
+    /// Half-resolution GGX VNDF + Kulla-Conty specular reflection trace pass.
     Reflect,
+    /// Full-resolution subsurface scattering thickness & transmission pass.
+    Sss,
+    /// Direct + indirect Cook-Torrance GGX shading resolve pass.
+    Shade,
+    /// Physical water surface waves, Fresnel reflection, Snell refraction, and underwater TIR.
     Water,
+    /// Bruneton LUT sky, temporal froxel aerial perspective, starfield, and planet impostors.
     Atmosphere,
+    /// Spherical-shell multi-scattered volumetric clouds driven by CPU weather map.
     Clouds,
+    /// Half-resolution volumetric sun shaft pass.
     Volumetric,
+    /// GPU compute particle emission from the 100k free-list pool.
     ParticleEmit,
+    /// GPU compute particle simulation (radial gravity, wind, S64 collision, reclaim).
     ParticleUpdate,
+    /// 16x16 screen-tile-binned back-to-front depth-sorted HDR particle render.
     ParticleRender,
+    /// Bright-pass bloom threshold extraction.
     BloomExtract,
+    /// Bloom mip-chain downsample filter.
     BloomDownsample,
+    /// Bloom mip-chain progressive upsample blend.
     BloomUpsample,
+    /// Pupil eye-adaptation exposure reduction pass.
     Exposure,
+    /// Final HDR/LDR composite pass.
     Composite,
+    /// `ComputeTAAU` temporal anti-aliasing and upscaling pass.
     Taau,
 }
 
@@ -42,10 +69,12 @@ impl ComputeShaderKind {
         Self::CloudNoiseGen,
         Self::Raymarch,
         Self::Shadow,
+        Self::RestirDi,
         Self::Gi,
         Self::Denoise,
-        Self::Shade,
         Self::Reflect,
+        Self::Sss,
+        Self::Shade,
         Self::Water,
         Self::Atmosphere,
         Self::Clouds,
@@ -61,6 +90,7 @@ impl ComputeShaderKind {
         Self::Taau,
     ];
 
+    /// Human-readable label for pipeline creation and diagnostics.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -70,10 +100,12 @@ impl ComputeShaderKind {
             Self::CloudNoiseGen => "cloud_noise_gen",
             Self::Raymarch => "raymarch",
             Self::Shadow => "shadow",
+            Self::RestirDi => "restir_di",
             Self::Gi => "gi",
             Self::Denoise => "denoise",
-            Self::Shade => "shade",
             Self::Reflect => "reflect",
+            Self::Sss => "sss",
+            Self::Shade => "shade",
             Self::Water => "water",
             Self::Atmosphere => "atmosphere",
             Self::Clouds => "clouds",
@@ -97,6 +129,8 @@ impl ComputeShaderKind {
         match self {
             Self::Raymarch
             | Self::Shadow
+            | Self::RestirDi
+            | Self::Sss
             | Self::Shade
             | Self::Water
             | Self::Atmosphere
@@ -119,6 +153,7 @@ impl ComputeShaderKind {
     }
 }
 
+/// Dispatch resolution category for a compute render-graph pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComputePassScale {
     /// One thread per pixel of the internal render target.

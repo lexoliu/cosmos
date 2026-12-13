@@ -1,3 +1,5 @@
+//! Per-chunk simulation actor mailbox and workload accounting.
+
 use flume::{Receiver, Sender};
 use smallvec::SmallVec;
 use tokio::sync::oneshot;
@@ -9,23 +11,34 @@ use cosmos_voxel::ChunkData;
 
 use crate::Tick;
 
+/// Messages dispatched to a [`ChunkActor`] mailbox.
 #[derive(Debug)]
 pub enum ChunkMessage {
+    /// Activate fluid simulation on the chunk.
     FluidFlow,
+    /// Activate thermal simulation on the chunk.
     HeatTransfer,
+    /// Query a single voxel's material ID asynchronously.
     QueryVoxel {
+        /// Local voxel position within the chunk.
         local_pos: LocalPos,
+        /// Oneshot reply channel.
         respond_to: oneshot::Sender<MaterialId>,
     },
 }
 
+/// Summary of messages processed while draining a [`ChunkMailbox`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MailboxDrain {
+    /// Total messages drained.
     pub drained_messages: usize,
+    /// Newly activated simulation subsystems.
     pub activated_systems: usize,
+    /// Fulfilled voxel read queries.
     pub fulfilled_queries: usize,
 }
 
+/// Asynchronous multi-producer mailbox backed by `flume`.
 #[derive(Debug, Clone)]
 pub struct ChunkMailbox {
     sender: Sender<ChunkMessage>,
@@ -39,26 +52,34 @@ impl Default for ChunkMailbox {
 }
 
 impl ChunkMailbox {
+    /// Creates an empty [`ChunkMailbox`].
     #[must_use]
     pub fn new() -> Self {
         let (sender, receiver) = flume::unbounded();
         Self { sender, receiver }
     }
 
+    /// Clones a sender handle to this mailbox.
     #[must_use]
     pub fn sender(&self) -> Sender<ChunkMessage> {
         self.sender.clone()
     }
 
+    /// Enqueues a [`ChunkMessage`].
+    ///
+    /// # Errors
+    /// Returns a `flume::SendError` if the mailbox receiver has been dropped.
     pub fn push(&self, message: ChunkMessage) -> Result<(), flume::SendError<ChunkMessage>> {
         self.sender.send(message)
     }
 
+    /// Returns the number of queued messages.
     #[must_use]
     pub fn len(&self) -> usize {
         self.receiver.len()
     }
 
+    /// Returns `true` when no messages are queued.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.receiver.is_empty()
@@ -69,6 +90,7 @@ impl ChunkMailbox {
     }
 }
 
+/// Owning wrapper around a single chunk's voxel data, active simulation systems, and mailbox.
 #[derive(Debug)]
 pub struct ChunkActor {
     coord: ChunkCoord,
@@ -79,6 +101,7 @@ pub struct ChunkActor {
 }
 
 impl ChunkActor {
+    /// Creates a new [`ChunkActor`] for `coord` owning `data`.
     #[must_use]
     pub fn new(coord: ChunkCoord, data: ChunkData) -> Self {
         Self {
@@ -90,47 +113,56 @@ impl ChunkActor {
         }
     }
 
+    /// Returns the chunk coordinate owned by this actor.
     #[must_use]
-    pub fn coord(&self) -> ChunkCoord {
+    pub const fn coord(&self) -> ChunkCoord {
         self.coord
     }
 
+    /// Returns immutable access to the chunk's voxel data.
     #[must_use]
-    pub fn data(&self) -> &ChunkData {
+    pub const fn data(&self) -> &ChunkData {
         &self.data
     }
 
+    /// Returns mutable access to the chunk's voxel data.
     #[must_use]
-    pub fn data_mut(&mut self) -> &mut ChunkData {
+    pub const fn data_mut(&mut self) -> &mut ChunkData {
         &mut self.data
     }
 
+    /// Returns the currently active simulation subsystems on this chunk.
     #[must_use]
     pub fn active_systems(&self) -> &[SimKind] {
         &self.active_systems
     }
 
+    /// Returns `true` if the mailbox has queued messages.
     #[must_use]
     pub fn has_pending_messages(&self) -> bool {
         !self.mailbox.is_empty()
     }
 
+    /// Returns the number of pending mailbox messages.
     #[must_use]
     pub fn mailbox_len(&self) -> usize {
         self.mailbox.len()
     }
 
+    /// Estimates scheduling workload units for this actor.
     #[must_use]
     pub fn workload_units(&self) -> usize {
         self.active_systems.len().max(1) + self.mailbox.len()
     }
 
+    /// Activates simulation subsystem `kind` if not already active.
     pub fn activate_system(&mut self, kind: SimKind) {
         if !self.active_systems.contains(&kind) {
             self.active_systems.push(kind);
         }
     }
 
+    /// Deactivates simulation subsystem `kind` if active.
     pub fn deactivate_system(&mut self, kind: SimKind) {
         if let Some(index) = self
             .active_systems
@@ -141,11 +173,16 @@ impl ChunkActor {
         }
     }
 
+    /// Returns a reference to the actor's [`ChunkMailbox`].
     #[must_use]
-    pub fn mailbox(&self) -> &ChunkMailbox {
+    pub const fn mailbox(&self) -> &ChunkMailbox {
         &self.mailbox
     }
 
+    /// Enqueues a [`ChunkMessage`] on this actor's mailbox.
+    ///
+    /// # Errors
+    /// Returns a `flume::SendError` if the mailbox receiver has been dropped.
     pub fn queue_message(
         &self,
         message: ChunkMessage,
@@ -153,6 +190,7 @@ impl ChunkActor {
         self.mailbox.push(message)
     }
 
+    /// Drains all queued messages, activating systems and answering voxel queries.
     pub fn drain_mailbox(&mut self) -> MailboxDrain {
         let mut drain = MailboxDrain::default();
         for message in self.mailbox.drain() {
@@ -184,12 +222,14 @@ impl ChunkActor {
         drain
     }
 
+    /// Returns the last tick on which this actor executed, if any.
     #[must_use]
-    pub fn last_tick(&self) -> Option<Tick> {
+    pub const fn last_tick(&self) -> Option<Tick> {
         self.last_tick
     }
 
-    pub fn mark_tick(&mut self, tick: Tick) {
+    /// Records that this actor ran on `tick`.
+    pub const fn mark_tick(&mut self, tick: Tick) {
         self.last_tick = Some(tick);
     }
 }
@@ -221,13 +261,7 @@ mod tests {
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let mut chunk = ChunkData::new(coord);
         let local = LocalPos::new(1, 2, 3);
-        let _ = chunk.set(
-            local,
-            Voxel {
-                material: 9,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = chunk.set(local, Voxel::solid(9));
         let mut actor = ChunkActor::new(coord, chunk);
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         actor

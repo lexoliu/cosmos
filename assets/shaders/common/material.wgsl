@@ -1,20 +1,23 @@
 // Shared material palette.
 //
 // `assets/materials.toml` gives every material a full optical description —
-// albedo, roughness, metallic, emission, index of refraction, opacity — and
-// this is how the shading passes see it. Before the palette existed the passes
-// guessed three colours from the hit altitude, which is why stone, iron and
-// ice all shaded identically.
+// albedo, roughness, metallic, emission, opacity, index of refraction,
+// volumetric Beer-Lambert absorption, subsurface scattering factor, and
+// subsurface tint — and every shading, reflection, and subsurface pass reads
+// the identical palette entry.
 //
-// Packed as two vec4s (32 bytes, 16-byte aligned) to match `MaterialGpu` in
-// `render/src/material_gpu.rs`. Index 0 is the reserved empty material and is
-// always black.
+// Packed as four vec4s (64 bytes, 16-byte aligned) to match `MaterialGpu` in
+// `render/src/material_gpu.rs`. Index 0 is the reserved empty material.
 
 struct MaterialGpu {
     // rgb = albedo, w = roughness
     albedo_roughness: vec4<f32>,
     // x = metallic, y = emission, z = opacity, w = index of refraction
     metallic_emission_opacity_ior: vec4<f32>,
+    // rgb = volumetric absorption (m^-1), w = subsurface scattering factor [0, 1]
+    absorption_subsurface: vec4<f32>,
+    // rgb = subsurface scattering color, w = reserved
+    subsurface_color_pad: vec4<f32>,
 }
 
 @group(0) @binding(15) var<storage, read> material_palette: array<MaterialGpu>;
@@ -24,7 +27,12 @@ struct MaterialGpu {
 fn material_of(id: u32) -> MaterialGpu {
     let count = arrayLength(&material_palette);
     if (id >= count) {
-        return MaterialGpu(vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        return MaterialGpu(
+            vec4<f32>(0.0, 0.0, 0.0, 1.0),
+            vec4<f32>(0.0, 0.0, 0.0, 1.0),
+            vec4<f32>(0.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 0.0),
+        );
     }
     return material_palette[id];
 }
@@ -51,6 +59,18 @@ fn material_opacity_of(id: u32) -> f32 {
 
 fn material_ior_of(id: u32) -> f32 {
     return max(material_of(id).metallic_emission_opacity_ior.w, 1.0);
+}
+
+fn material_absorption_of(id: u32) -> vec3<f32> {
+    return max(material_of(id).absorption_subsurface.rgb, vec3<f32>(0.0));
+}
+
+fn material_subsurface_of(id: u32) -> f32 {
+    return clamp(material_of(id).absorption_subsurface.w, 0.0, 1.0);
+}
+
+fn material_subsurface_color_of(id: u32) -> vec3<f32> {
+    return max(material_of(id).subsurface_color_pad.rgb, vec3<f32>(0.0));
 }
 
 /// Normal-incidence reflectance. Dielectrics derive F0 from the index of

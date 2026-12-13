@@ -1,20 +1,76 @@
 [[machine]]
 name = "furnace"
-material = 6
+material = 7
 max_input_slots = 4
 max_output_slots = 4
 base_power_watts = 0.0
 
 [[machine]]
 name = "pump"
-material = 7
+material = 8
 max_input_slots = 1
 max_output_slots = 1
 base_power_watts = 12.0
 
 [[machine]]
 name = "processor"
-material = 10
+material = 11
 max_input_slots = 1
 max_output_slots = 1
 base_power_watts = 24.0
+
+[[machine]]
+name = "stone_mill"
+material = 28
+max_input_slots = 1
+max_output_slots = 1
+base_power_watts = 0.0
+
+[[machine]]
+name = "casting_table"
+material = 28
+max_input_slots = 2
+max_output_slots = 1
+base_power_watts = 0.0
+
+[[machine]]
+name = "steam_engine"
+material = 29
+max_input_slots = 2
+max_output_slots = 1
+base_power_watts = 0.0
+
+[[machine]]
+name = "crusher"
+material = 29
+max_input_slots = 1
+max_output_slots = 2
+base_power_watts = 40.0
+
+[[machine]]
+name = "press"
+material = 29
+max_input_slots = 1
+max_output_slots = 1
+base_power_watts = 35.0
+
+[[machine]]
+name = "chemical_reactor"
+material = 25
+max_input_slots = 4
+max_output_slots = 2
+base_power_watts = 80.0
+
+[[machine]]
+name = "assembler"
+material = 11
+max_input_slots = 4
+max_output_slots = 2
+base_power_watts = 120.0
+
+[[machine]]
+name = "printer_3d"
+material = 11
+max_input_slots = 4
+max_output_slots = 1
+base_power_watts = 200.0

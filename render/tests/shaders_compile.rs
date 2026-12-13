@@ -30,6 +30,10 @@ const PRESENT_SHADERS: &[(&str, &str)] = &[
         "present_upscale_rgba16f.wgsl",
         sources::PRESENT_UPSCALE_RGBA16F_WGSL,
     ),
+    (
+        "reference_pathtrace.wgsl",
+        sources::REFERENCE_PATHTRACE_WGSL,
+    ),
 ];
 
 fn all_shaders() -> Vec<(&'static str, &'static str)> {
@@ -87,6 +91,7 @@ fn passes_share_the_params_struct_rather_than_redeclaring_it() {
 fn stochastic_passes_sample_stbn_blue_noise() {
     let stochastic = [
         ("shadow", sources::SHADOW_WGSL),
+        ("restir_di", sources::RESTIR_DI_WGSL),
         ("gi", sources::GI_WGSL),
         ("reflect", sources::REFLECT_WGSL),
         ("clouds", sources::CLOUDS_WGSL),

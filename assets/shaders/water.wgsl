@@ -228,6 +228,14 @@ fn water_sky_sample(dir: vec3<f32>) -> vec3<f32> {
     return max(base_sky * tint, vec3<f32>(0.0));
 }
 
+fn water_absorption_coeff() -> vec3<f32> {
+    let mat_abs = material_absorption_of(params.water_material_id);
+    if (dot(mat_abs, mat_abs) > 1e-6) {
+        return mat_abs;
+    }
+    return WATER_ABSORPTION;
+}
+
 /// Shade a submerged solid voxel hit with Beer-Lambert depth absorption,
 /// underwater caustics, and Henyey-Greenstein forward-scattering fog.
 fn shade_submerged(
@@ -243,7 +251,8 @@ fn shade_submerged(
     let fog_radiance = WATER_SCATTER_TINT * (0.25 + 1.85 * daylight) * (0.65 + 2.2 * hg);
 
     let d = max(hit.distance, 0.0);
-    let beer = exp(-d * WATER_ABSORPTION);
+    let absorption = water_absorption_coeff();
+    let beer = exp(-d * absorption);
 
     if (hit.kind != 1u) {
         return fog_radiance * (vec3<f32>(1.0) - beer) + WATER_SCATTER_TINT * 0.25 * beer;
@@ -257,7 +266,7 @@ fn shade_submerged(
 
     // Estimate vertical water column above the seabed point for solar attenuation + caustics.
     let caustics = underwater_caustics(hit_pos, r_hat, sun, d);
-    let sun_atten = exp(-d * WATER_ABSORPTION * 0.5);
+    let sun_atten = exp(-d * absorption * 0.5);
     let direct = (albedo / SKY_PI) * atmo.solar_irradiance_alt.rgb * sun_atten * daylight
         * (n_dot_l * (0.75 + 1.45 * caustics) + 0.12);
     let ambient = albedo * WATER_SCATTER_TINT * (0.35 + 0.65 * daylight);
@@ -316,7 +325,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 surf_col = mix(sky_col, internal_col, fresnel);
             }
 
-            let beer = exp(-hit.distance * WATER_ABSORPTION);
+            let beer = exp(-hit.distance * water_absorption_coeff());
             // Underwater light-shaft glow near the sun direction.
             let shaft = atmo.solar_irradiance_alt.rgb * 0.06 * daylight * hg * (1.0 - beer.b);
             let final_col = surf_col * beer + fog_radiance * (vec3<f32>(1.0) - beer) + shaft;
@@ -335,7 +344,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Above-water pixel: check if G-buffer hit liquid water.
     let pos_depth = textureLoad(pos_depth_in, coord, 0);
     let normal_material = textureLoad(normal_material_in, coord, 0);
-    let material = normal_material.w;
+    let material = unpack_gbuffer_material(normal_material.w);
 
     if (pos_depth.w <= 0.0 || !is_liquid_water(material)) {
         let passthrough = textureLoad(hdr_in, coord, 0);

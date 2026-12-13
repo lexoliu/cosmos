@@ -26,8 +26,8 @@ struct Params {
     camera_frac_x: f32,
     camera_frac_y: f32,
     camera_frac_z: f32,
-    /// Material id treated as liquid water when opacity < 0.95 (default 4).
-    water_material_id: u32,
+    /// Specular reflection bounce depth: 1 on Standard, 2 on High (spec 05).
+    reflection_bounces: u32,
     camera_yaw: f32,
     camera_pitch: f32,
     camera_fov_degrees: f32,
@@ -58,6 +58,11 @@ struct Params {
     prev_camera_fov_degrees: f32,
     /// Tier-driven cloud ray-march step count (32 Standard, 64 High).
     cloud_steps: u32,
+    /// Material id treated as liquid water when opacity < 0.95 (default 5).
+    water_material_id: u32,
+    _pad_atmo0: u32,
+    _pad_atmo1: u32,
+    _pad_atmo2: u32,
 }
 
 /// Dynamic `VoxelBody` motion region for body-relative motion vector emission.
@@ -90,16 +95,36 @@ fn half_render_size(width: u32, height: u32) -> vec2<u32> {
     return vec2<u32>(max(width / 2u, 1u), max(height / 2u, 1u));
 }
 
-/// Voxel face normals are axis-aligned, so the G-buffer stores each component
-/// as {0, 1, 2} in an unsigned channel and shifts it back to {-1, 0, 1} here.
-fn encode_normal(normal: vec3<i32>) -> vec3<u32> {
-    return vec3<u32>(u32(normal.x + 1), u32(normal.y + 1), u32(normal.z + 1));
+/// Encode an arbitrary unit world-space normal (supporting both axis-aligned
+/// static voxels and arbitrarily rotated dynamic VoxelBody faces) as IEEE-754
+/// `u32` bit patterns in the `rgba32uint` G-buffer.
+fn encode_normal(normal: vec3<f32>) -> vec3<u32> {
+    return vec3<u32>(
+        bitcast<u32>(normal.x),
+        bitcast<u32>(normal.y),
+        bitcast<u32>(normal.z),
+    );
 }
 
 fn decode_normal(encoded: vec3<u32>) -> vec3<f32> {
     return vec3<f32>(
-        f32(i32(encoded.x) - 1),
-        f32(i32(encoded.y) - 1),
-        f32(i32(encoded.z) - 1),
+        bitcast<f32>(encoded.x),
+        bitcast<f32>(encoded.y),
+        bitcast<f32>(encoded.z),
     );
+}
+
+/// Unpack the 16-bit material id from `normal_material.w`.
+fn unpack_gbuffer_material(packed: u32) -> u32 {
+    return packed & 0xFFFFu;
+}
+
+/// Unpack the 1-based dynamic body slot from `normal_material.w` (`0` = static world).
+fn unpack_gbuffer_body_slot(packed: u32) -> u32 {
+    return packed >> 16u;
+}
+
+/// Pack a 16-bit material id and 1-based dynamic body slot (`0` = static world).
+fn pack_gbuffer_material_body(material: u32, body_slot: u32) -> u32 {
+    return (material & 0xFFFFu) | ((body_slot & 0xFFFFu) << 16u);
 }

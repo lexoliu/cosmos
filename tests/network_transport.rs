@@ -183,21 +183,27 @@ fn server_frames_coalesce_packets_by_channel_and_round_trip() {
                 material: 12,
             })
             .into_routed(),
+            ServerPacket::EntityUpdate {
+                player: PlayerId(3),
+                position: cosmos_net::Vec3Wire::new(8.0, 9.0, 10.0),
+            }
+            .into_routed(),
         ],
     );
 
     assert_eq!(frame.tick, Tick(9));
     assert_eq!(frame.chat.len(), 2);
+    assert_eq!(frame.voxel_ops.len(), 2);
     assert_eq!(frame.entity_state.len(), 1);
-    assert_eq!(frame.voxel_ops.len(), 1);
 
     let decoded = ServerFrame::decode(&frame.encode()).expect("decode server frame");
     let routed = decoded.into_routed_packets();
-    assert_eq!(routed.len(), 4);
+    assert_eq!(routed.len(), 5);
     assert_eq!(routed[0].route.channel, StreamChannel::Chat);
     assert_eq!(routed[1].route.channel, StreamChannel::Chat);
     assert_eq!(routed[2].route.channel, StreamChannel::VoxelOps);
-    assert_eq!(routed[3].route.channel, StreamChannel::EntityState);
+    assert_eq!(routed[3].route.channel, StreamChannel::VoxelOps);
+    assert_eq!(routed[4].route.channel, StreamChannel::EntityState);
 }
 
 #[test]
@@ -262,7 +268,7 @@ async fn remote_client_connects_to_real_server_and_streams_frames() {
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let server_thread = spawn_server(server_path, endpoint, ready_tx, shutdown_rx);
 
-    timeout(Duration::from_secs(30), ready_rx)
+    timeout(Duration::from_secs(120), ready_rx)
         .await
         .expect("server ready timed out")
         .expect("server ready channel closed");

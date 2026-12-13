@@ -1,0 +1,439 @@
+// ReSTIR Direct Illumination (DI) for directional sun/celestial lights and
+// active emissive voxels.
+//
+// Executes in two compute passes per frame selected by `restir.mode`:
+//   - `mode == 0u` (Initial RIS + Visibility + Temporal Reuse):
+//     Draws `restir.initial_candidates` power-weighted emissive light candidates
+//     in O(1) via Walker's Alias Table (STBN-stratified), cleans occluded
+//     winners with a single S64 visibility ray, and reuses the previous frame's
+//     reservoir via the `rg16float` motion vector with depth/normal disocclusion
+//     checks and M-clamping.
+//   - `mode == 1u` (Spatial Neighbour Resampling + Final Visibility + Resolve):
+//     Resamples `restir.spatial_taps` (3 Standard / 5 High) surface-consistent
+//     neighbours with O(K) unbiased Pairwise MIS, verifies final visibility with
+//     an S64 shadow ray, persists the reservoir for next frame, and resolves
+//     combined Cook-Torrance GGX direct illumination from both directional sun
+//     (with soft solar disc visibility) and emissive voxels into `di_out`.
+
+//!include "common/types.wgsl"
+
+@group(0) @binding(0) var<uniform> params: Params;
+//!include "common/scene.wgsl"
+@group(0) @binding(2) var pos_depth_in: texture_2d<f32>;
+@group(0) @binding(3) var normal_material_in: texture_2d<u32>;
+@group(0) @binding(4) var shadow_in: texture_2d<f32>;
+@group(0) @binding(5) var motion_in: texture_2d<f32>;
+@group(0) @binding(6) var prev_pos_depth_in: texture_2d<f32>;
+@group(0) @binding(7) var prev_normal_material_in: texture_2d<u32>;
+@group(0) @binding(8) var<uniform> restir: RestirParams;
+@group(0) @binding(9) var<storage, read> reservoirs_in: array<DiReservoir>;
+@group(0) @binding(10) var<storage, read_write> reservoirs_out: array<DiReservoir>;
+@group(0) @binding(11) var di_out: texture_storage_2d<rgba16float, write>;
+
+//!include "common/camera.wgsl"
+//!include "common/material.wgsl"
+//!include "common/noise.wgsl"
+//!include "common/stbn.wgsl"
+//!include "common/restir.wgsl"
+//!include "procedural_tex.wgsl"
+
+const DI_SPATIAL_RADIUS_PX: f32 = 16.0;
+
+struct SurfaceSample {
+    valid: bool,
+    surf_pos: vec3<f32>,
+    geom_n: vec3<f32>,
+    shade_n: vec3<f32>,
+    v: vec3<f32>,
+    diffuse_albedo: vec3<f32>,
+    roughness: f32,
+    f0: vec3<f32>,
+    depth: f32,
+}
+
+fn load_surface(coord: vec2<i32>) -> SurfaceSample {
+    let pd = textureLoad(pos_depth_in, coord, 0);
+    if (pd.w <= 0.0) {
+        return SurfaceSample(
+            false,
+            vec3<f32>(0.0),
+            vec3<f32>(0.0, 1.0, 0.0),
+            vec3<f32>(0.0, 1.0, 0.0),
+            vec3<f32>(0.0, 0.0, 1.0),
+            vec3<f32>(0.0),
+            1.0,
+            vec3<f32>(0.04),
+            0.0,
+        );
+    }
+    let nm = textureLoad(normal_material_in, coord, 0);
+    let geom_n = restir_safe_normal(nm.xyz);
+    let material = unpack_gbuffer_material(nm.w);
+    let body_slot = unpack_gbuffer_body_slot(nm.w);
+    let origin = camera_origin();
+    let world_pos = origin + pd.xyz;
+    let uv = jittered_screen_uv(vec2<u32>(coord));
+    let ray_dir = view_ray(uv);
+    let surf_pos = origin + ray_dir * pd.w;
+    let v = -ray_dir;
+
+    let metallic = material_metallic_of(material);
+    let f0 = material_f0(material);
+    var proc_albedo: vec3<f32>;
+    var roughness: f32;
+    var shade_n: vec3<f32>;
+    if (body_slot != 0u) {
+        let body = dynamic_bodies[body_slot - 1u];
+        let local_hit = quat_rotate(body.inv_rotation, pd.xyz - body.pos_rel_radius.xyz);
+        let local_n = normalize(quat_rotate(body.inv_rotation, geom_n));
+        let local_v = normalize(quat_rotate(body.inv_rotation, v));
+        let proc = evaluate_procedural_surface(material, local_hit, local_n, local_v, pd.w);
+        proc_albedo = proc.albedo;
+        roughness = proc.roughness;
+        shade_n = normalize(quat_rotate(body.rotation, proc.normal));
+    } else {
+        let proc = evaluate_procedural_surface(material, world_pos, geom_n, v, pd.w);
+        proc_albedo = proc.albedo;
+        roughness = proc.roughness;
+        shade_n = proc.normal;
+    }
+    let diffuse_albedo = proc_albedo * (1.0 - metallic);
+
+    return SurfaceSample(
+        true,
+        surf_pos,
+        geom_n,
+        shade_n,
+        v,
+        diffuse_albedo,
+        roughness,
+        f0,
+        pd.w,
+    );
+}
+
+fn eval_target_pdf(s: SurfaceSample, light_index: u32) -> f32 {
+    if (light_index >= light_table.emissive_count) {
+        return 0.0;
+    }
+    let light = light_table.lights[light_index];
+    let rad = restir_eval_emissive_radiance(
+        s.surf_pos,
+        s.geom_n,
+        s.shade_n,
+        s.v,
+        s.diffuse_albedo,
+        s.roughness,
+        s.f0,
+        light,
+    );
+    return restir_luminance(rad);
+}
+
+fn reservoir_index(coord: vec2<i32>) -> u32 {
+    return u32(coord.y) * restir.reservoir_stride + u32(coord.x);
+}
+
+fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) {
+    let out_idx = reservoir_index(coord);
+    let s = load_surface(coord);
+    if (!s.valid || light_table.emissive_count == 0u || light_table.total_emissive_power <= 0.0) {
+        reservoirs_out[out_idx] = restir_empty_di_reservoir();
+        return;
+    }
+
+    let rnd0 = stbn_sample4(gid, params.frame_index, 4u);
+    let rnd1 = stbn_sample4(gid, params.frame_index, 5u);
+
+    // 1. Initial power-weighted RIS over Walker's Alias Table (STBN-stratified).
+    let cand_count = max(restir.initial_candidates, 1u);
+    var w_sum = 0.0;
+    var chosen_idx = RESTIR_INVALID_LIGHT;
+    var chosen_pdf = 0.0;
+    let inv_cand = 1.0 / f32(cand_count);
+
+    for (var c = 0u; c < cand_count; c += 1u) {
+        let u_light = fract((f32(c) + rnd0.x) * inv_cand);
+        let light_idx = restir_sample_alias_light(u_light);
+        let light = light_table.lights[light_idx];
+        let source_pdf = light.pos_power.w / light_table.total_emissive_power;
+        if (source_pdf <= 0.0) {
+            continue;
+        }
+        let p_hat = eval_target_pdf(s, light_idx);
+        let w = p_hat / source_pdf;
+        w_sum += w;
+        if (w > 0.0) {
+            let u_sel = fract(rnd0.y + f32(c + 1u) * STBN_GOLDEN_RATIO);
+            if (u_sel * w_sum < w) {
+                chosen_idx = light_idx;
+                chosen_pdf = p_hat;
+            }
+        }
+    }
+
+    var curr = restir_empty_di_reservoir();
+    curr.m = 1u;
+    if (chosen_idx != RESTIR_INVALID_LIGHT && chosen_pdf > 0.0 && w_sum > 0.0) {
+        curr.light_index = chosen_idx;
+        curr.target_pdf = chosen_pdf;
+        curr.weight = (w_sum * inv_cand) / chosen_pdf;
+
+        // 2. Initial visibility test removes occluded candidates before temporal/spatial reuse.
+        let light = light_table.lights[chosen_idx];
+        if (!restir_trace_light_visibility(s.surf_pos, s.geom_n, light, rnd0.zw)) {
+            curr.weight = 0.0;
+        }
+    }
+
+    // 3. Motion-vector temporal reuse with depth/normal disocclusion rejection & M-clamp.
+    if (params.history_valid != 0u && restir.light_table_changed == 0u) {
+        let curr_uv = (vec2<f32>(coord) + vec2<f32>(0.5, 0.5))
+            / vec2<f32>(f32(params.width), f32(params.height));
+        let motion = textureLoad(motion_in, coord, 0).xy;
+        let prev_uv = curr_uv + motion;
+
+        if (all(prev_uv >= vec2<f32>(0.0)) && all(prev_uv < vec2<f32>(1.0))) {
+            let prev_w = max(params.prev_width, 1u);
+            let prev_h = max(params.prev_height, 1u);
+            let prev_coord = clamp(
+                vec2<i32>(floor(prev_uv * vec2<f32>(f32(prev_w), f32(prev_h)))),
+                vec2<i32>(0, 0),
+                vec2<i32>(i32(prev_w) - 1, i32(prev_h) - 1),
+            );
+            let prev_pd = textureLoad(prev_pos_depth_in, prev_coord, 0);
+            if (prev_pd.w > 0.0) {
+                let prev_nm = textureLoad(prev_normal_material_in, prev_coord, 0);
+                let prev_n = restir_safe_normal(prev_nm.xyz);
+                let curr_pd = textureLoad(pos_depth_in, coord, 0);
+                let curr_body_slot = unpack_gbuffer_body_slot(textureLoad(normal_material_in, coord, 0).w);
+                var expected_prev_rel = curr_pd.xyz + camera_delta_from_prev();
+                if (curr_body_slot != 0u) {
+                    expected_prev_rel = dynamic_body_prev_pos_rel(curr_body_slot - 1u, curr_pd.xyz)
+                        + camera_delta_from_prev();
+                }
+                let expected_prev_depth = length(expected_prev_rel);
+                let depth_rel = abs(prev_pd.w - expected_prev_depth) / max(expected_prev_depth, 0.5);
+
+                if (dot(s.geom_n, prev_n) > 0.9 && depth_rel < 0.08) {
+                    let prev_idx = reservoir_index(prev_coord);
+                    var prev = reservoirs_in[prev_idx];
+                    let max_m = max(restir.max_temporal_m, 1u);
+                    prev.m = min(prev.m, max_m);
+
+                    if (prev.m > 0u) {
+                        let m_curr = f32(curr.m);
+                        let m_prev = f32(prev.m);
+                        let m_total = m_curr + m_prev;
+
+                        let w_curr = m_curr * curr.target_pdf * curr.weight;
+                        var p_prev_at_curr = 0.0;
+                        if (prev.light_index != RESTIR_INVALID_LIGHT
+                            && prev.light_index < light_table.emissive_count
+                            && prev.weight > 0.0)
+                        {
+                            p_prev_at_curr = eval_target_pdf(s, prev.light_index);
+                        }
+                        let w_prev = m_prev * p_prev_at_curr * prev.weight;
+
+                        let combined_w_sum = w_curr + w_prev;
+                        var out_r = restir_empty_di_reservoir();
+                        out_r.m = min(curr.m + prev.m, max_m);
+
+                        if (combined_w_sum > 0.0) {
+                            if (rnd1.x * combined_w_sum < w_prev) {
+                                out_r.light_index = prev.light_index;
+                                out_r.target_pdf = p_prev_at_curr;
+                            } else {
+                                out_r.light_index = curr.light_index;
+                                out_r.target_pdf = curr.target_pdf;
+                            }
+                            if (out_r.target_pdf > 0.0) {
+                                out_r.weight = combined_w_sum / (m_total * out_r.target_pdf);
+                            }
+                        }
+                        reservoirs_out[out_idx] = out_r;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    reservoirs_out[out_idx] = curr;
+}
+
+fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
+    let out_idx = reservoir_index(coord);
+    let s = load_surface(coord);
+    if (!s.valid) {
+        reservoirs_out[out_idx] = restir_empty_di_reservoir();
+        textureStore(di_out, coord, vec4<f32>(0.0));
+        return;
+    }
+
+    // 1. Directional sun/celestial direct illumination from unified light table
+    //    modulated by the soft solar disc visibility mask (`shadow.wgsl`).
+    var sun_direct = vec3<f32>(0.0);
+    if (light_table.directional_count > 0u) {
+        let l_sun = light_table.sun_dir_radius.xyz;
+        let n_dot_l = max(dot(s.shade_n, l_sun), 0.0);
+        if (n_dot_l > 0.0) {
+            let lit = textureLoad(shadow_in, coord, 0).r;
+            if (lit > 0.0) {
+                let brdf = restir_brdf(
+                    s.shade_n,
+                    s.v,
+                    l_sun,
+                    s.diffuse_albedo,
+                    s.roughness,
+                    s.f0,
+                );
+                sun_direct = brdf * light_table.sun_radiance_power.rgb * n_dot_l * lit;
+            }
+        }
+    }
+
+    // 2. Spatial neighbour resampling over emissive voxel reservoirs using O(K)
+    //    unbiased Pairwise MIS + normal/depth edge rejection + final S64 shadow ray.
+    var emissive_direct = vec3<f32>(0.0);
+    if (light_table.emissive_count == 0u || light_table.total_emissive_power <= 0.0) {
+        reservoirs_out[out_idx] = restir_empty_di_reservoir();
+        textureStore(di_out, coord, vec4<f32>(sun_direct, 1.0));
+        return;
+    }
+
+    let r_c = reservoirs_in[out_idx];
+    let rnd_sp = stbn_sample4(gid, params.frame_index, 6u);
+    let rnd_vis = stbn_sample4(gid, params.frame_index, 7u);
+    let taps = max(restir.spatial_taps, 1u);
+    let max_m = max(restir.max_temporal_m, 1u);
+    let m_c = f32(max(r_c.m, 1u));
+    let limit = vec2<i32>(max(i32(params.width) - 1, 0), max(i32(params.height) - 1, 0));
+
+    var w_sum = 0.0;
+    var chosen_idx = RESTIR_INVALID_LIGHT;
+    var chosen_pdf = 0.0;
+    var valid_neighbors = 0u;
+    var m_c_accum = 0.0;
+
+    for (var k = 0u; k < taps; k += 1u) {
+        let angle = (f32(k) + rnd_sp.x) * (6.28318530718 / f32(taps));
+        let radius = sqrt(fract(rnd_sp.y + f32(k) * STBN_GOLDEN_RATIO)) * DI_SPATIAL_RADIUS_PX;
+        let offset = vec2<i32>(
+            i32(round(cos(angle) * radius)),
+            i32(round(sin(angle) * radius)),
+        );
+        let q_coord = coord + offset;
+        if (any(q_coord < vec2<i32>(0, 0)) || any(q_coord > limit) || all(q_coord == coord)) {
+            continue;
+        }
+        let s_q = load_surface(q_coord);
+        if (!s_q.valid) {
+            continue;
+        }
+        let depth_rel = abs(s_q.depth - s.depth) / max(s.depth, 0.5);
+        if (dot(s.geom_n, s_q.geom_n) < 0.9 || depth_rel > 0.08) {
+            continue;
+        }
+        let r_q = reservoirs_in[reservoir_index(q_coord)];
+        if (r_q.m == 0u) {
+            continue;
+        }
+
+        valid_neighbors += 1u;
+        let m_q = f32(min(r_q.m, max_m));
+
+        // Canonical MIS contribution against neighbour q's domain.
+        if (r_c.light_index != RESTIR_INVALID_LIGHT && r_c.target_pdf > 0.0 && r_c.weight > 0.0) {
+            let p_q_yc = eval_target_pdf(s_q, r_c.light_index);
+            let denom_c = m_c * r_c.target_pdf + m_q * p_q_yc;
+            m_c_accum += select(1.0, (m_c * r_c.target_pdf) / denom_c, denom_c > 1e-12);
+        } else {
+            m_c_accum += 1.0;
+        }
+
+        // Neighbour q's sample shifted to centre c.
+        if (r_q.light_index != RESTIR_INVALID_LIGHT
+            && r_q.light_index < light_table.emissive_count
+            && r_q.weight > 0.0
+            && r_q.target_pdf > 0.0)
+        {
+            let p_c_yq = eval_target_pdf(s, r_q.light_index);
+            if (p_c_yq > 0.0) {
+                let denom_q = m_q * r_q.target_pdf + m_c * p_c_yq;
+                let mis_q = select(0.0, (m_q * r_q.target_pdf) / denom_q, denom_q > 1e-12);
+                let w_q = mis_q * p_c_yq * r_q.weight;
+                w_sum += w_q;
+                if (w_q > 0.0) {
+                    let u_sel = fract(rnd_sp.z + f32(k + 1u) * STBN_GOLDEN_RATIO);
+                    if (u_sel * w_sum < w_q) {
+                        chosen_idx = r_q.light_index;
+                        chosen_pdf = p_c_yq;
+                    }
+                }
+            }
+        }
+    }
+
+    var final_r = r_c;
+    if (valid_neighbors > 0u) {
+        if (r_c.light_index != RESTIR_INVALID_LIGHT && r_c.target_pdf > 0.0 && r_c.weight > 0.0) {
+            let w_c = m_c_accum * r_c.target_pdf * r_c.weight;
+            w_sum += w_c;
+            if (w_c > 0.0 && rnd_sp.w * w_sum < w_c) {
+                chosen_idx = r_c.light_index;
+                chosen_pdf = r_c.target_pdf;
+            }
+        }
+
+        final_r = restir_empty_di_reservoir();
+        final_r.m = min(r_c.m, max_m);
+        if (chosen_idx != RESTIR_INVALID_LIGHT && chosen_pdf > 0.0 && w_sum > 0.0) {
+            final_r.light_index = chosen_idx;
+            final_r.target_pdf = chosen_pdf;
+            final_r.weight = (w_sum / f32(valid_neighbors)) / chosen_pdf;
+        }
+    }
+
+    // 3. Final S64 shadow visibility ray (guards against spatial light bleeding
+    //    and verifies dynamic/temporal visibility on the winning emissive light).
+    if (final_r.light_index != RESTIR_INVALID_LIGHT
+        && final_r.light_index < light_table.emissive_count
+        && final_r.weight > 0.0)
+    {
+        let light = light_table.lights[final_r.light_index];
+        let visible = restir_trace_light_visibility(s.surf_pos, s.geom_n, light, rnd_vis.xy);
+        if (visible) {
+            let contrib = restir_eval_emissive_radiance(
+                s.surf_pos,
+                s.geom_n,
+                s.shade_n,
+                s.v,
+                s.diffuse_albedo,
+                s.roughness,
+                s.f0,
+                light,
+            );
+            emissive_direct = contrib * final_r.weight;
+        } else {
+            final_r.weight = 0.0;
+        }
+    }
+
+    reservoirs_out[out_idx] = final_r;
+    textureStore(di_out, coord, vec4<f32>(sun_direct + emissive_direct, 1.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    if (restir.mode == 0u) {
+        run_initial_temporal(gid.xy, coord);
+    } else {
+        run_spatial_and_resolve(gid.xy, coord);
+    }
+}

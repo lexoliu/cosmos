@@ -2,11 +2,13 @@
 name = "cosmos-test-harness"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 
 [dependencies]
 anyhow.workspace = true
 bitcode.workspace = true
+blake3.workspace = true
 bytemuck.workspace = true
 clap.workspace = true
 tokio.workspace = true

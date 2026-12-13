@@ -2,6 +2,7 @@
 name = "cosmos-industry"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 
 [dependencies]
@@ -11,9 +12,15 @@ toml.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
+petgraph.workspace = true
+glam.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
 cosmos-simulate = { path = "../simulate" }
+cosmos-physics = { path = "../physics" }
 
 [dev-dependencies]
 proptest.workspace = true
+
+[lints]
+workspace = true

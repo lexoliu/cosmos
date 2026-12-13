@@ -14,6 +14,16 @@
 //! - `eye_adapt_cave`: 64-bin parallel histogram reduction + frame-rate-independent asymmetric
 //!   `dt`-scaled pupil adaptation (1 s dark->bright, 5 s bright->dark)
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::suboptimal_flops,
+    clippy::significant_drop_tightening,
+    clippy::large_stack_arrays,
+    reason = "test-only GPU verification math mirrors WGSL f32 formulas and holds shared GPU lock for test duration"
+)]
+
 use std::future::Future;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -79,7 +89,7 @@ fn shared_test_gpu() -> MutexGuard<'static, TestGpu> {
         Mutex::new(TestGpu { device, queue })
     })
     .lock()
-    .unwrap_or_else(|e| e.into_inner())
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn shared_baseline_gpu_no_f16() -> MutexGuard<'static, TestGpu> {
@@ -98,7 +108,7 @@ fn shared_baseline_gpu_no_f16() -> MutexGuard<'static, TestGpu> {
         Mutex::new(TestGpu { device, queue })
     })
     .lock()
-    .unwrap_or_else(|e| e.into_inner())
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn water_and_scene_palette() -> Vec<MaterialGpu> {
@@ -108,21 +118,36 @@ fn water_and_scene_palette() -> Vec<MaterialGpu> {
         MaterialGpu {
             albedo_roughness: [0.92, 0.88, 0.84, 0.85],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0, 0.0, 0.0, 0.0],
+            subsurface_color_pad: [0.0; 4],
         },
         // 2: dark matte basalt (for cave / occluder / bloom surround)
         MaterialGpu {
             albedo_roughness: [0.02, 0.02, 0.02, 0.95],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            absorption_subsurface: [0.0, 0.0, 0.0, 0.0],
+            subsurface_color_pad: [0.0; 4],
         },
         // 3: bright emissive beacon (for bloom & HDR headroom)
         MaterialGpu {
             albedo_roughness: [1.0, 0.55, 0.15, 0.3],
             metallic_emission_opacity_ior: [0.0, 18.0, 1.0, 1.5],
+            absorption_subsurface: [0.0, 0.0, 0.0, 0.0],
+            subsurface_color_pad: [0.0; 4],
         },
-        // 4: physical liquid water matching assets/materials.toml (opacity 0.4, IOR 1.333)
+        // 4: opaque metal placeholder (matches assets/materials.toml id = 4 iron)
+        MaterialGpu {
+            albedo_roughness: [0.56, 0.57, 0.58, 0.35],
+            metallic_emission_opacity_ior: [1.0, 0.0, 1.0, 2.5],
+            absorption_subsurface: [0.0, 0.0, 0.0, 0.0],
+            subsurface_color_pad: [0.0; 4],
+        },
+        // 5: physical liquid water matching assets/materials.toml (id = 5, opacity 0.4, IOR 1.333)
         MaterialGpu {
             albedo_roughness: [0.08, 0.18, 0.28, 0.02],
             metallic_emission_opacity_ior: [0.0, 0.0, 0.4, 1.333],
+            absorption_subsurface: [0.38, 0.13, 0.055, 0.0],
+            subsurface_color_pad: [0.0; 4],
         },
     ]
 }
@@ -406,7 +431,7 @@ fn water_flat_waves_fresnel_depth_refraction_and_tir() {
                 tank[LocalPos::new(x as u8, y as u8, z as u8).to_index()] = 1; // stone seabed
             }
             for y in (bed_y + 1)..=15 {
-                tank[LocalPos::new(x as u8, y as u8, z as u8).to_index()] = 4; // liquid water
+                tank[LocalPos::new(x as u8, y as u8, z as u8).to_index()] = 5; // liquid water
             }
         }
     }

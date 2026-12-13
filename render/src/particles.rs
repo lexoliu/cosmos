@@ -22,17 +22,29 @@ pub const MAX_EMITTER_COMMANDS: usize = 256;
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParticleEmitterType {
+    /// Solid rock/material fragments ejected when breaking voxels.
     MiningDebris = 0,
+    /// Subtle dust puff emitted on voxel placement.
     BlockPlace = 1,
+    /// Buoyant self-luminous fire embers and flames.
     Fire = 2,
+    /// Rising alpha-blended smoke plume coupled to wind.
     Smoke = 3,
+    /// High-velocity incandescent metallic sparks with bounce restitution.
     Sparks = 4,
+    /// Fast wind-driven precipitation streaks.
     Rain = 5,
+    /// Gently drifting snow flakes.
     Snow = 6,
+    /// High-energy additive thruster exhaust jet.
     ThrusterExhaust = 7,
+    /// Omnidirectional blast burst.
     Explosion = 8,
+    /// Ballistic water droplets from surface impacts.
     WaterSplash = 9,
+    /// Wind-tossed foliage flakes.
     LeafRustle = 10,
+    /// Rising incandescent magma bubbles.
     LavaBubble = 11,
 }
 
@@ -52,26 +64,44 @@ impl ParticleEmitterType {
 /// CPU-side emitter request queued for the next GPU particle emit dispatch.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParticleEmitterRequest {
+    /// Gameplay particle category selecting default physics/blend behavior.
     pub emitter_type: ParticleEmitterType,
+    /// Emitter origin in world coordinates (metres).
     pub origin_m: [f32; 3],
+    /// Half-extent of random spawn jitter around `origin_m` (metres).
     pub origin_spread_m: f32,
+    /// Base initial velocity vector (m/s).
     pub velocity_m_s: [f32; 3],
+    /// Random per-particle velocity jitter magnitude (m/s).
     pub velocity_jitter_m_s: f32,
+    /// Linear HDR RGBA particle radiance/color and opacity.
     pub color: [f32; 4],
+    /// Billboard diameter in metres.
     pub size_m: f32,
+    /// Initial particle lifetime in seconds.
     pub life_s: f32,
+    /// Aerodynamic drag coefficient (s⁻¹).
     pub drag: f32,
+    /// Multiplier applied to planetary radial gravity (negative for buoyancy).
     pub gravity_scale: f32,
+    /// Coefficient of restitution `[0, 1]` on S64 voxel collisions.
     pub bounce_restitution: f32,
+    /// Number of particles to emit from the GPU free list.
     pub count: u32,
+    /// Deterministic per-burst PRNG seed.
     pub seed: u32,
     /// Override blend mode (`None` uses `emitter_type.is_additive()`).
     pub additive_override: Option<bool>,
 }
 
 impl ParticleEmitterRequest {
+    /// Build a tuned Spec 05 preset emitter request for `emitter_type`.
     #[must_use]
-    pub fn preset(
+    #[expect(
+        clippy::too_many_lines,
+        reason = "explicit physical parameter table for all 12 Spec 05 particle categories"
+    )]
+    pub const fn preset(
         emitter_type: ParticleEmitterType,
         origin_m: [f32; 3],
         count: u32,
@@ -278,10 +308,15 @@ impl ParticleEmitterRequest {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct ParticleGpu {
+    /// `xyz` = world position (m), `w` = billboard size (m).
     pub pos_size: [f32; 4],
+    /// `xyz` = velocity (m/s), `w` = remaining lifetime (s).
     pub vel_life: [f32; 4],
+    /// Linear HDR RGBA radiance/albedo and opacity.
     pub color: [f32; 4],
+    /// `[emitter_type, alive_flag, additive_flag, seed]`.
     pub meta: [u32; 4],
+    /// `[max_life_s, drag, gravity_scale, bounce_restitution]`.
     pub phys: [f32; 4],
 }
 
@@ -343,6 +378,14 @@ pub struct ParticleSystem {
 }
 
 impl ParticleSystem {
+    /// Allocate the 100,000-slot particle pool, atomic free-list stack, 16×16
+    /// screen tile-binning buffers, and emit/update/bin/render compute pipelines.
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_possible_wrap,
+        reason = "MAX_PARTICLES (100_000) fits in i32 and explicit bind-group layouts mirror WGSL"
+    )]
     pub fn new(device: &wgpu::Device, max_width: u32, max_height: u32) -> Self {
         let particles_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("particles pool 100k"),
@@ -541,7 +584,13 @@ impl ParticleSystem {
                 u32::from(additive),
             ],
             dispatch_bounce: [
-                start as f32,
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "pending_total_emit is bounded by MAX_PARTICLES (100_000), exact in f32"
+                )]
+                {
+                    start as f32
+                },
                 req.bounce_restitution.clamp(0.0, 1.0),
                 0.0,
                 0.0,
@@ -550,6 +599,10 @@ impl ParticleSystem {
     }
 
     /// Reset all particles and restore the 100k free-list stack.
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "MAX_PARTICLES (100_000) fits cleanly in i32"
+    )]
     pub fn clear_all(&mut self, queue: &wgpu::Queue) {
         self.pending_commands.clear();
         self.pending_total_emit = 0;
@@ -569,6 +622,7 @@ impl ParticleSystem {
         );
     }
 
+    /// Storage buffer containing `[free_count, alive_count, command_count, total_to_emit]`.
     #[must_use]
     pub const fn counters_buffer(&self) -> &wgpu::Buffer {
         &self.counters_buf
@@ -576,7 +630,12 @@ impl ParticleSystem {
 
     /// Encode `particle_emit`, `particle_update`, `particle_bin`, and tile-sorted
     /// `particle_render` (`hdr_in` -> `hdr_out`).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        reason = "explicit bind-group wiring for emit/update/bin/render passes; command count <= MAX_EMITTER_COMMANDS (256)"
+    )]
     pub fn encode_passes(
         &mut self,
         device: &wgpu::Device,
@@ -829,12 +888,12 @@ fn make_pipeline(
         layout: Some(&layout),
         module: shader,
         entry_point: Some(entry_point),
-        compilation_options: Default::default(),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
         cache: None,
     })
 }
 
-fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+const fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -847,7 +906,7 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+const fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -860,7 +919,7 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn tex_2d_unfilterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+const fn tex_2d_unfilterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -873,7 +932,7 @@ fn tex_2d_unfilterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn storage_2d_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
+const fn storage_2d_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,

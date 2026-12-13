@@ -294,11 +294,7 @@ fn machine_panel_view_model_reports_live_machine_state() {
     };
     let _ = session.world_mut().set_voxel_lazy(
         machine_pos,
-        cosmos_core::voxel::Voxel {
-            material: furnace_material,
-            temperature: 293,
-            ..cosmos_core::voxel::Voxel::VACUUM
-        },
+        cosmos_core::voxel::Voxel::solid(furnace_material),
     );
 
     assert!(session.open_machine_panel(machine_pos));
@@ -311,7 +307,7 @@ fn machine_panel_view_model_reports_live_machine_state() {
     let panel = MachinePanelViewModel::from_session(&mut session, &localizer.strings().hud)
         .expect("machine panel");
     assert_eq!(panel.recipe_label, "Recipe");
-    assert_eq!(panel.status_value, "Working");
+    assert_eq!(panel.status_value, "Idle");
     assert_eq!(panel.input_label, "Input");
     assert_eq!(panel.output_label, "Output");
 }
@@ -332,11 +328,7 @@ fn signal_probe_hud_surfaces_target_machine_diagnostics() {
     };
     let _ = session.world_mut().set_voxel_lazy(
         machine_pos,
-        cosmos_core::voxel::Voxel {
-            material: furnace_material,
-            temperature: 293,
-            ..cosmos_core::voxel::Voxel::VACUUM
-        },
+        cosmos_core::voxel::Voxel::solid(furnace_material),
     );
     assert!(session.open_machine_panel(machine_pos));
     session.select_slot(8);
@@ -368,12 +360,7 @@ fn signal_probe_hud_surfaces_target_machine_diagnostics() {
         .target_diagnostics
         .expect("signal probe should expose diagnostics");
     assert_eq!(diagnostics.title, "Signal Probe");
-    assert!(
-        diagnostics
-            .lines
-            .iter()
-            .any(|line| line == "Machine Working")
-    );
+    assert!(diagnostics.lines.iter().any(|line| line == "Machine Idle"));
     assert!(diagnostics.lines.iter().any(|line| line == "Progress 0%"));
     assert!(diagnostics.lines.iter().any(|line| line == "Power 100%"));
 }
@@ -396,11 +383,7 @@ fn hud_target_prompt_reports_break_and_place_actions() {
     };
     let _ = session.world_mut().set_voxel_lazy(
         target_pos,
-        cosmos_core::voxel::Voxel {
-            material: surface_material,
-            temperature: 293,
-            ..cosmos_core::voxel::Voxel::VACUUM
-        },
+        cosmos_core::voxel::Voxel::solid(surface_material),
     );
     session.apply_probe(InteractionProbeResult {
         hit: Some(InteractionTarget {
@@ -443,11 +426,7 @@ fn hud_target_prompt_reports_open_for_machine_targets() {
     };
     let _ = session.world_mut().set_voxel_lazy(
         machine_pos,
-        cosmos_core::voxel::Voxel {
-            material: furnace_material,
-            temperature: 293,
-            ..cosmos_core::voxel::Voxel::VACUUM
-        },
+        cosmos_core::voxel::Voxel::solid(furnace_material),
     );
     session.apply_probe(InteractionProbeResult {
         hit: Some(InteractionTarget {

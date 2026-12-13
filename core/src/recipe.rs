@@ -142,7 +142,7 @@ mod tests {
             "/../assets/recipes.toml"
         )))
         .expect("parse recipes.toml");
-        assert_eq!(recipes.len(), 2);
+        assert!(recipes.len() >= 11);
         assert_eq!(
             recipes.get(0).expect("first recipe").name.as_ref(),
             "iron_ingot"

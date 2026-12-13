@@ -1,11 +1,23 @@
+//! Deterministic voxel simulation subsystems for Cosmos.
+//!
+//! Includes active-chunk scheduling, 3D thermal transport, enthalpy-conserving
+//! phase change, fluids, granular media, combustion, chemistry, and weather.
+
+/// Per-subsystem active-chunk tracking and checkerboard Morton scheduling.
 pub mod active;
+/// Oxygen-coupled combustion passes.
 pub mod burning;
+/// Pairwise interface chemical reactions.
 pub mod chemistry;
-pub(crate) mod compat;
+/// Liquid and gas radial fluid solver.
 pub mod fluid;
+/// Falling and sliding granular material solver.
 pub mod granular;
+/// Pressure-adjusted Clausius-Clapeyron phase-change solver.
 pub mod phase;
+/// 3D thermal conduction, radial Rayleigh convection, and Stefan-Boltzmann radiation.
 pub mod thermal;
+/// Planetary wind and precipitation simulation.
 pub mod weather;
 
 pub use active::{
@@ -47,17 +59,11 @@ mod tests {
             "/../assets/materials.toml"
         )))
         .expect("parse materials");
+        let water = materials.id_of("water").expect("water material");
         let mut world = VoxelWorld::new();
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let pos = WorldPos { x: 0, y: 0, z: 0 };
-        let _ = world.set_voxel(
-            pos,
-            Voxel {
-                material: 4,
-                temperature: 400,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(pos, Voxel::solid(water).with_temperature_kelvin(400.0));
 
         let stats = step_phase_change(&mut world, &[coord], &materials);
         assert!(stats.changed_voxels >= 1);

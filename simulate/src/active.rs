@@ -10,13 +10,14 @@ use cosmos_core::material::{MaterialRegistry, Phase};
 use cosmos_core::signal::SignalBehavior;
 use cosmos_core::voxel::{MaterialId, Voxel};
 
-use crate::compat::{voxel_fluid_type, voxel_pressure_pa, voxel_temperature_k};
-
 /// Default number of consecutive idle ticks before a chunk sleeps in a subsystem.
 pub const DEFAULT_IDLE_SLEEP_TICKS: u32 = 16;
 
 /// Number of 3D checkerboard parity colours (`(x & 1, y & 1, z & 1)`).
 pub const CHECKERBOARD_COLORS: usize = 8;
+
+const MAX_LOCAL_COORD: u8 = 31;
+const _: () = assert!(CHUNK_SIZE == 32);
 
 /// Simulation subsystems tracked by [`ActiveChunks`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Enum)]
@@ -171,7 +172,7 @@ impl ActiveChunks {
         local: LocalPos,
     ) {
         self.activate(kind, coord);
-        let max_local = (CHUNK_SIZE - 1) as u8;
+        let max_local = MAX_LOCAL_COORD;
         if local.x == 0 {
             self.activate(
                 kind,
@@ -255,10 +256,10 @@ impl ActiveChunks {
     ) {
         let (coord, local) = world_pos.to_chunk_and_local();
 
-        let prev_fluid = voxel_fluid_type(&prev);
-        let next_fluid = voxel_fluid_type(&next);
-        let temp_changed = (voxel_temperature_k(&prev) - voxel_temperature_k(&next)).abs() > 0.0;
-        let pressure_changed = (voxel_pressure_pa(&prev) - voxel_pressure_pa(&next)).abs() > 0.0;
+        let prev_fluid = prev.fluid_type;
+        let next_fluid = next.fluid_type;
+        let temp_changed = (prev.temperature_kelvin() - next.temperature_kelvin()).abs() > 0.0;
+        let pressure_changed = (prev.pressure_pascal() - next.pressure_pascal()).abs() > 0.0;
         let solid_changed = prev.material != next.material;
         let fluid_changed = prev_fluid != next_fluid || prev.fluid_level != next.fluid_level;
 
@@ -305,7 +306,10 @@ impl ActiveChunks {
         if def.granular {
             self.activate_with_boundary_neighbors(SimKind::Granular, coord, local);
         }
-        if matches!(def.phase_at_293k, Phase::Liquid | Phase::Gas) {
+        if matches!(
+            def.phase_at_293k,
+            Phase::Liquid | Phase::Gas | Phase::Plasma
+        ) {
             self.activate_with_boundary_neighbors(SimKind::Fluid, coord, local);
         }
         if def.ignition_point.is_some_and(|t| t > 0.0) {
@@ -450,9 +454,9 @@ impl ActiveChunks {
 /// negative and positive coordinates.
 #[must_use]
 pub const fn chunk_morton_code(coord: ChunkCoord) -> u128 {
-    let bx = (coord.x as u32) ^ 0x8000_0000;
-    let by = (coord.y as u32) ^ 0x8000_0000;
-    let bz = (coord.z as u32) ^ 0x8000_0000;
+    let bx = coord.x.cast_unsigned() ^ 0x8000_0000;
+    let by = coord.y.cast_unsigned() ^ 0x8000_0000;
+    let bz = coord.z.cast_unsigned() ^ 0x8000_0000;
     spread_bits_32_to_96(bx) | (spread_bits_32_to_96(by) << 1) | (spread_bits_32_to_96(bz) << 2)
 }
 
@@ -471,7 +475,10 @@ const fn spread_bits_32_to_96(v: u32) -> u128 {
 /// Adjacent chunks along any cardinal axis always receive distinct colours.
 #[must_use]
 pub const fn checkerboard_color(coord: ChunkCoord) -> usize {
-    ((coord.x & 1) as usize) | (((coord.y & 1) as usize) << 1) | (((coord.z & 1) as usize) << 2)
+    let px = (coord.x & 1).cast_unsigned() as usize;
+    let py = (coord.y & 1).cast_unsigned() as usize;
+    let pz = (coord.z & 1).cast_unsigned() as usize;
+    px | (py << 1) | (pz << 2)
 }
 
 /// Returns a deduplicated list of `coords` sorted by sign-biased Morton code.
@@ -521,7 +528,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use cosmos_core::coord::{CHUNK_SIZE, ChunkCoord, LocalPos, WorldPos};
+    use cosmos_core::coord::{ChunkCoord, LocalPos, WorldPos};
     use cosmos_core::direction::Direction;
     use cosmos_core::material::MaterialRegistry;
     use cosmos_core::voxel::Voxel;
@@ -573,19 +580,11 @@ mod tests {
 
         // Place granular soil on the +X boundary of chunk (0,0,0) -> wakes (1,0,0).
         let boundary_pos = WorldPos {
-            x: (CHUNK_SIZE - 1) as i64,
+            x: cosmos_core::coord::CHUNK_SIZE_I64 - 1,
             y: 4,
             z: 4,
         };
-        active.on_voxel_modified(
-            boundary_pos,
-            Voxel::VACUUM,
-            Voxel {
-                material: dirt,
-                ..Voxel::VACUUM
-            },
-            &materials,
-        );
+        active.on_voxel_modified(boundary_pos, Voxel::VACUUM, Voxel::solid(dirt), &materials);
         let origin = ChunkCoord { x: 0, y: 0, z: 0 };
         let east = ChunkCoord { x: 1, y: 0, z: 0 };
         let west = ChunkCoord { x: -1, y: 0, z: 0 };
@@ -602,10 +601,7 @@ mod tests {
         active.on_voxel_modified(
             WorldPos { x: 5, y: 5, z: 5 },
             Voxel::VACUUM,
-            Voxel {
-                material: wood,
-                ..Voxel::VACUUM
-            },
+            Voxel::solid(wood),
             &materials,
         );
         assert!(active.is_active(SimKind::Combustion, origin));
@@ -615,12 +611,7 @@ mod tests {
         active.on_voxel_modified(
             WorldPos { x: 5, y: 0, z: 5 },
             Voxel::VACUUM,
-            Voxel {
-                material: 0,
-                fluid_type: water as u8,
-                fluid_level: 255,
-                ..Voxel::VACUUM
-            },
+            Voxel::VACUUM.with_fluid(water, 255),
             &materials,
         );
         assert!(active.is_active(SimKind::Fluid, origin));

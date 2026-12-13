@@ -1,6 +1,8 @@
-//! 3D thermal solver: SoA property cache, harmonic-mean Fourier conduction with
-//! 3D FTCS stability substepping, radial Rayleigh convection, and
-//! Stefan-Boltzmann radiation with gas-band absorption.
+//! 3D thermal solver for voxel chunks.
+//!
+//! Implements a contiguous per-chunk property cache, harmonic-mean Fourier
+//! conduction with 3D FTCS stability substepping, radial Rayleigh convection,
+//! and Stefan-Boltzmann radiation with gas-band absorption.
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -10,14 +12,13 @@ use cosmos_core::coord::{
 };
 use cosmos_core::direction::Direction;
 use cosmos_core::material::{MaterialDef, MaterialRegistry, Phase};
-use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_core::sim::{SimSalt, chunk_rng, next_unit_f32};
+use cosmos_core::voxel::{
+    MAX_ENCODABLE_TEMPERATURE_KELVIN, MaterialId, Voxel, encode_temperature_kelvin,
+};
 use cosmos_voxel::{ChunkData, VoxelWorld};
 
 use crate::active::{checkerboard_groups_from_slice, sort_chunks_morton};
-use crate::compat::{
-    MAX_ENCODABLE_TEMPERATURE_K, SimSalt, chunk_rng, material_emissivity, set_voxel_temperature_k,
-    voxel_fluid_type, voxel_temperature_k,
-};
 
 /// Stefan-Boltzmann constant σ in W/(m²·K⁴).
 pub const STEFAN_BOLTZMANN_SIGMA: f64 = 5.670_374_419e-8;
@@ -39,6 +40,10 @@ const MAX_CONDUCTION_SUBSTEPS: u32 = 4096;
 
 /// Voxel edge length `L` in metres (1 voxel = 1 m exactly).
 const VOXEL_LENGTH_M: f64 = 1.0;
+
+/// Chunk edge size as `i32` for sign-safe neighbour arithmetic.
+const CHUNK_SIZE_I32: i32 = 32;
+const _: () = assert!(CHUNK_SIZE == 32);
 
 /// Effective physical phase of a voxel's active thermal medium.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -435,8 +440,9 @@ impl ThermalState {
         self.set_mass_remainder_kg(coord_b, local_b, mass_a);
     }
 
-    /// Ensures the contiguous `[ThermalProps; CHUNK_VOLUME]` cache for `chunk` is
-    /// present and up to date with the chunk's current materials and phase flags.
+    /// Ensures the chunk's contiguous `[ThermalProps; CHUNK_VOLUME]` cache is fresh.
+    ///
+    /// Rebuilds the cache only when materials, fluids, or phase flags change.
     pub fn ensure_chunk_cache(
         &mut self,
         chunk: &ChunkData,
@@ -455,9 +461,7 @@ impl ThermalState {
             let rebuilt = build_chunk_thermal_cache(chunk, self, materials, fingerprint);
             self.prop_caches.insert(coord, rebuilt);
         }
-        self.prop_caches
-            .get(&coord)
-            .expect("chunk thermal cache just populated")
+        &self.prop_caches[&coord]
     }
 }
 
@@ -473,7 +477,7 @@ pub fn effective_voxel_phase(
     if voxel.material != 0 {
         return (VoxelPhase::Solid, voxel.material);
     }
-    let fluid = voxel_fluid_type(voxel);
+    let fluid = voxel.fluid_type;
     if fluid == 0 || voxel.fluid_level == 0 {
         return (VoxelPhase::Vacuum, 0);
     }
@@ -487,7 +491,7 @@ pub fn effective_voxel_phase(
         .get(fluid)
         .map_or(Phase::Liquid, |def| def.phase_at_293k);
     match phase {
-        Phase::Gas => (VoxelPhase::Gas, fluid),
+        Phase::Gas | Phase::Plasma => (VoxelPhase::Gas, fluid),
         Phase::Solid | Phase::Liquid => (VoxelPhase::Liquid, fluid),
     }
 }
@@ -509,12 +513,12 @@ pub fn voxel_mass_kg(
     match phase {
         VoxelPhase::Vacuum => 0.0,
         VoxelPhase::Solid => f64::from(def.density) * VOXEL_LENGTH_M,
-        VoxelPhase::Liquid => {
-            (f64::from(def.density) * (f64::from(voxel.fluid_level) / 255.0) + rem).max(0.0)
-        }
-        VoxelPhase::Gas => {
-            (f64::from(def.density) * (f64::from(voxel.fluid_level) / 128.0) + rem).max(0.0)
-        }
+        VoxelPhase::Liquid => f64::from(def.density)
+            .mul_add(f64::from(voxel.fluid_level) / 255.0, rem)
+            .max(0.0),
+        VoxelPhase::Gas => f64::from(def.density)
+            .mul_add(f64::from(voxel.fluid_level) / 128.0, rem)
+            .max(0.0),
     }
 }
 
@@ -534,7 +538,7 @@ pub fn voxel_exact_temperature_k(
         .get(species)
         .map_or(0.0, |d| f64::from(d.specific_heat));
     let cap = mass * cp;
-    let base_k = f64::from(voxel_temperature_k(voxel));
+    let base_k = f64::from(voxel.temperature_kelvin());
     if cap > 0.0 {
         (base_k + state.sub_kelvin_energy_j(coord, local) / cap).max(0.0)
     } else {
@@ -578,7 +582,7 @@ pub fn thermal_props_for_voxel(
     let emissivity = if radiates_through {
         0.0
     } else {
-        material_emissivity(def)
+        def.emissivity.clamp(0.0, 1.0)
     };
     let absorption = def.optical.absorption;
     let gas_absorptivity = if phase == VoxelPhase::Gas {
@@ -591,7 +595,7 @@ pub fn thermal_props_for_voxel(
         species,
         phase,
         thermal_conductivity: def.thermal_conductivity.max(0.0),
-        density: mass_kg as f32,
+        density: f64_to_f32(mass_kg),
         specific_heat: def.specific_heat,
         heat_capacity_j_per_k,
         emissivity,
@@ -611,7 +615,7 @@ pub fn gas_band_absorptivity(absorption: [f32; 3]) -> f32 {
         let a = f64::from(coeff.max(0.0));
         sum += (1.0 - (-a * VOXEL_LENGTH_M).exp()).clamp(0.0, 1.0);
     }
-    (sum / 3.0) as f32
+    f64_to_f32(sum / 3.0)
 }
 
 /// Harmonic mean conductivity across a 1 m² voxel interface: `2 * k_a * k_b / (k_a + k_b)`.
@@ -640,19 +644,19 @@ pub fn chunk_radial_gravity(gravity: GravityField, coord: ChunkCoord) -> Option<
             }
         }
         GravityField::Planetary { center, mass_kg } => {
-            let half = (CHUNK_SIZE_I64 as f64) * 0.5;
-            let cx = (i64::from(coord.x) * CHUNK_SIZE_I64) as f64 + half;
-            let cy = (i64::from(coord.y) * CHUNK_SIZE_I64) as f64 + half;
-            let cz = (i64::from(coord.z) * CHUNK_SIZE_I64) as f64 + half;
+            let half = i64_to_f64(CHUNK_SIZE_I64) * 0.5;
+            let cx = i64_to_f64(i64::from(coord.x) * CHUNK_SIZE_I64) + half;
+            let cy = i64_to_f64(i64::from(coord.y) * CHUNK_SIZE_I64) + half;
+            let cz = i64_to_f64(i64::from(coord.z) * CHUNK_SIZE_I64) + half;
 
-            let dx = center.x as f64 - cx;
-            let dy = center.y as f64 - cy;
-            let dz = center.z as f64 - cz;
-            let r_sq = dx * dx + dy * dy + dz * dz;
+            let dx = i64_to_f64(center.x) - cx;
+            let dy = i64_to_f64(center.y) - cy;
+            let dz = i64_to_f64(center.z) - cz;
+            let r_sq = dx.mul_add(dx, dy.mul_add(dy, dz * dz));
             if r_sq < 1.0 {
                 return None;
             }
-            let g_local = (GRAVITATIONAL_CONSTANT * mass_kg / r_sq) as f32;
+            let g_local = f64_to_f32(GRAVITATIONAL_CONSTANT * mass_kg / r_sq);
             if g_local < MICROGRAVITY_THRESHOLD_M_S2 {
                 return None;
             }
@@ -692,7 +696,7 @@ pub fn rayleigh_swap_probability(
     dt_seconds: f32,
 ) -> f32 {
     let delta_t = t_low_k - t_high_k;
-    let t_mean = 0.5 * (t_low_k + t_high_k);
+    let t_mean = f64::midpoint(t_low_k, t_high_k);
     if delta_t <= 0.0 || t_mean <= 0.0 || g_local_m_s2 <= 0.0 || dt_seconds <= 0.0 {
         return 0.0;
     }
@@ -704,7 +708,7 @@ pub fn rayleigh_swap_probability(
     let vel_scale = (f64::from(g_local_m_s2) * VOXEL_LENGTH_M).sqrt();
     let denom = VOXEL_LENGTH_M + nu_kinematic / vel_scale;
     let p = (delta_t / t_mean) * vel_scale * f64::from(dt_seconds) / denom;
-    p.clamp(0.0, 1.0) as f32
+    f64_to_f32(p.clamp(0.0, 1.0))
 }
 
 /// Computes total thermal + latent energy (J) across all chunks in `coords`.
@@ -733,14 +737,16 @@ pub fn total_thermal_and_latent_energy_j(
             };
             let mass = voxel_mass_kg(&voxel, state, coord, local, materials);
             let cap = mass * f64::from(def.specific_heat);
-            let sensible = cap * f64::from(voxel_temperature_k(&voxel))
-                + state.sub_kelvin_energy_j(coord, local);
+            let sensible = cap.mul_add(
+                f64::from(voxel.temperature_kelvin()),
+                state.sub_kelvin_energy_j(coord, local),
+            );
             let phase_baseline = match phase {
                 VoxelPhase::Vacuum | VoxelPhase::Solid => 0.0,
                 VoxelPhase::Liquid => mass * f64::from(def.latent_heat_fusion.max(0.0)),
                 VoxelPhase::Gas => {
                     mass * (f64::from(def.latent_heat_fusion.max(0.0))
-                        + f64::from(crate::compat::material_latent_heat_vaporisation(def).max(0.0)))
+                        + f64::from(def.latent_heat_vaporization.max(0.0)))
                 }
             };
             let latent_rem = state.latent_heat_j(coord, local);
@@ -775,7 +781,7 @@ pub fn total_mass_kg(
 
 /// Executes one thermal tick without external state persistence.
 ///
-/// For cross-tick SoA cache reuse and `< 1e-6` sub-kelvin enthalpy conservation,
+/// For cross-tick `SoA` cache reuse and `< 1e-6` sub-kelvin enthalpy conservation,
 /// prefer [`step_thermal_with_state`].
 pub fn step_thermal(
     world: &mut VoxelWorld,
@@ -825,63 +831,23 @@ pub fn step_thermal_with_state(
     // Immutable slice of caches in deterministic Morton slot order for lock-free rayon reads.
     let caches: Vec<&ChunkThermalCache> = sorted_coords
         .iter()
-        .map(|coord| state.prop_caches.get(coord).expect("cache populated above"))
+        .filter_map(|coord| state.prop_caches.get(coord))
         .collect();
 
     // 2. Compute global 3D FTCS stability substep count across all active chunks.
-    let min_dt_sub = caches
-        .par_iter()
-        .enumerate()
-        .map(|(slot, cache)| {
-            chunk_min_stable_dt(
-                sorted_coords[slot],
-                cache,
-                &caches,
-                &coord_to_slot,
-                world,
-                state,
-                materials,
-            )
-        })
-        .reduce(|| f64::INFINITY, f64::min);
-
-    let substeps = if min_dt_sub.is_finite() && min_dt_sub > 0.0 && min_dt_sub < dt_total {
-        let raw = (dt_total / min_dt_sub).ceil();
-        if raw >= f64::from(MAX_CONDUCTION_SUBSTEPS) {
-            MAX_CONDUCTION_SUBSTEPS
-        } else {
-            (raw as u32).max(1)
-        }
-    } else {
-        1
-    };
+    let substeps = compute_conduction_substeps(
+        &sorted_coords,
+        &caches,
+        &coord_to_slot,
+        world,
+        state,
+        materials,
+        dt_total,
+    );
     let dt_sub = dt_total / f64::from(substeps);
 
     // 3. Initialize double-buffered exact f64 temperature arrays (including sub-kelvin remainders).
-    let mut temp_curr: Vec<Vec<f64>> = sorted_coords
-        .par_iter()
-        .enumerate()
-        .map(|(slot, &coord)| {
-            let chunk = world.get_chunk(coord).expect("chunk exists");
-            let props = caches[slot].props();
-            let mut temps = vec![0.0f64; CHUNK_VOLUME];
-            for &idx_u16 in caches[slot].non_vacuum_indices() {
-                let idx = usize::from(idx_u16);
-                let local = LocalPos::from_index(idx);
-                let voxel = chunk.get(local);
-                let cap = props[idx].heat_capacity_j_per_k;
-                let base_k = f64::from(voxel_temperature_k(&voxel));
-                let rem_j = state.sub_kelvin_energy_j(coord, local);
-                temps[idx] = if cap > 0.0 {
-                    (base_k + rem_j / cap).max(0.0)
-                } else {
-                    base_k
-                };
-            }
-            temps
-        })
-        .collect();
-
+    let mut temp_curr = init_temperature_buffers(&sorted_coords, &caches, world, state);
     let mut temp_next: Vec<Vec<f64>> = (0..sorted_coords.len())
         .map(|_| vec![0.0f64; CHUNK_VOLUME])
         .collect();
@@ -889,7 +855,6 @@ pub fn step_thermal_with_state(
     let mut chunk_radiated_j = vec![0.0f64; sorted_coords.len()];
     let mut chunk_boundary_masks = vec![0u8; sorted_coords.len()];
     let mut chunk_any_flux = vec![false; sorted_coords.len()];
-
     let t_env_k = f64::from(config.ambient_temperature_k.max(0.0));
 
     // 4. Execute `substeps` double-buffered conduction + Stefan-Boltzmann radiation iterations in parallel.
@@ -925,60 +890,16 @@ pub fn step_thermal_with_state(
     }
 
     // 5. Commit updated temperatures and exact sub-kelvin energy remainders in deterministic Morton order.
-    let mut updated_voxels = 0usize;
-    let mut changed_chunks = FxHashSet::default();
-    let mut boundary_flux_faces = FxHashMap::default();
-    let mut radiated_energy_j = 0.0f64;
-
-    for (slot, &coord) in sorted_coords.iter().enumerate() {
-        radiated_energy_j += chunk_radiated_j[slot];
-        if chunk_boundary_masks[slot] != 0 {
-            boundary_flux_faces.insert(coord, chunk_boundary_masks[slot]);
-        }
-        if !chunk_any_flux[slot] {
-            continue;
-        }
-
-        let props_copy = state
-            .prop_caches
-            .get(&coord)
-            .expect("cache exists")
-            .non_vacuum_indices
-            .clone();
-        let mut chunk_changed = false;
-
-        for idx_u16 in props_copy {
-            let idx = usize::from(idx_u16);
-            let local = LocalPos::from_index(idx);
-            let cap = state.prop_caches.get(&coord).expect("cache exists").props[idx]
-                .heat_capacity_j_per_k;
-            if cap <= 0.0 {
-                continue;
-            }
-            let exact_k = temp_curr[slot][idx].clamp(0.0, f64::from(MAX_ENCODABLE_TEMPERATURE_K));
-            let world_pos = coord.to_world_pos(local);
-            let mut voxel = world.get_voxel(world_pos);
-            let prev_raw = voxel.temperature;
-            set_voxel_temperature_k(&mut voxel, exact_k as f32);
-            let quantized_k = f64::from(voxel_temperature_k(&voxel));
-            let residual_j = (exact_k - quantized_k) * cap;
-
-            let prev_rem = state.sub_kelvin_energy_j(coord, local);
-            state.set_sub_kelvin_energy_j(coord, local, residual_j);
-
-            if voxel.temperature != prev_raw {
-                let _ = world.set_voxel(world_pos, voxel);
-                updated_voxels += 1;
-                chunk_changed = true;
-            } else if (residual_j - prev_rem).abs() > 1e-9 {
-                chunk_changed = true;
-            }
-        }
-
-        if chunk_changed {
-            changed_chunks.insert(coord);
-        }
-    }
+    let (updated_voxels, radiated_energy_j, mut changed_chunks, mut boundary_flux_faces) =
+        commit_temperature_buffers(
+            world,
+            state,
+            &sorted_coords,
+            &temp_curr,
+            &chunk_radiated_j,
+            &chunk_boundary_masks,
+            &chunk_any_flux,
+        );
 
     // 6. Radial Rayleigh buoyancy convection in deterministic 8-colour checkerboard Morton order.
     let convective_exchanges = run_radial_convection(
@@ -999,6 +920,148 @@ pub fn step_thermal_with_state(
         changed_chunks,
         boundary_flux_faces,
     }
+}
+
+fn compute_conduction_substeps(
+    sorted_coords: &[ChunkCoord],
+    caches: &[&ChunkThermalCache],
+    coord_to_slot: &FxHashMap<ChunkCoord, usize>,
+    world: &VoxelWorld,
+    state: &ThermalState,
+    materials: &MaterialRegistry,
+    dt_total: f64,
+) -> u32 {
+    let min_dt_sub = caches
+        .par_iter()
+        .enumerate()
+        .map(|(slot, cache)| {
+            chunk_min_stable_dt(
+                sorted_coords[slot],
+                cache,
+                caches,
+                coord_to_slot,
+                world,
+                state,
+                materials,
+            )
+        })
+        .reduce(|| f64::INFINITY, f64::min);
+
+    if min_dt_sub.is_finite() && min_dt_sub > 0.0 && min_dt_sub < dt_total {
+        let raw = (dt_total / min_dt_sub).ceil();
+        f64_to_u32_clamped(raw, 1, MAX_CONDUCTION_SUBSTEPS)
+    } else {
+        1
+    }
+}
+
+fn init_temperature_buffers(
+    sorted_coords: &[ChunkCoord],
+    caches: &[&ChunkThermalCache],
+    world: &VoxelWorld,
+    state: &ThermalState,
+) -> Vec<Vec<f64>> {
+    sorted_coords
+        .par_iter()
+        .enumerate()
+        .map(|(slot, &coord)| {
+            let mut temps = vec![0.0f64; CHUNK_VOLUME];
+            let Some(chunk) = world.get_chunk(coord) else {
+                return temps;
+            };
+            let props = caches[slot].props();
+            for &idx_u16 in caches[slot].non_vacuum_indices() {
+                let idx = usize::from(idx_u16);
+                let local = LocalPos::from_index(idx);
+                let voxel = chunk.get(local);
+                let cap = props[idx].heat_capacity_j_per_k;
+                let base_k = f64::from(voxel.temperature_kelvin());
+                let rem_j = state.sub_kelvin_energy_j(coord, local);
+                temps[idx] = if cap > 0.0 {
+                    (base_k + rem_j / cap).max(0.0)
+                } else {
+                    base_k
+                };
+            }
+            temps
+        })
+        .collect()
+}
+
+fn commit_temperature_buffers(
+    world: &mut VoxelWorld,
+    state: &mut ThermalState,
+    sorted_coords: &[ChunkCoord],
+    temp_curr: &[Vec<f64>],
+    chunk_radiated_j: &[f64],
+    chunk_boundary_masks: &[u8],
+    chunk_any_flux: &[bool],
+) -> (usize, f64, FxHashSet<ChunkCoord>, FxHashMap<ChunkCoord, u8>) {
+    let mut updated_voxels = 0usize;
+    let mut changed_chunks = FxHashSet::default();
+    let mut boundary_flux_faces = FxHashMap::default();
+    let mut radiated_energy_j = 0.0f64;
+
+    for (slot, &coord) in sorted_coords.iter().enumerate() {
+        radiated_energy_j += chunk_radiated_j[slot];
+        if chunk_boundary_masks[slot] != 0 {
+            boundary_flux_faces.insert(coord, chunk_boundary_masks[slot]);
+        }
+        if !chunk_any_flux[slot] {
+            continue;
+        }
+        let Some(cache) = state.prop_caches.get(&coord) else {
+            continue;
+        };
+        let indices_copy = cache.non_vacuum_indices.clone();
+        let mut chunk_changed = false;
+
+        for idx_u16 in indices_copy {
+            let idx = usize::from(idx_u16);
+            let local = LocalPos::from_index(idx);
+            let Some(cap) = state
+                .prop_caches
+                .get(&coord)
+                .map(|c| c.props[idx].heat_capacity_j_per_k)
+            else {
+                continue;
+            };
+            if cap <= 0.0 {
+                continue;
+            }
+            let exact_k =
+                temp_curr[slot][idx].clamp(0.0, f64::from(MAX_ENCODABLE_TEMPERATURE_KELVIN));
+            let world_pos = coord.to_world_pos(local);
+            let mut voxel = world.get_voxel(world_pos);
+            let prev_raw = encode_temperature_kelvin(voxel.temperature_kelvin());
+            voxel.set_temperature_kelvin(f64_to_f32(exact_k));
+            let quantized_k = f64::from(voxel.temperature_kelvin());
+            let next_raw = encode_temperature_kelvin(voxel.temperature_kelvin());
+            let residual_j = (exact_k - quantized_k) * cap;
+
+            let prev_rem = state.sub_kelvin_energy_j(coord, local);
+            state.set_sub_kelvin_energy_j(coord, local, residual_j);
+
+            if next_raw != prev_raw {
+                let _ = world.set_voxel(world_pos, voxel);
+                updated_voxels += 1;
+                chunk_changed = true;
+            } else if (residual_j - prev_rem).abs() > 1e-9 {
+                chunk_changed = true;
+            }
+        }
+
+        if chunk_changed {
+            changed_chunks.insert(coord);
+        }
+    }
+
+    (
+        updated_voxels,
+        radiated_energy_j,
+        changed_chunks,
+        boundary_flux_faces,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1070,71 +1133,14 @@ fn step_chunk_conduction_radiation(
 
             // Stefan-Boltzmann radiation with surrounding gas-band absorption.
             if radiation_enabled {
-                if !p_self.radiates_through && p_self.emissivity > 0.0 && n_props.radiates_through {
-                    if n_props.phase == VoxelPhase::Vacuum {
-                        let de_env = surface_to_env_radiation_j(
-                            f64::from(p_self.emissivity),
-                            1.0,
-                            t_self,
-                            t_env_k,
-                            cap_self,
-                            dt_sub,
-                        );
-                        if de_env != 0.0 {
-                            net_energy_j -= de_env;
-                            radiated_j += de_env;
-                            any_flux = true;
-                        }
-                    } else if n_props.phase == VoxelPhase::Gas {
-                        let alpha = f64::from(n_props.gas_absorptivity);
-                        let de_gas = surface_to_gas_radiation_j(
-                            f64::from(p_self.emissivity),
-                            alpha,
-                            t_self,
-                            t_neighbor,
-                            cap_self,
-                            n_props.heat_capacity_j_per_k,
-                            dt_sub,
-                        );
-                        let de_env = surface_to_env_radiation_j(
-                            f64::from(p_self.emissivity),
-                            1.0 - alpha,
-                            t_self,
-                            t_env_k,
-                            cap_self,
-                            dt_sub,
-                        );
-                        if de_gas != 0.0 || de_env != 0.0 {
-                            net_energy_j -= de_gas + de_env;
-                            radiated_j += de_env;
-                            any_flux = true;
-                            if crossed_boundary && de_gas != 0.0 {
-                                boundary_mask |= 1u8 << dir_bit;
-                            }
-                        }
-                    }
-                } else if p_self.phase == VoxelPhase::Gas
-                    && p_self.gas_absorptivity > 0.0
-                    && !n_props.radiates_through
-                    && n_props.emissivity > 0.0
-                {
-                    // Symmetric counterpart: gas absorbs exact `de_gas` emitted by neighbour surface.
-                    let alpha = f64::from(p_self.gas_absorptivity);
-                    let de_gas = surface_to_gas_radiation_j(
-                        f64::from(n_props.emissivity),
-                        alpha,
-                        t_neighbor,
-                        t_self,
-                        n_props.heat_capacity_j_per_k,
-                        cap_self,
-                        dt_sub,
-                    );
-                    if de_gas != 0.0 {
-                        net_energy_j += de_gas;
-                        any_flux = true;
-                        if crossed_boundary {
-                            boundary_mask |= 1u8 << dir_bit;
-                        }
+                let (rad_net, rad_env, rad_crossed) =
+                    evaluate_face_radiation(p_self, t_self, n_props, t_neighbor, t_env_k, dt_sub);
+                if rad_net != 0.0 || rad_env != 0.0 {
+                    net_energy_j += rad_net;
+                    radiated_j += rad_env;
+                    any_flux = true;
+                    if crossed_boundary && rad_crossed {
+                        boundary_mask |= 1u8 << dir_bit;
                     }
                 }
             }
@@ -1144,6 +1150,72 @@ fn step_chunk_conduction_radiation(
     }
 
     (radiated_j, boundary_mask, any_flux)
+}
+
+/// Evaluates Stefan-Boltzmann surface radiation and gas-band absorption across one face.
+///
+/// Returns `(net_energy_delta_for_self_j, escaped_to_env_j, exchanged_with_neighbor)`.
+fn evaluate_face_radiation(
+    p_self: ThermalProps,
+    t_self: f64,
+    n_props: ThermalProps,
+    t_neighbor: f64,
+    t_env_k: f64,
+    dt_sub: f64,
+) -> (f64, f64, bool) {
+    let cap_self = p_self.heat_capacity_j_per_k;
+    if !p_self.radiates_through && p_self.emissivity > 0.0 && n_props.radiates_through {
+        if n_props.phase == VoxelPhase::Vacuum {
+            let de_env = surface_to_env_radiation_j(
+                f64::from(p_self.emissivity),
+                1.0,
+                t_self,
+                t_env_k,
+                cap_self,
+                dt_sub,
+            );
+            return (-de_env, de_env, false);
+        }
+        if n_props.phase == VoxelPhase::Gas {
+            let alpha = f64::from(n_props.gas_absorptivity);
+            let de_gas = surface_to_gas_radiation_j(
+                f64::from(p_self.emissivity),
+                alpha,
+                t_self,
+                t_neighbor,
+                cap_self,
+                n_props.heat_capacity_j_per_k,
+                dt_sub,
+            );
+            let de_env = surface_to_env_radiation_j(
+                f64::from(p_self.emissivity),
+                1.0 - alpha,
+                t_self,
+                t_env_k,
+                cap_self,
+                dt_sub,
+            );
+            return (-(de_gas + de_env), de_env, de_gas != 0.0);
+        }
+    } else if p_self.phase == VoxelPhase::Gas
+        && p_self.gas_absorptivity > 0.0
+        && !n_props.radiates_through
+        && n_props.emissivity > 0.0
+    {
+        // Symmetric counterpart: gas absorbs exact `de_gas` emitted by neighbour surface.
+        let alpha = f64::from(p_self.gas_absorptivity);
+        let de_gas = surface_to_gas_radiation_j(
+            f64::from(n_props.emissivity),
+            alpha,
+            t_neighbor,
+            t_self,
+            n_props.heat_capacity_j_per_k,
+            cap_self,
+            dt_sub,
+        );
+        return (de_gas, 0.0, de_gas != 0.0);
+    }
+    (0.0, 0.0, false)
 }
 
 /// Net radiative energy leaving a surface to a gas cell over `dt_sub` (J).
@@ -1205,10 +1277,12 @@ fn lookup_neighbor_thermal(
     let nx = i32::from(local.x) + dx;
     let ny = i32::from(local.y) + dy;
     let nz = i32::from(local.z) + dz;
-    let size = CHUNK_SIZE as i32;
 
-    if (0..size).contains(&nx) && (0..size).contains(&ny) && (0..size).contains(&nz) {
-        let n_local = LocalPos::new(nx as u8, ny as u8, nz as u8);
+    if (0..CHUNK_SIZE_I32).contains(&nx)
+        && (0..CHUNK_SIZE_I32).contains(&ny)
+        && (0..CHUNK_SIZE_I32).contains(&nz)
+    {
+        let n_local = local_from_i32_wrapped(nx, ny, nz);
         let n_idx = n_local.to_index();
         let slot = coord_to_slot[&coord];
         return (
@@ -1223,11 +1297,7 @@ fn lookup_neighbor_thermal(
         y: coord.y + dy,
         z: coord.z + dz,
     };
-    let n_local = LocalPos::new(
-        nx.rem_euclid(size) as u8,
-        ny.rem_euclid(size) as u8,
-        nz.rem_euclid(size) as u8,
-    );
+    let n_local = local_from_i32_wrapped(nx, ny, nz);
     let n_idx = n_local.to_index();
 
     if let Some(&n_slot) = coord_to_slot.get(&n_coord) {
@@ -1266,7 +1336,6 @@ fn chunk_min_stable_dt(
 ) -> f64 {
     let props_arr = cache.props();
     let mut min_dt = f64::INFINITY;
-    let size = CHUNK_SIZE as i32;
 
     for &idx_u16 in cache.non_vacuum_indices() {
         let idx = usize::from(idx_u16);
@@ -1292,11 +1361,11 @@ fn chunk_min_stable_dt(
             let nx = i32::from(local.x) + dx;
             let ny = i32::from(local.y) + dy;
             let nz = i32::from(local.z) + dz;
-            let k_neighbor = if (0..size).contains(&nx)
-                && (0..size).contains(&ny)
-                && (0..size).contains(&nz)
+            let k_neighbor = if (0..CHUNK_SIZE_I32).contains(&nx)
+                && (0..CHUNK_SIZE_I32).contains(&ny)
+                && (0..CHUNK_SIZE_I32).contains(&nz)
             {
-                let n_idx = LocalPos::new(nx as u8, ny as u8, nz as u8).to_index();
+                let n_idx = local_from_i32_wrapped(nx, ny, nz).to_index();
                 f64::from(props_arr[n_idx].thermal_conductivity)
             } else {
                 let n_coord = ChunkCoord {
@@ -1304,11 +1373,7 @@ fn chunk_min_stable_dt(
                     y: coord.y + dy,
                     z: coord.z + dz,
                 };
-                let n_local = LocalPos::new(
-                    nx.rem_euclid(size) as u8,
-                    ny.rem_euclid(size) as u8,
-                    nz.rem_euclid(size) as u8,
-                );
+                let n_local = local_from_i32_wrapped(nx, ny, nz);
                 if let Some(&n_slot) = coord_to_slot.get(&n_coord) {
                     f64::from(all_caches[n_slot].props()[n_local.to_index()].thermal_conductivity)
                 } else if let Some(n_chunk) = world.get_chunk(n_coord) {
@@ -1343,6 +1408,8 @@ fn run_radial_convection(
     changed_chunks: &mut FxHashSet<ChunkCoord>,
     boundary_flux_faces: &mut FxHashMap<ChunkCoord, u8>,
 ) -> usize {
+    type ChunkConvectionBatch = (ChunkCoord, Direction, Vec<(WorldPos, WorldPos)>);
+
     if matches!(config.gravity, GravityField::Microgravity) {
         return 0;
     }
@@ -1350,8 +1417,6 @@ fn run_radial_convection(
     let groups = checkerboard_groups_from_slice(sorted_coords);
     let mut swapped_positions: FxHashSet<WorldPos> = FxHashSet::default();
     let mut total_exchanges = 0usize;
-
-    type ChunkConvectionBatch = (ChunkCoord, Direction, Vec<(WorldPos, WorldPos)>);
 
     for group in &groups {
         if group.is_empty() {
@@ -1498,7 +1563,7 @@ fn collect_chunk_convection_swaps(
                 def.density,
                 config.dt_seconds,
             );
-            if p_swap > 0.0 && rng.next_f32() < p_swap {
+            if p_swap > 0.0 && next_unit_f32(&mut rng) < p_swap {
                 swaps.push((lower_pos, upper_pos));
                 used[index] = true;
                 if upper_coord == coord {
@@ -1533,7 +1598,7 @@ fn build_chunk_thermal_cache(
         let voxel = chunk.get(local);
         let entry = thermal_props_for_voxel(&voxel, state, coord, local, materials);
         if entry.phase != VoxelPhase::Vacuum {
-            non_vacuum_indices.push(index as u16);
+            non_vacuum_indices.push(u16::try_from(index).expect("CHUNK_VOLUME fits u16"));
         }
         props[index] = entry;
     }
@@ -1551,7 +1616,7 @@ fn build_chunk_thermal_cache(
 
 /// Fast content fingerprint of material/fluid occupancy and phase overrides for cache invalidation.
 ///
-/// Intentionally excludes temperature and pressure so pure thermal ticks reuse the SoA cache.
+/// Intentionally excludes temperature and pressure so pure thermal ticks reuse the `SoA` cache.
 fn chunk_material_fingerprint(chunk: &ChunkData, state: &ThermalState) -> u64 {
     const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
@@ -1571,8 +1636,11 @@ fn chunk_material_fingerprint(chunk: &ChunkData, state: &ThermalState) -> u64 {
     if let Some(ext) = chunk.ext.as_deref() {
         hash ^= 1;
         hash = hash.wrapping_mul(FNV_PRIME);
-        for bytes in ext.fluid_type.as_chunks::<8>().0 {
-            let word = u64::from_le_bytes(*bytes);
+        for word_chunk in ext.fluid_type.as_chunks::<4>().0 {
+            let word = u64::from(word_chunk[0])
+                | (u64::from(word_chunk[1]) << 16)
+                | (u64::from(word_chunk[2]) << 32)
+                | (u64::from(word_chunk[3]) << 48);
             hash ^= word;
             hash = hash.wrapping_mul(FNV_PRIME);
         }
@@ -1645,4 +1713,27 @@ pub fn thermal_diffusivity_m2_s(def: &MaterialDef) -> f64 {
     } else {
         0.0
     }
+}
+
+fn local_from_i32_wrapped(x: i32, y: i32, z: i32) -> LocalPos {
+    LocalPos::new(
+        u8::try_from(x.rem_euclid(CHUNK_SIZE_I32)).expect("wrapped x in 0..32"),
+        u8::try_from(y.rem_euclid(CHUNK_SIZE_I32)).expect("wrapped y in 0..32"),
+        u8::try_from(z.rem_euclid(CHUNK_SIZE_I32)).expect("wrapped z in 0..32"),
+    )
+}
+
+#[allow(clippy::cast_possible_truncation)]
+const fn f64_to_f32(value: f64) -> f32 {
+    value as f32
+}
+
+#[allow(clippy::cast_precision_loss)]
+const fn i64_to_f64(value: i64) -> f64 {
+    value as f64
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn f64_to_u32_clamped(value: f64, min: u32, max: u32) -> u32 {
+    value.clamp(f64::from(min), f64::from(max)) as u32
 }

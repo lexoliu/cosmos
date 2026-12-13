@@ -6,17 +6,14 @@ use rustc_hash::FxHashSet;
 
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::direction::Direction;
-use cosmos_core::material::{MaterialRegistry, Phase};
-use cosmos_core::voxel::MaterialId;
+use cosmos_core::material::{MaterialDef, MaterialRegistry, Phase};
+use cosmos_core::voxel::{
+    MAX_ENCODABLE_PRESSURE_PASCAL, MAX_ENCODABLE_TEMPERATURE_KELVIN, MaterialId,
+    STANDARD_ATMOSPHERE_PASCAL, Voxel,
+};
 use cosmos_voxel::VoxelWorld;
 
 use crate::active::checkerboard_groups_from_slice;
-use crate::compat::{
-    MAX_ENCODABLE_PRESSURE_PA, MAX_ENCODABLE_TEMPERATURE_K, STANDARD_PRESSURE_PA,
-    material_latent_heat_vaporisation, material_molar_mass, set_voxel_fluid_type,
-    set_voxel_pressure_pa, set_voxel_temperature_k, voxel_fluid_type, voxel_pressure_pa,
-    voxel_temperature_k,
-};
 use crate::thermal::{
     ThermalState, VoxelPhase, effective_voxel_phase, voxel_exact_temperature_k, voxel_mass_kg,
 };
@@ -33,6 +30,7 @@ pub const MAX_CC_PRESSURE_PA: f64 = 1_048_576.0;
 /// Number of log2-pressure knots stored per material in [`ClausiusClapeyronTable`].
 const CC_LUT_KNOTS: usize = 129;
 
+const CC_LUT_SEGMENTS_F64: f64 = 128.0;
 const LOG2_P_MIN: f64 = 0.0; // log2(1.0 Pa)
 const LOG2_P_MAX: f64 = 20.0; // log2(1_048_576.0 Pa)
 
@@ -63,12 +61,12 @@ impl ClausiusClapeyronTable {
     pub fn from_materials(materials: &MaterialRegistry) -> Self {
         let mut entries = Vec::with_capacity(materials.len());
         for raw_id in 0..materials.len() {
-            let id = raw_id as MaterialId;
+            let id = MaterialId::try_from(raw_id).unwrap_or(MaterialId::MAX);
             let def = &materials[id];
             let t_ref = f64::from(def.boiling_point);
             let t_melt = f64::from(def.melting_point.max(0.0));
-            let l_vap = f64::from(material_latent_heat_vaporisation(def).max(0.0));
-            let molar_mass = f64::from(material_molar_mass(def, id, materials).max(0.0));
+            let l_vap = f64::from(def.latent_heat_vaporization.max(0.0));
+            let molar_mass = f64::from(def.molar_mass.max(0.0));
             let delta_h_mol = l_vap * molar_mass;
 
             let mut inv_t_knots = [0.0f64; CC_LUT_KNOTS];
@@ -76,8 +74,9 @@ impl ClausiusClapeyronTable {
 
             if has_boiling {
                 for (i, slot) in inv_t_knots.iter_mut().enumerate() {
-                    let frac = (i as f64) / ((CC_LUT_KNOTS - 1) as f64);
-                    let log2_p = LOG2_P_MIN + frac * (LOG2_P_MAX - LOG2_P_MIN);
+                    let knot_index = f64::from(u32::try_from(i).unwrap_or(u32::MAX));
+                    let frac = knot_index / CC_LUT_SEGMENTS_F64;
+                    let log2_p = frac.mul_add(LOG2_P_MAX - LOG2_P_MIN, LOG2_P_MIN);
                     let p_pa = log2_p.exp2();
                     let t_boil = exact_clausius_clapeyron_k(t_ref, t_melt, delta_h_mol, p_pa);
                     *slot = 1.0 / t_boil;
@@ -106,21 +105,22 @@ impl ClausiusClapeyronTable {
         }
         let p = f64::from(pressure_pa).clamp(MIN_CC_PRESSURE_PA, MAX_CC_PRESSURE_PA);
         let log2_p = p.log2().clamp(LOG2_P_MIN, LOG2_P_MAX);
-        let scaled =
-            (log2_p - LOG2_P_MIN) / (LOG2_P_MAX - LOG2_P_MIN) * ((CC_LUT_KNOTS - 1) as f64);
-        let idx = (scaled.floor() as usize).min(CC_LUT_KNOTS - 2);
-        let frac = scaled - (idx as f64);
+        let scaled = (log2_p - LOG2_P_MIN) / (LOG2_P_MAX - LOG2_P_MIN) * CC_LUT_SEGMENTS_F64;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let idx =
+            (scaled.floor().clamp(0.0, CC_LUT_SEGMENTS_F64 - 1.0) as usize).min(CC_LUT_KNOTS - 2);
+        let frac = scaled - f64::from(u32::try_from(idx).unwrap_or(0));
 
-        let inv_t = curve.inv_t_knots[idx] * (1.0 - frac) + curve.inv_t_knots[idx + 1] * frac;
+        let inv_t = curve.inv_t_knots[idx].mul_add(1.0 - frac, curve.inv_t_knots[idx + 1] * frac);
         let t_k = if inv_t > 1e-9 {
             (1.0 / inv_t).clamp(
                 curve.melting_floor_k,
-                f64::from(MAX_ENCODABLE_TEMPERATURE_K),
+                f64::from(MAX_ENCODABLE_TEMPERATURE_KELVIN),
             )
         } else {
-            f64::from(MAX_ENCODABLE_TEMPERATURE_K)
+            f64::from(MAX_ENCODABLE_TEMPERATURE_KELVIN)
         };
-        t_k as f32
+        f64_to_f32(t_k)
     }
 }
 
@@ -136,13 +136,14 @@ pub fn exact_clausius_clapeyron_k(
         return 0.0;
     }
     let floor_k = t_melt_floor_k.max(1.0);
-    let ceil_k = f64::from(MAX_ENCODABLE_TEMPERATURE_K);
+    let ceil_k = f64::from(MAX_ENCODABLE_TEMPERATURE_KELVIN);
     if delta_h_vap_j_per_mol <= 0.0 {
         return t_boil_ref_k.clamp(floor_k, ceil_k);
     }
     let p = pressure_pa.clamp(MIN_CC_PRESSURE_PA, MAX_CC_PRESSURE_PA);
-    let ln_ratio = (p / f64::from(STANDARD_PRESSURE_PA)).ln();
-    let inv_t = (1.0 / t_boil_ref_k) - (MOLAR_GAS_CONSTANT / delta_h_vap_j_per_mol) * ln_ratio;
+    let ln_ratio = (p / f64::from(STANDARD_ATMOSPHERE_PASCAL)).ln();
+    let inv_t =
+        (-(MOLAR_GAS_CONSTANT / delta_h_vap_j_per_mol)).mul_add(ln_ratio, 1.0 / t_boil_ref_k);
     if inv_t <= 1.0 / ceil_k {
         ceil_k
     } else {
@@ -285,6 +286,23 @@ fn scan_phase_candidates(
     out
 }
 
+struct VoxelPhaseContext<'a> {
+    world_pos: WorldPos,
+    coord: ChunkCoord,
+    local: LocalPos,
+    species: MaterialId,
+    def: &'a MaterialDef,
+    mass: f64,
+    cap: f64,
+    t_exact: f64,
+    latent: f64,
+    t_melt: f64,
+    t_boil: f64,
+    l_fus: f64,
+    l_vap: f64,
+    molar_mass: f64,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_voxel_phase_change(
     world: &mut VoxelWorld,
@@ -312,216 +330,281 @@ fn apply_voxel_phase_change(
             break;
         }
 
-        let t_exact = voxel_exact_temperature_k(&voxel, state, coord, local, materials);
-        let latent = state.latent_heat_j(coord, local);
-        let t_melt = f64::from(def.melting_point);
-        let l_fus = f64::from(def.latent_heat_fusion.max(0.0));
-        let l_vap = f64::from(material_latent_heat_vaporisation(def).max(0.0));
         let p_local = effective_local_pressure_pa(world, world_pos, &voxel);
-        let t_boil = f64::from(cc_table.boiling_point_k(species, p_local));
-        let molar_mass = f64::from(material_molar_mass(def, species, materials).max(1e-6));
+        let ctx = VoxelPhaseContext {
+            world_pos,
+            coord,
+            local,
+            species,
+            def,
+            mass,
+            cap,
+            t_exact: voxel_exact_temperature_k(&voxel, state, coord, local, materials),
+            latent: state.latent_heat_j(coord, local),
+            t_melt: f64::from(def.melting_point),
+            t_boil: f64::from(cc_table.boiling_point_k(species, p_local)),
+            l_fus: f64::from(def.latent_heat_fusion.max(0.0)),
+            l_vap: f64::from(def.latent_heat_vaporization.max(0.0)),
+            molar_mass: f64::from(def.molar_mass.max(1e-6)),
+        };
 
-        match phase {
-            VoxelPhase::Vacuum => break,
-            VoxelPhase::Solid => {
-                if t_melt <= 0.0 || (t_exact <= t_melt && latent <= 0.0) {
-                    break;
-                }
-                let new_latent = latent + (t_exact - t_melt) * cap;
-                let required = mass * l_fus;
-                if new_latent <= 0.0 {
-                    let t_new = (t_melt + new_latent / cap).max(0.0);
-                    state.clear_latent_heat_j(coord, local);
-                    write_exact_temperature(&mut voxel, state, coord, local, t_new, cap);
-                    let _ = world.set_voxel(world_pos, voxel);
-                    report.changed_voxels += 1;
-                    report.changed_chunks.insert(coord);
-                    break;
-                } else if new_latent < required {
-                    state.set_latent_heat_j(coord, local, new_latent);
-                    write_exact_temperature(&mut voxel, state, coord, local, t_melt, cap);
-                    let _ = world.set_voxel(world_pos, voxel);
-                    report.changed_voxels += 1;
-                    report.changed_chunks.insert(coord);
-                    break;
-                } else {
-                    // Complete Solid -> Liquid melting transition, conserving mass and enthalpy.
-                    let rem_e = new_latent - required;
-                    let t_new = (t_melt + rem_e / cap).max(0.0);
-                    voxel.material = 0;
-                    set_voxel_fluid_type(&mut voxel, species);
-                    voxel.fluid_level = u8::MAX;
-                    state.set_vapor(coord, local, false);
-                    state.set_condensed_liquid(coord, local, def.phase_at_293k == Phase::Gas);
-                    state.clear_latent_heat_j(coord, local);
-                    state.set_mass_remainder_kg(coord, local, 0.0);
-                    write_exact_temperature(&mut voxel, state, coord, local, t_new, cap);
-                    let _ = world.set_voxel(world_pos, voxel);
-                    state.invalidate_chunk(coord);
-                    report.changed_voxels += 1;
-                    report.melted_voxels += 1;
-                    report.changed_chunks.insert(coord);
-                    // Continue loop in case residual enthalpy also drives boiling.
-                }
-            }
-            VoxelPhase::Liquid => {
-                // Freezing branch: T < T_melt or active negative fusion accumulator.
-                if t_melt > 0.0 && (t_exact < t_melt || latent < 0.0) {
-                    let new_latent = latent + (t_exact - t_melt) * cap;
-                    let required = mass * l_fus;
-                    if new_latent >= 0.0 {
-                        let t_new = (t_melt + new_latent / cap).max(0.0);
-                        state.clear_latent_heat_j(coord, local);
-                        write_exact_temperature(&mut voxel, state, coord, local, t_new, cap);
-                        let _ = world.set_voxel(world_pos, voxel);
-                        report.changed_voxels += 1;
-                        report.changed_chunks.insert(coord);
-                        // Continue loop in case warmed above boiling.
-                        continue;
-                    } else if new_latent > -required {
-                        state.set_latent_heat_j(coord, local, new_latent);
-                        write_exact_temperature(&mut voxel, state, coord, local, t_melt, cap);
-                        let _ = world.set_voxel(world_pos, voxel);
-                        report.changed_voxels += 1;
-                        report.changed_chunks.insert(coord);
-                        break;
-                    } else {
-                        // Only solidify into a full solid block when cell mass matches solid density
-                        // (partial cells hold at freezing slush without creating mass out of vacuum).
-                        let solid_mass = f64::from(def.density);
-                        if (mass - solid_mass).abs() <= 1e-3 * solid_mass.max(1.0) {
-                            let rem_e = new_latent + required;
-                            let t_new = (t_melt + rem_e / cap).max(0.0);
-                            voxel.material = species;
-                            set_voxel_fluid_type(&mut voxel, 0);
-                            voxel.fluid_level = 0;
-                            state.set_vapor(coord, local, false);
-                            state.set_condensed_liquid(coord, local, false);
-                            state.clear_latent_heat_j(coord, local);
-                            state.set_mass_remainder_kg(coord, local, 0.0);
-                            write_exact_temperature(&mut voxel, state, coord, local, t_new, cap);
-                            let _ = world.set_voxel(world_pos, voxel);
-                            state.invalidate_chunk(coord);
-                            report.changed_voxels += 1;
-                            report.frozen_voxels += 1;
-                            report.changed_chunks.insert(coord);
-                        } else {
-                            state.set_latent_heat_j(coord, local, new_latent);
-                            write_exact_temperature(&mut voxel, state, coord, local, t_melt, cap);
-                            let _ = world.set_voxel(world_pos, voxel);
-                            report.changed_voxels += 1;
-                            report.changed_chunks.insert(coord);
-                        }
-                        break;
-                    }
-                }
-
-                // Boiling branch: T > T_boil(P) or active positive vaporisation accumulator.
-                if t_boil > 0.0 && (t_exact > t_boil || latent > 0.0) {
-                    let new_latent = latent + (t_exact - t_boil) * cap;
-                    let required = mass * l_vap;
-                    if new_latent <= 0.0 {
-                        let t_new = (t_boil + new_latent / cap).max(0.0);
-                        state.clear_latent_heat_j(coord, local);
-                        write_exact_temperature(&mut voxel, state, coord, local, t_new, cap);
-                        let _ = world.set_voxel(world_pos, voxel);
-                        report.changed_voxels += 1;
-                        report.changed_chunks.insert(coord);
-                        continue;
-                    } else if new_latent < required {
-                        state.set_latent_heat_j(coord, local, new_latent);
-                        write_exact_temperature(&mut voxel, state, coord, local, t_boil, cap);
-                        let _ = world.set_voxel(world_pos, voxel);
-                        report.changed_voxels += 1;
-                        report.changed_chunks.insert(coord);
-                        break;
-                    } else {
-                        // Complete Liquid -> Gas boiling transition, conserving mass and enthalpy.
-                        let rem_e = new_latent - required;
-                        let t_new = (t_boil + rem_e / cap).max(0.0);
-                        let density = f64::from(def.density).max(1e-6);
-                        let gas_level = ((mass / density) * 128.0).round().clamp(1.0, 255.0) as u8;
-                        let encoded_mass = density * (f64::from(gas_level) / 128.0);
-                        let mass_rem = mass - encoded_mass;
-                        let p_ideal = ((mass / molar_mass) * MOLAR_GAS_CONSTANT * t_new)
-                            .clamp(0.0, f64::from(MAX_ENCODABLE_PRESSURE_PA));
-
-                        voxel.material = 0;
-                        set_voxel_fluid_type(&mut voxel, species);
-                        voxel.fluid_level = gas_level;
-                        set_voxel_pressure_pa(&mut voxel, p_ideal as f32);
-
-                        state.set_vapor(coord, local, def.phase_at_293k != Phase::Gas);
-                        state.set_condensed_liquid(coord, local, false);
-                        state.set_mass_remainder_kg(coord, local, mass_rem);
-                        state.clear_latent_heat_j(coord, local);
-                        write_exact_temperature(&mut voxel, state, coord, local, t_new, cap);
-                        let _ = world.set_voxel(world_pos, voxel);
-                        state.invalidate_chunk(coord);
-                        report.changed_voxels += 1;
-                        report.boiled_voxels += 1;
-                        report.changed_chunks.insert(coord);
-                        break;
-                    }
-                }
-
-                break;
-            }
-            VoxelPhase::Gas => {
-                if t_boil <= 0.0 || (t_exact >= t_boil && latent >= 0.0) {
-                    break;
-                }
-                let new_latent = latent + (t_exact - t_boil) * cap;
-                let required = mass * l_vap;
-                if new_latent >= 0.0 {
-                    let t_new = (t_boil + new_latent / cap).max(0.0);
-                    state.clear_latent_heat_j(coord, local);
-                    write_exact_temperature(&mut voxel, state, coord, local, t_new, cap);
-                    let _ = world.set_voxel(world_pos, voxel);
-                    report.changed_voxels += 1;
-                    report.changed_chunks.insert(coord);
-                    break;
-                } else if new_latent > -required {
-                    state.set_latent_heat_j(coord, local, new_latent);
-                    write_exact_temperature(&mut voxel, state, coord, local, t_boil, cap);
-                    let _ = world.set_voxel(world_pos, voxel);
-                    report.changed_voxels += 1;
-                    report.changed_chunks.insert(coord);
-                    break;
-                } else {
-                    // Complete Gas -> Liquid condensation transition, conserving mass and enthalpy.
-                    let rem_e = new_latent + required;
-                    let t_new = (t_boil + rem_e / cap).max(0.0);
-                    let density = f64::from(def.density).max(1e-6);
-                    let liq_level = ((mass / density) * 255.0).round().clamp(1.0, 255.0) as u8;
-                    let encoded_mass = density * (f64::from(liq_level) / 255.0);
-                    let mass_rem = mass - encoded_mass;
-
-                    voxel.material = 0;
-                    set_voxel_fluid_type(&mut voxel, species);
-                    voxel.fluid_level = liq_level;
-
-                    state.set_vapor(coord, local, false);
-                    state.set_condensed_liquid(coord, local, def.phase_at_293k == Phase::Gas);
-                    state.set_mass_remainder_kg(coord, local, mass_rem);
-                    state.clear_latent_heat_j(coord, local);
-                    write_exact_temperature(&mut voxel, state, coord, local, t_new, cap);
-                    let _ = world.set_voxel(world_pos, voxel);
-                    state.invalidate_chunk(coord);
-                    report.changed_voxels += 1;
-                    report.condensed_voxels += 1;
-                    report.changed_chunks.insert(coord);
-                    // Continue loop in case cooled below melting point too.
-                }
-            }
+        let should_continue = match phase {
+            VoxelPhase::Vacuum => false,
+            VoxelPhase::Solid => step_solid_phase(world, state, &mut voxel, &ctx, report),
+            VoxelPhase::Liquid => step_liquid_phase(world, state, &mut voxel, &ctx, report),
+            VoxelPhase::Gas => step_gas_phase(world, state, &mut voxel, &ctx, report),
+        };
+        if !should_continue {
+            break;
         }
     }
 }
 
-/// Melts a solid voxel of `solid_id` into a potentially lower-density liquid `liquid_id`,
-/// overflowing excess liquid volume (`ρ_solid > ρ_liquid`) into adjacent open cells in
-/// deterministic `Direction::all()` order while conserving total mass and enthalpy.
+fn step_solid_phase(
+    world: &mut VoxelWorld,
+    state: &mut ThermalState,
+    voxel: &mut Voxel,
+    ctx: &VoxelPhaseContext<'_>,
+    report: &mut PhaseChangeStats,
+) -> bool {
+    if ctx.t_melt <= 0.0 || (ctx.t_exact <= ctx.t_melt && ctx.latent <= 0.0) {
+        return false;
+    }
+    let new_latent = (ctx.t_exact - ctx.t_melt).mul_add(ctx.cap, ctx.latent);
+    let required = ctx.mass * ctx.l_fus;
+    if new_latent <= 0.0 {
+        let t_new = (ctx.t_melt + new_latent / ctx.cap).max(0.0);
+        state.clear_latent_heat_j(ctx.coord, ctx.local);
+        write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
+        let _ = world.set_voxel(ctx.world_pos, *voxel);
+        report.changed_voxels += 1;
+        report.changed_chunks.insert(ctx.coord);
+        return false;
+    }
+    if new_latent < required {
+        state.set_latent_heat_j(ctx.coord, ctx.local, new_latent);
+        write_exact_temperature(voxel, state, ctx.coord, ctx.local, ctx.t_melt, ctx.cap);
+        let _ = world.set_voxel(ctx.world_pos, *voxel);
+        report.changed_voxels += 1;
+        report.changed_chunks.insert(ctx.coord);
+        return false;
+    }
+
+    // Complete Solid -> Liquid melting transition, conserving mass and enthalpy.
+    let rem_e = new_latent - required;
+    let t_new = (ctx.t_melt + rem_e / ctx.cap).max(0.0);
+    voxel.material = 0;
+    voxel.fluid_type = ctx.species;
+    voxel.fluid_level = u8::MAX;
+    state.set_vapor(ctx.coord, ctx.local, false);
+    state.set_condensed_liquid(
+        ctx.coord,
+        ctx.local,
+        matches!(ctx.def.phase_at_293k, Phase::Gas | Phase::Plasma),
+    );
+    state.clear_latent_heat_j(ctx.coord, ctx.local);
+    state.set_mass_remainder_kg(ctx.coord, ctx.local, 0.0);
+    write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
+    let _ = world.set_voxel(ctx.world_pos, *voxel);
+    state.invalidate_chunk(ctx.coord);
+    report.changed_voxels += 1;
+    report.melted_voxels += 1;
+    report.changed_chunks.insert(ctx.coord);
+    true
+}
+
+fn step_liquid_phase(
+    world: &mut VoxelWorld,
+    state: &mut ThermalState,
+    voxel: &mut Voxel,
+    ctx: &VoxelPhaseContext<'_>,
+    report: &mut PhaseChangeStats,
+) -> bool {
+    if ctx.t_melt > 0.0 && (ctx.t_exact < ctx.t_melt || ctx.latent < 0.0) {
+        return step_liquid_freezing(world, state, voxel, ctx, report);
+    }
+    if ctx.t_boil > 0.0 && (ctx.t_exact > ctx.t_boil || ctx.latent > 0.0) {
+        return step_liquid_boiling(world, state, voxel, ctx, report);
+    }
+    false
+}
+
+fn step_liquid_freezing(
+    world: &mut VoxelWorld,
+    state: &mut ThermalState,
+    voxel: &mut Voxel,
+    ctx: &VoxelPhaseContext<'_>,
+    report: &mut PhaseChangeStats,
+) -> bool {
+    let new_latent = (ctx.t_exact - ctx.t_melt).mul_add(ctx.cap, ctx.latent);
+    let required = ctx.mass * ctx.l_fus;
+    if new_latent >= 0.0 {
+        let t_new = (ctx.t_melt + new_latent / ctx.cap).max(0.0);
+        state.clear_latent_heat_j(ctx.coord, ctx.local);
+        write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
+        let _ = world.set_voxel(ctx.world_pos, *voxel);
+        report.changed_voxels += 1;
+        report.changed_chunks.insert(ctx.coord);
+        return true;
+    }
+    if new_latent > -required {
+        state.set_latent_heat_j(ctx.coord, ctx.local, new_latent);
+        write_exact_temperature(voxel, state, ctx.coord, ctx.local, ctx.t_melt, ctx.cap);
+        let _ = world.set_voxel(ctx.world_pos, *voxel);
+        report.changed_voxels += 1;
+        report.changed_chunks.insert(ctx.coord);
+        return false;
+    }
+
+    // Only solidify into a full solid block when cell mass matches solid density
+    // (partial cells hold at freezing slush without creating mass out of vacuum).
+    let solid_mass = f64::from(ctx.def.density);
+    if (ctx.mass - solid_mass).abs() <= 1e-3 * solid_mass.max(1.0) {
+        let rem_e = new_latent + required;
+        let t_new = (ctx.t_melt + rem_e / ctx.cap).max(0.0);
+        voxel.material = ctx.species;
+        voxel.fluid_type = 0;
+        voxel.fluid_level = 0;
+        state.set_vapor(ctx.coord, ctx.local, false);
+        state.set_condensed_liquid(ctx.coord, ctx.local, false);
+        state.clear_latent_heat_j(ctx.coord, ctx.local);
+        state.set_mass_remainder_kg(ctx.coord, ctx.local, 0.0);
+        write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
+        let _ = world.set_voxel(ctx.world_pos, *voxel);
+        state.invalidate_chunk(ctx.coord);
+        report.frozen_voxels += 1;
+    } else {
+        state.set_latent_heat_j(ctx.coord, ctx.local, new_latent);
+        write_exact_temperature(voxel, state, ctx.coord, ctx.local, ctx.t_melt, ctx.cap);
+        let _ = world.set_voxel(ctx.world_pos, *voxel);
+    }
+    report.changed_voxels += 1;
+    report.changed_chunks.insert(ctx.coord);
+    false
+}
+
+fn step_liquid_boiling(
+    world: &mut VoxelWorld,
+    state: &mut ThermalState,
+    voxel: &mut Voxel,
+    ctx: &VoxelPhaseContext<'_>,
+    report: &mut PhaseChangeStats,
+) -> bool {
+    let new_latent = (ctx.t_exact - ctx.t_boil).mul_add(ctx.cap, ctx.latent);
+    let required = ctx.mass * ctx.l_vap;
+    if new_latent <= 0.0 {
+        let t_new = (ctx.t_boil + new_latent / ctx.cap).max(0.0);
+        state.clear_latent_heat_j(ctx.coord, ctx.local);
+        write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
+        let _ = world.set_voxel(ctx.world_pos, *voxel);
+        report.changed_voxels += 1;
+        report.changed_chunks.insert(ctx.coord);
+        return true;
+    }
+    if new_latent < required {
+        state.set_latent_heat_j(ctx.coord, ctx.local, new_latent);
+        write_exact_temperature(voxel, state, ctx.coord, ctx.local, ctx.t_boil, ctx.cap);
+        let _ = world.set_voxel(ctx.world_pos, *voxel);
+        report.changed_voxels += 1;
+        report.changed_chunks.insert(ctx.coord);
+        return false;
+    }
+
+    // Complete Liquid -> Gas boiling transition, conserving mass and enthalpy.
+    let rem_e = new_latent - required;
+    let t_new = (ctx.t_boil + rem_e / ctx.cap).max(0.0);
+    let density = f64::from(ctx.def.density).max(1e-6);
+    let gas_level = f64_to_u8_clamped(((ctx.mass / density) * 128.0).round(), 1, u8::MAX);
+    let encoded_mass = density * (f64::from(gas_level) / 128.0);
+    let mass_rem = ctx.mass - encoded_mass;
+    let p_ideal = ((ctx.mass / ctx.molar_mass) * MOLAR_GAS_CONSTANT * t_new)
+        .clamp(0.0, f64::from(MAX_ENCODABLE_PRESSURE_PASCAL));
+
+    voxel.material = 0;
+    voxel.fluid_type = ctx.species;
+    voxel.fluid_level = gas_level;
+    voxel.set_pressure_pascal(f64_to_f32(p_ideal));
+
+    state.set_vapor(
+        ctx.coord,
+        ctx.local,
+        !matches!(ctx.def.phase_at_293k, Phase::Gas | Phase::Plasma),
+    );
+    state.set_condensed_liquid(ctx.coord, ctx.local, false);
+    state.set_mass_remainder_kg(ctx.coord, ctx.local, mass_rem);
+    state.clear_latent_heat_j(ctx.coord, ctx.local);
+    write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
+    let _ = world.set_voxel(ctx.world_pos, *voxel);
+    state.invalidate_chunk(ctx.coord);
+    report.changed_voxels += 1;
+    report.boiled_voxels += 1;
+    report.changed_chunks.insert(ctx.coord);
+    false
+}
+
+fn step_gas_phase(
+    world: &mut VoxelWorld,
+    state: &mut ThermalState,
+    voxel: &mut Voxel,
+    ctx: &VoxelPhaseContext<'_>,
+    report: &mut PhaseChangeStats,
+) -> bool {
+    if ctx.t_boil <= 0.0 || (ctx.t_exact >= ctx.t_boil && ctx.latent >= 0.0) {
+        return false;
+    }
+    let new_latent = (ctx.t_exact - ctx.t_boil).mul_add(ctx.cap, ctx.latent);
+    let required = ctx.mass * ctx.l_vap;
+    if new_latent >= 0.0 {
+        let t_new = (ctx.t_boil + new_latent / ctx.cap).max(0.0);
+        state.clear_latent_heat_j(ctx.coord, ctx.local);
+        write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
+        let _ = world.set_voxel(ctx.world_pos, *voxel);
+        report.changed_voxels += 1;
+        report.changed_chunks.insert(ctx.coord);
+        return false;
+    }
+    if new_latent > -required {
+        state.set_latent_heat_j(ctx.coord, ctx.local, new_latent);
+        write_exact_temperature(voxel, state, ctx.coord, ctx.local, ctx.t_boil, ctx.cap);
+        let _ = world.set_voxel(ctx.world_pos, *voxel);
+        report.changed_voxels += 1;
+        report.changed_chunks.insert(ctx.coord);
+        return false;
+    }
+
+    // Complete Gas -> Liquid condensation transition, conserving mass and enthalpy.
+    let rem_e = new_latent + required;
+    let t_new = (ctx.t_boil + rem_e / ctx.cap).max(0.0);
+    let density = f64::from(ctx.def.density).max(1e-6);
+    let liq_level = f64_to_u8_clamped(((ctx.mass / density) * 255.0).round(), 1, u8::MAX);
+    let encoded_mass = density * (f64::from(liq_level) / 255.0);
+    let mass_rem = ctx.mass - encoded_mass;
+
+    voxel.material = 0;
+    voxel.fluid_type = ctx.species;
+    voxel.fluid_level = liq_level;
+
+    state.set_vapor(ctx.coord, ctx.local, false);
+    state.set_condensed_liquid(
+        ctx.coord,
+        ctx.local,
+        matches!(ctx.def.phase_at_293k, Phase::Gas | Phase::Plasma),
+    );
+    state.set_mass_remainder_kg(ctx.coord, ctx.local, mass_rem);
+    state.clear_latent_heat_j(ctx.coord, ctx.local);
+    write_exact_temperature(voxel, state, ctx.coord, ctx.local, t_new, ctx.cap);
+    let _ = world.set_voxel(ctx.world_pos, *voxel);
+    state.invalidate_chunk(ctx.coord);
+    report.changed_voxels += 1;
+    report.condensed_voxels += 1;
+    report.changed_chunks.insert(ctx.coord);
+    true
+}
+
+/// Melts a solid voxel into a potentially lower-density liquid with neighbour overflow.
 ///
+/// Overflows excess liquid volume (`ρ_solid > ρ_liquid`) into adjacent open cells in
+/// deterministic `Direction::all()` order while conserving total mass and enthalpy.
 /// Returns the total mass (kg) placed into `world_pos` and its adjacent overflow cells.
 pub fn melt_solid_with_overflow(
     world: &mut VoxelWorld,
@@ -547,90 +630,33 @@ pub fn melt_solid_with_overflow(
 
     let (coord, local) = world_pos.to_chunk_and_local();
     let self_mass = total_mass.min(liq_density);
-    let self_level = ((self_mass / liq_density) * 255.0)
-        .floor()
-        .clamp(1.0, 255.0) as u8;
+    let self_level = f64_to_u8_clamped(((self_mass / liq_density) * 255.0).floor(), 1, u8::MAX);
     let self_encoded = liq_density * (f64::from(self_level) / 255.0);
     let mut excess_mass = (total_mass - self_encoded).max(0.0);
 
     let mut center_voxel = solid_voxel;
     center_voxel.material = 0;
-    set_voxel_fluid_type(&mut center_voxel, liquid_id);
+    center_voxel.fluid_type = liquid_id;
     center_voxel.fluid_level = self_level;
     state.set_vapor(coord, local, false);
-    state.set_condensed_liquid(coord, local, liquid_def.phase_at_293k == Phase::Gas);
+    state.set_condensed_liquid(
+        coord,
+        local,
+        matches!(liquid_def.phase_at_293k, Phase::Gas | Phase::Plasma),
+    );
     state.clear_latent_heat_j(coord, local);
 
-    let mut placed_mass = self_encoded;
-
-    // Distribute overflow volume across adjacent open or same-liquid cells with spare capacity.
-    if excess_mass > 1e-9 {
-        for dir in Direction::all() {
-            if excess_mass <= 1e-9 {
-                break;
-            }
-            let (dx, dy, dz) = dir.offset();
-            let n_pos = WorldPos {
-                x: world_pos.x + i64::from(dx),
-                y: world_pos.y + i64::from(dy),
-                z: world_pos.z + i64::from(dz),
-            };
-            let mut n_voxel = world.get_voxel(n_pos);
-            if n_voxel.material != 0 {
-                continue;
-            }
-            let n_fluid = voxel_fluid_type(&n_voxel);
-            if n_fluid != 0 && n_fluid != liquid_id {
-                continue;
-            }
-            let free_levels = u8::MAX.saturating_sub(n_voxel.fluid_level);
-            if free_levels == 0 {
-                continue;
-            }
-            let free_mass = liq_density * (f64::from(free_levels) / 255.0);
-            let add_mass = excess_mass.min(free_mass);
-            let add_levels = ((add_mass / liq_density) * 255.0)
-                .floor()
-                .clamp(0.0, f64::from(free_levels)) as u8;
-            if add_levels == 0 {
-                continue;
-            }
-            let actual_added = liq_density * (f64::from(add_levels) / 255.0);
-            let (n_coord, n_local) = n_pos.to_chunk_and_local();
-            let prev_mass = if n_fluid == liquid_id {
-                voxel_mass_kg(&n_voxel, state, n_coord, n_local, materials)
-            } else {
-                0.0
-            };
-            let prev_t = if prev_mass > 0.0 {
-                voxel_exact_temperature_k(&n_voxel, state, n_coord, n_local, materials)
-            } else {
-                target_temp_k
-            };
-            let mixed_mass = prev_mass + actual_added;
-            let mixed_t = if mixed_mass > 0.0 {
-                (prev_mass * prev_t + actual_added * target_temp_k) / mixed_mass
-            } else {
-                target_temp_k
-            };
-
-            set_voxel_fluid_type(&mut n_voxel, liquid_id);
-            n_voxel.fluid_level = n_voxel.fluid_level.saturating_add(add_levels);
-            write_exact_temperature(
-                &mut n_voxel,
-                state,
-                n_coord,
-                n_local,
-                mixed_t,
-                mixed_mass * liq_cp,
-            );
-            let _ = world.set_voxel(n_pos, n_voxel);
-            state.invalidate_chunk(n_coord);
-
-            excess_mass = (excess_mass - actual_added).max(0.0);
-            placed_mass += actual_added;
-        }
-    }
+    let overflow_placed = distribute_liquid_overflow(
+        world,
+        state,
+        world_pos,
+        liquid_id,
+        liq_density,
+        liq_cp,
+        target_temp_k,
+        &mut excess_mass,
+        materials,
+    );
 
     // Any remaining sub-quantum or confined mass stays accounted on the origin voxel.
     state.set_mass_remainder_kg(coord, local, excess_mass);
@@ -646,30 +672,111 @@ pub fn melt_solid_with_overflow(
     let _ = world.set_voxel(world_pos, center_voxel);
     state.invalidate_chunk(coord);
 
-    placed_mass + excess_mass
+    self_encoded + overflow_placed + excess_mass
+}
+
+#[allow(clippy::too_many_arguments)]
+fn distribute_liquid_overflow(
+    world: &mut VoxelWorld,
+    state: &mut ThermalState,
+    origin: WorldPos,
+    liquid_id: MaterialId,
+    liq_density: f64,
+    liq_cp: f64,
+    target_temp_k: f64,
+    excess_mass: &mut f64,
+    materials: &MaterialRegistry,
+) -> f64 {
+    let mut placed_mass = 0.0;
+    if *excess_mass <= 1e-9 {
+        return placed_mass;
+    }
+
+    for dir in Direction::all() {
+        if *excess_mass <= 1e-9 {
+            break;
+        }
+        let (dx, dy, dz) = dir.offset();
+        let n_pos = WorldPos {
+            x: origin.x + i64::from(dx),
+            y: origin.y + i64::from(dy),
+            z: origin.z + i64::from(dz),
+        };
+        let mut n_voxel = world.get_voxel(n_pos);
+        if n_voxel.material != 0 {
+            continue;
+        }
+        let n_fluid = n_voxel.fluid_type;
+        if n_fluid != 0 && n_fluid != liquid_id {
+            continue;
+        }
+        let free_levels = u8::MAX.saturating_sub(n_voxel.fluid_level);
+        if free_levels == 0 {
+            continue;
+        }
+        let free_mass = liq_density * (f64::from(free_levels) / 255.0);
+        let add_mass = (*excess_mass).min(free_mass);
+        let add_levels =
+            f64_to_u8_clamped(((add_mass / liq_density) * 255.0).floor(), 0, free_levels);
+        if add_levels == 0 {
+            continue;
+        }
+        let actual_added = liq_density * (f64::from(add_levels) / 255.0);
+        let (n_coord, n_local) = n_pos.to_chunk_and_local();
+        let prev_mass = if n_fluid == liquid_id {
+            voxel_mass_kg(&n_voxel, state, n_coord, n_local, materials)
+        } else {
+            0.0
+        };
+        let prev_t = if prev_mass > 0.0 {
+            voxel_exact_temperature_k(&n_voxel, state, n_coord, n_local, materials)
+        } else {
+            target_temp_k
+        };
+        let mixed_mass = prev_mass + actual_added;
+        let mixed_t = if mixed_mass > 0.0 {
+            prev_mass.mul_add(prev_t, actual_added * target_temp_k) / mixed_mass
+        } else {
+            target_temp_k
+        };
+
+        n_voxel.fluid_type = liquid_id;
+        n_voxel.fluid_level = n_voxel.fluid_level.saturating_add(add_levels);
+        write_exact_temperature(
+            &mut n_voxel,
+            state,
+            n_coord,
+            n_local,
+            mixed_t,
+            mixed_mass * liq_cp,
+        );
+        let _ = world.set_voxel(n_pos, n_voxel);
+        state.invalidate_chunk(n_coord);
+
+        *excess_mass = (*excess_mass - actual_added).max(0.0);
+        placed_mass += actual_added;
+    }
+
+    placed_mass
 }
 
 fn write_exact_temperature(
-    voxel: &mut cosmos_core::voxel::Voxel,
+    voxel: &mut Voxel,
     state: &mut ThermalState,
     coord: ChunkCoord,
     local: LocalPos,
     exact_k: f64,
     heat_capacity_j_per_k: f64,
 ) {
-    let clamped = exact_k.clamp(0.0, f64::from(MAX_ENCODABLE_TEMPERATURE_K));
-    set_voxel_temperature_k(voxel, clamped as f32);
-    let quantized_k = f64::from(voxel_temperature_k(voxel));
+    let clamped = exact_k.clamp(0.0, f64::from(MAX_ENCODABLE_TEMPERATURE_KELVIN));
+    voxel.set_temperature_kelvin(f64_to_f32(clamped));
+    let quantized_k = f64::from(voxel.temperature_kelvin());
     let residual_j = (clamped - quantized_k) * heat_capacity_j_per_k;
     state.set_sub_kelvin_energy_j(coord, local, residual_j);
 }
 
-fn effective_local_pressure_pa(
-    world: &VoxelWorld,
-    world_pos: WorldPos,
-    voxel: &cosmos_core::voxel::Voxel,
-) -> f32 {
-    let own = voxel_pressure_pa(voxel);
+fn effective_local_pressure_pa(world: &VoxelWorld, world_pos: WorldPos, voxel: &Voxel) -> f32 {
+    let own = voxel.pressure_pascal();
     if own > 0.0 {
         return own;
     }
@@ -682,7 +789,7 @@ fn effective_local_pressure_pa(
             y: world_pos.y + i64::from(dy),
             z: world_pos.z + i64::from(dz),
         };
-        let n_pa = voxel_pressure_pa(&world.get_voxel(n_pos));
+        let n_pa = world.get_voxel(n_pos).pressure_pascal();
         if n_pa > max_neighbor_pa {
             max_neighbor_pa = n_pa;
         }
@@ -690,6 +797,16 @@ fn effective_local_pressure_pa(
     if max_neighbor_pa > 0.0 {
         max_neighbor_pa
     } else {
-        MIN_CC_PRESSURE_PA as f32
+        f64_to_f32(MIN_CC_PRESSURE_PA)
     }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn f64_to_u8_clamped(value: f64, min: u8, max: u8) -> u8 {
+    value.clamp(f64::from(min), f64::from(max)) as u8
+}
+
+#[allow(clippy::cast_possible_truncation)]
+const fn f64_to_f32(value: f64) -> f32 {
+    value as f32
 }

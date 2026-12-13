@@ -1318,19 +1318,19 @@ impl GpuDynamicBodyManager {
         buffer
     }
 
-    /// GPU storage buffer bound to `@binding(11)` (`dynamic_bodies`).
+    /// GPU storage buffer bound to `@binding(16)` (`dynamic_bodies`).
     #[must_use]
     pub const fn bodies_buffer(&self) -> &wgpu::Buffer {
         &self.bodies_buffer
     }
 
-    /// GPU storage buffer bound to `@binding(12)` (`dynamic_bvh_nodes`).
+    /// GPU storage buffer bound to `@binding(17)` (`dynamic_bvh_nodes`).
     #[must_use]
     pub const fn bvh_buffer(&self) -> &wgpu::Buffer {
         &self.bvh_buffer
     }
 
-    /// GPU storage buffer bound to `@binding(13)` (`dynamic_s64_words`).
+    /// GPU storage buffer bound to `@binding(18)` (`dynamic_s64_words`).
     #[must_use]
     pub const fn s64_buffer(&self) -> &wgpu::Buffer {
         &self.s64_buffer

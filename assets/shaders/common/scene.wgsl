@@ -52,9 +52,9 @@ struct DynamicBvhNodeGpu {
     node_info: vec4<u32>,
 }
 
-@group(0) @binding(11) var<storage, read> dynamic_bodies: array<DynamicBodyGpu>;
-@group(0) @binding(12) var<storage, read> dynamic_bvh_nodes: array<DynamicBvhNodeGpu>;
-@group(0) @binding(13) var<storage, read> dynamic_s64_words: array<u32>;
+@group(0) @binding(16) var<storage, read> dynamic_bodies: array<DynamicBodyGpu>;
+@group(0) @binding(17) var<storage, read> dynamic_bvh_nodes: array<DynamicBvhNodeGpu>;
+@group(0) @binding(18) var<storage, read> dynamic_s64_words: array<u32>;
 
 const SCENE_NO_BODY: u32 = 0xFFFFFFFFu;
 const DYNAMIC_BODY_FLAG_ACTIVE: u32 = 1u;

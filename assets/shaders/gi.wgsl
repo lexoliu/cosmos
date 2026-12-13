@@ -1,8 +1,21 @@
-// Single-bounce diffuse global illumination at half resolution.
+// Half-resolution ReSTIR Global Illumination (GI).
 //
-// One cosine-weighted hemisphere ray per half-res pixel. On a hit the bounce
-// surface is lit with its real material albedo from the palette; on a miss the
-// ray returns sky. The 4-tap upsample in shade.wgsl smooths the result.
+// Replaces the previous hardcoded `sky_radiance_indirect(up) * 0.4` ambient
+// daylight leak with physically based secondary bounce tracing and reservoir
+// resampling:
+//   - `mode == 0u` (Bounce Trace + Direct/Shadow/Emission Eval + Temporal Reuse):
+//     Fires 1 STBN cosine-weighted hemisphere ray per half-res pixel through S64.
+//     On a surface hit, evaluates direct sunlight with an S64 shadow ray, direct
+//     emissive voxel lighting via power-weighted alias sampling + S64 visibility,
+//     and unindexed surface emission — zero fake ambient sky fallback, so sealed
+//     underground caves render genuinely dark. On a sky miss, evaluates the
+//     analytical sky hemisphere. Combines with the reprojected previous-frame GI
+//     reservoir via `rg16float` motion vectors with disocclusion checks & M-clamp.
+//   - `mode == 1u` (Spatial GI Reservoir Resampling + Visibility + Resolve):
+//     Resamples `restir.spatial_taps` (3 Standard / 5 High) half-res neighbours
+//     with ReSTIR GI solid-angle Jacobian determinants and O(K) Pairwise MIS,
+//     verifies S64 visibility on spatially shifted samples to prevent wall leaks,
+//     persists the reservoir, and writes indirect irradiance to `gi_out`.
 
 //!include "common/types.wgsl"
 
@@ -11,14 +24,58 @@
 @group(0) @binding(2) var pos_depth_in: texture_2d<f32>;
 @group(0) @binding(3) var normal_material_in: texture_2d<u32>;
 @group(0) @binding(4) var gi_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var motion_in: texture_2d<f32>;
+@group(0) @binding(6) var prev_pos_depth_in: texture_2d<f32>;
+@group(0) @binding(7) var prev_normal_material_in: texture_2d<u32>;
+@group(0) @binding(8) var<uniform> restir: RestirParams;
+@group(0) @binding(9) var<storage, read> gi_reservoirs_in: array<GiReservoir>;
+@group(0) @binding(10) var<storage, read_write> gi_reservoirs_out: array<GiReservoir>;
 
 //!include "common/camera.wgsl"
 //!include "common/sky.wgsl"
 //!include "common/material.wgsl"
 //!include "common/noise.wgsl"
 //!include "common/stbn.wgsl"
+//!include "common/restir.wgsl"
 
-const GI_MAX_DISTANCE: f32 = 32.0;
+const GI_MAX_DISTANCE: f32 = 64.0;
+const GI_SHADOW_MAX_DISTANCE: f32 = 96.0;
+const GI_BOUNCE_LIGHT_CANDIDATES: u32 = 4u;
+const GI_SPATIAL_RADIUS_HALF_PX: f32 = 8.0;
+const GI_KIND_EMPTY: f32 = 0.0;
+const GI_KIND_SURFACE: f32 = 1.0;
+const GI_KIND_SKY: f32 = 2.0;
+
+struct GiPrimaryPoint {
+    valid: bool,
+    x_v: vec3<f32>,
+    n_v: vec3<f32>,
+    depth: f32,
+    rel_voxel: vec3<f32>,
+}
+
+/// Full-resolution representative G-buffer texel for a half-res pixel.
+/// Must match `denoise.wgsl`.
+fn gi_full_coord(half_coord: vec2<i32>, full_limit: vec2<i32>) -> vec2<i32> {
+    return clamp(half_coord * 2 + vec2<i32>(1, 1), vec2<i32>(0, 0), full_limit);
+}
+
+fn load_gi_primary(half_coord: vec2<i32>, full_limit: vec2<i32>) -> GiPrimaryPoint {
+    let read_coord = gi_full_coord(half_coord, full_limit);
+    let pd = textureLoad(pos_depth_in, read_coord, 0);
+    if (pd.w <= 0.0) {
+        return GiPrimaryPoint(false, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.0, vec3<f32>(0.0));
+    }
+    let nm = textureLoad(normal_material_in, read_coord, 0);
+    let n_v = restir_safe_normal(nm.xyz);
+    let uv = jittered_screen_uv(vec2<u32>(read_coord));
+    let x_v = camera_origin() + view_ray(uv) * pd.w;
+    return GiPrimaryPoint(true, x_v, n_v, pd.w, pd.xyz);
+}
+
+fn gi_reservoir_index(coord: vec2<i32>) -> u32 {
+    return u32(coord.y) * restir.reservoir_stride + u32(coord.x);
+}
 
 /// Cosine-weighted hemisphere sample around `n`, in world space.
 fn sample_cosine_hemisphere(n: vec3<f32>, seed: vec2<f32>) -> vec3<f32> {
@@ -31,44 +88,443 @@ fn sample_cosine_hemisphere(n: vec3<f32>, seed: vec2<f32>) -> vec3<f32> {
     return normalize(basis[0] * local.x + basis[1] * local.y + n * local.z);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let out_size = half_render_size(params.width, params.height);
-    if (gid.x >= out_size.x || gid.y >= out_size.y) {
+/// Unit incoming direction from visible point `x_v` toward GI sample `r`.
+fn gi_sample_dir(x_v: vec3<f32>, r: GiReservoir) -> vec3<f32> {
+    if (r.sample_pos_kind.w > 1.5) {
+        return normalize(r.sample_pos_kind.xyz);
+    }
+    let d = r.sample_pos_kind.xyz - x_v;
+    let len = length(d);
+    return select(vec3<f32>(0.0, 1.0, 0.0), d / len, len > 1e-4);
+}
+
+/// Target PDF `p_hat(r) = luminance(L_o) * max(dot(n_v, wi), 0)` at `(x_v, n_v)`.
+fn gi_target_pdf(x_v: vec3<f32>, n_v: vec3<f32>, r: GiReservoir) -> f32 {
+    if (r.sample_pos_kind.w < 0.5) {
+        return 0.0;
+    }
+    let lum = restir_luminance(r.radiance_w.rgb);
+    if (lum <= 0.0) {
+        return 0.0;
+    }
+    if (r.sample_pos_kind.w > 1.5) {
+        let wi = normalize(r.sample_pos_kind.xyz);
+        let cos_v = max(dot(n_v, wi), 0.0);
+        return lum * cos_v;
+    }
+    let to_s = r.sample_pos_kind.xyz - x_v;
+    let dist_sq = dot(to_s, to_s);
+    if (dist_sq < 0.04) {
+        return 0.0;
+    }
+    let wi = to_s / sqrt(dist_sq);
+    let cos_v = max(dot(n_v, wi), 0.0);
+    // Reject back-facing secondary surfaces.
+    let cos_s = max(dot(r.sample_normal_m.xyz, -wi), 0.0);
+    if (cos_v <= 1e-4 || cos_s <= 1e-4) {
+        return 0.0;
+    }
+    return lum * cos_v;
+}
+
+/// ReSTIR GI solid-angle Jacobian `|d(omega_q) / d(omega_c)|` when shifting a
+/// sample from neighbour visible point `x_q` to receiver visible point `x_c`.
+/// Returns `0.0` when the shift is degenerate or exceeds safe variance bounds.
+fn gi_shift_jacobian(x_c: vec3<f32>, x_q: vec3<f32>, r: GiReservoir) -> f32 {
+    if (r.sample_pos_kind.w < 0.5) {
+        return 0.0;
+    }
+    // Infinite-distance sky direction shifts with unit Jacobian.
+    if (r.sample_pos_kind.w > 1.5) {
+        return 1.0;
+    }
+    let x_s = r.sample_pos_kind.xyz;
+    let n_s = r.sample_normal_m.xyz;
+    let v_c = x_c - x_s;
+    let v_q = x_q - x_s;
+    let d2_c = dot(v_c, v_c);
+    let d2_q = dot(v_q, v_q);
+    if (d2_c < 0.09 || d2_q < 0.09) {
+        return 0.0;
+    }
+    let cos_c = dot(n_s, v_c / sqrt(d2_c));
+    let cos_q = dot(n_s, v_q / sqrt(d2_q));
+    if (cos_c <= 1e-3 || cos_q <= 1e-3) {
+        return 0.0;
+    }
+    let jac = (cos_c * d2_q) / (cos_q * d2_c);
+    if (jac < 0.05 || jac > 8.0) {
+        return 0.0;
+    }
+    return jac;
+}
+
+/// Evaluate direct illumination (sun + emissive voxels + unindexed emission)
+/// at secondary bounce hit `(x_s, n_s, mat)`.
+fn eval_bounce_radiance(
+    x_s: vec3<f32>,
+    n_s: vec3<f32>,
+    material: u32,
+    rnd_emissive: vec4<f32>,
+) -> vec3<f32> {
+    let hit_albedo = material_albedo_of(material);
+    let hit_metallic = material_metallic_of(material);
+    let hit_diffuse = hit_albedo * (1.0 - hit_metallic);
+    let eps = max(2e-3, length(x_s - camera_origin()) * 2e-5);
+    var rad = vec3<f32>(0.0);
+
+    // 1. Direct sun at secondary hit point with true S64 shadow visibility.
+    //    Sealed underground caves fail this visibility test -> zero sky/sun leak.
+    if (light_table.directional_count > 0u) {
+        let sun_d = light_table.sun_dir_radius.xyz;
+        let ndl = max(dot(n_s, sun_d), 0.0);
+        if (ndl > 0.0) {
+            if (!trace_shadow(x_s + n_s * eps, sun_d, GI_SHADOW_MAX_DISTANCE)) {
+                rad += (hit_diffuse / RESTIR_PI) * light_table.sun_radiance_power.rgb * ndl;
+            }
+        }
+    }
+
+    // 2. Direct emissive voxel lighting at secondary hit via power-weighted RIS
+    //    over the GPU light table + S64 visibility ray (produces true indirect
+    //    colour bleeding in Cornell-box and emissive-room scenes).
+    if (light_table.emissive_count > 0u && light_table.total_emissive_power > 0.0) {
+        var w_sum = 0.0;
+        var chosen_idx = RESTIR_INVALID_LIGHT;
+        var chosen_pdf = 0.0;
+        let inv_cand = 1.0 / f32(GI_BOUNCE_LIGHT_CANDIDATES);
+
+        for (var c = 0u; c < GI_BOUNCE_LIGHT_CANDIDATES; c += 1u) {
+            let u_light = fract((f32(c) + rnd_emissive.x) * inv_cand);
+            let light_idx = restir_sample_alias_light(u_light);
+            let light = light_table.lights[light_idx];
+            let source_pdf = light.pos_power.w / light_table.total_emissive_power;
+            if (source_pdf <= 0.0) {
+                continue;
+            }
+            let irr = restir_eval_emissive_irradiance(x_s, n_s, light);
+            let p_hat = restir_luminance(irr);
+            let w = p_hat / source_pdf;
+            w_sum += w;
+            if (w > 0.0) {
+                let u_sel = fract(rnd_emissive.y + f32(c + 1u) * STBN_GOLDEN_RATIO);
+                if (u_sel * w_sum < w) {
+                    chosen_idx = light_idx;
+                    chosen_pdf = p_hat;
+                }
+            }
+        }
+
+        if (chosen_idx != RESTIR_INVALID_LIGHT && chosen_pdf > 0.0 && w_sum > 0.0) {
+            let light = light_table.lights[chosen_idx];
+            if (restir_trace_light_visibility(x_s, n_s, light, rnd_emissive.zw)) {
+                let weight = (w_sum * inv_cand) / chosen_pdf;
+                let irr = restir_eval_emissive_irradiance(x_s, n_s, light);
+                rad += (hit_diffuse / RESTIR_PI) * irr * weight;
+            }
+        }
+    }
+
+    // 3. Surface emission at secondary hit: when the light table is complete,
+    //    ReSTIR DI already accounts for direct emission from all exposed L2
+    //    emitters at `x_v` (NEE), so we only add bounce-hit self-emission when
+    //    the light table was truncated or empty to prevent double-counting.
+    let self_emit = hit_albedo * material_emission_of(material);
+    if (restir.light_table_truncated != 0u || light_table.emissive_count == 0u) {
+        rad += self_emit;
+    }
+
+    return rad;
+}
+
+/// Verify visibility from primary point `(x_v, n_v)` to a spatially shifted GI
+/// sample `r`, preventing indirect light from leaking through walls.
+fn gi_sample_visible(x_v: vec3<f32>, n_v: vec3<f32>, r: GiReservoir) -> bool {
+    let eps = max(2e-3, length(x_v - camera_origin()) * 2e-5);
+    let origin = x_v + n_v * eps;
+    if (r.sample_pos_kind.w > 1.5) {
+        let dir = normalize(r.sample_pos_kind.xyz);
+        if (dot(n_v, dir) <= 0.0) {
+            return false;
+        }
+        return !trace_scene(origin, dir, GI_MAX_DISTANCE).hit;
+    }
+    let x_s = r.sample_pos_kind.xyz;
+    let n_s = r.sample_normal_m.xyz;
+    let aim_pos = x_s + n_s * 0.02;
+    let to_aim = aim_pos - origin;
+    let dist = length(to_aim);
+    if (dist <= 0.1) {
+        return true;
+    }
+    let dir = to_aim / dist;
+    if (dot(n_v, dir) <= 0.0) {
+        return false;
+    }
+    let hit = trace_scene(origin, dir, max(dist - 0.06, 0.01));
+    return !hit.hit;
+}
+
+fn run_gi_initial_temporal(
+    gid: vec2<u32>,
+    coord: vec2<i32>,
+    half_size: vec2<i32>,
+    full_limit: vec2<i32>,
+) {
+    let out_idx = gi_reservoir_index(coord);
+    let p = load_gi_primary(coord, full_limit);
+    if (!p.valid) {
+        gi_reservoirs_out[out_idx] = restir_empty_gi_reservoir();
         return;
     }
-    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    // Each half-res pixel covers a 2x2 full-res quad inside the active DRS sub-viewport.
-    let max_xy = vec2<i32>(max(i32(params.width) - 1, 0), max(i32(params.height) - 1, 0));
-    let read_coord = clamp(vec2<i32>(coord.x * 2 + 1, coord.y * 2 + 1), vec2<i32>(0, 0), max_xy);
 
-    let pos_depth = textureLoad(pos_depth_in, read_coord, 0);
-    if (pos_depth.w <= 0.0) {
+    let rnd_ray = stbn_vec2(gid, params.frame_index, 1u);
+    let rnd_bounce = stbn_sample4(gid, params.frame_index, 8u);
+    let rnd_temp = stbn_scalar(gid, params.frame_index, 9u);
+
+    // 1. Fire 1 STBN cosine-weighted hemisphere secondary ray through S64.
+    let dir = sample_cosine_hemisphere(p.n_v, rnd_ray);
+    let eps = max(2e-3, p.depth * 2e-5);
+    let origin = p.x_v + p.n_v * eps;
+    let hit = trace_scene(origin, dir, GI_MAX_DISTANCE);
+
+    var curr = restir_empty_gi_reservoir();
+    let cos_v = max(dot(p.n_v, dir), 1e-4);
+
+    if (hit.hit) {
+        let x_s = origin + dir * hit.distance;
+        let n_s = normalize(hit.normal);
+        let bounce_rad = eval_bounce_radiance(x_s, n_s, hit.material, rnd_bounce);
+        let has_energy = restir_luminance(bounce_rad) > 0.0;
+        curr.sample_pos_kind = vec4<f32>(x_s, GI_KIND_SURFACE);
+        curr.sample_normal_m = vec4<f32>(n_s, 1.0);
+        curr.radiance_w = vec4<f32>(bounce_rad, select(0.0, RESTIR_PI / cos_v, has_energy));
+    } else {
+        let sky = sky_radiance_indirect(dir);
+        let has_energy = restir_luminance(sky) > 0.0;
+        curr.sample_pos_kind = vec4<f32>(dir, GI_KIND_SKY);
+        curr.sample_normal_m = vec4<f32>(-dir, 1.0);
+        curr.radiance_w = vec4<f32>(sky, select(0.0, RESTIR_PI / cos_v, has_energy));
+    }
+
+    // 2. Motion-vector temporal GI reservoir reuse with disocclusion rejection.
+    if (params.history_valid != 0u) {
+        let read_full = gi_full_coord(coord, full_limit);
+        let uv = (vec2<f32>(coord) + vec2<f32>(0.5, 0.5)) / vec2<f32>(half_size);
+        let motion = textureLoad(motion_in, read_full, 0).xy;
+        let prev_uv = uv + motion;
+
+        if (all(prev_uv >= vec2<f32>(0.0)) && all(prev_uv < vec2<f32>(1.0))) {
+            let prev_full_w = max(params.prev_width, 1u);
+            let prev_full_h = max(params.prev_height, 1u);
+            let prev_full_limit = vec2<i32>(i32(prev_full_w) - 1, i32(prev_full_h) - 1);
+            let prev_half_u = half_render_size(prev_full_w, prev_full_h);
+            let prev_half_limit = vec2<i32>(i32(prev_half_u.x) - 1, i32(prev_half_u.y) - 1);
+
+            let prev_coord = clamp(
+                vec2<i32>(floor(prev_uv * vec2<f32>(f32(prev_half_u.x), f32(prev_half_u.y)))),
+                vec2<i32>(0, 0),
+                prev_half_limit,
+            );
+            let prev_full = gi_full_coord(prev_coord, prev_full_limit);
+            let prev_pd = textureLoad(prev_pos_depth_in, prev_full, 0);
+            if (prev_pd.w > 0.0) {
+                let prev_nm = textureLoad(prev_normal_material_in, prev_full, 0);
+                let prev_n = restir_safe_normal(prev_nm.xyz);
+                let curr_body_slot = unpack_gbuffer_body_slot(textureLoad(normal_material_in, read_full, 0).w);
+                var expected_prev_rel = p.rel_voxel + camera_delta_from_prev();
+                if (curr_body_slot != 0u) {
+                    expected_prev_rel = dynamic_body_prev_pos_rel(curr_body_slot - 1u, p.rel_voxel)
+                        + camera_delta_from_prev();
+                }
+                let expected_prev_depth = length(expected_prev_rel);
+                let depth_rel = abs(prev_pd.w - expected_prev_depth) / max(expected_prev_depth, 0.5);
+
+                if (dot(p.n_v, prev_n) > 0.9 && depth_rel < 0.08) {
+                    var prev = gi_reservoirs_in[gi_reservoir_index(prev_coord)];
+                    let max_m = f32(max(restir.max_temporal_m, 1u));
+                    let m_prev = min(prev.sample_normal_m.w, max_m);
+                    if (m_prev > 0.0) {
+                        let m_curr = 1.0;
+                        let m_total = m_curr + m_prev;
+                        let p_curr = gi_target_pdf(p.x_v, p.n_v, curr);
+                        let p_prev = gi_target_pdf(p.x_v, p.n_v, prev);
+                        let w_curr = m_curr * p_curr * curr.radiance_w.w;
+                        let w_prev = m_prev * p_prev * prev.radiance_w.w;
+                        let w_sum = w_curr + w_prev;
+
+                        var out_r = curr;
+                        if (w_sum > 0.0) {
+                            var winner_pdf = p_curr;
+                            if (rnd_temp * w_sum < w_prev) {
+                                out_r = prev;
+                                winner_pdf = p_prev;
+                            }
+                            out_r.radiance_w.w = select(
+                                0.0,
+                                w_sum / (m_total * winner_pdf),
+                                winner_pdf > 0.0,
+                            );
+                        } else {
+                            out_r.radiance_w.w = 0.0;
+                        }
+                        out_r.sample_normal_m.w = min(m_total, max_m);
+                        gi_reservoirs_out[out_idx] = out_r;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    gi_reservoirs_out[out_idx] = curr;
+}
+
+fn run_gi_spatial_and_resolve(
+    gid: vec2<u32>,
+    coord: vec2<i32>,
+    half_size: vec2<i32>,
+    full_limit: vec2<i32>,
+) {
+    let out_idx = gi_reservoir_index(coord);
+    let p = load_gi_primary(coord, full_limit);
+    if (!p.valid) {
+        gi_reservoirs_out[out_idx] = restir_empty_gi_reservoir();
         textureStore(gi_out, coord, vec4<f32>(0.0));
         return;
     }
-    let normal_material = textureLoad(normal_material_in, read_coord, 0);
-    let normal = normalize(decode_normal(normal_material.xyz));
-    let world = camera_origin() + pos_depth.xyz;
 
-    let h = stbn_vec2(gid.xy, params.frame_index, 1u);
-    let dir = sample_cosine_hemisphere(normal, h);
+    let r_c = gi_reservoirs_in[out_idx];
+    let p_c_yc = gi_target_pdf(p.x_v, p.n_v, r_c);
+    let max_m = f32(max(restir.max_temporal_m, 1u));
+    let m_c = max(min(r_c.sample_normal_m.w, max_m), 1.0);
+    let taps = max(restir.spatial_taps, 1u);
+    let half_limit = half_size - vec2<i32>(1, 1);
 
-    // `pos_depth.xyz` is the exact camera-relative hit point on the face; a
-    // small outward bias keeps the bounce ray outside both static voxels and
-    // rotated dynamic VoxelBody faces.
-    let origin = world + normal * max(0.015, pos_depth.w * 1e-4);
-    let hit = trace_scene(origin, dir, GI_MAX_DISTANCE);
+    let rnd_sp = stbn_sample4(gid, params.frame_index, 10u);
 
-    var contribution: vec3<f32>;
-    if (hit.hit) {
-        // Cheap second bounce: assume the bounce surface sees roughly half the
-        // sky. Its albedo now comes from the material palette, so a red wall
-        // bleeds red instead of the altitude-guessed grey it used to.
-        let hit_indirect = sky_radiance_indirect(vec3<f32>(0.0, 1.0, 0.0)) * 0.4;
-        contribution = material_albedo_of(hit.material) * hit_indirect;
-    } else {
-        contribution = sky_radiance_indirect(dir);
+    var w_sum = 0.0;
+    var chosen = r_c;
+    var chosen_pdf = p_c_yc;
+    var chosen_from_neighbor = false;
+    var valid_neighbors = 0u;
+    var m_c_accum = 0.0;
+
+    for (var k = 0u; k < taps; k += 1u) {
+        let angle = (f32(k) + rnd_sp.x) * (6.28318530718 / f32(taps));
+        let radius = sqrt(fract(rnd_sp.y + f32(k) * STBN_GOLDEN_RATIO)) * GI_SPATIAL_RADIUS_HALF_PX;
+        let offset = vec2<i32>(
+            i32(round(cos(angle) * radius)),
+            i32(round(sin(angle) * radius)),
+        );
+        let q_coord = coord + offset;
+        if (any(q_coord < vec2<i32>(0, 0)) || any(q_coord > half_limit) || all(q_coord == coord)) {
+            continue;
+        }
+        let q = load_gi_primary(q_coord, full_limit);
+        if (!q.valid) {
+            continue;
+        }
+        let depth_rel = abs(q.depth - p.depth) / max(p.depth, 0.5);
+        if (dot(p.n_v, q.n_v) < 0.9 || depth_rel > 0.08) {
+            continue;
+        }
+        let r_q = gi_reservoirs_in[gi_reservoir_index(q_coord)];
+        let m_q = min(r_q.sample_normal_m.w, max_m);
+        if (m_q <= 0.0) {
+            continue;
+        }
+
+        valid_neighbors += 1u;
+
+        // Canonical MIS weight against neighbour q's domain (with inverse Jacobian).
+        if (p_c_yc > 0.0 && r_c.radiance_w.w > 0.0) {
+            let jac_c_to_q = gi_shift_jacobian(q.x_v, p.x_v, r_c);
+            let p_q_yc = gi_target_pdf(q.x_v, q.n_v, r_c) * jac_c_to_q;
+            let denom_c = m_c * p_c_yc + m_q * p_q_yc;
+            m_c_accum += select(1.0, (m_c * p_c_yc) / denom_c, denom_c > 1e-12);
+        } else {
+            m_c_accum += 1.0;
+        }
+
+        // Neighbour q's sample shifted to centre c with ReSTIR GI Jacobian.
+        let p_q_yq = gi_target_pdf(q.x_v, q.n_v, r_q);
+        if (p_q_yq > 0.0 && r_q.radiance_w.w > 0.0) {
+            let jac_q_to_c = gi_shift_jacobian(p.x_v, q.x_v, r_q);
+            let p_c_yq = gi_target_pdf(p.x_v, p.n_v, r_q);
+            let p_c_shifted = p_c_yq * jac_q_to_c;
+            if (p_c_shifted > 0.0) {
+                let denom_q = m_q * p_q_yq + m_c * p_c_shifted;
+                let mis_q = select(0.0, (m_q * p_q_yq) / denom_q, denom_q > 1e-12);
+                let w_q = mis_q * p_c_shifted * r_q.radiance_w.w;
+                w_sum += w_q;
+                if (w_q > 0.0) {
+                    let u_sel = fract(rnd_sp.z + f32(k + 1u) * STBN_GOLDEN_RATIO);
+                    if (u_sel * w_sum < w_q) {
+                        chosen = r_q;
+                        chosen_pdf = p_c_yq;
+                        chosen_from_neighbor = true;
+                    }
+                }
+            }
+        }
     }
-    textureStore(gi_out, coord, vec4<f32>(contribution, 1.0));
+
+    var final_r = r_c;
+    if (valid_neighbors > 0u) {
+        if (p_c_yc > 0.0 && r_c.radiance_w.w > 0.0) {
+            let w_c = m_c_accum * p_c_yc * r_c.radiance_w.w;
+            w_sum += w_c;
+            if (w_c > 0.0 && rnd_sp.w * w_sum < w_c) {
+                chosen = r_c;
+                chosen_pdf = p_c_yc;
+                chosen_from_neighbor = false;
+            }
+        }
+        final_r = chosen;
+        final_r.sample_normal_m.w = min(r_c.sample_normal_m.w, max_m);
+        final_r.radiance_w.w = select(
+            0.0,
+            (w_sum / f32(valid_neighbors)) / chosen_pdf,
+            chosen_pdf > 0.0 && w_sum > 0.0,
+        );
+    }
+
+    // Verify visibility when the winning GI sample was borrowed from a neighbour
+    // so indirect light never bleeds across solid walls or cave ceilings.
+    if (chosen_from_neighbor && final_r.radiance_w.w > 0.0) {
+        if (!gi_sample_visible(p.x_v, p.n_v, final_r)) {
+            final_r.radiance_w.w = 0.0;
+        }
+    }
+
+    gi_reservoirs_out[out_idx] = final_r;
+
+    var irradiance = vec3<f32>(0.0);
+    if (final_r.radiance_w.w > 0.0 && final_r.sample_pos_kind.w > 0.5) {
+        let wi = gi_sample_dir(p.x_v, final_r);
+        let cos_theta = max(dot(p.n_v, wi), 0.0);
+        irradiance = min(
+            final_r.radiance_w.rgb * (cos_theta * final_r.radiance_w.w / RESTIR_PI),
+            vec3<f32>(64.0),
+        );
+    }
+    textureStore(gi_out, coord, vec4<f32>(irradiance, 1.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let half_u = half_render_size(params.width, params.height);
+    if (gid.x >= half_u.x || gid.y >= half_u.y) {
+        return;
+    }
+    let half_size = vec2<i32>(i32(half_u.x), i32(half_u.y));
+    let full_limit = vec2<i32>(max(i32(params.width) - 1, 0), max(i32(params.height) - 1, 0));
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+
+    if (restir.mode == 0u) {
+        run_gi_initial_temporal(gid.xy, coord, half_size, full_limit);
+    } else {
+        run_gi_spatial_and_resolve(gid.xy, coord, half_size, full_limit);
+    }
 }

@@ -699,10 +699,10 @@ impl ReferenceRenderer {
                 uniform_entry(2),
                 storage_entry(3, false),
                 storage_entry(4, true),
-                storage_entry(11, true),
-                storage_entry(12, true),
-                storage_entry(13, true),
                 storage_entry(15, true),
+                storage_entry(16, true),
+                storage_entry(17, true),
+                storage_entry(18, true),
             ],
         });
 
@@ -845,20 +845,20 @@ impl ReferenceRenderer {
                     resource: impostors_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 11,
+                    binding: 15,
+                    resource: buffers.material_palette.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
                     resource: dyn_bodies_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 12,
+                    binding: 17,
                     resource: dyn_bvh_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 13,
+                    binding: 18,
                     resource: dyn_s64_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: buffers.material_palette.as_entire_binding(),
                 },
             ],
         });

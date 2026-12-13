@@ -1,12 +1,9 @@
-// Direct lighting. Reads the G-buffer plus the shadow mask, GI and reflection
-// buffers, and resolves each hit against the material palette.
+// Direct and indirect lighting resolve.
 //
-// Two things changed here relative to the pass this replaces. Materials now
-// come from `assets/materials.toml` by way of the palette buffer instead of
-// being guessed from hit altitude, so stone, iron and ice no longer shade
-// identically. And ambient occlusion queries the shared hash-indexed
-// traversal: the old copy walked every loaded chunk linearly, eight times per
-// pixel, which is what made this the most expensive pass in the graph.
+// Reads the G-buffer, shadow mask, denoised GI, GGX/Kulla-Conty reflections,
+// and subsurface scattering buffer, evaluates seamless 3D triplanar procedural
+// surface detail + POM + normal perturbation, and resolves Cook-Torrance GGX +
+// Kulla-Conty multi-scattering into the linear HDR intermediate buffer.
 
 //!include "common/types.wgsl"
 
@@ -18,27 +15,19 @@
 @group(0) @binding(5) var gi_in: texture_2d<f32>;
 @group(0) @binding(6) var reflect_in: texture_2d<f32>;
 @group(0) @binding(7) var hdr_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(8) var sss_in: texture_2d<f32>;
 
 //!include "common/camera.wgsl"
 //!include "common/sky.wgsl"
 //!include "common/material.wgsl"
-//!include "common/noise.wgsl"
+//!include "common/brdf.wgsl"
+//!include "procedural_tex.wgsl"
 
 /// Direct solar irradiance, in the same arbitrary units as the sky in
 /// `common/sky.wgsl`.
-///
-/// What matters is the ratio between this and `SKY_INTENSITY`, because eye
-/// adaptation normalises the absolute level away. It used to sit below the sky,
-/// so the sky was the brightest thing in frame by a wide margin: adaptation
-/// pulled exposure up to expose the ground and the sky clipped to white, taking
-/// the frame's colour with it. A sunlit diffuse surface should out-radiate the
-/// zenith sky by a few times over, which is what this ratio now gives.
 const SUN_RADIANCE: vec3<f32> = vec3<f32>(10.8, 9.8, 8.2);
 
 /// Corner ambient occlusion: count occupied neighbours around the hit face.
-///
-/// Eight traversal queries per shaded pixel, so this is only affordable
-/// because `voxel_occupied` is a hash lookup plus a couple of bit tests.
 fn voxel_ao(hit_voxel: vec3<i32>, normal: vec3<f32>) -> f32 {
     let face_axis = vec3<i32>(
         i32(round(normal.x)),
@@ -66,43 +55,6 @@ fn voxel_ao(hit_voxel: vec3<i32>, normal: vec3<f32>) -> f32 {
     if (voxel_occupied(root - tangent_a + tangent_b)) { occupied += 1; }
     if (voxel_occupied(root - tangent_a - tangent_b)) { occupied += 1; }
     return mix(1.0, 0.55, f32(occupied) / 8.0);
-}
-
-/// Palette albedo, broken up per voxel and per texel.
-///
-/// The palette gives a material one flat colour; these two modulations are
-/// what stop a stone wall reading as a single grey rectangle. Both are
-/// multiplicative around 1.0, so the material's authored colour still governs.
-fn shaded_albedo(material: u32, world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
-    let base = material_albedo_of(material);
-    let voxel_tint = mix(0.92, 1.06, noise_hash3(floor(world_pos)));
-    let detail = surface_detail(surface_uv(world_pos, normal));
-    // Rough materials get more visible grain than polished ones.
-    let amplitude = mix(0.12, 0.42, material_roughness_of(material));
-    let modulation = clamp(1.0 + detail * amplitude, 0.55, 1.45);
-    return base * voxel_tint * modulation;
-}
-
-/// GGX normal distribution.
-fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
-    let a = roughness * roughness;
-    let a2 = a * a;
-    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    return a2 / max(3.14159265 * d * d, 1e-4);
-}
-
-/// Smith height-correlated visibility term, already divided by the
-/// `4 * n_dot_l * n_dot_v` denominator of the specular BRDF.
-fn visibility_smith(n_dot_l: f32, n_dot_v: f32, roughness: f32) -> f32 {
-    let a = roughness * roughness;
-    let a2 = a * a;
-    let lambda_v = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
-    let lambda_l = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
-    return 0.5 / max(lambda_v + lambda_l, 1e-4);
-}
-
-fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-    return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
 /// Bilinear-ish 4-tap upsample of a half-resolution buffer within the active
@@ -135,18 +87,33 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let normal_material = textureLoad(normal_material_in, coord, 0);
     let geometric = normalize(decode_normal(normal_material.xyz));
     let material = normal_material.w;
-    let world_pos = camera_origin() + pos_depth.xyz;
-    let voxel_pos = vec3<i32>(floor(world_pos - geometric * 0.5));
 
-    let roughness = material_roughness_of(material);
+    // Reconstruct exact sub-voxel world hit point and view direction so 3D
+    // triplanar procedural textures, POM, and normal perturbation vary smoothly
+    // across every pixel of every voxel face.
+    let ray_dir = view_ray(jittered_screen_uv(gid.xy));
+    let v = -ray_dir;
+    let surface_world = camera_origin() + ray_dir * pos_depth.w;
+    // `pos_depth.xyz` holds `(hit.voxel + 0.5) - camera_origin()`, so `floor`
+    // recovers the exact integer hit voxel coordinate for corner AO.
+    let voxel_pos = vec3<i32>(floor(camera_origin() + pos_depth.xyz));
+
     let metallic = material_metallic_of(material);
     let f0 = material_f0(material);
-    let albedo = shaded_albedo(material, world_pos, geometric);
+
+    let proc = evaluate_procedural_surface(
+        material,
+        surface_world,
+        geometric,
+        v,
+        pos_depth.w,
+    );
+    let albedo = proc.albedo;
+    let roughness = proc.roughness;
+    let n = proc.normal;
     // Metals have no diffuse lobe.
     let diffuse_albedo = albedo * (1.0 - metallic);
 
-    let n = perturbed_normal(geometric, world_pos, 0.18);
-    let v = -normalize(pos_depth.xyz);
     let l = sun_dir();
     let h = normalize(l + v);
     let n_dot_l = max(dot(n, l), 0.0);
@@ -157,36 +124,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lit = textureLoad(shadow_in, coord, 0).r;
     let sun = SUN_RADIANCE * sun_strength() * n_dot_l * lit;
 
-    // Direct sun: Lambert diffuse plus a GGX lobe. The specular highlight is
-    // what makes metal and ice read as different surfaces from stone; without
-    // it every material shaded as a matte block.
-    let fresnel = fresnel_schlick(v_dot_h, f0);
-    let specular = fresnel
-        * distribution_ggx(n_dot_h, roughness)
+    // Direct sun: energy-conserving Cook-Torrance GGX + Kulla-Conty multi-scatter.
+    let fresnel = F_Schlick(v_dot_h, f0);
+    let spec_ss = fresnel
+        * D_GGX(n_dot_h, roughness)
         * visibility_smith(max(n_dot_l, 1e-4), n_dot_v, roughness);
-    let direct = (diffuse_albedo / 3.14159265 + specular) * sun;
+    let spec_ms = kulla_conty_direct_ms(n_dot_v, max(n_dot_l, 1e-4), roughness, f0);
+    let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
+    let direct = (kd * albedo * BRDF_INV_PI + spec_ss + spec_ms) * sun;
 
-    // Hemisphere ambient, sampled from the same sky the atmosphere pass draws
-    // so a surface is not lit by one sky and seen against another. Voxel corner
-    // AO applies to near-field L2 geometry only; distant L1/L0 macro-voxels
-    // shade cleanly without sub-voxel neighbour probes.
+    // Hemisphere ambient with near-field voxel corner AO.
     let ao = select(1.0, voxel_ao(voxel_pos, geometric), pos_depth.w <= 256.0);
     let sky_ambient = sky_radiance_indirect(n);
     let ground_ambient = sky_radiance_indirect(vec3<f32>(n.x, -abs(n.y) - 0.2, n.z)) * 0.35;
     let hemisphere = mix(ground_ambient, sky_ambient, clamp(0.5 + 0.5 * n.y, 0.0, 1.0));
     let ambient = diffuse_albedo * hemisphere * ao * 0.35;
 
-    // Single-bounce GI and specular reflection, both traced at half res.
+    // Denoised GI, GGX+Kulla-Conty reflections (already Fresnel- and
+    // Kulla-Conty-weighted in `reflect.wgsl`), and additive subsurface scattering.
     let gi = diffuse_albedo * upsample_half(gi_in, coord) * ao * 0.85;
-    let reflection = upsample_half(reflect_in, coord)
-        * fresnel_schlick(n_dot_v, f0)
-        * mix(1.0, 0.35, roughness);
+    let spec_ao = clamp(pow(n_dot_v + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+    let reflection = upsample_half(reflect_in, coord) * spec_ao;
+    let sss = textureLoad(sss_in, coord, 0).rgb;
 
     let emission = albedo * material_emission_of(material);
 
     textureStore(
         hdr_out,
         coord,
-        vec4<f32>(direct + ambient + gi + reflection + emission, 1.0),
+        vec4<f32>(direct + ambient + gi + reflection + sss + emission, 1.0),
     );
 }

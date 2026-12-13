@@ -18,8 +18,9 @@ pub enum ComputeShaderKind {
     Shadow,
     Gi,
     Denoise,
-    Shade,
     Reflect,
+    Sss,
+    Shade,
     Volumetric,
     Atmosphere,
     BloomExtract,
@@ -37,8 +38,9 @@ impl ComputeShaderKind {
         Self::Shadow,
         Self::Gi,
         Self::Denoise,
-        Self::Shade,
         Self::Reflect,
+        Self::Sss,
+        Self::Shade,
         Self::Volumetric,
         Self::Atmosphere,
         Self::BloomExtract,
@@ -56,8 +58,9 @@ impl ComputeShaderKind {
             Self::Shadow => "shadow",
             Self::Gi => "gi",
             Self::Denoise => "denoise",
-            Self::Shade => "shade",
             Self::Reflect => "reflect",
+            Self::Sss => "sss",
+            Self::Shade => "shade",
             Self::Volumetric => "volumetric",
             Self::Atmosphere => "atmosphere",
             Self::BloomExtract => "bloom_extract",
@@ -76,6 +79,7 @@ impl ComputeShaderKind {
         match self {
             Self::Raymarch
             | Self::Shadow
+            | Self::Sss
             | Self::Shade
             | Self::Atmosphere
             | Self::Composite

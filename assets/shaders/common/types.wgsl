@@ -26,7 +26,8 @@ struct Params {
     camera_frac_x: f32,
     camera_frac_y: f32,
     camera_frac_z: f32,
-    _pad4: u32,
+    /// Specular reflection bounce depth: 1 on Standard, 2 on High (spec 05).
+    reflection_bounces: u32,
     camera_yaw: f32,
     camera_pitch: f32,
     camera_fov_degrees: f32,

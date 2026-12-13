@@ -29,18 +29,22 @@ pub mod sources {
         pub const NOISE_WGSL: &str = shader_source!("common/noise.wgsl");
         pub const SCENE_WGSL: &str = shader_source!("common/scene.wgsl");
         pub const MATERIAL_WGSL: &str = shader_source!("common/material.wgsl");
+        pub const BRDF_WGSL: &str = shader_source!("common/brdf.wgsl");
+        pub const IMPORTANCE_SAMPLE_WGSL: &str = shader_source!("common/importance_sample.wgsl");
         pub const CAMERA_WGSL: &str = shader_source!("common/camera.wgsl");
         pub const SKY_WGSL: &str = shader_source!("common/sky.wgsl");
         pub const TONEMAP_WGSL: &str = shader_source!("common/tonemap.wgsl");
         pub const STBN_WGSL: &str = shader_source!("common/stbn.wgsl");
     }
 
+    pub const PROCEDURAL_TEX_WGSL: &str = shader_source!("procedural_tex.wgsl");
     pub const RAYMARCH_WGSL: &str = shader_source!("raymarch.wgsl");
     pub const SHADE_WGSL: &str = shader_source!("shade.wgsl");
     pub const SHADOW_WGSL: &str = shader_source!("shadow.wgsl");
     pub const GI_WGSL: &str = shader_source!("gi.wgsl");
     pub const DENOISE_WGSL: &str = shader_source!("denoise.wgsl");
     pub const REFLECT_WGSL: &str = shader_source!("reflect.wgsl");
+    pub const SSS_WGSL: &str = shader_source!("sss.wgsl");
     pub const ATMOSPHERE_WGSL: &str = shader_source!("atmosphere.wgsl");
     pub const VOLUMETRIC_WGSL: &str = shader_source!("volumetric.wgsl");
     pub const BLOOM_WGSL: &str = shader_source!("bloom.wgsl");
@@ -64,10 +68,16 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/noise.wgsl", sources::common::NOISE_WGSL),
     ("common/scene.wgsl", sources::common::SCENE_WGSL),
     ("common/material.wgsl", sources::common::MATERIAL_WGSL),
+    ("common/brdf.wgsl", sources::common::BRDF_WGSL),
+    (
+        "common/importance_sample.wgsl",
+        sources::common::IMPORTANCE_SAMPLE_WGSL,
+    ),
     ("common/camera.wgsl", sources::common::CAMERA_WGSL),
     ("common/sky.wgsl", sources::common::SKY_WGSL),
     ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
     ("common/stbn.wgsl", sources::common::STBN_WGSL),
+    ("procedural_tex.wgsl", sources::PROCEDURAL_TEX_WGSL),
 ];
 
 const INCLUDE_PREFIX: &str = "//!include";
@@ -125,8 +135,9 @@ pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
         ComputeShaderKind::Shadow => sources::SHADOW_WGSL,
         ComputeShaderKind::Gi => sources::GI_WGSL,
         ComputeShaderKind::Denoise => sources::DENOISE_WGSL,
-        ComputeShaderKind::Shade => sources::SHADE_WGSL,
         ComputeShaderKind::Reflect => sources::REFLECT_WGSL,
+        ComputeShaderKind::Sss => sources::SSS_WGSL,
+        ComputeShaderKind::Shade => sources::SHADE_WGSL,
         ComputeShaderKind::Volumetric => sources::VOLUMETRIC_WGSL,
         ComputeShaderKind::Atmosphere => sources::ATMOSPHERE_WGSL,
         ComputeShaderKind::BloomExtract => sources::BLOOM_WGSL,
@@ -207,6 +218,7 @@ mod tests {
             ("shadow", sources::SHADOW_WGSL),
             ("gi", sources::GI_WGSL),
             ("reflect", sources::REFLECT_WGSL),
+            ("sss", sources::SSS_WGSL),
             ("volumetric", sources::VOLUMETRIC_WGSL),
         ];
         for (label, source) in traversal_passes {

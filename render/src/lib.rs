@@ -8,6 +8,7 @@ pub mod error;
 pub mod frame;
 pub mod gpu;
 pub mod impostor;
+pub mod kulla_conty;
 pub mod material_gpu;
 pub mod pipeline;
 pub mod platform;
@@ -34,6 +35,9 @@ pub use drs::{
 pub use error::RenderError;
 pub use gpu::{GpuContext, optional_device_features, request_device_with_optional_features};
 pub use impostor::{PlanetImpostorDesc, PlanetImpostorGpu};
+pub use kulla_conty::{
+    KULLA_CONTY_LUT_SIZE, KULLA_CONTY_SAMPLES, KullaContyLut, KullaContyLutData,
+};
 pub use material_gpu::{MaterialGpu, build_material_palette};
 pub use pipeline::{ComputePassScale, ComputeShaderKind};
 pub use platform::{

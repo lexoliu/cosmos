@@ -44,9 +44,11 @@ pub const DYNAMIC_BODY_FLAG_MULTI_CHUNK: u32 = 1 << 3;
 pub const DYNAMIC_BODY_DEFAULT_FLAGS: u32 =
     DYNAMIC_BODY_FLAG_ACTIVE | DYNAMIC_BODY_FLAG_CAST_SHADOWS | DYNAMIC_BODY_FLAG_RECEIVE_SHADOWS;
 
-/// BVH node kind markers matching `assets/shaders/common/scene.wgsl`.
+/// BVH node kind marker: empty root (no active dynamic bodies).
 pub const BVH_NODE_EMPTY: u32 = 0;
+/// BVH node kind marker: interior split node referencing two children.
 pub const BVH_NODE_INTERIOR: u32 = 1;
+/// BVH node kind marker: leaf node referencing a contiguous slice of bodies.
 pub const BVH_NODE_LEAF: u32 = 2;
 
 /// Maximum bodies stored directly in a single BVH leaf node.
@@ -57,6 +59,11 @@ const SIZE_CLASSES_U64: [u32; 13] = [
     4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384,
 ];
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "CHUNK_SIZE is 32, which fits losslessly in i32"
+)]
 const CHUNK_AXIS: i32 = CHUNK_SIZE as i32;
 const ROOT_CHILD_AXIS: i32 = 16;
 const LEAF_AXIS: i32 = 4;
@@ -65,19 +72,31 @@ const UNIFORM_LEAF_FLAG_HI: u32 = 1 << 31;
 /// Errors returned by dynamic body arena operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum DynamicBodyError {
+    /// A single S64 payload or chunk table exceeded the largest arena block class.
     #[error("dynamic body payload ({words} u64 words) exceeds maximum arena block class")]
-    PayloadTooLarge { words: usize },
+    PayloadTooLarge {
+        /// Requested size in `u64` words.
+        words: usize,
+    },
+    /// Growing the dynamic S64 arena would exceed its configured byte budget.
     #[error(
         "dynamic s64 arena budget exceeded: requested {requested_bytes} bytes > budget {budget_bytes} bytes"
     )]
     BudgetExceeded {
+        /// Bytes needed after growth.
         requested_bytes: usize,
+        /// Configured dynamic S64 arena budget in bytes.
         budget_bytes: usize,
     },
+    /// Registering another body would exceed [`MAX_DYNAMIC_BODIES`].
     #[error("dynamic body count exceeded maximum supported capacity ({MAX_DYNAMIC_BODIES})")]
     TooManyBodies,
+    /// Operation referenced a body identifier that is not currently registered.
     #[error("dynamic body {id} does not exist")]
-    UnknownBody { id: u64 },
+    UnknownBody {
+        /// Unregistered dynamic body identifier.
+        id: u64,
+    },
 }
 
 /// World-space rigid transform of a dynamic `VoxelBody` in SI metres.
@@ -102,6 +121,7 @@ impl Default for DynamicBodyTransform {
 }
 
 impl DynamicBodyTransform {
+    /// Construct a transform with a normalized orientation quaternion.
     #[must_use]
     pub fn new(position_m: [f64; 3], rotation: [f32; 4]) -> Self {
         Self {
@@ -110,14 +130,16 @@ impl DynamicBodyTransform {
         }
     }
 
+    /// Construct a pure translation transform with identity rotation.
     #[must_use]
-    pub fn from_translation(position_m: [f64; 3]) -> Self {
+    pub const fn from_translation(position_m: [f64; 3]) -> Self {
         Self {
             position_m,
             rotation: [0.0, 0.0, 0.0, 1.0],
         }
     }
 
+    /// Construct a rigid transform from a world position, rotation axis, and angle in radians.
     #[must_use]
     pub fn from_position_axis_angle(position_m: [f64; 3], axis: [f32; 3], angle_rad: f32) -> Self {
         Self {
@@ -130,7 +152,7 @@ impl DynamicBodyTransform {
 /// Normalize a `[x, y, z, w]` quaternion, falling back to identity on zero length.
 #[must_use]
 pub fn quat_normalize(q: [f32; 4]) -> [f32; 4] {
-    let len_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    let len_sq = q[0].mul_add(q[0], q[1].mul_add(q[1], q[2].mul_add(q[2], q[3] * q[3])));
     if len_sq <= 1e-12 || !len_sq.is_finite() {
         return [0.0, 0.0, 0.0, 1.0];
     }
@@ -147,7 +169,9 @@ pub const fn quat_conj(q: [f32; 4]) -> [f32; 4] {
 /// Construct a unit quaternion from a rotation axis and angle in radians.
 #[must_use]
 pub fn quat_from_axis_angle(axis: [f32; 3], angle_rad: f32) -> [f32; 4] {
-    let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    let len = axis[0]
+        .mul_add(axis[0], axis[1].mul_add(axis[1], axis[2] * axis[2]))
+        .sqrt();
     if len <= 1e-8 {
         return [0.0, 0.0, 0.0, 1.0];
     }
@@ -162,16 +186,16 @@ pub fn quat_from_axis_angle(axis: [f32; 3], angle_rad: f32) -> [f32; 4] {
 #[must_use]
 pub fn quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     let qv = [q[0], q[1], q[2]];
-    let tx = 2.0 * (qv[1] * v[2] - qv[2] * v[1]);
-    let ty = 2.0 * (qv[2] * v[0] - qv[0] * v[2]);
-    let tz = 2.0 * (qv[0] * v[1] - qv[1] * v[0]);
-    let cx = qv[1] * tz - qv[2] * ty;
-    let cy = qv[2] * tx - qv[0] * tz;
-    let cz = qv[0] * ty - qv[1] * tx;
+    let tx = 2.0 * qv[1].mul_add(v[2], -(qv[2] * v[1]));
+    let ty = 2.0 * qv[2].mul_add(v[0], -(qv[0] * v[2]));
+    let tz = 2.0 * qv[0].mul_add(v[1], -(qv[1] * v[0]));
+    let cx = qv[1].mul_add(tz, -(qv[2] * ty));
+    let cy = qv[2].mul_add(tx, -(qv[0] * tz));
+    let cz = qv[0].mul_add(ty, -(qv[1] * tx));
     [
-        v[0] + q[3] * tx + cx,
-        v[1] + q[3] * ty + cy,
-        v[2] + q[3] * tz + cz,
+        q[3].mul_add(tx, v[0]) + cx,
+        q[3].mul_add(ty, v[1]) + cy,
+        q[3].mul_add(tz, v[2]) + cz,
     ]
 }
 
@@ -276,6 +300,7 @@ pub struct DynamicBvhNodeGpu {
 }
 
 impl DynamicBvhNodeGpu {
+    /// Empty placeholder BVH node indicating zero active dynamic bodies.
     #[must_use]
     pub const fn empty() -> Self {
         Self {
@@ -389,6 +414,10 @@ impl DynamicS64Arena {
         self.free_lists[alloc.class_index].push(alloc.offset_u64);
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "splitting u64 S64 word into low and high u32 halves is intentional"
+    )]
     fn write_u64_slice(&mut self, offset_u64: u32, source: &[u64]) {
         let start_u32 = offset_u64 as usize * 2;
         for (i, &word) in source.iter().enumerate() {
@@ -448,7 +477,7 @@ impl DynamicS64Arena {
         &self.words
     }
 
-    fn buffer_bytes(&self) -> usize {
+    const fn buffer_bytes(&self) -> usize {
         self.words.len() * std::mem::size_of::<u32>()
     }
 }
@@ -500,6 +529,8 @@ impl Default for DynamicBodyScene {
 }
 
 impl DynamicBodyScene {
+    /// Create a dynamic body scene pre-sized for `initial_s64_words_u64` words
+    /// and capped at `budget_bytes`.
     #[must_use]
     pub fn new(initial_s64_words_u64: usize, budget_bytes: usize) -> Self {
         Self {
@@ -572,6 +603,10 @@ impl DynamicBodyScene {
     /// If `id` is new, its previous-frame transform is initialized to `transform`
     /// (zero initial motion vector). If `id` already exists, its previous-frame
     /// transform is carried over from its prior `transform`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dynamic body count or S64 arena budget is exceeded.
     pub fn upsert_body_chunks<'a>(
         &mut self,
         id: u64,
@@ -593,6 +628,10 @@ impl DynamicBodyScene {
 
     /// Insert or replace a dynamic body using pre-built [`S64`] chunks (e.g.
     /// built in parallel via `rayon`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dynamic body count or S64 arena budget is exceeded.
     pub fn upsert_body_s64(
         &mut self,
         id: u64,
@@ -663,6 +702,15 @@ impl DynamicBodyScene {
 
     /// Incrementally update a single `32^3` chunk of an existing dynamic body,
     /// leaving all other chunks of that body (and all other bodies) untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DynamicBodyError::UnknownBody`] if `id` is not registered or
+    /// an arena error if the S64 budget or payload size class is exceeded.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an S64 payload length overflows `u32`.
     pub fn upsert_body_chunk_materials(
         &mut self,
         id: u64,
@@ -792,9 +840,9 @@ impl DynamicBodyScene {
         } else {
             let mut table = vec![0u32; total_slots];
             for (&coord, entry) in &chunks {
-                let lx = (coord.x - cmin[0]) as usize;
-                let ly = (coord.y - cmin[1]) as usize;
-                let lz = (coord.z - cmin[2]) as usize;
+                let lx = usize::try_from(coord.x - cmin[0]).expect("rel chunk x >= 0");
+                let ly = usize::try_from(coord.y - cmin[1]).expect("rel chunk y >= 0");
+                let lz = usize::try_from(coord.z - cmin[2]).expect("rel chunk z >= 0");
                 let idx = lx + ly * (dx as usize) + lz * (dx as usize) * (dy as usize);
                 table[idx] = entry.alloc.offset_u64 + 1;
             }
@@ -810,6 +858,15 @@ impl DynamicBodyScene {
             base_flags & !DYNAMIC_BODY_FLAG_MULTI_CHUNK
         };
 
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "body-local voxel bounds are compact integer coordinates well within f32 mantissa"
+        )]
+        let (local_aabb_min, local_aabb_max) = (
+            [vmin[0] as f32, vmin[1] as f32, vmin[2] as f32],
+            [vmax[0] as f32, vmax[1] as f32, vmax[2] as f32],
+        );
+
         Ok(BodyRecord {
             id,
             transform,
@@ -819,8 +876,8 @@ impl DynamicBodyScene {
             chunk_table_alloc,
             chunk_min: cmin,
             grid_dims: [dx, dy, dz],
-            local_aabb_min: [vmin[0] as f32, vmin[1] as f32, vmin[2] as f32],
-            local_aabb_max: [vmax[0] as f32, vmax[1] as f32, vmax[2] as f32],
+            local_aabb_min,
+            local_aabb_max,
             payload_offset_u64,
             has_voxels: true,
         })
@@ -838,6 +895,10 @@ impl DynamicBodyScene {
     /// Update ONLY the rigid transform of body `id` (zero S64 rebuild, zero
     /// voxel payload upload). The previous frame's transform is recorded
     /// automatically for body-relative motion vectors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DynamicBodyError::UnknownBody`] if `id` is not registered.
     pub fn set_body_transform(
         &mut self,
         id: u64,
@@ -854,6 +915,10 @@ impl DynamicBodyScene {
 
     /// Update both current and explicit previous-frame transforms of body `id`
     /// (zero S64 rebuild), useful when applying an authoritative `RenderSnapshot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DynamicBodyError::UnknownBody`] if `id` is not registered.
     pub fn set_body_transforms(
         &mut self,
         id: u64,
@@ -871,6 +936,10 @@ impl DynamicBodyScene {
 
     /// Update body flags (active / shadow casting / shadow receiving) without
     /// touching its S64 payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DynamicBodyError::UnknownBody`] if `id` is not registered.
     pub fn set_body_flags(&mut self, id: u64, flags: u32) -> Result<(), DynamicBodyError> {
         let Some(record) = self.bodies.get_mut(&id) else {
             return Err(DynamicBodyError::UnknownBody { id });
@@ -900,8 +969,12 @@ impl DynamicBodyScene {
         camera_origin_m: [i64; 3],
         camera_offset_m: [f32; 3],
     ) -> bool {
-        let camera_changed = self.last_camera_origin != camera_origin_m
-            || self.last_camera_offset != camera_offset_m;
+        let offset_changed = self
+            .last_camera_offset
+            .iter()
+            .zip(camera_offset_m.iter())
+            .any(|(a, b)| a.to_bits() != b.to_bits());
+        let camera_changed = self.last_camera_origin != camera_origin_m || offset_changed;
         if !self.descriptors_dirty && !camera_changed {
             return false;
         }
@@ -910,6 +983,10 @@ impl DynamicBodyScene {
         self.last_camera_offset = camera_offset_m;
         self.descriptors_dirty = false;
 
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "world camera coordinates fit within f64's 53-bit integer precision for planetary scales"
+        )]
         let cam_m = [
             camera_origin_m[0] as f64 + f64::from(camera_offset_m[0]),
             camera_origin_m[1] as f64 + f64::from(camera_offset_m[1]),
@@ -955,6 +1032,10 @@ impl DynamicBodyScene {
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "camera-relative offsets are intentionally narrowed to f32 for GPU shaders and body ID low 32 bits are stored for diagnostics"
+)]
 fn build_body_gpu(body: &BodyRecord, cam_m: [f64; 3]) -> DynamicBodyGpu {
     let pos_rel = [
         (body.transform.position_m[0] - cam_m[0]) as f32,
@@ -1019,9 +1100,9 @@ pub fn rotated_world_aabb(
     lmax: [f32; 3],
 ) -> ([f32; 3], [f32; 3], f32) {
     let center_local = [
-        0.5 * (lmin[0] + lmax[0]),
-        0.5 * (lmin[1] + lmax[1]),
-        0.5 * (lmin[2] + lmax[2]),
+        lmin[0].midpoint(lmax[0]),
+        lmin[1].midpoint(lmax[1]),
+        lmin[2].midpoint(lmax[2]),
     ];
     let half = [
         0.5 * (lmax[0] - lmin[0]),
@@ -1052,7 +1133,9 @@ pub fn rotated_world_aabb(
         center_world[1] + ext[1],
         center_world[2] + ext[2],
     ];
-    let radius = (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt();
+    let radius = half[0]
+        .mul_add(half[0], half[1].mul_add(half[1], half[2] * half[2]))
+        .sqrt();
     (wmin, wmax, radius)
 }
 
@@ -1082,7 +1165,7 @@ fn build_bvh_recursive(
         for axis in 0..3 {
             bmin[axis] = bmin[axis].min(body.world_aabb_min[axis]);
             bmax[axis] = bmax[axis].max(body.world_aabb_max[axis]);
-            let c = 0.5 * (body.world_aabb_min[axis] + body.world_aabb_max[axis]);
+            let c = body.world_aabb_min[axis].midpoint(body.world_aabb_max[axis]);
             cmin[axis] = cmin[axis].min(c);
             cmax[axis] = cmax[axis].max(c);
         }
@@ -1144,9 +1227,10 @@ fn tight_chunk_voxel_bounds(
             continue;
         }
         any = true;
-        let x = (idx & 31) as i32;
-        let y = ((idx >> 5) & 31) as i32;
-        let z = (idx >> 10) as i32;
+        let local = LocalPos::from_index(idx);
+        let x = i32::from(local.x);
+        let y = i32::from(local.y);
+        let z = i32::from(local.z);
         min[0] = min[0].min(x);
         min[1] = min[1].min(y);
         min[2] = min[2].min(z);
@@ -1158,7 +1242,7 @@ fn tight_chunk_voxel_bounds(
 }
 
 fn tight_s64_voxel_bounds(s64: &S64) -> Option<([i32; 3], [i32; 3])> {
-    if s64.data.is_empty() || (s64.data[0] & 0xFF) == 0 {
+    if s64.data.is_empty() || s64.data[0].trailing_zeros() >= 8 {
         return None;
     }
     let mut min = [i32::MAX; 3];
@@ -1194,11 +1278,13 @@ pub struct GpuDynamicBodyManager {
 }
 
 impl GpuDynamicBodyManager {
+    /// Create an empty GPU dynamic body manager with valid sentinel buffers.
     #[must_use]
     pub fn new(device: &wgpu::Device) -> Self {
         Self::with_scene(device, DynamicBodyScene::default())
     }
 
+    /// Create a GPU dynamic body manager initialized from `scene`.
     #[must_use]
     pub fn with_scene(device: &wgpu::Device, scene: DynamicBodyScene) -> Self {
         let bodies_buffer =
@@ -1232,30 +1318,36 @@ impl GpuDynamicBodyManager {
         buffer
     }
 
+    /// GPU storage buffer bound to `@binding(11)` (`dynamic_bodies`).
     #[must_use]
     pub const fn bodies_buffer(&self) -> &wgpu::Buffer {
         &self.bodies_buffer
     }
 
+    /// GPU storage buffer bound to `@binding(12)` (`dynamic_bvh_nodes`).
     #[must_use]
     pub const fn bvh_buffer(&self) -> &wgpu::Buffer {
         &self.bvh_buffer
     }
 
+    /// GPU storage buffer bound to `@binding(13)` (`dynamic_s64_words`).
     #[must_use]
     pub const fn s64_buffer(&self) -> &wgpu::Buffer {
         &self.s64_buffer
     }
 
+    /// Read-only access to the CPU-side dynamic body scene.
     #[must_use]
     pub const fn scene(&self) -> &DynamicBodyScene {
         &self.scene
     }
 
-    pub fn scene_mut(&mut self) -> &mut DynamicBodyScene {
+    /// Mutable access to the CPU-side dynamic body scene.
+    pub const fn scene_mut(&mut self) -> &mut DynamicBodyScene {
         &mut self.scene
     }
 
+    /// Upload and rebuild statistics from the most recent [`Self::flush`].
     #[must_use]
     pub const fn last_flush_stats(&self) -> DynamicBodyFlushStats {
         self.last_flush
@@ -1269,9 +1361,11 @@ impl GpuDynamicBodyManager {
         camera_origin_m: [i64; 3],
         camera_offset_m: [f32; 3],
     ) -> bool {
+        let offset_changed =
+            self.scene.last_camera_offset.map(f32::to_bits) != camera_offset_m.map(f32::to_bits);
         self.scene.descriptors_dirty
             || self.scene.last_camera_origin != camera_origin_m
-            || self.scene.last_camera_offset != camera_offset_m
+            || offset_changed
             || self.scene.arena.full_sync_needed
             || !self.scene.arena.dirty_ranges.is_empty()
     }
@@ -1297,10 +1391,10 @@ impl GpuDynamicBodyManager {
         let s64_dirty_bytes_uploaded = if s64_full_resync {
             let bytes = cast_slice(self.scene.arena.words());
             let target_size = self.scene.arena.buffer_bytes().max(16) as u64;
-            if self.s64_buffer.size() != target_size {
-                self.s64_buffer = Self::create_storage_buffer(device, "dynamic s64 words", bytes);
-            } else {
+            if self.s64_buffer.size() == target_size {
                 queue.write_buffer(&self.s64_buffer, 0, bytes);
+            } else {
+                self.s64_buffer = Self::create_storage_buffer(device, "dynamic s64 words", bytes);
             }
             bytes.len()
         } else {
@@ -1357,12 +1451,19 @@ impl GpuDynamicBodyManager {
 /// CPU reference ray hit matching `RayHit` in `assets/shaders/common/scene.wgsl`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DynamicRayHit {
+    /// Zero-based index into the packed `dynamic_bodies` descriptor buffer.
     pub body_index: u32,
+    /// Low 32 bits of the body identifier.
     pub body_id_low: i32,
+    /// Hit voxel coordinates in body-local integer grid space.
     pub local_voxel: [i32; 3],
+    /// Axis-aligned hit face normal in body-local space.
     pub local_normal: [i32; 3],
+    /// Unit surface normal rotated into world space.
     pub world_normal: [f32; 3],
+    /// Ray distance from origin to the hit surface in metres.
     pub distance: f32,
+    /// Material identifier of the hit voxel.
     pub material: MaterialId,
 }
 
@@ -1377,13 +1478,15 @@ pub struct DynamicBodySceneView<'a> {
     s64_words: &'a [u32],
 }
 
-impl<'a> DynamicBodySceneView<'a> {
+impl DynamicBodySceneView<'_> {
+    /// Read a 64-bit S64 word from the packed `u32` dynamic S64 buffer.
     #[must_use]
     pub fn s64_word(&self, index: u32) -> u64 {
         let base = index as usize * 2;
         u64::from(self.s64_words[base]) | (u64::from(self.s64_words[base + 1]) << 32)
     }
 
+    /// Sample a body-local voxel coordinate from a packed [`DynamicBodyGpu`].
     #[must_use]
     pub fn sample_body_voxel(&self, body: &DynamicBodyGpu, local_voxel: [i32; 3]) -> SceneSample {
         let cx = local_voxel[0].div_euclid(CHUNK_AXIS);
@@ -1392,9 +1495,9 @@ impl<'a> DynamicBodySceneView<'a> {
         let rx = cx - body.chunk_min_id[0];
         let ry = cy - body.chunk_min_id[1];
         let rz = cz - body.chunk_min_id[2];
-        let dx = body.grid_dims_flags[0] as i32;
-        let dy = body.grid_dims_flags[1] as i32;
-        let dz = body.grid_dims_flags[2] as i32;
+        let dx = i32::try_from(body.grid_dims_flags[0]).unwrap_or(i32::MAX);
+        let dy = i32::try_from(body.grid_dims_flags[1]).unwrap_or(i32::MAX);
+        let dz = i32::try_from(body.grid_dims_flags[2]).unwrap_or(i32::MAX);
         if rx < 0 || ry < 0 || rz < 0 || rx >= dx || ry >= dy || rz >= dz {
             return SceneSample {
                 material: 0,
@@ -1405,7 +1508,7 @@ impl<'a> DynamicBodySceneView<'a> {
         let chunk_offset_u64 = if (body.grid_dims_flags[3] & DYNAMIC_BODY_FLAG_MULTI_CHUNK) == 0 {
             body.payload_meta[0]
         } else {
-            let slot = (rx + ry * dx + rz * dx * dy) as usize;
+            let slot = usize::try_from(rx + ry * dx + rz * dx * dy).unwrap_or(usize::MAX);
             let biased = self.s64_words[body.payload_meta[0] as usize * 2 + slot];
             if biased == 0 {
                 return SceneSample {
@@ -1424,6 +1527,10 @@ impl<'a> DynamicBodySceneView<'a> {
         self.sample_s64_chunk(chunk_offset_u64, local)
     }
 
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "local coordinates are normalized to 0..32 via rem_euclid"
+    )]
     fn sample_s64_chunk(&self, offset: u32, local: [i32; 3]) -> SceneSample {
         let header = self.s64_word(offset);
         let root_mask = (header & 0xFF) as u32;
@@ -1589,6 +1696,12 @@ impl<'a> DynamicBodySceneView<'a> {
         best
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "CPU reference mirror of WGSL rotated OBB + S64 DDA traversal"
+    )]
     fn trace_single_body(
         &self,
         body_index: u32,
@@ -1642,9 +1755,9 @@ impl<'a> DynamicBodySceneView<'a> {
         for step in 0..256u32 {
             let eps = (0.5 * (t_limit - t).max(0.0)).min(1e-4);
             let probe = [
-                local_origin[0] + local_dir[0] * (t + eps),
-                local_origin[1] + local_dir[1] * (t + eps),
-                local_origin[2] + local_dir[2] * (t + eps),
+                local_dir[0].mul_add(t + eps, local_origin[0]),
+                local_dir[1].mul_add(t + eps, local_origin[1]),
+                local_dir[2].mul_add(t + eps, local_origin[2]),
             ];
             let mut voxel = [
                 probe[0].floor() as i32,
@@ -1681,7 +1794,9 @@ impl<'a> DynamicBodySceneView<'a> {
                     body.rotation,
                     [normal[0] as f32, normal[1] as f32, normal[2] as f32],
                 );
-                let len = (raw_n[0] * raw_n[0] + raw_n[1] * raw_n[1] + raw_n[2] * raw_n[2]).sqrt();
+                let len = raw_n[0]
+                    .mul_add(raw_n[0], raw_n[1].mul_add(raw_n[1], raw_n[2] * raw_n[2]))
+                    .sqrt();
                 let world_normal = [raw_n[0] / len, raw_n[1] / len, raw_n[2] / len];
                 return Some(DynamicRayHit {
                     body_index,
@@ -1789,8 +1904,11 @@ mod tests {
         DynamicBvhNodeGpu, quat_conj, quat_from_axis_angle, quat_rotate,
     };
 
-    fn cube_chunk(min: u8, max: u8, material: u16) -> [u16; CHUNK_VOLUME] {
-        let mut materials = [0u16; CHUNK_VOLUME];
+    fn cube_chunk(min: u8, max: u8, material: u16) -> Box<[u16; CHUNK_VOLUME]> {
+        let mut materials: Box<[u16; CHUNK_VOLUME]> = vec![0u16; CHUNK_VOLUME]
+            .into_boxed_slice()
+            .try_into()
+            .expect("chunk volume length");
         for z in min..max {
             for y in min..max {
                 for x in min..max {
@@ -1845,7 +1963,7 @@ mod tests {
                 1,
                 DynamicBodyTransform::new(pos, rot),
                 DYNAMIC_BODY_DEFAULT_FLAGS,
-                [(ChunkCoord { x: 0, y: 0, z: 0 }, &cube)],
+                [(ChunkCoord { x: 0, y: 0, z: 0 }, &*cube)],
             )
             .expect("insert cube");
         scene.prepare_for_camera([0, 0, 0], [0.0, 0.0, 0.0]);
@@ -1894,7 +2012,7 @@ mod tests {
                 42,
                 t0,
                 DYNAMIC_BODY_DEFAULT_FLAGS,
-                [(ChunkCoord { x: 0, y: 0, z: 0 }, &cube)],
+                [(ChunkCoord { x: 0, y: 0, z: 0 }, &*cube)],
             )
             .expect("insert");
         assert_eq!(scene.pending_s64_rebuilds, 1);
@@ -1910,7 +2028,7 @@ mod tests {
         );
         scene.set_body_transform(42, t1).expect("update transform");
         assert_eq!(scene.pending_s64_rebuilds, 0);
-        assert!(scene.arena.take_dirty_ranges().is_empty());
+        assert_eq!(scene.arena.take_dirty_ranges(), []);
 
         scene.prepare_for_camera([0, 0, 0], [0.0, 0.0, 0.0]);
         let gpu = scene.descriptors()[0];
@@ -1930,7 +2048,10 @@ mod tests {
     fn multi_chunk_body_and_bvh_over_many_bodies_trace_accurately() {
         let mut scene = DynamicBodyScene::default();
         // Multi-chunk ship spanning chunks (0,0,0) and (1,0,0) across the x = 32 seam.
-        let mut c0 = [0u16; CHUNK_VOLUME];
+        let mut c0: Box<[u16; CHUNK_VOLUME]> = vec![0u16; CHUNK_VOLUME]
+            .into_boxed_slice()
+            .try_into()
+            .expect("chunk volume length");
         for z in 0..2u8 {
             for y in 0..2u8 {
                 for x in 30..32u8 {
@@ -1945,25 +2066,26 @@ mod tests {
                 DynamicBodyTransform::from_translation([-32.0, -1.0, -12.0]),
                 DYNAMIC_BODY_DEFAULT_FLAGS,
                 [
-                    (ChunkCoord { x: 0, y: 0, z: 0 }, &c0),
-                    (ChunkCoord { x: 1, y: 0, z: 0 }, &c1),
+                    (ChunkCoord { x: 0, y: 0, z: 0 }, &*c0),
+                    (ChunkCoord { x: 1, y: 0, z: 0 }, &*c1),
                 ],
             )
             .expect("insert multi-chunk body");
 
         // Add 10 more bodies at distinct positions to build a multi-level BVH.
         let small = cube_chunk(0, 2, 9);
-        for i in 0..10u64 {
+        for i in 0..10u32 {
+            let fi = f64::from(i);
             scene
                 .upsert_body_chunks(
-                    200 + i,
+                    200 + u64::from(i),
                     DynamicBodyTransform::from_translation([
-                        (i as f64 - 5.0) * 8.0,
+                        (fi - 5.0) * 8.0,
                         10.0,
-                        -20.0 - i as f64 * 2.0,
+                        fi.mul_add(-2.0, -20.0),
                     ]),
                     DYNAMIC_BODY_DEFAULT_FLAGS,
-                    [(ChunkCoord { x: 0, y: 0, z: 0 }, &small)],
+                    [(ChunkCoord { x: 0, y: 0, z: 0 }, &*small)],
                 )
                 .expect("insert extra body");
         }
@@ -2014,7 +2136,7 @@ mod tests {
                 7,
                 DynamicBodyTransform::from_translation([0.0, 0.0, -8.0]),
                 DYNAMIC_BODY_DEFAULT_FLAGS,
-                [(ChunkCoord { x: 0, y: 0, z: 0 }, &cube)],
+                [(ChunkCoord { x: 0, y: 0, z: 0 }, &*cube)],
             )
             .expect("insert");
         scene.prepare_for_camera([0, 0, 0], [0.0, 0.0, 0.0]);

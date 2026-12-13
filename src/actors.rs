@@ -374,13 +374,9 @@ mod tests {
     #[test]
     fn runtime_wrappers_share_the_core_actor_contract() {
         let mut world = TestWorld::default();
-        world.voxels.insert(
-            WorldPos { x: 2, y: 0, z: 0 },
-            Voxel {
-                material: 1,
-                ..Voxel::VACUUM
-            },
-        );
+        world
+            .voxels
+            .insert(WorldPos { x: 2, y: 0, z: 0 }, Voxel::solid(1));
         let mut player = PlayerActorState::new(WorldPos { x: 0, y: 0, z: 0 });
         let mut robot = RobotActorState::new(7, WorldPos { x: 0, y: 0, z: 1 }, 9);
         let mut machine = MachineActorState::new(WorldPos { x: 0, y: 0, z: 2 }, 6);

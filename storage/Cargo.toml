@@ -2,6 +2,7 @@
 name = "cosmos-storage"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 
 [dependencies]
@@ -10,9 +11,13 @@ bitcode.workspace = true
 redb.workspace = true
 zstd.workspace = true
 tokio.workspace = true
-anyhow.workspace = true
+blake3.workspace = true
+rustc-hash.workspace = true
 cosmos-core = { path = "../core" }
 cosmos-voxel = { path = "../voxel" }
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints]
+workspace = true

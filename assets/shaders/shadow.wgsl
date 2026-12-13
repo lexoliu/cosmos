@@ -34,6 +34,7 @@
 
 //!include "common/camera.wgsl"
 //!include "common/noise.wgsl"
+//!include "common/stbn.wgsl"
 
 const SHADOW_MAX_DISTANCE: f32 = 96.0;
 
@@ -98,13 +99,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let world_pos = camera_origin() + pos_depth.xyz;
     let normal_bias = max(0.015, pos_depth.w * 1e-4);
 
-    // Rotate the disc sampling per pixel and per frame. Without it every
-    // pixel takes the same few offsets and the penumbra bands into rings.
-    let jitter = hash3(vec3<u32>(
-        gid.x ^ params.frame_index,
-        gid.y ^ (params.frame_index >> 1u),
-        params.frame_index,
-    ));
+    // Rotate the disc sampling per pixel and per frame using 128x128x64 STBN
+    // blue noise so neighbouring pixels decorrelate spatially and converge fast.
+    let jitter = stbn_vec3(gid.xy, params.frame_index, 0u);
     let sun_basis = basis_around(dir);
     let surface_basis = basis_around(normal);
     let taps = max(params.shadow_taps, 1u);

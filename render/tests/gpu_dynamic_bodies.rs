@@ -18,8 +18,9 @@ use std::thread;
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
 use cosmos_render::{
     ComputePresenter, DYNAMIC_BODY_DEFAULT_FLAGS, DYNAMIC_BODY_FLAG_ACTIVE,
-    DYNAMIC_BODY_FLAG_RECEIVE_SHADOWS, DynamicBodyTransform, MaterialGpu, S64Builder,
-    quat_from_axis_angle, quat_rotate, request_device_with_optional_features,
+    DYNAMIC_BODY_FLAG_RECEIVE_SHADOWS, DynamicBodyTransform, MaterialGpu, ReferenceConfig,
+    ReferenceRenderer, S64Builder, luminance as rgb_luminance, quat_from_axis_angle, quat_rotate,
+    request_device_with_optional_features,
 };
 
 struct ThreadWaker(thread::Thread);
@@ -43,6 +44,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 struct TestGpu {
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
 }
@@ -67,7 +69,11 @@ fn create_test_gpu() -> MutexGuard<'static, TestGpu> {
             "cosmos dynamic bodies test gpu",
         ))
         .expect("request_device_with_optional_features must succeed");
-        Mutex::new(TestGpu { device, queue })
+        Mutex::new(TestGpu {
+            adapter,
+            device,
+            queue,
+        })
     })
     .lock()
     .expect("shared test GPU mutex poisoned")
@@ -110,8 +116,19 @@ fn test_palette() -> Vec<MaterialGpu> {
     ]
 }
 
-fn box_chunk(x0: u8, x1: u8, y0: u8, y1: u8, z0: u8, z1: u8, material: u16) -> [u16; CHUNK_VOLUME] {
-    let mut materials = [0u16; CHUNK_VOLUME];
+fn box_chunk(
+    x0: u8,
+    x1: u8,
+    y0: u8,
+    y1: u8,
+    z0: u8,
+    z1: u8,
+    material: u16,
+) -> Box<[u16; CHUNK_VOLUME]> {
+    let mut materials: Box<[u16; CHUNK_VOLUME]> = vec![0u16; CHUNK_VOLUME]
+        .into_boxed_slice()
+        .try_into()
+        .expect("chunk material slice matches CHUNK_VOLUME");
     for z in z0..z1 {
         for y in y0..y1 {
             for x in x0..x1 {
@@ -123,7 +140,7 @@ fn box_chunk(x0: u8, x1: u8, y0: u8, y1: u8, z0: u8, z1: u8, material: u16) -> [
 }
 
 fn luminance(px: [f32; 4]) -> f32 {
-    0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2]
+    0.2126_f32.mul_add(px[0], 0.7152_f32.mul_add(px[1], 0.0722 * px[2]))
 }
 
 fn centered_transform(
@@ -172,7 +189,7 @@ fn rotated_voxel_body_renders_accurate_orientation_and_normals_without_mutating_
             1,
             centered_transform([0.0, 0.0, -10.0], [3.0, 3.0, 3.0], rot_zero),
             DYNAMIC_BODY_DEFAULT_FLAGS,
-            [(ChunkCoord { x: 0, y: 0, z: 0 }, &cube)],
+            [(ChunkCoord { x: 0, y: 0, z: 0 }, &*cube)],
         )
         .expect("insert cube");
     presenter.flush_dynamic_bodies(&gpu.device, &gpu.queue);
@@ -208,6 +225,7 @@ fn rotated_voxel_body_renders_accurate_orientation_and_normals_without_mutating_
     assert_eq!(rot_stats.s64_dirty_bytes_uploaded, 0);
 
     let rotated = presenter.render_to_hdr_f32(&gpu.device, &gpu.queue, 1);
+    drop(gpu);
     let rot_left = rotated.rgba[row * 96 + 40];
     let rot_right = rotated.rgba[row * 96 + 56];
     assert!(
@@ -272,7 +290,7 @@ fn dynamic_body_casts_directional_shadow_onto_static_terrain_and_shadow_tracks_m
             10,
             centered_transform([16.0, 16.0, -13.0], [3.0, 1.0, 3.0], rot),
             DYNAMIC_BODY_DEFAULT_FLAGS,
-            [(ChunkCoord { x: 0, y: 0, z: 0 }, &blocker)],
+            [(ChunkCoord { x: 0, y: 0, z: 0 }, &*blocker)],
         )
         .expect("insert overhead dynamic blocker");
     presenter.flush_dynamic_bodies(&gpu.device, &gpu.queue);
@@ -301,6 +319,7 @@ fn dynamic_body_casts_directional_shadow_onto_static_terrain_and_shadow_tracks_m
     assert_eq!(move_stats.s64_dirty_bytes_uploaded, 0);
 
     let shifted = presenter.render_to_hdr_f32(&gpu.device, &gpu.queue, 1);
+    drop(gpu);
     let shifted_center_lum = luminance(shifted.rgba[center_px]);
     let shifted_right_lum = luminance(shifted.rgba[right_px]);
     assert!(
@@ -336,7 +355,7 @@ fn dynamic_body_receives_shadows_from_static_terrain_and_other_dynamic_bodies() 
             1,
             centered_transform([16.0, 4.0, -10.0], [3.0, 3.0, 1.0], [0.0, 0.0, 0.0, 1.0]),
             DYNAMIC_BODY_DEFAULT_FLAGS,
-            [(ChunkCoord { x: 0, y: 0, z: 0 }, &slab)],
+            [(ChunkCoord { x: 0, y: 0, z: 0 }, &*slab)],
         )
         .expect("insert receiver body");
     presenter.flush_dynamic_bodies(&gpu.device, &gpu.queue);
@@ -382,7 +401,7 @@ fn dynamic_body_receives_shadows_from_static_terrain_and_other_dynamic_bodies() 
             2,
             centered_transform([16.0, 11.0, -3.0], [4.0, 1.0, 4.0], rot_b),
             DYNAMIC_BODY_DEFAULT_FLAGS,
-            [(ChunkCoord { x: 0, y: 0, z: 0 }, &caster)],
+            [(ChunkCoord { x: 0, y: 0, z: 0 }, &*caster)],
         )
         .expect("insert dynamic shadow caster B");
     presenter.flush_dynamic_bodies(&gpu.device, &gpu.queue);
@@ -404,6 +423,7 @@ fn dynamic_body_receives_shadows_from_static_terrain_and_other_dynamic_bodies() 
     presenter.flush_dynamic_bodies(&gpu.device, &gpu.queue);
     let no_cast_lum =
         luminance(presenter.render_to_hdr_f32(&gpu.device, &gpu.queue, 1).rgba[center_px]);
+    drop(gpu);
     assert!(
         no_cast_lum > lit_lum * 0.85,
         "disabling CAST_SHADOWS on B must remove its shadow: lit={lit_lum}, now={no_cast_lum}"
@@ -440,7 +460,7 @@ fn dynamic_body_depth_occlusion_in_front_of_and_behind_static_terrain() {
             1,
             centered_transform([13.5, 16.0, -7.0], [2.0, 2.0, 2.0], [0.0, 0.0, 0.0, 1.0]),
             DYNAMIC_BODY_DEFAULT_FLAGS,
-            [(ChunkCoord { x: 0, y: 0, z: 0 }, &red_box)],
+            [(ChunkCoord { x: 0, y: 0, z: 0 }, &*red_box)],
         )
         .expect("insert front red body");
 
@@ -451,7 +471,7 @@ fn dynamic_body_depth_occlusion_in_front_of_and_behind_static_terrain() {
             2,
             centered_transform([18.5, 16.0, -16.0], [2.0, 2.0, 2.0], [0.0, 0.0, 0.0, 1.0]),
             DYNAMIC_BODY_DEFAULT_FLAGS,
-            [(ChunkCoord { x: 0, y: 0, z: 0 }, &green_box)],
+            [(ChunkCoord { x: 0, y: 0, z: 0 }, &*green_box)],
         )
         .expect("insert back green body");
     presenter.flush_dynamic_bodies(&gpu.device, &gpu.queue);
@@ -483,6 +503,7 @@ fn dynamic_body_depth_occlusion_in_front_of_and_behind_static_terrain() {
     presenter.flush_dynamic_bodies(&gpu.device, &gpu.queue);
 
     let frame2 = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
+    drop(gpu);
     let right_px_after = px(&frame2, 44, 32);
     assert!(
         right_px_after[1] > right_px_after[2].saturating_add(50),
@@ -511,7 +532,7 @@ fn moving_and_rotating_dynamic_body_updates_via_descriptor_only_upload_and_incre
             77,
             pos_left,
             DYNAMIC_BODY_DEFAULT_FLAGS,
-            [(ChunkCoord { x: 0, y: 0, z: 0 }, &green_cube)],
+            [(ChunkCoord { x: 0, y: 0, z: 0 }, &*green_cube)],
         )
         .expect("insert green cube");
     let init_stats = presenter.flush_dynamic_bodies(&gpu.device, &gpu.queue);
@@ -588,6 +609,7 @@ fn moving_and_rotating_dynamic_body_updates_via_descriptor_only_upload_and_incre
     assert!(!edit_stats.s64_full_resync);
 
     let frame3 = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
+    drop(gpu);
     let f3_right = px(&frame3, 44, 32);
     assert!(
         f3_right[0] > f3_right[1].saturating_add(50),
@@ -634,14 +656,15 @@ fn multi_chunk_dynamic_body_and_mirror_reflection_render_accurately() {
             centered_transform([16.0, 5.5, -10.0], [32.0, 2.5, 2.0], [0.0, 0.0, 0.0, 1.0]),
             DYNAMIC_BODY_DEFAULT_FLAGS,
             [
-                (ChunkCoord { x: 0, y: 0, z: 0 }, &left_hull),
-                (ChunkCoord { x: 1, y: 0, z: 0 }, &right_hull),
+                (ChunkCoord { x: 0, y: 0, z: 0 }, &*left_hull),
+                (ChunkCoord { x: 1, y: 0, z: 0 }, &*right_hull),
             ],
         )
         .expect("insert multi-chunk dynamic ship");
     presenter.flush_dynamic_bodies(&gpu.device, &gpu.queue);
 
     let frame = presenter.render_to_hdr_f32(&gpu.device, &gpu.queue, 1);
+    drop(gpu);
     let left_hull_px = frame.rgba[38 * 96 + 38];
     let right_hull_px = frame.rgba[38 * 96 + 58];
     let reflected_px = frame.rgba[mirror_px];
@@ -657,5 +680,146 @@ fn multi_chunk_dynamic_body_and_mirror_reflection_render_accurately() {
     assert!(
         reflected_px[0] > base_mirror_r + 0.5,
         "static mirror floor must reflect emissive red dynamic body: base_r={base_mirror_r}, refl={reflected_px:?}"
+    );
+}
+
+#[test]
+fn rg16float_motion_vectors_track_translated_and_rotated_dynamic_voxel_body() {
+    let gpu = create_test_gpu();
+    let palette = test_palette();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb, 64, 64);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &palette);
+
+    presenter.set_camera_origin(0, 0, 0);
+    presenter.set_camera_offset(0.0, 0.0, 0.0);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_sun_direction(0.0, 0.5, 0.86);
+    presenter.set_exposure(1.0);
+
+    let cube = box_chunk(0, 6, 0, 6, 0, 6, 1);
+    let t0 = centered_transform([0.0, 0.0, -10.0], [3.0, 3.0, 3.0], [0.0, 0.0, 0.0, 1.0]);
+    presenter
+        .upsert_dynamic_body_chunks(
+            88,
+            t0,
+            DYNAMIC_BODY_DEFAULT_FLAGS,
+            [(ChunkCoord { x: 0, y: 0, z: 0 }, &*cube)],
+        )
+        .expect("insert dynamic body");
+    presenter.flush_dynamic_bodies(&gpu.device, &gpu.queue);
+
+    // Frame 0 primes previous camera/body history.
+    presenter.set_frame_index(0);
+    let _ = presenter.render_and_readback_motion(&gpu.device, &gpu.queue);
+
+    // Frame 1: stationary camera and body must emit ~0 motion despite Halton jitter.
+    presenter.set_frame_index(1);
+    let (w, h, static_mv) = presenter.render_and_readback_motion(&gpu.device, &gpu.queue);
+    assert_eq!((w, h), (64, 64));
+    let center_static = static_mv[(32 * w + 32) as usize];
+    assert!(
+        center_static[0].abs() < 1e-3 && center_static[1].abs() < 1e-3,
+        "stationary dynamic body must emit ~0 motion vector, got {center_static:?}"
+    );
+
+    // Frame 2: translate body +1.5 m along +X and rotate slightly around Y
+    // (descriptor-only upload). Previous position of the hit point lies to the
+    // left on screen (`prev_uv.x < curr_uv.x` => `motion.x < 0`).
+    presenter.set_frame_index(2);
+    let rot1 = quat_from_axis_angle([0.0, 1.0, 0.0], 0.15);
+    let t1 = centered_transform([1.5, 0.0, -10.0], [3.0, 3.0, 3.0], rot1);
+    presenter
+        .set_dynamic_body_transform(88, t1)
+        .expect("translate and rotate body");
+    let stats = presenter.flush_dynamic_bodies(&gpu.device, &gpu.queue);
+    assert_eq!(stats.s64_rebuilds, 0);
+    assert_eq!(stats.s64_dirty_bytes_uploaded, 0);
+
+    let (_, _, moved_mv) = presenter.render_and_readback_motion(&gpu.device, &gpu.queue);
+    drop(gpu);
+    let center_moved = moved_mv[(32 * w + 32) as usize];
+    assert!(
+        center_moved[0] < -0.04 && center_moved[1].abs() < 0.02,
+        "translated+rotated dynamic body must emit accurate negative horizontal rg16float motion vector, got {center_moved:?}"
+    );
+}
+
+#[test]
+fn reference_pathtracer_renders_rotated_dynamic_voxel_body_with_normals_and_shadows() {
+    let gpu = create_test_gpu();
+    let is_cpu = gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    let spp = if is_cpu { 8 } else { 32 };
+    let palette = test_palette();
+    let mut builder = S64Builder::new();
+    let reference = ReferenceRenderer::new(&gpu.device);
+
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 64, 64);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &palette);
+
+    // Static bright white terrain floor at world y = 0..4, x = 0..32, z = -32..0.
+    let floor_s64 = builder.build_for_chunk_material(&box_chunk(0, 32, 0, 4, 0, 32, 4));
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &floor_s64)
+        .expect("insert static floor");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+
+    // 45 deg Y-rotated red dynamic cube hovering just above the floor at (16, 7.5, -10).
+    let cube = box_chunk(0, 6, 0, 6, 0, 6, 1);
+    let rot_45 = quat_from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_4);
+    presenter
+        .upsert_dynamic_body_chunks(
+            99,
+            centered_transform([16.0, 7.5, -10.0], [3.0, 3.0, 3.0], rot_45),
+            DYNAMIC_BODY_DEFAULT_FLAGS,
+            [(ChunkCoord { x: 0, y: 0, z: 0 }, &*cube)],
+        )
+        .expect("insert rotated dynamic body");
+
+    presenter.set_camera_origin(16, 8, 0);
+    presenter.set_camera_offset(0.0, 0.0, 0.0);
+    presenter.set_camera_angles(0.0, -0.10);
+    // Strong sun from +X and above so the cube's +Z rotated face (+0.707, 0, +0.707)
+    // is sunlit, its -X rotated face (-0.707, 0, +0.707) is shaded, and the cube
+    // casts a directional shadow onto the static white floor just to its left (-X).
+    presenter.set_sun_direction(0.62, 0.76, 0.19);
+    presenter.set_exposure(1.0);
+    presenter.flush_dynamic_bodies(&gpu.device, &gpu.queue);
+
+    let cfg = ReferenceConfig {
+        width: 64,
+        height: 64,
+        spp,
+        max_bounces: 2,
+        samples_per_dispatch: spp.min(8),
+        seed: 7,
+        enable_aerial_perspective: true,
+        exposure: 1.0,
+    };
+    let ref_img = reference.render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &cfg);
+    drop(gpu);
+    assert!(ref_img.all_finite());
+
+    // Left rotated face vs right rotated face on the dynamic cube in REFERENCE_MODE.
+    let left_face = ref_img.pixel(26, 30);
+    let right_face = ref_img.pixel(38, 30);
+    assert!(
+        right_face[0] > right_face[2] * 2.0 && left_face[0] > left_face[2] * 1.5,
+        "REFERENCE_MODE must render rotated dynamic body red on both faces: L={left_face:?}, R={right_face:?}"
+    );
+    assert!(
+        right_face[0] > left_face[0] * 2.0,
+        "REFERENCE_MODE rotated right face must be brighter than left face under +X sun: L={left_face:?}, R={right_face:?}"
+    );
+
+    // Shadow cast onto the static white floor to the -X side vs sunlit floor on the +X side.
+    // Under multi-bounce path tracing, the shadowed white floor still receives hemisphere
+    // sky GI (~1.5), while blocking direct sun drops total radiance by ~0.85 (~35%).
+    let shadowed_floor = rgb_luminance(ref_img.pixel(19, 45));
+    let lit_floor = rgb_luminance(ref_img.pixel(50, 45));
+    assert!(
+        shadowed_floor < lit_floor * 0.75 && (lit_floor - shadowed_floor) > 0.5,
+        "REFERENCE_MODE dynamic body must cast directional shadow onto static floor: shadowed={shadowed_floor}, lit={lit_floor}"
     );
 }

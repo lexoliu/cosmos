@@ -14,28 +14,22 @@
 
 //!include "common/camera.wgsl"
 //!include "common/sky.wgsl"
+//!include "common/stbn.wgsl"
 
 const VOL_STEPS: u32 = 24u;
 const VOL_MAX_DISTANCE: f32 = 96.0;
 const SHADOW_DISTANCE: f32 = 64.0;
 const HG_G: f32 = 0.78;
 
-fn hash1(p: vec2<u32>, t: u32) -> f32 {
-    let h = (p.x * 374761393u) ^ (p.y * 668265263u) ^ (t * 1274126177u);
-    let s = h ^ (h >> 13u);
-    return f32(s & 0x00FFFFFFu) / 16777216.0;
-}
-
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let out_size = textureDimensions(vol_out);
+    let out_size = half_render_size(params.width, params.height);
     if (gid.x >= out_size.x || gid.y >= out_size.y) {
         return;
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
     let full_coord = vec2<i32>(coord.x * 2 + 1, coord.y * 2 + 1);
-    let in_size = textureDimensions(pos_depth_in);
-    let max_xy = vec2<i32>(i32(in_size.x) - 1, i32(in_size.y) - 1);
+    let max_xy = vec2<i32>(max(i32(params.width) - 1, 0), max(i32(params.height) - 1, 0));
     let read = clamp(full_coord, vec2<i32>(0, 0), max_xy);
 
     // March only as far as the first surface, or the range limit for sky.
@@ -57,15 +51,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let uv = vec2<f32>(
-        (f32(full_coord.x) + 0.5) / f32(in_size.x),
-        (f32(full_coord.y) + 0.5) / f32(in_size.y),
+        (f32(read.x) + 0.5 + params.jitter_x) / f32(params.width),
+        (f32(read.y) + 0.5 + params.jitter_y) / f32(params.height),
     );
     let view = view_ray(uv);
     let sun = sun_dir();
     let phase = henyey_greenstein(clamp(dot(view, sun), -1.0, 1.0), HG_G);
 
-    // Per-pixel jitter so step artefacts dither instead of banding.
-    let jitter = hash1(gid.xy, params.frame_index);
+    // Per-pixel STBN blue-noise jitter so step artefacts dither instead of banding.
+    let jitter = stbn_scalar(gid.xy, params.frame_index, 3u);
     let dt = march_distance / f32(VOL_STEPS);
     let origin = camera_origin();
     var accum = vec3<f32>(0.0);

@@ -15,14 +15,9 @@
 //!include "common/camera.wgsl"
 //!include "common/sky.wgsl"
 //!include "common/material.wgsl"
+//!include "common/stbn.wgsl"
 
 const REFL_MAX_DISTANCE: f32 = 64.0;
-
-fn hash2u(p: vec2<u32>) -> vec2<f32> {
-    let h = p ^ (p.yx >> vec2<u32>(13u, 17u));
-    let s = h * vec2<u32>(0x9E3779B1u, 0x85EBCA77u);
-    return vec2<f32>(s & vec2<u32>(0x00FFFFFFu)) / 16777216.0;
-}
 
 /// Perturb a mirror direction by roughness. Not a true GGX sample — a cheap
 /// cone jitter — but it keeps rough materials from showing mirror reflections,
@@ -52,13 +47,12 @@ fn roughen(dir: vec3<f32>, normal: vec3<f32>, roughness: f32, seed: vec2<f32>) -
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let out_size = textureDimensions(reflect_out);
+    let out_size = half_render_size(params.width, params.height);
     if (gid.x >= out_size.x || gid.y >= out_size.y) {
         return;
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let in_size = textureDimensions(pos_depth_in);
-    let max_xy = vec2<i32>(i32(in_size.x) - 1, i32(in_size.y) - 1);
+    let max_xy = vec2<i32>(max(i32(params.width) - 1, 0), max(i32(params.height) - 1, 0));
     let read = clamp(vec2<i32>(coord.x * 2 + 1, coord.y * 2 + 1), vec2<i32>(0, 0), max_xy);
 
     let pos_depth = textureLoad(pos_depth_in, read, 0);
@@ -72,7 +66,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let view = normalize(pos_depth.xyz);
     let mirror = reflect(view, normal);
-    let seed = hash2u(vec2<u32>(gid.x ^ params.frame_index, gid.y ^ (params.frame_index << 3u)));
+    let seed = stbn_vec2(gid.xy, params.frame_index, 2u);
     let refl = roughen(mirror, normal, material_roughness_of(surface_material), seed);
 
     // Launch from the exact surface hit point biased slightly outward so the

@@ -16,6 +16,7 @@
 //!include "common/sky.wgsl"
 //!include "common/material.wgsl"
 //!include "common/noise.wgsl"
+//!include "common/stbn.wgsl"
 
 const GI_MAX_DISTANCE: f32 = 32.0;
 
@@ -32,14 +33,13 @@ fn sample_cosine_hemisphere(n: vec3<f32>, seed: vec2<f32>) -> vec3<f32> {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let out_size = textureDimensions(gi_out);
+    let out_size = half_render_size(params.width, params.height);
     if (gid.x >= out_size.x || gid.y >= out_size.y) {
         return;
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    // Each half-res pixel covers a 2x2 full-res quad; sample its centre.
-    let in_size = textureDimensions(pos_depth_in);
-    let max_xy = vec2<i32>(i32(in_size.x) - 1, i32(in_size.y) - 1);
+    // Each half-res pixel covers a 2x2 full-res quad inside the active DRS sub-viewport.
+    let max_xy = vec2<i32>(max(i32(params.width) - 1, 0), max(i32(params.height) - 1, 0));
     let read_coord = clamp(vec2<i32>(coord.x * 2 + 1, coord.y * 2 + 1), vec2<i32>(0, 0), max_xy);
 
     let pos_depth = textureLoad(pos_depth_in, read_coord, 0);
@@ -51,9 +51,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let normal = normalize(decode_normal(normal_material.xyz));
     let world = camera_origin() + pos_depth.xyz;
 
-    let frame_seed = params.frame_index;
-    let h = hash3(vec3<u32>(gid.x ^ frame_seed, gid.y ^ (frame_seed >> 1u), frame_seed));
-    let dir = sample_cosine_hemisphere(normal, h.xy);
+    let h = stbn_vec2(gid.xy, params.frame_index, 1u);
+    let dir = sample_cosine_hemisphere(normal, h);
 
     // `pos_depth.xyz` is the exact camera-relative hit point on the face; a
     // small outward bias keeps the bounce ray outside both static voxels and

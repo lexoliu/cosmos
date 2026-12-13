@@ -1,6 +1,7 @@
-// Primary ray-march. Traces the voxel scene, writes the G-buffer (camera-
-// relative position + depth, encoded normal + material id) for every hit, and
-// updates the interaction probe for the centre pixel.
+// Primary ray-march. Traces the voxel scene with Halton sub-pixel jitter,
+// writes the G-buffer (camera-relative position + depth, encoded normal +
+// material id, and camera-/body-relative rg16float motion vectors), and updates
+// the unjittered centre-pixel interaction probe.
 //
 // The traversal itself lives in common/scene.wgsl so the shadow, GI, reflection
 // and volumetric passes march the identical hierarchy.
@@ -12,6 +13,12 @@
 @group(0) @binding(2) var<storage, read_write> interaction_probe: InteractionProbe;
 @group(0) @binding(3) var pos_depth_out: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(4) var normal_material_out: texture_storage_2d<rgba32uint, write>;
+/// Row-aligned packed `rg16float` (`pack2x16float`) motion vector buffer copied
+/// via DMA into the `Rg16Float` G-buffer attachment (keeps pure WebGPU core
+/// WGSL validation without adapter-specific storage texture extensions).
+@group(0) @binding(5) var<storage, read_write> motion_pack_out: array<u32>;
+/// Dynamic `VoxelBody` motion regions for body-relative velocity emission.
+@group(0) @binding(6) var<storage, read> body_motions: array<BodyMotionRegion>;
 
 //!include "common/camera.wgsl"
 
@@ -31,19 +38,14 @@ fn clear_interaction_probe() {
     interaction_probe.material = 0u;
 }
 
-/// Trace down the view axis and record what the player is looking at, so the
-/// client can target a block without re-tracing on the CPU.
+/// Trace down the unjittered view axis and record what the player is looking at,
+/// so the client can target a block without re-tracing on the CPU.
 fn update_interaction_probe() {
     clear_interaction_probe();
     let hit = trace_scene(camera_origin(), forward_dir(), PROBE_MAX_DISTANCE);
     if (!hit.hit) {
         return;
     }
-    // Copy out of the struct before doing arithmetic. Naga lays struct members
-    // of vector type out as Metal `packed_int3`, and adding two of them
-    // directly generates an `as_type` cast between differently sized vectors,
-    // which the Metal compiler rejects outright — the pipeline then fails to
-    // build and the client dies on startup.
     let hit_voxel = vec3<i32>(hit.voxel.x, hit.voxel.y, hit.voxel.z);
     let hit_normal = vec3<i32>(hit.local_normal.x, hit.local_normal.y, hit.local_normal.z);
     let place = hit_voxel + hit_normal;
@@ -56,6 +58,24 @@ fn update_interaction_probe() {
     interaction_probe.face = face_id(hit_normal);
     interaction_probe.material = hit.material;
     interaction_probe.has_hit = 1u;
+}
+
+/// Query dynamic `VoxelBody` world-space displacement `(curr - prev)` in metres
+/// for a hit point. Returns `vec3(0.0)` for static world geometry.
+fn body_displacement_at(world_hit_pos: vec3<f32>) -> vec3<f32> {
+    let count = arrayLength(&body_motions);
+    for (var i = 0u; i < count; i += 1u) {
+        let region = body_motions[i];
+        if (region.max_world_and_active.w < 0.5) {
+            continue;
+        }
+        let lo = region.min_world_and_id.xyz;
+        let hi = region.max_world_and_active.xyz;
+        if (all(world_hit_pos >= lo) && all(world_hit_pos <= hi)) {
+            return region.displacement_m.xyz;
+        }
+    }
+    return vec3<f32>(0.0, 0.0, 0.0);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -71,26 +91,57 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var pos_depth = vec4<f32>(0.0, 0.0, 0.0, -1.0);
     var normal_material = vec4<u32>(0u, 0u, 0u, 0u);
 
-    let uv = vec2<f32>(
-        (f32(gid.x) + 0.5) / f32(params.width),
-        (f32(gid.y) + 0.5) / f32(params.height),
-    );
+    let uv = jittered_screen_uv(gid.xy);
+    let ray_dir = view_ray(uv);
     let origin = camera_origin();
-    let dir = view_ray(uv);
-    let hit = trace_scene(origin, dir, RAY_MAX_DISTANCE);
+    let hit = trace_scene(origin, ray_dir, RAY_MAX_DISTANCE);
+
+    var motion = vec2<f32>(0.0, 0.0);
     if (hit.hit) {
         // Store exact camera-relative surface hit position so shadow, GI,
-        // reflection, and shading passes work accurately on both static chunks
-        // and arbitrarily rotated dynamic VoxelBody faces.
-        pos_depth = vec4<f32>(dir * hit.distance, hit.distance);
+        // reflection, motion, and shading passes work accurately on both static
+        // chunks and arbitrarily rotated dynamic VoxelBody faces.
+        let surf_rel_curr = ray_dir * hit.distance;
+        pos_depth = vec4<f32>(surf_rel_curr, hit.distance);
         let world_normal = vec3<f32>(hit.normal.x, hit.normal.y, hit.normal.z);
         let n = encode_normal(world_normal);
         let body_slot = select(hit.body_index + 1u, 0u, hit.body_index == SCENE_NO_BODY);
         let packed_mat_body = pack_gbuffer_material_body(hit.material, body_slot);
         normal_material = vec4<u32>(n.x, n.y, n.z, packed_mat_body);
+
+        if (params.history_valid != 0u) {
+            var body_disp = vec3<f32>(0.0, 0.0, 0.0);
+            if (hit.body_index != SCENE_NO_BODY) {
+                body_disp = dynamic_body_world_displacement(hit.body_index, surf_rel_curr);
+            } else {
+                body_disp = body_displacement_at(origin + surf_rel_curr);
+            }
+            // Express the previous-frame surface position relative to the
+            // previous camera origin: `p_prev - cam_prev = (p_curr - body_disp) - cam_prev
+            // = surf_rel_curr + (cam_curr - cam_prev) - body_disp`.
+            let surf_rel_prev = surf_rel_curr + camera_delta_from_prev() - body_disp;
+            let prev_uv = project_to_prev_uv(surf_rel_prev);
+            if (prev_uv.x < -1.5) {
+                motion = vec2<f32>(2.0, 2.0);
+            } else {
+                // Subtracting `uv` (which matches `project_to_prev_uv(ray_dir)`
+                // when camera & scene are static) cancels sub-pixel jitter so
+                // static surfaces emit exact zero velocity.
+                motion = prev_uv - uv;
+            }
+        }
+    } else if (params.history_valid != 0u) {
+        // Sky sits at infinity: only camera rotation/FOV moves it.
+        let prev_uv = project_to_prev_uv(ray_dir);
+        if (prev_uv.x < -1.5) {
+            motion = vec2<f32>(2.0, 2.0);
+        } else {
+            motion = prev_uv - uv;
+        }
     }
 
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
     textureStore(pos_depth_out, coord, pos_depth);
     textureStore(normal_material_out, coord, normal_material);
+    motion_pack_out[gid.y * params.motion_stride_words + gid.x] = pack2x16float(motion);
 }

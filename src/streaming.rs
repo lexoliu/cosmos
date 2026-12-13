@@ -20,7 +20,7 @@ use cosmos_core::coord::{ChunkCoord, LocalPos};
 use cosmos_core::poi::PoiRegistry;
 use cosmos_net::ChunkDataPacket;
 use cosmos_planet::{GameWorld, PlanetDef, SpawnArea, VegetationRegistry, generate_chunk};
-use cosmos_storage::{ChunkRecord, DirtyChunk, StorageDatabase};
+use cosmos_storage::{DirtyChunk, StorageDatabase};
 use cosmos_voxel::{
     ChunkData, ChunkPersistenceSink, ChunkPool, decode_block_entities, encode_block_entities,
 };
@@ -121,12 +121,8 @@ impl ChunkPersistenceSink for StreamerPersistence {
     fn flush_chunk(&mut self, chunk: &ChunkData) -> Result<(), Self::Error> {
         let packet = ChunkDataPacket::encode_chunk(chunk)?;
         if let Some(storage) = &self.storage {
-            storage.write_chunk_batch(&[DirtyChunk {
-                record: ChunkRecord {
-                    coord: chunk.coord(),
-                    compressed_chunk: packet.compressed_bytes.clone(),
-                },
-            }])?;
+            let record = cosmos_storage::encode_chunk_bundle(chunk, None)?;
+            storage.write_chunk_batch(&[DirtyChunk { record }])?;
         }
         let payload = PersistedChunkPayload {
             packet,

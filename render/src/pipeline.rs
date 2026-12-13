@@ -18,7 +18,9 @@ pub enum ComputeShaderKind {
     Raymarch,
     /// Soft sun-disc shadow visibility pass.
     Shadow,
-    /// Half-resolution diffuse global illumination bounce pass.
+    /// `ReSTIR` direct illumination pass for directional sun and emissive voxels.
+    RestirDi,
+    /// Half-resolution `ReSTIR` diffuse global illumination pass.
     Gi,
     /// À-trous spatial/temporal denoiser pass.
     Denoise,
@@ -49,6 +51,7 @@ impl ComputeShaderKind {
     pub const ALL: &'static [Self] = &[
         Self::Raymarch,
         Self::Shadow,
+        Self::RestirDi,
         Self::Gi,
         Self::Denoise,
         Self::Shade,
@@ -69,6 +72,7 @@ impl ComputeShaderKind {
         match self {
             Self::Raymarch => "raymarch",
             Self::Shadow => "shadow",
+            Self::RestirDi => "restir_di",
             Self::Gi => "gi",
             Self::Denoise => "denoise",
             Self::Shade => "shade",
@@ -91,6 +95,7 @@ impl ComputeShaderKind {
         match self {
             Self::Raymarch
             | Self::Shadow
+            | Self::RestirDi
             | Self::Shade
             | Self::Atmosphere
             | Self::Composite

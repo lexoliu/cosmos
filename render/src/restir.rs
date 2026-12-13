@@ -1,0 +1,968 @@
+//! GPU emissive voxel light table, Walker power-weighted alias sampling table,
+//! and `ReSTIR` DI / `ReSTIR` GI parameter & reservoir layouts.
+//!
+//! Active emissive voxels (lava, lamps, torches, bioluminescent fungi, etc.) are
+//! extracted directly from resident L2 [`S64`] chunks into a single GPU storage
+//! buffer alongside the primary directional sun/celestial light descriptor.
+//!
+//! Buffer layout of the unified GPU light table (16-byte aligned throughout):
+//! - Bytes `0..48`: [`LightTableHeader`] (directional sun descriptor, emissive
+//!   light count, total emissive power, and monotonic generation counter).
+//! - Bytes `48..`: `max(emissive_count, 1)` entries of [`EmissiveLightGpu`],
+//!   each carrying its world-space centre, luminous power, HDR radiance,
+//!   half-extent, exposed 6-face bitmask, and O(1) Walker alias table entry.
+
+use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
+use cosmos_core::coord::{CHUNK_SIZE, ChunkCoord, LocalPos};
+use cosmos_core::voxel::MaterialId;
+use rustc_hash::FxHashMap;
+
+use crate::material_gpu::MaterialGpu;
+use crate::s64::{S64, S64Lod};
+use crate::scene::SceneView;
+
+/// Direct solar irradiance matching `common/restir.wgsl` and `shade.wgsl`.
+pub const SUN_RADIANCE: [f32; 3] = [10.8, 9.8, 8.2];
+
+/// Angular radius of the solar disc in radians (~0.53 deg diameter).
+pub const SUN_ANGULAR_RADIUS_RAD: f32 = 0.00465;
+
+/// Hard upper bound on resident GPU emissive voxel lights (`16 384 * 48 B = 768 KiB`).
+pub const MAX_GPU_EMISSIVE_LIGHTS: usize = 16_384;
+
+/// Default initial candidate count drawn per pixel in `ReSTIR` DI pass 0.
+pub const DEFAULT_DI_INITIAL_CANDIDATES: u32 = 16;
+
+/// Default temporal reservoir M-clamp for `ReSTIR` DI.
+pub const DEFAULT_DI_MAX_TEMPORAL_M: u32 = 20;
+
+/// Default temporal reservoir M-clamp for `ReSTIR` GI.
+pub const DEFAULT_GI_MAX_TEMPORAL_M: u32 = 16;
+
+/// Exposed `+X` face flag for [`EmissiveLightGpu::face_mask`].
+pub const FACE_POS_X: u32 = 1 << 0;
+/// Exposed `-X` face flag for [`EmissiveLightGpu::face_mask`].
+pub const FACE_NEG_X: u32 = 1 << 1;
+/// Exposed `+Y` face flag for [`EmissiveLightGpu::face_mask`].
+pub const FACE_POS_Y: u32 = 1 << 2;
+/// Exposed `-Y` face flag for [`EmissiveLightGpu::face_mask`].
+pub const FACE_NEG_Y: u32 = 1 << 3;
+/// Exposed `+Z` face flag for [`EmissiveLightGpu::face_mask`].
+pub const FACE_POS_Z: u32 = 1 << 4;
+/// Exposed `-Z` face flag for [`EmissiveLightGpu::face_mask`].
+pub const FACE_NEG_Z: u32 = 1 << 5;
+/// Bitmask with all six voxel faces marked exposed.
+pub const FACE_ALL: u32 = 0x3F;
+
+/// Rec. 709 relative luminance for power-weighted light importance sampling.
+#[must_use]
+pub fn luminance(rgb: [f32; 3]) -> f32 {
+    0.0722_f32
+        .mul_add(rgb[2], 0.7152_f32.mul_add(rgb[1], 0.2126 * rgb[0]))
+        .max(0.0)
+}
+
+/// Daylight attenuation matching `sun_strength()` in `common/camera.wgsl`.
+#[must_use]
+pub fn sun_strength_for_dir(sun_dir: [f32; 3]) -> f32 {
+    let len = sun_dir[2]
+        .mul_add(
+            sun_dir[2],
+            sun_dir[1].mul_add(sun_dir[1], sun_dir[0] * sun_dir[0]),
+        )
+        .sqrt();
+    if len <= 1e-6 {
+        return 0.0;
+    }
+    (sun_dir[1] / len).mul_add(1.4, 0.05).clamp(0.0, 1.0)
+}
+
+/// Normalize a 3D vector with a safe zenith fallback for degenerate inputs.
+#[must_use]
+fn normalize_dir(v: [f32; 3]) -> [f32; 3] {
+    let len = v[2].mul_add(v[2], v[1].mul_add(v[1], v[0] * v[0])).sqrt();
+    if len <= 1e-6 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+/// Return true if a palette material emits non-trivial radiance.
+#[must_use]
+pub fn is_emissive_material(mat: &MaterialGpu) -> bool {
+    let emission = mat.metallic_emission_opacity_ior[1];
+    if emission <= 1e-6 {
+        return false;
+    }
+    let rad = [
+        mat.albedo_roughness[0] * emission,
+        mat.albedo_roughness[1] * emission,
+        mat.albedo_roughness[2] * emission,
+    ];
+    luminance(rad) > 1e-6
+}
+
+/// Header at the start of the unified GPU light table storage buffer (48 bytes).
+/// Mirrors the leading fields of `LightTable` in `assets/shaders/common/restir.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct LightTableHeader {
+    /// Number of active emissive voxel lights following this header.
+    pub emissive_count: u32,
+    /// Sum of luminous power across all active emissive lights.
+    pub total_emissive_power: f32,
+    /// `1` when the directional sun/celestial light is active, `0` otherwise.
+    pub directional_count: u32,
+    /// Monotonic generation incremented whenever the emissive list changes.
+    pub generation: u32,
+    /// `xyz` = unit direction toward sun, `w` = solar disc angular radius (rad).
+    pub sun_dir_radius: [f32; 4],
+    /// `rgb` = `SUN_RADIANCE * sun_strength`, `w` = scalar solar power.
+    pub sun_radiance_power: [f32; 4],
+}
+
+impl LightTableHeader {
+    /// Build the light-table header from the current sun direction and emissive
+    /// table summary.
+    #[must_use]
+    pub fn for_sun(
+        sun_dir: [f32; 3],
+        emissive_count: u32,
+        total_emissive_power: f32,
+        generation: u32,
+    ) -> Self {
+        let dir = normalize_dir(sun_dir);
+        let strength = sun_strength_for_dir(dir);
+        let rad = [
+            SUN_RADIANCE[0] * strength,
+            SUN_RADIANCE[1] * strength,
+            SUN_RADIANCE[2] * strength,
+        ];
+        let power = luminance(rad);
+        Self {
+            emissive_count,
+            total_emissive_power,
+            directional_count: u32::from(power > 1e-6),
+            generation,
+            sun_dir_radius: [dir[0], dir[1], dir[2], SUN_ANGULAR_RADIUS_RAD],
+            sun_radiance_power: [rad[0], rad[1], rad[2], power],
+        }
+    }
+}
+
+/// One emissive voxel (or uniform `4x4x4` emissive leaf cluster) in the GPU
+/// light table (48 bytes, 16-byte aligned).
+/// Mirrors `EmissiveLight` in `assets/shaders/common/restir.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct EmissiveLightGpu {
+    /// `xyz` = world-space centre in metres, `w` = luminous power weight.
+    pub pos_power: [f32; 4],
+    /// `rgb` = emitted HDR radiance (`albedo * emission`), `w` = half-extent in
+    /// metres (`0.5` for a 1 m voxel, `2.0` for a uniform `4x4x4` leaf cluster).
+    pub radiance_half_extent: [f32; 4],
+    /// Walker's Alias Method probability threshold in `[0, 1]`.
+    pub alias_prob: f32,
+    /// Walker's Alias Method alternate light index.
+    pub alias_index: u32,
+    /// 6-bit bitmask of exposed faces (`+X, -X, +Y, -Y, +Z, -Z`).
+    pub face_mask: u32,
+    /// Single-face emitting area in square metres (`1.0` for 1 m voxel, `16.0`
+    /// for a `4x4x4` cluster face).
+    pub area_scale: f32,
+}
+
+impl EmissiveLightGpu {
+    /// Sentinel zero-power entry kept when a scene has zero emissive voxels so
+    /// the WGSL runtime-sized storage array always meets minimum binding size.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            pos_power: [0.0; 4],
+            radiance_half_extent: [0.0; 4],
+            alias_prob: 1.0,
+            alias_index: 0,
+            face_mask: 0,
+            area_scale: 0.0,
+        }
+    }
+}
+
+/// Uniform parameters for `restir_di.wgsl` and `gi.wgsl` passes (32 bytes).
+/// Mirrors `RestirParams` in `assets/shaders/common/restir.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+pub struct RestirParams {
+    /// `0` = initial sampling + temporal reuse, `1` = spatial reuse + resolve.
+    pub mode: u32,
+    /// Spatial neighbour tap count (`3` Standard, `5` High per spec 05).
+    pub spatial_taps: u32,
+    /// Allocated row stride in pixels for DRS-safe reservoir indexing.
+    pub reservoir_stride: u32,
+    /// `1` when the light table generation changed since the previous frame.
+    pub light_table_changed: u32,
+    /// Maximum temporal M-clamp.
+    pub max_temporal_m: u32,
+    /// Initial RIS candidate count drawn per pixel (DI pass 0).
+    pub initial_candidates: u32,
+    /// `1` when the light table exceeded [`MAX_GPU_EMISSIVE_LIGHTS`] and dropped
+    /// lower-power emitters (enables bounce-hit emission fallback in GI).
+    pub light_table_truncated: u32,
+    /// Explicit 16-byte alignment padding matching `_pad0` in WGSL.
+    pub pad0: u32,
+}
+
+/// Per-pixel `ReSTIR` DI reservoir stored in GPU storage buffers (16 bytes).
+/// Mirrors `DiReservoir` in `assets/shaders/common/restir.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct DiReservoirGpu {
+    /// Selected light index in `light_table.lights`, or `u32::MAX` if empty.
+    pub light_index: u32,
+    /// Unbiased contribution weight `W`.
+    pub weight: f32,
+    /// Clamped accumulated candidate count `M`.
+    pub m: u32,
+    /// Target PDF `p_hat` at this pixel's surface.
+    pub target_pdf: f32,
+}
+
+/// Per-half-res-pixel `ReSTIR` GI reservoir stored in GPU storage buffers (48 bytes).
+/// Mirrors `GiReservoir` in `assets/shaders/common/restir.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct GiReservoirGpu {
+    /// `xyz` = secondary hit world pos (surface) or ray direction (sky); `w` = sample kind.
+    pub sample_pos_kind: [f32; 4],
+    /// `xyz` = secondary hit normal (surface) or `-ray_dir` (sky); `w` = sample count `M`.
+    pub sample_normal_m: [f32; 4],
+    /// `rgb` = outgoing radiance at secondary hit; `w` = unbiased contribution weight `W`.
+    pub radiance_w: [f32; 4],
+}
+
+/// Raw extracted emissive voxel record retained per chunk before palette power
+/// evaluation and global alias-table construction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RawEmissiveVoxel {
+    /// World-space emitter centre in metres.
+    pub world_center: [f32; 3],
+    /// Source material id from the chunk S64 tree.
+    pub material_id: MaterialId,
+    /// 6-bit bitmask of exposed faces (`+X, -X, +Y, -Y, +Z, -Z`).
+    pub face_mask: u32,
+    /// Half-extent in metres (`0.5` for a 1 m voxel, `2.0` for a `4x4x4` cluster).
+    pub half_extent: f32,
+    /// Single-face area in square metres (`1.0` for a 1 m voxel, `16.0` for `4x4x4`).
+    pub area_scale: f32,
+}
+
+fn is_transparent_for_light(mat: MaterialId, palette: &[MaterialGpu]) -> bool {
+    if mat == 0 {
+        return true;
+    }
+    palette
+        .get(usize::from(mat))
+        .is_none_or(|entry| entry.metallic_emission_opacity_ior[2] < 0.99)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "CHUNK_SIZE is 32, so CHUNK_SIZE - 1 = 31 always fits in u8"
+)]
+fn exposed_face_mask_for_voxel(s64: &S64, local: LocalPos, palette: &[MaterialGpu]) -> u32 {
+    let x = local.x;
+    let y = local.y;
+    let z = local.z;
+    let max = (CHUNK_SIZE - 1) as u8;
+    let mut mask = 0u32;
+
+    if x == max || is_transparent_for_light(s64.query(LocalPos::new(x + 1, y, z)), palette) {
+        mask |= FACE_POS_X;
+    }
+    if x == 0 || is_transparent_for_light(s64.query(LocalPos::new(x - 1, y, z)), palette) {
+        mask |= FACE_NEG_X;
+    }
+    if y == max || is_transparent_for_light(s64.query(LocalPos::new(x, y + 1, z)), palette) {
+        mask |= FACE_POS_Y;
+    }
+    if y == 0 || is_transparent_for_light(s64.query(LocalPos::new(x, y - 1, z)), palette) {
+        mask |= FACE_NEG_Y;
+    }
+    if z == max || is_transparent_for_light(s64.query(LocalPos::new(x, y, z + 1)), palette) {
+        mask |= FACE_POS_Z;
+    }
+    if z == 0 || is_transparent_for_light(s64.query(LocalPos::new(x, y, z - 1)), palette) {
+        mask |= FACE_NEG_Z;
+    }
+    mask
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "CHUNK_SIZE is 32, which always fits in u8"
+)]
+fn exposed_face_mask_for_uniform_leaf(s64: &S64, origin: [u8; 3], palette: &[MaterialGpu]) -> u32 {
+    let [ox, oy, oz] = origin;
+    let axis = CHUNK_SIZE as u8;
+    let mut mask = 0u32;
+
+    if ox + 4 >= axis {
+        mask |= FACE_POS_X;
+    } else {
+        'px: for dy in 0..4u8 {
+            for dz in 0..4u8 {
+                if is_transparent_for_light(
+                    s64.query(LocalPos::new(ox + 4, oy + dy, oz + dz)),
+                    palette,
+                ) {
+                    mask |= FACE_POS_X;
+                    break 'px;
+                }
+            }
+        }
+    }
+    if ox == 0 {
+        mask |= FACE_NEG_X;
+    } else {
+        'nx: for dy in 0..4u8 {
+            for dz in 0..4u8 {
+                if is_transparent_for_light(
+                    s64.query(LocalPos::new(ox - 1, oy + dy, oz + dz)),
+                    palette,
+                ) {
+                    mask |= FACE_NEG_X;
+                    break 'nx;
+                }
+            }
+        }
+    }
+    if oy + 4 >= axis {
+        mask |= FACE_POS_Y;
+    } else {
+        'py: for dx in 0..4u8 {
+            for dz in 0..4u8 {
+                if is_transparent_for_light(
+                    s64.query(LocalPos::new(ox + dx, oy + 4, oz + dz)),
+                    palette,
+                ) {
+                    mask |= FACE_POS_Y;
+                    break 'py;
+                }
+            }
+        }
+    }
+    if oy == 0 {
+        mask |= FACE_NEG_Y;
+    } else {
+        'ny: for dx in 0..4u8 {
+            for dz in 0..4u8 {
+                if is_transparent_for_light(
+                    s64.query(LocalPos::new(ox + dx, oy - 1, oz + dz)),
+                    palette,
+                ) {
+                    mask |= FACE_NEG_Y;
+                    break 'ny;
+                }
+            }
+        }
+    }
+    if oz + 4 >= axis {
+        mask |= FACE_POS_Z;
+    } else {
+        'pz: for dx in 0..4u8 {
+            for dy in 0..4u8 {
+                if is_transparent_for_light(
+                    s64.query(LocalPos::new(ox + dx, oy + dy, oz + 4)),
+                    palette,
+                ) {
+                    mask |= FACE_POS_Z;
+                    break 'pz;
+                }
+            }
+        }
+    }
+    if oz == 0 {
+        mask |= FACE_NEG_Z;
+    } else {
+        'nz: for dx in 0..4u8 {
+            for dy in 0..4u8 {
+                if is_transparent_for_light(
+                    s64.query(LocalPos::new(ox + dx, oy + dy, oz - 1)),
+                    palette,
+                ) {
+                    mask |= FACE_NEG_Z;
+                    break 'nz;
+                }
+            }
+        }
+    }
+    mask
+}
+
+/// Extract all exposed emissive voxels (and clustered uniform `4x4x4` emissive
+/// leaves) from a single L2 [`S64`] chunk.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    reason = "CHUNK_SIZE is 32 and resident L2 chunk coordinates sit within +/-256 m of camera"
+)]
+pub fn extract_chunk_emissives(
+    coord: ChunkCoord,
+    s64: &S64,
+    palette: &[MaterialGpu],
+) -> Vec<RawEmissiveVoxel> {
+    if s64.lod_level() != S64Lod::L2 || !palette.iter().any(is_emissive_material) {
+        return Vec::new();
+    }
+
+    let chunk_axis = CHUNK_SIZE as i32;
+    let base_x = coord.x * chunk_axis;
+    let base_y = coord.y * chunk_axis;
+    let base_z = coord.z * chunk_axis;
+    let mut out = Vec::new();
+
+    s64.visit_l2_occupied(|local, mat, is_uniform| {
+        let Some(entry) = palette.get(usize::from(mat)) else {
+            return;
+        };
+        if !is_emissive_material(entry) {
+            return;
+        }
+        if is_uniform {
+            let leaf_origin = [local.x, local.y, local.z];
+            let face_mask = exposed_face_mask_for_uniform_leaf(s64, leaf_origin, palette);
+            if face_mask == 0 {
+                return;
+            }
+            out.push(RawEmissiveVoxel {
+                world_center: [
+                    (base_x + i32::from(leaf_origin[0])) as f32 + 2.0,
+                    (base_y + i32::from(leaf_origin[1])) as f32 + 2.0,
+                    (base_z + i32::from(leaf_origin[2])) as f32 + 2.0,
+                ],
+                material_id: mat,
+                face_mask,
+                half_extent: 2.0,
+                area_scale: 16.0,
+            });
+        } else {
+            let face_mask = exposed_face_mask_for_voxel(s64, local, palette);
+            if face_mask == 0 {
+                return;
+            }
+            out.push(RawEmissiveVoxel {
+                world_center: [
+                    (base_x + i32::from(local.x)) as f32 + 0.5,
+                    (base_y + i32::from(local.y)) as f32 + 0.5,
+                    (base_z + i32::from(local.z)) as f32 + 0.5,
+                ],
+                material_id: mat,
+                face_mask,
+                half_extent: 0.5,
+                area_scale: 1.0,
+            });
+        }
+    });
+
+    out
+}
+
+/// Extract emissive voxels across every resident chunk in a packed `scene_words`
+/// slice (used when the legacy upload path or a late palette upload runs).
+#[must_use]
+pub fn extract_scene_words_emissives(
+    scene_words: &[u32],
+    palette: &[MaterialGpu],
+) -> FxHashMap<ChunkCoord, Vec<RawEmissiveVoxel>> {
+    let mut map = FxHashMap::default();
+    if scene_words.is_empty() || !palette.iter().any(is_emissive_material) {
+        return map;
+    }
+    let view = SceneView::new(scene_words);
+    view.for_each_chunk(|coord, offset| {
+        let s64 = view.extract_chunk_s64(offset);
+        let lights = extract_chunk_emissives(coord, &s64, palette);
+        if !lights.is_empty() {
+            map.insert(coord, lights);
+        }
+    });
+    map
+}
+
+/// Populate `alias_prob` and `alias_index` in-place using Walker's O(N) Alias
+/// Method so the GPU can draw power-weighted candidates in O(1) time.
+///
+/// Returns the total luminous power across `lights`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "light table length is bounded by MAX_GPU_EMISSIVE_LIGHTS (16 384), exact in f64 and u32"
+)]
+pub fn build_alias_table(lights: &mut [EmissiveLightGpu]) -> f32 {
+    let n = lights.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let total_power: f64 = lights
+        .iter()
+        .map(|l| f64::from(l.pos_power[3].max(0.0)))
+        .sum();
+    if total_power <= 0.0 {
+        for (i, light) in lights.iter_mut().enumerate() {
+            light.alias_prob = 1.0;
+            light.alias_index = i as u32;
+        }
+        return 0.0;
+    }
+
+    let mut scaled: Vec<f64> = Vec::with_capacity(n);
+    let mut small: Vec<usize> = Vec::with_capacity(n);
+    let mut large: Vec<usize> = Vec::with_capacity(n);
+    let scale = (n as f64) / total_power;
+
+    for (i, light) in lights.iter().enumerate() {
+        let p = f64::from(light.pos_power[3].max(0.0)) * scale;
+        scaled.push(p);
+        if p < 1.0 {
+            small.push(i);
+        } else {
+            large.push(i);
+        }
+    }
+
+    while let (Some(s), Some(l)) = (small.pop(), large.pop()) {
+        lights[s].alias_prob = scaled[s].clamp(0.0, 1.0) as f32;
+        lights[s].alias_index = l as u32;
+        scaled[l] = (scaled[l] + scaled[s]) - 1.0;
+        if scaled[l] < 1.0 {
+            small.push(l);
+        } else {
+            large.push(l);
+        }
+    }
+
+    for i in large.into_iter().chain(small) {
+        lights[i].alias_prob = 1.0;
+        lights[i].alias_index = i as u32;
+    }
+
+    total_power as f32
+}
+
+/// Sample one index from a built alias table given uniform `u in [0, 1)`.
+/// Mirrors `sample_emissive_light` in `assets/shaders/common/restir.wgsl`.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "clamped u in [0, 1) times bounded light count produces a non-negative in-range index"
+)]
+pub fn sample_alias_table(lights: &[EmissiveLightGpu], u: f32) -> Option<usize> {
+    if lights.is_empty() {
+        return None;
+    }
+    let count = lights.len();
+    let scaled = u.clamp(0.0, 0.999_999_94) * (count as f32);
+    let idx = (scaled.floor() as usize).min(count - 1);
+    let frac = scaled - (idx as f32);
+    if frac < lights[idx].alias_prob {
+        Some(idx)
+    } else {
+        Some((lights[idx].alias_index as usize).min(count - 1))
+    }
+}
+
+/// Persistent GPU light table managing active emissive voxel lights alongside
+/// the directional sun/celestial light descriptor.
+#[derive(Debug)]
+pub struct GpuLightTable {
+    per_chunk: FxHashMap<ChunkCoord, Vec<RawEmissiveVoxel>>,
+    packed_lights: Vec<EmissiveLightGpu>,
+    total_emissive_power: f32,
+    truncated: bool,
+    generation: u32,
+    last_uploaded_generation: u32,
+    dirty: bool,
+    buffer: wgpu::Buffer,
+    buffer_capacity_lights: usize,
+}
+
+impl GpuLightTable {
+    /// Allocate an empty GPU light table buffer with initial capacity for at
+    /// least `initial_capacity` emissive lights.
+    #[must_use]
+    pub fn new(device: &wgpu::Device, initial_capacity: usize) -> Self {
+        let cap = initial_capacity.max(64);
+        let buffer = Self::create_buffer(device, cap);
+        Self {
+            per_chunk: FxHashMap::default(),
+            packed_lights: Vec::new(),
+            total_emissive_power: 0.0,
+            truncated: false,
+            generation: 1,
+            last_uploaded_generation: 0,
+            dirty: true,
+            buffer,
+            buffer_capacity_lights: cap,
+        }
+    }
+
+    fn create_buffer(device: &wgpu::Device, capacity_lights: usize) -> wgpu::Buffer {
+        let header_bytes = std::mem::size_of::<LightTableHeader>();
+        let entries_bytes = capacity_lights.max(1) * std::mem::size_of::<EmissiveLightGpu>();
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("restir gpu light table"),
+            size: (header_bytes + entries_bytes) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Update extracted emissive voxels for a single chunk.
+    pub fn upsert_chunk(&mut self, coord: ChunkCoord, s64: &S64, palette: &[MaterialGpu]) {
+        let extracted = extract_chunk_emissives(coord, s64, palette);
+        let changed = match (self.per_chunk.get(&coord), extracted.is_empty()) {
+            (None, true) => false,
+            (Some(prev), false) if prev == &extracted => false,
+            (_, true) => {
+                self.per_chunk.remove(&coord);
+                true
+            }
+            (_, false) => {
+                self.per_chunk.insert(coord, extracted);
+                true
+            }
+        };
+        if changed {
+            self.dirty = true;
+        }
+    }
+
+    /// Remove all emissive voxels belonging to `coord`.
+    pub fn remove_chunk(&mut self, coord: ChunkCoord) {
+        if self.per_chunk.remove(&coord).is_some() {
+            self.dirty = true;
+        }
+    }
+
+    /// Replace all chunk emissive records by scanning packed `scene_words`.
+    pub fn rebuild_from_scene_words(&mut self, scene_words: &[u32], palette: &[MaterialGpu]) {
+        let next = extract_scene_words_emissives(scene_words, palette);
+        if next != self.per_chunk {
+            self.per_chunk = next;
+            self.dirty = true;
+        }
+    }
+
+    /// Rebuild and upload the GPU light table buffer if dirty, and refresh the
+    /// directional sun header. Returns `true` if the emissive light list
+    /// generation changed since the previous frame (signalling temporal DI
+    /// reservoirs to drop stale light indices).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "packed_lights is truncated to MAX_GPU_EMISSIVE_LIGHTS (16 384), fitting in u32"
+    )]
+    pub fn sync(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        palette: &[MaterialGpu],
+        sun_dir: [f32; 3],
+    ) -> bool {
+        if self.dirty {
+            self.rebuild_packed_table(palette);
+            self.generation = self.generation.wrapping_add(1).max(1);
+            self.dirty = false;
+
+            let required_lights = self.packed_lights.len().max(1);
+            if required_lights > self.buffer_capacity_lights {
+                let next_cap = required_lights
+                    .next_power_of_two()
+                    .min(MAX_GPU_EMISSIVE_LIGHTS);
+                self.buffer = Self::create_buffer(device, next_cap.max(required_lights));
+                self.buffer_capacity_lights = next_cap.max(required_lights);
+            }
+
+            let header = LightTableHeader::for_sun(
+                sun_dir,
+                self.packed_lights.len() as u32,
+                self.total_emissive_power,
+                self.generation,
+            );
+            queue.write_buffer(&self.buffer, 0, bytes_of(&header));
+            let entries_offset = std::mem::size_of::<LightTableHeader>() as u64;
+            if self.packed_lights.is_empty() {
+                queue.write_buffer(
+                    &self.buffer,
+                    entries_offset,
+                    bytes_of(&EmissiveLightGpu::empty()),
+                );
+            } else {
+                queue.write_buffer(
+                    &self.buffer,
+                    entries_offset,
+                    cast_slice(&self.packed_lights),
+                );
+            }
+        } else {
+            let header = LightTableHeader::for_sun(
+                sun_dir,
+                self.packed_lights.len() as u32,
+                self.total_emissive_power,
+                self.generation,
+            );
+            queue.write_buffer(&self.buffer, 0, bytes_of(&header));
+        }
+
+        let changed = self.generation != self.last_uploaded_generation;
+        self.last_uploaded_generation = self.generation;
+        changed
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "exposed face count is in 1..=6, exact in f32"
+    )]
+    fn rebuild_packed_table(&mut self, palette: &[MaterialGpu]) {
+        self.packed_lights.clear();
+        self.truncated = false;
+
+        // Deterministic chunk ordering keeps alias indices reproducible across runs.
+        let mut coords: Vec<ChunkCoord> = self.per_chunk.keys().copied().collect();
+        coords.sort_unstable_by_key(|c| (c.z, c.y, c.x));
+
+        for coord in coords {
+            let Some(chunk_lights) = self.per_chunk.get(&coord) else {
+                continue;
+            };
+            for raw in chunk_lights {
+                let Some(mat) = palette.get(usize::from(raw.material_id)) else {
+                    continue;
+                };
+                let emission = mat.metallic_emission_opacity_ior[1];
+                if emission <= 1e-6 {
+                    continue;
+                }
+                let radiance = [
+                    mat.albedo_roughness[0] * emission,
+                    mat.albedo_roughness[1] * emission,
+                    mat.albedo_roughness[2] * emission,
+                ];
+                let lum = luminance(radiance);
+                let exposed_faces = raw.face_mask.count_ones().max(1) as f32;
+                let power = lum * raw.area_scale * exposed_faces;
+                if power <= 1e-6 {
+                    continue;
+                }
+                self.packed_lights.push(EmissiveLightGpu {
+                    pos_power: [
+                        raw.world_center[0],
+                        raw.world_center[1],
+                        raw.world_center[2],
+                        power,
+                    ],
+                    radiance_half_extent: [radiance[0], radiance[1], radiance[2], raw.half_extent],
+                    alias_prob: 1.0,
+                    alias_index: 0,
+                    face_mask: raw.face_mask,
+                    area_scale: raw.area_scale,
+                });
+            }
+        }
+
+        if self.packed_lights.len() > MAX_GPU_EMISSIVE_LIGHTS {
+            self.truncated = true;
+            self.packed_lights.sort_by(|a, b| {
+                b.pos_power[3]
+                    .total_cmp(&a.pos_power[3])
+                    .then_with(|| a.pos_power[0].total_cmp(&b.pos_power[0]))
+                    .then_with(|| a.pos_power[1].total_cmp(&b.pos_power[1]))
+                    .then_with(|| a.pos_power[2].total_cmp(&b.pos_power[2]))
+            });
+            self.packed_lights.truncate(MAX_GPU_EMISSIVE_LIGHTS);
+        }
+
+        self.total_emissive_power = build_alias_table(&mut self.packed_lights);
+    }
+
+    /// Underlying GPU storage buffer (`LightTableHeader` followed by `EmissiveLightGpu` entries).
+    #[must_use]
+    pub const fn buffer(&self) -> &wgpu::Buffer {
+        &self.buffer
+    }
+
+    /// Number of active emissive voxel lights currently packed for GPU sampling.
+    #[must_use]
+    pub const fn emissive_count(&self) -> usize {
+        self.packed_lights.len()
+    }
+
+    /// Total luminous power across all packed emissive voxel lights.
+    #[must_use]
+    pub const fn total_emissive_power(&self) -> f32 {
+        self.total_emissive_power
+    }
+
+    /// True if the scene exceeded [`MAX_GPU_EMISSIVE_LIGHTS`] and dropped lower-power emitters.
+    #[must_use]
+    pub const fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Monotonic generation counter incremented whenever the packed light list changes.
+    #[must_use]
+    pub const fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Read-only slice of the packed GPU emissive light entries.
+    #[must_use]
+    pub fn packed_lights(&self) -> &[EmissiveLightGpu] {
+        &self.packed_lights
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
+
+    use super::{
+        DiReservoirGpu, EmissiveLightGpu, FACE_ALL, FACE_NEG_Y, GiReservoirGpu, LightTableHeader,
+        RestirParams, build_alias_table, extract_chunk_emissives, sample_alias_table,
+    };
+    use crate::material_gpu::MaterialGpu;
+    use crate::s64::S64Builder;
+
+    fn test_palette() -> Vec<MaterialGpu> {
+        vec![
+            MaterialGpu::empty(),
+            // 1: stone (non-emissive)
+            MaterialGpu {
+                albedo_roughness: [0.5, 0.5, 0.5, 0.9],
+                metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+            },
+            // 2: warm lamp (emissive)
+            MaterialGpu {
+                albedo_roughness: [1.0, 0.7, 0.3, 0.5],
+                metallic_emission_opacity_ior: [0.0, 10.0, 1.0, 1.5],
+            },
+            // 3: dim bioluminescent fungus (emissive)
+            MaterialGpu {
+                albedo_roughness: [0.2, 0.9, 0.7, 0.7],
+                metallic_emission_opacity_ior: [0.0, 1.5, 1.0, 1.5],
+            },
+        ]
+    }
+
+    #[test]
+    fn gpu_structs_match_wgsl_alignment_and_sizes() {
+        assert_eq!(std::mem::size_of::<LightTableHeader>(), 48);
+        assert_eq!(std::mem::size_of::<EmissiveLightGpu>(), 48);
+        assert_eq!(std::mem::size_of::<RestirParams>(), 32);
+        assert_eq!(std::mem::size_of::<DiReservoirGpu>(), 16);
+        assert_eq!(std::mem::size_of::<GiReservoirGpu>(), 48);
+    }
+
+    #[test]
+    fn extract_emissives_culls_buried_voxels_and_tracks_exposed_faces() {
+        let palette = test_palette();
+        let mut builder = S64Builder::new();
+        let mut voxels: Box<[u16; CHUNK_VOLUME]> = vec![0u16; CHUNK_VOLUME]
+            .into_boxed_slice()
+            .try_into()
+            .expect("chunk volume matches");
+
+        // 1. Free-floating emissive block at (10, 10, 10) -> all 6 faces exposed.
+        voxels[LocalPos::new(10, 10, 10).to_index()] = 2;
+
+        // 2. Completely buried emissive block at (20, 20, 20) surrounded by stone -> culled!
+        for dz in 19..=21u8 {
+            for dy in 19..=21u8 {
+                for dx in 19..=21u8 {
+                    voxels[LocalPos::new(dx, dy, dz).to_index()] = 1;
+                }
+            }
+        }
+        voxels[LocalPos::new(20, 20, 20).to_index()] = 2;
+
+        // 3. Ceiling lamp at (5, 14, 5) surrounded on 5 sides by stone, open only on -Y.
+        for dz in 4..=6u8 {
+            for dx in 4..=6u8 {
+                voxels[LocalPos::new(dx, 14, dz).to_index()] = 1;
+                voxels[LocalPos::new(dx, 15, dz).to_index()] = 1;
+            }
+        }
+        voxels[LocalPos::new(5, 14, 5).to_index()] = 2;
+
+        let s64 = builder.build_for_chunk_material(&voxels);
+        let lights = extract_chunk_emissives(ChunkCoord { x: 0, y: 0, z: -1 }, &s64, &palette);
+        assert_eq!(
+            lights.len(),
+            2,
+            "buried emissive voxel must be culled, keeping only floating + ceiling lamp"
+        );
+
+        let floating = lights
+            .iter()
+            .find(|l| (l.world_center[0] - 10.5).abs() < 1e-4)
+            .expect("floating lamp extracted");
+        assert_eq!(floating.face_mask, FACE_ALL);
+        assert_eq!(floating.world_center, [10.5, 10.5, -21.5]);
+
+        let ceiling = lights
+            .iter()
+            .find(|l| (l.world_center[0] - 5.5).abs() < 1e-4)
+            .expect("ceiling lamp extracted");
+        assert_eq!(ceiling.face_mask, FACE_NEG_Y);
+    }
+
+    #[test]
+    fn walker_alias_table_matches_exact_power_distribution() {
+        const SAMPLES: u32 = 100_000;
+        let powers = [1.0f32, 3.0, 12.0, 0.5, 7.5, 25.0, 2.0, 9.0];
+        let mut lights: Vec<EmissiveLightGpu> = powers
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| EmissiveLightGpu {
+                pos_power: [
+                    f32::from(u16::try_from(i).expect("small index")),
+                    0.0,
+                    0.0,
+                    p,
+                ],
+                radiance_half_extent: [1.0, 1.0, 1.0, 0.5],
+                alias_prob: 1.0,
+                alias_index: 0,
+                face_mask: FACE_ALL,
+                area_scale: 1.0,
+            })
+            .collect();
+
+        let total = build_alias_table(&mut lights);
+        assert!((total - 60.0).abs() < 1e-4);
+
+        // Stratified uniform sweep over [0, 1) integrates exact alias probabilities.
+        let mut counts = vec![0u32; powers.len()];
+        for i in 0..SAMPLES {
+            let u = (f64::from(i) + 0.5) / f64::from(SAMPLES);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "unit-interval stratified sample fits in f32"
+            )]
+            let idx = sample_alias_table(&lights, u as f32).expect("valid index");
+            counts[idx] += 1;
+        }
+        for (i, &p) in powers.iter().enumerate() {
+            let expected = f64::from(p) / f64::from(total);
+            let observed = f64::from(counts[i]) / f64::from(SAMPLES);
+            assert!(
+                (observed - expected).abs() < 2e-3,
+                "light {i}: expected prob {expected:.4}, observed {observed:.4}"
+            );
+        }
+    }
+}

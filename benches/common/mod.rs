@@ -53,20 +53,9 @@ pub fn patterned_chunk(coord: ChunkCoord) -> ChunkData {
         let local = LocalPos::from_index(index);
         let material = if index % 19 == 0 { secondary } else { primary };
         let voxel = if index % 23 == 0 {
-            Voxel {
-                material: liquid,
-                fluid_type: u8::try_from(liquid).expect("liquid material id overflowed u8"),
-                fluid_level: u8::MAX / 2,
-                temperature: 333,
-                pressure: 12,
-            }
+            Voxel::new(liquid, liquid, u8::MAX / 2, 333.0, 12_000.0)
         } else {
-            Voxel {
-                material,
-                temperature: 293
-                    + u16::try_from(index % 11).expect("temperature offset overflowed u16"),
-                ..Voxel::VACUUM
-            }
+            Voxel::solid(material).with_temperature_kelvin(293.0 + (index % 11) as f32)
         };
         let _ = chunk.set(local, voxel);
     }
@@ -146,12 +135,9 @@ pub fn populated_simulation_world() -> (VoxelWorld, Vec<ChunkCoord>, MaterialReg
                     let material = if y <= 1 { solid } else { granular };
                     let _ = world.set_voxel(
                         world_pos,
-                        Voxel {
-                            material,
-                            temperature: if (x + z) % 2 == 0 { 520 } else { 280 },
-                            pressure: 8,
-                            ..Voxel::VACUUM
-                        },
+                        Voxel::solid(material)
+                            .with_temperature_kelvin(if (x + z) % 2 == 0 { 520.0 } else { 280.0 })
+                            .with_pressure_pascal(8_000.0),
                     );
                 }
                 let liquid_pos = coord.to_world_pos(LocalPos::new(
@@ -161,17 +147,12 @@ pub fn populated_simulation_world() -> (VoxelWorld, Vec<ChunkCoord>, MaterialReg
                 ));
                 let _ = world.set_voxel(
                     liquid_pos,
-                    Voxel {
-                        material: liquid,
-                        fluid_type: u8::try_from(liquid).expect("liquid material id overflowed u8"),
-                        fluid_level: u8::MAX,
-                        temperature: 320,
-                        pressure: 12,
-                    },
+                    Voxel::new(liquid, liquid, u8::MAX, 320.0, 12_000.0),
                 );
             }
         }
     }
-    world.clear_dirty();
+    world.clear_render_dirty();
+    world.clear_storage_dirty();
     (world, active, materials)
 }

@@ -813,26 +813,30 @@ mod tests {
 
     fn registry_from_names(entries: &'static [(MaterialId, &'static str)]) -> MaterialRegistry {
         let base = cosmos_compiled_assets::materials();
-        let template = base.get(1).expect("material id 1 exists").clone();
-        let leaked: &'static [StaticMaterialEntry] = Box::leak(
-            entries
-                .iter()
-                .map(|&(id, name)| StaticMaterialEntry {
-                    name,
-                    id,
-                    def: template.clone(),
-                })
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        );
+        let air_template = base.get(1).expect("material id 1 (air) exists").clone();
+        let solid_template = base.get(2).expect("material id 2 (stone) exists").clone();
+        let mut all = Vec::with_capacity(entries.len() + 1);
+        if entries.iter().all(|&(id, _)| id != 1) {
+            all.push(StaticMaterialEntry {
+                name: "air",
+                id: 1,
+                def: air_template,
+            });
+        }
+        all.extend(entries.iter().map(|&(id, name)| StaticMaterialEntry {
+            name,
+            id,
+            def: solid_template.clone(),
+        }));
+        let leaked: &'static [StaticMaterialEntry] = Box::leak(all.into_boxed_slice());
         MaterialRegistry::from_static_entries(leaked)
     }
 
     #[test]
     fn cosmosbp_round_trips_across_reordered_material_registries() {
-        let sender_registry = registry_from_names(&[(1, "stone"), (2, "iron"), (3, "glass")]);
+        let sender_registry = registry_from_names(&[(2, "stone"), (3, "iron"), (4, "glass")]);
         let receiver_registry =
-            registry_from_names(&[(1, "glass"), (2, "copper"), (3, "stone"), (4, "iron")]);
+            registry_from_names(&[(2, "glass"), (3, "copper"), (4, "stone"), (5, "iron")]);
 
         let stone_a = sender_registry.id_of("stone").unwrap();
         let iron_a = sender_registry.id_of("iron").unwrap();
@@ -886,8 +890,8 @@ mod tests {
 
     #[test]
     fn cosmosbp_rejects_unknown_material_fail_fast() {
-        let sender_registry = registry_from_names(&[(1, "stone"), (2, "unobtainium_alloy")]);
-        let receiver_registry = registry_from_names(&[(1, "stone")]);
+        let sender_registry = registry_from_names(&[(2, "stone"), (3, "unobtainium_alloy")]);
+        let receiver_registry = registry_from_names(&[(2, "stone")]);
 
         let alloy = sender_registry.id_of("unobtainium_alloy").unwrap();
         let blueprint = PortableBlueprint::from_material_grid(
@@ -915,8 +919,8 @@ mod tests {
 
     #[test]
     fn compact_blueprint_generates_qr_within_2kb_and_round_trips() {
-        let registry = registry_from_names(&[(1, "stone"), (2, "iron")]);
-        let grid = vec![1; 16 * 16 * 16];
+        let registry = registry_from_names(&[(2, "stone"), (3, "iron")]);
+        let grid = vec![2; 16 * 16 * 16];
         let blueprint = PortableBlueprint::from_material_grid(
             "Bunker Slab",
             [9; 32],
@@ -944,14 +948,14 @@ mod tests {
 
     #[test]
     fn oversized_blueprint_reports_qr_payload_too_large() {
-        let registry = registry_from_names(&[(1, "stone"), (2, "iron"), (3, "glass")]);
+        let registry = registry_from_names(&[(2, "stone"), (3, "iron"), (4, "glass")]);
         let mut state: u32 = 0x1234_5678;
         let grid = (0..(32 * 32 * 16))
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 17;
                 state ^= state << 5;
-                ((state % 3) + 1) as MaterialId
+                ((state % 3) + 2) as MaterialId
             })
             .collect::<Vec<_>>();
         let blueprint = PortableBlueprint::from_material_grid(
@@ -982,13 +986,13 @@ mod tests {
     #[test]
     fn cosmosbp_file_export_and_import_round_trips() {
         let dir = tempfile::tempdir().unwrap();
-        let registry = registry_from_names(&[(1, "stone"), (2, "wood")]);
+        let registry = registry_from_names(&[(2, "stone"), (3, "wood")]);
         let blueprint = PortableBlueprint::from_material_grid(
             "Cabin Frame",
             [4; 32],
             1234,
             (2, 1, 2),
-            &[1, 2, 2, 1],
+            &[2, 3, 3, 2],
             Vec::new(),
             "Starter cabin",
             vec!["wood".into()],
@@ -1004,6 +1008,6 @@ mod tests {
 
         let imported = import_cosmosbp(&exported, &registry).unwrap();
         assert_eq!(imported.name, "Cabin Frame");
-        assert_eq!(imported.decode_material_grid().unwrap(), vec![1, 2, 2, 1]);
+        assert_eq!(imported.decode_material_grid().unwrap(), vec![2, 3, 3, 2]);
     }
 }

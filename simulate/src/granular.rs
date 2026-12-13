@@ -5,12 +5,16 @@ use cosmos_core::material::MaterialRegistry;
 use cosmos_core::voxel::Voxel;
 use cosmos_voxel::VoxelWorld;
 
+/// Summary counters returned by [`step_granular`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct GranularStepStats {
+    /// Number of vertical falling swaps applied.
     pub downward_swaps: usize,
+    /// Number of diagonal slope-slide swaps applied.
     pub diagonal_swaps: usize,
 }
 
+/// Steps falling and sliding granular solids across `active` chunks.
 pub fn step_granular(
     world: &mut VoxelWorld,
     active: &[ChunkCoord],
@@ -76,7 +80,7 @@ fn collect_chunk_swaps(
             continue;
         }
 
-        let slide_bias = materials[voxel.material].slide_angle >= 30.0;
+        let slide_bias = materials[voxel.material].slide_angle >= 30.0_f32.to_radians();
         if !slide_bias {
             continue;
         }
@@ -139,21 +143,16 @@ mod tests {
             "/../assets/materials.toml"
         )))
         .expect("parse materials");
+        let dirt = materials.id_of("dirt").expect("dirt");
         let mut world = VoxelWorld::new();
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let start = WorldPos { x: 0, y: 1, z: 0 };
         let end = WorldPos { x: 0, y: 0, z: 0 };
-        let _ = world.set_voxel(
-            start,
-            Voxel {
-                material: 2,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(start, Voxel::solid(dirt));
 
         let stats = step_granular(&mut world, &[coord], &materials);
         assert!(stats.downward_swaps >= 1);
-        assert_eq!(world.get_voxel(end).material, 2);
+        assert_eq!(world.get_voxel(end).material, dirt);
         assert_eq!(world.get_voxel(start).material, 0);
     }
 }

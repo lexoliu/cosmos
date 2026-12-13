@@ -102,11 +102,12 @@ impl LocalIdentity {
         if path.exists() {
             return Self::load(path);
         }
-        let Some(parent) = path.parent() else {
-            panic!("identity path {} has no parent directory", path.display());
-        };
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create identity directory {}", parent.display()))?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create identity directory {}", parent.display()))?;
+        }
         let signing_key = SigningKey::generate(&mut OsRng);
         std::fs::write(path, signing_key.to_bytes())
             .with_context(|| format!("write identity key {}", path.display()))?;
@@ -181,11 +182,12 @@ impl LocalIdentity {
     /// Saves this identity into `target`, renaming any pre-existing `target` to
     /// `identity.key.bak.<timestamp>` before writing so no key is overwritten.
     pub fn write_with_backup(&self, target: &Path) -> anyhow::Result<Option<PathBuf>> {
-        let Some(parent) = target.parent() else {
-            panic!("identity target path {} has no parent", target.display());
-        };
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create identity directory {}", parent.display()))?;
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create identity directory {}", parent.display()))?;
+        }
         let backup = backup_existing_keyfile(target)?;
         std::fs::write(target, self.signing_key.to_bytes())
             .with_context(|| format!("write identity key {}", target.display()))?;

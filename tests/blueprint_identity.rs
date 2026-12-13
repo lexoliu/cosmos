@@ -14,25 +14,29 @@ use tempfile::tempdir;
 
 fn registry_from_names(entries: &'static [(MaterialId, &'static str)]) -> MaterialRegistry {
     let base = compiled_assets::materials();
-    let template = base.get(1).expect("material id 1 exists").clone();
-    let leaked: &'static [StaticMaterialEntry] = Box::leak(
-        entries
-            .iter()
-            .map(|&(id, name)| StaticMaterialEntry {
-                name,
-                id,
-                def: template.clone(),
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice(),
-    );
+    let air_template = base.get(1).expect("material id 1 (air) exists").clone();
+    let solid_template = base.get(2).expect("material id 2 (stone) exists").clone();
+    let mut all = Vec::with_capacity(entries.len() + 1);
+    if entries.iter().all(|&(id, _)| id != 1) {
+        all.push(StaticMaterialEntry {
+            name: "air",
+            id: 1,
+            def: air_template,
+        });
+    }
+    all.extend(entries.iter().map(|&(id, name)| StaticMaterialEntry {
+        name,
+        id,
+        def: solid_template.clone(),
+    }));
+    let leaked: &'static [StaticMaterialEntry] = Box::leak(all.into_boxed_slice());
     MaterialRegistry::from_static_entries(leaked)
 }
 
 #[test]
 fn cosmosbp_round_trips_across_reordered_material_registries_and_qr() {
-    let world_a = registry_from_names(&[(1, "stone"), (2, "iron"), (3, "glass")]);
-    let world_b = registry_from_names(&[(1, "glass"), (2, "copper"), (3, "stone"), (4, "iron")]);
+    let world_a = registry_from_names(&[(2, "stone"), (3, "iron"), (4, "glass")]);
+    let world_b = registry_from_names(&[(2, "glass"), (3, "copper"), (4, "stone"), (5, "iron")]);
 
     let stone_a = world_a.id_of("stone").unwrap();
     let iron_a = world_a.id_of("iron").unwrap();
@@ -87,8 +91,8 @@ fn cosmosbp_round_trips_across_reordered_material_registries_and_qr() {
 
 #[test]
 fn cosmosbp_rejects_unknown_material_fail_fast() {
-    let world_a = registry_from_names(&[(1, "stone"), (2, "exotic_crystal")]);
-    let world_b = registry_from_names(&[(1, "stone")]);
+    let world_a = registry_from_names(&[(2, "stone"), (3, "exotic_crystal")]);
+    let world_b = registry_from_names(&[(2, "stone")]);
 
     let crystal = world_a.id_of("exotic_crystal").unwrap();
     let bp = PortableBlueprint::from_material_grid(

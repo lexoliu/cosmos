@@ -1,5 +1,3 @@
-enable f16;
-
 // Distinct from the graph-wide `Params`: this is the present-time upscale
 // block, mirroring `UpscaleParams` in `render/src/present.rs`.
 struct UpscaleParams {

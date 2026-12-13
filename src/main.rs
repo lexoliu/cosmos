@@ -1,27 +1,13 @@
-mod actors;
 mod app;
-mod blueprint;
-mod camera;
-mod game_mode;
-mod i18n;
-mod identity;
 mod import;
-mod ingame;
-mod interaction;
-mod loading;
-mod menu;
-mod menu_view;
-mod network_client;
-mod network_session;
-mod player;
 mod render_bridge;
 mod runtime;
-mod save;
-mod scripting;
-mod settings;
-mod streaming;
 mod ui;
-mod world_time;
+
+pub(crate) use cosmos::{
+    blueprint, camera, game_mode, i18n, identity, ingame, interaction, loading, menu, menu_view,
+    network_session, player, save, scripting, settings, streaming, world_time,
+};
 
 use app::CosmosApp;
 use clap::Parser;

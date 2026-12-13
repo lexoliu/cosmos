@@ -2,6 +2,7 @@
 name = "cosmos"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 
 [workspace]
@@ -23,6 +24,9 @@ members = [
     "server",
 ]
 resolver = "3"
+
+[workspace.package]
+license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 wgpu = "27"
@@ -79,6 +83,7 @@ criterion = "0.8"
 proptest = "1"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
+rand_pcg = { version = "0.10", default-features = false }
 data-encoding = "2"
 bip39 = { version = "3.0", default-features = false, features = ["std"] }
 qrcode = { version = "0.15", default-features = false }

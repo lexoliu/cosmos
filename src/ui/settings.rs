@@ -239,7 +239,7 @@ struct CategoryAction {
     request_reference_screenshot: bool,
 }
 
-fn category_label<'a>(localizer: &'a Localizer, category: SettingsCategory) -> &'a str {
+fn category_label(localizer: &Localizer, category: SettingsCategory) -> &str {
     let key = match category {
         SettingsCategory::Language => "settings.language",
         SettingsCategory::Identity => "settings.identity",

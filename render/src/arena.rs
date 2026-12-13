@@ -1,0 +1,1255 @@
+//! Persistent GPU storage arena, dirty ring-buffer / UMA zero-copy upload,
+//! and spherical 4 km S64 LOD residency management.
+//!
+//! The arena preserves the exact `scene_words` binary layout consumed by
+//! [`crate::scene::SceneView`] and `assets/shaders/common/scene.wgsl`, so edits
+//! and chunk streaming mutate only touched payload blocks and hash slots
+//! instead of repacking and re-uploading the entire loaded world.
+
+use std::sync::{Arc, Mutex};
+
+use bytemuck::cast_slice;
+use cosmos_core::coord::{CHUNK_SIZE, ChunkCoord};
+use rustc_hash::FxHashMap;
+use thiserror::Error;
+
+use crate::platform::BufferUploadPath;
+use crate::s64::{S64, S64Lod};
+use crate::scene::{SCENE_HASH_SLOT_WORDS, SCENE_HEADER_WORDS, SceneView, chunk_hash};
+
+/// Default GPU voxel residency budget from spec 05 (~220 MB across L2 + L1 + L0).
+pub const GPU_VOXEL_BUDGET_BYTES: usize = 220 * 1024 * 1024;
+/// L2 full-detail voxel band outer radius in metres (8 chunks).
+pub const L2_MAX_DISTANCE_M: f32 = 256.0;
+/// L1 4 m macro-voxel band outer radius in metres (32 chunks).
+pub const L1_MAX_DISTANCE_M: f32 = 1024.0;
+/// L0 16 m silhouette band outer radius in metres (128 chunks).
+pub const L0_MAX_DISTANCE_M: f32 = 4096.0;
+/// Initial hash table capacity (slots, power of two).
+pub const DEFAULT_INITIAL_HASH_CAPACITY: usize = 256;
+/// Initial payload capacity in `u64` words (32 KiB).
+pub const DEFAULT_INITIAL_PAYLOAD_WORDS: usize = 4096;
+/// Default pre-allocated staging ring buffer size (4 MiB).
+pub const DEFAULT_RING_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+const CHUNK_AXIS_F64: f64 = 32.0;
+const _: () = assert!(CHUNK_SIZE == 32);
+
+/// Power-of-two size classes in `u64` words (max L2 chunk is 8 721 words).
+const SIZE_CLASSES_U64: [u32; 13] = [
+    4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384,
+];
+
+/// Errors returned by [`SceneArena`] operations.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ArenaError {
+    /// A chunk's S64 payload exceeded the largest arena size class.
+    #[error("s64 chunk payload ({words} u64 words) exceeds maximum arena size class")]
+    ChunkTooLarge {
+        /// Encoded S64 payload length in `u64` words.
+        words: usize,
+    },
+    /// Growing the arena or hash table would exceed the configured byte budget.
+    #[error(
+        "gpu voxel arena budget exceeded: requested {requested_bytes} bytes > budget {budget_bytes} bytes"
+    )]
+    BudgetExceeded {
+        /// Bytes required for the requested growth.
+        requested_bytes: usize,
+        /// Configured upper byte budget.
+        budget_bytes: usize,
+    },
+}
+
+/// Spherical LOD band thresholds and GPU memory budget.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LodBandConfig {
+    /// Maximum spherical distance (metres) for full-precision L2 chunks.
+    pub l2_max_distance_m: f32,
+    /// Maximum spherical distance (metres) for 4 m macro-voxel L1 chunks.
+    pub l1_max_distance_m: f32,
+    /// Maximum spherical distance (metres) for 16 m silhouette L0 chunks.
+    pub l0_max_distance_m: f32,
+    /// Maximum GPU voxel residency budget in bytes.
+    pub gpu_budget_bytes: usize,
+}
+
+impl Default for LodBandConfig {
+    fn default() -> Self {
+        Self {
+            l2_max_distance_m: L2_MAX_DISTANCE_M,
+            l1_max_distance_m: L1_MAX_DISTANCE_M,
+            l0_max_distance_m: L0_MAX_DISTANCE_M,
+            gpu_budget_bytes: GPU_VOXEL_BUDGET_BYTES,
+        }
+    }
+}
+
+impl LodBandConfig {
+    /// Euclidean 3D distance in metres from `camera_m` to the centre of `coord`.
+    #[must_use]
+    pub fn chunk_distance_m(camera_m: [f64; 3], coord: ChunkCoord) -> f32 {
+        let half = CHUNK_AXIS_F64 * 0.5;
+        let cx = f64::from(coord.x).mul_add(CHUNK_AXIS_F64, half);
+        let cy = f64::from(coord.y).mul_add(CHUNK_AXIS_F64, half);
+        let cz = f64::from(coord.z).mul_add(CHUNK_AXIS_F64, half);
+        let dx = cx - camera_m[0];
+        let dy = cy - camera_m[1];
+        let dz = cz - camera_m[2];
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "LOD distance in metres fits in f32"
+        )]
+        let dist = dz.mul_add(dz, dy.mul_add(dy, dx * dx)).sqrt() as f32;
+        dist
+    }
+
+    /// Select the S64 LOD band for a spherical distance in metres, or `None`
+    /// beyond the L0 horizon (where analytic planet sphere impostors take over).
+    #[must_use]
+    pub fn lod_for_distance(&self, distance_m: f32) -> Option<S64Lod> {
+        if distance_m <= self.l2_max_distance_m {
+            Some(S64Lod::L2)
+        } else if distance_m <= self.l1_max_distance_m {
+            Some(S64Lod::L1)
+        } else if distance_m <= self.l0_max_distance_m {
+            Some(S64Lod::L0)
+        } else {
+            None
+        }
+    }
+
+    /// Spherical residency LOD for `coord` around `camera_m`.
+    ///
+    /// Residency is strictly spherical and never depends on camera orientation
+    /// or frustum planes, so off-frustum shadow, GI, and reflection geometry
+    /// stays resident.
+    #[must_use]
+    pub fn lod_for_chunk(&self, camera_m: [f64; 3], coord: ChunkCoord) -> Option<S64Lod> {
+        self.lod_for_distance(Self::chunk_distance_m(camera_m, coord))
+    }
+
+    /// Streaming priority score (smaller = stream sooner). Camera forward is
+    /// used strictly to order initial loads, never to evict resident chunks.
+    #[must_use]
+    pub fn streaming_priority(
+        &self,
+        camera_m: [f64; 3],
+        camera_forward: [f32; 3],
+        coord: ChunkCoord,
+    ) -> f32 {
+        let half = CHUNK_AXIS_F64 * 0.5;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "camera-relative chunk offset fits in f32"
+        )]
+        let dx = (f64::from(coord.x).mul_add(CHUNK_AXIS_F64, half) - camera_m[0]) as f32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "camera-relative chunk offset fits in f32"
+        )]
+        let dy = (f64::from(coord.y).mul_add(CHUNK_AXIS_F64, half) - camera_m[1]) as f32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "camera-relative chunk offset fits in f32"
+        )]
+        let dz = (f64::from(coord.z).mul_add(CHUNK_AXIS_F64, half) - camera_m[2]) as f32;
+        let dist = dz.mul_add(dz, dy.mul_add(dy, dx * dx)).sqrt();
+        if dist < 1e-4 {
+            return 0.0;
+        }
+        let inv = 1.0 / dist;
+        let alignment = dz.mul_add(
+            camera_forward[2],
+            dy.mul_add(camera_forward[1], dx * camera_forward[0]),
+        ) * inv;
+        // Front-of-camera chunks get up to a 0.5x distance priority boost while
+        // preserving spherical distance ordering overall.
+        dist * 0.5f32.mul_add(-alignment.clamp(-1.0, 1.0), 1.0)
+    }
+}
+
+/// Contiguous dirty `u32` word range within [`SceneArena`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyWordRange {
+    /// Inclusive start index in `u32` words.
+    pub start_u32: usize,
+    /// Exclusive end index in `u32` words.
+    pub end_u32: usize,
+}
+
+impl DirtyWordRange {
+    /// Starting byte offset into the GPU scene buffer.
+    #[must_use]
+    pub const fn byte_offset(self) -> u64 {
+        (self.start_u32 * std::mem::size_of::<u32>()) as u64
+    }
+
+    /// Length of this dirty slice in bytes.
+    #[must_use]
+    pub const fn byte_len(self) -> usize {
+        (self.end_u32 - self.start_u32) * std::mem::size_of::<u32>()
+    }
+}
+
+/// Per-LOD chunk residency counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LodCounts {
+    /// Resident L2 (1 m) chunks.
+    pub l2: usize,
+    /// Resident L1 (4 m) chunks.
+    pub l1: usize,
+    /// Resident L0 (16 m) chunks.
+    pub l0: usize,
+}
+
+impl LodCounts {
+    /// Total resident chunks across L2, L1, and L0 bands.
+    #[must_use]
+    pub const fn total(self) -> usize {
+        self.l2 + self.l1 + self.l0
+    }
+}
+
+/// Telemetry from a [`GpuSceneArena::flush`] operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArenaFlushStats {
+    /// Number of dirty bytes transferred to the GPU in this flush.
+    pub dirty_bytes_uploaded: usize,
+    /// Number of coalesced dirty ranges uploaded.
+    pub dirty_ranges_uploaded: usize,
+    /// Whether the entire arena buffer was resynced (initial upload or growth).
+    pub full_resync: bool,
+    /// Total size of the persistent GPU arena buffer in bytes.
+    pub arena_bytes: usize,
+    /// Total resident chunks after the flush.
+    pub resident_chunks: usize,
+    /// Per-LOD resident chunk counts after the flush.
+    pub lod_counts: LodCounts,
+    /// Active buffer upload path (ring staging vs UMA zero-copy).
+    pub upload_path: BufferUploadPath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArenaSlot {
+    offset_u64: u32,
+    class_index: usize,
+    used_u64: u32,
+    lod: S64Lod,
+}
+
+/// Persistent CPU-mirrored GPU scene arena with size-class free-list allocation,
+/// open-addressed linear-probing hash table (backward-shift delete), and
+/// incremental dirty byte-range tracking.
+#[derive(Debug)]
+pub struct SceneArena {
+    words: Vec<u32>,
+    hash_capacity: usize,
+    payload_bump_u64: usize,
+    budget_bytes: usize,
+    slots: FxHashMap<ChunkCoord, ArenaSlot>,
+    free_lists: [Vec<u32>; SIZE_CLASSES_U64.len()],
+    dirty_ranges: Vec<DirtyWordRange>,
+    full_sync_needed: bool,
+    lod_counts: LodCounts,
+}
+
+impl Default for SceneArena {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_INITIAL_HASH_CAPACITY,
+            DEFAULT_INITIAL_PAYLOAD_WORDS,
+            GPU_VOXEL_BUDGET_BYTES,
+        )
+    }
+}
+
+impl SceneArena {
+    /// Create a persistent arena pre-sized for `initial_hash_capacity` slots
+    /// (rounded to a power of two >= 2) and `initial_payload_words` `u64` words.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the initial hash capacity or payload base overflows `u32`.
+    #[must_use]
+    pub fn new(
+        initial_hash_capacity: usize,
+        initial_payload_words: usize,
+        budget_bytes: usize,
+    ) -> Self {
+        let hash_capacity = initial_hash_capacity.max(2).next_power_of_two();
+        let hash_base = SCENE_HEADER_WORDS;
+        let payload_base = hash_base + hash_capacity * SCENE_HASH_SLOT_WORDS;
+        let total_u32 = payload_base + initial_payload_words * 2;
+
+        let mut words = vec![0u32; total_u32];
+        words[0] = 0;
+        words[1] = u32::try_from(hash_capacity).expect("hash capacity overflowed u32");
+        words[2] = u32::try_from(hash_base).expect("hash base overflowed u32");
+        words[3] = u32::try_from(payload_base).expect("payload base overflowed u32");
+
+        Self {
+            words,
+            hash_capacity,
+            payload_bump_u64: 0,
+            budget_bytes,
+            slots: FxHashMap::default(),
+            free_lists: std::array::from_fn(|_| Vec::new()),
+            dirty_ranges: Vec::new(),
+            full_sync_needed: true,
+            lod_counts: LodCounts::default(),
+        }
+    }
+
+    /// Raw packed `u32` scene words matching the GPU storage buffer layout.
+    #[must_use]
+    pub fn words(&self) -> &[u32] {
+        &self.words
+    }
+
+    /// Read-only CPU reference [`SceneView`] over the arena's current words.
+    #[must_use]
+    pub fn view(&self) -> SceneView<'_> {
+        SceneView::new(&self.words)
+    }
+
+    /// Number of resident chunks in the arena.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Whether the arena contains zero resident chunks.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Current resident chunk counts broken down by S64 LOD band.
+    #[must_use]
+    pub const fn lod_counts(&self) -> LodCounts {
+        self.lod_counts
+    }
+
+    /// Maximum configured GPU memory budget in bytes.
+    #[must_use]
+    pub const fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    /// Current total size of the backing GPU buffer in bytes.
+    #[must_use]
+    pub const fn buffer_bytes(&self) -> usize {
+        self.words.len() * std::mem::size_of::<u32>()
+    }
+
+    /// Bytes actively occupied by live S64 chunk payloads (excluding free-list slack).
+    #[must_use]
+    pub fn live_payload_bytes(&self) -> usize {
+        self.slots
+            .values()
+            .map(|slot| slot.used_u64 as usize * std::mem::size_of::<u64>())
+            .sum()
+    }
+
+    /// Resident LOD of `coord`, if present.
+    #[must_use]
+    pub fn chunk_lod(&self, coord: ChunkCoord) -> Option<S64Lod> {
+        self.slots.get(&coord).map(|slot| slot.lod)
+    }
+
+    /// Resident payload offset in `u64` words, if present.
+    #[must_use]
+    pub fn chunk_offset_u64(&self, coord: ChunkCoord) -> Option<u32> {
+        self.slots.get(&coord).map(|slot| slot.offset_u64)
+    }
+
+    /// Whether any un-flushed dirty ranges or a full buffer resync are pending.
+    #[must_use]
+    pub const fn has_pending_writes(&self) -> bool {
+        self.full_sync_needed || !self.dirty_ranges.is_empty()
+    }
+
+    const fn payload_base(&self) -> usize {
+        SCENE_HEADER_WORDS + self.hash_capacity * SCENE_HASH_SLOT_WORDS
+    }
+
+    fn record_dirty(&mut self, start_u32: usize, end_u32: usize) {
+        if start_u32 < end_u32 && !self.full_sync_needed {
+            self.dirty_ranges
+                .push(DirtyWordRange { start_u32, end_u32 });
+        }
+    }
+
+    fn size_class_for(words_u64: usize) -> Result<usize, ArenaError> {
+        SIZE_CLASSES_U64
+            .iter()
+            .position(|&cap| cap as usize >= words_u64.max(1))
+            .ok_or(ArenaError::ChunkTooLarge { words: words_u64 })
+    }
+
+    const fn adjust_lod_count(&mut self, lod: S64Lod, delta: isize) {
+        let target = match lod {
+            S64Lod::L2 => &mut self.lod_counts.l2,
+            S64Lod::L1 => &mut self.lod_counts.l1,
+            S64Lod::L0 => &mut self.lod_counts.l0,
+        };
+        *target = target
+            .checked_add_signed(delta)
+            .expect("lod count underflowed");
+    }
+
+    /// Insert or update `coord` with `s64`, reusing its existing arena block
+    /// in place whenever its size class is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArenaError::ChunkTooLarge`] if `s64` exceeds the maximum size
+    /// class, or [`ArenaError::BudgetExceeded`] if growing the arena would
+    /// exceed [`Self::budget_bytes`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if chunk counts or payload lengths overflow `u32`.
+    pub fn upsert_chunk(&mut self, coord: ChunkCoord, s64: &S64) -> Result<(), ArenaError> {
+        let source = &s64.data;
+        if source.is_empty() {
+            let _ = self.remove_chunk(coord);
+            return Ok(());
+        }
+        let lod = s64.lod_level();
+        let new_class = Self::size_class_for(source.len())?;
+        let used_u64 = u32::try_from(source.len()).expect("s64 length overflowed u32");
+
+        // Fast path: chunk already resident in the same size class -> overwrite
+        // ONLY its payload slice in place (zero hash table mutation).
+        if let Some(&existing) = self.slots.get(&coord)
+            && existing.class_index == new_class
+        {
+            self.write_payload_words(existing.offset_u64, source);
+            if existing.lod != lod {
+                self.adjust_lod_count(existing.lod, -1);
+                self.adjust_lod_count(lod, 1);
+            }
+            self.slots.insert(
+                coord,
+                ArenaSlot {
+                    offset_u64: existing.offset_u64,
+                    class_index: new_class,
+                    used_u64,
+                    lod,
+                },
+            );
+            return Ok(());
+        }
+
+        // Ensure hash table stays <= 50% load factor for new insertions.
+        let is_new = !self.slots.contains_key(&coord);
+        if is_new && (self.slots.len() + 1) * 2 > self.hash_capacity {
+            self.grow_hash_table()?;
+        }
+
+        // Allocate new block before mutating the old slot so budget errors leave
+        // the arena consistent.
+        let new_offset = self.alloc_block(new_class)?;
+        self.write_payload_words(new_offset, source);
+
+        if let Some(old) = self.slots.insert(
+            coord,
+            ArenaSlot {
+                offset_u64: new_offset,
+                class_index: new_class,
+                used_u64,
+                lod,
+            },
+        ) {
+            self.free_lists[old.class_index].push(old.offset_u64);
+            if old.lod != lod {
+                self.adjust_lod_count(old.lod, -1);
+                self.adjust_lod_count(lod, 1);
+            }
+            self.update_hash_slot(coord, new_offset);
+        } else {
+            self.adjust_lod_count(lod, 1);
+            self.insert_hash_slot(coord, new_offset);
+            self.words[0] = u32::try_from(self.slots.len()).expect("chunk count overflowed u32");
+            self.record_dirty(0, 1);
+        }
+
+        Ok(())
+    }
+
+    /// Remove `coord` from the arena, returning its payload block to the
+    /// free-list and backward-shifting its hash chain cleanly.
+    ///
+    /// # Panics
+    ///
+    /// Panics if resident chunk counts overflow `u32`.
+    pub fn remove_chunk(&mut self, coord: ChunkCoord) -> bool {
+        let Some(old) = self.slots.remove(&coord) else {
+            return false;
+        };
+        self.free_lists[old.class_index].push(old.offset_u64);
+        self.adjust_lod_count(old.lod, -1);
+        self.delete_hash_slot(coord);
+        self.words[0] = u32::try_from(self.slots.len()).expect("chunk count overflowed u32");
+        self.record_dirty(0, 1);
+        true
+    }
+
+    /// Remove all resident chunks, resetting hash slots, free lists, and bump cursor
+    /// while retaining the allocated backing buffer capacity.
+    pub fn clear(&mut self) {
+        if self.slots.is_empty() && self.payload_bump_u64 == 0 {
+            return;
+        }
+        self.slots.clear();
+        for list in &mut self.free_lists {
+            list.clear();
+        }
+        self.payload_bump_u64 = 0;
+        self.lod_counts = LodCounts::default();
+        self.words[0] = 0;
+        let hash_end = self.payload_base();
+        self.words[SCENE_HEADER_WORDS..hash_end].fill(0);
+        self.dirty_ranges.clear();
+        self.full_sync_needed = true;
+    }
+
+    /// Evict chunks outside the spherical L0 horizon around `camera_m`, keeping
+    /// all chunks inside the sphere (including off-frustum shadow/GI/reflection
+    /// neighbours) resident.
+    pub fn evict_outside_sphere(
+        &mut self,
+        camera_m: [f64; 3],
+        config: &LodBandConfig,
+    ) -> Vec<ChunkCoord> {
+        let to_evict: Vec<ChunkCoord> = self
+            .slots
+            .keys()
+            .copied()
+            .filter(|&coord| config.lod_for_chunk(camera_m, coord).is_none())
+            .collect();
+        for &coord in &to_evict {
+            self.remove_chunk(coord);
+        }
+        to_evict
+    }
+
+    /// Return whether a full buffer resync is required and clear the flag.
+    pub fn take_full_sync_needed(&mut self) -> bool {
+        let needed = self.full_sync_needed;
+        self.full_sync_needed = false;
+        if needed {
+            self.dirty_ranges.clear();
+        }
+        needed
+    }
+
+    /// Drain and coalesce pending dirty `u32` word ranges.
+    pub fn take_dirty_ranges(&mut self) -> Vec<DirtyWordRange> {
+        if self.dirty_ranges.is_empty() {
+            return Vec::new();
+        }
+        let mut ranges = std::mem::take(&mut self.dirty_ranges);
+        ranges.sort_unstable_by_key(|r| (r.start_u32, r.end_u32));
+        let mut merged: Vec<DirtyWordRange> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            if let Some(last) = merged.last_mut()
+                && range.start_u32 <= last.end_u32
+            {
+                last.end_u32 = last.end_u32.max(range.end_u32);
+                continue;
+            }
+            merged.push(range);
+        }
+        merged
+    }
+
+    fn alloc_block(&mut self, class_index: usize) -> Result<u32, ArenaError> {
+        if let Some(offset) = self.free_lists[class_index].pop() {
+            return Ok(offset);
+        }
+        let block_u64 = SIZE_CLASSES_U64[class_index] as usize;
+        let offset = self.payload_bump_u64;
+        let new_bump = offset + block_u64;
+        let required_u32 = self.payload_base() + new_bump * 2;
+        if required_u32 > self.words.len() {
+            let grown_u32 = required_u32.next_power_of_two().max(self.words.len() * 2);
+            let max_u32 = self.budget_bytes / std::mem::size_of::<u32>();
+            let target_u32 = if required_u32 > max_u32 {
+                return Err(ArenaError::BudgetExceeded {
+                    requested_bytes: required_u32 * std::mem::size_of::<u32>(),
+                    budget_bytes: self.budget_bytes,
+                });
+            } else {
+                grown_u32.min(max_u32)
+            };
+            self.words.resize(target_u32, 0);
+            self.full_sync_needed = true;
+            self.dirty_ranges.clear();
+        }
+        self.payload_bump_u64 = new_bump;
+        Ok(u32::try_from(offset).expect("arena payload offset overflowed u32"))
+    }
+
+    fn write_payload_words(&mut self, offset_u64: u32, source: &[u64]) {
+        let start_u32 = self.payload_base() + offset_u64 as usize * 2;
+        for (i, &word) in source.iter().enumerate() {
+            let dst = start_u32 + i * 2;
+            #[expect(clippy::cast_possible_truncation, reason = "explicit low-32 split")]
+            let lo = word as u32;
+            self.words[dst] = lo;
+            self.words[dst + 1] = (word >> 32) as u32;
+        }
+        let end_u32 = start_u32 + source.len() * 2;
+        self.record_dirty(start_u32, end_u32);
+    }
+
+    fn grow_hash_table(&mut self) -> Result<(), ArenaError> {
+        let new_capacity = self.hash_capacity * 2;
+        let old_payload_base = self.payload_base();
+        let new_payload_base = SCENE_HEADER_WORDS + new_capacity * SCENE_HASH_SLOT_WORDS;
+        let payload_u32_len = self.payload_bump_u64 * 2;
+        let required_u32 = new_payload_base + payload_u32_len;
+        let max_u32 = self.budget_bytes / std::mem::size_of::<u32>();
+        if required_u32 > max_u32 {
+            return Err(ArenaError::BudgetExceeded {
+                requested_bytes: required_u32 * std::mem::size_of::<u32>(),
+                budget_bytes: self.budget_bytes,
+            });
+        }
+        let target_u32 = self
+            .words
+            .len()
+            .max(required_u32.next_power_of_two())
+            .min(max_u32);
+
+        let mut next_words = vec![0u32; target_u32];
+        next_words[0] = u32::try_from(self.slots.len()).expect("chunk count overflowed u32");
+        next_words[1] = u32::try_from(new_capacity).expect("hash capacity overflowed u32");
+        next_words[2] = u32::try_from(SCENE_HEADER_WORDS).expect("header words fit in u32");
+        next_words[3] = u32::try_from(new_payload_base).expect("payload base overflowed u32");
+        next_words[new_payload_base..new_payload_base + payload_u32_len]
+            .copy_from_slice(&self.words[old_payload_base..old_payload_base + payload_u32_len]);
+
+        self.words = next_words;
+        self.hash_capacity = new_capacity;
+        self.full_sync_needed = true;
+        self.dirty_ranges.clear();
+
+        let entries: Vec<(ChunkCoord, u32)> = self
+            .slots
+            .iter()
+            .map(|(&coord, slot)| (coord, slot.offset_u64))
+            .collect();
+        for (coord, offset_u64) in entries {
+            self.insert_hash_slot(coord, offset_u64);
+        }
+        Ok(())
+    }
+
+    fn insert_hash_slot(&mut self, coord: ChunkCoord, offset_u64: u32) {
+        let mask = self.hash_capacity - 1;
+        let mut index = (chunk_hash(coord) as usize) & mask;
+        for _ in 0..self.hash_capacity {
+            let slot = SCENE_HEADER_WORDS + index * SCENE_HASH_SLOT_WORDS;
+            if self.words[slot + 3] == 0 {
+                self.words[slot] = coord.x.cast_unsigned();
+                self.words[slot + 1] = coord.y.cast_unsigned();
+                self.words[slot + 2] = coord.z.cast_unsigned();
+                self.words[slot + 3] = offset_u64 + 1;
+                self.record_dirty(slot, slot + SCENE_HASH_SLOT_WORDS);
+                return;
+            }
+            index = (index + 1) & mask;
+        }
+        unreachable!("hash table capacity is always at least 2x resident count");
+    }
+
+    fn update_hash_slot(&mut self, coord: ChunkCoord, new_offset_u64: u32) {
+        let mask = self.hash_capacity - 1;
+        let mut index = (chunk_hash(coord) as usize) & mask;
+        for _ in 0..self.hash_capacity {
+            let slot = SCENE_HEADER_WORDS + index * SCENE_HASH_SLOT_WORDS;
+            debug_assert_ne!(
+                self.words[slot + 3],
+                0,
+                "updated chunk missing from hash table"
+            );
+            if self.words[slot].cast_signed() == coord.x
+                && self.words[slot + 1].cast_signed() == coord.y
+                && self.words[slot + 2].cast_signed() == coord.z
+            {
+                self.words[slot + 3] = new_offset_u64 + 1;
+                self.record_dirty(slot + 3, slot + 4);
+                return;
+            }
+            index = (index + 1) & mask;
+        }
+        unreachable!("updated chunk not found in hash table");
+    }
+
+    fn delete_hash_slot(&mut self, coord: ChunkCoord) {
+        let mask = self.hash_capacity - 1;
+        let mut index = (chunk_hash(coord) as usize) & mask;
+        let mut found = None;
+        for _ in 0..self.hash_capacity {
+            let slot = SCENE_HEADER_WORDS + index * SCENE_HASH_SLOT_WORDS;
+            if self.words[slot + 3] == 0 {
+                break;
+            }
+            if self.words[slot].cast_signed() == coord.x
+                && self.words[slot + 1].cast_signed() == coord.y
+                && self.words[slot + 2].cast_signed() == coord.z
+            {
+                found = Some(index);
+                break;
+            }
+            index = (index + 1) & mask;
+        }
+        let Some(mut hole) = found else {
+            return;
+        };
+
+        // Backward-shift deletion preserves open-addressing probe chains with zero tombstones.
+        let mut curr = (hole + 1) & mask;
+        loop {
+            let curr_slot = SCENE_HEADER_WORDS + curr * SCENE_HASH_SLOT_WORDS;
+            if self.words[curr_slot + 3] == 0 {
+                let hole_slot = SCENE_HEADER_WORDS + hole * SCENE_HASH_SLOT_WORDS;
+                self.words[hole_slot..hole_slot + SCENE_HASH_SLOT_WORDS].fill(0);
+                self.record_dirty(hole_slot, hole_slot + SCENE_HASH_SLOT_WORDS);
+                break;
+            }
+            let curr_coord = ChunkCoord {
+                x: self.words[curr_slot].cast_signed(),
+                y: self.words[curr_slot + 1].cast_signed(),
+                z: self.words[curr_slot + 2].cast_signed(),
+            };
+            let bucket = (chunk_hash(curr_coord) as usize) & mask;
+            let dist_hole = hole.wrapping_sub(bucket) & mask;
+            let dist_curr = curr.wrapping_sub(bucket) & mask;
+            if dist_hole < dist_curr {
+                let hole_slot = SCENE_HEADER_WORDS + hole * SCENE_HASH_SLOT_WORDS;
+                let moved = [
+                    self.words[curr_slot],
+                    self.words[curr_slot + 1],
+                    self.words[curr_slot + 2],
+                    self.words[curr_slot + 3],
+                ];
+                self.words[hole_slot..hole_slot + SCENE_HASH_SLOT_WORDS].copy_from_slice(&moved);
+                self.record_dirty(hole_slot, hole_slot + SCENE_HASH_SLOT_WORDS);
+                hole = curr;
+            }
+            curr = (curr + 1) & mask;
+        }
+    }
+}
+
+/// GPU-backed persistent scene storage arena supporting both ring-buffer
+/// staging uploads and UMA zero-copy (`MAPPABLE_PRIMARY_BUFFERS`).
+#[derive(Debug)]
+pub struct GpuSceneArena {
+    arena: SceneArena,
+    upload_path: BufferUploadPath,
+    gpu_buffer: wgpu::Buffer,
+    ring_buffer: Option<wgpu::Buffer>,
+    ring_capacity: u64,
+    ring_head: u64,
+    last_flush: ArenaFlushStats,
+}
+
+impl GpuSceneArena {
+    /// Create a GPU scene arena selecting UMA zero-copy automatically when
+    /// `device` has `MAPPABLE_PRIMARY_BUFFERS` enabled.
+    #[must_use]
+    pub fn new(device: &wgpu::Device) -> Self {
+        let upload_path = if device
+            .features()
+            .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+        {
+            BufferUploadPath::SharedMappablePrimary
+        } else {
+            BufferUploadPath::StagingWriteBuffer
+        };
+        Self::with_config(
+            device,
+            SceneArena::default(),
+            upload_path,
+            DEFAULT_RING_BUFFER_BYTES,
+        )
+    }
+
+    /// Create a GPU scene arena with an explicit [`SceneArena`], upload path,
+    /// and ring buffer size (for tuning or testing both upload paths).
+    #[must_use]
+    pub fn with_config(
+        device: &wgpu::Device,
+        arena: SceneArena,
+        upload_path: BufferUploadPath,
+        ring_bytes: usize,
+    ) -> Self {
+        let actual_path = match upload_path {
+            BufferUploadPath::SharedMappablePrimary
+                if device
+                    .features()
+                    .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) =>
+            {
+                BufferUploadPath::SharedMappablePrimary
+            }
+            _ => BufferUploadPath::StagingWriteBuffer,
+        };
+
+        let initial_bytes = arena.buffer_bytes().max(64) as u64;
+        let gpu_buffer =
+            Self::create_arena_buffer(device, initial_bytes, actual_path, arena.words());
+
+        let (ring_buffer, ring_capacity) = match actual_path {
+            BufferUploadPath::SharedMappablePrimary => (None, 0),
+            BufferUploadPath::StagingWriteBuffer => {
+                let cap = (ring_bytes.max(4096) as u64).next_multiple_of(4);
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("scene arena staging ring"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                (Some(buf), cap)
+            }
+        };
+
+        let last_flush = ArenaFlushStats {
+            dirty_bytes_uploaded: 0,
+            dirty_ranges_uploaded: 0,
+            full_resync: false,
+            arena_bytes: arena.buffer_bytes(),
+            resident_chunks: arena.len(),
+            lod_counts: arena.lod_counts(),
+            upload_path: actual_path,
+        };
+
+        Self {
+            arena,
+            upload_path: actual_path,
+            gpu_buffer,
+            ring_buffer,
+            ring_capacity,
+            ring_head: 0,
+            last_flush,
+        }
+    }
+
+    fn create_arena_buffer(
+        device: &wgpu::Device,
+        size: u64,
+        upload_path: BufferUploadPath,
+        initial_words: &[u32],
+    ) -> wgpu::Buffer {
+        let usage = match upload_path {
+            BufferUploadPath::SharedMappablePrimary => {
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_WRITE
+            }
+            BufferUploadPath::StagingWriteBuffer => {
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+            }
+        };
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("persistent scene arena"),
+            size,
+            usage,
+            mapped_at_creation: true,
+        });
+        {
+            let mut mapped = buffer.slice(..).get_mapped_range_mut();
+            let src = cast_slice(initial_words);
+            mapped[..src.len()].copy_from_slice(src);
+        }
+        buffer.unmap();
+        buffer
+    }
+
+    /// Borrow the underlying persistent GPU storage buffer.
+    #[must_use]
+    pub const fn buffer(&self) -> &wgpu::Buffer {
+        &self.gpu_buffer
+    }
+
+    /// Active buffer upload path selected for this GPU arena.
+    #[must_use]
+    pub const fn upload_path(&self) -> BufferUploadPath {
+        self.upload_path
+    }
+
+    /// Borrow the CPU-mirrored [`SceneArena`].
+    #[must_use]
+    pub const fn arena(&self) -> &SceneArena {
+        &self.arena
+    }
+
+    /// Mutably borrow the CPU-mirrored [`SceneArena`].
+    pub const fn arena_mut(&mut self) -> &mut SceneArena {
+        &mut self.arena
+    }
+
+    /// Telemetry recorded by the most recent [`Self::flush`] call.
+    #[must_use]
+    pub const fn last_flush_stats(&self) -> ArenaFlushStats {
+        self.last_flush
+    }
+
+    /// Insert or update a single chunk in the arena without flushing yet.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`ArenaError`] from [`SceneArena::upsert_chunk`].
+    pub fn upsert_chunk(&mut self, coord: ChunkCoord, s64: &S64) -> Result<(), ArenaError> {
+        self.arena.upsert_chunk(coord, s64)
+    }
+
+    /// Remove a chunk from the arena without flushing yet.
+    pub fn remove_chunk(&mut self, coord: ChunkCoord) -> bool {
+        self.arena.remove_chunk(coord)
+    }
+
+    /// Remove all resident chunks from the arena without flushing yet.
+    pub fn clear(&mut self) {
+        self.arena.clear();
+    }
+
+    /// Evict chunks outside the spherical L0 horizon around `camera_m`.
+    pub fn evict_outside_sphere(
+        &mut self,
+        camera_m: [f64; 3],
+        config: &LodBandConfig,
+    ) -> Vec<ChunkCoord> {
+        self.arena.evict_outside_sphere(camera_m, config)
+    }
+
+    /// Flush pending dirty byte ranges into the persistent GPU storage buffer
+    /// via the staging ring buffer or UMA zero-copy mapping.
+    pub fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> ArenaFlushStats {
+        let required_bytes = self.arena.buffer_bytes() as u64;
+        let need_realloc = required_bytes > self.gpu_buffer.size();
+        let full_resync = self.arena.take_full_sync_needed() || need_realloc;
+
+        if need_realloc {
+            self.gpu_buffer = Self::create_arena_buffer(
+                device,
+                required_bytes,
+                self.upload_path,
+                self.arena.words(),
+            );
+            let stats = ArenaFlushStats {
+                dirty_bytes_uploaded: self.arena.buffer_bytes(),
+                dirty_ranges_uploaded: 1,
+                full_resync: true,
+                arena_bytes: self.arena.buffer_bytes(),
+                resident_chunks: self.arena.len(),
+                lod_counts: self.arena.lod_counts(),
+                upload_path: self.upload_path,
+            };
+            self.last_flush = stats;
+            return stats;
+        }
+
+        let ranges = if full_resync {
+            vec![DirtyWordRange {
+                start_u32: 0,
+                end_u32: self.arena.words().len(),
+            }]
+        } else {
+            self.arena.take_dirty_ranges()
+        };
+
+        if ranges.is_empty() {
+            let stats = ArenaFlushStats {
+                dirty_bytes_uploaded: 0,
+                dirty_ranges_uploaded: 0,
+                full_resync: false,
+                arena_bytes: self.arena.buffer_bytes(),
+                resident_chunks: self.arena.len(),
+                lod_counts: self.arena.lod_counts(),
+                upload_path: self.upload_path,
+            };
+            self.last_flush = stats;
+            return stats;
+        }
+
+        let total_dirty_bytes: usize = ranges.iter().map(|r| r.byte_len()).sum();
+        let range_count = ranges.len();
+
+        match self.upload_path {
+            BufferUploadPath::SharedMappablePrimary => {
+                self.flush_uma_zero_copy(device, &ranges);
+            }
+            BufferUploadPath::StagingWriteBuffer => {
+                self.flush_via_ring_buffer(device, queue, &ranges);
+            }
+        }
+
+        let stats = ArenaFlushStats {
+            dirty_bytes_uploaded: total_dirty_bytes,
+            dirty_ranges_uploaded: range_count,
+            full_resync,
+            arena_bytes: self.arena.buffer_bytes(),
+            resident_chunks: self.arena.len(),
+            lod_counts: self.arena.lod_counts(),
+            upload_path: self.upload_path,
+        };
+        self.last_flush = stats;
+        stats
+    }
+
+    fn flush_uma_zero_copy(&self, device: &wgpu::Device, ranges: &[DirtyWordRange]) {
+        let slice = self.gpu_buffer.slice(..);
+        let mapped = Arc::new(Mutex::new(None));
+        let mapped_clone = mapped.clone();
+        slice.map_async(wgpu::MapMode::Write, move |result| {
+            *mapped_clone.lock().expect("uma map lock poisoned") = Some(result);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        mapped
+            .lock()
+            .expect("uma map result lock poisoned")
+            .take()
+            .expect("uma map callback did not fire")
+            .expect("uma map_async failed");
+
+        {
+            let mut dst = slice.get_mapped_range_mut();
+            let words = self.arena.words();
+            for range in ranges {
+                let src = cast_slice(&words[range.start_u32..range.end_u32]);
+                let dst_start =
+                    usize::try_from(range.byte_offset()).expect("dirty range offset fits in usize");
+                dst[dst_start..dst_start + src.len()].copy_from_slice(src);
+            }
+        }
+        self.gpu_buffer.unmap();
+    }
+
+    fn flush_via_ring_buffer(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ranges: &[DirtyWordRange],
+    ) {
+        let ring = self
+            .ring_buffer
+            .as_ref()
+            .expect("staging upload path requires a ring buffer");
+        let words = self.arena.words();
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("scene arena ring upload"),
+        });
+        let mut pending_copies = false;
+
+        for range in ranges {
+            let full_bytes: &[u8] = cast_slice(&words[range.start_u32..range.end_u32]);
+            let mut dst_offset = range.byte_offset();
+            let mut src_pos = 0usize;
+
+            while src_pos < full_bytes.len() {
+                let remaining = (full_bytes.len() - src_pos) as u64;
+                if self.ring_head + remaining > self.ring_capacity {
+                    if pending_copies {
+                        queue.submit(Some(encoder.finish()));
+                        encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("scene arena ring upload wrap"),
+                        });
+                    }
+                    self.ring_head = 0;
+                }
+                let chunk_len = remaining.min(self.ring_capacity - self.ring_head);
+                let chunk_usize = usize::try_from(chunk_len).expect("chunk len fits in usize");
+                queue.write_buffer(
+                    ring,
+                    self.ring_head,
+                    &full_bytes[src_pos..src_pos + chunk_usize],
+                );
+                encoder.copy_buffer_to_buffer(
+                    ring,
+                    self.ring_head,
+                    &self.gpu_buffer,
+                    dst_offset,
+                    chunk_len,
+                );
+                self.ring_head += chunk_len;
+                dst_offset += chunk_len;
+                src_pos += chunk_usize;
+                pending_copies = true;
+            }
+        }
+
+        if pending_copies {
+            queue.submit(Some(encoder.finish()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
+
+    use super::{GPU_VOXEL_BUDGET_BYTES, LodBandConfig, SceneArena};
+    use crate::s64::{L1_DIRTY_EMPTY, S64Builder, S64Lod, l1_mark_dirty};
+
+    fn boxed_chunk(fill: u16) -> Box<[u16; CHUNK_VOLUME]> {
+        vec![fill; CHUNK_VOLUME]
+            .into_boxed_slice()
+            .try_into()
+            .expect("chunk volume matches")
+    }
+
+    #[test]
+    fn single_voxel_edit_updates_in_place_with_minimal_dirty_bytes() {
+        let mut builder = S64Builder::new();
+        let mut arena = SceneArena::new(64, 4096, GPU_VOXEL_BUDGET_BYTES);
+
+        let mut chunks = Vec::new();
+        for x in 0..8i32 {
+            let mut mats = boxed_chunk(3);
+            mats[LocalPos::new(1, 1, 1).to_index()] = 7; // make leaf 0 mixed
+            let s64 = builder.build_for_chunk_material(&mats);
+            let coord = ChunkCoord { x, y: 0, z: 0 };
+            arena.upsert_chunk(coord, &s64).expect("insert chunk");
+            chunks.push((coord, mats, s64));
+        }
+        // Drain initial full sync.
+        assert!(arena.take_full_sync_needed());
+        assert_eq!(arena.take_dirty_ranges(), Vec::new());
+
+        let (coord0, ref mut mats0, ref s64_0) = chunks[0];
+        let old_offset = arena.chunk_offset_u64(coord0).expect("offset");
+
+        // Edit one voxel inside already-mixed leaf 0 -> same S64 size -> in-place write!
+        let pos = LocalPos::new(2, 2, 2);
+        mats0[pos.to_index()] = 12;
+        let mut dirty = L1_DIRTY_EMPTY;
+        l1_mark_dirty(&mut dirty, pos);
+        let updated = builder.rebuild_partial(Some(s64_0), mats0, &dirty);
+        arena.upsert_chunk(coord0, &updated).expect("update chunk");
+
+        assert!(
+            !arena.take_full_sync_needed(),
+            "in-place edit must not trigger full resync"
+        );
+        assert_eq!(arena.chunk_offset_u64(coord0), Some(old_offset));
+        let ranges = arena.take_dirty_ranges();
+        assert_eq!(
+            ranges.len(),
+            1,
+            "only one contiguous payload range should be dirty"
+        );
+        assert_eq!(ranges[0].byte_len(), updated.byte_len());
+        assert!(
+            ranges[0].byte_len() < arena.live_payload_bytes() / 4,
+            "dirty upload ({}) must be a small fraction of resident arena ({})",
+            ranges[0].byte_len(),
+            arena.live_payload_bytes()
+        );
+        assert_eq!(arena.view().sample([2, 2, 2]).material, 12);
+    }
+
+    #[test]
+    fn repeated_insert_remove_recycles_free_list_without_arena_growth() {
+        let mut builder = S64Builder::new();
+        let mut arena = SceneArena::new(64, 2048, GPU_VOXEL_BUDGET_BYTES);
+        let solid = boxed_chunk(5);
+        let s64 = builder.build_for_chunk_material(&solid);
+
+        let c0 = ChunkCoord { x: 0, y: 0, z: 0 };
+        arena.upsert_chunk(c0, &s64).expect("insert");
+        let baseline_bytes = arena.buffer_bytes();
+
+        for i in 1..200i32 {
+            let prev = ChunkCoord {
+                x: i - 1,
+                y: 0,
+                z: 0,
+            };
+            let next = ChunkCoord { x: i, y: 0, z: 0 };
+            assert!(arena.remove_chunk(prev));
+            arena.upsert_chunk(next, &s64).expect("re-insert");
+            assert_eq!(arena.view().sample([i64::from(i) * 32, 0, 0]).material, 5);
+            assert!(
+                !arena
+                    .view()
+                    .sample([i64::from(i - 1) * 32, 0, 0])
+                    .is_solid()
+            );
+        }
+        assert_eq!(arena.len(), 1);
+        assert_eq!(arena.buffer_bytes(), baseline_bytes);
+    }
+
+    #[test]
+    fn spherical_lod_keeps_behind_camera_chunks_resident_and_evicts_beyond_4km() {
+        let config = LodBandConfig::default();
+        let camera = [0.0, 0.0, 0.0];
+
+        // Directly behind a -Z camera (+Z direction): still resident in L2/L1/L0!
+        assert_eq!(
+            config.lod_for_chunk(camera, ChunkCoord { x: 0, y: 0, z: 4 }),
+            Some(S64Lod::L2)
+        );
+        assert_eq!(
+            config.lod_for_chunk(camera, ChunkCoord { x: 0, y: 0, z: 20 }),
+            Some(S64Lod::L1)
+        );
+        assert_eq!(
+            config.lod_for_chunk(camera, ChunkCoord { x: 0, y: 0, z: 100 }),
+            Some(S64Lod::L0)
+        );
+        // Beyond 4096 m (> 128 chunks): evicted for sphere impostors.
+        assert_eq!(
+            config.lod_for_chunk(camera, ChunkCoord { x: 0, y: 0, z: 140 }),
+            None
+        );
+
+        let mut builder = S64Builder::new();
+        let solid = boxed_chunk(2);
+        let l0 = builder.build_for_chunk_lod(&solid, S64Lod::L0);
+        let mut arena = SceneArena::new(32, 512, GPU_VOXEL_BUDGET_BYTES);
+        let behind_near = ChunkCoord { x: 0, y: 0, z: 5 };
+        let behind_far = ChunkCoord { x: 0, y: 0, z: 100 };
+        let outside = ChunkCoord { x: 0, y: 0, z: 140 };
+        arena.upsert_chunk(behind_near, &l0).expect("near");
+        arena.upsert_chunk(behind_far, &l0).expect("far");
+        arena.upsert_chunk(outside, &l0).expect("outside");
+
+        let evicted = arena.evict_outside_sphere(camera, &config);
+        assert_eq!(evicted, vec![outside]);
+        assert_eq!(arena.len(), 2);
+        assert_eq!(arena.chunk_lod(behind_near), Some(S64Lod::L0));
+        assert_eq!(arena.chunk_lod(behind_far), Some(S64Lod::L0));
+    }
+
+    #[test]
+    fn lod_bands_fit_within_220_mb_budget_at_4km_scale() {
+        let mut builder = S64Builder::new();
+        let mut surface_chunk = boxed_chunk(0);
+        for z in 0..32u8 {
+            for y in 0..16u8 {
+                for x in 0..32u8 {
+                    surface_chunk[LocalPos::new(x, y, z).to_index()] = if y == 15 { 2 } else { 1 };
+                }
+            }
+        }
+        let l2 = builder.build_for_chunk_material(&surface_chunk);
+        let l1 = l2.to_l1();
+        let l0 = l2.to_l0();
+
+        // Spec 05 target scale: ~2 200 L2 + ~30 000 L1 + ~200 000 L0 chunks.
+        let estimated_payload_bytes =
+            2_200 * l2.byte_len() + 30_000 * l1.byte_len() + 200_000 * l0.byte_len();
+        let hash_table_bytes = (232_200usize * 2).next_power_of_two() * 16;
+        let total_bytes = estimated_payload_bytes + hash_table_bytes;
+        assert!(
+            total_bytes < GPU_VOXEL_BUDGET_BYTES,
+            "4 km LOD total ({total_bytes} B) exceeded 220 MiB budget ({GPU_VOXEL_BUDGET_BYTES} B)"
+        );
+    }
+}

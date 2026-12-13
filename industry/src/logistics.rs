@@ -671,7 +671,7 @@ fn move_fluid(
     if src.fluid_level == 0 || max_units == 0 {
         return false;
     }
-    let src_fluid = voxel_fluid_type(src);
+    let src_fluid = src.fluid_type;
     let mut dst = world.get_voxel(to);
     let dst_is_pipe = nodes.get(&to).is_some_and(|n| {
         matches!(
@@ -682,7 +682,7 @@ fn move_fluid(
     if !dst_is_pipe && !can_accept_fluid(dst, src_fluid, materials) {
         return false;
     }
-    if dst.fluid_level > 0 && voxel_fluid_type(dst) != src_fluid {
+    if dst.fluid_level > 0 && dst.fluid_type != src_fluid {
         return false;
     }
     let free = u8::MAX.saturating_sub(dst.fluid_level);
@@ -692,13 +692,14 @@ fn move_fluid(
     }
     src.fluid_level -= amount;
     if src.fluid_level == 0 {
-        if MaterialId::from(src.material) == src_fluid {
+        if src.material == src_fluid {
             src.material = 0;
         }
-        set_voxel_fluid(&mut src, 0, 0);
+        src.fluid_type = 0;
+        src.fluid_level = 0;
     }
-    let new_level = dst.fluid_level.saturating_add(amount);
-    set_voxel_fluid(&mut dst, src_fluid, new_level);
+    dst.fluid_type = src_fluid;
+    dst.fluid_level = dst.fluid_level.saturating_add(amount);
     let _ = world.set_voxel(from, src);
     let _ = world.set_voxel(to, dst);
     true
@@ -711,17 +712,6 @@ fn can_accept_fluid(voxel: Voxel, _fluid_type: MaterialId, materials: &MaterialR
     materials
         .get(voxel.material)
         .is_some_and(|def| def.phase_at_293k != Phase::Solid)
-}
-
-#[inline]
-const fn voxel_fluid_type(voxel: Voxel) -> MaterialId {
-    voxel.fluid_type as MaterialId
-}
-
-#[inline]
-fn set_voxel_fluid(voxel: &mut Voxel, fluid_type: MaterialId, fluid_level: u8) {
-    voxel.fluid_type = u8::try_from(fluid_type).unwrap_or(u8::MAX);
-    voxel.fluid_level = fluid_level;
 }
 
 fn push_stack_merging(buffer: &mut SmallVec<[ItemStack; 4]>, stack: ItemStack) {
@@ -845,7 +835,7 @@ mod tests {
         let mat_only = state
             .container_material_items(&items)
             .expect("material items");
-        assert_eq!(mat_only, vec![(8, 5)]);
+        assert_eq!(mat_only, vec![(9, 5)]);
     }
 
     #[test]
@@ -906,7 +896,7 @@ mod tests {
                 temperature: 293,
             },
         );
-        machine_materials.insert(machine_pos, 6);
+        machine_materials.insert(machine_pos, 7);
 
         net.nodes.insert(
             hopper_pos,
@@ -932,7 +922,7 @@ mod tests {
         net.nodes.insert(
             sorter_pos,
             LogisticsState {
-                kind: LogisticsKind::Sorter { filter: Some(8) },
+                kind: LogisticsKind::Sorter { filter: Some(9) },
                 items: smallvec![],
                 powered: true,
             },
@@ -1017,15 +1007,7 @@ mod tests {
         let pipe1 = WorldPos { x: 2, y: 1, z: 0 };
         let pipe2 = WorldPos { x: 3, y: 1, z: 0 };
 
-        let _ = world.set_voxel(
-            src,
-            Voxel {
-                material: 4,
-                fluid_type: 4,
-                fluid_level: 200,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(src, Voxel::solid(4).with_fluid(4, 200));
         net.nodes.insert(
             pump,
             LogisticsState {

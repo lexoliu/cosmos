@@ -9,9 +9,10 @@ use cosmos_core::coord::{ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::crop::CropRegistry;
 use cosmos_core::direction::Direction;
 use cosmos_core::item::{ItemId, ItemRegistry, ItemStack};
-use cosmos_core::material::{MaterialDef, MaterialRegistry, StaticMaterialEntry};
+use cosmos_core::material::{MaterialDef, MaterialRegistry, Phase, StaticMaterialEntry};
 use cosmos_core::recipe::{RecipeDef, RecipeRegistry, RecipeSlot};
 use cosmos_core::signal::{ActuatorKind, GateKind, SignalBehavior};
+use cosmos_core::text::GameStr;
 use cosmos_core::voxel::Voxel;
 use cosmos_industry::{
     AgriEnvSummary, AgricultureConfig, AgricultureContext, ChunkAgriData, CropState, GateConfig,
@@ -26,117 +27,166 @@ use cosmos_industry::{
 use cosmos_physics::{BodyRegistry, VoxelBody};
 use cosmos_voxel::VoxelWorld;
 
-const MAT_STONE: u16 = 1;
-const MAT_DIRT: u16 = 2;
-const MAT_IRON: u16 = 3;
-const MAT_WATER: u16 = 4;
-const MAT_GLASS: u16 = 5;
-const MAT_ORE: u16 = 6;
-const MAT_WIRE: u16 = 7;
-const MAT_SOURCE: u16 = 8;
-const MAT_AND: u16 = 9;
-const MAT_LAMP: u16 = 10;
-const MAT_VALVE: u16 = 11;
-const MAT_PISTON_ACT: u16 = 12;
+const MAT_AIR: u16 = 1;
+const MAT_STONE: u16 = 2;
+const MAT_DIRT: u16 = 3;
+const MAT_IRON: u16 = 4;
+const MAT_WATER: u16 = 5;
+const MAT_GLASS: u16 = 6;
+const MAT_ORE: u16 = 7;
+const MAT_WIRE: u16 = 8;
+const MAT_SOURCE: u16 = 9;
+const MAT_AND: u16 = 10;
+const MAT_LAMP: u16 = 11;
+const MAT_VALVE: u16 = 12;
+const MAT_PISTON_ACT: u16 = 13;
+
+fn si_air_def() -> MaterialDef {
+    let mut air = MaterialDef::vacuum();
+    air.display_name_key = GameStr::Borrowed("material.air");
+    air.phase_at_293k = Phase::Gas;
+    air.density = 1.225;
+    air.molar_mass = 0.029;
+    air.melting_point = 55.0;
+    air.boiling_point = 79.0;
+    air.specific_heat = 1005.0;
+    air.viscosity = 1.8e-5;
+    air.sound_speed = 343.0;
+    air
+}
+
+fn si_water_def() -> MaterialDef {
+    let mut water = MaterialDef::vacuum();
+    water.display_name_key = GameStr::Borrowed("material.water");
+    water.phase_at_293k = Phase::Liquid;
+    water.density = 1000.0;
+    water.molar_mass = 0.018;
+    water.melting_point = 273.15;
+    water.boiling_point = 373.15;
+    water.specific_heat = 4184.0;
+    water.viscosity = 0.001;
+    water.sound_speed = 1480.0;
+    water.optical.opacity = 0.4;
+    water
+}
+
+fn si_solid_def(
+    name_key: &'static str,
+    opacity: f32,
+    is_soil: bool,
+    signal: SignalBehavior,
+) -> MaterialDef {
+    let mut def = MaterialDef::vacuum();
+    def.display_name_key = GameStr::Borrowed(name_key);
+    def.phase_at_293k = Phase::Solid;
+    def.density = 2500.0;
+    def.molar_mass = 0.06;
+    def.melting_point = 1500.0;
+    def.boiling_point = 3000.0;
+    def.specific_heat = 800.0;
+    def.sound_speed = 4000.0;
+    def.optical.opacity = opacity;
+    def.is_soil = is_soil;
+    def.signal = signal;
+    def
+}
 
 fn test_materials() -> MaterialRegistry {
-    let mut stone = MaterialDef::vacuum();
-    stone.density = 2.5;
-    stone.optical.opacity = 1.0;
-
-    let mut dirt = stone.clone();
-    dirt.is_soil = true;
-
-    let iron = stone.clone();
-
-    let mut water = MaterialDef::vacuum();
-    water.density = 1.0;
-    water.optical.opacity = 0.4;
-
-    let mut glass = MaterialDef::vacuum();
-    glass.density = 2.5;
-    glass.optical.opacity = 0.1;
-
-    let ore = stone.clone();
-
-    let mut wire = stone.clone();
-    wire.signal = SignalBehavior::Wire { max_channels: 16 };
-
-    let mut source = stone.clone();
-    source.signal = SignalBehavior::Source { strength: 15 };
-
-    let mut and_gate = stone.clone();
-    and_gate.signal = SignalBehavior::Gate(GateKind::And);
-
-    let mut lamp = stone.clone();
-    lamp.signal = SignalBehavior::Actuator(ActuatorKind::Lamp);
-
-    let mut valve = stone.clone();
-    valve.signal = SignalBehavior::Actuator(ActuatorKind::Valve);
-
-    let mut piston_act = stone.clone();
-    piston_act.signal = SignalBehavior::Actuator(ActuatorKind::Piston);
-
     MaterialRegistry::from_static_entries(Box::leak(Box::new([
+        StaticMaterialEntry {
+            name: "air",
+            id: MAT_AIR,
+            def: si_air_def(),
+        },
         StaticMaterialEntry {
             name: "stone",
             id: MAT_STONE,
-            def: stone,
+            def: si_solid_def("material.stone", 1.0, false, SignalBehavior::None),
         },
         StaticMaterialEntry {
             name: "dirt",
             id: MAT_DIRT,
-            def: dirt,
+            def: si_solid_def("material.dirt", 1.0, true, SignalBehavior::None),
         },
         StaticMaterialEntry {
             name: "iron",
             id: MAT_IRON,
-            def: iron,
+            def: si_solid_def("material.iron", 1.0, false, SignalBehavior::None),
         },
         StaticMaterialEntry {
             name: "water",
             id: MAT_WATER,
-            def: water,
+            def: si_water_def(),
         },
         StaticMaterialEntry {
             name: "glass",
             id: MAT_GLASS,
-            def: glass,
+            def: si_solid_def("material.glass", 0.1, false, SignalBehavior::None),
         },
         StaticMaterialEntry {
             name: "iron_ore",
             id: MAT_ORE,
-            def: ore,
+            def: si_solid_def("material.iron_ore", 1.0, false, SignalBehavior::None),
         },
         StaticMaterialEntry {
             name: "wire",
             id: MAT_WIRE,
-            def: wire,
+            def: si_solid_def(
+                "material.wire",
+                1.0,
+                false,
+                SignalBehavior::Wire { max_channels: 16 },
+            ),
         },
         StaticMaterialEntry {
             name: "source",
             id: MAT_SOURCE,
-            def: source,
+            def: si_solid_def(
+                "material.source",
+                1.0,
+                false,
+                SignalBehavior::Source { strength: 15 },
+            ),
         },
         StaticMaterialEntry {
             name: "and_gate",
             id: MAT_AND,
-            def: and_gate,
+            def: si_solid_def(
+                "material.and_gate",
+                1.0,
+                false,
+                SignalBehavior::Gate(GateKind::And),
+            ),
         },
         StaticMaterialEntry {
             name: "lamp",
             id: MAT_LAMP,
-            def: lamp,
+            def: si_solid_def(
+                "material.lamp",
+                1.0,
+                false,
+                SignalBehavior::Actuator(ActuatorKind::Lamp),
+            ),
         },
         StaticMaterialEntry {
             name: "valve",
             id: MAT_VALVE,
-            def: valve,
+            def: si_solid_def(
+                "material.valve",
+                1.0,
+                false,
+                SignalBehavior::Actuator(ActuatorKind::Valve),
+            ),
         },
         StaticMaterialEntry {
             name: "piston_act",
             id: MAT_PISTON_ACT,
-            def: piston_act,
+            def: si_solid_def(
+                "material.piston_act",
+                1.0,
+                false,
+                SignalBehavior::Actuator(ActuatorKind::Piston),
+            ),
         },
     ])))
 }
@@ -188,13 +238,7 @@ fn setup_signal_and_mechanical(
         (lamp_pos, MAT_LAMP),
         (piston_pos, MAT_PISTON_ACT),
     ] {
-        let _ = world.set_voxel(
-            pos,
-            Voxel {
-                material: mat,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(pos, Voxel::solid(mat));
     }
     signals.configure_source(s1, 0, 15);
     signals.configure_source(s2, 0, 15);
@@ -239,13 +283,7 @@ fn setup_power_and_machines(
 ) {
     let gen_pos = WorldPos { x: 29, y: 1, z: 10 };
     for x in 30..=33 {
-        let _ = world.set_voxel(
-            WorldPos { x, y: 1, z: 10 },
-            Voxel {
-                material: MAT_WIRE,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(WorldPos { x, y: 1, z: 10 }, Voxel::solid(MAT_WIRE));
     }
     let crusher_pos = WorldPos { x: 34, y: 1, z: 10 };
     power.generators.insert(
@@ -275,7 +313,7 @@ fn setup_power_and_machines(
             temperature: 293,
         },
     )]);
-    let machine_mats = FxHashMap::from_iter([(crusher_pos, 3)]);
+    let machine_mats = FxHashMap::from_iter([(crusher_pos, 4)]);
     (machine_states, machine_mats, crusher_pos)
 }
 
@@ -331,12 +369,7 @@ fn setup_logistics_lines(
     let pipe_pos = WorldPos { x: 5, y: 1, z: 5 };
     let _ = world.set_voxel(
         fluid_src,
-        Voxel {
-            material: MAT_WATER,
-            fluid_type: u8::try_from(MAT_WATER).expect("water material id fits u8"),
-            fluid_level: 200,
-            ..Voxel::VACUUM
-        },
+        Voxel::solid(MAT_WATER).with_fluid(MAT_WATER, 200),
     );
     logistics.nodes.insert(
         pump_pos,
@@ -381,19 +414,9 @@ fn setup_e2e_fixture(ore_item: u16) -> E2eFixture {
     let crop_local = LocalPos::new(4, 2, 0);
     let _ = world.set_voxel(
         chunk0.to_world_pos(crop_local),
-        Voxel {
-            material: 2,
-            temperature: 293,
-            ..Voxel::VACUUM
-        },
+        Voxel::solid(3).with_temperature_kelvin(293.0),
     );
-    let _ = world.set_voxel(
-        WorldPos { x: 4, y: 4, z: 0 },
-        Voxel {
-            material: MAT_STONE,
-            ..Voxel::VACUUM
-        },
-    );
+    let _ = world.set_voxel(WorldPos { x: 4, y: 4, z: 0 }, Voxel::solid(MAT_STONE));
     let agriculture = FxHashMap::from_iter([(
         chunk0,
         ChunkAgriData {
@@ -596,17 +619,17 @@ fn end_to_end_signal_gate_power_logistics_machine_and_greenhouse() {
     )))
     .expect("parse crops.toml");
 
-    let ore_item = items.item_for_material(8).expect("iron_ore_block");
-    let iron_item = items.item_for_material(3).expect("iron_block");
+    let ore_item = items.item_for_material(9).expect("iron_ore_block");
+    let iron_item = items.item_for_material(4).expect("iron_block");
     let recipes = RecipeRegistry::new(vec![RecipeDef {
         name: "electric_smelt".into(),
-        machine_material: 3,
+        machine_material: 4,
         inputs: vec![RecipeSlot {
-            material: 8,
+            material: 9,
             count: 1,
         }],
         outputs: vec![RecipeSlot {
-            material: 3,
+            material: 4,
             count: 1,
         }],
         duration_ticks: 4,

@@ -972,7 +972,7 @@ fn evaluate_sensor(
 ) -> SignalStrength {
     match kind {
         SensorKind::Temperature => {
-            let temp = f32::from(world.get_voxel(pos).temperature);
+            let temp = world.get_voxel(pos).temperature_kelvin();
             map_range_to_signal(temp, config.min_threshold, config.max_threshold)
         }
         SensorKind::Light => {
@@ -986,7 +986,7 @@ fn evaluate_sensor(
             float_to_signal_strength(light * f32::from(MAX_SIGNAL_STRENGTH))
         }
         SensorKind::Pressure => {
-            let pressure = f32::from(world.get_voxel(pos).pressure);
+            let pressure = world.get_voxel(pos).pressure_pascal();
             let max_p = if config.max_threshold > 1000.0 {
                 config.max_threshold
             } else {
@@ -1165,8 +1165,9 @@ mod tests {
 
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::direction::Direction;
-    use cosmos_core::material::{MaterialDef, MaterialRegistry, StaticMaterialEntry};
+    use cosmos_core::material::{MaterialDef, MaterialRegistry, Phase, StaticMaterialEntry};
     use cosmos_core::signal::{ActuatorKind, GateKind, SensorKind, SignalBehavior};
+    use cosmos_core::text::GameStr;
     use cosmos_core::voxel::Voxel;
     use cosmos_voxel::VoxelWorld;
 
@@ -1175,114 +1176,116 @@ mod tests {
         SignalWorldInputs, step_signals,
     };
 
-    const MAT_WIRE: u16 = 1;
-    const MAT_SOURCE: u16 = 2;
-    const MAT_AND: u16 = 3;
-    const MAT_OR: u16 = 4;
-    const MAT_NOT: u16 = 5;
-    const MAT_XOR: u16 = 6;
-    const MAT_LATCH: u16 = 7;
-    const MAT_COMPARATOR: u16 = 8;
-    const MAT_LAMP: u16 = 9;
-    const MAT_TEMP_SENSOR: u16 = 10;
-    const MAT_TIMER: u16 = 11;
+    const MAT_AIR: u16 = 1;
+    const MAT_WIRE: u16 = 2;
+    const MAT_SOURCE: u16 = 3;
+    const MAT_AND: u16 = 4;
+    const MAT_OR: u16 = 5;
+    const MAT_NOT: u16 = 6;
+    const MAT_XOR: u16 = 7;
+    const MAT_LATCH: u16 = 8;
+    const MAT_COMPARATOR: u16 = 9;
+    const MAT_LAMP: u16 = 10;
+    const MAT_TEMP_SENSOR: u16 = 11;
+    const MAT_TIMER: u16 = 12;
+
+    fn si_air() -> MaterialDef {
+        let mut air = MaterialDef::vacuum();
+        air.display_name_key = GameStr::Borrowed("material.air");
+        air.phase_at_293k = Phase::Gas;
+        air.density = 1.225;
+        air.molar_mass = 0.029;
+        air.melting_point = 55.0;
+        air.boiling_point = 79.0;
+        air.specific_heat = 1005.0;
+        air.viscosity = 1.8e-5;
+        air.sound_speed = 343.0;
+        air
+    }
+
+    fn si_signal_block(signal: SignalBehavior) -> MaterialDef {
+        let mut def = MaterialDef::vacuum();
+        def.display_name_key = GameStr::Borrowed("material.signal_block");
+        def.phase_at_293k = Phase::Solid;
+        def.density = 2500.0;
+        def.molar_mass = 0.06;
+        def.melting_point = 1500.0;
+        def.boiling_point = 3000.0;
+        def.specific_heat = 800.0;
+        def.sound_speed = 4000.0;
+        def.optical.opacity = 1.0;
+        def.signal = signal;
+        def
+    }
 
     fn signal_materials() -> MaterialRegistry {
-        let mut base = MaterialDef::vacuum();
-        base.density = 2.0;
-        base.optical.opacity = 1.0;
-
-        let mut wire = base.clone();
-        wire.signal = SignalBehavior::Wire { max_channels: 16 };
-        let mut source = base.clone();
-        source.signal = SignalBehavior::Source { strength: 15 };
-        let mut and_gate = base.clone();
-        and_gate.signal = SignalBehavior::Gate(GateKind::And);
-        let mut or_gate = base.clone();
-        or_gate.signal = SignalBehavior::Gate(GateKind::Or);
-        let mut not_gate = base.clone();
-        not_gate.signal = SignalBehavior::Gate(GateKind::Not);
-        let mut xor_gate = base.clone();
-        xor_gate.signal = SignalBehavior::Gate(GateKind::Xor);
-        let mut latch_gate = base.clone();
-        latch_gate.signal = SignalBehavior::Gate(GateKind::Latch);
-        let mut cmp_gate = base.clone();
-        cmp_gate.signal = SignalBehavior::Gate(GateKind::Comparator);
-        let mut lamp = base.clone();
-        lamp.signal = SignalBehavior::Actuator(ActuatorKind::Lamp);
-        let mut temp_sensor = base.clone();
-        temp_sensor.signal = SignalBehavior::Sensor(SensorKind::Temperature);
-        let mut timer = base;
-        timer.signal = SignalBehavior::Timer { period_ticks: 3 };
-
         MaterialRegistry::from_static_entries(Box::leak(Box::new([
+            StaticMaterialEntry {
+                name: "air",
+                id: MAT_AIR,
+                def: si_air(),
+            },
             StaticMaterialEntry {
                 name: "wire",
                 id: MAT_WIRE,
-                def: wire,
+                def: si_signal_block(SignalBehavior::Wire { max_channels: 16 }),
             },
             StaticMaterialEntry {
                 name: "source",
                 id: MAT_SOURCE,
-                def: source,
+                def: si_signal_block(SignalBehavior::Source { strength: 15 }),
             },
             StaticMaterialEntry {
                 name: "and_gate",
                 id: MAT_AND,
-                def: and_gate,
+                def: si_signal_block(SignalBehavior::Gate(GateKind::And)),
             },
             StaticMaterialEntry {
                 name: "or_gate",
                 id: MAT_OR,
-                def: or_gate,
+                def: si_signal_block(SignalBehavior::Gate(GateKind::Or)),
             },
             StaticMaterialEntry {
                 name: "not_gate",
                 id: MAT_NOT,
-                def: not_gate,
+                def: si_signal_block(SignalBehavior::Gate(GateKind::Not)),
             },
             StaticMaterialEntry {
                 name: "xor_gate",
                 id: MAT_XOR,
-                def: xor_gate,
+                def: si_signal_block(SignalBehavior::Gate(GateKind::Xor)),
             },
             StaticMaterialEntry {
                 name: "latch_gate",
                 id: MAT_LATCH,
-                def: latch_gate,
+                def: si_signal_block(SignalBehavior::Gate(GateKind::Latch)),
             },
             StaticMaterialEntry {
                 name: "comparator_gate",
                 id: MAT_COMPARATOR,
-                def: cmp_gate,
+                def: si_signal_block(SignalBehavior::Gate(GateKind::Comparator)),
             },
             StaticMaterialEntry {
                 name: "lamp",
                 id: MAT_LAMP,
-                def: lamp,
+                def: si_signal_block(SignalBehavior::Actuator(ActuatorKind::Lamp)),
             },
             StaticMaterialEntry {
                 name: "temp_sensor",
                 id: MAT_TEMP_SENSOR,
-                def: temp_sensor,
+                def: si_signal_block(SignalBehavior::Sensor(SensorKind::Temperature)),
             },
             StaticMaterialEntry {
                 name: "timer",
                 id: MAT_TIMER,
-                def: timer,
+                def: si_signal_block(SignalBehavior::Timer { period_ticks: 3 }),
             },
         ])))
     }
 
     fn place(world: &mut VoxelWorld, x: i64, y: i64, z: i64, material: u16) -> WorldPos {
         let pos = WorldPos { x, y, z };
-        let _ = world.set_voxel(
-            pos,
-            Voxel {
-                material,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(pos, Voxel::solid(material));
         pos
     }
 
@@ -1413,11 +1416,7 @@ mod tests {
         let sensor = place(&mut world, 10, 1, 5, MAT_TEMP_SENSOR);
         let _ = world.set_voxel(
             sensor,
-            Voxel {
-                material: MAT_TEMP_SENSOR,
-                temperature: 373,
-                ..Voxel::VACUUM
-            },
+            Voxel::solid(MAT_TEMP_SENSOR).with_temperature_kelvin(373.0),
         );
         state.configure_sensor(
             sensor,
@@ -1446,13 +1445,7 @@ mod tests {
         assert_eq!(state.channel_strength(sensor, 3), 15);
 
         state.configure_source(latch_set, 0, 0);
-        let _ = world.set_voxel(
-            latch_set,
-            Voxel {
-                material: MAT_WIRE,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(latch_set, Voxel::solid(MAT_WIRE));
         let _ = step_signals(
             &mut state,
             &world,

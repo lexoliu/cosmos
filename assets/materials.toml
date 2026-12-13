@@ -1,67 +1,99 @@
-[materials.stone]
+[materials.air]
 id = 1
-density = 2.5
-phase_at_293k = "Solid"
-melting_point = 1500.0
-boiling_point = 3000.0
-ignition_point = 0.0
-thermal_conductivity = 1.0
-specific_heat = 1.0
+display_name_key = "material.air"
+density = 1.204
+phase_at_293k = "Gas"
+melting_point = 59.75
+boiling_point = 78.8
+molar_mass = 0.02897
+thermal_conductivity = 0.0257
+specific_heat = 1005.0
 latent_heat_fusion = 0.0
-latent_heat_vaporization = 0.0
-viscosity = 0.0
-hardness = 1.0
-tensile_strength = 1.0
-compressive_strength = 1.0
-slide_angle = 45.0
-sound_absorption = [0.1, 0.1, 0.1]
-sound_speed = 3000.0
+latent_heat_vaporization = 205000.0
+viscosity = 0.00001825
+emissivity = 0.05
+hardness = 0.0
+tensile_strength = 0.0
+compressive_strength = 0.0
+slide_angle = 0.0
+sound_absorption = [0.01, 0.02, 0.04]
+sound_speed = 343.0
 granular = false
 signal = "None"
 is_soil = false
 is_farmland = false
-optical = { albedo = [0.5, 0.5, 0.5], roughness = 1.0, metallic = 0.0, emission = 0.0, ior = 1.0, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+optical = { albedo = [1.0, 1.0, 1.0], roughness = 1.0, metallic = 0.0, emission = 0.0, ior = 1.0003, opacity = 0.0, absorption = [0.00001, 0.00001, 0.00001], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.stone]
+id = 2
+display_name_key = "material.stone"
+density = 2650.0
+phase_at_293k = "Solid"
+melting_point = 1500.0
+boiling_point = 2950.0
+molar_mass = 0.06008
+thermal_conductivity = 2.9
+specific_heat = 790.0
+latent_heat_fusion = 420000.0
+latent_heat_vaporization = 4500000.0
+viscosity = 0.0
+emissivity = 0.90
+hardness = 6.0
+tensile_strength = 4800000.0
+compressive_strength = 130000000.0
+slide_angle = 0.7854
+sound_absorption = [0.04, 0.05, 0.07]
+sound_speed = 5950.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.48, 0.48, 0.50], roughness = 0.94, metallic = 0.0, emission = 0.0, ior = 1.54, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
 
 [materials.dirt]
-id = 2
-density = 1.6
+id = 3
+display_name_key = "material.dirt"
+density = 1500.0
 phase_at_293k = "Solid"
 melting_point = 1400.0
 boiling_point = 2800.0
-ignition_point = 0.0
-thermal_conductivity = 0.25
-specific_heat = 0.8
-latent_heat_fusion = 0.0
-latent_heat_vaporization = 0.0
+molar_mass = 0.06008
+thermal_conductivity = 0.52
+specific_heat = 840.0
+latent_heat_fusion = 320000.0
+latent_heat_vaporization = 3800000.0
 viscosity = 0.0
-hardness = 0.2
-tensile_strength = 0.1
-compressive_strength = 0.4
-slide_angle = 34.0
-sound_absorption = [0.3, 0.35, 0.4]
+emissivity = 0.92
+hardness = 1.5
+tensile_strength = 20000.0
+compressive_strength = 250000.0
+slide_angle = 0.5934
+sound_absorption = [0.30, 0.35, 0.42]
 sound_speed = 900.0
 granular = true
 signal = "None"
 is_soil = true
 is_farmland = false
-optical = { albedo = [0.35, 0.24, 0.14], roughness = 1.0, metallic = 0.0, emission = 0.0, ior = 1.0, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+optical = { albedo = [0.34, 0.23, 0.14], roughness = 0.98, metallic = 0.0, emission = 0.0, ior = 1.48, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
 
 [materials.iron]
-id = 3
-density = 7.8
+id = 4
+display_name_key = "material.iron"
+density = 7874.0
 phase_at_293k = "Solid"
 melting_point = 1811.0
 boiling_point = 3134.0
-ignition_point = 0.0
-thermal_conductivity = 80.0
-specific_heat = 0.45
-latent_heat_fusion = 247.0
-latent_heat_vaporization = 6090.0
+molar_mass = 0.055845
+thermal_conductivity = 80.4
+specific_heat = 449.0
+latent_heat_fusion = 247300.0
+latent_heat_vaporization = 6090000.0
 viscosity = 0.0
+emissivity = 0.28
 hardness = 4.0
-tensile_strength = 5.0
-compressive_strength = 8.0
-slide_angle = 90.0
+tensile_strength = 350000000.0
+compressive_strength = 500000000.0
+slide_angle = 1.5708
 sound_absorption = [0.02, 0.02, 0.02]
 sound_speed = 5120.0
 granular = false
@@ -71,47 +103,52 @@ is_farmland = false
 optical = { albedo = [0.56, 0.57, 0.58], roughness = 0.35, metallic = 1.0, emission = 0.0, ior = 2.5, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
 
 [materials.water]
-id = 4
-density = 1.0
+id = 5
+display_name_key = "material.water"
+density = 998.2
 phase_at_293k = "Liquid"
 melting_point = 273.15
 boiling_point = 373.15
-ignition_point = 0.0
-thermal_conductivity = 0.6
-specific_heat = 4.18
-latent_heat_fusion = 334.0
-latent_heat_vaporization = 2257.0
-viscosity = 1.0
+molar_mass = 0.018015
+thermal_conductivity = 0.598
+specific_heat = 4184.0
+latent_heat_fusion = 333550.0
+latent_heat_vaporization = 2257000.0
+viscosity = 0.001002
+emissivity = 0.96
 hardness = 0.0
 tensile_strength = 0.0
 compressive_strength = 0.0
 slide_angle = 0.0
 sound_absorption = [0.05, 0.04, 0.03]
-sound_speed = 1480.0
+sound_speed = 1481.0
 granular = false
 signal = "None"
 is_soil = false
 is_farmland = false
-optical = { albedo = [0.08, 0.18, 0.28], roughness = 0.02, metallic = 0.0, emission = 0.0, ior = 1.333, opacity = 0.4, absorption = [0.02, 0.01, 0.005], subsurface = 0.15, subsurface_color = [0.1, 0.2, 0.3], _padding = 0.0 }
+optical = { albedo = [0.08, 0.18, 0.28], roughness = 0.02, metallic = 0.0, emission = 0.0, ior = 1.333, opacity = 0.4, absorption = [0.42, 0.08, 0.02], subsurface = 0.15, subsurface_color = [0.1, 0.24, 0.34], _padding = 0.0 }
 
 [materials.wood]
-id = 5
-density = 0.7
+id = 6
+display_name_key = "material.wood"
+density = 680.0
 phase_at_293k = "Solid"
 melting_point = 873.0
 boiling_point = 1200.0
-ignition_point = 520.0
-thermal_conductivity = 0.12
-specific_heat = 1.7
+ignition_point = 573.0
+molar_mass = 0.16214
+thermal_conductivity = 0.14
+specific_heat = 1700.0
 latent_heat_fusion = 0.0
 latent_heat_vaporization = 0.0
 viscosity = 0.0
-hardness = 0.35
-tensile_strength = 0.45
-compressive_strength = 0.6
-slide_angle = 45.0
-sound_absorption = [0.35, 0.28, 0.2]
-sound_speed = 3300.0
+emissivity = 0.90
+hardness = 2.0
+tensile_strength = 40000000.0
+compressive_strength = 50000000.0
+slide_angle = 0.7854
+sound_absorption = [0.35, 0.28, 0.20]
+sound_speed = 3850.0
 granular = false
 signal = "None"
 is_soil = false
@@ -119,23 +156,25 @@ is_farmland = false
 optical = { albedo = [0.42, 0.27, 0.14], roughness = 0.92, metallic = 0.0, emission = 0.0, ior = 1.45, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.02, subsurface_color = [0.18, 0.12, 0.05], _padding = 0.0 }
 
 [materials.furnace]
-id = 6
-density = 3.0
+id = 7
+display_name_key = "material.furnace"
+density = 3100.0
 phase_at_293k = "Solid"
-melting_point = 1800.0
+melting_point = 1850.0
 boiling_point = 3200.0
-ignition_point = 0.0
+molar_mass = 0.06008
 thermal_conductivity = 2.2
-specific_heat = 0.9
-latent_heat_fusion = 0.0
-latent_heat_vaporization = 0.0
+specific_heat = 880.0
+latent_heat_fusion = 400000.0
+latent_heat_vaporization = 4200000.0
 viscosity = 0.0
-hardness = 1.8
-tensile_strength = 1.4
-compressive_strength = 3.2
-slide_angle = 90.0
+emissivity = 0.85
+hardness = 5.5
+tensile_strength = 12000000.0
+compressive_strength = 110000000.0
+slide_angle = 1.5708
 sound_absorption = [0.16, 0.14, 0.12]
-sound_speed = 2600.0
+sound_speed = 3400.0
 granular = false
 signal = "None"
 is_soil = false
@@ -143,23 +182,25 @@ is_farmland = false
 optical = { albedo = [0.36, 0.32, 0.28], roughness = 0.88, metallic = 0.0, emission = 0.0, ior = 1.35, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
 
 [materials.pump]
-id = 7
-density = 6.2
+id = 8
+display_name_key = "material.pump"
+density = 6200.0
 phase_at_293k = "Solid"
 melting_point = 1700.0
 boiling_point = 3000.0
-ignition_point = 0.0
-thermal_conductivity = 32.0
-specific_heat = 0.7
-latent_heat_fusion = 0.0
-latent_heat_vaporization = 0.0
+molar_mass = 0.055845
+thermal_conductivity = 45.0
+specific_heat = 500.0
+latent_heat_fusion = 250000.0
+latent_heat_vaporization = 5800000.0
 viscosity = 0.0
-hardness = 2.6
-tensile_strength = 2.0
-compressive_strength = 4.5
-slide_angle = 90.0
+emissivity = 0.35
+hardness = 4.5
+tensile_strength = 280000000.0
+compressive_strength = 420000000.0
+slide_angle = 1.5708
 sound_absorption = [0.05, 0.05, 0.04]
-sound_speed = 4200.0
+sound_speed = 4600.0
 granular = false
 signal = "None"
 is_soil = false
@@ -167,47 +208,51 @@ is_farmland = false
 optical = { albedo = [0.42, 0.43, 0.46], roughness = 0.45, metallic = 0.8, emission = 0.0, ior = 2.0, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
 
 [materials.iron_ore]
-id = 8
-density = 4.1
+id = 9
+display_name_key = "material.iron_ore"
+density = 4400.0
 phase_at_293k = "Solid"
-melting_point = 1600.0
+melting_point = 1640.0
 boiling_point = 3100.0
-ignition_point = 0.0
-thermal_conductivity = 1.6
-specific_heat = 0.8
-latent_heat_fusion = 0.0
-latent_heat_vaporization = 0.0
+molar_mass = 0.15969
+thermal_conductivity = 4.2
+specific_heat = 650.0
+latent_heat_fusion = 310000.0
+latent_heat_vaporization = 4800000.0
 viscosity = 0.0
-hardness = 1.5
-tensile_strength = 1.2
-compressive_strength = 2.5
-slide_angle = 48.0
+emissivity = 0.85
+hardness = 5.5
+tensile_strength = 25000000.0
+compressive_strength = 140000000.0
+slide_angle = 0.8378
 sound_absorption = [0.18, 0.16, 0.14]
-sound_speed = 2200.0
+sound_speed = 4100.0
 granular = false
 signal = "None"
 is_soil = false
 is_farmland = false
-optical = { albedo = [0.44, 0.27, 0.18], roughness = 0.9, metallic = 0.1, emission = 0.0, ior = 1.4, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+optical = { albedo = [0.44, 0.27, 0.18], roughness = 0.90, metallic = 0.15, emission = 0.0, ior = 1.55, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
 
 [materials.service_robot]
-id = 9
-density = 5.4
+id = 10
+display_name_key = "material.service_robot"
+density = 5400.0
 phase_at_293k = "Solid"
 melting_point = 1680.0
 boiling_point = 3050.0
-ignition_point = 0.0
-thermal_conductivity = 24.0
-specific_heat = 0.7
-latent_heat_fusion = 0.0
-latent_heat_vaporization = 0.0
+molar_mass = 0.055845
+thermal_conductivity = 32.0
+specific_heat = 540.0
+latent_heat_fusion = 260000.0
+latent_heat_vaporization = 5600000.0
 viscosity = 0.0
-hardness = 2.8
-tensile_strength = 2.4
-compressive_strength = 5.2
-slide_angle = 90.0
+emissivity = 0.32
+hardness = 5.0
+tensile_strength = 320000000.0
+compressive_strength = 480000000.0
+slide_angle = 1.5708
 sound_absorption = [0.04, 0.04, 0.05]
-sound_speed = 4100.0
+sound_speed = 4800.0
 granular = false
 signal = "None"
 is_soil = false
@@ -215,25 +260,712 @@ is_farmland = false
 optical = { albedo = [0.78, 0.79, 0.82], roughness = 0.28, metallic = 0.92, emission = 0.05, ior = 2.1, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
 
 [materials.processor_block]
-id = 10
-density = 4.6
+id = 11
+display_name_key = "material.processor_block"
+density = 4600.0
 phase_at_293k = "Solid"
-melting_point = 1700.0
-boiling_point = 3000.0
-ignition_point = 0.0
-thermal_conductivity = 18.0
-specific_heat = 0.7
-latent_heat_fusion = 0.0
-latent_heat_vaporization = 0.0
+melting_point = 1687.0
+boiling_point = 3173.0
+molar_mass = 0.028085
+thermal_conductivity = 28.0
+specific_heat = 705.0
+latent_heat_fusion = 350000.0
+latent_heat_vaporization = 5200000.0
 viscosity = 0.0
-hardness = 2.2
-tensile_strength = 2.1
-compressive_strength = 4.4
-slide_angle = 90.0
+emissivity = 0.40
+hardness = 5.0
+tensile_strength = 200000000.0
+compressive_strength = 360000000.0
+slide_angle = 1.5708
 sound_absorption = [0.06, 0.05, 0.05]
-sound_speed = 3600.0
+sound_speed = 4500.0
 granular = false
 signal = "None"
 is_soil = false
 is_farmland = false
 optical = { albedo = [0.18, 0.22, 0.26], roughness = 0.42, metallic = 0.88, emission = 0.08, ior = 1.9, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.oxygen]
+id = 12
+display_name_key = "material.oxygen"
+density = 1.331
+phase_at_293k = "Gas"
+melting_point = 54.36
+boiling_point = 90.19
+molar_mass = 0.03200
+thermal_conductivity = 0.0263
+specific_heat = 918.0
+latent_heat_fusion = 13875.0
+latent_heat_vaporization = 213000.0
+viscosity = 0.0000204
+emissivity = 0.04
+hardness = 0.0
+tensile_strength = 0.0
+compressive_strength = 0.0
+slide_angle = 0.0
+sound_absorption = [0.01, 0.02, 0.04]
+sound_speed = 326.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.92, 0.96, 1.0], roughness = 1.0, metallic = 0.0, emission = 0.0, ior = 1.00027, opacity = 0.0, absorption = [0.00002, 0.00001, 0.00001], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.carbon_dioxide]
+id = 13
+display_name_key = "material.carbon_dioxide"
+density = 1.842
+phase_at_293k = "Gas"
+melting_point = 194.65
+boiling_point = 216.58
+molar_mass = 0.04401
+thermal_conductivity = 0.0166
+specific_heat = 844.0
+latent_heat_fusion = 196000.0
+latent_heat_vaporization = 571000.0
+viscosity = 0.0000147
+emissivity = 0.15
+hardness = 0.0
+tensile_strength = 0.0
+compressive_strength = 0.0
+slide_angle = 0.0
+sound_absorption = [0.02, 0.04, 0.08]
+sound_speed = 267.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.75, 0.76, 0.78], roughness = 1.0, metallic = 0.0, emission = 0.0, ior = 1.00045, opacity = 0.02, absorption = [0.0008, 0.0006, 0.0005], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.hydrogen]
+id = 14
+display_name_key = "material.hydrogen"
+density = 0.08375
+phase_at_293k = "Gas"
+melting_point = 13.99
+boiling_point = 20.27
+ignition_point = 809.0
+molar_mass = 0.002016
+thermal_conductivity = 0.1805
+specific_heat = 14304.0
+latent_heat_fusion = 58000.0
+latent_heat_vaporization = 446000.0
+viscosity = 0.0000088
+emissivity = 0.02
+hardness = 0.0
+tensile_strength = 0.0
+compressive_strength = 0.0
+slide_angle = 0.0
+sound_absorption = [0.01, 0.01, 0.02]
+sound_speed = 1304.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [1.0, 0.98, 0.95], roughness = 1.0, metallic = 0.0, emission = 0.0, ior = 1.00013, opacity = 0.0, absorption = [0.00001, 0.00001, 0.00002], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.ash]
+id = 15
+display_name_key = "material.ash"
+density = 640.0
+phase_at_293k = "Solid"
+melting_point = 1450.0
+boiling_point = 2600.0
+molar_mass = 0.05608
+thermal_conductivity = 0.12
+specific_heat = 820.0
+latent_heat_fusion = 280000.0
+latent_heat_vaporization = 3200000.0
+viscosity = 0.0
+emissivity = 0.94
+hardness = 0.5
+tensile_strength = 5000.0
+compressive_strength = 50000.0
+slide_angle = 0.5585
+sound_absorption = [0.45, 0.50, 0.55]
+sound_speed = 450.0
+granular = true
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.30, 0.30, 0.31], roughness = 0.99, metallic = 0.0, emission = 0.0, ior = 1.45, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.ice]
+id = 16
+display_name_key = "material.ice"
+density = 917.0
+phase_at_293k = "Solid"
+melting_point = 273.15
+boiling_point = 373.15
+molar_mass = 0.018015
+thermal_conductivity = 2.22
+specific_heat = 2090.0
+latent_heat_fusion = 333550.0
+latent_heat_vaporization = 2257000.0
+viscosity = 0.0
+emissivity = 0.97
+hardness = 1.5
+tensile_strength = 1500000.0
+compressive_strength = 5000000.0
+slide_angle = 0.5236
+sound_absorption = [0.03, 0.03, 0.04]
+sound_speed = 3840.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.76, 0.88, 0.96], roughness = 0.08, metallic = 0.0, emission = 0.0, ior = 1.309, opacity = 0.65, absorption = [0.22, 0.06, 0.02], subsurface = 0.55, subsurface_color = [0.45, 0.78, 0.96], _padding = 0.0 }
+
+[materials.snow]
+id = 17
+display_name_key = "material.snow"
+density = 300.0
+phase_at_293k = "Solid"
+melting_point = 273.15
+boiling_point = 373.15
+molar_mass = 0.018015
+thermal_conductivity = 0.18
+specific_heat = 2090.0
+latent_heat_fusion = 333550.0
+latent_heat_vaporization = 2257000.0
+viscosity = 0.0
+emissivity = 0.90
+hardness = 0.5
+tensile_strength = 10000.0
+compressive_strength = 50000.0
+slide_angle = 0.6632
+sound_absorption = [0.55, 0.65, 0.75]
+sound_speed = 500.0
+granular = true
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.92, 0.95, 0.98], roughness = 0.88, metallic = 0.0, emission = 0.0, ior = 1.309, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.35, subsurface_color = [0.72, 0.86, 0.98], _padding = 0.0 }
+
+[materials.lava]
+id = 18
+display_name_key = "material.lava"
+density = 2750.0
+phase_at_293k = "Liquid"
+melting_point = 1150.0
+boiling_point = 2900.0
+molar_mass = 0.06008
+thermal_conductivity = 1.5
+specific_heat = 1100.0
+latent_heat_fusion = 420000.0
+latent_heat_vaporization = 4500000.0
+viscosity = 100.0
+emissivity = 0.95
+hardness = 0.0
+tensile_strength = 0.0
+compressive_strength = 0.0
+slide_angle = 0.0
+sound_absorption = [0.12, 0.14, 0.18]
+sound_speed = 2400.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.18, 0.04, 0.01], roughness = 0.65, metallic = 0.0, emission = 8.5, ior = 1.55, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.10, subsurface_color = [1.0, 0.35, 0.04], _padding = 0.0 }
+
+[materials.grass]
+id = 19
+display_name_key = "material.grass"
+density = 1450.0
+phase_at_293k = "Solid"
+melting_point = 1350.0
+boiling_point = 2700.0
+ignition_point = 620.0
+molar_mass = 0.06008
+thermal_conductivity = 0.48
+specific_heat = 920.0
+latent_heat_fusion = 300000.0
+latent_heat_vaporization = 3600000.0
+viscosity = 0.0
+emissivity = 0.94
+hardness = 1.2
+tensile_strength = 25000.0
+compressive_strength = 220000.0
+slide_angle = 0.6109
+sound_absorption = [0.35, 0.45, 0.55]
+sound_speed = 880.0
+granular = false
+signal = "None"
+is_soil = true
+is_farmland = false
+optical = { albedo = [0.18, 0.42, 0.14], roughness = 0.92, metallic = 0.0, emission = 0.0, ior = 1.45, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.08, subsurface_color = [0.22, 0.52, 0.12], _padding = 0.0 }
+
+[materials.sand]
+id = 20
+display_name_key = "material.sand"
+density = 1600.0
+phase_at_293k = "Solid"
+melting_point = 1986.0
+boiling_point = 3220.0
+molar_mass = 0.06008
+thermal_conductivity = 0.30
+specific_heat = 830.0
+latent_heat_fusion = 142000.0
+latent_heat_vaporization = 4600000.0
+viscosity = 0.0
+emissivity = 0.76
+hardness = 2.0
+tensile_strength = 10000.0
+compressive_strength = 200000.0
+slide_angle = 0.5934
+sound_absorption = [0.28, 0.36, 0.44]
+sound_speed = 1100.0
+granular = true
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.76, 0.67, 0.46], roughness = 0.95, metallic = 0.0, emission = 0.0, ior = 1.54, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.gravel]
+id = 21
+display_name_key = "material.gravel"
+density = 1750.0
+phase_at_293k = "Solid"
+melting_point = 1500.0
+boiling_point = 2950.0
+molar_mass = 0.06008
+thermal_conductivity = 0.70
+specific_heat = 800.0
+latent_heat_fusion = 400000.0
+latent_heat_vaporization = 4400000.0
+viscosity = 0.0
+emissivity = 0.88
+hardness = 4.5
+tensile_strength = 15000.0
+compressive_strength = 400000.0
+slide_angle = 0.6632
+sound_absorption = [0.22, 0.28, 0.34]
+sound_speed = 1400.0
+granular = true
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.46, 0.45, 0.44], roughness = 0.96, metallic = 0.0, emission = 0.0, ior = 1.54, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.clay]
+id = 22
+display_name_key = "material.clay"
+density = 1800.0
+phase_at_293k = "Solid"
+melting_point = 1600.0
+boiling_point = 2900.0
+molar_mass = 0.25816
+thermal_conductivity = 1.1
+specific_heat = 920.0
+latent_heat_fusion = 350000.0
+latent_heat_vaporization = 4000000.0
+viscosity = 0.0
+emissivity = 0.91
+hardness = 1.5
+tensile_strength = 50000.0
+compressive_strength = 600000.0
+slide_angle = 0.5236
+sound_absorption = [0.20, 0.24, 0.28]
+sound_speed = 1500.0
+granular = false
+signal = "None"
+is_soil = true
+is_farmland = false
+optical = { albedo = [0.58, 0.44, 0.36], roughness = 0.88, metallic = 0.0, emission = 0.0, ior = 1.52, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.farmland]
+id = 23
+display_name_key = "material.farmland"
+density = 1420.0
+phase_at_293k = "Solid"
+melting_point = 1400.0
+boiling_point = 2800.0
+molar_mass = 0.06008
+thermal_conductivity = 0.55
+specific_heat = 950.0
+latent_heat_fusion = 320000.0
+latent_heat_vaporization = 3800000.0
+viscosity = 0.0
+emissivity = 0.93
+hardness = 1.0
+tensile_strength = 15000.0
+compressive_strength = 180000.0
+slide_angle = 0.5760
+sound_absorption = [0.34, 0.40, 0.46]
+sound_speed = 850.0
+granular = false
+signal = "None"
+is_soil = true
+is_farmland = true
+optical = { albedo = [0.24, 0.16, 0.10], roughness = 0.97, metallic = 0.0, emission = 0.0, ior = 1.48, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.leaves]
+id = 24
+display_name_key = "material.leaves"
+density = 220.0
+phase_at_293k = "Solid"
+melting_point = 700.0
+boiling_point = 1000.0
+ignition_point = 510.0
+molar_mass = 0.16214
+thermal_conductivity = 0.08
+specific_heat = 1800.0
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0
+emissivity = 0.95
+hardness = 0.3
+tensile_strength = 150000.0
+compressive_strength = 100000.0
+slide_angle = 0.6981
+sound_absorption = [0.40, 0.52, 0.65]
+sound_speed = 400.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.14, 0.38, 0.11], roughness = 0.82, metallic = 0.0, emission = 0.0, ior = 1.42, opacity = 0.85, absorption = [0.18, 0.05, 0.20], subsurface = 0.65, subsurface_color = [0.28, 0.68, 0.14], _padding = 0.0 }
+
+[materials.glass]
+id = 25
+display_name_key = "material.glass"
+density = 2500.0
+phase_at_293k = "Solid"
+melting_point = 1700.0
+boiling_point = 2503.0
+molar_mass = 0.06008
+thermal_conductivity = 1.05
+specific_heat = 840.0
+latent_heat_fusion = 142000.0
+latent_heat_vaporization = 4600000.0
+viscosity = 0.0
+emissivity = 0.92
+hardness = 5.5
+tensile_strength = 33000000.0
+compressive_strength = 800000000.0
+slide_angle = 1.5708
+sound_absorption = [0.06, 0.04, 0.03]
+sound_speed = 5640.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.94, 0.98, 0.96], roughness = 0.03, metallic = 0.0, emission = 0.0, ior = 1.52, opacity = 0.12, absorption = [0.04, 0.02, 0.03], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.coal]
+id = 26
+display_name_key = "material.coal"
+density = 1350.0
+phase_at_293k = "Solid"
+melting_point = 3800.0
+boiling_point = 4090.0
+ignition_point = 673.0
+molar_mass = 0.012011
+thermal_conductivity = 0.26
+specific_heat = 1260.0
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0
+emissivity = 0.95
+hardness = 2.5
+tensile_strength = 2000000.0
+compressive_strength = 25000000.0
+slide_angle = 0.6981
+sound_absorption = [0.15, 0.18, 0.22]
+sound_speed = 2200.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.07, 0.07, 0.08], roughness = 0.78, metallic = 0.04, emission = 0.0, ior = 1.7, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.copper_ore]
+id = 27
+display_name_key = "material.copper_ore"
+density = 4200.0
+phase_at_293k = "Solid"
+melting_point = 1358.0
+boiling_point = 2835.0
+molar_mass = 0.18352
+thermal_conductivity = 6.5
+specific_heat = 620.0
+latent_heat_fusion = 260000.0
+latent_heat_vaporization = 4700000.0
+viscosity = 0.0
+emissivity = 0.80
+hardness = 4.0
+tensile_strength = 30000000.0
+compressive_strength = 130000000.0
+slide_angle = 0.8203
+sound_absorption = [0.15, 0.14, 0.12]
+sound_speed = 3900.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.42, 0.45, 0.36], roughness = 0.85, metallic = 0.22, emission = 0.0, ior = 1.6, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.copper]
+id = 28
+display_name_key = "material.copper"
+density = 8960.0
+phase_at_293k = "Solid"
+melting_point = 1357.77
+boiling_point = 2835.0
+molar_mass = 0.063546
+thermal_conductivity = 401.0
+specific_heat = 385.0
+latent_heat_fusion = 208700.0
+latent_heat_vaporization = 4730000.0
+viscosity = 0.0
+emissivity = 0.08
+hardness = 3.0
+tensile_strength = 210000000.0
+compressive_strength = 310000000.0
+slide_angle = 1.5708
+sound_absorption = [0.02, 0.02, 0.02]
+sound_speed = 4760.0
+granular = false
+signal = { Wire = { max_channels = 16 } }
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.95, 0.64, 0.54], roughness = 0.24, metallic = 1.0, emission = 0.0, ior = 1.2, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.steel]
+id = 29
+display_name_key = "material.steel"
+density = 7850.0
+phase_at_293k = "Solid"
+melting_point = 1700.0
+boiling_point = 3100.0
+molar_mass = 0.055845
+thermal_conductivity = 50.0
+specific_heat = 490.0
+latent_heat_fusion = 272000.0
+latent_heat_vaporization = 6100000.0
+viscosity = 0.0
+emissivity = 0.24
+hardness = 6.5
+tensile_strength = 420000000.0
+compressive_strength = 650000000.0
+slide_angle = 1.5708
+sound_absorption = [0.01, 0.01, 0.02]
+sound_speed = 5960.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.68, 0.70, 0.72], roughness = 0.22, metallic = 1.0, emission = 0.0, ior = 2.6, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.oil]
+id = 30
+display_name_key = "material.oil"
+density = 860.0
+phase_at_293k = "Liquid"
+melting_point = 233.0
+boiling_point = 540.0
+ignition_point = 533.0
+molar_mass = 0.17033
+thermal_conductivity = 0.14
+specific_heat = 2000.0
+latent_heat_fusion = 150000.0
+latent_heat_vaporization = 290000.0
+viscosity = 0.035
+emissivity = 0.90
+hardness = 0.0
+tensile_strength = 0.0
+compressive_strength = 0.0
+slide_angle = 0.0
+sound_absorption = [0.08, 0.08, 0.09]
+sound_speed = 1380.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.05, 0.04, 0.03], roughness = 0.06, metallic = 0.0, emission = 0.0, ior = 1.47, opacity = 0.92, absorption = [2.5, 2.8, 3.2], subsurface = 0.02, subsurface_color = [0.16, 0.10, 0.04], _padding = 0.0 }
+
+[materials.acid]
+id = 31
+display_name_key = "material.acid"
+density = 1830.0
+phase_at_293k = "Liquid"
+melting_point = 283.46
+boiling_point = 610.0
+molar_mass = 0.098079
+thermal_conductivity = 0.35
+specific_heat = 1380.0
+latent_heat_fusion = 109000.0
+latent_heat_vaporization = 570000.0
+viscosity = 0.024
+emissivity = 0.92
+hardness = 0.0
+tensile_strength = 0.0
+compressive_strength = 0.0
+slide_angle = 0.0
+sound_absorption = [0.06, 0.05, 0.05]
+sound_speed = 1360.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.42, 0.76, 0.12], roughness = 0.04, metallic = 0.0, emission = 0.25, ior = 1.42, opacity = 0.55, absorption = [0.45, 0.08, 0.65], subsurface = 0.20, subsurface_color = [0.45, 0.85, 0.10], _padding = 0.0 }
+
+[materials.flesh]
+id = 32
+display_name_key = "material.flesh"
+density = 1050.0
+phase_at_293k = "Solid"
+melting_point = 340.0
+boiling_point = 373.15
+ignition_point = 650.0
+molar_mass = 0.018015
+thermal_conductivity = 0.50
+specific_heat = 3500.0
+latent_heat_fusion = 250000.0
+latent_heat_vaporization = 1800000.0
+viscosity = 0.0
+emissivity = 0.98
+hardness = 0.4
+tensile_strength = 1200000.0
+compressive_strength = 2000000.0
+slide_angle = 0.5236
+sound_absorption = [0.35, 0.42, 0.48]
+sound_speed = 1540.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.58, 0.22, 0.18], roughness = 0.58, metallic = 0.0, emission = 0.0, ior = 1.40, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.45, subsurface_color = [0.85, 0.18, 0.12], _padding = 0.0 }
+
+[materials.bone]
+id = 33
+display_name_key = "material.bone"
+density = 1900.0
+phase_at_293k = "Solid"
+melting_point = 1940.0
+boiling_point = 3000.0
+molar_mass = 0.50231
+thermal_conductivity = 0.45
+specific_heat = 1300.0
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0
+emissivity = 0.94
+hardness = 4.0
+tensile_strength = 130000000.0
+compressive_strength = 170000000.0
+slide_angle = 1.0472
+sound_absorption = [0.10, 0.12, 0.14]
+sound_speed = 3500.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.86, 0.82, 0.72], roughness = 0.62, metallic = 0.0, emission = 0.0, ior = 1.56, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.12, subsurface_color = [0.92, 0.84, 0.68], _padding = 0.0 }
+
+[materials.chitin]
+id = 34
+display_name_key = "material.chitin"
+density = 1400.0
+phase_at_293k = "Solid"
+melting_point = 620.0
+boiling_point = 900.0
+ignition_point = 610.0
+molar_mass = 0.20319
+thermal_conductivity = 0.22
+specific_heat = 1500.0
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0
+emissivity = 0.85
+hardness = 3.5
+tensile_strength = 80000000.0
+compressive_strength = 120000000.0
+slide_angle = 1.0472
+sound_absorption = [0.14, 0.16, 0.18]
+sound_speed = 2900.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.22, 0.16, 0.12], roughness = 0.34, metallic = 0.08, emission = 0.0, ior = 1.56, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.06, subsurface_color = [0.34, 0.22, 0.12], _padding = 0.0 }
+
+[materials.scale]
+id = 35
+display_name_key = "material.scale"
+density = 1550.0
+phase_at_293k = "Solid"
+melting_point = 650.0
+boiling_point = 950.0
+ignition_point = 640.0
+molar_mass = 0.20319
+thermal_conductivity = 0.25
+specific_heat = 1450.0
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0
+emissivity = 0.80
+hardness = 4.5
+tensile_strength = 100000000.0
+compressive_strength = 150000000.0
+slide_angle = 1.0472
+sound_absorption = [0.12, 0.14, 0.15]
+sound_speed = 3100.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.24, 0.36, 0.26], roughness = 0.28, metallic = 0.12, emission = 0.0, ior = 1.55, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.05, subsurface_color = [0.24, 0.44, 0.26], _padding = 0.0 }
+
+[materials.bioluminescent_fungi]
+id = 36
+display_name_key = "material.bioluminescent_fungi"
+density = 520.0
+phase_at_293k = "Solid"
+melting_point = 580.0
+boiling_point = 850.0
+ignition_point = 540.0
+molar_mass = 0.16214
+thermal_conductivity = 0.18
+specific_heat = 2400.0
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0
+emissivity = 0.93
+hardness = 0.4
+tensile_strength = 400000.0
+compressive_strength = 600000.0
+slide_angle = 0.6109
+sound_absorption = [0.38, 0.44, 0.50]
+sound_speed = 650.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.18, 0.72, 0.66], roughness = 0.62, metallic = 0.0, emission = 2.4, ior = 1.42, opacity = 0.95, absorption = [0.0, 0.0, 0.0], subsurface = 0.50, subsurface_color = [0.20, 0.92, 0.84], _padding = 0.0 }
+
+[materials.solar_plasma]
+id = 37
+display_name_key = "material.solar_plasma"
+density = 0.15
+phase_at_293k = "Plasma"
+melting_point = 13.99
+boiling_point = 20.27
+molar_mass = 0.001008
+thermal_conductivity = 120.0
+specific_heat = 20800.0
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0001
+emissivity = 0.99
+hardness = 0.0
+tensile_strength = 0.0
+compressive_strength = 0.0
+slide_angle = 0.0
+sound_absorption = [0.05, 0.05, 0.05]
+sound_speed = 9500.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [1.0, 0.92, 0.74], roughness = 1.0, metallic = 0.0, emission = 40.0, ior = 1.0, opacity = 0.35, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }

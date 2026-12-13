@@ -614,32 +614,61 @@ mod tests {
     use smallvec::smallvec;
 
     use cosmos_core::coord::{ChunkCoord, WorldPos};
-    use cosmos_core::material::{MaterialDef, MaterialRegistry, StaticMaterialEntry};
+    use cosmos_core::material::{MaterialDef, MaterialRegistry, Phase, StaticMaterialEntry};
     use cosmos_core::signal::SignalBehavior;
+    use cosmos_core::text::GameStr;
     use cosmos_core::voxel::Voxel;
     use cosmos_voxel::VoxelWorld;
 
     use super::{GeneratorKind, GeneratorState, PowerConsumer, PowerGridState, PowerNetwork};
 
-    const MAT_WIRE: u16 = 1;
-    const MAT_GLASS: u16 = 2;
-    const MAT_STONE: u16 = 3;
+    const MAT_AIR: u16 = 1;
+    const MAT_WIRE: u16 = 2;
+    const MAT_GLASS: u16 = 3;
+    const MAT_STONE: u16 = 4;
+
+    fn si_solid(name: &'static str, opacity: f32) -> MaterialDef {
+        let mut def = MaterialDef::vacuum();
+        def.display_name_key = GameStr::Borrowed(name);
+        def.phase_at_293k = Phase::Solid;
+        def.density = 2500.0;
+        def.molar_mass = 0.06;
+        def.melting_point = 1500.0;
+        def.boiling_point = 3000.0;
+        def.specific_heat = 800.0;
+        def.sound_speed = 4000.0;
+        def.optical.opacity = opacity;
+        def
+    }
+
+    fn si_air() -> MaterialDef {
+        let mut air = MaterialDef::vacuum();
+        air.display_name_key = GameStr::Borrowed("material.air");
+        air.phase_at_293k = Phase::Gas;
+        air.density = 1.225;
+        air.molar_mass = 0.029;
+        air.melting_point = 55.0;
+        air.boiling_point = 79.0;
+        air.specific_heat = 1005.0;
+        air.viscosity = 1.8e-5;
+        air.sound_speed = 343.0;
+        air
+    }
 
     fn power_materials() -> MaterialRegistry {
-        let mut wire = MaterialDef::vacuum();
-        wire.density = 8.9;
+        let mut wire = si_solid("material.wire", 1.0);
+        wire.density = 8960.0;
         wire.signal = SignalBehavior::Wire { max_channels: 16 };
-        wire.optical.opacity = 1.0;
 
-        let mut glass = MaterialDef::vacuum();
-        glass.density = 2.5;
-        glass.optical.opacity = 0.1;
-
-        let mut stone = MaterialDef::vacuum();
-        stone.density = 2.5;
-        stone.optical.opacity = 1.0;
+        let glass = si_solid("material.glass", 0.1);
+        let stone = si_solid("material.stone", 1.0);
 
         MaterialRegistry::from_static_entries(Box::leak(Box::new([
+            StaticMaterialEntry {
+                name: "air",
+                id: MAT_AIR,
+                def: si_air(),
+            },
             StaticMaterialEntry {
                 name: "wire",
                 id: MAT_WIRE,
@@ -684,13 +713,7 @@ mod tests {
         let c1 = WorldPos { x: 3, y: 1, z: 0 };
 
         for w in [w1, w2] {
-            let _ = world.set_voxel(
-                w,
-                Voxel {
-                    material: MAT_WIRE,
-                    ..Voxel::VACUUM
-                },
-            );
+            let _ = world.set_voxel(w, Voxel::solid(MAT_WIRE));
         }
         grid.generators.insert(
             gen_pos,
@@ -710,13 +733,7 @@ mod tests {
         );
 
         let dark_wire = WorldPos { x: 10, y: 1, z: 0 };
-        let _ = world.set_voxel(
-            dark_wire,
-            Voxel {
-                material: MAT_WIRE,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(dark_wire, Voxel::solid(MAT_WIRE));
 
         let stats = grid.step(
             &world,
@@ -741,20 +758,8 @@ mod tests {
 
         let solar_glass = WorldPos { x: 1, y: 1, z: 0 };
         let solar_stone = WorldPos { x: 5, y: 1, z: 0 };
-        let _ = world.set_voxel(
-            WorldPos { x: 1, y: 3, z: 0 },
-            Voxel {
-                material: MAT_GLASS,
-                ..Voxel::VACUUM
-            },
-        );
-        let _ = world.set_voxel(
-            WorldPos { x: 5, y: 3, z: 0 },
-            Voxel {
-                material: MAT_STONE,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(WorldPos { x: 1, y: 3, z: 0 }, Voxel::solid(MAT_GLASS));
+        let _ = world.set_voxel(WorldPos { x: 5, y: 3, z: 0 }, Voxel::solid(MAT_STONE));
         grid.generators.insert(
             solar_glass,
             GeneratorState::new(GeneratorKind::Solar {

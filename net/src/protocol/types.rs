@@ -270,7 +270,7 @@ pub struct CreatureDeath {
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 struct ChunkSnapshot {
     material: Vec<u16>,
-    fluid_type: Vec<u8>,
+    fluid_type: Vec<MaterialId>,
     fluid_level: Vec<u8>,
     temperature: Vec<u16>,
     pressure: Vec<u16>,
@@ -294,13 +294,16 @@ impl ChunkSnapshot {
             None
         } else {
             Some(Box::new(ChunkExtData {
-                fluid_type: self.fluid_type.try_into().map_err(|values: Vec<u8>| {
-                    ProtocolError::chunk_snapshot_len(
-                        ChunkSnapshotField::FluidType,
-                        CHUNK_VOLUME,
-                        values.len(),
-                    )
-                })?,
+                fluid_type: self
+                    .fluid_type
+                    .try_into()
+                    .map_err(|values: Vec<MaterialId>| {
+                        ProtocolError::chunk_snapshot_len(
+                            ChunkSnapshotField::FluidType,
+                            CHUNK_VOLUME,
+                            values.len(),
+                        )
+                    })?,
                 fluid_level: self.fluid_level.try_into().map_err(|values: Vec<u8>| {
                     ProtocolError::chunk_snapshot_len(
                         ChunkSnapshotField::FluidLevel,

@@ -352,7 +352,7 @@ Delivery ordering is tracked in GitHub issues via native sub-issue and blocking 
 | `cosmos-planet` | 3D radial spherical generation | Radial sea-level & barometric pressure symmetry across all 6 poles + mid-latitudes, `domain_warp_3d` caves & radial speleothems, cross-chunk Poisson-disk radial L-system trees without seam clipping, BSP ruins & orbital `VoxelBody` wrecks |
 | `cosmos-simulate` | Conservation laws & multi-thread determinism | Closed-system thermal + Clausius-Clapeyron phase-change mass/energy conservation (`< 1e-6`), radial fluid volume & ideal-gas `P ∝ T` checks, vacuum flame extinction + `ash`/`CO₂` stoichiometry, CPU weather precipitation, identical `blake3` world digests across 1/4/16 `rayon` threads |
 | `cosmos-physics` | Rigid-body & orbital mechanics | Cube self-inertia + parallel-axis mass properties, world-space gyroscopic angular-momentum & collision linear-momentum conservation, 6-connected voxel `UnionFind` vs BFS fracture, numerical-vs-Kepler propagation & continuous SOI patching |
-| `cosmos-render` | Reference-verified pure-compute 3D pipeline | All 19 linear-HDR physical transport scenes vs `REFERENCE_MODE` on Metal & `lavapipe`, post-processing assertions (bloom, histogram pupil adaptation, BGRA8/RGBA8/RGBA16F HDR, zero-reallocation DRS/`ComputeTAAU`), dynamic `VoxelBody` ray tracing |
+| `cosmos-render` | Reference-verified pure-compute 3D pipeline | All 19 linear-HDR physical transport scenes vs `REFERENCE_MODE` on headless Vulkan (`lavapipe`), post-processing assertions (bloom, histogram pupil adaptation, BGRA8/RGBA8/RGBA16F HDR, zero-reallocation DRS/`ComputeTAAU`), dynamic `VoxelBody` ray tracing |
 | `cosmos-engine`, `cosmos-net`, `cosmos-storage` | Single-owner authority, crash recovery & network hardening | Zero-reload `Singleplayer → Host` (`0.0.0.0`) upgrade, pre-auth/post-auth frame bounds & zero-panic malformed-packet fuzzing, full 32-byte Ed25519 auth, QUIC chunk streams + Datagrams without head-of-line blocking, 60 Hz `rollback_to`, `redb` schema migrations & `EVENT_TABLE` crash recovery |
 | `cosmos-script` & `cosmos-industry` | Deterministic sandboxed automation | 1:1 `processor.wit` Python↔Wasm parity, deterministic step/fuel & memory/table caps (top-level + `tick()`), absence of untrusted `Component::deserialize`, 16-channel signal BFS, `UnionFind` brownout power grids, belt/pipe item conservation, glass-greenhouse & offline catch-up |
 | `cosmos-audio`, UI & Gameplay | Immersive survival, flight & localization | S64 acoustic occlusion, `P == 0` vacuum silence, Sabine `RT60`, Opus Datagram spatial voice, great-circle spherical walking, homeothermic `310.15 K` survival, atmosphere-to-orbit ship flight + `autopilot.py`, runtime `en`/`zh-CN`/`ja`/`ko` CJK rendering, `.cosmosbp` palette round-trip, BIP-39 recovery |
@@ -360,16 +360,24 @@ Delivery ordering is tracked in GitHub issues via native sub-issue and blocking 
 ## CI pipeline
 
 ```yaml
-# Unified CI flow (GitHub Actions on main and pull_request)
+# Fast per-change Linux CI gate (.github/workflows/ci.yml, <= 15 min per job)
 stages:
-  - cargo fmt --all --check
-  - cargo clippy --workspace --all-targets -- -D warnings      # every crate inherits [workspace.lints]
-  - cargo nextest run --workspace                              # unit, proptest, cross-thread 1/4/16 determinism, lavapipe golden reference
-  - cargo test --workspace --doc                               # doc-tests
-  - cargo bench --workspace --no-run                           # benchmark compilation gate
+  - python3 .github/scripts/affected_scope.py                  # exact package- & target-level affected scope
+  - cargo fmt --all --check                                    # runs when Rust/fmt files change
+  - cargo clippy <affected-targets> -- -D warnings             # defect-tier / workspace lint gate (covers libs, bins, tests, benches)
+  - cargo nextest run <affected-fast-targets>                  # all affected member crates, root bin & integration tests, 1/4/16 determinism, lavapipe
+  - cargo test --doc <affected-lib-packages>                   # library doc-tests
+  - CI result                                                  # always-running aggregator gate for branch rulesets & merge queue
+
+# Daily full certification (.github/workflows/nightly.yml on main + workflow_dispatch)
+nightly:
+  - cargo clippy --workspace --all-targets                     # full defect-tier gate + lint-debt summary
+  - cargo nextest run --workspace                              # full suite including heavy root --lib world-prewarm tests + 1/4/16 determinism
+  - cargo test --doc --workspace                               # all workspace doc-tests
+  - cargo bench --workspace --no-run                           # release-profile benchmark compilation gate
 ```
 
 CI environment:
 
-- Headless Vulkan GPU via `lavapipe` on Linux runners plus macOS Metal verification.
-- Single unified test workflow (no duplicate `cargo test` + `cargo nextest` runs).
+- Linux-only hosted runners (`ubuntu-latest`) using `water-rs/stow@main` signed prebuilt and local compilation caches plus `mold`; cross-platform GPU consistency is guaranteed by `wgpu` (verified headlessly on `lavapipe` Vulkan), cross-platform audio by `kira`/`cpal`, and cross-platform system capabilities by `waterkit`.
+- Per-change PR and merge-queue CI strictly enforces a 15-minute job timeout (`timeout-minutes: 15`) via exact package- and target-level affected-scope resolution (`.github/scripts/affected_scope.py`); longer-running workspace certification checks (the full root `--lib` world-prewarm unit suite and release-profile benchmark compilation) execute in `.github/workflows/nightly.yml`, which tracks failures on `main` via an auto-closing issue.

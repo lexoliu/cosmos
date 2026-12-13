@@ -1,3 +1,5 @@
+//! Integration tests for `cosmos-storage`.
+
 use cosmos_core::achievement::AchievementId;
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::item::{Inventory, ItemStack};
@@ -395,12 +397,16 @@ fn rle_and_zstd_round_trip_full_chunk_bundle_and_compress_uniform_chunks() {
     for z in 0..32u8 {
         for y in 0..8u8 {
             for x in 0..32u8 {
-                let mut v = Voxel::VACUUM;
-                v.material = if (x + y + z) % 5 == 0 { 3 } else { 1 };
-                v.fluid_type = if y < 3 { 2 } else { 0 };
-                v.fluid_level = if y < 3 { 200 } else { 0 };
-                v.temperature = 290 + u16::from(x);
-                v.pressure = 1000 + u16::from(z) * 10;
+                let material = if (x + y + z) % 5 == 0 { 3 } else { 1 };
+                let fluid_type = if y < 3 { 5 } else { 0 };
+                let fluid_level = if y < 3 { 200 } else { 0 };
+                let v = Voxel::new(
+                    material,
+                    fluid_type,
+                    fluid_level,
+                    290.0 + f32::from(x),
+                    f32::mul_add(f32::from(z), 16.0, 1000.0),
+                );
                 chunk.set(LocalPos::new(x, y, z), v);
             }
         }
@@ -569,13 +575,7 @@ async fn simulated_crash_drop_recovers_exact_blake3_world_hash_from_checkpoint_a
         let mut chunk1 = ChunkData::new(c1);
         chunk1.set(
             LocalPos::new(3, 4, 5),
-            Voxel {
-                material: 5,
-                fluid_type: 0,
-                fluid_level: 0,
-                temperature: 310,
-                pressure: 101,
-            },
+            Voxel::new(5, 0, 0, 310.0, 101_325.0),
         );
         let _ = live.world.insert_chunk(chunk0.clone());
         let _ = live.world.insert_chunk(chunk1.clone());

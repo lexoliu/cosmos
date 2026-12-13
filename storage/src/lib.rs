@@ -1,8 +1,16 @@
+//! `redb`-backed persistence, schema migrations, RLE+`zstd` chunk compression, and WAL crash recovery.
+
+/// Bounded RLE + `zstd` chunk bundle encoder and decoder.
 pub mod codec;
+/// Typed storage, schema, and codec error types.
 pub mod error;
+/// Async bounded-channel command facade for [`StorageWorker`].
 pub mod facade;
+/// `META_TABLE` schema validation and sequential versioned migrations.
 pub mod migrations;
+/// Bitcode-serializable storage records, coordinate keys, and `WorldEvent` WAL types.
 pub mod record;
+/// `spawn_blocking` storage worker actor, database handle, and crash recovery replay.
 pub mod worker;
 
 pub use codec::{

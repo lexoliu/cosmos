@@ -138,14 +138,20 @@ pub struct MachineBlockStateRecord {
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 pub enum MechanicalKindRecord {
     /// Linear piston with maximum extension in metres.
-    Piston { max_extension: u8 },
+    Piston {
+        /// Maximum linear extension in metres.
+        max_extension: u8,
+    },
     /// Rotary motor with maximum angular velocity in rad/s.
     Motor {
         /// Maximum angular velocity in radians per second.
         max_angular_velocity_rad_per_s: f32,
     },
     /// Articulated hinge with maximum angle in radians.
-    Hinge { max_angle_rad: f32 },
+    Hinge {
+        /// Maximum articulation angle in radians.
+        max_angle_rad: f32,
+    },
     /// Continuous rotator.
     Rotator,
 }
@@ -575,19 +581,13 @@ pub fn voxel_from_si(
     temperature_k: f32,
     pressure_pa: f32,
 ) -> Voxel {
-    // Current cosmos-core Voxel uses unscaled integer fields until #15 lands SI accessors.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let temp_u16 = temperature_k.clamp(0.0, f32::from(u16::MAX)).round() as u16;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let press_u16 = pressure_pa.clamp(0.0, f32::from(u16::MAX)).round() as u16;
-    let fluid_u8 = u8::try_from(fluid_type).unwrap_or(u8::MAX);
-    Voxel {
+    Voxel::new(
         material,
-        fluid_type: fluid_u8,
+        fluid_type,
         fluid_level,
-        temperature: temp_u16,
-        pressure: press_u16,
-    }
+        temperature_k,
+        pressure_pa,
+    )
 }
 
 /// Computes a deterministic `blake3` digest over a world's chunks, sparse overlays, and tick.
@@ -617,7 +617,9 @@ pub fn world_blake3_hash(
         match chunk.ext.as_deref() {
             Some(ext) => {
                 hasher.update(&[1u8]);
-                hasher.update(&ext.fluid_type);
+                for &ft in &ext.fluid_type {
+                    hasher.update(&ft.to_le_bytes());
+                }
                 hasher.update(&ext.fluid_level);
                 for &t in &ext.temperature {
                     hasher.update(&t.to_le_bytes());

@@ -295,14 +295,11 @@ pub fn encode_chunk_bundle(
 ) -> Result<ChunkRecord, CodecError> {
     let material_rle = rle_encode_u16(chunk.material.as_slice());
 
-    let ext = chunk.ext.as_deref().map(|ext| {
-        let fluid_types: Vec<u16> = ext.fluid_type.iter().copied().map(u16::from).collect();
-        ChunkExtWirePayload {
-            fluid_type: rle_encode_u16(&fluid_types),
-            fluid_level: rle_encode_u8(&ext.fluid_level),
-            temperature: rle_encode_u16(&ext.temperature),
-            pressure: rle_encode_u16(&ext.pressure),
-        }
+    let ext = chunk.ext.as_deref().map(|ext| ChunkExtWirePayload {
+        fluid_type: rle_encode_u16(&ext.fluid_type),
+        fluid_level: rle_encode_u8(&ext.fluid_level),
+        temperature: rle_encode_u16(&ext.temperature),
+        pressure: rle_encode_u16(&ext.pressure),
     });
 
     let mut latent_vec = latent_heat_j
@@ -378,17 +375,10 @@ fn box_array_u8(vec: Vec<u8>, field: &'static str) -> Result<Box<[u8; CHUNK_VOLU
 }
 
 fn decode_chunk_ext(ext_payload: &ChunkExtWirePayload) -> Result<Box<ChunkExtData>, CodecError> {
-    let fluid_type_u16 = rle_decode_u16(&ext_payload.fluid_type, CHUNK_VOLUME)?;
-    let mut fluid_type_u8 = Vec::with_capacity(CHUNK_VOLUME);
-    for ft in fluid_type_u16 {
-        let narrowed = u8::try_from(ft).map_err(|_| {
-            CodecError::BitcodeDecode(format!(
-                "fluid_type {ft} exceeds current u8 voxel payload width"
-            ))
-        })?;
-        fluid_type_u8.push(narrowed);
-    }
-    let fluid_type = box_array_u8(fluid_type_u8, "fluid_type")?;
+    let fluid_type = box_array_u16(
+        rle_decode_u16(&ext_payload.fluid_type, CHUNK_VOLUME)?,
+        "fluid_type",
+    )?;
     let fluid_level = box_array_u8(
         rle_decode_u8(&ext_payload.fluid_level, CHUNK_VOLUME)?,
         "fluid_level",

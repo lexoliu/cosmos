@@ -874,7 +874,7 @@ struct ImmediateWriteBatch {
 }
 
 impl ImmediateWriteBatch {
-    fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.events.is_empty()
             && self.scripts.is_empty()
             && self.players.is_empty()

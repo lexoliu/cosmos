@@ -2,7 +2,7 @@
 //!
 //! - **Stage A (parallel)**: each active chunk independently proposes inward radial
 //!   falls (`-r_hat`) or diagonal radial-tangent slides exceeding the material's
-//!   angle of repose (`MaterialDef.slide_angle` in radians), tie-breaking diagonals
+//!   angle of repose (`MaterialDef.slide_angle` in SI radians), tie-breaking diagonals
 //!   with `chunk_rng(world_seed, coord, tick, SimSalt::GranularSlide)`.
 //! - **Stage B (sequential deterministic merge)**: all proposals across all chunks
 //!   are sorted strictly by `(radial_altitude_band_ascending, MortonCode(from), MortonCode(to))`
@@ -16,13 +16,11 @@ use rustc_hash::FxHashSet;
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::direction::Direction;
 use cosmos_core::material::{MaterialRegistry, Phase};
-use cosmos_core::voxel::Voxel;
+use cosmos_core::sim::{SimSalt, chunk_rng, rand_core::Rng};
+use cosmos_core::voxel::{VACUUM_MATERIAL_ID, Voxel};
 use cosmos_voxel::VoxelWorld;
 
-use crate::active::sort_chunks_morton;
-use crate::compat::{
-    SimSalt, chunk_rng, material_slide_angle_rad, voxel_fluid_type, world_pos_morton_code,
-};
+use crate::active::{sort_chunks_morton, world_pos_morton_code};
 use crate::fluid::{RADIAL_SHELL_HALF_WIDTH_M, local_gravity_m_s2, radial_altitude_m};
 use crate::thermal::{GravityField, MICROGRAVITY_THRESHOLD_M_S2};
 
@@ -115,7 +113,7 @@ pub fn step_granular_with_config(
         let from_voxel = world.get_voxel(proposal.from);
         let to_voxel = world.get_voxel(proposal.to);
 
-        if from_voxel.material == 0
+        if from_voxel.material == VACUUM_MATERIAL_ID
             || !materials
                 .get(from_voxel.material)
                 .is_some_and(|def| def.granular)
@@ -144,6 +142,7 @@ pub fn step_granular_with_config(
     }
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
 fn collect_chunk_proposals(
     world: &VoxelWorld,
     coord: ChunkCoord,
@@ -165,7 +164,7 @@ fn collect_chunk_proposals(
     for index in 0..CHUNK_VOLUME {
         let local = LocalPos::from_index(index);
         let voxel = chunk.get(local);
-        if voxel.material == 0 {
+        if voxel.material == VACUUM_MATERIAL_ID {
             continue;
         }
         let Some(def) = materials.get(voxel.material) else {
@@ -227,11 +226,11 @@ fn collect_chunk_proposals(
             continue;
         }
 
-        // 2. Diagonal radial-tangent slide when local slope exceeds angle of repose (radians).
+        // 2. Diagonal radial-tangent slide when local slope exceeds angle of repose (SI radians).
         let Some((down_dir, _)) = primary_down else {
             continue;
         };
-        let repose_rad = material_slide_angle_rad(def);
+        let repose_rad = def.slide_angle.max(0.0);
         let mut eligible_diagonals: Vec<WorldPos> = Vec::new();
 
         for tangent_dir in tangent_directions(down_dir) {
@@ -241,7 +240,6 @@ fn collect_chunk_proposals(
             if drop_diag <= 0.0 {
                 continue;
             }
-            // Local cliff slope across 1 m tangent step vs radial drop `drop_diag`.
             let slope_rad = drop_diag.atan2(1.0) as f32;
             if slope_rad <= repose_rad {
                 continue;
@@ -254,7 +252,6 @@ fn collect_chunk_proposals(
         }
 
         if !eligible_diagonals.is_empty() {
-            // Canonicalise candidate order before seeded selection so choice is coordinate-pure.
             eligible_diagonals.sort_unstable_by_key(|&p| world_pos_morton_code(p));
             let pick = (rng.next_u64() as usize) % eligible_diagonals.len();
             proposals.push(GranularProposal {
@@ -269,16 +266,16 @@ fn collect_chunk_proposals(
     proposals
 }
 
-fn step_dir(pos: WorldPos, dir: Direction) -> WorldPos {
+const fn step_dir(pos: WorldPos, dir: Direction) -> WorldPos {
     let (dx, dy, dz) = dir.offset();
     WorldPos {
-        x: pos.x + i64::from(dx),
-        y: pos.y + i64::from(dy),
-        z: pos.z + i64::from(dz),
+        x: pos.x + dx as i64,
+        y: pos.y + dy as i64,
+        z: pos.z + dz as i64,
     }
 }
 
-fn tangent_directions(down: Direction) -> [Direction; 4] {
+const fn tangent_directions(down: Direction) -> [Direction; 4] {
     match down {
         Direction::PosY | Direction::NegY => [
             Direction::PosX,
@@ -305,20 +302,22 @@ fn can_fall_into(source: Voxel, target: Voxel, materials: &MaterialRegistry) -> 
     let source_density = materials
         .get(source.material)
         .map_or(0.0, |def| def.density);
-    if target.material == 0 {
+    if target.material == VACUUM_MATERIAL_ID {
         if target.fluid_level == 0 {
             return true;
         }
-        let fluid_id = voxel_fluid_type(&target);
-        return fluid_id == 0
+        let fluid_id = target.fluid_type;
+        return fluid_id == VACUUM_MATERIAL_ID
             || materials
                 .get(fluid_id)
                 .is_none_or(|def| source_density > def.density);
     }
-    // Legacy fluid-encoded target (pre-#15 callers).
     if target.fluid_level > 0
         && let Some(def) = materials.get(target.material)
-        && matches!(def.phase_at_293k, Phase::Liquid | Phase::Gas)
+        && matches!(
+            def.phase_at_293k,
+            Phase::Liquid | Phase::Gas | Phase::Plasma
+        )
     {
         return source_density > def.density;
     }
@@ -334,45 +333,71 @@ mod tests {
 
     use super::{GranularStepConfig, step_granular, step_granular_with_config};
 
-    #[test]
-    fn granular_voxel_falls_downward_into_air() {
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
+    fn test_materials() -> MaterialRegistry {
+        MaterialRegistry::from_toml_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../assets/materials.toml"
         )))
-        .expect("parse materials");
+        .expect("parse materials")
+    }
+
+    #[test]
+    fn granular_voxel_falls_downward_into_air() {
+        let materials = test_materials();
+        let dirt = materials.id_of("dirt").expect("dirt");
         let mut world = VoxelWorld::new();
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let start = WorldPos { x: 0, y: 1, z: 0 };
         let end = WorldPos { x: 0, y: 0, z: 0 };
-        let _ = world.set_voxel(
-            start,
-            Voxel {
-                material: 2,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(start, Voxel::solid(dirt));
 
         let stats = step_granular(&mut world, &[coord], &materials);
         assert!(stats.downward_swaps >= 1);
-        assert_eq!(world.get_voxel(end).material, 2);
+        assert_eq!(world.get_voxel(end).material, dirt);
         assert_eq!(world.get_voxel(start).material, 0);
     }
 
-    #[test]
-    fn steep_repose_angle_does_not_slide_while_shallow_sand_slides() {
-        const TOML: &str = r#"
-[materials.stone]
+    const REPOSE_TOML: &str = r#"
+[materials.air]
 id = 1
+display_name_key = "material.air"
+density = 1.225
+phase_at_293k = "Gas"
+melting_point = 60.0
+boiling_point = 78.8
+molar_mass = 0.02897
+thermal_conductivity = 0.026
+specific_heat = 1005.0
+latent_heat_fusion = 25000.0
+latent_heat_vaporization = 199000.0
+viscosity = 0.0000181
+emissivity = 0.0
+hardness = 0.0
+tensile_strength = 0.0
+compressive_strength = 0.0
+slide_angle = 0.0
+sound_absorption = [0.01, 0.01, 0.02]
+sound_speed = 343.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [1.0, 1.0, 1.0], roughness = 1.0, metallic = 0.0, emission = 0.0, ior = 1.0003, opacity = 0.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.stone]
+id = 2
+display_name_key = "material.stone"
 density = 2500.0
 phase_at_293k = "Solid"
 melting_point = 1500.0
 boiling_point = 3000.0
+molar_mass = 0.06008
 thermal_conductivity = 2.0
 specific_heat = 800.0
 latent_heat_fusion = 0.0
 latent_heat_vaporization = 0.0
 viscosity = 0.0
+emissivity = 0.9
 hardness = 3.0
 tensile_strength = 5000000.0
 compressive_strength = 100000000.0
@@ -386,16 +411,19 @@ is_farmland = false
 optical = { albedo = [0.5, 0.5, 0.5], roughness = 0.9, metallic = 0.0, emission = 0.0, ior = 1.5, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
 
 [materials.sand]
-id = 2
+id = 3
+display_name_key = "material.sand"
 density = 1600.0
 phase_at_293k = "Solid"
 melting_point = 1700.0
 boiling_point = 2900.0
+molar_mass = 0.06008
 thermal_conductivity = 0.3
 specific_heat = 830.0
 latent_heat_fusion = 0.0
 latent_heat_vaporization = 0.0
 viscosity = 0.0
+emissivity = 0.85
 hardness = 0.2
 tensile_strength = 0.0
 compressive_strength = 0.0
@@ -409,16 +437,19 @@ is_farmland = false
 optical = { albedo = [0.8, 0.72, 0.52], roughness = 0.95, metallic = 0.0, emission = 0.0, ior = 1.5, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
 
 [materials.wet_clay]
-id = 3
+id = 4
+display_name_key = "material.clay"
 density = 1800.0
 phase_at_293k = "Solid"
 melting_point = 1600.0
 boiling_point = 2900.0
+molar_mass = 0.06008
 thermal_conductivity = 0.5
 specific_heat = 900.0
 latent_heat_fusion = 0.0
 latent_heat_vaporization = 0.0
 viscosity = 0.0
+emissivity = 0.9
 hardness = 0.3
 tensile_strength = 0.0
 compressive_strength = 0.0
@@ -431,25 +462,18 @@ is_soil = false
 is_farmland = false
 optical = { albedo = [0.5, 0.4, 0.35], roughness = 0.95, metallic = 0.0, emission = 0.0, ior = 1.5, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
 "#;
-        let materials = MaterialRegistry::from_toml_str(TOML).expect("parse materials");
+
+    #[test]
+    fn steep_repose_angle_does_not_slide_while_shallow_sand_slides() {
+        let materials = MaterialRegistry::from_toml_str(REPOSE_TOML).expect("parse materials");
+        let stone = materials.id_of("stone").expect("stone");
+        let sand = materials.id_of("sand").expect("sand");
+        let wet_clay = materials.id_of("wet_clay").expect("wet_clay");
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
 
-        // Sand perched on a single stone pillar slides diagonally (0.55 rad < pi/4).
         let mut sand_world = VoxelWorld::new();
-        let _ = sand_world.set_voxel(
-            WorldPos { x: 5, y: 5, z: 5 },
-            Voxel {
-                material: 1,
-                ..Voxel::VACUUM
-            },
-        );
-        let _ = sand_world.set_voxel(
-            WorldPos { x: 5, y: 6, z: 5 },
-            Voxel {
-                material: 2,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = sand_world.set_voxel(WorldPos { x: 5, y: 5, z: 5 }, Voxel::solid(stone));
+        let _ = sand_world.set_voxel(WorldPos { x: 5, y: 6, z: 5 }, Voxel::solid(sand));
         let sand_stats = step_granular_with_config(
             &mut sand_world,
             &[coord],
@@ -466,22 +490,9 @@ optical = { albedo = [0.5, 0.4, 0.35], roughness = 0.95, metallic = 0.0, emissio
             0
         );
 
-        // Wet clay (repose 1.1 rad > pi/4) stays stable on the same pillar.
         let mut clay_world = VoxelWorld::new();
-        let _ = clay_world.set_voxel(
-            WorldPos { x: 5, y: 5, z: 5 },
-            Voxel {
-                material: 1,
-                ..Voxel::VACUUM
-            },
-        );
-        let _ = clay_world.set_voxel(
-            WorldPos { x: 5, y: 6, z: 5 },
-            Voxel {
-                material: 3,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = clay_world.set_voxel(WorldPos { x: 5, y: 5, z: 5 }, Voxel::solid(stone));
+        let _ = clay_world.set_voxel(WorldPos { x: 5, y: 6, z: 5 }, Voxel::solid(wet_clay));
         let clay_stats = step_granular_with_config(
             &mut clay_world,
             &[coord],
@@ -495,7 +506,7 @@ optical = { albedo = [0.5, 0.4, 0.35], roughness = 0.95, metallic = 0.0, emissio
         assert_eq!(clay_stats.diagonal_swaps, 0);
         assert_eq!(
             clay_world.get_voxel(WorldPos { x: 5, y: 6, z: 5 }).material,
-            3
+            wet_clay
         );
     }
 }

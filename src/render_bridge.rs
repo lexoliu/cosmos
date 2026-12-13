@@ -43,13 +43,13 @@ impl RenderBridge {
     ///
     /// Returns whether anything changed.
     pub fn sync_world(&mut self, world: &mut VoxelWorld) -> bool {
-        let dirty = world.dirty_chunks().collect::<Vec<_>>();
+        let dirty = world.take_render_dirty();
         if dirty.is_empty() {
             return false;
         }
 
         let mut uploads = Vec::with_capacity(dirty.len());
-        for coord in dirty {
+        for coord in dirty.into_keys() {
             match world.get_chunk(coord) {
                 Some(chunk) => {
                     let s64 = self.s64_builder.build_for_chunk_material(&chunk.material);
@@ -66,7 +66,6 @@ impl RenderBridge {
             }
         }
         self.chunk_gpu.apply_uploads(uploads);
-        world.clear_dirty();
 
         self.scene_words = pack_scene_words(&self.chunk_gpu);
         self.generation += 1;

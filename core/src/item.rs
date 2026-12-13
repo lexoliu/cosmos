@@ -455,18 +455,30 @@ mod tests {
 
     #[test]
     fn items_asset_loads() {
+        let materials = crate::material::MaterialRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/materials.toml"
+        )))
+        .expect("parse materials.toml");
+        let wood_material = materials.id_of("wood").expect("wood material");
         let items = ItemRegistry::from_toml_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../assets/items.toml"
         )))
         .expect("parse items.toml");
         let (wood_id, wood) = items.get_by_name("wood_block").expect("wood item");
-        assert_eq!(wood.material, Some(5));
-        assert_eq!(items.material_of(wood_id), Some(5));
+        assert_eq!(wood.material, Some(wood_material));
+        assert_eq!(items.material_of(wood_id), Some(wood_material));
     }
 
     #[test]
     fn inventory_stacks_material_items_and_tracks_material_counts() {
+        let materials = crate::material::MaterialRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/materials.toml"
+        )))
+        .expect("parse materials.toml");
+        let wood_material = materials.id_of("wood").expect("wood material");
         let items = ItemRegistry::from_toml_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../assets/items.toml"
@@ -487,7 +499,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(inventory.count_item(wood_id), 40);
-        assert_eq!(inventory.count_material(&items, 5), 40);
+        assert_eq!(inventory.count_material(&items, wood_material), 40);
     }
 
     #[test]

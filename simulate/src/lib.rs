@@ -1,17 +1,29 @@
+//! Deterministic voxel simulation subsystems for Cosmos.
+//!
+//! Includes active-chunk scheduling, 3D thermal transport, enthalpy-conserving
+//! phase change, fluids, granular media, combustion, chemistry, and weather.
+
+/// Per-subsystem active-chunk tracking and checkerboard Morton scheduling.
 pub mod active;
+/// Oxygen-coupled combustion passes.
 pub mod burning;
+/// Pairwise interface chemical reactions.
 pub mod chemistry;
-pub(crate) mod compat;
+/// Liquid and gas radial fluid solver.
 pub mod fluid;
+/// Falling and sliding granular material solver.
 pub mod granular;
+/// Pressure-adjusted Clausius-Clapeyron phase-change solver.
 pub mod phase;
+/// 3D thermal conduction, radial Rayleigh convection, and Stefan-Boltzmann radiation.
 pub mod thermal;
+/// Planetary wind and precipitation simulation.
 pub mod weather;
 
 pub use active::{
     ActiveChunks, CHECKERBOARD_COLORS, DEFAULT_IDLE_SLEEP_TICKS, SimKind, checkerboard_color,
     checkerboard_groups_from_slice, chunk_morton_code, dispatch_checkerboard_par,
-    sort_chunks_morton,
+    local_morton_code, sort_chunks_morton, world_pos_morton_code,
 };
 pub use burning::{
     AIR_OXYGEN_MASS_FRACTION, AIR_OXYGEN_MOLE_FRACTION, BurningState, BurningStepConfig,
@@ -22,8 +34,9 @@ pub use burning::{
 pub use chemistry::{ChemistryStepStats, step_chemistry, step_chemistry_with_materials};
 pub use fluid::{
     FLUID_FLOW_COEFF, FLUID_KINEMATIC_VISCOSITY_REF_M2_S, FluidStepConfig, FluidStepStats,
-    RADIAL_SHELL_HALF_WIDTH_M, fluid_transfer_rate, hydrostatic_potential_m, ideal_gas_pressure_pa,
-    local_gravity_m_s2, radial_altitude_m, step_fluid, update_gas_pressure,
+    GAS_LEVEL_TO_DENSITY_SCALE, RADIAL_SHELL_HALF_WIDTH_M, fluid_transfer_rate,
+    hydrostatic_potential_m, ideal_gas_pressure_pa, local_gravity_m_s2, radial_altitude_m,
+    step_fluid, update_gas_pressure,
 };
 pub use granular::{
     GranularStepConfig, GranularStepStats, step_granular, step_granular_with_config,
@@ -63,17 +76,11 @@ mod tests {
             "/../assets/materials.toml"
         )))
         .expect("parse materials");
+        let water = materials.id_of("water").expect("water material");
         let mut world = VoxelWorld::new();
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let pos = WorldPos { x: 0, y: 0, z: 0 };
-        let _ = world.set_voxel(
-            pos,
-            Voxel {
-                material: 4,
-                temperature: 400,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(pos, Voxel::solid(water).with_temperature_kelvin(400.0));
 
         let stats = step_phase_change(&mut world, &[coord], &materials);
         assert!(stats.changed_voxels >= 1);

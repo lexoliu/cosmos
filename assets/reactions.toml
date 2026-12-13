@@ -1,15 +1,56 @@
+# Adjacent-voxel chemical reactions in strict SI units.
+# enthalpy_per_voxel_j > 0 is exothermic (releases heat), < 0 is endothermic.
+
+# Lava (18) quenched by water (5) -> stone (2) + air/steam (1)
+[[reactions]]
+reactant_a = 18
+reactant_b = 5
+min_temp_k = 373.15
+product_a = 2
+product_b = 1
+enthalpy_per_voxel_j = -1500000000.0
+
+# Sand (20) vitrified by lava (18) -> glass (25) + stone (2)
+[[reactions]]
+reactant_a = 20
+reactant_b = 18
+min_temp_k = 1400.0
+product_a = 25
+product_b = 2
+enthalpy_per_voxel_j = -450000000.0
+
+# Acid (31) corroding iron (4) -> hydrogen (14) + ash (15)
+[[reactions]]
+reactant_a = 31
+reactant_b = 4
+min_temp_k = 280.0
+product_a = 14
+product_b = 15
+enthalpy_per_voxel_j = 320000000.0
+
+# Iron ore (9) reduced by coal (26) -> iron (4) + carbon_dioxide (13)
+[[reactions]]
+reactant_a = 9
+reactant_b = 26
+min_temp_k = 1100.0
+product_a = 4
+product_b = 13
+enthalpy_per_voxel_j = 400000000.0
+
+# Copper ore (27) reduced by coal (26) -> copper (28) + carbon_dioxide (13)
+[[reactions]]
+reactant_a = 27
+reactant_b = 26
+min_temp_k = 1000.0
+product_a = 28
+product_b = 13
+enthalpy_per_voxel_j = 350000000.0
+
+# Stone (2) dissolved by acid (31) -> sand (20) + carbon_dioxide (13)
 [[reactions]]
 reactant_a = 2
-reactant_b = 4
-min_temp = 350
-product_a = 2
-product_b = 4
-heat_delta = -25
-
-[[reactions]]
-reactant_a = 1
-reactant_b = 4
-min_temp = 1200
-product_a = 2
-product_b = 4
-heat_delta = -180
+reactant_b = 31
+min_temp_k = 280.0
+product_a = 20
+product_b = 13
+enthalpy_per_voxel_j = 120000000.0

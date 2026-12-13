@@ -1,5 +1,5 @@
-//! Built-in `REFERENCE_MODE` compute path tracer, AgX lossless PNG export, and
-//! linear-HDR golden comparison harness.
+//! Built-in `REFERENCE_MODE` compute path tracer, `AgX` lossless PNG export,
+//! and linear-HDR golden comparison harness.
 //!
 //! Shares the real-time S64 traversal (`common/scene.wgsl`), material palette
 //! (`common/material.wgsl`), Cook-Torrance GGX BRDF (`common/brdf.wgsl`),
@@ -7,9 +7,6 @@
 //! (`common/sky.wgsl`). Bypasses temporal reprojection, half-resolution
 //! GI/reflections, spatial denoising, DRS/upscaling, bloom, and eye adaptation
 //! to produce unbiased pre-tonemap linear-HDR ground truth.
-//!
-//! Note: `cosmos-test-harness::reference` can re-export this module directly
-//! once workspace test-harness integration lands.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -49,7 +46,7 @@ pub struct ReferenceConfig {
     /// Apply aerial perspective extinction + in-scatter on primary hits to match
     /// the real-time `atmosphere.wgsl` output space.
     pub enable_aerial_perspective: bool,
-    /// Linear exposure multiplier used when exporting an AgX-tonemapped PNG.
+    /// Linear exposure multiplier used when exporting an `AgX`-tonemapped PNG.
     pub exposure: f32,
 }
 
@@ -125,14 +122,47 @@ impl Default for ReferenceCamera {
 /// Pre-tonemap linear-HDR `f32` RGB radiance image.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinearHdrImage {
+    /// Image width in pixels.
     pub width: u32,
+    /// Image height in pixels.
     pub height: u32,
     /// Row-major linear-HDR RGB radiance pixels (`width * height` entries).
     pub pixels: Vec<[f32; 3]>,
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "input is clamped to [0.0, 1.0] before multiplying by 255.0"
+)]
+fn unit_to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "pixel counts fit cleanly in f64 mantissa and image metrics are f32"
+)]
+fn mean_f32(sum: f64, count: usize) -> f32 {
+    (sum / count as f64) as f32
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "pixel counts fit cleanly in f64 mantissa and RMSE metrics are f32"
+)]
+fn rmse_f32(sq_sum: f64, count: usize) -> f32 {
+    (sq_sum / count as f64).sqrt() as f32
+}
+
 impl LinearHdrImage {
     /// Construct a linear-HDR image, asserting buffer dimensions match.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pixels.len() != width * height`.
     #[must_use]
     pub fn new(width: u32, height: u32, pixels: Vec<[f32; 3]>) -> Self {
         assert_eq!(
@@ -168,7 +198,7 @@ impl LinearHdrImage {
             return 0.0;
         }
         let sum: f64 = self.pixels.iter().map(|&px| f64::from(luminance(px))).sum();
-        (sum / self.pixels.len() as f64) as f32
+        mean_f32(sum, self.pixels.len())
     }
 
     /// Maximum Rec. 709 luminance across all pixels.
@@ -180,7 +210,7 @@ impl LinearHdrImage {
             .fold(0.0_f32, f32::max)
     }
 
-    /// Apply AgX tone mapping (matching `assets/shaders/common/tonemap.wgsl`)
+    /// Apply `AgX` tone mapping (matching `assets/shaders/common/tonemap.wgsl`)
     /// at `exposure` and quantize to display-referred 8-bit RGB.
     #[must_use]
     pub fn to_agx_rgb8(&self, exposure: f32) -> PresentedRgbFrame {
@@ -189,9 +219,9 @@ impl LinearHdrImage {
         for &px in &self.pixels {
             let exposed = [px[0] * scale, px[1] * scale, px[2] * scale];
             let ldr = agx_tonemap_rgb(exposed);
-            rgb.push((ldr[0].clamp(0.0, 1.0) * 255.0).round() as u8);
-            rgb.push((ldr[1].clamp(0.0, 1.0) * 255.0).round() as u8);
-            rgb.push((ldr[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+            rgb.push(unit_to_u8(ldr[0]));
+            rgb.push(unit_to_u8(ldr[1]));
+            rgb.push(unit_to_u8(ldr[2]));
         }
         PresentedRgbFrame {
             width: self.width,
@@ -200,14 +230,19 @@ impl LinearHdrImage {
         }
     }
 
-    /// Encode this linear-HDR image as an AgX-tonemapped lossless 8-bit RGB PNG.
+    /// Encode this linear-HDR image as an `AgX`-tonemapped lossless 8-bit RGB PNG.
     #[must_use]
     pub fn encode_agx_png(&self, exposure: f32) -> Vec<u8> {
         let frame = self.to_agx_rgb8(exposure);
         encode_rgb8_png(frame.width, frame.height, &frame.rgb)
     }
 
-    /// Write an AgX-tonemapped lossless PNG screenshot to `path`.
+    /// Write an `AgX`-tonemapped lossless PNG screenshot to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if parent directories cannot be created or the PNG
+    /// file cannot be written.
     pub fn write_agx_png(&self, path: impl AsRef<Path>, exposure: f32) -> std::io::Result<()> {
         if let Some(parent) = path.as_ref().parent()
             && !parent.as_os_str().is_empty()
@@ -221,7 +256,7 @@ impl LinearHdrImage {
 /// Rec. 709 linear luminance.
 #[must_use]
 pub fn luminance(rgb: [f32; 3]) -> f32 {
-    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+    0.2126_f32.mul_add(rgb[0], 0.7152_f32.mul_add(rgb[1], 0.0722 * rgb[2]))
 }
 
 /// CPU port of `agx_tonemap` in `assets/shaders/common/tonemap.wgsl`.
@@ -237,15 +272,35 @@ pub fn agx_tonemap_rgb(color_in: [f32; 3]) -> [f32; 3] {
     fn agx_curve(x: f32) -> f32 {
         let x2 = x * x;
         let x4 = x2 * x2;
-        15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x
-            - 0.00232
+        15.5_f32.mul_add(
+            x4 * x2,
+            (-40.14_f32).mul_add(
+                x4 * x,
+                31.96_f32.mul_add(
+                    x4,
+                    (-6.868_f32).mul_add(
+                        x2 * x,
+                        0.4298_f32.mul_add(x2, 0.1191_f32.mul_add(x, -0.00232)),
+                    ),
+                ),
+            ),
+        )
     }
 
     // Column-major matrix product matching WGSL `AGX_INSET * color_in`.
     let inset = [
-        0.842_479_06 * color_in[0] + 0.078_433_6 * color_in[1] + 0.079_223_75 * color_in[2],
-        0.042_328_24 * color_in[0] + 0.878_468_63 * color_in[1] + 0.079_166_13 * color_in[2],
-        0.042_375_65 * color_in[0] + 0.078_433_6 * color_in[1] + 0.879_143 * color_in[2],
+        0.842_479_06_f32.mul_add(
+            color_in[0],
+            0.078_433_6_f32.mul_add(color_in[1], 0.079_223_75 * color_in[2]),
+        ),
+        0.042_328_24_f32.mul_add(
+            color_in[0],
+            0.878_468_63_f32.mul_add(color_in[1], 0.079_166_13 * color_in[2]),
+        ),
+        0.042_375_65_f32.mul_add(
+            color_in[0],
+            0.078_433_6_f32.mul_add(color_in[1], 0.879_143 * color_in[2]),
+        ),
     ];
 
     let mut curved = [0.0_f32; 3];
@@ -257,67 +312,90 @@ pub fn agx_tonemap_rgb(color_in: [f32; 3]) -> [f32; 3] {
 
     let luma = luminance(curved);
     let looked = [
-        (luma + AGX_LOOK_SATURATION * (curved[0].max(0.0).powf(AGX_LOOK_POWER) - luma)).max(0.0),
-        (luma + AGX_LOOK_SATURATION * (curved[1].max(0.0).powf(AGX_LOOK_POWER) - luma)).max(0.0),
-        (luma + AGX_LOOK_SATURATION * (curved[2].max(0.0).powf(AGX_LOOK_POWER) - luma)).max(0.0),
+        AGX_LOOK_SATURATION
+            .mul_add(curved[0].max(0.0).powf(AGX_LOOK_POWER) - luma, luma)
+            .max(0.0),
+        AGX_LOOK_SATURATION
+            .mul_add(curved[1].max(0.0).powf(AGX_LOOK_POWER) - luma, luma)
+            .max(0.0),
+        AGX_LOOK_SATURATION
+            .mul_add(curved[2].max(0.0).powf(AGX_LOOK_POWER) - luma, luma)
+            .max(0.0),
     ];
 
     // Column-major matrix product matching WGSL `AGX_OUTSET * color`.
     [
-        (1.196_879 * looked[0] - 0.052_896_85 * looked[1] - 0.052_971_635 * looked[2])
+        1.196_879_f32
+            .mul_add(
+                looked[0],
+                (-0.052_896_85_f32).mul_add(looked[1], -0.052_971_635 * looked[2]),
+            )
             .clamp(0.0, 1.0),
-        (-0.098_020_88 * looked[0] + 1.151_903_1 * looked[1] - 0.098_043_45 * looked[2])
+        (-0.098_020_88_f32)
+            .mul_add(
+                looked[0],
+                1.151_903_1_f32.mul_add(looked[1], -0.098_043_45 * looked[2]),
+            )
             .clamp(0.0, 1.0),
-        (-0.099_029_74 * looked[0] - 0.098_961_18 * looked[1] + 1.151_073_7 * looked[2])
+        (-0.099_029_74_f32)
+            .mul_add(
+                looked[0],
+                (-0.098_961_18_f32).mul_add(looked[1], 1.151_073_7 * looked[2]),
+            )
             .clamp(0.0, 1.0),
     ]
 }
 
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn png_adler32(bytes: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65_521;
+    let mut s1 = 1_u32;
+    let mut s2 = 0_u32;
+    for &byte in bytes {
+        s1 = (s1 + u32::from(byte)) % MOD_ADLER;
+        s2 = (s2 + s1) % MOD_ADLER;
+    }
+    (s2 << 16) | s1
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+    let len = u32::try_from(data.len()).expect("PNG chunk length overflowed u32");
+    out.extend_from_slice(&len.to_be_bytes());
+    let crc_start = out.len();
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
+    let crc = png_crc32(&out[crc_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
 /// Encode raw 8-bit RGB pixels into a spec-compliant lossless PNG byte stream
 /// using RFC 1950/1951 uncompressed zlib stored blocks.
+///
+/// # Panics
+///
+/// Panics if `rgb.len() != width * height * 3` or if the encoded chunk length
+/// exceeds `u32::MAX`.
 #[must_use]
 pub fn encode_rgb8_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    const MAX_STORED_BLOCK: usize = 65_535;
+
     assert_eq!(
         rgb.len(),
         (width as usize) * (height as usize) * 3,
         "PNG RGB buffer size mismatch"
     );
-
-    const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-    const MAX_STORED_BLOCK: usize = 65_535;
-
-    fn crc32(bytes: &[u8]) -> u32 {
-        let mut crc = 0xFFFF_FFFF_u32;
-        for &byte in bytes {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
-        !crc
-    }
-
-    fn adler32(bytes: &[u8]) -> u32 {
-        const MOD_ADLER: u32 = 65_521;
-        let mut s1 = 1_u32;
-        let mut s2 = 0_u32;
-        for &byte in bytes {
-            s1 = (s1 + u32::from(byte)) % MOD_ADLER;
-            s2 = (s2 + s1) % MOD_ADLER;
-        }
-        (s2 << 16) | s1
-    }
-
-    fn write_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-        let len = u32::try_from(data.len()).expect("PNG chunk length overflowed u32");
-        out.extend_from_slice(&len.to_be_bytes());
-        let crc_start = out.len();
-        out.extend_from_slice(chunk_type);
-        out.extend_from_slice(data);
-        let crc = crc32(&out[crc_start..]);
-        out.extend_from_slice(&crc.to_be_bytes());
-    }
 
     let row_bytes = (width as usize) * 3;
     let mut raw_scanlines = Vec::with_capacity((height as usize) * (1 + row_bytes));
@@ -350,7 +428,7 @@ pub fn encode_rgb8_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
             offset = end;
         }
     }
-    zlib.extend_from_slice(&adler32(&raw_scanlines).to_be_bytes());
+    zlib.extend_from_slice(&png_adler32(&raw_scanlines).to_be_bytes());
 
     let mut png = Vec::with_capacity(64 + zlib.len());
     png.extend_from_slice(&PNG_SIGNATURE);
@@ -363,9 +441,9 @@ pub fn encode_rgb8_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     ihdr[10] = 0; // compression method
     ihdr[11] = 0; // filter method
     ihdr[12] = 0; // interlace method
-    write_chunk(&mut png, b"IHDR", &ihdr);
-    write_chunk(&mut png, b"IDAT", &zlib);
-    write_chunk(&mut png, b"IEND", &[]);
+    write_png_chunk(&mut png, *b"IHDR", &ihdr);
+    write_png_chunk(&mut png, *b"IDAT", &zlib);
+    write_png_chunk(&mut png, *b"IEND", &[]);
     png
 }
 
@@ -392,8 +470,11 @@ pub struct LinearHdrMetrics {
 /// Tolerance bounds for [`SnapshotTest`] linear-HDR comparisons.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinearHdrTolerance {
+    /// Maximum permitted mean per-pixel relative L1 radiance error.
     pub max_relative_l1: f32,
+    /// Maximum permitted log-luminance RMSE.
     pub max_log_luminance_rmse: f32,
+    /// Maximum permitted 95th-percentile per-pixel relative L1 error.
     pub max_p95_relative_error: f32,
 }
 
@@ -411,18 +492,23 @@ impl LinearHdrTolerance {
 }
 
 /// Compute linear-HDR radiance error metrics between `reference` and `realtime`.
+///
+/// # Panics
+///
+/// Panics if `reference` and `realtime` have different dimensions.
 #[must_use]
 pub fn compare_linear_hdr(
     reference: &LinearHdrImage,
     realtime: &LinearHdrImage,
 ) -> LinearHdrMetrics {
+    const REL_EPS: f32 = 0.1;
+
     assert_eq!(
         (reference.width, reference.height),
         (realtime.width, realtime.height),
         "linear-HDR comparison requires identical dimensions"
     );
 
-    const REL_EPS: f32 = 0.1;
     let count = reference.pixels.len();
     if count == 0 {
         return LinearHdrMetrics {
@@ -455,11 +541,11 @@ pub fn compare_linear_hdr(
 
         let lum_r = luminance(r).max(0.0);
         let lum_t = luminance(t).max(0.0);
-        let d_log = (1.0 + lum_t).ln() - (1.0 + lum_r).ln();
+        let d_log = lum_t.ln_1p() - lum_r.ln_1p();
         log_lum_sq_sum += f64::from(d_log * d_log);
 
         let denom = lum_r + REL_EPS;
-        let mean_ch_sq = (dr * dr + dg * dg + db * db) / 3.0;
+        let mean_ch_sq = dr.mul_add(dr, dg.mul_add(dg, db * db)) / 3.0;
         rel_sq_sum += f64::from(mean_ch_sq / (denom * denom));
     }
 
@@ -467,9 +553,9 @@ pub fn compare_linear_hdr(
     let p95_idx = ((count - 1) * 95) / 100;
 
     LinearHdrMetrics {
-        relative_l1: (rel_l1_sum / count as f64) as f32,
-        log_luminance_rmse: (log_lum_sq_sum / count as f64).sqrt() as f32,
-        relative_rmse: (rel_sq_sum / count as f64).sqrt() as f32,
+        relative_l1: mean_f32(rel_l1_sum, count),
+        log_luminance_rmse: rmse_f32(log_lum_sq_sum, count),
+        relative_rmse: rmse_f32(rel_sq_sum, count),
         p95_relative_error: per_pixel_rel[p95_idx],
         max_abs_diff,
         mean_reference_luminance: reference.mean_luminance(),
@@ -478,6 +564,10 @@ pub fn compare_linear_hdr(
 }
 
 /// Render a false-color diff heatmap PNG highlighting per-pixel linear-HDR error.
+///
+/// # Panics
+///
+/// Panics if `reference` and `realtime` have different dimensions.
 #[must_use]
 pub fn encode_diff_heatmap_png(reference: &LinearHdrImage, realtime: &LinearHdrImage) -> Vec<u8> {
     assert_eq!(
@@ -489,9 +579,9 @@ pub fn encode_diff_heatmap_png(reference: &LinearHdrImage, realtime: &LinearHdrI
         let diff = (t[0] - r[0]).abs() + (t[1] - r[1]).abs() + (t[2] - r[2]).abs();
         let denom = r[0].abs() + r[1].abs() + r[2].abs() + 0.1;
         let err = (diff / denom).clamp(0.0, 1.0);
-        let red = (err * 255.0).round() as u8;
-        let green = ((1.0 - (err - 0.5).abs() * 2.0).max(0.0) * 180.0).round() as u8;
-        let blue = ((1.0 - err) * 64.0).round() as u8;
+        let red = unit_to_u8(err);
+        let green = unit_to_u8(((err - 0.5).abs().mul_add(-2.0, 1.0).max(0.0)) * (180.0 / 255.0));
+        let blue = unit_to_u8((1.0 - err) * (64.0 / 255.0));
         rgb.extend_from_slice(&[red, green, blue]);
     }
     encode_rgb8_png(reference.width, reference.height, &rgb)
@@ -513,8 +603,11 @@ struct ReferenceParams {
 /// Borrowed GPU scene storage buffers traced by [`ReferenceRenderer::render_buffers`].
 #[derive(Debug, Clone, Copy)]
 pub struct ReferenceSceneBuffers<'a> {
+    /// Packed S64 scene storage buffer (`@binding(1)`).
     pub scene_buffer: &'a wgpu::Buffer,
+    /// Uploaded [`MaterialGpu`] palette storage buffer (`@binding(15)`).
     pub material_palette: &'a wgpu::Buffer,
+    /// Optional distant [`PlanetImpostorGpu`] storage buffer (`@binding(4)`).
     pub planet_impostors: Option<&'a wgpu::Buffer>,
 }
 
@@ -522,8 +615,11 @@ pub struct ReferenceSceneBuffers<'a> {
 /// [`ReferenceRenderer::render_scene_words`].
 #[derive(Debug, Clone, Copy)]
 pub struct ReferenceSceneData<'a> {
+    /// Hash-indexed packed S64 scene words.
     pub scene_words: &'a [u32],
+    /// Material optical palette indexed by `MaterialId`.
     pub palette: &'a [MaterialGpu],
+    /// Distant spherical planet impostors beyond the 4 km voxel horizon.
     pub impostors: &'a [PlanetImpostorGpu],
 }
 
@@ -536,6 +632,43 @@ pub struct ReferenceRenderer {
     params_buffer: wgpu::Buffer,
     ref_params_buffer: wgpu::Buffer,
     empty_impostors: wgpu::Buffer,
+}
+
+fn readback_accum_buffer(
+    device: &wgpu::Device,
+    readback: &wgpu::Buffer,
+    width: u32,
+    height: u32,
+) -> LinearHdrImage {
+    let slice = readback.slice(..);
+    let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mapped_clone = mapped.clone();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        *mapped_clone
+            .lock()
+            .expect("reference readback callback lock poisoned") = Some(result);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    mapped
+        .lock()
+        .expect("reference readback result lock poisoned")
+        .take()
+        .expect("reference readback callback did not run")
+        .expect("reference readback failed");
+
+    let raw_bytes = slice.get_mapped_range();
+    let accum: &[[f32; 4]] = cast_slice(&raw_bytes);
+    let pixels = accum
+        .iter()
+        .map(|&v| {
+            let inv = 1.0 / v[3].max(1.0);
+            [v[0] * inv, v[1] * inv, v[2] * inv]
+        })
+        .collect();
+    drop(raw_bytes);
+    readback.unmap();
+
+    LinearHdrImage::new(width, height, pixels)
 }
 
 impl ReferenceRenderer {
@@ -609,6 +742,10 @@ impl ReferenceRenderer {
 
     /// Trace the GPU scene buffers directly and read back the pre-tonemap
     /// linear-HDR `f32` radiance image.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `config.width == 0`, `config.height == 0`, or GPU readback fails.
     #[must_use]
     pub fn render_buffers(
         &self,
@@ -713,35 +850,7 @@ impl ReferenceRenderer {
             sample_index += batch;
         }
 
-        let slice = readback.slice(..);
-        let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let mapped_clone = mapped.clone();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            *mapped_clone
-                .lock()
-                .expect("reference readback callback lock poisoned") = Some(result);
-        });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        mapped
-            .lock()
-            .expect("reference readback result lock poisoned")
-            .take()
-            .expect("reference readback callback did not run")
-            .expect("reference readback failed");
-
-        let raw_bytes = slice.get_mapped_range();
-        let accum: &[[f32; 4]] = cast_slice(&raw_bytes);
-        let pixels = accum
-            .iter()
-            .map(|&v| {
-                let inv = 1.0 / v[3].max(1.0);
-                [v[0] * inv, v[1] * inv, v[2] * inv]
-            })
-            .collect();
-        drop(raw_bytes);
-        readback.unmap();
-
-        LinearHdrImage::new(config.width, config.height, pixels)
+        readback_accum_buffer(device, &readback, config.width, config.height)
     }
 
     /// Render the exact scene, camera, material palette, and planet impostors
@@ -769,6 +878,10 @@ impl ReferenceRenderer {
 
     /// Convenience helper that uploads packed scene words, material palette, and
     /// optional planet impostors and traces a reference frame.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `scene.palette` is empty or `config` dimensions are zero.
     #[must_use]
     pub fn render_scene_words(
         &self,
@@ -827,15 +940,22 @@ impl ReferenceRenderer {
 pub enum SnapshotVerdict {
     /// Real-time linear-HDR radiance matched the path-traced reference within tolerance.
     Match {
+        /// Computed linear-HDR radiance error metrics.
         metrics: LinearHdrMetrics,
+        /// Ground-truth linear-HDR radiance rendered in `REFERENCE_MODE`.
         reference_hdr: LinearHdrImage,
+        /// Pre-post-process linear-HDR radiance captured from the real-time graph.
         realtime_hdr: LinearHdrImage,
     },
     /// Real-time linear-HDR radiance exceeded the configured tolerance.
     Mismatch {
+        /// Computed linear-HDR radiance error metrics.
         metrics: LinearHdrMetrics,
+        /// Ground-truth linear-HDR radiance rendered in `REFERENCE_MODE`.
         reference_hdr: LinearHdrImage,
+        /// Pre-post-process linear-HDR radiance captured from the real-time graph.
         realtime_hdr: LinearHdrImage,
+        /// Path to the generated false-color PNG diff heatmap.
         diff_image_path: PathBuf,
     },
 }
@@ -860,14 +980,23 @@ impl SnapshotVerdict {
 /// the `REFERENCE_MODE` path tracer (spec 10).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SnapshotTest {
+    /// Stable test scene name used for golden/diff artifact filenames.
     pub name: &'static str,
+    /// Presenter scene preset index (`1` = `FirstVoxel`, `2` = `LargeVoxel`).
     pub preset: u32,
+    /// Target capture width in pixels.
     pub width: u32,
+    /// Target capture height in pixels.
     pub height: u32,
+    /// Temporal warmup frames run through the real-time graph prior to capture.
     pub warmup_frames: u32,
+    /// Path-traced reference samples per pixel.
     pub reference_spp: u32,
+    /// Path-traced maximum indirect bounce depth.
     pub max_bounces: u32,
+    /// Radiance error tolerance thresholds.
     pub tolerance: LinearHdrTolerance,
+    /// Exposure multiplier for lossless `AgX` PNG export.
     pub exposure: f32,
 }
 
@@ -877,7 +1006,7 @@ impl SnapshotTest {
     /// through `reference`, and evaluate linear-HDR radiance tolerances.
     ///
     /// When `UPDATE_GOLDEN=1` is set in the environment, also writes a lossless
-    /// AgX-tonemapped PNG reference baseline under `tests/golden/{name}.png`.
+    /// `AgX`-tonemapped PNG reference baseline under `tests/golden/{name}.png`.
     #[must_use]
     pub fn run(
         &self,
@@ -933,7 +1062,7 @@ impl SnapshotTest {
     }
 }
 
-fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+const fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -946,7 +1075,7 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+const fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,

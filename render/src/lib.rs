@@ -1,3 +1,8 @@
+//! Compute-driven 3D voxel renderer for Cosmos.
+//!
+//! Provides the Sparse 64-Tree (S64) hierarchy, persistent GPU scene arena,
+//! and compute-only HDR/sRGB surface presentation pipeline.
+
 #![forbid(unsafe_code)]
 
 pub mod arena;

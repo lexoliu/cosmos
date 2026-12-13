@@ -56,6 +56,10 @@ impl PlanetImpostorGpu {
         camera_origin_m: [i64; 3],
         camera_offset_m: [f32; 3],
     ) -> Self {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "camera-relative planet distances intentionally lower from i64 metres to f32 for GPU shaders"
+        )]
         let rel = [
             (desc.center_m[0] - camera_origin_m[0]) as f32 - camera_offset_m[0],
             (desc.center_m[1] - camera_origin_m[1]) as f32 - camera_offset_m[1],

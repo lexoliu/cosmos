@@ -16,6 +16,7 @@ use crate::s64::{ChunkRebuildResult, S64, S64Lod};
 /// A chunk resident on the GPU, together with the S64 tree that describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkGpu {
+    /// World chunk coordinate.
     pub coord: ChunkCoord,
     s64_data: Box<[u64]>,
 }
@@ -44,16 +45,20 @@ impl ChunkGpu {
 /// A chunk's freshly built S64 tree, on its way to the resident set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkUpload {
+    /// World chunk coordinate.
     pub coord: ChunkCoord,
+    /// Encoded S64 `u64` words.
     pub s64_data: Box<[u64]>,
 }
 
+/// CPU-side registry of chunks whose S64 trees are resident for GPU packing.
 #[derive(Debug, Default)]
 pub struct ChunkGpuManager {
     chunks: FxHashMap<ChunkCoord, ChunkGpu>,
 }
 
 impl ChunkGpuManager {
+    /// Create an empty resident chunk manager.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -110,21 +115,25 @@ impl ChunkGpuManager {
         self.chunks.remove(&coord)
     }
 
+    /// Look up a resident chunk by coordinate.
     #[must_use]
     pub fn get(&self, coord: ChunkCoord) -> Option<&ChunkGpu> {
         self.chunks.get(&coord)
     }
 
+    /// Number of resident chunks.
     #[must_use]
     pub fn len(&self) -> usize {
         self.chunks.len()
     }
 
+    /// Whether no chunks are currently resident.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
 
+    /// Iterate over all resident `(ChunkCoord, ChunkGpu)` pairs.
     pub fn iter(&self) -> impl Iterator<Item = (&ChunkCoord, &ChunkGpu)> {
         self.chunks.iter()
     }

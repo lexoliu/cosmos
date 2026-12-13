@@ -6,15 +6,15 @@ use cosmos_voxel::VoxelWorld;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BurningStepConfig {
-    pub heat_gain_kelvin: u16,
-    pub oxygen_pressure_cost: u16,
+    pub heat_gain_kelvin: f32,
+    pub oxygen_pressure_cost_pa: f32,
 }
 
 impl Default for BurningStepConfig {
     fn default() -> Self {
         Self {
-            heat_gain_kelvin: 120,
-            oxygen_pressure_cost: 20,
+            heat_gain_kelvin: 120.0,
+            oxygen_pressure_cost_pa: 20_000.0,
         }
     }
 }
@@ -45,23 +45,23 @@ pub fn step_burning(
         if burning.material == 0 {
             continue;
         }
-        burning.temperature = burning.temperature.saturating_add(config.heat_gain_kelvin);
+        burning.set_temperature_kelvin(burning.temperature_kelvin() + config.heat_gain_kelvin);
         let _ = world.set_voxel(*burning_pos, burning);
 
         let mut oxygen = world.get_voxel(*oxygen_pos);
-        oxygen.pressure = oxygen.pressure.saturating_sub(config.oxygen_pressure_cost);
+        oxygen.set_pressure_pascal(
+            (oxygen.pressure_pascal() - config.oxygen_pressure_cost_pa).max(0.0),
+        );
         let _ = world.set_voxel(*oxygen_pos, oxygen);
 
         let mut target = world.get_voxel(*ignite_pos);
-        target.temperature = target
-            .temperature
-            .saturating_add(config.heat_gain_kelvin / 2);
+        target.set_temperature_kelvin(target.temperature_kelvin() + config.heat_gain_kelvin * 0.5);
         let ignition_point = materials[target.material].ignition_point.unwrap_or(0.0);
-        if ignition_point > 0.0 && f32::from(target.temperature) >= ignition_point {
+        if ignition_point > 0.0 && target.temperature_kelvin() >= ignition_point {
             target.material = 0;
             target.fluid_type = 0;
             target.fluid_level = 0;
-            target.pressure = 0;
+            target.set_pressure_pascal(0.0);
             consumed_voxels += 1;
         }
         let _ = world.set_voxel(*ignite_pos, target);
@@ -94,13 +94,13 @@ fn collect_burning_updates(
         let Some(ignition_point) = materials[burning.material].ignition_point else {
             continue;
         };
-        if ignition_point <= 0.0 || f32::from(burning.temperature) < ignition_point {
+        if ignition_point <= 0.0 || burning.temperature_kelvin() < ignition_point {
             continue;
         }
 
         for oxygen_pos in neighbors_6(burning_pos) {
             let oxygen = world.get_voxel(oxygen_pos);
-            if oxygen.material != 0 || oxygen.pressure < config.oxygen_pressure_cost {
+            if oxygen.material != 0 || oxygen.pressure_pascal() < config.oxygen_pressure_cost_pa {
                 continue;
             }
             for ignite_pos in neighbors_6(burning_pos) {

@@ -2,7 +2,7 @@
 name = "passive_herbivore"
 root = { Selector = [
   { Sequence = [ { HealthBelow = 0.3 }, "FleeFromTarget" ] },
-  { Sequence = [ { HungerAbove = 0.7 }, { Eat = { target_material = 5 } } ] },
+  { Sequence = [ { HungerAbove = 0.7 }, { Eat = { target_material = 24 } } ] },
   { Wander = { radius = 24.0 } },
 ] }
 
@@ -32,7 +32,7 @@ root = { Selector = [
 name = "flying_scout"
 root = { Selector = [
   { Sequence = [ { HealthBelow = 0.35 }, "FleeFromTarget" ] },
-  { Sequence = [ "CanSeeTarget", "ChaseTarget", { AttackRanged = { projectile = 3, range = 18.0 } } ] },
+  { Sequence = [ "CanSeeTarget", "ChaseTarget", { AttackRanged = { projectile = 4, range = 18.0 } } ] },
   { Patrol = { waypoints = [
     { x = 0, y = 80, z = 0 },
     { x = 32, y = 96, z = 32 },

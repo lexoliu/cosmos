@@ -41,30 +41,32 @@ pub fn step_phase_change(
                 continue;
             }
             let props = &materials[voxel.material];
+            let temp_k = voxel.temperature_kelvin();
             let next = match props.phase_at_293k {
                 Phase::Solid => {
-                    if f32::from(voxel.temperature) > props.melting_point {
-                        Some(((voxel.material as u8).max(1), u8::MAX))
+                    if temp_k > props.melting_point {
+                        Some((voxel.material, u8::MAX))
                     } else {
                         None
                     }
                 }
                 Phase::Liquid => {
-                    if f32::from(voxel.temperature) > props.boiling_point {
-                        Some(((voxel.material as u8).max(1), u8::MAX / 4))
-                    } else if f32::from(voxel.temperature) < props.melting_point {
+                    if temp_k > props.boiling_point {
+                        Some((voxel.material, u8::MAX / 4))
+                    } else if temp_k < props.melting_point {
                         Some((0, 0))
                     } else {
                         None
                     }
                 }
                 Phase::Gas => {
-                    if f32::from(voxel.temperature) < props.boiling_point {
-                        Some(((voxel.material as u8).max(1), u8::MAX / 2))
+                    if temp_k < props.boiling_point {
+                        Some((voxel.material, u8::MAX / 2))
                     } else {
                         None
                     }
                 }
+                Phase::Plasma => None,
             };
             if let Some((fluid_type, fluid_level)) = next {
                 updates.push((coord.to_world_pos(local), fluid_type, fluid_level));
@@ -97,17 +99,11 @@ mod tests {
             "/../assets/materials.toml"
         )))
         .expect("parse materials");
+        let water = materials.id_of("water").expect("water");
         let mut world = VoxelWorld::new();
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let pos = WorldPos { x: 0, y: 0, z: 0 };
-        let _ = world.set_voxel(
-            pos,
-            Voxel {
-                material: 4,
-                temperature: 400,
-                ..Voxel::VACUUM
-            },
-        );
+        let _ = world.set_voxel(pos, Voxel::solid(water).with_temperature_kelvin(400.0));
 
         let stats = step_phase_change(&mut world, &[coord], &materials);
         assert!(stats.changed_voxels >= 1);

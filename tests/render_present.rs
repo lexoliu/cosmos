@@ -8,14 +8,16 @@ use cosmos_core::material::MaterialRegistry;
 use cosmos_core::poi::PoiRegistry;
 use cosmos_planet::{GameWorld, PlanetRegistry, SpawnArea, VegetationRegistry};
 use cosmos_render::{
-    ChunkGpuManager, ChunkUpload, ComputePresenter, DEFAULT_CAMERA_FOV_DEGREES, LinearHdrTolerance,
-    MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, MaterialGpu, QualityTier, ReferenceRenderer,
-    RenderScale, S64Builder, SCENE_HEADER_WORDS, SnapshotTest, build_material_palette, luminance,
-    pack_scene_words,
+    ChunkGpuManager, ChunkUpload, ComputePresenter, DEFAULT_CAMERA_FOV_DEGREES,
+    MAX_CAMERA_FOV_DEGREES, MIN_CAMERA_FOV_DEGREES, MaterialGpu, QualityTier, RenderScale,
+    S64Builder, SCENE_HEADER_WORDS, build_material_palette, pack_scene_words,
 };
 use cosmos_test_harness::headless_gpu::HeadlessGpu;
 use cosmos_test_harness::jpeg::FrameRequest;
 use cosmos_test_harness::preset::ScenePreset;
+use cosmos_test_harness::reference::{
+    LinearHdrTolerance, ReferenceRenderer, SnapshotTest, SnapshotVerdict, luminance,
+};
 
 fn camera_on_surface(world: &GameWorld, column: WorldPos) -> WorldPos {
     const SEARCH_RANGE: i64 = 64;
@@ -138,7 +140,7 @@ fn first_voxel_linear_hdr_matches_pathtraced_reference() {
     );
 
     // Verify AgX lossless PNG export from the reference renderer.
-    let cosmos_render::SnapshotVerdict::Match { reference_hdr, .. } = verdict else {
+    let SnapshotVerdict::Match { reference_hdr, .. } = verdict else {
         unreachable!("guarded by assert above");
     };
     let png = reference_hdr.encode_agx_png(1.0);
@@ -221,27 +223,31 @@ fn post_processing_bloom_and_eye_adaptation_behave_physically() {
         },
     ];
 
-    let mut chunk = [0u16; CHUNK_VOLUME];
+    let mut chunk_vec = vec![0u16; CHUNK_VOLUME];
     for z in 4u8..20 {
         for y in 4u8..20 {
             for x in 4u8..20 {
-                chunk[LocalPos::new(x, y, z).to_index()] = 1;
+                chunk_vec[LocalPos::new(x, y, z).to_index()] = 1;
             }
         }
     }
     for z in 6u8..18 {
         for y in 6u8..18 {
             for x in 6u8..18 {
-                chunk[LocalPos::new(x, y, z).to_index()] = 0;
+                chunk_vec[LocalPos::new(x, y, z).to_index()] = 0;
             }
         }
     }
     // Emissive HDR impulse in the center of the back wall.
     for y in 11u8..13 {
         for x in 11u8..13 {
-            chunk[LocalPos::new(x, y, 6).to_index()] = 2;
+            chunk_vec[LocalPos::new(x, y, 6).to_index()] = 2;
         }
     }
+    let chunk: Box<[u16; CHUNK_VOLUME]> = chunk_vec
+        .into_boxed_slice()
+        .try_into()
+        .expect("chunk length matches CHUNK_VOLUME");
 
     let mut builder = S64Builder::new();
     let s64 = builder.build_for_chunk_material(&chunk);

@@ -1,17 +1,35 @@
-use cosmos_core::coord::WorldPos;
+use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::direction::Direction;
 use cosmos_core::voxel::MaterialId;
-use cosmos_render::{ChunkGpuManager, ChunkUpload, InteractionProbe, S64Builder, pack_scene_words};
+use cosmos_render::{
+    ArenaFlushStats, ChunkRebuildInput, ComputePresenter, InteractionProbe, PartialRebuildStats,
+    S64, S64Lod, SceneArena, rebuild_chunks_parallel,
+};
 use cosmos_voxel::VoxelWorld;
+use rustc_hash::FxHashMap;
 
 use crate::ingame::{InteractionProbeResult, InteractionTarget};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingGpuOp {
+    Upsert,
+    Remove,
+}
+
+#[derive(Debug)]
 pub struct RenderBridge {
-    s64_builder: S64Builder,
-    chunk_gpu: ChunkGpuManager,
-    scene_words: Vec<u32>,
+    resident: FxHashMap<ChunkCoord, S64>,
+    arena: SceneArena,
+    pending_gpu_ops: FxHashMap<ChunkCoord, PendingGpuOp>,
+    presenter_synced: bool,
     generation: u64,
+    last_rebuild_stats: PartialRebuildStats,
+}
+
+impl Default for RenderBridge {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn decode_direction(face: u32) -> Direction {
@@ -29,71 +47,155 @@ fn decode_direction(face: u32) -> Direction {
 impl RenderBridge {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            resident: FxHashMap::default(),
+            arena: SceneArena::default(),
+            pending_gpu_ops: FxHashMap::default(),
+            presenter_synced: false,
+            generation: 0,
+            last_rebuild_stats: PartialRebuildStats::default(),
+        }
     }
 
-    /// Rebuild the S64 trees of the chunks that actually changed and re-pack
-    /// the scene buffer.
+    /// Incrementally rebuild only the dirty `4x4x4` L1 subtrees reported by
+    /// `VoxelWorld::take_render_dirty` across `rayon` workers and update the
+    /// persistent scene arena in place.
     ///
-    /// This used to rebuild every resident chunk on every call, and it is
-    /// called after each player step, block break and world tick — so walking
-    /// forward re-encoded the entire world even though no voxel had moved.
-    /// The world's dirty set already records exactly which chunks were handed
-    /// out mutably, so that is what gets rebuilt here.
-    ///
-    /// Returns whether anything changed.
+    /// Returns whether any resident chunk was added, updated, or removed.
     pub fn sync_world(&mut self, world: &mut VoxelWorld) -> bool {
-        let dirty = world.dirty_chunks().collect::<Vec<_>>();
+        let dirty = world.take_render_dirty();
         if dirty.is_empty() {
             return false;
         }
 
-        let mut uploads = Vec::with_capacity(dirty.len());
-        for coord in dirty {
+        let mut removed = Vec::new();
+        let mut inputs = Vec::with_capacity(dirty.len());
+        for (coord, dirty_mask) in dirty {
             match world.get_chunk(coord) {
                 Some(chunk) => {
-                    let s64 = self.s64_builder.build_for_chunk_material(&chunk.material);
-                    uploads.push(ChunkUpload {
+                    inputs.push(ChunkRebuildInput {
                         coord,
-                        s64_data: s64.data,
+                        existing: self.resident.get(&coord),
+                        material: &chunk.material,
+                        dirty_mask,
+                        target_lod: S64Lod::L2,
                     });
                 }
                 // Dirtied and then gone: the chunk unloaded, so it must leave
                 // the resident set or it would keep rendering as a ghost.
-                None => {
-                    self.chunk_gpu.remove(coord);
+                None => removed.push(coord),
+            }
+        }
+
+        let rebuilt = if inputs.is_empty() {
+            Vec::new()
+        } else {
+            rebuild_chunks_parallel(&inputs)
+        };
+
+        let mut changed = false;
+        let mut stats = PartialRebuildStats::default();
+
+        for coord in removed {
+            if self.resident.remove(&coord).is_some() {
+                self.arena.remove_chunk(coord);
+                self.pending_gpu_ops.insert(coord, PendingGpuOp::Remove);
+                changed = true;
+            }
+        }
+
+        for result in rebuilt {
+            stats.rebuilt_leaves += result.stats.rebuilt_leaves;
+            stats.reused_leaves += result.stats.reused_leaves;
+            stats.reused_octants += result.stats.reused_octants;
+            self.arena
+                .upsert_chunk(result.coord, &result.s64)
+                .expect("scene arena exceeded GPU voxel budget");
+            self.resident.insert(result.coord, result.s64);
+            self.pending_gpu_ops
+                .insert(result.coord, PendingGpuOp::Upsert);
+            changed = true;
+        }
+
+        self.last_rebuild_stats = stats;
+        if changed {
+            self.generation += 1;
+        }
+        changed
+    }
+
+    /// Stream pending chunk upserts and removals into `presenter`'s persistent
+    /// [`GpuSceneArena`](cosmos_render::GpuSceneArena) and flush only dirty byte
+    /// ranges to the GPU.
+    pub fn flush_to_presenter(
+        &mut self,
+        presenter: &mut ComputePresenter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> ArenaFlushStats {
+        if !self.presenter_synced {
+            presenter.scene_arena_mut().clear();
+            for (&coord, s64) in &self.resident {
+                presenter
+                    .upsert_chunk_s64(coord, s64)
+                    .expect("presenter scene arena exceeded GPU voxel budget");
+            }
+            self.pending_gpu_ops.clear();
+            self.presenter_synced = true;
+        } else {
+            for (coord, op) in self.pending_gpu_ops.drain() {
+                match op {
+                    PendingGpuOp::Upsert => {
+                        if let Some(s64) = self.resident.get(&coord) {
+                            presenter
+                                .upsert_chunk_s64(coord, s64)
+                                .expect("presenter scene arena exceeded GPU voxel budget");
+                        }
+                    }
+                    PendingGpuOp::Remove => {
+                        presenter.remove_chunk_s64(coord);
+                    }
                 }
             }
         }
-        self.chunk_gpu.apply_uploads(uploads);
-        world.clear_dirty();
-
-        self.scene_words = pack_scene_words(&self.chunk_gpu);
-        self.generation += 1;
-        true
+        presenter.flush_scene_arena(device, queue)
     }
 
-    /// Identifies the current contents of [`Self::payload_words`]. Every change
-    /// bumps it, so a consumer that remembers the last value it uploaded can
-    /// skip re-sending a scene the GPU already holds.
+    /// Mark the presenter's GPU scene arena out of sync (e.g. after clearing it
+    /// when leaving an active session) so the next [`Self::flush_to_presenter`]
+    /// re-seeds all resident chunks.
+    pub const fn mark_presenter_unsynced(&mut self) {
+        self.presenter_synced = false;
+    }
+
+    /// Partial S64 rebuild statistics collected during the latest [`Self::sync_world`].
+    #[cfg(test)]
     #[must_use]
-    pub fn generation(&self) -> u64 {
+    pub const fn last_rebuild_stats(&self) -> PartialRebuildStats {
+        self.last_rebuild_stats
+    }
+
+    /// Identifies the current contents of the scene arena. Every change bumps
+    /// it, so a consumer that remembers the last value it flushed can skip
+    /// redundant work when the world is idle.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
         self.generation
     }
 
     #[must_use]
     pub fn uploaded_chunk_count(&self) -> usize {
-        self.chunk_gpu.len()
+        self.resident.len()
     }
 
     #[must_use]
     pub fn uploaded_word_count(&self) -> usize {
-        self.scene_words.len()
+        self.arena.words().len()
     }
 
     #[must_use]
     pub fn payload_words(&self) -> &[u32] {
-        &self.scene_words
+        self.arena.words()
     }
 
     #[must_use]
@@ -119,5 +221,68 @@ impl RenderBridge {
                 material,
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cosmos_core::coord::{ChunkCoord, WorldPos};
+    use cosmos_core::voxel::Voxel;
+    use cosmos_render::SceneView;
+    use cosmos_voxel::{ChunkData, VoxelWorld};
+
+    use super::RenderBridge;
+
+    #[test]
+    fn sync_world_rebuilds_only_dirty_l1_leaf_and_removes_unloaded_chunks() {
+        let mut world = VoxelWorld::new();
+        let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+        let mut chunk = ChunkData::new(coord);
+        chunk.material.fill(2);
+        world.insert_chunk(chunk);
+
+        let mut bridge = RenderBridge::new();
+        assert!(bridge.sync_world(&mut world));
+        assert_eq!(bridge.uploaded_chunk_count(), 1);
+        assert_eq!(bridge.generation(), 1);
+        assert_eq!(
+            SceneView::new(bridge.payload_words())
+                .sample([5, 5, 5])
+                .material,
+            2
+        );
+
+        // No further edits -> no-op sync.
+        assert!(!bridge.sync_world(&mut world));
+        assert_eq!(bridge.generation(), 1);
+
+        // Single-voxel edit marks exactly one 4x4x4 L1 leaf dirty.
+        world.set_voxel(WorldPos { x: 5, y: 5, z: 5 }, Voxel::solid(9));
+        assert!(bridge.sync_world(&mut world));
+        assert_eq!(bridge.generation(), 2);
+        assert_eq!(bridge.last_rebuild_stats().rebuilt_leaves, 1);
+        assert_eq!(bridge.last_rebuild_stats().reused_octants, 7);
+        assert_eq!(
+            SceneView::new(bridge.payload_words())
+                .sample([5, 5, 5])
+                .material,
+            9
+        );
+        assert_eq!(
+            SceneView::new(bridge.payload_words())
+                .sample([20, 20, 20])
+                .material,
+            2
+        );
+
+        // Removing the chunk clears it from the scene arena on the next sync.
+        let _ = world.remove_chunk(coord);
+        assert!(bridge.sync_world(&mut world));
+        assert_eq!(bridge.uploaded_chunk_count(), 0);
+        assert!(
+            !SceneView::new(bridge.payload_words())
+                .sample([5, 5, 5])
+                .is_solid()
+        );
     }
 }

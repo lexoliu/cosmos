@@ -13,16 +13,15 @@ use cosmos_core::crop::CropRegistry;
 use cosmos_core::item::ItemRegistry;
 use cosmos_core::material::{MaterialRegistry, Phase};
 use cosmos_core::poi::PoiRegistry;
-use cosmos_core::reaction::ReactionRegistry;
 use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
 use cosmos_core::voxel::Voxel;
 use cosmos_industry::{
     ChunkAgriData, LogisticsState, MachineRegistry, MachineState, MechanicalState,
-    SignalNetworkState, step_agriculture,
+    SignalNetworkState,
 };
 use cosmos_net::{PlayerId, SubscribeRegion, VoxelChange};
-use cosmos_physics::{BodyRegistry, PhysicsStep, VoxelBody};
+use cosmos_physics::{BodyRegistry, GravityField as PhysicsGravityField, VoxelBody};
 use cosmos_planet::{
     GameWorld, PlanetDef, PlanetRegistry, VegetationRegistry, generate_chunks_parallel,
 };
@@ -30,11 +29,7 @@ use cosmos_script::{
     ComputeChip, ProcessorId, ProcessorInstance, ScriptEffect, ScriptLanguage, ScriptModule,
     ScriptRuntime, ScriptSource, ScriptTickContext, ScriptTickResult, ScriptValidator,
 };
-use cosmos_simulate::{
-    ActiveChunks, ClausiusClapeyronTable, GRAVITATIONAL_CONSTANT, GravityField, SimKind,
-    ThermalState, WeatherState, step_burning, step_chemistry, step_fluid, step_granular,
-    step_phase_change_with_state, step_thermal_with_state, step_weather,
-};
+use cosmos_simulate::{ActiveChunks, GravityField, SimKind};
 use cosmos_storage::ScriptRecord;
 use cosmos_voxel::{
     ChunkData, L1_DIRTY_ALL, L1_DIRTY_EMPTY, L1DirtyMask, VoxelWorld, l1_merge, l1_set_dirty,
@@ -43,7 +38,7 @@ use glam::{DVec3, Vec3};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checksum::{PlayerDigestInput, WorldDigest, WorldDigestInputs, compute_world_digest};
-use crate::config::{EngineConfig, PHYSICS_SUBSTEP_DT_SECONDS, PHYSICS_SUBSTEPS, SimulationStages};
+use crate::config::{EngineConfig, SimulationStages};
 use crate::error::EngineError;
 use crate::protocol::{
     AcousticMediumKind, AudioCue, AudioListenerSnapshot, AudioSnapshot, AudioSourceSnapshot,
@@ -51,6 +46,7 @@ use crate::protocol::{
     EngineEvent, EngineStats, EngineWalEvent, PersistenceBatch, PlayerSnapshot, RenderSnapshot,
     TickSummary, TimeSyncPayload, WeatherSnapshot,
 };
+use crate::simulation::AuthoritativeSimulation;
 
 #[derive(Debug, Clone)]
 struct AuthoritativePlayer {
@@ -115,11 +111,7 @@ pub struct EngineWorld {
     tick: u64,
     voxels: VoxelWorld,
     cow_chunks: FxHashMap<ChunkCoord, Arc<ChunkData>>,
-    bodies: BodyRegistry,
-    active_chunks: ActiveChunks,
-    thermal_state: ThermalState,
-    clausius_clapeyron: ClausiusClapeyronTable,
-    weather: WeatherState,
+    sim: AuthoritativeSimulation,
     signals: SignalNetworkState,
     agriculture: FxHashMap<ChunkCoord, ChunkAgriData>,
     machines_state: FxHashMap<WorldPos, MachineState>,
@@ -137,7 +129,6 @@ pub struct EngineWorld {
     creatures: CreatureRegistry,
     behaviors: BehaviorTreeRegistry,
     materials: MaterialRegistry,
-    reactions: ReactionRegistry,
     machines: MachineRegistry,
     recipes: RecipeRegistry,
     crops: CropRegistry,
@@ -180,12 +171,7 @@ impl EngineWorld {
         let creatures = compiled_assets::creatures();
         let behaviors = compiled_assets::behaviors();
         let materials = compiled_assets::materials();
-        let reactions = ReactionRegistry::from_toml_str_with_materials(
-            include_str!("../../assets/reactions.toml"),
-            &materials,
-        )
-        .map_err(|err| EngineError::InvalidConfig(format!("parse reactions.toml: {err}")))?;
-        let clausius_clapeyron = ClausiusClapeyronTable::from_materials(&materials);
+        let sim = AuthoritativeSimulation::new(&materials)?;
         let machines = compiled_assets::machines();
         let recipes = compiled_assets::recipes();
         let crops = compiled_assets::crops();
@@ -201,11 +187,7 @@ impl EngineWorld {
             tick: 0,
             voxels: VoxelWorld::new(),
             cow_chunks: FxHashMap::default(),
-            bodies: BodyRegistry::new(),
-            active_chunks: ActiveChunks::new(),
-            thermal_state: ThermalState::new(),
-            clausius_clapeyron,
-            weather: WeatherState::new(),
+            sim,
             signals: SignalNetworkState::default(),
             agriculture: FxHashMap::default(),
             machines_state: FxHashMap::default(),
@@ -222,7 +204,6 @@ impl EngineWorld {
             creatures,
             behaviors,
             materials,
-            reactions,
             machines,
             recipes,
             crops,
@@ -269,13 +250,19 @@ impl EngineWorld {
     /// Returns a read-only reference to the authoritative [`BodyRegistry`].
     #[must_use]
     pub const fn bodies(&self) -> &BodyRegistry {
-        &self.bodies
+        &self.sim.bodies
     }
 
     /// Returns a read-only reference to [`ActiveChunks`].
     #[must_use]
     pub const fn active_chunks(&self) -> &ActiveChunks {
-        &self.active_chunks
+        &self.sim.active_chunks
+    }
+
+    /// Returns a read-only reference to the unified [`AuthoritativeSimulation`] state.
+    #[must_use]
+    pub const fn simulation(&self) -> &AuthoritativeSimulation {
+        &self.sim
     }
 
     /// Returns read-only access to the authoritative machine states.
@@ -362,7 +349,7 @@ impl EngineWorld {
         EngineStats {
             tick: self.tick,
             loaded_chunks: self.voxels.len(),
-            body_count: self.bodies.len(),
+            body_count: self.sim.bodies.len(),
             player_count: self.players.len(),
             subscribed_clients: self.client_subscriptions.len(),
             script_count: self.processors_by_pos.len(),
@@ -390,9 +377,9 @@ impl EngineWorld {
             tick: self.tick,
             world_seed: self.config.world_seed,
             voxels: &self.voxels,
-            bodies: &self.bodies,
+            bodies: &self.sim.bodies,
             players: &players,
-            weather: &self.weather,
+            weather: &self.sim.weather,
             signals: &self.signals,
             agriculture: &self.agriculture,
         })
@@ -402,16 +389,11 @@ impl EngineWorld {
     /// the dominant planet's center (never hardcoded to a Cartesian axis).
     #[must_use]
     pub fn radial_gravity_at(&self, position: DVec3) -> DVec3 {
-        let center = world_pos_to_dvec3(self.active_planet.center);
-        let offset = position - center;
-        let dist = offset.length();
-        if dist <= 1.0 || self.config.simulation.surface_gravity_mps2 == 0.0 {
-            return DVec3::ZERO;
-        }
-        let radius = i64_to_f64(self.active_planet.radius.max(1));
-        let ratio = (radius / dist).clamp(0.0, 2.0);
-        let magnitude = self.config.simulation.surface_gravity_mps2 * ratio * ratio;
-        -(offset / dist) * magnitude
+        AuthoritativeSimulation::radial_gravity_at(
+            &self.active_planet,
+            &self.config.simulation,
+            position,
+        )
     }
 
     /// Executes one deterministic 20 Hz (`dt = 0.05 s`) authoritative tick:
@@ -575,20 +557,19 @@ impl EngineWorld {
         meta
     }
 
-    /// Computes the planetary [`GravityField`] matching this planet's center, radius, and
-    /// configured surface gravity (`g = G * M / R^2 -> M = g * R^2 / G`).
+    /// Computes the planetary [`GravityField`] matching this planet's authored SI mass and center.
     #[must_use]
     pub fn planetary_gravity_field(&self) -> GravityField {
-        if self.config.simulation.surface_gravity_mps2 <= 0.0 {
-            return GravityField::Microgravity;
-        }
-        let radius = i64_to_f64(self.active_planet.radius.max(1));
-        let mass_kg =
-            self.config.simulation.surface_gravity_mps2 * radius * radius / GRAVITATIONAL_CONSTANT;
-        GravityField::Planetary {
-            center: self.active_planet.center,
-            mass_kg,
-        }
+        AuthoritativeSimulation::planetary_gravity_field(
+            &self.active_planet,
+            &self.config.simulation,
+        )
+    }
+
+    /// Computes the spherical SOI [`PhysicsGravityField`] used for dynamic rigid-body integration.
+    #[must_use]
+    pub fn physics_gravity_field(&self) -> PhysicsGravityField {
+        AuthoritativeSimulation::physics_gravity_field(&self.active_planet, &self.config.simulation)
     }
 
     fn refresh_cow_cache(
@@ -645,7 +626,7 @@ impl EngineWorld {
                 let _ = reply.send(self.voxels.get_voxel(pos));
             }
             EngineCommand::QueryBody { body_id, reply } => {
-                let snapshot = self.bodies.get(body_id).map(body_to_snapshot);
+                let snapshot = self.sim.bodies.get(body_id).map(body_to_snapshot);
                 let _ = reply.send(snapshot);
             }
             _ => {}
@@ -710,7 +691,9 @@ impl EngineWorld {
             }
             EngineCommand::LoadChunk { coord } => self.explicit_load_queue.push(coord),
             EngineCommand::EvictChunk { coord } => self.explicit_evict_queue.push(coord),
-            EngineCommand::ActivateSim { kind, coord } => self.active_chunks.activate(kind, coord),
+            EngineCommand::ActivateSim { kind, coord } => {
+                self.sim.active_chunks.activate(kind, coord);
+            }
             EngineCommand::EmitAudioCue { cue } => self.pending_audio_cues.push(cue),
             EngineCommand::SubscribeClient {
                 client_id,
@@ -889,13 +872,13 @@ impl EngineWorld {
                 if body.mass == 0.0 && !body.chunks.is_empty() {
                     body.recompute_mass_properties(&self.materials);
                 }
-                self.bodies.insert(*body);
+                self.sim.bodies.insert(*body);
             }
             EngineCommand::DespawnBody { body_id } => {
-                let _ = self.bodies.remove(body_id);
+                let _ = self.sim.bodies.remove(body_id);
             }
             EngineCommand::ApplyBodyImpulse { body_id, impulse } => {
-                if let Some(body) = self.bodies.get_mut(body_id)
+                if let Some(body) = self.sim.bodies.get_mut(body_id)
                     && body.mass > 0.0
                 {
                     body.velocity += impulse / body.mass;
@@ -906,7 +889,7 @@ impl EngineWorld {
                 velocity,
                 angular_velocity,
             } => {
-                if let Some(body) = self.bodies.get_mut(body_id) {
+                if let Some(body) = self.sim.bodies.get_mut(body_id) {
                     body.velocity = velocity;
                     body.angular_velocity = angular_velocity;
                 }
@@ -1020,15 +1003,7 @@ impl EngineWorld {
         });
 
         // Wake relevant local simulation subsystems around mutated voxel.
-        self.active_chunks.activate(SimKind::Thermal, chunk_coord);
-        self.active_chunks.activate(SimKind::Fluid, chunk_coord);
-        self.active_chunks.activate(SimKind::Granular, chunk_coord);
-        self.active_chunks.activate(SimKind::Burning, chunk_coord);
-        self.active_chunks.activate(SimKind::Weather, chunk_coord);
-        self.active_chunks
-            .activate_neighbors_6(SimKind::Thermal, chunk_coord);
-        self.active_chunks
-            .activate_neighbors_6(SimKind::Fluid, chunk_coord);
+        self.sim.activate_mutated_chunk(chunk_coord);
     }
 
     fn step_streaming(
@@ -1194,187 +1169,42 @@ impl EngineWorld {
         } else {
             self.voxels.recycle_chunk(removed);
         }
-        self.thermal_state.evict_chunk(coord);
-        for kind in [
-            SimKind::Thermal,
-            SimKind::Fluid,
-            SimKind::Granular,
-            SimKind::Burning,
-            SimKind::Signal,
-            SimKind::Agriculture,
-            SimKind::Logistics,
-            SimKind::Weather,
-        ] {
-            self.active_chunks.deactivate(kind, coord);
-        }
+        self.sim.evict_chunk(coord);
         true
     }
 
     fn step_physics(&mut self) -> usize {
-        let mut body_ids: Vec<u64> = self.bodies.iter().map(|(&id, _)| id).collect();
-        body_ids.sort_unstable();
-        if body_ids.is_empty() {
-            return 0;
-        }
-
-        for _substep in 0..PHYSICS_SUBSTEPS {
-            // Integrate every body under local radial planetary gravity.
-            for &id in &body_ids {
-                let gravity_acceleration = self
-                    .bodies
-                    .get(id)
-                    .map_or(DVec3::ZERO, |body| self.radial_gravity_at(body.position));
-                if let Some(body) = self.bodies.get_mut(id) {
-                    body.integrate(PhysicsStep {
-                        dt_seconds: PHYSICS_SUBSTEP_DT_SECONDS,
-                        gravity_acceleration,
-                    });
-                }
-            }
-
-            // Deterministic pairwise collision resolution in sorted body_id order.
-            for i in 0..body_ids.len() {
-                for j in (i + 1)..body_ids.len() {
-                    let id_a = body_ids[i];
-                    let id_b = body_ids[j];
-                    let (Some(mut body_a), Some(mut body_b)) =
-                        (self.bodies.remove(id_a), self.bodies.remove(id_b))
-                    else {
-                        continue;
-                    };
-                    let _ = body_a.resolve_collision_with(&mut body_b);
-                    self.bodies.insert(body_a);
-                    self.bodies.insert(body_b);
-                }
-            }
-        }
-
-        body_ids.len()
+        self.sim.step_physics(
+            &self.voxels,
+            &self.materials,
+            &self.active_planet,
+            &self.config.simulation,
+        )
     }
 
     fn step_simulation(&mut self, dirty_masks: &mut FxHashMap<ChunkCoord, L1DirtyMask>) -> usize {
-        let mut total_updates = 0usize;
-
-        let thermal_coords = sorted_active(&self.active_chunks, SimKind::Thermal);
-        if !thermal_coords.is_empty() {
-            let mut thermal_cfg = self.config.simulation.thermal;
-            thermal_cfg.world_seed = self.config.world_seed;
-            thermal_cfg.tick = self.tick;
-            thermal_cfg.gravity = self.planetary_gravity_field();
-
-            let stats = step_thermal_with_state(
-                &mut self.voxels,
-                &mut self.thermal_state,
-                &thermal_coords,
-                &self.materials,
-                thermal_cfg,
-            );
-            total_updates += stats.updated_voxels + stats.convective_exchanges;
-            let phase = step_phase_change_with_state(
-                &mut self.voxels,
-                &mut self.thermal_state,
-                &thermal_coords,
-                &self.materials,
-                &self.clausius_clapeyron,
-            );
-            total_updates += phase.changed_voxels;
-            if stats.updated_voxels + stats.convective_exchanges + phase.changed_voxels > 0 {
-                for &coord in &thermal_coords {
-                    dirty_masks.entry(coord).or_insert(L1_DIRTY_ALL);
-                }
-            }
-        }
-
-        let fluid_coords = sorted_active(&self.active_chunks, SimKind::Fluid);
-        if !fluid_coords.is_empty() {
-            let stats = step_fluid(
-                &mut self.voxels,
-                &fluid_coords,
-                &self.materials,
-                self.config.simulation.fluid,
-                self.tick,
-            );
-            let changed =
-                stats.downward_moves + stats.lateral_equalizations + stats.pressure_equalizations;
-            total_updates += changed;
-            if changed > 0 {
-                for &coord in &fluid_coords {
-                    dirty_masks.entry(coord).or_insert(L1_DIRTY_ALL);
-                }
-            }
-        }
-
-        let granular_coords = sorted_active(&self.active_chunks, SimKind::Granular);
-        if !granular_coords.is_empty() {
-            let stats = step_granular(&mut self.voxels, &granular_coords, &self.materials);
-            let changed = stats.downward_swaps + stats.diagonal_swaps;
-            total_updates += changed;
-            if changed > 0 {
-                for &coord in &granular_coords {
-                    dirty_masks.entry(coord).or_insert(L1_DIRTY_ALL);
-                }
-            }
-        }
-
-        let burning_coords = sorted_active(&self.active_chunks, SimKind::Burning);
-        if !burning_coords.is_empty() {
-            let stats = step_burning(
-                &mut self.voxels,
-                &burning_coords,
-                &self.materials,
-                self.config.simulation.burning,
-            );
-            let changed = stats.ignited_neighbors + stats.consumed_voxels;
-            total_updates += changed;
-            let chem = step_chemistry(
-                &mut self.voxels,
-                &burning_coords,
-                &self.reactions,
-                &self.materials,
-            );
-            total_updates += chem.applied_reactions;
-            if changed + chem.applied_reactions > 0 {
-                for &coord in &burning_coords {
-                    dirty_masks.entry(coord).or_insert(L1_DIRTY_ALL);
-                }
-            }
-        }
-
-        if self
-            .tick
-            .is_multiple_of(self.config.simulation.weather_interval_ticks)
-        {
-            let weather_coords = sorted_active(&self.active_chunks, SimKind::Weather);
-            if !weather_coords.is_empty() {
-                step_weather(
-                    &self.voxels,
-                    &weather_coords,
-                    &mut self.weather,
-                    self.config.simulation.weather,
-                );
-            }
-        }
-
-        total_updates
+        self.sim.step_voxel_simulation(
+            &mut self.voxels,
+            &self.materials,
+            &self.active_planet,
+            &self.config.simulation,
+            self.config.world_seed,
+            self.tick,
+            Some(dirty_masks),
+        )
     }
 
     fn step_industry(&mut self, dirty_masks: &mut FxHashMap<ChunkCoord, L1DirtyMask>) {
-        let agri_coords = sorted_active(&self.active_chunks, SimKind::Agriculture);
-        if !agri_coords.is_empty() {
-            let stats = step_agriculture(
-                &mut self.voxels,
-                &mut self.agriculture,
-                &agri_coords,
-                &self.crops,
-                &self.materials,
-                self.config.simulation.agriculture,
-            );
-            if stats.stage_advances > 0 {
-                for &coord in &agri_coords {
-                    dirty_masks.entry(coord).or_insert(L1_DIRTY_ALL);
-                }
-            }
-        }
+        let agri_coords = sorted_active(&self.sim.active_chunks, SimKind::Agriculture);
+        let _ = AuthoritativeSimulation::step_agriculture_chunks(
+            &mut self.voxels,
+            &mut self.agriculture,
+            &agri_coords,
+            &self.crops,
+            &self.materials,
+            self.config.simulation.agriculture,
+            Some(dirty_masks),
+        );
     }
 
     fn step_scripts(
@@ -1543,6 +1373,7 @@ impl EngineWorld {
 
     fn snapshot_bodies(&self) -> Arc<[BodyTransformSnapshot]> {
         let mut list: Vec<BodyTransformSnapshot> = self
+            .sim
             .bodies
             .iter()
             .map(|(_, b)| body_to_snapshot(b))
@@ -1570,6 +1401,7 @@ impl EngineWorld {
 
     fn snapshot_weather(&self) -> WeatherSnapshot {
         let mut winds: Vec<(ChunkCoord, Vec3)> = self
+            .sim
             .weather
             .wind
             .iter()
@@ -1847,7 +1679,6 @@ fn build_script_record(
         chip,
         editor_buffer: source.source_code.clone(),
         program,
-        compiled_cache: None,
         disk_pages: Vec::new(),
         running,
     }

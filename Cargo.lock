@@ -1059,6 +1059,7 @@ dependencies = [
  "cosmos-audio",
  "cosmos-compiled-assets",
  "cosmos-core",
+ "cosmos-engine",
  "cosmos-industry",
  "cosmos-net",
  "cosmos-physics",
@@ -1155,6 +1156,35 @@ dependencies = [
  "serde",
  "thiserror 2.0.18",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "cosmos-engine"
+version = "0.1.0"
+dependencies = [
+ "bitcode",
+ "blake3",
+ "cosmos-compiled-assets",
+ "cosmos-core",
+ "cosmos-industry",
+ "cosmos-net",
+ "cosmos-physics",
+ "cosmos-planet",
+ "cosmos-script",
+ "cosmos-simulate",
+ "cosmos-storage",
+ "cosmos-voxel",
+ "flume",
+ "glam",
+ "lz4_flex 0.13.0",
+ "quinn",
+ "rustc-hash 2.1.1",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "wat",
 ]
 
 [[package]]
@@ -1278,9 +1308,9 @@ dependencies = [
  "anyhow",
  "bitcode",
  "clap",
- "cosmos-audio",
  "cosmos-compiled-assets",
  "cosmos-core",
+ "cosmos-engine",
  "cosmos-industry",
  "cosmos-net",
  "cosmos-physics",

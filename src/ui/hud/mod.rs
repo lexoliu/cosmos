@@ -175,7 +175,9 @@ fn draw_hud_primary_layers(
         );
     }
 
-    crosshair::draw_crosshair(ctx, hud_ctx.crosshair_style);
+    if !hud_ctx.pause_menu_visible {
+        crosshair::draw_crosshair(ctx, hud_ctx.crosshair_style);
+    }
 
     if !minimal {
         target::draw_target_diagnostics(ctx, hud);

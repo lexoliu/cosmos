@@ -94,7 +94,11 @@ fn draw_slot_contents(painter: &egui::Painter, rect: Rect, slot: &QuickbarSlotVi
         draw_ration_icon(painter, icon_center, base_color);
     } else if slot.item_id.contains("robot") {
         draw_robot_icon(painter, icon_center, base_color);
-    } else if slot.item_id.contains("water") {
+    } else if slot.item_id.contains("water")
+        || slot.item_id.contains("lava")
+        || slot.item_id.contains("oil")
+        || slot.item_id.contains("acid")
+    {
         draw_isometric_cube(painter, icon_center, base_color, CubeStyle::Liquid);
     } else if slot.item_id.contains("wood") {
         draw_isometric_cube(painter, icon_center, base_color, CubeStyle::Wood);
@@ -397,21 +401,41 @@ fn shade_color(color: Color32, factor: f32) -> Color32 {
 }
 
 fn item_icon_color(item_id: &str) -> Color32 {
-    if item_id.contains("iron") {
+    if item_id.contains("iron") || item_id.contains("steel") {
         Color32::from_rgb(174, 184, 196)
-    } else if item_id.contains("stone") {
+    } else if item_id.contains("copper") {
+        Color32::from_rgb(208, 134, 96)
+    } else if item_id.contains("stone") || item_id.contains("gravel") {
         Color32::from_rgb(138, 146, 156)
-    } else if item_id.contains("dirt") {
+    } else if item_id.contains("dirt") || item_id.contains("farmland") {
         Color32::from_rgb(154, 108, 68)
+    } else if item_id.contains("clay") {
+        Color32::from_rgb(168, 132, 112)
     } else if item_id.contains("wood") {
         Color32::from_rgb(178, 124, 72)
     } else if item_id.contains("water") {
         Color32::from_rgb(66, 158, 238)
+    } else if item_id.contains("ice") {
+        Color32::from_rgb(158, 212, 242)
+    } else if item_id.contains("snow") {
+        Color32::from_rgb(232, 240, 248)
+    } else if item_id.contains("glass") {
+        Color32::from_rgb(204, 228, 234)
+    } else if item_id.contains("lava") {
+        Color32::from_rgb(242, 112, 42)
+    } else if item_id.contains("acid") {
+        Color32::from_rgb(142, 218, 64)
+    } else if item_id.contains("oil") {
+        Color32::from_rgb(56, 52, 48)
     } else if item_id.contains("grass") {
         Color32::from_rgb(92, 178, 86)
+    } else if item_id.contains("leaves") {
+        Color32::from_rgb(64, 156, 62)
+    } else if item_id.contains("fungi") {
+        Color32::from_rgb(76, 218, 196)
     } else if item_id.contains("sand") {
         Color32::from_rgb(218, 194, 134)
-    } else if item_id.contains("furnace") || item_id.contains("coal") {
+    } else if item_id.contains("furnace") || item_id.contains("coal") || item_id.contains("ash") {
         Color32::from_rgb(104, 98, 96)
     } else if item_id.contains("processor") {
         Color32::from_rgb(76, 106, 138)
@@ -419,8 +443,12 @@ fn item_icon_color(item_id: &str) -> Color32 {
         Color32::from_rgb(56, 154, 208)
     } else if item_id.contains("chip") {
         Color32::from_rgb(62, 168, 126)
-    } else if item_id.contains("ration") {
+    } else if item_id.contains("ration") || item_id.contains("flesh") {
         Color32::from_rgb(214, 86, 106)
+    } else if item_id.contains("bone") {
+        Color32::from_rgb(224, 216, 196)
+    } else if item_id.contains("scale") || item_id.contains("chitin") {
+        Color32::from_rgb(98, 132, 98)
     } else if item_id.contains("backpack") {
         Color32::from_rgb(186, 144, 84)
     } else {

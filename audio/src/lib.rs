@@ -24,13 +24,13 @@ pub use budget::{
 };
 pub use midi::{
     ControlPoint, DEFAULT_PPQ, InstrumentPatch, MAX_BPM, MIN_BPM, NoteEvent, Score, ScoreError,
-    ScoreMixConfig, ScoreTrack, TimeSignature, decode_smf, encode_smf, midi_note_to_hz,
-    parse_pitch, parse_score_toml,
+    ScoreMixConfig, ScoreTrack, StaticScore, StaticScoreTrack, TimeSignature, decode_smf,
+    encode_smf, midi_note_to_hz, parse_pitch, parse_score_toml,
 };
 pub use music::{
     COMBAT_EXIT_HOLD_S, COMBAT_FADE_IN_S, MusicContext, MusicManager, MusicStateSnapshot,
     NORMAL_MUSIC_CROSSFADE_S, VARIANTS_PER_CONTEXT, VOICE_DUCK_GAIN, all_soundtrack_scores,
-    embedded_score_toml, load_score, synthesize_music_stem, synthesize_music_stem_with_config,
+    compiled_score, load_score, synthesize_music_stem, synthesize_music_stem_with_config,
 };
 pub use physics::{
     ACOUSTIC_BAND_FREQUENCIES_HZ, Iso9613LookupTable, SabineReverbEstimate, SabineReverbEstimator,

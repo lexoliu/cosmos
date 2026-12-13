@@ -72,11 +72,10 @@ impl AuthoritativeSimulation {
     ///
     /// Returns [`EngineError::InvalidConfig`] if `assets/reactions.toml` fails validation.
     pub fn new(materials: &MaterialRegistry) -> Result<Self, EngineError> {
-        let reactions = ReactionRegistry::from_toml_str_with_materials(
-            include_str!("../../assets/reactions.toml"),
-            materials,
-        )
-        .map_err(|err| EngineError::InvalidConfig(format!("parse reactions.toml: {err}")))?;
+        let reactions = cosmos_compiled_assets::reactions();
+        reactions
+            .validate_against_materials(materials)
+            .map_err(|err| EngineError::InvalidConfig(format!("validate reactions.toml: {err}")))?;
         let clausius_clapeyron = ClausiusClapeyronTable::from_materials(materials);
         Ok(Self {
             bodies: BodyRegistry::new(),

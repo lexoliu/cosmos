@@ -9,6 +9,7 @@ use cosmos_core::crop::CropRegistry;
 use cosmos_core::item::ItemRegistry;
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::poi::PoiRegistry;
+use cosmos_core::reaction::ReactionRegistry;
 use cosmos_core::recipe::RecipeRegistry;
 use cosmos_industry::MachineRegistry;
 use cosmos_planet::{PlanetRegistry, VegetationRegistry};
@@ -85,6 +86,7 @@ pub fn creatures() -> CreatureRegistry {
     CreatureRegistry::from_static_creatures(cosmos_asset!("creatures", "../assets/creatures.toml"))
 }
 
+#[inline]
 #[must_use]
 /// Returns the default behavior tree registry expanded from `assets/behavior_trees.toml` at compile time.
 pub fn behaviors() -> BehaviorTreeRegistry {
@@ -93,3 +95,22 @@ pub fn behaviors() -> BehaviorTreeRegistry {
         "../assets/behavior_trees.toml"
     ))
 }
+
+#[inline]
+#[must_use]
+/// Returns the default pairwise chemical reaction registry expanded from `assets/reactions.toml` at compile time.
+pub fn reactions() -> ReactionRegistry {
+    ReactionRegistry::from_static_reactions(cosmos_asset!("reactions", "../assets/reactions.toml"))
+}
+
+/// Compile-time flattened and sorted English localization entries (`assets/i18n/en.toml`).
+pub const LOCALE_EN: &[(&str, &str)] = cosmos_asset!("locale", "../assets/i18n/en.toml");
+
+/// Compile-time flattened and sorted Japanese localization entries (`assets/i18n/ja.toml`).
+pub const LOCALE_JA: &[(&str, &str)] = cosmos_asset!("locale", "../assets/i18n/ja.toml");
+
+/// Compile-time flattened and sorted Simplified Chinese localization entries (`assets/i18n/zh-CN.toml`).
+pub const LOCALE_ZH_CN: &[(&str, &str)] = cosmos_asset!("locale", "../assets/i18n/zh-CN.toml");
+
+/// Compile-time flattened and sorted Korean localization entries (`assets/i18n/ko.toml`).
+pub const LOCALE_KO: &[(&str, &str)] = cosmos_asset!("locale", "../assets/i18n/ko.toml");

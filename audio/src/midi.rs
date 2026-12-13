@@ -317,6 +317,96 @@ impl Default for ScoreMixConfig {
     }
 }
 
+/// Compile-time static track descriptor embedded into binaries by `audio/build.rs`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaticScoreTrack {
+    /// Human-readable track label.
+    pub name: &'static str,
+    /// Synthesizer patch assigned to this track.
+    pub instrument: InstrumentPatch,
+    /// MIDI channel (`0..=15`; percussion uses channel `9`).
+    pub channel: u8,
+    /// General MIDI program number (`0..=127`).
+    pub program: u8,
+    /// Track linear mix volume (`0.0..=2.0`).
+    pub volume: f32,
+    /// Stereo pan position (`-1.0..=1.0`).
+    pub pan: f32,
+    /// Reverb send level (`0.0..=1.0`).
+    pub reverb_send: f32,
+    /// Tempo-synced stereo delay send level (`0.0..=1.0`).
+    pub delay_send: f32,
+    /// Deterministic micro-timing humanization amplitude in milliseconds.
+    pub humanize_ms: f32,
+    /// CC11 expression automation curve (`0.0..=1.0`).
+    pub expression: &'static [ControlPoint],
+    /// CC74 filter brightness/cutoff swell automation curve (`0.0..=1.0`).
+    pub filter_swell: &'static [ControlPoint],
+    /// Ordered note events on this track.
+    pub notes: &'static [NoteEvent],
+}
+
+/// Compile-time static musical composition embedded into binaries by `audio/build.rs`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaticScore {
+    /// Stable score identifier.
+    pub id: &'static str,
+    /// Piece title.
+    pub title: &'static str,
+    /// Adaptive gameplay music context.
+    pub context: MusicContext,
+    /// Variant index within `context`.
+    pub variant: usize,
+    /// Tempo in quarter-note beats per minute.
+    pub bpm: f32,
+    /// Time signature.
+    pub time_signature: TimeSignature,
+    /// Descriptive tonal center and mode.
+    pub key: &'static str,
+    /// Seamless loop length in bars.
+    pub bars: u16,
+    /// Master reverb/delay/gain settings.
+    pub mix: ScoreMixConfig,
+    /// Instrument tracks in the piece.
+    pub tracks: &'static [StaticScoreTrack],
+}
+
+impl StaticScore {
+    /// Materializes an owned [`Score`] from this compile-time descriptor.
+    #[must_use]
+    pub fn to_score(&self) -> Score {
+        Score {
+            id: self.id.to_owned(),
+            title: self.title.to_owned(),
+            context: self.context,
+            variant: self.variant,
+            bpm: self.bpm,
+            time_signature: self.time_signature,
+            key: self.key.to_owned(),
+            bars: self.bars,
+            mix: self.mix,
+            tracks: self
+                .tracks
+                .iter()
+                .map(|track| ScoreTrack {
+                    name: track.name.to_owned(),
+                    instrument: track.instrument,
+                    channel: track.channel,
+                    program: track.program,
+                    volume: track.volume,
+                    pan: track.pan,
+                    reverb_send: track.reverb_send,
+                    delay_send: track.delay_send,
+                    humanize_ms: track.humanize_ms,
+                    expression: track.expression.to_vec(),
+                    filter_swell: track.filter_swell.to_vec(),
+                    notes: track.notes.to_vec(),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Complete multi-track musical composition suitable for both synthesis and SMF export.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Score {

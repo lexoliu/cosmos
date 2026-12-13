@@ -107,6 +107,7 @@ max_stack = 16
 name = "coal_chunk"
 kind = { Fuel = { energy_per_unit = 720.0 } }
 max_stack = 32
+material = 26
 
 [[item]]
 name = "furnace_core"
@@ -135,3 +136,111 @@ name = "chitin"
 kind = "Component"
 max_stack = 64
 material = 34
+
+[[item]]
+name = "ash_block"
+kind = { Block = { material = 15 } }
+max_stack = 64
+material = 15
+
+[[item]]
+name = "ice_block"
+kind = { Block = { material = 16 } }
+max_stack = 64
+material = 16
+
+[[item]]
+name = "snow_block"
+kind = { Block = { material = 17 } }
+max_stack = 64
+material = 17
+
+[[item]]
+name = "lava_block"
+kind = { Block = { material = 18 } }
+max_stack = 16
+material = 18
+
+[[item]]
+name = "grass_block"
+kind = { Block = { material = 19 } }
+max_stack = 64
+material = 19
+
+[[item]]
+name = "sand_block"
+kind = { Block = { material = 20 } }
+max_stack = 64
+material = 20
+
+[[item]]
+name = "gravel_block"
+kind = { Block = { material = 21 } }
+max_stack = 64
+material = 21
+
+[[item]]
+name = "clay_block"
+kind = { Block = { material = 22 } }
+max_stack = 64
+material = 22
+
+[[item]]
+name = "farmland_block"
+kind = { Block = { material = 23 } }
+max_stack = 64
+material = 23
+
+[[item]]
+name = "leaves_block"
+kind = { Block = { material = 24 } }
+max_stack = 64
+material = 24
+
+[[item]]
+name = "glass_block"
+kind = { Block = { material = 25 } }
+max_stack = 64
+material = 25
+
+[[item]]
+name = "copper_ore_block"
+kind = { Block = { material = 27 } }
+max_stack = 64
+material = 27
+
+[[item]]
+name = "copper_block"
+kind = { Block = { material = 28 } }
+max_stack = 64
+material = 28
+
+[[item]]
+name = "steel_block"
+kind = { Block = { material = 29 } }
+max_stack = 64
+material = 29
+
+[[item]]
+name = "oil_block"
+kind = { Block = { material = 30 } }
+max_stack = 16
+material = 30
+
+[[item]]
+name = "acid_block"
+kind = { Block = { material = 31 } }
+max_stack = 16
+material = 31
+
+[[item]]
+name = "scale"
+kind = "Component"
+max_stack = 64
+material = 35
+
+[[item]]
+name = "bioluminescent_fungi_block"
+kind = { Block = { material = 36 } }
+max_stack = 64
+material = 36

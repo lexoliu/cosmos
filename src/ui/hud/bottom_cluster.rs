@@ -51,11 +51,14 @@ pub fn draw_bottom_cluster(
                 compact_panel_frame()
                     .inner_margin(egui::Margin::symmetric(12, 4))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(&hud.selected_item_name)
-                                .font(FontId::proportional(12.5))
-                                .strong()
-                                .color(Color32::from_rgb(232, 240, 248)),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&hud.selected_item_name)
+                                    .font(FontId::proportional(12.5))
+                                    .strong()
+                                    .color(Color32::from_rgb(232, 240, 248)),
+                            )
+                            .extend(),
                         );
                     });
             });

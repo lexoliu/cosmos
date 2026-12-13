@@ -66,14 +66,17 @@ fn resolve_color(output_coord: vec2<u32>) -> vec4<f32> {
     let first = vec2<i32>(floor(lo));
     let last = vec2<i32>(ceil(hi)) - vec2<i32>(1, 1);
     var sum = vec4<f32>(0.0);
-    var count = 0.0;
+    var weight_sum = 0.0;
     for (var y = first.y; y <= last.y; y += 1) {
+        let wy = max(min(f32(y + 1), hi.y) - max(f32(y), lo.y), 0.0);
         for (var x = first.x; x <= last.x; x += 1) {
-            sum += sample_color(vec2<i32>(x, y));
-            count += 1.0;
+            let wx = max(min(f32(x + 1), hi.x) - max(f32(x), lo.x), 0.0);
+            let w = wx * wy;
+            sum += sample_color(vec2<i32>(x, y)) * w;
+            weight_sum += w;
         }
     }
-    return sum / max(count, 1.0);
+    return sum / max(weight_sum, 1e-5);
 }
 
 @compute @workgroup_size(8, 8, 1)

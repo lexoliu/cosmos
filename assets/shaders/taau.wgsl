@@ -266,26 +266,45 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    // 3. Depth / normal disocclusion test against the previous G-buffer.
+    // 3. Neighbourhood-aware depth/normal disocclusion test against the
+    //    previous G-buffer. Checking the 3x3 around `prev_render_coord` avoids
+    //    falsely flagging Halton-jittered silhouette edges (where sub-pixel
+    //    jitter alternates between foreground and sky/neighbour faces) so TAAU
+    //    actually anti-aliases voxel edges instead of flushing history every frame.
     let curr_pd = textureLoad(pos_depth_in, closest_coord, 0);
     let prev_render_size = vec2<f32>(f32(taau.prev_render_width), f32(taau.prev_render_height));
     let prev_render_coord = clamp_prev_render(vec2<i32>(floor(prev_uv * prev_render_size)));
-    let prev_pd = textureLoad(prev_pos_depth_in, prev_render_coord, 0);
+    let motion_px = length(motion * out_size);
 
     var disoccluded = false;
-    let curr_is_sky = curr_pd.w <= 0.0;
-    let prev_is_sky = prev_pd.w <= 0.0;
-    if (curr_is_sky != prev_is_sky) {
-        disoccluded = true;
-    } else if (!curr_is_sky) {
+    if (motion_px >= 0.15
+        || taau.prev_render_width != taau.render_width
+        || taau.prev_render_height != taau.render_height)
+    {
+        let curr_is_sky = curr_pd.w <= 0.0;
         let cam_delta = vec3<f32>(taau.cam_delta_x, taau.cam_delta_y, taau.cam_delta_z);
         let expected_prev_depth = length(curr_pd.xyz + cam_delta);
-        let depth_diff = abs(prev_pd.w - expected_prev_depth) / max(expected_prev_depth, 0.5);
         let curr_n = decode_normal_u32(textureLoad(normal_material_in, closest_coord, 0).xyz);
-        let prev_n = decode_normal_u32(textureLoad(prev_normal_material_in, prev_render_coord, 0).xyz);
-        if (depth_diff > 0.12 || dot(curr_n, prev_n) < 0.85) {
-            disoccluded = true;
+        var found_match = false;
+        for (var pdy = -1; pdy <= 1; pdy += 1) {
+            for (var pdx = -1; pdx <= 1; pdx += 1) {
+                let ptap = clamp_prev_render(prev_render_coord + vec2<i32>(pdx, pdy));
+                let prev_pd = textureLoad(prev_pos_depth_in, ptap, 0);
+                let prev_is_sky = prev_pd.w <= 0.0;
+                if (curr_is_sky) {
+                    if (prev_is_sky) {
+                        found_match = true;
+                    }
+                } else if (!prev_is_sky) {
+                    let depth_diff = abs(prev_pd.w - expected_prev_depth) / max(expected_prev_depth, 0.5);
+                    let prev_n = decode_normal_u32(textureLoad(prev_normal_material_in, ptap, 0).xyz);
+                    if (depth_diff <= 0.12 && dot(curr_n, prev_n) >= 0.85) {
+                        found_match = true;
+                    }
+                }
+            }
         }
+        disoccluded = !found_match;
     }
 
     // 4. Sample reprojected history with 5-tap Catmull-Rom.
@@ -306,7 +325,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Measure how far history had to be clipped; strong clipping signals
     // disocclusion or sudden lighting changes (e.g. block edit).
     let clip_dist = length(history_ycocg - clipped_ycocg);
-    let motion_px = length(motion * out_size);
 
     // Base blend factor scales with render-to-output pixel ratio so lower DRS
     // scales accumulate more sub-pixel samples before locking.

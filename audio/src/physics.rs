@@ -427,7 +427,9 @@ fn nearest_band_index<const N: usize>(bands: &[f32; N], value: f32) -> usize {
 mod tests {
     use cosmos_core::coord::WorldPos;
     use cosmos_core::material::MaterialRegistry;
-    use cosmos_core::voxel::Voxel;
+    use cosmos_core::voxel::{
+        AIR_MATERIAL_ID, DEFAULT_TEMPERATURE_KELVIN, STANDARD_ATMOSPHERE_PASCAL, Voxel,
+    };
     use cosmos_voxel::world::VoxelWorld;
     use glam::{DVec3, Vec3};
 
@@ -448,13 +450,13 @@ mod tests {
     }
 
     fn air_voxel() -> Voxel {
-        Voxel {
-            material: 0,
-            fluid_type: 0,
-            fluid_level: 0,
-            temperature: 293,
-            pressure: 101,
-        }
+        Voxel::new(
+            AIR_MATERIAL_ID,
+            0,
+            0,
+            DEFAULT_TEMPERATURE_KELVIN,
+            STANDARD_ATMOSPHERE_PASCAL,
+        )
     }
 
     fn build_closed_room(
@@ -474,10 +476,7 @@ mod tests {
                         || y == inner_size + 1
                         || z == inner_size + 1;
                     let voxel = if on_wall {
-                        Voxel {
-                            material: mat_id,
-                            ..air_voxel()
-                        }
+                        Voxel::solid(mat_id)
                     } else {
                         air_voxel()
                     };
@@ -554,60 +553,40 @@ mod tests {
 
     #[test]
     fn dense_gas_with_high_fluid_level_is_not_underwater_or_solid() {
-        use cosmos_core::material::{MaterialDef, Phase, StaticMaterialEntry};
+        let materials = test_materials();
+        let hydrogen_id = materials.id_of("hydrogen").expect("hydrogen");
+        let water_id = materials.id_of("water").expect("water");
 
-        let mut helium_def = MaterialDef::vacuum();
-        helium_def.density = 0.166;
-        helium_def.phase_at_293k = Phase::Gas;
-        helium_def.sound_speed = 1007.0;
-        helium_def.sound_absorption = [0.0, 0.0, 0.0];
-
-        let mut water_def = MaterialDef::vacuum();
-        water_def.density = 1000.0;
-        water_def.phase_at_293k = Phase::Liquid;
-        water_def.sound_speed = 1480.0;
-
-        let entries: &'static [StaticMaterialEntry] = Box::leak(Box::new([
-            StaticMaterialEntry {
-                name: "helium",
-                id: 1,
-                def: helium_def,
-            },
-            StaticMaterialEntry {
-                name: "water",
-                id: 2,
-                def: water_def,
-            },
-        ]));
-        let materials = MaterialRegistry::from_static_entries(entries);
-
-        let dense_helium = AcousticVoxelSample {
+        let dense_hydrogen = AcousticVoxelSample {
             material: 0,
-            fluid_type: 1,
+            fluid_type: hydrogen_id,
             fluid_level: 220,
             temperature_k: 293.0,
             pressure_pa: 185_000.0,
             is_vacuum: false,
         };
-        assert!(!dense_helium.is_underwater(&materials));
-        assert_eq!(dense_helium.acoustic_material(&materials), None);
+        assert!(!dense_hydrogen.is_underwater(&materials));
+        assert_eq!(dense_hydrogen.acoustic_material(&materials), None);
         assert_eq!(
-            classify_voxel_medium(dense_helium, &materials),
+            classify_voxel_medium(dense_hydrogen, &materials),
             AcousticMedium::Atmosphere {
-                sound_speed: 1007.0,
+                sound_speed: 1304.0,
             }
         );
 
         let submerged_water = AcousticVoxelSample {
             material: 0,
-            fluid_type: 2,
+            fluid_type: water_id,
             fluid_level: 200,
             temperature_k: 293.0,
             pressure_pa: 101_325.0,
             is_vacuum: false,
         };
         assert!(submerged_water.is_underwater(&materials));
-        assert_eq!(submerged_water.acoustic_material(&materials), Some(2));
+        assert_eq!(
+            submerged_water.acoustic_material(&materials),
+            Some(water_id)
+        );
         assert_eq!(
             classify_voxel_medium(submerged_water, &materials),
             AcousticMedium::Underwater
@@ -618,13 +597,7 @@ mod tests {
     fn underwater_voxel_triggers_800hz_lpf_and_water_sound_speed() {
         let materials = test_materials();
         let water_id = materials.id_of("water").expect("water");
-        let voxel = Voxel {
-            material: 0,
-            fluid_type: u8::try_from(water_id).expect("water id fits u8"),
-            fluid_level: 200,
-            temperature: 290,
-            pressure: 101,
-        };
+        let voxel = Voxel::new(0, water_id, 200, 290.0, STANDARD_ATMOSPHERE_PASCAL);
         let medium = classify_voxel_medium(
             AcousticVoxelSample::from_voxel(voxel, materials.id_of("air")),
             &materials,

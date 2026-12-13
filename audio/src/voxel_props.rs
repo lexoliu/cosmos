@@ -5,7 +5,7 @@
 
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos, WorldPos};
 use cosmos_core::material::{MaterialDef, MaterialRegistry, Phase};
-use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_core::voxel::{MaterialId, STANDARD_ATMOSPHERE_PASCAL, Voxel};
 use cosmos_voxel::chunk::ChunkData;
 use cosmos_voxel::world::VoxelWorld;
 use rustc_hash::FxHashMap;
@@ -20,7 +20,7 @@ pub const SUBMERGED_FLUID_LEVEL_THRESHOLD: u8 = 128;
 pub const STANDARD_AIR_DENSITY_KG_M3: f32 = 1.225;
 
 /// Standard atmosphere pressure (Pa).
-pub const STANDARD_ATMOSPHERE_PA: f32 = 101_325.0;
+pub const STANDARD_ATMOSPHERE_PA: f32 = STANDARD_ATMOSPHERE_PASCAL;
 
 /// Thin-atmosphere upper threshold (Pa).
 pub const THIN_ATMOSPHERE_MAX_PA: f32 = 50_000.0;
@@ -59,11 +59,13 @@ impl AcousticVoxelSample {
     /// Converts a `cosmos_core::voxel::Voxel` into an SI acoustic sample.
     #[must_use]
     pub fn from_voxel(voxel: Voxel, air_material_id: Option<MaterialId>) -> Self {
-        let temperature_k = f32::from(voxel.temperature);
-        let pressure_pa = f32::from(voxel.pressure);
-        let fluid_type = MaterialId::from(voxel.fluid_type);
-        let is_gas_or_empty = voxel.material == 0 || Some(voxel.material) == air_material_id;
-        let is_vacuum = is_gas_or_empty && voxel.fluid_level == 0 && pressure_pa <= 0.0;
+        let temperature_k = voxel.temperature_kelvin();
+        let pressure_pa = voxel.pressure_pascal();
+        let fluid_type = voxel.fluid_type;
+        let is_vacuum = voxel.is_vacuum()
+            || (Some(voxel.material) == air_material_id
+                && voxel.fluid_level == 0
+                && pressure_pa <= 0.0);
         Self {
             material: voxel.material,
             fluid_type,
@@ -114,15 +116,8 @@ impl AcousticVoxelSample {
 
 /// Returns the material density in SI `kg/m^3`.
 #[must_use]
-pub fn material_density_kg_m3(def: &MaterialDef) -> f32 {
-    // Pre-#15 `assets/materials.toml` encodes densities in g/cm^3 (e.g. water = 1.0, stone = 2.5),
-    // while SI `MaterialDef` uses kg/m^3 (water = 1000.0). Both share identical ratios when scaled
-    // cleanly for impedance calculations, and values >= 50 for solid/liquid are already kg/m^3.
-    if def.phase_at_293k != Phase::Gas && def.density > 0.0 && def.density < 50.0 {
-        def.density * 1000.0
-    } else {
-        def.density.max(0.0)
-    }
+pub const fn material_density_kg_m3(def: &MaterialDef) -> f32 {
+    def.density.max(0.0)
 }
 
 /// Read-only acoustic world query interface used by ray tracing and flood-fill reverb.

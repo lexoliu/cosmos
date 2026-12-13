@@ -1047,13 +1047,13 @@ mod tests {
     }
 
     fn air_voxel() -> Voxel {
-        Voxel {
-            material: 0,
-            fluid_type: 0,
-            fluid_level: 0,
-            temperature: 293,
-            pressure: 101,
-        }
+        Voxel::new(
+            cosmos_core::voxel::AIR_MATERIAL_ID,
+            0,
+            0,
+            cosmos_core::voxel::DEFAULT_TEMPERATURE_KELVIN,
+            cosmos_core::voxel::STANDARD_ATMOSPHERE_PASCAL,
+        )
     }
 
     #[test]
@@ -1092,13 +1092,7 @@ mod tests {
         // Build a solid stone wall at x = 6 across the room.
         for y in 0..10 {
             for z in 0..10 {
-                world.set_voxel(
-                    WorldPos { x: 6, y, z },
-                    Voxel {
-                        material: stone,
-                        ..air_voxel()
-                    },
-                );
+                world.set_voxel(WorldPos { x: 6, y, z }, Voxel::solid(stone));
             }
         }
 

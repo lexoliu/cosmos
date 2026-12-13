@@ -1526,13 +1526,13 @@ mod tests {
     }
 
     fn air_voxel() -> Voxel {
-        Voxel {
-            material: 0,
-            fluid_type: 0,
-            fluid_level: 0,
-            temperature: 293,
-            pressure: 101,
-        }
+        Voxel::new(
+            cosmos_core::voxel::AIR_MATERIAL_ID,
+            0,
+            0,
+            cosmos_core::voxel::DEFAULT_TEMPERATURE_KELVIN,
+            cosmos_core::voxel::STANDARD_ATMOSPHERE_PASCAL,
+        )
     }
 
     #[test]
@@ -1609,35 +1609,20 @@ mod tests {
         }
         for y in 0..8u8 {
             for z in 0..8u8 {
-                chunk.set(
-                    LocalPos::new(6, y, z),
-                    Voxel {
-                        material: stone,
-                        ..air_voxel()
-                    },
-                );
+                chunk.set(LocalPos::new(6, y, z), Voxel::solid(stone));
             }
         }
         chunk.set(
             LocalPos::new(10, 4, 4),
-            Voxel {
-                material: 0,
-                fluid_type: u8::try_from(water).expect("water id fits u8"),
-                fluid_level: 200,
-                temperature: 290,
-                pressure: 101,
-            },
+            Voxel::new(
+                0,
+                water,
+                200,
+                290.0,
+                cosmos_core::voxel::STANDARD_ATMOSPHERE_PASCAL,
+            ),
         );
-        chunk.set(
-            LocalPos::new(12, 4, 4),
-            Voxel {
-                material: 0,
-                fluid_type: 0,
-                fluid_level: 0,
-                temperature: 293,
-                pressure: 0,
-            },
-        );
+        chunk.set(LocalPos::new(12, 4, 4), Voxel::VACUUM);
         (coord, Arc::new(chunk))
     }
 

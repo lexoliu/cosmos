@@ -797,7 +797,7 @@ fn script_execution_applies_deterministic_effects_without_native_cache_persisten
     let (handle, mut consumers) = EngineRuntime::spawn(config).expect("spawn engine");
 
     let proc_pos = WorldPos { x: 0, y: 0, z: 0 };
-    let python_code = "def tick(ctx):\n    print('engine-ok')\n";
+    let python_code = "def tick():\n    display.print('engine-ok')\n";
     let source = ScriptSource {
         processor_pos: proc_pos,
         language: ScriptLanguage::Python,

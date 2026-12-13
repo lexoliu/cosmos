@@ -236,8 +236,8 @@ mod tests {
         // derived from it, so it is pinned here rather than left to drift.
         assert_eq!(start.radius, 5000);
         assert_eq!(start.atmosphere_height, 8000);
-        assert_eq!(start.surface_material, 5);
-        assert_eq!(start.core_material, 1);
+        assert_eq!(start.surface_material, 6);
+        assert_eq!(start.core_material, 2);
         assert!(start.has_atmosphere);
         assert_eq!(start.planet_kind, PlanetKind::Starter);
         assert!(!start.biome_table.is_empty());

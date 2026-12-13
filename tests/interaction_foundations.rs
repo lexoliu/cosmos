@@ -294,11 +294,7 @@ fn machine_panel_view_model_reports_live_machine_state() {
     };
     let _ = session.world_mut().set_voxel_lazy(
         machine_pos,
-        cosmos_core::voxel::Voxel {
-            material: furnace_material,
-            temperature: 293,
-            ..cosmos_core::voxel::Voxel::VACUUM
-        },
+        cosmos_core::voxel::Voxel::solid(furnace_material),
     );
 
     assert!(session.open_machine_panel(machine_pos));
@@ -332,11 +328,7 @@ fn signal_probe_hud_surfaces_target_machine_diagnostics() {
     };
     let _ = session.world_mut().set_voxel_lazy(
         machine_pos,
-        cosmos_core::voxel::Voxel {
-            material: furnace_material,
-            temperature: 293,
-            ..cosmos_core::voxel::Voxel::VACUUM
-        },
+        cosmos_core::voxel::Voxel::solid(furnace_material),
     );
     assert!(session.open_machine_panel(machine_pos));
     session.select_slot(8);
@@ -396,11 +388,7 @@ fn hud_target_prompt_reports_break_and_place_actions() {
     };
     let _ = session.world_mut().set_voxel_lazy(
         target_pos,
-        cosmos_core::voxel::Voxel {
-            material: surface_material,
-            temperature: 293,
-            ..cosmos_core::voxel::Voxel::VACUUM
-        },
+        cosmos_core::voxel::Voxel::solid(surface_material),
     );
     session.apply_probe(InteractionProbeResult {
         hit: Some(InteractionTarget {
@@ -443,11 +431,7 @@ fn hud_target_prompt_reports_open_for_machine_targets() {
     };
     let _ = session.world_mut().set_voxel_lazy(
         machine_pos,
-        cosmos_core::voxel::Voxel {
-            material: furnace_material,
-            temperature: 293,
-            ..cosmos_core::voxel::Voxel::VACUUM
-        },
+        cosmos_core::voxel::Voxel::solid(furnace_material),
     );
     session.apply_probe(InteractionProbeResult {
         hit: Some(InteractionTarget {

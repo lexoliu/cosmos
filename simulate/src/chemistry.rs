@@ -1,18 +1,23 @@
 use rayon::prelude::*;
 
 use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_core::material::MaterialRegistry;
 use cosmos_core::reaction::ReactionRegistry;
 use cosmos_voxel::VoxelWorld;
 
+/// Summary counters returned by [`step_chemistry`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ChemistryStepStats {
+    /// Number of interface chemical reactions applied this tick.
     pub applied_reactions: usize,
 }
 
+/// Steps pairwise interface chemical reactions across `active` chunks.
 pub fn step_chemistry(
     world: &mut VoxelWorld,
     active: &[ChunkCoord],
     reactions: &ReactionRegistry,
+    materials: &MaterialRegistry,
 ) -> ChemistryStepStats {
     let updates = active
         .par_iter()
@@ -26,16 +31,23 @@ pub fn step_chemistry(
     for (a_pos, b_pos, reaction) in updates {
         let mut a = world.get_voxel(a_pos);
         let mut b = world.get_voxel(b_pos);
-        if reactions.find(a.material, b.material, a.temperature.min(b.temperature))
-            != Some(&reaction)
-        {
+        let min_temp_k = a.temperature_kelvin().min(b.temperature_kelvin());
+        if reactions.find(a.material, b.material, min_temp_k) != Some(&reaction) {
             continue;
         }
-        a.material = reaction.product_a;
-        b.material = reaction.product_b;
-        let heat = reaction.heat_delta;
-        a.temperature = apply_heat_delta(a.temperature, heat / 2);
-        b.temperature = apply_heat_delta(b.temperature, heat - (heat / 2));
+        let Some((product_a, product_b)) = reaction.products_for_pair(a.material, b.material)
+        else {
+            continue;
+        };
+        a.material = product_a;
+        b.material = product_b;
+
+        let half_enthalpy_j = 0.5 * reaction.enthalpy_per_voxel_j;
+        let cap_a = (materials[product_a].density * materials[product_a].specific_heat).max(1.0);
+        let cap_b = (materials[product_b].density * materials[product_b].specific_heat).max(1.0);
+        a.set_temperature_kelvin(a.temperature_kelvin() + half_enthalpy_j / cap_a);
+        b.set_temperature_kelvin(b.temperature_kelvin() + half_enthalpy_j / cap_b);
+
         let _ = world.set_voxel(a_pos, a);
         let _ = world.set_voxel(b_pos, b);
         applied_reactions += 1;
@@ -82,9 +94,8 @@ fn collect_reactions(
             if b.material == 0 {
                 continue;
             }
-            if let Some(reaction) =
-                reactions.find(a.material, b.material, a.temperature.min(b.temperature))
-            {
+            let min_temp_k = a.temperature_kelvin().min(b.temperature_kelvin());
+            if let Some(reaction) = reactions.find(a.material, b.material, min_temp_k) {
                 matches.push((a_pos, b_pos, reaction.clone()));
             }
         }
@@ -93,17 +104,10 @@ fn collect_reactions(
     matches
 }
 
-fn apply_heat_delta(base: u16, delta: i32) -> u16 {
-    if delta >= 0 {
-        base.saturating_add(delta as u16)
-    } else {
-        base.saturating_sub((-delta) as u16)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use cosmos_core::coord::{ChunkCoord, WorldPos};
+    use cosmos_core::material::MaterialRegistry;
     use cosmos_core::reaction::ReactionRegistry;
     use cosmos_core::voxel::Voxel;
     use cosmos_voxel::VoxelWorld;
@@ -111,36 +115,50 @@ mod tests {
     use super::step_chemistry;
 
     #[test]
-    fn chemistry_applies_neighbor_reaction_and_heat_delta() {
-        let reactions = ReactionRegistry::from_toml_str(include_str!(concat!(
+    fn chemistry_applies_neighbor_reaction_and_si_enthalpy() {
+        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../assets/reactions.toml"
+            "/../assets/materials.toml"
         )))
+        .expect("parse materials");
+        let reactions = ReactionRegistry::from_toml_str_with_materials(
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/reactions.toml"
+            )),
+            &materials,
+        )
         .expect("parse reactions");
+        let lava = materials.id_of("lava").expect("lava");
+        let water = materials.id_of("water").expect("water");
+        let stone = materials.id_of("stone").expect("stone");
+        let air = materials.id_of("air").expect("air");
+
         let mut world = VoxelWorld::new();
         let coord = ChunkCoord { x: 0, y: 0, z: 0 };
         let _ = world.set_voxel(
             WorldPos { x: 0, y: 0, z: 0 },
-            Voxel {
-                material: 1,
-                temperature: 1300,
-                ..Voxel::VACUUM
-            },
+            Voxel::solid(lava).with_temperature_kelvin(1300.0),
         );
         let _ = world.set_voxel(
             WorldPos { x: 1, y: 0, z: 0 },
-            Voxel {
-                material: 4,
-                temperature: 1300,
-                fluid_type: 4,
-                fluid_level: u8::MAX,
-                ..Voxel::VACUUM
-            },
+            Voxel::solid(water)
+                .with_fluid(water, u8::MAX)
+                .with_temperature_kelvin(1300.0),
         );
 
-        let stats = step_chemistry(&mut world, &[coord], &reactions);
+        let stats = step_chemistry(&mut world, &[coord], &reactions, &materials);
         assert_eq!(stats.applied_reactions, 1);
-        assert_eq!(world.get_voxel(WorldPos { x: 0, y: 0, z: 0 }).material, 2);
-        assert!(world.get_voxel(WorldPos { x: 0, y: 0, z: 0 }).temperature < 1300);
+        assert_eq!(
+            world.get_voxel(WorldPos { x: 0, y: 0, z: 0 }).material,
+            stone
+        );
+        assert_eq!(world.get_voxel(WorldPos { x: 1, y: 0, z: 0 }).material, air);
+        assert!(
+            world
+                .get_voxel(WorldPos { x: 0, y: 0, z: 0 })
+                .temperature_kelvin()
+                < 1300.0
+        );
     }
 }

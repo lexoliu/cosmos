@@ -15,7 +15,7 @@
 
 //!include "common/camera.wgsl"
 
-const RAY_MAX_DISTANCE: f32 = 256.0;
+const RAY_MAX_DISTANCE: f32 = 4096.0;
 /// Reach of the block-targeting ray, in voxels.
 const PROBE_MAX_DISTANCE: f32 = 96.0;
 

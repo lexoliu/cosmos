@@ -48,14 +48,9 @@ fn open_processor_editor(session: &mut InGameSession) {
         y: processor_pos.y,
         z: processor_pos.z,
     };
-    let _ = session.world_mut().set_voxel_lazy(
-        processor_pos,
-        Voxel {
-            material: processor_material,
-            temperature: 293,
-            ..Voxel::VACUUM
-        },
-    );
+    let _ = session
+        .world_mut()
+        .set_voxel_lazy(processor_pos, Voxel::solid(processor_material));
     session.apply_probe(InteractionProbeResult {
         hit: Some(InteractionTarget {
             hit: processor_pos,

@@ -1477,17 +1477,21 @@ impl ClientRuntime {
         gpu.presenter
             .set_sun_direction(sun_dir[0], sun_dir[1], sun_dir[2]);
         // The scene buffer is megabytes; re-sending it every frame was pure
-        // bus traffic. The bridge stamps a generation on each change, so an
-        // unchanged world costs nothing.
+        // bus traffic. The bridge stamps a generation on each change and
+        // streams only dirty chunk ranges into the persistent GPU scene arena.
         let wanted_generation = in_game.then(|| self.render_bridge.generation());
         if self.uploaded_scene_generation != wanted_generation {
-            let words: &[u32] = if in_game {
-                self.render_bridge.payload_words()
+            if in_game {
+                let _ = self.render_bridge.flush_to_presenter(
+                    &mut gpu.presenter,
+                    &gpu.device,
+                    &gpu.queue,
+                );
             } else {
-                &[]
-            };
-            gpu.presenter
-                .upload_scene_words(&gpu.device, &gpu.queue, words);
+                gpu.presenter.scene_arena_mut().clear();
+                let _ = gpu.presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+                self.render_bridge.mark_presenter_unsynced();
+            }
             self.uploaded_scene_generation = wanted_generation;
         }
 

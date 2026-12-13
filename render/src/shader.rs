@@ -43,6 +43,8 @@ pub mod sources {
         pub const TONEMAP_WGSL: &str = shader_source!("common/tonemap.wgsl");
         /// Shared Cook-Torrance GGX BRDF, solar irradiance, and MIS helpers.
         pub const BRDF_WGSL: &str = shader_source!("common/brdf.wgsl");
+        /// Spatiotemporal blue-noise (`STBN`) sampling helpers.
+        pub const STBN_WGSL: &str = shader_source!("common/stbn.wgsl");
     }
 
     /// Primary S64 ray-march compute shader.
@@ -75,6 +77,8 @@ pub mod sources {
     pub const COMPOSITE_WGSL: &str = shader_source!("composite.wgsl");
     /// Linear scRGB HDR composite compute shader for `Rgba16Float` swapchains.
     pub const COMPOSITE_RGBA16F_WGSL: &str = shader_source!("composite_rgba16f.wgsl");
+    /// `ComputeTAAU` temporal upscaling compute shader.
+    pub const TAAU_WGSL: &str = shader_source!("taau.wgsl");
     /// Non-game backdrop shader for 8-bit sRGB swapchains.
     pub const PRESENT_BGRA8_WGSL: &str = shader_source!("present_bgra8.wgsl");
     /// Non-game backdrop shader for `Rgba16Float` swapchains.
@@ -98,6 +102,7 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/sky.wgsl", sources::common::SKY_WGSL),
     ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
     ("common/brdf.wgsl", sources::common::BRDF_WGSL),
+    ("common/stbn.wgsl", sources::common::STBN_WGSL),
 ];
 
 const INCLUDE_PREFIX: &str = "//!include";
@@ -163,6 +168,7 @@ pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
         ComputeShaderKind::BloomUpsample => sources::BLOOM_UPSAMPLE_WGSL,
         ComputeShaderKind::Exposure => sources::EXPOSURE_WGSL,
         ComputeShaderKind::Composite => sources::COMPOSITE_WGSL,
+        ComputeShaderKind::Taau => sources::TAAU_WGSL,
     }
 }
 

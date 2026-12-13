@@ -470,6 +470,36 @@ const fn spread_bits_32_to_96(v: u32) -> u128 {
     out
 }
 
+/// Computes the 15-bit 3D Morton code for a chunk-local coordinate (`0..32` per axis).
+#[must_use]
+pub const fn local_morton_code(local: LocalPos) -> u16 {
+    spread_bits_5_to_15(local.x)
+        | (spread_bits_5_to_15(local.y) << 1)
+        | (spread_bits_5_to_15(local.z) << 2)
+}
+
+const fn spread_bits_5_to_15(v: u8) -> u16 {
+    let x = (v & 0x1F) as u16;
+    let mut out = 0u16;
+    let mut bit = 0u32;
+    while bit < 5 {
+        out |= ((x >> bit) & 1) << (bit * 3);
+        bit += 1;
+    }
+    out
+}
+
+/// Computes the exact 111-bit sign-biased 3D Morton key for a [`WorldPos`].
+///
+/// Combines the 96-bit sign-biased [`ChunkCoord`] Morton code with the 15-bit
+/// [`LocalPos`] Morton code so spatial ordering increases monotonically across
+/// negative and positive world coordinates without precision loss.
+#[must_use]
+pub fn world_pos_morton_code(pos: WorldPos) -> (u128, u16) {
+    let (coord, local) = pos.to_chunk_and_local();
+    (chunk_morton_code(coord), local_morton_code(local))
+}
+
 /// Returns the 3D checkerboard parity colour in `0..8` for `coord`.
 ///
 /// Adjacent chunks along any cardinal axis always receive distinct colours.

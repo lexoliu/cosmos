@@ -1,15 +1,22 @@
 // Bloom upsample with additive blend. Reads a smaller mip (`small`),
 // upsamples it via a 9-tap tent filter, and adds the result to a larger mip
-// (`large`) — output is written to a separate same-sized texture so we
-// don't need read/write storage texture access.
+// (`large`) within the active DRS sub-viewport (`BloomMipParams`).
 //
 // out = large + tent_upsample(small) * scatter
+
+struct BloomMipParams {
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+}
 
 const SCATTER: f32 = 0.85;
 
 @group(0) @binding(0) var small: texture_2d<f32>;
 @group(0) @binding(1) var large: texture_2d<f32>;
 @group(0) @binding(2) var bloom_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var<uniform> mip: BloomMipParams;
 
 fn fetch_small(coord: vec2<i32>, max_xy: vec2<i32>) -> vec3<f32> {
     let clamped = clamp(coord, vec2<i32>(0, 0), max_xy);
@@ -18,12 +25,10 @@ fn fetch_small(coord: vec2<i32>, max_xy: vec2<i32>) -> vec3<f32> {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let out_size = textureDimensions(bloom_out);
-    if (gid.x >= out_size.x || gid.y >= out_size.y) {
+    if (gid.x >= mip.dst_width || gid.y >= mip.dst_height) {
         return;
     }
-    let small_size = textureDimensions(small);
-    let max_xy = vec2<i32>(i32(small_size.x) - 1, i32(small_size.y) - 1);
+    let max_xy = vec2<i32>(max(i32(mip.src_width) - 1, 0), max(i32(mip.src_height) - 1, 0));
 
     // Sampling position in the smaller mip: half of the destination coord.
     let src = vec2<i32>(i32(gid.x) / 2, i32(gid.y) / 2);
@@ -45,8 +50,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         + c11 * (4.0 / 16.0);
 
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let large_size = textureDimensions(large);
-    let large_max = vec2<i32>(i32(large_size.x) - 1, i32(large_size.y) - 1);
+    let large_max = vec2<i32>(max(i32(mip.dst_width) - 1, 0), max(i32(mip.dst_height) - 1, 0));
     let larger = textureLoad(large, clamp(coord, vec2<i32>(0, 0), large_max), 0).rgb;
 
     textureStore(bloom_out, coord, vec4<f32>(larger + tent * SCATTER, 1.0));

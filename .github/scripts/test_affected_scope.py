@@ -220,6 +220,8 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertFalse(plan["crates_needs_alsa_udev"])
         self.assertTrue(plan["crates_needs_vulkan"])
         self.assertTrue(plan["run_test_crates"])
+        self.assertEqual(plan["crates_shard_count"], 1)
+        self.assertEqual(plan["crates_shards"], [1])
         self.assertFalse(plan["run_test_client"])
         self.assertEqual(
             plan["crates_nextest_cmds"],
@@ -284,6 +286,8 @@ class AffectedScopeTests(unittest.TestCase):
                 self.assertTrue(plan["full_workspace"], f"{path} must trigger full workspace")
                 self.assertEqual(len(plan["affected_packages"]), len(self.graph.packages))
                 self.assertTrue(plan["run_test_crates"])
+                self.assertEqual(plan["crates_shard_count"], 3)
+                self.assertEqual(plan["crates_shards"], [1, 2, 3])
             self.assertTrue(plan["run_test_client"])
             self.assertEqual(plan["client_shard_count"], 4)
             self.assertEqual(plan["client_shards"], [1, 2, 3, 4])

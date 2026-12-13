@@ -113,41 +113,57 @@ fn restir_palette() -> Vec<MaterialGpu> {
         MaterialGpu {
             albedo_roughness: [0.60, 0.60, 0.60, 0.95],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.4],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 2: bright red matte (Cornell left wall)
         MaterialGpu {
             albedo_roughness: [0.92, 0.06, 0.06, 0.95],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.4],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 3: bright green matte (Cornell right wall)
         MaterialGpu {
             albedo_roughness: [0.06, 0.92, 0.06, 0.95],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.4],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 4: bright neutral white matte (Cornell floor/back/ceiling)
         MaterialGpu {
             albedo_roughness: [0.85, 0.85, 0.85, 0.95],
             metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.4],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 5: warm orange emissive lava/lamp
         MaterialGpu {
             albedo_roughness: [1.0, 0.55, 0.15, 0.80],
             metallic_emission_opacity_ior: [0.0, 28.0, 1.0, 1.4],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 6: neutral white emissive area light (Cornell ceiling)
         MaterialGpu {
             albedo_roughness: [1.0, 0.98, 0.95, 0.80],
             metallic_emission_opacity_ior: [0.0, 22.0, 1.0, 1.4],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 7: cool cyan bioluminescent fungus
         MaterialGpu {
             albedo_roughness: [0.15, 0.85, 1.0, 0.85],
             metallic_emission_opacity_ior: [0.0, 12.0, 1.0, 1.4],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
         // 8: crimson emissive beacon
         MaterialGpu {
             albedo_roughness: [1.0, 0.18, 0.12, 0.85],
             metallic_emission_opacity_ior: [0.0, 16.0, 1.0, 1.4],
+            absorption_subsurface: [0.0; 4],
+            subsurface_color_pad: [0.0; 4],
         },
     ]
 }

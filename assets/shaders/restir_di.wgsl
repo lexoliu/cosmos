@@ -35,6 +35,7 @@
 //!include "common/noise.wgsl"
 //!include "common/stbn.wgsl"
 //!include "common/restir.wgsl"
+//!include "procedural_tex.wgsl"
 
 const DI_SPATIAL_RADIUS_PX: f32 = 16.0;
 
@@ -76,22 +77,27 @@ fn load_surface(coord: vec2<i32>) -> SurfaceSample {
     let surf_pos = origin + ray_dir * pd.w;
     let v = -ray_dir;
 
-    let voxel_pos = vec3<i32>(floor(world_pos - geom_n * 0.01));
-    var sample_pos = vec3<f32>(voxel_pos) + vec3<f32>(0.5);
-    var sample_normal = geom_n;
+    let metallic = material_metallic_of(material);
+    let f0 = material_f0(material);
+    var proc_albedo: vec3<f32>;
+    var roughness: f32;
+    var shade_n: vec3<f32>;
     if (body_slot != 0u) {
         let body = dynamic_bodies[body_slot - 1u];
         let local_hit = quat_rotate(body.inv_rotation, pd.xyz - body.pos_rel_radius.xyz);
-        sample_normal = normalize(quat_rotate(body.inv_rotation, geom_n));
-        sample_pos = local_hit - sample_normal * 0.01;
+        let local_n = normalize(quat_rotate(body.inv_rotation, geom_n));
+        let local_v = normalize(quat_rotate(body.inv_rotation, v));
+        let proc = evaluate_procedural_surface(material, local_hit, local_n, local_v, pd.w);
+        proc_albedo = proc.albedo;
+        roughness = proc.roughness;
+        shade_n = normalize(quat_rotate(body.rotation, proc.normal));
+    } else {
+        let proc = evaluate_procedural_surface(material, world_pos, geom_n, v, pd.w);
+        proc_albedo = proc.albedo;
+        roughness = proc.roughness;
+        shade_n = proc.normal;
     }
-
-    let roughness = material_roughness_of(material);
-    let metallic = material_metallic_of(material);
-    let f0 = material_f0(material);
-    let albedo = restir_shaded_albedo(material, sample_pos, sample_normal);
-    let diffuse_albedo = albedo * (1.0 - metallic);
-    let shade_n = perturbed_normal(geom_n, sample_pos, 0.18);
+    let diffuse_albedo = proc_albedo * (1.0 - metallic);
 
     return SurfaceSample(
         true,

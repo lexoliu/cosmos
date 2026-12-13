@@ -43,12 +43,20 @@ pub mod sources {
         pub const TONEMAP_WGSL: &str = shader_source!("common/tonemap.wgsl");
         /// Shared Cook-Torrance GGX BRDF, solar irradiance, and MIS helpers.
         pub const BRDF_WGSL: &str = shader_source!("common/brdf.wgsl");
+        /// Kulla-Conty 32x32 `R16Float` multi-scattering LUT bindings and lookup helpers.
+        pub const KULLA_CONTY_WGSL: &str = shader_source!("common/kulla_conty.wgsl");
+        /// Heitz (2018) GGX VNDF importance sampling and PDF utilities.
+        pub const IMPORTANCE_SAMPLE_WGSL: &str = shader_source!("common/importance_sample.wgsl");
         /// Spatiotemporal blue-noise (`STBN`) sampling helpers.
         pub const STBN_WGSL: &str = shader_source!("common/stbn.wgsl");
         /// Shared GPU light table, Cook-Torrance BRDF, and `ReSTIR` DI/GI helpers.
         pub const RESTIR_WGSL: &str = shader_source!("common/restir.wgsl");
+        /// Shared inward S64 thickness + Beer-Lambert subsurface scattering helpers.
+        pub const SSS_WGSL: &str = shader_source!("common/sss.wgsl");
     }
 
+    /// Seamless 3D triplanar procedural textures, tetrahedral normal perturbation, and POM.
+    pub const PROCEDURAL_TEX_WGSL: &str = shader_source!("procedural_tex.wgsl");
     /// Primary S64 ray-march compute shader.
     pub const RAYMARCH_WGSL: &str = shader_source!("raymarch.wgsl");
     /// Built-in `REFERENCE_MODE` multi-bounce compute path tracer.
@@ -63,8 +71,10 @@ pub mod sources {
     pub const GI_WGSL: &str = shader_source!("gi.wgsl");
     /// À-trous spatial/temporal denoiser compute shader.
     pub const DENOISE_WGSL: &str = shader_source!("denoise.wgsl");
-    /// Half-resolution specular reflection compute shader.
+    /// Half-resolution GGX VNDF + Kulla-Conty specular reflection compute shader.
     pub const REFLECT_WGSL: &str = shader_source!("reflect.wgsl");
+    /// Full-resolution inward S64 subsurface scattering compute shader.
+    pub const SSS_WGSL: &str = shader_source!("sss.wgsl");
     /// Atmosphere, aerial perspective, and planet impostor compute shader.
     pub const ATMOSPHERE_WGSL: &str = shader_source!("atmosphere.wgsl");
     /// Half-resolution volumetric sun shaft compute shader.
@@ -106,8 +116,15 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/sky.wgsl", sources::common::SKY_WGSL),
     ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
     ("common/brdf.wgsl", sources::common::BRDF_WGSL),
+    ("common/kulla_conty.wgsl", sources::common::KULLA_CONTY_WGSL),
+    (
+        "common/importance_sample.wgsl",
+        sources::common::IMPORTANCE_SAMPLE_WGSL,
+    ),
     ("common/stbn.wgsl", sources::common::STBN_WGSL),
     ("common/restir.wgsl", sources::common::RESTIR_WGSL),
+    ("common/sss.wgsl", sources::common::SSS_WGSL),
+    ("procedural_tex.wgsl", sources::PROCEDURAL_TEX_WGSL),
 ];
 
 const INCLUDE_PREFIX: &str = "//!include";
@@ -165,8 +182,9 @@ pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
         ComputeShaderKind::RestirDi => sources::RESTIR_DI_WGSL,
         ComputeShaderKind::Gi => sources::GI_WGSL,
         ComputeShaderKind::Denoise => sources::DENOISE_WGSL,
-        ComputeShaderKind::Shade => sources::SHADE_WGSL,
         ComputeShaderKind::Reflect => sources::REFLECT_WGSL,
+        ComputeShaderKind::Sss => sources::SSS_WGSL,
+        ComputeShaderKind::Shade => sources::SHADE_WGSL,
         ComputeShaderKind::Volumetric => sources::VOLUMETRIC_WGSL,
         ComputeShaderKind::Atmosphere => sources::ATMOSPHERE_WGSL,
         ComputeShaderKind::BloomExtract => sources::BLOOM_WGSL,
@@ -254,6 +272,7 @@ mod tests {
             ("restir_di", sources::RESTIR_DI_WGSL),
             ("gi", sources::GI_WGSL),
             ("reflect", sources::REFLECT_WGSL),
+            ("sss", sources::SSS_WGSL),
             ("volumetric", sources::VOLUMETRIC_WGSL),
             ("reference_pathtrace", sources::REFERENCE_PATHTRACE_WGSL),
         ];

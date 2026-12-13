@@ -1,18 +1,24 @@
 //! GPU-side material palette.
 //!
 //! `MaterialRegistry` holds the full physical description of every material;
-//! the shading passes only need the optical part, so it is flattened into a
-//! dense array indexed by material id and uploaded once as a storage buffer.
+//! the shading, reflection, and subsurface passes need the entire `OpticalProps`
+//! struct, so it is flattened into a dense array indexed by material id and
+//! uploaded once as a storage buffer.
 //!
 //! The layout mirrors `MaterialGpu` in `assets/shaders/common/material.wgsl`:
-//! two `vec4<f32>`s, 32 bytes, 16-byte aligned.
+//! four `vec4<f32>`s, 64 bytes, 16-byte aligned.
 
 use bytemuck::{Pod, Zeroable};
-use cosmos_core::material::MaterialRegistry;
+use cosmos_core::material::{MaterialRegistry, OpticalProps};
 use cosmos_core::voxel::MaterialId;
 
-/// One palette entry. Field packing is dictated by WGSL alignment rules, not
-/// by readability: a bare `vec3<f32>` would still occupy 16 bytes.
+/// One palette entry carrying every field of [`OpticalProps`].
+///
+/// Field packing is dictated by WGSL alignment rules: four `vec4<f32>`s
+/// (64 bytes, 16-byte aligned in storage buffers) avoid bare `vec3<f32>`
+/// padding surprises while transmitting `albedo`, `roughness`, `metallic`,
+/// `emission`, `opacity`, `ior`, volumetric `absorption`, `subsurface`, and
+/// `subsurface_color` without dropping any property.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct MaterialGpu {
@@ -20,15 +26,54 @@ pub struct MaterialGpu {
     pub albedo_roughness: [f32; 4],
     /// `x` = metallic, `y` = emission, `z` = opacity, `w` = index of refraction.
     pub metallic_emission_opacity_ior: [f32; 4],
+    /// `rgb` = volumetric Beer-Lambert absorption (m⁻¹), `w` = subsurface factor `[0, 1]`.
+    pub absorption_subsurface: [f32; 4],
+    /// `rgb` = subsurface scattering tint, `w` = reserved (`0.0`).
+    pub subsurface_color_pad: [f32; 4],
 }
 
 impl MaterialGpu {
-    /// The reserved empty material: absorbs everything, reflects nothing.
+    /// The reserved empty material (vacuum): absorbs nothing, emits nothing,
+    /// reflects nothing.
     #[must_use]
     pub const fn empty() -> Self {
         Self {
             albedo_roughness: [0.0, 0.0, 0.0, 1.0],
-            metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.0],
+            metallic_emission_opacity_ior: [0.0, 0.0, 0.0, 1.0],
+            absorption_subsurface: [0.0, 0.0, 0.0, 0.0],
+            subsurface_color_pad: [0.0, 0.0, 0.0, 0.0],
+        }
+    }
+
+    /// Pack a full [`OpticalProps`] record into a GPU palette entry without
+    /// dropping any optical field.
+    #[must_use]
+    pub const fn from_optical(optical: &OpticalProps) -> Self {
+        Self {
+            albedo_roughness: [
+                optical.albedo[0],
+                optical.albedo[1],
+                optical.albedo[2],
+                optical.roughness,
+            ],
+            metallic_emission_opacity_ior: [
+                optical.metallic,
+                optical.emission,
+                optical.opacity,
+                optical.ior,
+            ],
+            absorption_subsurface: [
+                optical.absorption[0],
+                optical.absorption[1],
+                optical.absorption[2],
+                optical.subsurface,
+            ],
+            subsurface_color_pad: [
+                optical.subsurface_color[0],
+                optical.subsurface_color[1],
+                optical.subsurface_color[2],
+                0.0,
+            ],
         }
     }
 }
@@ -51,21 +96,7 @@ pub fn build_material_palette(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
             palette.push(MaterialGpu::empty());
             continue;
         };
-        let optical = &def.optical;
-        palette.push(MaterialGpu {
-            albedo_roughness: [
-                optical.albedo[0],
-                optical.albedo[1],
-                optical.albedo[2],
-                optical.roughness,
-            ],
-            metallic_emission_opacity_ior: [
-                optical.metallic,
-                optical.emission,
-                optical.opacity,
-                optical.ior,
-            ],
-        });
+        palette.push(MaterialGpu::from_optical(&def.optical));
     }
     // Index 0 is the empty material regardless of what the registry says, so
     // shading a hole never lights up.
@@ -80,7 +111,7 @@ pub fn build_material_palette(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
 
 #[cfg(test)]
 mod tests {
-    use cosmos_core::material::MaterialRegistry;
+    use cosmos_core::material::{MaterialRegistry, OpticalProps};
 
     use super::{MaterialGpu, build_material_palette};
 
@@ -96,8 +127,8 @@ mod tests {
 
     #[test]
     fn palette_entry_matches_the_wgsl_struct_size() {
-        // Two vec4<f32> in a WGSL storage buffer.
-        assert_eq!(std::mem::size_of::<MaterialGpu>(), 32);
+        // Four vec4<f32> in a WGSL storage buffer (64 bytes, 16-byte aligned).
+        assert_eq!(std::mem::size_of::<MaterialGpu>(), 64);
         assert_eq!(std::mem::align_of::<MaterialGpu>(), 4);
     }
 
@@ -117,31 +148,85 @@ mod tests {
     }
 
     #[test]
-    fn optical_properties_reach_the_palette() {
+    fn full_optical_properties_reach_the_palette() {
         let registry = bundled();
         let palette = build_material_palette(&registry);
-        let stone_id = registry.id_of("stone").expect("bundled registry has stone");
-        let stone = registry.get(stone_id).expect("stone id resolves");
-        let entry = palette[usize::from(stone_id)];
 
-        assert_eq!(
-            entry.albedo_roughness,
-            [
-                stone.optical.albedo[0],
-                stone.optical.albedo[1],
-                stone.optical.albedo[2],
-                stone.optical.roughness,
-            ]
-        );
-        assert_eq!(
-            entry.metallic_emission_opacity_ior,
-            [
-                stone.optical.metallic,
-                stone.optical.emission,
-                stone.optical.opacity,
-                stone.optical.ior,
-            ]
-        );
+        for name in ["stone", "iron", "water", "wood"] {
+            let id = registry.id_of(name).expect("bundled registry has material");
+            let def = registry.get(id).expect("material id resolves");
+            let entry = palette[usize::from(id)];
+
+            assert_eq!(
+                entry.albedo_roughness,
+                [
+                    def.optical.albedo[0],
+                    def.optical.albedo[1],
+                    def.optical.albedo[2],
+                    def.optical.roughness,
+                ],
+                "{name}: albedo/roughness mismatch"
+            );
+            assert_eq!(
+                entry.metallic_emission_opacity_ior,
+                [
+                    def.optical.metallic,
+                    def.optical.emission,
+                    def.optical.opacity,
+                    def.optical.ior,
+                ],
+                "{name}: metallic/emission/opacity/ior mismatch"
+            );
+            assert_eq!(
+                entry.absorption_subsurface,
+                [
+                    def.optical.absorption[0],
+                    def.optical.absorption[1],
+                    def.optical.absorption[2],
+                    def.optical.subsurface,
+                ],
+                "{name}: absorption/subsurface mismatch"
+            );
+            assert_eq!(
+                entry.subsurface_color_pad,
+                [
+                    def.optical.subsurface_color[0],
+                    def.optical.subsurface_color[1],
+                    def.optical.subsurface_color[2],
+                    0.0,
+                ],
+                "{name}: subsurface_color mismatch"
+            );
+        }
+
+        // Verify water's non-zero translucency fields survived intact.
+        let water_id = registry.id_of("water").expect("water exists");
+        let water_gpu = palette[usize::from(water_id)];
+        assert!(water_gpu.metallic_emission_opacity_ior[2] < 1.0);
+        assert!(water_gpu.absorption_subsurface[0] > 0.0);
+        assert!(water_gpu.absorption_subsurface[3] > 0.0);
+        assert!(water_gpu.subsurface_color_pad[2] > 0.0);
+    }
+
+    #[test]
+    fn from_optical_preserves_every_field() {
+        let optical = OpticalProps {
+            albedo: [0.6, 0.85, 0.95],
+            roughness: 0.12,
+            metallic: 0.0,
+            emission: 0.25,
+            ior: 1.31,
+            opacity: 0.65,
+            absorption: [0.45, 0.14, 0.05],
+            subsurface: 0.78,
+            subsurface_color: [0.55, 0.82, 1.0],
+            _padding: 0.0,
+        };
+        let gpu = MaterialGpu::from_optical(&optical);
+        assert_eq!(gpu.albedo_roughness, [0.6, 0.85, 0.95, 0.12]);
+        assert_eq!(gpu.metallic_emission_opacity_ior, [0.0, 0.25, 0.65, 1.31]);
+        assert_eq!(gpu.absorption_subsurface, [0.45, 0.14, 0.05, 0.78]);
+        assert_eq!(gpu.subsurface_color_pad, [0.55, 0.82, 1.0, 0.0]);
     }
 
     /// Distinct materials must reach the GPU as distinct entries — the whole

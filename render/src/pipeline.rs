@@ -24,10 +24,12 @@ pub enum ComputeShaderKind {
     Gi,
     /// À-trous spatial/temporal denoiser pass.
     Denoise,
+    /// Half-resolution GGX VNDF + Kulla-Conty specular reflection trace pass.
+    Reflect,
+    /// Full-resolution subsurface scattering thickness & transmission pass.
+    Sss,
     /// Direct + indirect Cook-Torrance GGX shading resolve pass.
     Shade,
-    /// Half-resolution specular reflection trace pass.
-    Reflect,
     /// Half-resolution volumetric sun shaft pass.
     Volumetric,
     /// Analytical Rayleigh/Mie sky, aerial perspective, and planet impostors.
@@ -54,8 +56,9 @@ impl ComputeShaderKind {
         Self::RestirDi,
         Self::Gi,
         Self::Denoise,
-        Self::Shade,
         Self::Reflect,
+        Self::Sss,
+        Self::Shade,
         Self::Volumetric,
         Self::Atmosphere,
         Self::BloomExtract,
@@ -75,8 +78,9 @@ impl ComputeShaderKind {
             Self::RestirDi => "restir_di",
             Self::Gi => "gi",
             Self::Denoise => "denoise",
-            Self::Shade => "shade",
             Self::Reflect => "reflect",
+            Self::Sss => "sss",
+            Self::Shade => "shade",
             Self::Volumetric => "volumetric",
             Self::Atmosphere => "atmosphere",
             Self::BloomExtract => "bloom_extract",
@@ -96,6 +100,7 @@ impl ComputeShaderKind {
             Self::Raymarch
             | Self::Shadow
             | Self::RestirDi
+            | Self::Sss
             | Self::Shade
             | Self::Atmosphere
             | Self::Composite

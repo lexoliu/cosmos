@@ -844,16 +844,22 @@ mod tests {
             MaterialGpu {
                 albedo_roughness: [0.5, 0.5, 0.5, 0.9],
                 metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.5],
+                absorption_subsurface: [0.0; 4],
+                subsurface_color_pad: [0.0; 4],
             },
             // 2: warm lamp (emissive)
             MaterialGpu {
                 albedo_roughness: [1.0, 0.7, 0.3, 0.5],
                 metallic_emission_opacity_ior: [0.0, 10.0, 1.0, 1.5],
+                absorption_subsurface: [0.0; 4],
+                subsurface_color_pad: [0.0; 4],
             },
             // 3: dim bioluminescent fungus (emissive)
             MaterialGpu {
                 albedo_roughness: [0.2, 0.9, 0.7, 0.7],
                 metallic_emission_opacity_ior: [0.0, 1.5, 1.0, 1.5],
+                absorption_subsurface: [0.0; 4],
+                subsurface_color_pad: [0.0; 4],
             },
         ]
     }

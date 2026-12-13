@@ -1,12 +1,22 @@
 name: Reclaim runner disk
-description: Remove unused preinstalled toolchains so workspace artifacts fit on hosted runners.
+description: Reclaim disk space on Linux runners only when free space drops below 30 GB.
 runs:
   using: composite
   steps:
-    # A hosted runner has ~14 GB free; this workspace's dependency graph
-    # overflows it.
     - shell: bash
       run: |
-        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-                    /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+        set -euo pipefail
+        avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+        echo "Free disk on /: ${avail_gb}G"
+        if [ "${avail_gb:-0}" -ge 30 ]; then
+          exit 0
+        fi
+        # Only remove the large SDK directories; avoid multi-minute inode sweeps
+        # of /usr/local/share/boost or $AGENT_TOOLSDIRECTORY.
+        for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc; do
+          if [ -e "$dir" ]; then
+            sudo rm -rf "$dir" &
+          fi
+        done
+        wait
         df -h /

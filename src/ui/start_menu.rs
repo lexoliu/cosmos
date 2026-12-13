@@ -6,10 +6,10 @@ use crate::i18n::Localizer;
 use crate::menu_view::{StartMenuItemViewModel, StartMenuViewModel};
 use crate::ui::visuals::menu_backdrop_frame;
 
-/// Width of the game-mode selector, in points. Needed as a number because the
-/// selector has to be centred by hand; see the comment at its call site.
+/// Width of the game-mode selector, in points.
 const MODE_SELECTOR_WIDTH: f32 = 300.0;
 
+/// Renders the start menu, host/join forms, and singleplayer save browser.
 pub fn draw_start_menu(
     ctx: &egui::Context,
     app: &mut CosmosApp,
@@ -42,20 +42,6 @@ pub fn draw_start_menu(
                     ui.add_space(48.0);
                     ui.heading(&model.title);
                     ui.add_space(16.0);
-                    // One control rather than a row of radios.
-                    //
-                    // `vertical_centered` centres a child by its own width, and a
-                    // `horizontal` group claims the panel's full width — so the row
-                    // of four radios laid itself out from the left edge of the
-                    // window and ran off it. A combo box is a single widget, so it
-                    // centres correctly at any window size, and it shows the
-                    // current mode itself, which the separate label duplicated.
-                    // `vertical_centered` centres a child by the width it
-                    // allocates, and both a `horizontal` row of radios and a combo
-                    // box allocate everything they are offered — so either one
-                    // pins itself to the left edge of the window. Giving the combo
-                    // an explicit width makes the surrounding row able to centre
-                    // it by hand.
                     ui.horizontal(|ui| {
                         ui.add_space(((ui.available_width() - MODE_SELECTOR_WIDTH) * 0.5).max(0.0));
                         egui::ComboBox::from_id_salt("game-mode")
@@ -70,7 +56,7 @@ pub fn draw_start_menu(
                                         .selectable_value(
                                             &mut selected_mode,
                                             mode,
-                                            mode.label(&localizer.strings().game_mode),
+                                            mode.label(localizer),
                                         )
                                         .clicked()
                                     {
@@ -120,6 +106,11 @@ pub fn draw_start_menu(
                             ui.text_edit_singleline(menu.player_name_buffer_mut());
                             ui.label(&model.server_address_label);
                             ui.text_edit_singleline(menu.server_addr_buffer_mut());
+                            ui.label(&model.invitation_code_label);
+                            ui.add(
+                                egui::TextEdit::singleline(menu.invitation_code_buffer_mut())
+                                    .hint_text(&model.invitation_code_hint),
+                            );
                             if ui.button(&model.connect_server_label).clicked() {
                                 activate = Some(crate::menu::StartMenuAction::JoinServer);
                             }
@@ -158,15 +149,15 @@ pub fn draw_start_menu(
                                 });
                                 columns[1].vertical(|ui| {
                                     let selected = model
-                                    .selected_save
-                                    .and_then(|index| {
-                                        model.save_slots.iter().find(|slot| slot.index == index)
-                                    })
-                                    .unwrap_or_else(|| {
-                                        panic!(
-                                            "save browser open without a selected save view model"
-                                        )
-                                    });
+                                        .selected_save
+                                        .and_then(|index| {
+                                            model.save_slots.iter().find(|slot| slot.index == index)
+                                        })
+                                        .unwrap_or_else(|| {
+                                            panic!(
+                                                "save browser open without a selected save view model"
+                                            )
+                                        });
                                     ui.label(format!(
                                         "{}: {}",
                                         model.save_name_label, selected.name

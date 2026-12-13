@@ -27,6 +27,7 @@ pub struct HostSessionLaunch {
 pub struct JoinSessionLaunch {
     pub server_addr: SocketAddr,
     pub player_name: DisplayName,
+    pub invitation_code: Option<String>,
     pub session: SessionId,
     pub protocol: u32,
     pub region: SubscribeRegion,
@@ -118,13 +119,17 @@ impl RemoteSessionController {
                 config.protocol,
                 config.player_name.clone(),
             ),
-            RemoteSessionLaunch::Join(config) => RemoteClientConfig::insecure(
-                server_addr,
-                server_addr.ip().to_string(),
-                config.session,
-                config.protocol,
-                config.player_name.clone(),
-            ),
+            RemoteSessionLaunch::Join(config) => {
+                let mut client_cfg = RemoteClientConfig::insecure(
+                    server_addr,
+                    server_addr.ip().to_string(),
+                    config.session,
+                    config.protocol,
+                    config.player_name.clone(),
+                );
+                client_cfg.invitation_code = config.invitation_code.clone();
+                client_cfg
+            }
         };
         let region = launch.region();
         let (commands_tx, commands_rx) = mpsc::channel();

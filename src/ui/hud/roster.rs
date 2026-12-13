@@ -1,18 +1,22 @@
 use egui::{Align2, Color32, RichText};
 
+use crate::i18n::Localizer;
 use crate::interaction::SurvivalHudViewModel;
 use crate::ui::hud::chat::{ChatUiAction, draw_player_chat_action_label};
 use crate::ui::visuals::{accent_color, game_panel_frame};
 
+/// Renders the connected player roster panel with self/friend badges and chat actions.
 pub fn draw_player_roster(
     ctx: &egui::Context,
     session: &mut crate::ingame::InGameSession,
     hud: &SurvivalHudViewModel,
-    hud_strings: &crate::i18n::HudStrings,
+    localizer: &Localizer,
 ) {
     if hud.player_roster.players.is_empty() {
         return;
     }
+    let you_badge = localizer.get("hud.player_badge_you");
+    let friend_badge = localizer.get("hud.player_badge_friend");
     egui::Window::new("player_roster_panel")
         .title_bar(false)
         .resizable(false)
@@ -53,13 +57,13 @@ pub fn draw_player_roster(
                             );
                             if player.is_self {
                                 ui.small(
-                                    RichText::new(&hud_strings.player_badge_you)
+                                    RichText::new(you_badge)
                                         .color(Color32::from_rgb(120, 220, 160)),
                                 );
                             }
                             if player.is_friend {
                                 ui.small(
-                                    RichText::new(&hud_strings.player_badge_friend)
+                                    RichText::new(friend_badge)
                                         .color(Color32::from_rgb(120, 180, 255)),
                                 );
                             }
@@ -71,7 +75,9 @@ pub fn draw_player_roster(
                                 session.chat_mut().begin_whisper(&player);
                             }
                             ChatUiAction::ToggleMute(player) => {
-                                let _ = session.chat_mut().toggle_mute_with_feedback(&player);
+                                let _ = session
+                                    .chat_mut()
+                                    .toggle_mute_with_localized_feedback(&player, localizer);
                             }
                         }
                     }

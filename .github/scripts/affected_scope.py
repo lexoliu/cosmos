@@ -733,6 +733,8 @@ def compute_affected_scope(
     run_lint = bool(clippy_cmds)
     run_test_crates = bool(crates_nextest_cmds or crates_doctest_cmd or crates_determinism_cmds)
     run_test_client = bool(client_nextest_cmds or client_doctest_cmd or client_determinism_cmds)
+    crates_shard_count = 3 if (run_test_crates and len(crates_involved_pkgs) >= 4) else 1
+    crates_shards = list(range(1, crates_shard_count + 1))
     client_shard_count = 4 if (run_test_client and root_sel.all_targets) else 1
     client_shards = list(range(1, client_shard_count + 1))
 
@@ -745,6 +747,8 @@ def compute_affected_scope(
         "run_lint": run_lint,
         "run_test_crates": run_test_crates,
         "run_test_client": run_test_client,
+        "crates_shard_count": crates_shard_count,
+        "crates_shards": crates_shards,
         "client_shard_count": client_shard_count,
         "client_shards": client_shards,
         "lint_needs_alsa_udev": run_lint
@@ -861,6 +865,8 @@ def _write_github_output(output_path: Path, plan: dict[str, object]) -> None:
     )
     json_keys = (
         "affected_packages",
+        "crates_shard_count",
+        "crates_shards",
         "client_shard_count",
         "client_shards",
         "clippy_cmds",

@@ -9,7 +9,6 @@ use cosmos_storage::{
     StorageDatabase, decode_chunk_bundle, encode_chunk_bundle,
 };
 use serde::{Deserialize, Serialize};
-use time::{OffsetDateTime, format_description::FormatItem, macros::format_description};
 use zip::ZipArchive;
 use zip::ZipWriter;
 use zip::write::FileOptions;
@@ -305,15 +304,7 @@ pub fn next_default_save_name(existing: &[SaveSlotSummary]) -> String {
 
 #[must_use]
 pub fn format_last_played(timestamp: u64) -> String {
-    let format: &[FormatItem<'static>] =
-        format_description!("[year]-[month]-[day] [hour]:[minute] UTC");
-    let datetime = OffsetDateTime::from_unix_timestamp(
-        i64::try_from(timestamp).expect("last played timestamp overflowed i64"),
-    )
-    .expect("invalid last played timestamp");
-    datetime
-        .format(format)
-        .expect("format last played timestamp")
+    crate::i18n::format_local_timestamp(timestamp)
 }
 
 #[must_use]

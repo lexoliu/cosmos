@@ -1,8 +1,6 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::str::FromStr;
-use std::time::{Duration, Instant};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::achievement::AchievementRegistry;
@@ -10,7 +8,7 @@ use cosmos_core::behavior::BehaviorTreeRegistry;
 use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::WorldPos;
 use cosmos_core::creature::CreatureRegistry;
-use cosmos_core::identity::{DisplayName, IdentityCode};
+use cosmos_core::identity::DisplayName;
 use cosmos_core::item::ItemRegistry;
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::poi::PoiRegistry;
@@ -23,7 +21,10 @@ use cosmos_planet::{
 
 use crate::game_mode::GameMode;
 use crate::i18n::{Language, Localizer};
-use crate::identity::{FriendList, LocalIdentity, default_friends_path, default_identity_path};
+use crate::identity::{
+    FriendList, LocalIdentity, default_friends_path, default_identity_path, format_short_code,
+    parse_short_code,
+};
 use crate::ingame::InGameSession;
 use crate::loading::{LoadingPhase, LoadingState};
 use crate::menu::{DEFAULT_HOST_PORT, StartMenuAction, StartMenuState};
@@ -32,8 +33,8 @@ use crate::network_session::{
 };
 use crate::save::{self, ResumeSnapshot};
 use crate::settings::{
-    AppSettings, BindingAction, CharacterBinding, GamepadBindingAction, GamepadButtonBinding,
-    SettingsScreenState, default_settings_path,
+    AppSettings, BindingAction, GamepadBindingAction, GamepadButtonBinding, InputBinding,
+    SettingsCategory, SettingsScreenState, default_settings_path,
 };
 
 #[derive(Debug)]
@@ -200,9 +201,12 @@ pub struct CosmosApp {
     pub settings: AppSettings,
     settings_path: PathBuf,
     pub local_identity: LocalIdentity,
+    identity_path: PathBuf,
     pub friends: FriendList,
     friends_path: PathBuf,
     session_started_at: Option<Instant>,
+    paused_session: Option<Box<InGameSession>>,
+    reference_screenshot_requested: bool,
     remote_session_active: bool,
     pending_remote_launch: Option<RemoteSessionLaunch>,
     pending_host_bind: Option<SocketAddr>,
@@ -246,20 +250,23 @@ impl CosmosApp {
             creatures,
             behaviors,
             localizer: Localizer::load(settings.language),
-            save_dir,
+            save_dir: save_dir.clone(),
             settings,
             settings_path,
             local_identity,
+            identity_path,
             friends,
             friends_path,
             session_started_at: None,
+            paused_session: None,
+            reference_screenshot_requested: false,
             remote_session_active: false,
             pending_remote_launch: None,
             pending_host_bind: None,
             in_game_remote_loading_phase: None,
         };
         if let AppScreen::StartMenu(menu) = &mut app.screen {
-            menu.set_default_player_name(app.local_identity.code().to_string());
+            menu.set_default_player_name(app.local_identity.short_code());
         }
         app.refresh_start_menu_saves();
         app
@@ -466,7 +473,7 @@ impl CosmosApp {
                 AppScreen::RemoteLoading(RemoteLoadingState::new(launch, LoadingPhase::OpenHost))
             }
             StartMenuAction::JoinServer => {
-                let (display_name, server_addr) = match &mut self.screen {
+                let (display_name, server_addr, invitation_code) = match &mut self.screen {
                     AppScreen::StartMenu(menu) => {
                         let display_name = match DisplayName::new(menu.player_name_buffer()) {
                             Ok(display_name) => display_name,
@@ -475,14 +482,14 @@ impl CosmosApp {
                                 return;
                             }
                         };
-                        let server_addr = match SocketAddr::from_str(menu.server_addr_buffer()) {
+                        let server_addr = match menu.server_addr_buffer().parse::<SocketAddr>() {
                             Ok(server_addr) => server_addr,
                             Err(error) => {
                                 menu.set_network_error(error.to_string());
                                 return;
                             }
                         };
-                        (display_name, server_addr)
+                        (display_name, server_addr, menu.normalized_invitation_code())
                     }
                     AppScreen::Loading(_)
                     | AppScreen::RemoteLoading(_)
@@ -494,6 +501,7 @@ impl CosmosApp {
                     RemoteSessionLaunch::Join(JoinSessionLaunch {
                         server_addr,
                         player_name: display_name,
+                        invitation_code,
                         session: next_session_id(),
                         protocol: cosmos_server::ServerConfig::CURRENT_PROTOCOL,
                         region: subscribe_region_from_center(
@@ -533,9 +541,10 @@ impl CosmosApp {
         let mut menu = StartMenuState::default();
         let _ = saved;
         self.session_started_at = None;
-        menu.set_default_player_name(self.local_identity.code().to_string());
+        menu.set_default_player_name(self.local_identity.short_code());
         menu.replace_saves(save::list_save_slots().expect("list save slots"));
         self.screen = AppScreen::StartMenu(menu);
+        self.paused_session = None;
         self.remote_session_active = false;
         self.pending_remote_launch = None;
         self.pending_host_bind = None;
@@ -584,7 +593,41 @@ impl CosmosApp {
         self.persist_settings();
     }
 
-    pub fn rebind_control(&mut self, action: BindingAction, binding: CharacterBinding) {
+    pub fn open_settings_from_game(&mut self) {
+        let prev = std::mem::replace(
+            &mut self.screen,
+            AppScreen::Settings(SettingsScreenState {
+                category: SettingsCategory::Graphics,
+                ..SettingsScreenState::default()
+            }),
+        );
+        match prev {
+            AppScreen::InGame(session) => {
+                self.paused_session = Some(Box::new(session));
+            }
+            other => {
+                self.screen = other;
+            }
+        }
+    }
+
+    pub fn return_from_settings(&mut self) {
+        if let Some(session) = self.paused_session.take() {
+            self.screen = AppScreen::InGame(*session);
+        } else {
+            self.return_to_start_menu();
+        }
+    }
+
+    pub fn request_reference_screenshot(&mut self) {
+        self.reference_screenshot_requested = true;
+    }
+
+    pub fn take_reference_screenshot_requested(&mut self) -> bool {
+        std::mem::take(&mut self.reference_screenshot_requested)
+    }
+
+    pub fn rebind_control(&mut self, action: BindingAction, binding: impl Into<InputBinding>) {
         self.settings.controls.set_binding(action, binding);
         self.persist_settings();
     }
@@ -612,7 +655,30 @@ impl CosmosApp {
 
     #[must_use]
     pub fn identity_code_text(&self) -> String {
-        self.local_identity.code().to_string()
+        self.local_identity.short_code()
+    }
+
+    #[must_use]
+    pub fn export_identity_mnemonic(&self) -> String {
+        self.local_identity.export_mnemonic()
+    }
+
+    pub fn import_identity_mnemonic(&mut self, phrase: &str) -> anyhow::Result<Option<PathBuf>> {
+        let (identity, backup) =
+            LocalIdentity::import_mnemonic_with_backup(phrase, &self.identity_path)?;
+        self.local_identity = identity;
+        Ok(backup)
+    }
+
+    pub fn export_identity_keyfile(&self, dest: &Path) -> anyhow::Result<()> {
+        self.local_identity.export_keyfile(dest)
+    }
+
+    pub fn import_identity_keyfile(&mut self, source: &Path) -> anyhow::Result<Option<PathBuf>> {
+        let (identity, backup) =
+            LocalIdentity::import_keyfile_with_backup(source, &self.identity_path)?;
+        self.local_identity = identity;
+        Ok(backup)
     }
 
     #[must_use]
@@ -622,11 +688,15 @@ impl CosmosApp {
 
     #[must_use]
     pub fn friend_code_texts(&self) -> Vec<String> {
-        self.friends.iter().map(ToString::to_string).collect()
+        self.friends
+            .iter()
+            .copied()
+            .map(format_short_code)
+            .collect()
     }
 
     pub fn add_friend_code(&mut self, code_text: &str) -> Result<(), String> {
-        let code = IdentityCode::from_str(code_text.trim()).map_err(|error| error.to_string())?;
+        let code = parse_short_code(code_text).map_err(|error| error.to_string())?;
         if !self.friends.insert(code) {
             return Err("friend-already-added".to_owned());
         }
@@ -635,7 +705,7 @@ impl CosmosApp {
     }
 
     pub fn remove_friend_code(&mut self, code_text: &str) -> Result<(), String> {
-        let code = IdentityCode::from_str(code_text.trim()).map_err(|error| error.to_string())?;
+        let code = parse_short_code(code_text).map_err(|error| error.to_string())?;
         if !self.friends.remove(&code) {
             return Err("friend-missing".to_owned());
         }
@@ -927,13 +997,16 @@ mod tests {
             creatures,
             behaviors,
             localizer: Localizer::load(Language::English),
-            save_dir,
+            save_dir: save_dir.clone(),
             settings,
             settings_path: std::path::PathBuf::from("settings.toml"),
             local_identity,
+            identity_path: save_dir.join("identity.key"),
             friends: FriendList::default(),
             friends_path: std::path::PathBuf::from("friends.toml"),
             session_started_at: None,
+            paused_session: None,
+            reference_screenshot_requested: false,
             remote_session_active: false,
             pending_remote_launch: None,
             pending_host_bind: None,
@@ -1030,5 +1103,31 @@ mod tests {
             config.bind_addr,
             std::net::SocketAddr::from(([0, 0, 0, 0], DEFAULT_HOST_PORT))
         );
+    }
+
+    #[test]
+    fn join_server_forwards_invitation_code_and_pause_settings_preserves_session() {
+        let tempdir = TempDir::new().expect("create tempdir");
+        let save_dir = tempdir.path().join("slot");
+        let mut app = test_app(save_dir);
+        if let AppScreen::StartMenu(menu) = &mut app.screen {
+            menu.select(StartMenuAction::JoinServer);
+            menu.player_name_buffer_mut().push_str("guest");
+            menu.invitation_code_buffer_mut().push_str("INV-9988");
+        }
+        app.activate_menu_selection();
+        let AppScreen::RemoteLoading(state) = &app.screen else {
+            panic!("join action must enter remote loading");
+        };
+        let RemoteSessionLaunch::Join(join) = state.launch() else {
+            panic!("join action must produce Join launch");
+        };
+        assert_eq!(join.invitation_code.as_deref(), Some("INV-9988"));
+
+        app.screen = AppScreen::InGame(test_session(&app));
+        app.open_settings_from_game();
+        assert!(matches!(app.screen, AppScreen::Settings(_)));
+        app.return_from_settings();
+        assert!(matches!(app.screen, AppScreen::InGame(_)));
     }
 }

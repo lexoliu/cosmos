@@ -285,8 +285,8 @@ class AffectedScopeTests(unittest.TestCase):
                 self.assertEqual(len(plan["affected_packages"]), len(self.graph.packages))
                 self.assertTrue(plan["run_test_crates"])
             self.assertTrue(plan["run_test_client"])
-            self.assertEqual(plan["client_shard_count"], 2)
-            self.assertEqual(plan["client_shards"], [1, 2])
+            self.assertEqual(plan["client_shard_count"], 4)
+            self.assertEqual(plan["client_shards"], [1, 2, 3, 4])
             self._assert_no_cosmos_lib_leak(plan)
             self.assertEqual(plan["client_nextest_cmds"], [expected_root_cmd])
             self.assertNotIn(

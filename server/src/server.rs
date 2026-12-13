@@ -33,7 +33,7 @@ use cosmos_engine::{
     VoiceListenerTarget, VoiceRouting, VoiceSenderState, classify_voice_medium,
 };
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
-use cosmos_industry::mechanical::{set_motor_speed, set_piston_target};
+use cosmos_industry::mechanical::{set_motor_angular_velocity, set_piston_target};
 use cosmos_industry::{
     AgricultureConfig, ChunkAgriData, LogisticsState, MachineRegistry, MachineState,
     MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
@@ -3527,16 +3527,16 @@ impl Server {
                 }
                 ScriptEffect::SetMotorAngularVelocity { offset, rad_per_s } => {
                     let target = offset_world_pos(output.pos, offset);
-                    let rpm = rad_per_s * (60.0 / std::f32::consts::TAU);
-                    set_motor_speed(&mut self.mechanical_blocks, target, rpm).map_err(|error| {
-                        (
-                            output.pos,
-                            format!(
-                                "script actuator.motor_set_angular_velocity target {:?} failed: {}",
-                                target, error
-                            ),
-                        )
-                    })?;
+                    set_motor_angular_velocity(&mut self.mechanical_blocks, target, rad_per_s)
+                        .map_err(|error| {
+                            (
+                                output.pos,
+                                format!(
+                                    "script actuator.motor_set_angular_velocity target {:?} failed: {}",
+                                    target, error
+                                ),
+                            )
+                        })?;
                 }
                 ScriptEffect::SetPistonTarget {
                     offset,
@@ -6036,7 +6036,9 @@ mod tests {
         server.mechanical_blocks.insert(
             motor_pos,
             MechanicalState {
-                kind: MechanicalKind::Motor { max_rpm: 60.0 },
+                kind: MechanicalKind::Motor {
+                    max_angular_velocity_rad_per_s: 60.0,
+                },
                 signal_input: 0,
                 current_value: 0.0,
                 target_value: 0.0,
@@ -6079,12 +6081,15 @@ mod tests {
                     if *pos == processor_pos && text == "mech-ok"
             )
         }));
-        let motor_rpm = server
+        let motor_rad_per_s = server
             .mechanical_blocks
             .get(&motor_pos)
             .expect("motor state should exist")
             .target_value;
-        assert!((motor_rpm - 32.5).abs() < 1e-3, "motor_rpm={motor_rpm}");
+        assert!(
+            (motor_rad_per_s - target_rad_per_s).abs() < 1e-4,
+            "motor_rad_per_s={motor_rad_per_s}"
+        );
         assert_eq!(
             server
                 .mechanical_blocks
@@ -6119,7 +6124,9 @@ mod tests {
         server.mechanical_blocks.insert(
             motor_pos,
             MechanicalState {
-                kind: MechanicalKind::Motor { max_rpm: 60.0 },
+                kind: MechanicalKind::Motor {
+                    max_angular_velocity_rad_per_s: 60.0,
+                },
                 signal_input: 0,
                 current_value: 0.0,
                 target_value: 0.0,
@@ -6183,12 +6190,15 @@ mod tests {
                     if *pos == processor_pos && text == "mech-ok"
             )
         }));
-        let motor_rpm = server
+        let motor_rad_per_s = server
             .mechanical_blocks
             .get(&motor_pos)
             .expect("motor state should exist")
             .target_value;
-        assert!((motor_rpm - 32.5).abs() < 1e-3, "motor_rpm={motor_rpm}");
+        assert!(
+            (motor_rad_per_s - target_rad_per_s).abs() < 1e-4,
+            "motor_rad_per_s={motor_rad_per_s}"
+        );
         assert_eq!(
             server
                 .mechanical_blocks

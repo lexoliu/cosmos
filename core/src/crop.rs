@@ -153,7 +153,7 @@ mod tests {
             "/../assets/crops.toml"
         )))
         .expect("parse crops.toml");
-        assert_eq!(crops.len(), 1);
+        assert!(crops.len() >= 15);
         assert_eq!(crops.get(0).expect("first crop").name, "wheat");
     }
 }

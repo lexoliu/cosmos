@@ -8,3 +8,157 @@ yield_material = 3
 yield_count = 3
 seed_material = 3
 can_ratoon = false
+
+[[crop]]
+name = "barley"
+stages = [
+  { duration_ticks = 60, model_material = 19, min_light = 0.45, min_temperature = 275, max_temperature = 315, water_per_tick = 0.015, nutrient_per_tick = 0.01 },
+  { duration_ticks = 80, model_material = 24, min_light = 0.5, min_temperature = 275, max_temperature = 315, water_per_tick = 0.02, nutrient_per_tick = 0.012 },
+]
+yield_material = 24
+yield_count = 3
+seed_material = 19
+can_ratoon = false
+
+[[crop]]
+name = "oat"
+stages = [
+  { duration_ticks = 50, model_material = 19, min_light = 0.4, min_temperature = 274, max_temperature = 312, water_per_tick = 0.014, nutrient_per_tick = 0.009 },
+  { duration_ticks = 70, model_material = 24, min_light = 0.45, min_temperature = 274, max_temperature = 312, water_per_tick = 0.018, nutrient_per_tick = 0.01 },
+]
+yield_material = 24
+yield_count = 3
+seed_material = 19
+can_ratoon = false
+
+[[crop]]
+name = "rice"
+stages = [
+  { duration_ticks = 70, model_material = 19, min_light = 0.55, min_temperature = 288, max_temperature = 320, water_per_tick = 0.035, nutrient_per_tick = 0.012 },
+  { duration_ticks = 90, model_material = 24, min_light = 0.6, min_temperature = 288, max_temperature = 320, water_per_tick = 0.04, nutrient_per_tick = 0.015 },
+]
+yield_material = 24
+yield_count = 4
+seed_material = 19
+can_ratoon = false
+
+[[crop]]
+name = "maize"
+stages = [
+  { duration_ticks = 80, model_material = 19, min_light = 0.65, min_temperature = 285, max_temperature = 322, water_per_tick = 0.025, nutrient_per_tick = 0.018 },
+  { duration_ticks = 100, model_material = 6, min_light = 0.7, min_temperature = 285, max_temperature = 322, water_per_tick = 0.03, nutrient_per_tick = 0.02 },
+]
+yield_material = 6
+yield_count = 4
+seed_material = 19
+can_ratoon = false
+
+[[crop]]
+name = "potato"
+stages = [
+  { duration_ticks = 60, model_material = 19, min_light = 0.35, min_temperature = 276, max_temperature = 310, water_per_tick = 0.018, nutrient_per_tick = 0.014 },
+  { duration_ticks = 80, model_material = 24, min_light = 0.4, min_temperature = 276, max_temperature = 310, water_per_tick = 0.02, nutrient_per_tick = 0.016 },
+]
+yield_material = 24
+yield_count = 4
+seed_material = 19
+can_ratoon = false
+
+[[crop]]
+name = "carrot"
+stages = [
+  { duration_ticks = 50, model_material = 19, min_light = 0.4, min_temperature = 276, max_temperature = 312, water_per_tick = 0.015, nutrient_per_tick = 0.012 },
+  { duration_ticks = 70, model_material = 24, min_light = 0.45, min_temperature = 276, max_temperature = 312, water_per_tick = 0.018, nutrient_per_tick = 0.014 },
+]
+yield_material = 24
+yield_count = 3
+seed_material = 19
+can_ratoon = false
+
+[[crop]]
+name = "soybean"
+stages = [
+  { duration_ticks = 65, model_material = 19, min_light = 0.5, min_temperature = 283, max_temperature = 318, water_per_tick = 0.02, nutrient_per_tick = 0.006 },
+  { duration_ticks = 85, model_material = 24, min_light = 0.55, min_temperature = 283, max_temperature = 318, water_per_tick = 0.022, nutrient_per_tick = 0.008 },
+]
+yield_material = 24
+yield_count = 3
+seed_material = 19
+can_ratoon = false
+
+[[crop]]
+name = "tomato"
+stages = [
+  { duration_ticks = 60, model_material = 19, min_light = 0.6, min_temperature = 284, max_temperature = 318, water_per_tick = 0.025, nutrient_per_tick = 0.015 },
+  { duration_ticks = 75, model_material = 24, min_light = 0.65, min_temperature = 284, max_temperature = 318, water_per_tick = 0.028, nutrient_per_tick = 0.018 },
+]
+yield_material = 24
+yield_count = 4
+seed_material = 19
+can_ratoon = true
+
+[[crop]]
+name = "cotton"
+stages = [
+  { duration_ticks = 75, model_material = 19, min_light = 0.6, min_temperature = 286, max_temperature = 324, water_per_tick = 0.02, nutrient_per_tick = 0.015 },
+  { duration_ticks = 95, model_material = 24, min_light = 0.65, min_temperature = 286, max_temperature = 324, water_per_tick = 0.024, nutrient_per_tick = 0.016 },
+]
+yield_material = 24
+yield_count = 3
+seed_material = 19
+can_ratoon = false
+
+[[crop]]
+name = "flax"
+stages = [
+  { duration_ticks = 55, model_material = 19, min_light = 0.5, min_temperature = 278, max_temperature = 314, water_per_tick = 0.016, nutrient_per_tick = 0.011 },
+  { duration_ticks = 70, model_material = 24, min_light = 0.55, min_temperature = 278, max_temperature = 314, water_per_tick = 0.018, nutrient_per_tick = 0.013 },
+]
+yield_material = 24
+yield_count = 3
+seed_material = 19
+can_ratoon = false
+
+[[crop]]
+name = "sugarcane"
+stages = [
+  { duration_ticks = 70, model_material = 19, min_light = 0.6, min_temperature = 288, max_temperature = 325, water_per_tick = 0.03, nutrient_per_tick = 0.015 },
+  { duration_ticks = 90, model_material = 6, min_light = 0.65, min_temperature = 288, max_temperature = 325, water_per_tick = 0.032, nutrient_per_tick = 0.018 },
+]
+yield_material = 6
+yield_count = 4
+seed_material = 6
+can_ratoon = true
+
+[[crop]]
+name = "bamboo"
+stages = [
+  { duration_ticks = 55, model_material = 19, min_light = 0.45, min_temperature = 280, max_temperature = 320, water_per_tick = 0.022, nutrient_per_tick = 0.01 },
+  { duration_ticks = 65, model_material = 6, min_light = 0.5, min_temperature = 280, max_temperature = 320, water_per_tick = 0.025, nutrient_per_tick = 0.012 },
+]
+yield_material = 6
+yield_count = 4
+seed_material = 6
+can_ratoon = true
+
+[[crop]]
+name = "cryo_fern"
+stages = [
+  { duration_ticks = 90, model_material = 16, min_light = 0.2, min_temperature = 235, max_temperature = 280, water_per_tick = 0.01, nutrient_per_tick = 0.008 },
+  { duration_ticks = 110, model_material = 24, min_light = 0.25, min_temperature = 235, max_temperature = 280, water_per_tick = 0.012, nutrient_per_tick = 0.01 },
+]
+yield_material = 24
+yield_count = 2
+seed_material = 16
+can_ratoon = true
+
+[[crop]]
+name = "luminous_fungus"
+stages = [
+  { duration_ticks = 65, model_material = 19, min_light = 0.05, min_temperature = 275, max_temperature = 315, water_per_tick = 0.02, nutrient_per_tick = 0.016 },
+  { duration_ticks = 85, model_material = 36, min_light = 0.05, min_temperature = 275, max_temperature = 315, water_per_tick = 0.022, nutrient_per_tick = 0.018 },
+]
+yield_material = 36
+yield_count = 3
+seed_material = 36
+can_ratoon = true

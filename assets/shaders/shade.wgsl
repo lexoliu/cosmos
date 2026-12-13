@@ -73,10 +73,10 @@ fn voxel_ao(hit_voxel: vec3<i32>, normal: vec3<f32>) -> f32 {
 /// The palette gives a material one flat colour; these two modulations are
 /// what stop a stone wall reading as a single grey rectangle. Both are
 /// multiplicative around 1.0, so the material's authored colour still governs.
-fn shaded_albedo(material: u32, world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+fn shaded_albedo(material: u32, sample_pos: vec3<f32>, sample_normal: vec3<f32>) -> vec3<f32> {
     let base = material_albedo_of(material);
-    let voxel_tint = mix(0.92, 1.06, noise_hash3(floor(world_pos)));
-    let detail = surface_detail(surface_uv(world_pos, normal));
+    let voxel_tint = mix(0.92, 1.06, noise_hash3(floor(sample_pos - sample_normal * 0.01)));
+    let detail = surface_detail(surface_uv(sample_pos, sample_normal));
     // Rough materials get more visible grain than polished ones.
     let amplitude = mix(0.12, 0.42, material_roughness_of(material));
     let modulation = clamp(1.0 + detail * amplitude, 0.55, 1.45);
@@ -133,18 +133,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let normal_material = textureLoad(normal_material_in, coord, 0);
     let geometric = normalize(decode_normal(normal_material.xyz));
-    let material = normal_material.w;
+    let material = unpack_gbuffer_material(normal_material.w);
+    let body_slot = unpack_gbuffer_body_slot(normal_material.w);
+    let is_dynamic = body_slot != 0u;
     let world_pos = camera_origin() + pos_depth.xyz;
-    let voxel_pos = vec3<i32>(floor(world_pos - geometric * 0.5));
+    let voxel_pos = vec3<i32>(floor(world_pos - geometric * 0.01));
+
+    // Evaluate procedural albedo in body-local coordinates for dynamic bodies
+    // so textures stay locked to moving/rotating hulls without swimming.
+    var sample_pos = world_pos;
+    var sample_normal = geometric;
+    if (is_dynamic) {
+        let body = dynamic_bodies[body_slot - 1u];
+        sample_pos = quat_rotate(body.inv_rotation, pos_depth.xyz - body.pos_rel_radius.xyz);
+        sample_normal = normalize(quat_rotate(body.inv_rotation, geometric));
+    }
 
     let roughness = material_roughness_of(material);
     let metallic = material_metallic_of(material);
     let f0 = material_f0(material);
-    let albedo = shaded_albedo(material, world_pos, geometric);
+    let albedo = shaded_albedo(material, sample_pos, sample_normal);
     // Metals have no diffuse lobe.
     let diffuse_albedo = albedo * (1.0 - metallic);
 
-    let n = perturbed_normal(geometric, world_pos, 0.18);
+    let n = perturbed_normal(geometric, sample_pos, 0.18);
     let v = -normalize(pos_depth.xyz);
     let l = sun_dir();
     let h = normalize(l + v);
@@ -166,10 +178,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let direct = (diffuse_albedo / 3.14159265 + specular) * sun;
 
     // Hemisphere ambient, sampled from the same sky the atmosphere pass draws
-    // so a surface is not lit by one sky and seen against another. Voxel corner
-    // AO applies to near-field L2 geometry only; distant L1/L0 macro-voxels
-    // shade cleanly without sub-voxel neighbour probes.
-    let ao = select(1.0, voxel_ao(voxel_pos, geometric), pos_depth.w <= 256.0);
+    // so a surface is not lit by one sky and seen against another. Static voxel
+    // corner AO applies to near-field static L2 geometry only; dynamic bodies
+    // and distant L1/L0 macro-voxels shade cleanly without static neighbour probes.
+    let ao = select(1.0, voxel_ao(voxel_pos, geometric), !is_dynamic && pos_depth.w <= 256.0);
     let sky_ambient = sky_radiance_indirect(n);
     let ground_ambient = sky_radiance_indirect(vec3<f32>(n.x, -abs(n.y) - 0.2, n.z)) * 0.35;
     let hemisphere = mix(ground_ambient, sky_ambient, clamp(0.5 + 0.5 * n.y, 0.0, 1.0));

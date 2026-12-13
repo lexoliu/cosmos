@@ -45,7 +45,7 @@ fn update_interaction_probe() {
     // which the Metal compiler rejects outright — the pipeline then fails to
     // build and the client dies on startup.
     let hit_voxel = vec3<i32>(hit.voxel.x, hit.voxel.y, hit.voxel.z);
-    let hit_normal = vec3<i32>(hit.normal.x, hit.normal.y, hit.normal.z);
+    let hit_normal = vec3<i32>(hit.local_normal.x, hit.local_normal.y, hit.local_normal.z);
     let place = hit_voxel + hit_normal;
     interaction_probe.hit_x = hit_voxel.x;
     interaction_probe.hit_y = hit_voxel.y;
@@ -69,19 +69,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Depth <= 0 marks a sky pixel for the later passes.
     var pos_depth = vec4<f32>(0.0, 0.0, 0.0, -1.0);
-    var normal_material = vec4<u32>(1u, 1u, 1u, 0u);
+    var normal_material = vec4<u32>(0u, 0u, 0u, 0u);
 
     let uv = vec2<f32>(
         (f32(gid.x) + 0.5) / f32(params.width),
         (f32(gid.y) + 0.5) / f32(params.height),
     );
     let origin = camera_origin();
-    let hit = trace_scene(origin, view_ray(uv), RAY_MAX_DISTANCE);
+    let dir = view_ray(uv);
+    let hit = trace_scene(origin, dir, RAY_MAX_DISTANCE);
     if (hit.hit) {
-        let world = vec3<f32>(hit.voxel) + vec3<f32>(0.5);
-        pos_depth = vec4<f32>(world - origin, hit.distance);
-        let n = encode_normal(hit.normal);
-        normal_material = vec4<u32>(n.x, n.y, n.z, hit.material);
+        // Store exact camera-relative surface hit position so shadow, GI,
+        // reflection, and shading passes work accurately on both static chunks
+        // and arbitrarily rotated dynamic VoxelBody faces.
+        pos_depth = vec4<f32>(dir * hit.distance, hit.distance);
+        let world_normal = vec3<f32>(hit.normal.x, hit.normal.y, hit.normal.z);
+        let n = encode_normal(world_normal);
+        let body_slot = select(hit.body_index + 1u, 0u, hit.body_index == SCENE_NO_BODY);
+        let packed_mat_body = pack_gbuffer_material_body(hit.material, body_slot);
+        normal_material = vec4<u32>(n.x, n.y, n.z, packed_mat_body);
     }
 
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));

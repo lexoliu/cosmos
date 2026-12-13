@@ -27,6 +27,47 @@
 
 @group(0) @binding(1) var<storage, read> scene_words: array<u32>;
 
+/// GPU-aligned dynamic VoxelBody instance descriptor (192 bytes).
+/// Mirrors `DynamicBodyGpu` in `render/src/dynamic_bodies.rs`.
+struct DynamicBodyGpu {
+    pos_rel_radius: vec4<f32>,
+    rotation: vec4<f32>,
+    inv_rotation: vec4<f32>,
+    prev_pos_rel_pad: vec4<f32>,
+    prev_rotation: vec4<f32>,
+    world_aabb_min: vec4<f32>,
+    world_aabb_max: vec4<f32>,
+    local_aabb_min: vec4<f32>,
+    local_aabb_max: vec4<f32>,
+    chunk_min_id: vec4<i32>,
+    grid_dims_flags: vec4<u32>,
+    payload_meta: vec4<u32>,
+}
+
+/// GPU-aligned flat BVH node over active dynamic bodies (48 bytes).
+/// Mirrors `DynamicBvhNodeGpu` in `render/src/dynamic_bodies.rs`.
+struct DynamicBvhNodeGpu {
+    aabb_min: vec4<f32>,
+    aabb_max: vec4<f32>,
+    node_info: vec4<u32>,
+}
+
+@group(0) @binding(11) var<storage, read> dynamic_bodies: array<DynamicBodyGpu>;
+@group(0) @binding(12) var<storage, read> dynamic_bvh_nodes: array<DynamicBvhNodeGpu>;
+@group(0) @binding(13) var<storage, read> dynamic_s64_words: array<u32>;
+
+const SCENE_NO_BODY: u32 = 0xFFFFFFFFu;
+const DYNAMIC_BODY_FLAG_ACTIVE: u32 = 1u;
+const DYNAMIC_BODY_FLAG_CAST_SHADOWS: u32 = 2u;
+const DYNAMIC_BODY_FLAG_RECEIVE_SHADOWS: u32 = 4u;
+const DYNAMIC_BODY_FLAG_MULTI_CHUNK: u32 = 8u;
+
+const BVH_NODE_EMPTY: u32 = 0u;
+const BVH_NODE_INTERIOR: u32 = 1u;
+const BVH_NODE_LEAF: u32 = 2u;
+
+const DYN_MAX_STEPS: u32 = 256u;
+
 const SCENE_ROOT_CHILD_AXIS: i32 = 16;
 const SCENE_LEAF_AXIS: i32 = 4;
 const SCENE_CHUNK_AXIS: i32 = 32;
@@ -321,13 +362,23 @@ fn voxel_occupied(world: vec3<i32>) -> bool {
 struct RayHit {
     hit: bool,
     voxel: vec3<i32>,
-    normal: vec3<i32>,
+    local_normal: vec3<i32>,
+    normal: vec3<f32>,
     distance: f32,
     material: u32,
+    body_index: u32,
 }
 
 fn scene_ray_miss() -> RayHit {
-    return RayHit(false, vec3<i32>(0, 0, 0), vec3<i32>(0, 0, 0), 0.0, 0u);
+    return RayHit(
+        false,
+        vec3<i32>(0, 0, 0),
+        vec3<i32>(0, 0, 0),
+        vec3<f32>(0.0, 0.0, 0.0),
+        0.0,
+        0u,
+        SCENE_NO_BODY,
+    );
 }
 
 fn axis_sign(component: f32) -> i32 {
@@ -336,9 +387,391 @@ fn axis_sign(component: f32) -> i32 {
     return 0;
 }
 
-/// Hierarchical LOD-aware ray march across L2 (<= 256 m), L1 (<= 1 km), and
-/// L0 (<= 4 km) S64 chunks.
-fn trace_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
+fn scene_camera_origin() -> vec3<f32> {
+    return vec3<f32>(
+        f32(params.camera_x) + params.camera_frac_x,
+        f32(params.camera_y) + params.camera_frac_y,
+        f32(params.camera_z) + params.camera_frac_z,
+    );
+}
+
+/// Rotate a 3D vector by unit quaternion `(x, y, z, w)`.
+/// Mirrors `quat_rotate` in `render/src/dynamic_bodies.rs`.
+fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+/// Previous-frame camera-relative world position of a surface point on
+/// `dynamic_bodies[body_index]`, for body-relative motion vectors.
+fn dynamic_body_prev_pos_rel(body_index: u32, curr_point_rel: vec3<f32>) -> vec3<f32> {
+    let body = dynamic_bodies[body_index];
+    let local = quat_rotate(body.inv_rotation, curr_point_rel - body.pos_rel_radius.xyz);
+    return body.prev_pos_rel_pad.xyz + quat_rotate(body.prev_rotation, local);
+}
+
+/// Exact world-space displacement (`curr - prev`, metres) of a surface point on
+/// `dynamic_bodies[body_index]` between the previous frame and current frame.
+fn dynamic_body_world_displacement(body_index: u32, curr_point_rel: vec3<f32>) -> vec3<f32> {
+    return curr_point_rel - dynamic_body_prev_pos_rel(body_index, curr_point_rel);
+}
+
+/// One 64-bit S64 word from `dynamic_s64_words` as `(low, high)`.
+fn dyn_s64_word(index: u32) -> vec2<u32> {
+    let base = index * 2u;
+    return vec2<u32>(dynamic_s64_words[base], dynamic_s64_words[base + 1u]);
+}
+
+/// Decode one L2 voxel of a dynamic body chunk at `offset` in `dynamic_s64_words`.
+/// Mirrors `DynamicBodySceneView::sample_s64_chunk` in `render/src/dynamic_bodies.rs`.
+fn sample_dyn_s64_chunk(offset: u32, local: vec3<i32>) -> SceneSample {
+    let header = dyn_s64_word(offset);
+    let root_mask = header.x & 0xFFu;
+    let branch_count = (header.x >> 8u) & 0xFu;
+    let leaf_count = (header.x >> 12u) & 0xFFFu;
+
+    let root_index = (local.x / SCENE_ROOT_CHILD_AXIS)
+        + (local.y / SCENE_ROOT_CHILD_AXIS) * 2
+        + (local.z / SCENE_ROOT_CHILD_AXIS) * 4;
+    if ((root_mask & (1u << u32(root_index))) == 0u) {
+        return SceneSample(0u, SCENE_ROOT_CHILD_AXIS);
+    }
+
+    var root_prefix = 0u;
+    if (root_index > 0) {
+        root_prefix = (1u << u32(root_index)) - 1u;
+    }
+    let branch_rank = countOneBits(root_mask & root_prefix);
+
+    let branch_word = offset + 1u + branch_rank * 2u;
+    let branch_mask = dyn_s64_word(branch_word);
+    let leaf_base = dyn_s64_word(branch_word + 1u).x;
+
+    let leaf_index = ((local.x % SCENE_ROOT_CHILD_AXIS) / SCENE_LEAF_AXIS)
+        + ((local.y % SCENE_ROOT_CHILD_AXIS) / SCENE_LEAF_AXIS) * 4
+        + ((local.z % SCENE_ROOT_CHILD_AXIS) / SCENE_LEAF_AXIS) * 16;
+    if (!test_bit64(branch_mask, leaf_index)) {
+        return SceneSample(0u, SCENE_LEAF_AXIS);
+    }
+    let leaf_rank = rank64(branch_mask, leaf_index);
+    let leaves_start = offset + 1u + branch_count * 2u;
+    let descriptor = dyn_s64_word(leaves_start + leaf_base + leaf_rank);
+    if ((descriptor.y & SCENE_UNIFORM_LEAF_FLAG_HI) != 0u) {
+        return SceneSample(descriptor.x & 0xFFFFu, 1);
+    }
+
+    let payload_start = leaves_start + leaf_count;
+    let voxel_index = (local.x % SCENE_LEAF_AXIS)
+        + (local.y % SCENE_LEAF_AXIS) * SCENE_LEAF_AXIS
+        + (local.z % SCENE_LEAF_AXIS) * SCENE_LEAF_AXIS * SCENE_LEAF_AXIS;
+    let word = dyn_s64_word(payload_start + descriptor.x + u32(voxel_index / 4));
+    let material = extract_u16_lane(word, u32(voxel_index % 4));
+    if (material == 0u) {
+        return SceneSample(0u, 1);
+    }
+    return SceneSample(material, 1);
+}
+
+/// Sample a voxel inside a dynamic body's local grid (single-chunk fast path or
+/// O(1) dense 3D chunk offset table for multi-chunk bodies).
+fn sample_dynamic_body_voxel(body: DynamicBodyGpu, local_voxel: vec3<i32>) -> SceneSample {
+    let chunk_coord = scene_chunk_of(local_voxel);
+    let rel_chunk = chunk_coord - body.chunk_min_id.xyz;
+    let dims = vec3<i32>(body.grid_dims_flags.xyz);
+    if (any(rel_chunk < vec3<i32>(0, 0, 0)) || any(rel_chunk >= dims)) {
+        return SceneSample(0u, SCENE_CHUNK_AXIS);
+    }
+
+    var chunk_offset = body.payload_meta.x;
+    if ((body.grid_dims_flags.w & DYNAMIC_BODY_FLAG_MULTI_CHUNK) != 0u) {
+        let slot = u32(rel_chunk.x + rel_chunk.y * dims.x + rel_chunk.z * dims.x * dims.y);
+        let biased = dynamic_s64_words[body.payload_meta.x * 2u + slot];
+        if (biased == 0u) {
+            return SceneSample(0u, SCENE_CHUNK_AXIS);
+        }
+        chunk_offset = biased - 1u;
+    }
+
+    let local = local_voxel & vec3<i32>(SCENE_CHUNK_AXIS - 1);
+    return sample_dyn_s64_chunk(chunk_offset, local);
+}
+
+struct AabbHit {
+    hit: bool,
+    t_enter: f32,
+    t_exit: f32,
+    entry_normal: vec3<i32>,
+}
+
+fn intersect_aabb(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    bmin: vec3<f32>,
+    bmax: vec3<f32>,
+    t_max: f32,
+) -> AabbHit {
+    var t_min = -1e30;
+    var t_hi = t_max;
+    var normal = vec3<i32>(0, 0, 0);
+
+    if (abs(rd.x) < 1e-8) {
+        if (ro.x < bmin.x || ro.x > bmax.x) {
+            return AabbHit(false, 0.0, 0.0, vec3<i32>(0, 0, 0));
+        }
+    } else {
+        let inv_x = 1.0 / rd.x;
+        let a = (bmin.x - ro.x) * inv_x;
+        let b = (bmax.x - ro.x) * inv_x;
+        let t0 = min(a, b);
+        let t1 = max(a, b);
+        if (t0 > t_min) {
+            t_min = t0;
+            normal = vec3<i32>(select(1, -1, rd.x > 0.0), 0, 0);
+        }
+        t_hi = min(t_hi, t1);
+    }
+
+    if (abs(rd.y) < 1e-8) {
+        if (ro.y < bmin.y || ro.y > bmax.y) {
+            return AabbHit(false, 0.0, 0.0, vec3<i32>(0, 0, 0));
+        }
+    } else {
+        let inv_y = 1.0 / rd.y;
+        let a = (bmin.y - ro.y) * inv_y;
+        let b = (bmax.y - ro.y) * inv_y;
+        let t0 = min(a, b);
+        let t1 = max(a, b);
+        if (t0 > t_min) {
+            t_min = t0;
+            normal = vec3<i32>(0, select(1, -1, rd.y > 0.0), 0);
+        }
+        t_hi = min(t_hi, t1);
+    }
+
+    if (abs(rd.z) < 1e-8) {
+        if (ro.z < bmin.z || ro.z > bmax.z) {
+            return AabbHit(false, 0.0, 0.0, vec3<i32>(0, 0, 0));
+        }
+    } else {
+        let inv_z = 1.0 / rd.z;
+        let a = (bmin.z - ro.z) * inv_z;
+        let b = (bmax.z - ro.z) * inv_z;
+        let t0 = min(a, b);
+        let t1 = max(a, b);
+        if (t0 > t_min) {
+            t_min = t0;
+            normal = vec3<i32>(0, 0, select(1, -1, rd.z > 0.0));
+        }
+        t_hi = min(t_hi, t1);
+    }
+
+    if (t_hi < max(t_min, 0.0)) {
+        return AabbHit(false, 0.0, 0.0, vec3<i32>(0, 0, 0));
+    }
+    return AabbHit(true, max(t_min, 0.0), t_hi, normal);
+}
+
+/// Transform a camera-relative ray into `body`'s local S64 space and march its
+/// hierarchical voxel tree up to `best_t`.
+fn trace_single_dynamic_body(
+    body_index: u32,
+    body: DynamicBodyGpu,
+    ray_origin_rel: vec3<f32>,
+    dir: vec3<f32>,
+    best_t: f32,
+) -> RayHit {
+    let rel = ray_origin_rel - body.pos_rel_radius.xyz;
+    let local_origin = quat_rotate(body.inv_rotation, rel);
+    let local_dir = quat_rotate(body.inv_rotation, dir);
+    let lmin = body.local_aabb_min.xyz;
+    let lmax = body.local_aabb_max.xyz;
+    let aabb = intersect_aabb(local_origin, local_dir, lmin, lmax, best_t);
+    if (!aabb.hit) {
+        return scene_ray_miss();
+    }
+
+    let t_limit = min(aabb.t_exit, best_t);
+    var t = aabb.t_enter;
+    if (t >= t_limit) {
+        return scene_ray_miss();
+    }
+
+    let lmin_i = vec3<i32>(floor(lmin));
+    let lmax_i = vec3<i32>(ceil(lmax)) - vec3<i32>(1, 1, 1);
+    let step_sign = vec3<i32>(
+        axis_sign(local_dir.x),
+        axis_sign(local_dir.y),
+        axis_sign(local_dir.z),
+    );
+    var normal = aabb.entry_normal;
+
+    for (var i = 0u; i < DYN_MAX_STEPS; i += 1u) {
+        let eps = min(1e-4, 0.5 * max(t_limit - t, 0.0));
+        let probe = local_origin + local_dir * (t + eps);
+        var voxel = vec3<i32>(floor(probe));
+        if (i == 0u) {
+            voxel = clamp(voxel, lmin_i, lmax_i);
+        } else if (any(voxel < lmin_i) || any(voxel > lmax_i)) {
+            break;
+        }
+
+        let sample = sample_dynamic_body_voxel(body, voxel);
+        if (sample.material != 0u) {
+            var hit_local_normal = normal;
+            if (hit_local_normal.x == 0 && hit_local_normal.y == 0 && hit_local_normal.z == 0) {
+                let ad = abs(local_dir);
+                if (ad.x >= ad.y && ad.x >= ad.z) {
+                    hit_local_normal = vec3<i32>(-step_sign.x, 0, 0);
+                } else if (ad.y >= ad.z) {
+                    hit_local_normal = vec3<i32>(0, -step_sign.y, 0);
+                } else {
+                    hit_local_normal = vec3<i32>(0, 0, -step_sign.z);
+                }
+            }
+            let world_normal = normalize(quat_rotate(body.rotation, vec3<f32>(hit_local_normal)));
+            return RayHit(
+                true,
+                voxel,
+                hit_local_normal,
+                world_normal,
+                t,
+                sample.material,
+                body_index,
+            );
+        }
+
+        let align_mask = ~(sample.skip - 1);
+        let cell = vec3<i32>(voxel.x & align_mask, voxel.y & align_mask, voxel.z & align_mask);
+
+        var t_axis = vec3<f32>(1e30, 1e30, 1e30);
+        if (abs(local_dir.x) > 1e-6) {
+            let bound = select(f32(cell.x), f32(cell.x + sample.skip), local_dir.x > 0.0);
+            t_axis.x = (bound - local_origin.x) / local_dir.x;
+        }
+        if (abs(local_dir.y) > 1e-6) {
+            let bound = select(f32(cell.y), f32(cell.y + sample.skip), local_dir.y > 0.0);
+            t_axis.y = (bound - local_origin.y) / local_dir.y;
+        }
+        if (abs(local_dir.z) > 1e-6) {
+            let bound = select(f32(cell.z), f32(cell.z + sample.skip), local_dir.z > 0.0);
+            t_axis.z = (bound - local_origin.z) / local_dir.z;
+        }
+
+        var t_next = 0.0;
+        if (t_axis.x <= t_axis.y && t_axis.x <= t_axis.z) {
+            normal = vec3<i32>(-step_sign.x, 0, 0);
+            t_next = t_axis.x;
+        } else if (t_axis.y <= t_axis.z) {
+            normal = vec3<i32>(0, -step_sign.y, 0);
+            t_next = t_axis.y;
+        } else {
+            normal = vec3<i32>(0, 0, -step_sign.z);
+            t_next = t_axis.z;
+        }
+
+        t = max(t_next, t + 1e-4);
+        if (t >= t_limit) {
+            break;
+        }
+    }
+
+    return scene_ray_miss();
+}
+
+/// Traverse the flat BVH of active dynamic bodies front-to-back, returning the
+/// closest hit strictly within `max_distance` (or the first hit if `any_hit`).
+fn trace_dynamic_bodies(
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    max_distance: f32,
+    required_flags: u32,
+    any_hit: bool,
+) -> RayHit {
+    if (arrayLength(&dynamic_bvh_nodes) == 0u || dynamic_bvh_nodes[0].node_info.z == BVH_NODE_EMPTY) {
+        return scene_ray_miss();
+    }
+
+    let ray_origin_rel = origin - scene_camera_origin();
+    var best = scene_ray_miss();
+    var best_t = max_distance;
+
+    var stack: array<u32, 32>;
+    stack[0] = 0u;
+    var sp = 1u;
+
+    while (sp > 0u) {
+        sp -= 1u;
+        let node = dynamic_bvh_nodes[stack[sp]];
+        let box_hit = intersect_aabb(
+            ray_origin_rel,
+            dir,
+            node.aabb_min.xyz,
+            node.aabb_max.xyz,
+            best_t,
+        );
+        if (!box_hit.hit) {
+            continue;
+        }
+
+        if (node.node_info.z == BVH_NODE_LEAF) {
+            let first = node.node_info.x;
+            let count = node.node_info.y;
+            for (var i = 0u; i < count; i += 1u) {
+                let body_idx = first + i;
+                let body = dynamic_bodies[body_idx];
+                if ((body.grid_dims_flags.w & required_flags) != required_flags) {
+                    continue;
+                }
+                let hit = trace_single_dynamic_body(body_idx, body, ray_origin_rel, dir, best_t);
+                if (hit.hit) {
+                    best = hit;
+                    best_t = hit.distance;
+                    if (any_hit) {
+                        return best;
+                    }
+                }
+            }
+        } else if (node.node_info.z == BVH_NODE_INTERIOR) {
+            let left_idx = node.node_info.x;
+            let right_idx = node.node_info.y;
+            let left = dynamic_bvh_nodes[left_idx];
+            let right = dynamic_bvh_nodes[right_idx];
+            let hl = intersect_aabb(
+                ray_origin_rel,
+                dir,
+                left.aabb_min.xyz,
+                left.aabb_max.xyz,
+                best_t,
+            );
+            let hr = intersect_aabb(
+                ray_origin_rel,
+                dir,
+                right.aabb_min.xyz,
+                right.aabb_max.xyz,
+                best_t,
+            );
+            if (hl.hit && hr.hit) {
+                if (hl.t_enter <= hr.t_enter) {
+                    if (sp < 32u) { stack[sp] = right_idx; sp += 1u; }
+                    if (sp < 32u) { stack[sp] = left_idx; sp += 1u; }
+                } else {
+                    if (sp < 32u) { stack[sp] = left_idx; sp += 1u; }
+                    if (sp < 32u) { stack[sp] = right_idx; sp += 1u; }
+                }
+            } else if (hl.hit) {
+                if (sp < 32u) { stack[sp] = left_idx; sp += 1u; }
+            } else if (hr.hit) {
+                if (sp < 32u) { stack[sp] = right_idx; sp += 1u; }
+            }
+        }
+    }
+
+    return best;
+}
+
+/// Hierarchical LOD-aware ray march across static L2 (<= 256 m), L1 (<= 1 km),
+/// and L0 (<= 4 km) S64 chunks.
+fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
     if (scene_is_empty()) {
         return scene_ray_miss();
     }
@@ -354,7 +787,18 @@ fn trace_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
         let min_lod = lod_for_distance(t);
         let sample = sample_scene_cached_lod(voxel, &cache, min_lod);
         if (sample.material != 0u) {
-            return RayHit(true, voxel, normal, t, sample.material);
+            var hit_n = normal;
+            if (hit_n.x == 0 && hit_n.y == 0 && hit_n.z == 0) {
+                let ad = abs(dir);
+                if (ad.x >= ad.y && ad.x >= ad.z) {
+                    hit_n = vec3<i32>(-step_sign.x, 0, 0);
+                } else if (ad.y >= ad.z) {
+                    hit_n = vec3<i32>(0, -step_sign.y, 0);
+                } else {
+                    hit_n = vec3<i32>(0, 0, -step_sign.z);
+                }
+            }
+            return RayHit(true, voxel, hit_n, vec3<f32>(hit_n), t, sample.material, SCENE_NO_BODY);
         }
 
         let align_mask = ~(sample.skip - 1);
@@ -393,6 +837,34 @@ fn trace_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
     }
 
     return scene_ray_miss();
+}
+
+/// Unified scene ray march intersecting both static world chunks and rotated
+/// dynamic VoxelBody instances, returning the closest hit.
+fn trace_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
+    let static_hit = trace_static_scene(origin, dir, max_distance);
+    let dyn_limit = select(max_distance, static_hit.distance, static_hit.hit);
+    let dyn_hit = trace_dynamic_bodies(
+        origin,
+        dir,
+        dyn_limit,
+        DYNAMIC_BODY_FLAG_ACTIVE,
+        false,
+    );
+    if (dyn_hit.hit) {
+        return dyn_hit;
+    }
+    return static_hit;
+}
+
+/// Shadow visibility query intersecting static terrain and shadow-casting
+/// dynamic VoxelBody instances with early-out on first occluder.
+fn trace_shadow(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> bool {
+    if (trace_static_scene(origin, dir, max_distance).hit) {
+        return true;
+    }
+    let flags = DYNAMIC_BODY_FLAG_ACTIVE | DYNAMIC_BODY_FLAG_CAST_SHADOWS;
+    return trace_dynamic_bodies(origin, dir, max_distance, flags, true).hit;
 }
 
 fn face_id(normal: vec3<i32>) -> u32 {

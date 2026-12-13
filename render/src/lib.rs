@@ -3,6 +3,7 @@
 pub mod arena;
 pub mod chunk_gpu;
 pub mod context;
+pub mod dynamic_bodies;
 pub mod error;
 pub mod frame;
 pub mod gpu;
@@ -24,6 +25,15 @@ pub use arena::{
 };
 pub use chunk_gpu::{ChunkGpu, ChunkGpuManager, ChunkUpload};
 pub use context::{RenderContext, SurfaceConfig};
+pub use dynamic_bodies::{
+    BVH_NODE_EMPTY, BVH_NODE_INTERIOR, BVH_NODE_LEAF, DEFAULT_DYNAMIC_S64_BUDGET_BYTES,
+    DEFAULT_DYNAMIC_S64_WORDS, DYNAMIC_BODY_DEFAULT_FLAGS, DYNAMIC_BODY_FLAG_ACTIVE,
+    DYNAMIC_BODY_FLAG_CAST_SHADOWS, DYNAMIC_BODY_FLAG_MULTI_CHUNK,
+    DYNAMIC_BODY_FLAG_RECEIVE_SHADOWS, DynamicBodyError, DynamicBodyFlushStats, DynamicBodyGpu,
+    DynamicBodyScene, DynamicBodySceneView, DynamicBodyTransform, DynamicBvhNodeGpu, DynamicRayHit,
+    GpuDynamicBodyManager, MAX_DYNAMIC_BODIES, quat_conj, quat_from_axis_angle, quat_normalize,
+    quat_rotate, rotated_world_aabb,
+};
 pub use error::RenderError;
 pub use gpu::{GpuContext, optional_device_features, request_device_with_optional_features};
 pub use impostor::{PlanetImpostorDesc, PlanetImpostorGpu};

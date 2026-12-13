@@ -72,7 +72,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let dir = sun_dir();
     let normal_material = textureLoad(normal_material_in, coord, 0);
-    let normal = decode_normal(normal_material.xyz);
+    let normal = normalize(decode_normal(normal_material.xyz));
+    let body_slot = unpack_gbuffer_body_slot(normal_material.w);
+
+    // Dynamic bodies that opt out of receiving shadows stay fully lit on sunward faces.
+    if (body_slot != 0u) {
+        let body = dynamic_bodies[body_slot - 1u];
+        if ((body.grid_dims_flags.w & DYNAMIC_BODY_FLAG_RECEIVE_SHADOWS) == 0u) {
+            textureStore(shadow_out, coord, vec4<f32>(1.0, 0.0, 0.0, 0.0));
+            return;
+        }
+    }
 
     // Surfaces facing away from the sun are self-shadowed; skipping the trace
     // for them is both correct and about half the shadow rays in a typical
@@ -82,10 +92,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    // Start on the lit face rather than at the voxel centre: the position in
-    // the G-buffer is the centre of the hit voxel, so a ray starting there is
-    // already inside solid matter and would report itself as its own occluder.
+    // `pos_depth.xyz` is the exact camera-relative hit point on the surface
+    // face, so a small outward normal bias avoids self-intersection for both
+    // static voxels and arbitrarily rotated dynamic VoxelBody faces.
     let world_pos = camera_origin() + pos_depth.xyz;
+    let normal_bias = max(0.015, pos_depth.w * 1e-4);
 
     // Rotate the disc sampling per pixel and per frame. Without it every
     // pixel takes the same few offsets and the penumbra bands into rings.
@@ -113,16 +124,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let across_pixel = disc_sample(index, count, jitter.y) * pixel_radius;
         let across_sun = disc_sample(index, count, jitter.z) * SUN_ANGULAR_RADIUS;
 
-        let origin = world_pos
-            + surface_basis[0] * across_pixel.x
-            + surface_basis[1] * across_pixel.y
-            + normal * 0.5001;
         let tap_dir = normalize(
             dir + sun_basis[0] * across_sun.x + sun_basis[1] * across_sun.y,
         );
+        if (dot(tap_dir, normal) <= 0.0) {
+            continue;
+        }
 
-        let hit = trace_scene(origin + tap_dir * 1e-3, tap_dir, SHADOW_MAX_DISTANCE);
-        lit += select(1.0, 0.0, hit.hit);
+        let origin = world_pos
+            + surface_basis[0] * across_pixel.x
+            + surface_basis[1] * across_pixel.y
+            + normal * normal_bias;
+
+        let occluded = trace_shadow(origin + tap_dir * 1e-3, tap_dir, SHADOW_MAX_DISTANCE);
+        lit += select(1.0, 0.0, occluded);
     }
 
     textureStore(shadow_out, coord, vec4<f32>(lit / count, 0.0, 0.0, 0.0));

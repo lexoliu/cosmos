@@ -56,16 +56,36 @@ struct InteractionProbe {
     _pad2: u32,
 }
 
-/// Voxel face normals are axis-aligned, so the G-buffer stores each component
-/// as {0, 1, 2} in an unsigned channel and shifts it back to {-1, 0, 1} here.
-fn encode_normal(normal: vec3<i32>) -> vec3<u32> {
-    return vec3<u32>(u32(normal.x + 1), u32(normal.y + 1), u32(normal.z + 1));
+/// Encode an arbitrary unit world-space normal (supporting both axis-aligned
+/// static voxels and arbitrarily rotated dynamic VoxelBody faces) as IEEE-754
+/// `u32` bit patterns in the `rgba32uint` G-buffer.
+fn encode_normal(normal: vec3<f32>) -> vec3<u32> {
+    return vec3<u32>(
+        bitcast<u32>(normal.x),
+        bitcast<u32>(normal.y),
+        bitcast<u32>(normal.z),
+    );
 }
 
 fn decode_normal(encoded: vec3<u32>) -> vec3<f32> {
     return vec3<f32>(
-        f32(i32(encoded.x) - 1),
-        f32(i32(encoded.y) - 1),
-        f32(i32(encoded.z) - 1),
+        bitcast<f32>(encoded.x),
+        bitcast<f32>(encoded.y),
+        bitcast<f32>(encoded.z),
     );
+}
+
+/// Unpack the 16-bit material id from `normal_material.w`.
+fn unpack_gbuffer_material(packed: u32) -> u32 {
+    return packed & 0xFFFFu;
+}
+
+/// Unpack the 1-based dynamic body slot from `normal_material.w` (`0` = static world).
+fn unpack_gbuffer_body_slot(packed: u32) -> u32 {
+    return packed >> 16u;
+}
+
+/// Pack a 16-bit material id and 1-based dynamic body slot (`0` = static world).
+fn pack_gbuffer_material_body(material: u32, body_slot: u32) -> u32 {
+    return (material & 0xFFFFu) | ((body_slot & 0xFFFFu) << 16u);
 }

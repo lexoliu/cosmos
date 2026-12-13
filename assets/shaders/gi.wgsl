@@ -55,10 +55,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h = hash3(vec3<u32>(gid.x ^ frame_seed, gid.y ^ (frame_seed >> 1u), frame_seed));
     let dir = sample_cosine_hemisphere(normal, h.xy);
 
-    // Start on the face, not at the voxel centre: the G-buffer position is the
-    // middle of the hit voxel, so a ray launched from there begins inside solid
-    // matter and immediately reports the surface as its own occluder.
-    let origin = world + normal * 0.5001;
+    // `pos_depth.xyz` is the exact camera-relative hit point on the face; a
+    // small outward bias keeps the bounce ray outside both static voxels and
+    // rotated dynamic VoxelBody faces.
+    let origin = world + normal * max(0.015, pos_depth.w * 1e-4);
     let hit = trace_scene(origin, dir, GI_MAX_DISTANCE);
 
     var contribution: vec3<f32>;

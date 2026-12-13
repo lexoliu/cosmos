@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::fs;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
@@ -39,10 +39,13 @@ use cosmos_industry::{
     MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
     machine_power_demand_milliwatts, power_satisfaction_milli,
 };
+pub use cosmos_net::ServerAccessConfig;
 use cosmos_net::{
-    AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ClientPacket, PlayerId, PlayerPresence,
-    PredictedInput, PredictedState, PredictionHistory, RoutedPacket, ScriptId, ServerFrame,
-    ServerPacket, SessionId, Tick,
+    AUTH_CHALLENGE_BYTES, AuthRequest, AuthTimestampPolicy, ChunkDataPacket, ClientPacket,
+    DisconnectCode, FramingError, MAX_PREAUTH_FRAME_BYTES, MAX_STREAM_FRAME_BYTES, PlayerId,
+    PlayerPresence, PlayerPublicKey, PredictedInput, PredictedState, PredictionHistory,
+    RoutedPacket, ScriptId, ServerFrame, ServerPacket, SessionId, Tick, read_quic_frame,
+    write_quic_frame,
 };
 use cosmos_planet::{
     GameWorld, PlanetDef, SpawnArea, gather_event_for_material, insert_stack,
@@ -91,22 +94,8 @@ struct ServerArgs {
     max_ticks: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-#[derive(Default)]
-pub struct ServerAccessConfig {
-    whitelist_enabled: bool,
-    invite_only: bool,
-    admins: BTreeSet<IdentityCode>,
-    banned: BTreeSet<IdentityCode>,
-    allowed: BTreeSet<IdentityCode>,
-}
-
-impl ServerAccessConfig {
-    fn is_admin(&self, identity_code: IdentityCode) -> bool {
-        self.admins.contains(&identity_code)
-    }
-}
+// `ServerAccessConfig` is re-exported from `cosmos_net` and authorizes admins, bans,
+// and whitelists strictly by full 32-byte Ed25519 public keys (`PlayerPublicKey`).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct InviteId([u8; INVITE_ID_BYTES]);
@@ -491,10 +480,10 @@ enum AdminCommand {
     },
     Backup,
     WhitelistAdd {
-        identity_code: IdentityCode,
+        public_key: PlayerPublicKey,
     },
     WhitelistRemove {
-        identity_code: IdentityCode,
+        public_key: PlayerPublicKey,
     },
 }
 
@@ -510,20 +499,21 @@ impl UnbanTarget {
         }
     }
 
-    fn resolve(&self, server: &Server) -> Result<(IdentityCode, String), String> {
-        if let Ok(identity_code) = IdentityCode::from_str(&self.value) {
+    fn resolve(&self, server: &Server) -> Result<(PlayerPublicKey, String), String> {
+        if let Ok(public_key) = PlayerPublicKey::from_str(&self.value) {
             let label = server
                 .players
                 .iter()
-                .find(|player| player.identity_code == identity_code)
-                .map(|player| format!("{} ({identity_code})", player.display_name))
-                .unwrap_or_else(|| identity_code.to_string());
-            return Ok((identity_code, label));
+                .find(|player| PlayerPublicKey::from_bytes(player.public_key) == public_key)
+                .map(|player| format!("{} ({public_key})", player.display_name))
+                .unwrap_or_else(|| public_key.to_string());
+            return Ok((public_key, label));
         }
         let player = server.find_player_by_name(&self.value)?;
+        let public_key = PlayerPublicKey::from_bytes(player.public_key);
         Ok((
-            player.identity_code,
-            format!("{} ({})", player.display_name, player.identity_code),
+            public_key,
+            format!("{} ({})", player.display_name, public_key),
         ))
     }
 }
@@ -573,6 +563,8 @@ pub enum ServerRuntimeError {
     Write(#[from] quinn::WriteError),
     #[error("network read failed: {0}")]
     ReadExact(#[from] quinn::ReadExactError),
+    #[error("network framing failed: {0}")]
+    Framing(#[from] FramingError),
     #[error("protocol decode failed: {0}")]
     Protocol(#[from] cosmos_net::ProtocolError),
     #[error("server event channel closed")]
@@ -748,12 +740,12 @@ impl AdminCommand {
                 Ok(Self::Backup)
             }
             "whitelist" => {
-                parse_exact_args(&parts, 3, "/whitelist add|remove <identity-code>")?;
-                let identity_code =
-                    IdentityCode::from_str(parts[2]).map_err(|error| error.to_string())?;
+                parse_exact_args(&parts, 3, "/whitelist add|remove <public-key-hex>")?;
+                let public_key =
+                    PlayerPublicKey::from_str(parts[2]).map_err(|error| error.to_string())?;
                 match parts[1] {
-                    "add" => Ok(Self::WhitelistAdd { identity_code }),
-                    "remove" => Ok(Self::WhitelistRemove { identity_code }),
+                    "add" => Ok(Self::WhitelistAdd { public_key }),
+                    "remove" => Ok(Self::WhitelistRemove { public_key }),
                     _ => Err("whitelist action must be add or remove".to_owned()),
                 }
             }
@@ -1207,31 +1199,29 @@ impl Server {
 
     fn authorize_identity(
         &mut self,
-        identity_code: IdentityCode,
+        public_key: PlayerPublicKey,
         invitation_code: Option<&str>,
     ) -> Result<(), String> {
-        if self.config.access.banned.contains(&identity_code) {
-            return Err(format!("identity {identity_code} is banned"));
+        if self.config.access.is_banned(public_key) {
+            return Err(format!("identity {public_key} is banned"));
         }
-        if self.config.access.is_admin(identity_code) {
+        if self.config.access.is_admin(public_key) {
             return Ok(());
         }
-        if self.config.access.invite_only && !self.config.access.allowed.contains(&identity_code) {
-            let invitation_code = invitation_code
-                .ok_or_else(|| format!("identity {identity_code} is not invited"))?;
-            self.register_invited_identity(identity_code, invitation_code)?;
+        if self.config.access.invite_only && !self.config.access.is_whitelisted(public_key) {
+            let invitation_code =
+                invitation_code.ok_or_else(|| format!("identity {public_key} is not invited"))?;
+            self.register_invited_identity(public_key, invitation_code)?;
         }
-        if self.config.access.whitelist_enabled
-            && !self.config.access.allowed.contains(&identity_code)
-        {
-            return Err(format!("identity {identity_code} is not whitelisted"));
+        if self.config.access.whitelist_enabled && !self.config.access.is_whitelisted(public_key) {
+            return Err(format!("identity {public_key} is not whitelisted"));
         }
         Ok(())
     }
 
     fn register_invited_identity(
         &mut self,
-        identity_code: IdentityCode,
+        public_key: PlayerPublicKey,
         invitation_code: &str,
     ) -> Result<(), String> {
         let now_millis = current_unix_millis();
@@ -1280,7 +1270,7 @@ impl Server {
         if remaining_uses == 0 {
             let _ = self.file_config.invitations.active.remove(invite_index);
         }
-        self.config.access.allowed.insert(identity_code);
+        self.config.access.whitelist_add(public_key);
         self.file_config.access = self.config.access.clone();
         self.persist_config_file()
             .map_err(|error| error.to_string())
@@ -1573,7 +1563,7 @@ impl Server {
                 packet: ServerPacket::VoiceFrame {
                     sender: sender.player,
                     opus_data: opus_data.clone(),
-                    position: position.clone(),
+                    position,
                 }
                 .into_routed(),
             });
@@ -1587,7 +1577,7 @@ impl Server {
         verified: VerifiedAuth,
     ) -> Result<Vec<RoutedPacket<ServerPacket>>, String> {
         self.authorize_identity(
-            verified.identity.code(),
+            PlayerPublicKey::from_signed_identity(&verified.identity),
             verified.invitation_code.as_deref(),
         )?;
         let connected_players = self.connected_player_count();
@@ -1982,20 +1972,17 @@ impl Server {
             AdminCommand::Weather { weather } => self.command_weather(weather),
             AdminCommand::Invite { issued_for } => self.command_invite(&issued_for),
             AdminCommand::Backup => self.command_backup(),
-            AdminCommand::WhitelistAdd { identity_code } => {
-                self.command_whitelist_add(identity_code)
-            }
-            AdminCommand::WhitelistRemove { identity_code } => {
-                self.command_whitelist_remove(identity_code)
+            AdminCommand::WhitelistAdd { public_key } => self.command_whitelist_add(public_key),
+            AdminCommand::WhitelistRemove { public_key } => {
+                self.command_whitelist_remove(public_key)
             }
         }
     }
 
     fn player_is_admin(&self, session: SessionId) -> bool {
-        self.config
-            .access
-            .admins
-            .contains(&self.player_for_session(session).identity_code)
+        self.config.access.is_admin(PlayerPublicKey::from_bytes(
+            self.player_for_session(session).public_key,
+        ))
     }
 
     fn find_player_by_name(&self, player_name: &str) -> Result<&PlayerState, String> {
@@ -2036,25 +2023,28 @@ impl Server {
     }
 
     fn command_ban(&mut self, player_name: &str) -> Result<PacketOutcome, String> {
-        let (display_name, identity_code) = {
+        let (display_name, public_key) = {
             let target = self.find_player_by_name(player_name)?;
-            (target.display_name.clone(), target.identity_code)
+            (
+                target.display_name.clone(),
+                PlayerPublicKey::from_bytes(target.public_key),
+            )
         };
-        self.config.access.banned.insert(identity_code);
+        self.config.access.ban(public_key);
         self.file_config.access = self.config.access.clone();
         self.persist_config_file()
             .map_err(|error| error.to_string())?;
         let mut outcome = self.command_kick(player_name)?;
         outcome.direct.insert(
             0,
-            Self::player_summary_packet(format!("banned {} ({})", display_name, identity_code)),
+            Self::player_summary_packet(format!("banned {display_name} ({public_key})")),
         );
         Ok(outcome)
     }
 
     fn command_unban(&mut self, target: &UnbanTarget) -> Result<PacketOutcome, String> {
-        let (identity_code, label) = target.resolve(self)?;
-        self.config.access.banned.remove(&identity_code);
+        let (public_key, label) = target.resolve(self)?;
+        self.config.access.unban(public_key);
         self.file_config.access = self.config.access.clone();
         self.persist_config_file()
             .map_err(|error| error.to_string())?;
@@ -2177,27 +2167,27 @@ impl Server {
 
     fn command_whitelist_add(
         &mut self,
-        identity_code: IdentityCode,
+        public_key: PlayerPublicKey,
     ) -> Result<PacketOutcome, String> {
-        self.config.access.allowed.insert(identity_code);
+        self.config.access.whitelist_add(public_key);
         self.file_config.access = self.config.access.clone();
         self.persist_config_file()
             .map_err(|error| error.to_string())?;
         Ok(PacketOutcome::from_direct(vec![
-            Self::player_summary_packet(format!("whitelist added {identity_code}")),
+            Self::player_summary_packet(format!("whitelist added {public_key}")),
         ]))
     }
 
     fn command_whitelist_remove(
         &mut self,
-        identity_code: IdentityCode,
+        public_key: PlayerPublicKey,
     ) -> Result<PacketOutcome, String> {
-        self.config.access.allowed.remove(&identity_code);
+        self.config.access.whitelist_remove(public_key);
         self.file_config.access = self.config.access.clone();
         self.persist_config_file()
             .map_err(|error| error.to_string())?;
         Ok(PacketOutcome::from_direct(vec![
-            Self::player_summary_packet(format!("whitelist removed {identity_code}")),
+            Self::player_summary_packet(format!("whitelist removed {public_key}")),
         ]))
     }
 
@@ -4018,17 +4008,26 @@ impl Server {
                 outbound,
                 transport,
             } => {
-                assert!(
-                    connections
-                        .insert(
-                            session,
-                            RuntimeConnection {
-                                outbound,
-                                transport,
-                            },
-                        )
-                        .is_none(),
-                    "duplicate active session {session:?}"
+                if connections.contains_key(&session) {
+                    let _ = outbound.send(ServerFrame::from_routed_packets(
+                        self.tick,
+                        vec![
+                            ServerPacket::error(format!("session {session:?} is already active"))
+                                .into_routed(),
+                        ],
+                    ));
+                    transport.close(
+                        DisconnectCode::SessionCollision.as_varint(),
+                        b"session id collision",
+                    );
+                    return;
+                }
+                connections.insert(
+                    session,
+                    RuntimeConnection {
+                        outbound,
+                        transport,
+                    },
                 );
                 match self.connect_verified(
                     session,
@@ -4199,6 +4198,31 @@ async fn accept_connections(
     }
 }
 
+fn verify_auth_request_fresh(
+    expected_protocol: u32,
+    protocol: u32,
+    auth: AuthRequest,
+    challenge_nonce: [u8; AUTH_CHALLENGE_BYTES],
+    server_unix_ms: u64,
+) -> Result<VerifiedAuth, String> {
+    if protocol != expected_protocol {
+        return Err(format!(
+            "client protocol {protocol} does not match server protocol {expected_protocol}"
+        ));
+    }
+    let identity = auth
+        .verify_with_freshness(
+            challenge_nonce,
+            server_unix_ms,
+            AuthTimestampPolicy::default(),
+        )
+        .map_err(|error| format!("identity verification failed: {error}"))?;
+    Ok(VerifiedAuth {
+        identity,
+        invitation_code: auth.invitation_code,
+    })
+}
+
 async fn handle_connection(
     connection: quinn::Connection,
     event_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -4213,35 +4237,74 @@ async fn handle_connection(
             Tick(0),
             vec![ServerPacket::auth_challenge(challenge_nonce).into_routed()],
         ),
+        MAX_PREAUTH_FRAME_BYTES,
     )
     .await?;
-    let (session, verified) = match read_client_packet(&mut recv).await? {
-        Some(ClientPacket::Hello {
+    let (session, verified) = match read_client_packet(&mut recv, MAX_PREAUTH_FRAME_BYTES).await {
+        Ok(Some(ClientPacket::Hello {
             session,
             protocol,
             auth,
-        }) => match verify_auth_request(config.protocol, protocol, auth, challenge_nonce) {
+        })) => match verify_auth_request_fresh(
+            config.protocol,
+            protocol,
+            auth,
+            challenge_nonce,
+            current_unix_millis(),
+        ) {
             Ok(verified) => (session, verified),
             Err(message) => {
-                write_server_frame(
+                let _ = write_server_frame(
                     &mut send,
                     &ServerFrame::from_routed_packets(
                         Tick(0),
                         vec![ServerPacket::error(message).into_routed()],
                     ),
+                    MAX_PREAUTH_FRAME_BYTES,
                 )
-                .await?;
+                .await;
                 let _ = send.finish();
+                connection.close(DisconnectCode::AuthFailed.as_varint(), b"auth failed");
                 return Ok(());
             }
         },
-        Some(packet) => panic!("client must respond to auth challenge with hello, got {packet:?}"),
-        None => return Ok(()),
+        Ok(Some(packet)) => {
+            let message = format!(
+                "expected Hello after auth challenge, got {}",
+                packet.variant_name()
+            );
+            let _ = write_server_frame(
+                &mut send,
+                &ServerFrame::from_routed_packets(
+                    Tick(0),
+                    vec![ServerPacket::error(message).into_routed()],
+                ),
+                MAX_PREAUTH_FRAME_BYTES,
+            )
+            .await;
+            let _ = send.finish();
+            connection.close(
+                DisconnectCode::ProtocolViolation.as_varint(),
+                b"expected hello",
+            );
+            return Ok(());
+        }
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            let code = match &error {
+                ServerRuntimeError::Framing(FramingError::FrameTooLarge { .. }) => {
+                    DisconnectCode::FrameTooLarge
+                }
+                _ => DisconnectCode::ProtocolViolation,
+            };
+            connection.close(code.as_varint(), b"framing violation");
+            return Err(error);
+        }
     };
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
     let writer = tokio::spawn(async move {
         while let Some(frame) = outbound_rx.recv().await {
-            write_server_frame(&mut send, &frame).await?;
+            write_server_frame(&mut send, &frame, MAX_STREAM_FRAME_BYTES).await?;
         }
         let _ = send.finish();
         Ok::<(), ServerRuntimeError>(())
@@ -4255,18 +4318,31 @@ async fn handle_connection(
             transport: connection.clone(),
         })
         .map_err(|_| ServerRuntimeError::ChannelClosed)?;
-    while let Some(packet) = read_client_packet(&mut recv).await? {
-        match packet {
-            ClientPacket::Hello { session, .. } => {
-                panic!("client sent duplicate hello for {session:?}");
+    loop {
+        match read_client_packet(&mut recv, MAX_STREAM_FRAME_BYTES).await {
+            Ok(Some(ClientPacket::Hello { .. })) => {
+                connection.close(
+                    DisconnectCode::DuplicateHello.as_varint(),
+                    b"duplicate hello",
+                );
+                break;
             }
-            packet => {
-                // The hello was verified before this loop, so the session is
-                // known for every packet in it. This used to hold an `Option`
-                // filled in by a hello handled inside the loop.
+            Ok(Some(packet)) => {
                 event_tx
                     .send(ServerEvent::Packet { session, packet })
                     .map_err(|_| ServerRuntimeError::ChannelClosed)?;
+            }
+            Ok(None) => break,
+            Err(error) => {
+                let code = match &error {
+                    ServerRuntimeError::Framing(FramingError::FrameTooLarge { .. }) => {
+                        DisconnectCode::FrameTooLarge
+                    }
+                    _ => DisconnectCode::ProtocolViolation,
+                };
+                connection.close(code.as_varint(), b"protocol error");
+                warn!(?error, ?session, "closing misbehaving client connection");
+                break;
             }
         }
     }
@@ -4274,14 +4350,15 @@ async fn handle_connection(
         .send(ServerEvent::Disconnected { session })
         .map_err(|_| ServerRuntimeError::ChannelClosed)?;
     drop(outbound_tx);
-    writer.await.expect("frame writer task panicked")?;
+    let _ = writer.await;
     Ok(())
 }
 
 async fn read_client_packet(
     recv: &mut RecvStream,
+    max_bytes: usize,
 ) -> Result<Option<ClientPacket>, ServerRuntimeError> {
-    let Some(bytes) = read_message_bytes(recv).await? else {
+    let Some(bytes) = read_quic_frame(recv, max_bytes).await? else {
         return Ok(None);
     };
     Ok(Some(ClientPacket::decode(&bytes)?))
@@ -4290,31 +4367,21 @@ async fn read_client_packet(
 async fn write_server_frame(
     send: &mut SendStream,
     frame: &ServerFrame,
+    max_bytes: usize,
 ) -> Result<(), ServerRuntimeError> {
-    write_message_bytes(send, &frame.encode()).await
+    write_quic_frame(send, &frame.encode(), max_bytes).await?;
+    Ok(())
 }
 
 async fn read_message_bytes(recv: &mut RecvStream) -> Result<Option<Vec<u8>>, ServerRuntimeError> {
-    let mut header = [0_u8; 4];
-    match recv.read_exact(&mut header).await {
-        Ok(()) => {}
-        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(error) => return Err(ServerRuntimeError::ReadExact(error)),
-    }
-    let len = u32::from_le_bytes(header);
-    let len = usize::try_from(len).expect("frame length overflowed usize");
-    let mut bytes = vec![0_u8; len];
-    recv.read_exact(&mut bytes).await?;
-    Ok(Some(bytes))
+    Ok(read_quic_frame(recv, MAX_STREAM_FRAME_BYTES).await?)
 }
 
 async fn write_message_bytes(
     send: &mut SendStream,
     bytes: &[u8],
 ) -> Result<(), ServerRuntimeError> {
-    let len = u32::try_from(bytes.len()).expect("network frame exceeded u32::MAX");
-    send.write_all(&len.to_le_bytes()).await?;
-    send.write_all(bytes).await?;
+    write_quic_frame(send, bytes, MAX_STREAM_FRAME_BYTES).await?;
     Ok(())
 }
 
@@ -4438,7 +4505,8 @@ fn packet_is_broadcast(packet: &ServerPacket) -> bool {
         | ServerPacket::VoxelChange(_)
         | ServerPacket::PlayerJoined { .. }
         | ServerPacket::PlayerLeft { .. }
-        | ServerPacket::ChatBroadcast { .. } => true,
+        | ServerPacket::ChatBroadcast { .. }
+        | ServerPacket::TimeSync { .. } => true,
         ServerPacket::VoiceFrame { .. } => false,
     }
 }
@@ -4473,7 +4541,8 @@ mod tests {
 
     use super::{
         CREATURE_RESPAWN_INTERVAL_TICKS, DisconnectRequest, PacketOutcome, Server, ServerConfig,
-        ServerPlayerMode, ServerWeatherKind, read_message_bytes, write_message_bytes,
+        ServerPlayerMode, ServerWeatherKind, current_unix_millis, read_message_bytes,
+        write_message_bytes,
     };
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::direction::Direction;
@@ -4488,8 +4557,8 @@ mod tests {
     };
     use cosmos_net::{
         AUTH_CHALLENGE_BYTES, AuthRequest, ChunkDataPacket, ChunkSnapshotField, ClientEndpoint,
-        ClientPacket, PacketKind, PlayerId, PlayerPresence, ProtocolError, ScriptId, ServerFrame,
-        ServerPacket, SessionId, StreamChannel, Tick,
+        ClientPacket, PacketKind, PlayerId, PlayerPresence, PlayerPublicKey, ProtocolError,
+        ScriptId, ServerFrame, ServerPacket, SessionId, StreamChannel, Tick,
     };
     use cosmos_physics::KeplerOrbit;
     use cosmos_script::runtime::{OrbitContextSample, ThrusterSample};
@@ -4515,8 +4584,16 @@ mod tests {
             &SigningKey::from_bytes(&[seed; 32]),
             DisplayName::new(format!("player-{}", session.0)).expect("display name"),
             challenge_nonce,
-            session.0,
+            current_unix_millis(),
             invitation_code,
+        )
+    }
+
+    fn test_public_key(session: SessionId) -> PlayerPublicKey {
+        PlayerPublicKey::from_bytes(
+            test_auth(session, [0; AUTH_CHALLENGE_BYTES])
+                .identity
+                .public_key,
         )
     }
 
@@ -4679,12 +4756,8 @@ mod tests {
     fn banned_identity_is_rejected_before_join() {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
-        let banned = test_auth(SessionId(9), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed identity")
-            .code();
-        config.access.banned.insert(banned);
+        let banned = test_public_key(SessionId(9));
+        config.access.ban(banned);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
 
         let packets = server.handle_client_packet(SessionId(9), test_hello(SessionId(9)));
@@ -4701,12 +4774,8 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
         config.access.whitelist_enabled = true;
-        let allowed = test_auth(SessionId(10), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed identity")
-            .code();
-        config.access.allowed.insert(allowed);
+        let allowed = test_public_key(SessionId(10));
+        config.access.whitelist_add(allowed);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
 
         let blocked = server.handle_client_packet(SessionId(11), test_hello(SessionId(11)));
@@ -4745,17 +4814,9 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
         config.access.invite_only = true;
-        let admin_code = test_auth(SessionId(60), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
-        let invited_code = test_auth(SessionId(61), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed invited identity")
-            .code();
-        config.access.admins.insert(admin_code);
+        let admin_key = test_public_key(SessionId(60));
+        let invited_key = test_public_key(SessionId(61));
+        config.access.add_admin(admin_key);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
         let _ = server.handle_client_packet(SessionId(60), test_hello(SessionId(60)));
 
@@ -4794,11 +4855,11 @@ mod tests {
             "expected welcome packet, got {:?}",
             joined[0].packet
         );
-        assert!(server.config.access.allowed.contains(&invited_code));
+        assert!(server.config.access.is_whitelisted(invited_key));
         assert!(server.file_config.invitations.active.is_empty());
         let config_text =
             fs::read_to_string(dir.path().join("server.toml")).expect("read persisted config");
-        assert!(config_text.contains(&invited_code.to_string()));
+        assert!(config_text.contains(&invited_key.to_string()));
     }
 
     #[test]
@@ -4806,12 +4867,8 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
         config.access.invite_only = true;
-        let admin_code = test_auth(SessionId(62), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
-        config.access.admins.insert(admin_code);
+        let admin_key = test_public_key(SessionId(62));
+        config.access.add_admin(admin_key);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
         let _ = server.handle_client_packet(SessionId(62), test_hello(SessionId(62)));
         let invite = server
@@ -4858,12 +4915,8 @@ mod tests {
     fn admin_ban_command_marks_identity_and_disconnects_player() {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
-        let admin_code = test_auth(SessionId(40), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
-        config.access.admins.insert(admin_code);
+        let admin_key = test_public_key(SessionId(40));
+        config.access.add_admin(admin_key);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
         let _ = server.handle_client_packet(SessionId(40), test_hello(SessionId(40)));
         let _ = server.handle_client_packet(SessionId(41), test_hello(SessionId(41)));
@@ -4871,8 +4924,9 @@ mod tests {
         let outcome = server
             .handle_client_packet_outcome(SessionId(40), ClientPacket::chat("/ban player-41"));
 
-        let banned_code = server.player_for_session(SessionId(41)).identity_code;
-        assert!(server.config.access.banned.contains(&banned_code));
+        let banned_key =
+            PlayerPublicKey::from_bytes(server.player_for_session(SessionId(41)).public_key);
+        assert!(server.config.access.is_banned(banned_key));
         assert_eq!(
             outcome.disconnects,
             vec![DisconnectRequest {
@@ -4893,25 +4947,22 @@ mod tests {
     fn admin_unban_command_accepts_player_name() {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
-        let admin_code = test_auth(SessionId(42), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
-        config.access.admins.insert(admin_code);
+        let admin_key = test_public_key(SessionId(42));
+        config.access.add_admin(admin_key);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
         let _ = server.handle_client_packet(SessionId(42), test_hello(SessionId(42)));
         let _ = server.handle_client_packet(SessionId(43), test_hello(SessionId(43)));
 
-        let banned_code = server.player_for_session(SessionId(43)).identity_code;
+        let banned_key =
+            PlayerPublicKey::from_bytes(server.player_for_session(SessionId(43)).public_key);
         let _ = server
             .handle_client_packet_outcome(SessionId(42), ClientPacket::chat("/ban player-43"));
-        assert!(server.config.access.banned.contains(&banned_code));
+        assert!(server.config.access.is_banned(banned_key));
 
         let outcome = server
             .handle_client_packet_outcome(SessionId(42), ClientPacket::chat("/unban player-43"));
 
-        assert!(!server.config.access.banned.contains(&banned_code));
+        assert!(!server.config.access.is_banned(banned_key));
         assert!(outcome.direct.iter().any(|packet| matches!(
             &packet.packet,
             ServerPacket::ChatBroadcast { sender_name, content }
@@ -4923,12 +4974,8 @@ mod tests {
     fn admin_tp_and_give_commands_update_player_state() {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
-        let admin_code = test_auth(SessionId(42), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
-        config.access.admins.insert(admin_code);
+        let admin_key = test_public_key(SessionId(42));
+        config.access.add_admin(admin_key);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
         let _ = server.handle_client_packet(SessionId(42), test_hello(SessionId(42)));
         let _ = server.handle_client_packet(SessionId(43), test_hello(SessionId(43)));
@@ -4987,28 +5034,20 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
         config.world.backup_count = 1;
-        let admin_code = test_auth(SessionId(44), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
-        let target_code = test_auth(SessionId(45), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed target identity")
-            .code();
-        config.access.admins.insert(admin_code);
+        let admin_key = test_public_key(SessionId(44));
+        let target_key = test_public_key(SessionId(45));
+        config.access.add_admin(admin_key);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
         let _ = server.handle_client_packet(SessionId(44), test_hello(SessionId(44)));
 
         let add = server.handle_client_packet_outcome(
             SessionId(44),
-            ClientPacket::chat(format!("/whitelist add {target_code}")),
+            ClientPacket::chat(format!("/whitelist add {target_key}")),
         );
-        assert!(server.config.access.allowed.contains(&target_code));
+        assert!(server.config.access.is_whitelisted(target_key));
         let config_text =
             fs::read_to_string(dir.path().join("server.toml")).expect("read persisted config");
-        assert!(config_text.contains(&target_code.to_string()));
+        assert!(config_text.contains(&target_key.to_string()));
         assert!(matches!(
             add.direct[0].packet,
             ServerPacket::ChatBroadcast { .. }
@@ -5032,12 +5071,12 @@ mod tests {
 
         let remove = server.handle_client_packet_outcome(
             SessionId(44),
-            ClientPacket::chat(format!("/whitelist remove {target_code}")),
+            ClientPacket::chat(format!("/whitelist remove {target_key}")),
         );
-        assert!(!server.config.access.allowed.contains(&target_code));
+        assert!(!server.config.access.is_whitelisted(target_key));
         let config_text =
             fs::read_to_string(dir.path().join("server.toml")).expect("read persisted config");
-        assert!(!config_text.contains(&target_code.to_string()));
+        assert!(!config_text.contains(&target_key.to_string()));
         assert!(matches!(
             remove.direct[0].packet,
             ServerPacket::ChatBroadcast { .. }
@@ -5048,12 +5087,8 @@ mod tests {
     fn admin_gamemode_time_and_weather_commands_update_server_state() {
         let dir = tempdir().expect("tempdir");
         let mut config = ServerConfig::new(1);
-        let admin_code = test_auth(SessionId(47), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
-        config.access.admins.insert(admin_code);
+        let admin_key = test_public_key(SessionId(47));
+        config.access.add_admin(admin_key);
         let mut server = Server::with_config(dir.path().join("server.redb"), config);
         let _ = server.handle_client_packet(SessionId(47), test_hello(SessionId(47)));
         let _ = server.handle_client_packet(SessionId(48), test_hello(SessionId(48)));
@@ -5092,15 +5127,11 @@ mod tests {
     fn server_loads_access_and_world_from_server_toml() {
         let dir = tempdir().expect("tempdir");
         let storage_path = dir.path().join("server.redb");
-        let admin_code = test_auth(SessionId(46), [0; AUTH_CHALLENGE_BYTES])
-            .identity
-            .into_signed()
-            .expect("signed admin identity")
-            .code();
+        let admin_key = test_public_key(SessionId(46));
         fs::write(
             dir.path().join("server.toml"),
             format!(
-                "[server]\nmax_players = 7\ntick_rate = 40\nview_distance = 6\npvp = false\ngame_mode = \"creative\"\n\n[access]\nwhitelist_enabled = true\nadmins = [\"{admin_code}\"]\n\n[world]\nbackup_count = 2\n"
+                "[server]\nmax_players = 7\ntick_rate = 40\nview_distance = 6\npvp = false\ngame_mode = \"creative\"\n\n[access]\nwhitelist_enabled = true\nadmins = [\"{admin_key}\"]\n\n[world]\nbackup_count = 2\n"
             ),
         )
         .expect("write server config");
@@ -5117,7 +5148,7 @@ mod tests {
         );
         assert!(!server.config.pvp_enabled);
         assert!(server.config.access.whitelist_enabled);
-        assert!(server.config.access.admins.contains(&admin_code));
+        assert!(server.config.access.is_admin(admin_key));
         assert_eq!(server.config.world.backup_count, 2);
     }
 

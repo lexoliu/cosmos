@@ -2278,6 +2278,7 @@ impl InGameSession {
             ServerPacket::Welcome { .. }
             | ServerPacket::AuthChallenge { .. }
             | ServerPacket::Pong { .. }
+            | ServerPacket::TimeSync { .. }
             | ServerPacket::VoiceFrame { .. } => {}
         }
     }

@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), allow(dead_code))]
+
 use anyhow::{Context, anyhow};
 use cosmos_core::voxel::MaterialId;
 
@@ -14,7 +16,7 @@ pub struct ImportedScene {
 
 impl ImportedScene {
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             triangles: Vec::new(),
         }
@@ -30,13 +32,13 @@ impl ImportedScene {
                     .read_positions()
                     .ok_or_else(|| anyhow!("gltf primitive missing positions"))?
                     .collect::<Vec<_>>();
-                let indices = reader
-                    .read_indices()
-                    .map(|indices| indices.into_u32().collect::<Vec<_>>())
-                    .unwrap_or_else(|| {
+                let indices = reader.read_indices().map_or_else(
+                    || {
                         (0..u32::try_from(positions.len()).expect("position count overflowed u32"))
                             .collect()
-                    });
+                    },
+                    |indices| indices.into_u32().collect::<Vec<_>>(),
+                );
                 assert!(
                     indices.len().is_multiple_of(3),
                     "gltf primitive indices must be a multiple of 3"
@@ -111,7 +113,7 @@ mod tests {
 
     #[test]
     fn imported_scene_starts_empty() {
-        assert!(ImportedScene::new().triangles.is_empty());
+        assert_eq!(ImportedScene::new().triangles.len(), 0);
     }
 
     #[test]

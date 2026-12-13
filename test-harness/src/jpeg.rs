@@ -53,11 +53,17 @@ fn camera_on_surface(world: &GameWorld, column: WorldPos) -> WorldPos {
 /// baseline, so a test states only what it is varying.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameRequest {
+    /// Output width in pixels.
     pub width: u32,
+    /// Output height in pixels.
     pub height: u32,
+    /// Scene preset to render.
     pub preset: ScenePreset,
+    /// Vertical camera field of view in degrees.
     pub camera_fov_degrees: f32,
+    /// Internal render resolution scale factor.
     pub render_scale: RenderScale,
+    /// Compute renderer quality tier.
     pub quality: QualityTier,
     /// Where the sun is. Worth varying: with the sun high over a small loaded
     /// region almost nothing is in shadow, so a frame rendered that way cannot
@@ -83,7 +89,7 @@ impl FrameRequest {
     /// The sun low over the horizon, so terrain throws shadows long enough to
     /// land inside the loaded region instead of running off the edge of it.
     #[must_use]
-    pub fn with_low_sun(self) -> Self {
+    pub const fn with_low_sun(self) -> Self {
         Self {
             sun_direction: [0.82, 0.16, 0.55],
             ..self
@@ -91,6 +97,17 @@ impl FrameRequest {
     }
 }
 
+/// Renders a headless scene frame using the compute presenter.
+///
+/// # Errors
+///
+/// Returns an error if GPU initialization fails or the generated scene is empty.
+///
+/// # Panics
+///
+/// Panics if embedded `assets/*.toml` files fail to parse, no start planet
+/// spawn point is present, no ground is near spawn, or the spawn coordinate
+/// overflows `i32`.
 pub async fn render_present_shader_to_frame(
     request: FrameRequest,
 ) -> anyhow::Result<PresentedRgbFrame> {
@@ -209,6 +226,11 @@ pub async fn render_present_shader_to_frame(
     Ok(presenter.render_to_rgb(&gpu.device, &gpu.queue, preset.as_u32()))
 }
 
+/// Renders the default [`FrameRequest`] for `preset` and writes a JPEG to `out_path`.
+///
+/// # Errors
+///
+/// Returns an error if GPU rendering or JPEG encoding fails.
 pub async fn render_present_shader_to_jpeg(
     out_path: impl AsRef<Path>,
     width: u32,
@@ -226,6 +248,10 @@ pub async fn render_present_shader_to_jpeg(
 }
 
 /// Write a presented frame out as a JPEG.
+///
+/// # Errors
+///
+/// Returns an error if creating the output file or encoding the JPEG fails.
 pub fn write_rgb_jpeg(out_path: impl AsRef<Path>, frame: &PresentedRgbFrame) -> anyhow::Result<()> {
     let file = std::fs::File::create(out_path.as_ref()).context("create jpeg file")?;
     let mut encoder = image::codecs::jpeg::JpegEncoder::new(file);

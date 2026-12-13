@@ -16,11 +16,16 @@ pub struct WorldChecksum {
     pub hash: [u8; 32],
 }
 
+/// Serializable snapshot of per-voxel extended chunk channels.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ChunkExtSnapshot {
+    /// Fluid material ID per voxel.
     pub fluid_type: Box<[MaterialId; cosmos_core::coord::CHUNK_VOLUME]>,
+    /// Fluid fill level per voxel.
     pub fluid_level: Box<[u8; cosmos_core::coord::CHUNK_VOLUME]>,
+    /// Encoded fixed-point temperature per voxel.
     pub temperature: Box<[u16; cosmos_core::coord::CHUNK_VOLUME]>,
+    /// Encoded fixed-point pressure per voxel.
     pub pressure: Box<[u16; cosmos_core::coord::CHUNK_VOLUME]>,
 }
 
@@ -36,7 +41,7 @@ impl From<&ChunkExtData> for ChunkExtSnapshot {
 }
 
 impl ChunkExtSnapshot {
-    fn into_chunk_ext(self) -> Box<ChunkExtData> {
+    fn to_chunk_ext(&self) -> Box<ChunkExtData> {
         Box::new(ChunkExtData {
             fluid_type: *self.fluid_type,
             fluid_level: *self.fluid_level,
@@ -46,19 +51,26 @@ impl ChunkExtSnapshot {
     }
 }
 
+/// Serializable snapshot of a single loaded chunk.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ChunkSnapshot {
+    /// Chunk coordinate in chunk space.
     pub coord: ChunkCoord,
+    /// Primary voxel material ID array.
     pub material: Box<[MaterialId; cosmos_core::coord::CHUNK_VOLUME]>,
+    /// Optional extended fluid/temperature/pressure channels.
     pub ext: Option<Box<ChunkExtSnapshot>>,
 }
 
+/// Complete deterministic snapshot of a [`VoxelWorld`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct WorldSnapshot {
+    /// Loaded chunks sorted canonically by `(x, y, z)`.
     pub chunks: Vec<ChunkSnapshot>,
 }
 
 impl WorldSnapshot {
+    /// Captures all loaded chunks from `world` in canonical coordinate order.
     #[must_use]
     pub fn from_world(world: &VoxelWorld) -> Self {
         let mut chunks = world
@@ -77,6 +89,11 @@ impl WorldSnapshot {
         Self { chunks }
     }
 
+    /// Reconstructs a clean [`VoxelWorld`] from this snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the snapshot contains duplicate chunk coordinates.
     #[must_use]
     pub fn to_world(&self) -> VoxelWorld {
         let mut world = VoxelWorld::new();
@@ -84,7 +101,7 @@ impl WorldSnapshot {
             let replaced = world.insert_chunk(ChunkData::from_parts(
                 chunk.coord,
                 chunk.material.clone(),
-                chunk.ext.clone().map(|ext| ext.into_chunk_ext()),
+                chunk.ext.as_deref().map(ChunkExtSnapshot::to_chunk_ext),
             ));
             assert!(
                 replaced.is_none(),
@@ -98,6 +115,10 @@ impl WorldSnapshot {
 
     /// Computes a portable, endianness-independent 256-bit `blake3` digest over
     /// all chunks sorted by `ChunkCoord`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.chunks.len()` overflows `u64`.
     #[must_use]
     pub fn stable_hash(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
@@ -134,15 +155,21 @@ impl WorldSnapshot {
     }
 }
 
+/// Recorded deterministic world replay with initial state, inputs, and expected checksums.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct DeterministicReplay<I> {
+    /// Deterministic simulation seed.
     pub seed: u64,
+    /// Initial snapshot before recorded ticks execute.
     pub initial_world: WorldSnapshot,
+    /// Timestamped input events `(tick, input)`.
     pub inputs: Vec<(u64, I)>,
+    /// Expected `blake3` checksums recorded at checkpoint ticks.
     pub expected_checksums: Vec<WorldChecksum>,
 }
 
 impl<I> DeterministicReplay<I> {
+    /// Starts a new replay log from `seed` and `world`.
     #[must_use]
     pub fn new(seed: u64, world: &VoxelWorld) -> Self {
         Self {
@@ -153,10 +180,12 @@ impl<I> DeterministicReplay<I> {
         }
     }
 
+    /// Appends an input event to be replayed at `tick`.
     pub fn record_input(&mut self, tick: u64, input: I) {
         self.inputs.push((tick, input));
     }
 
+    /// Records the current `world` checksum as a checkpoint for `tick`.
     pub fn record_checkpoint(&mut self, tick: u64, world: &VoxelWorld) {
         self.expected_checksums.push(WorldChecksum {
             tick,
@@ -164,6 +193,15 @@ impl<I> DeterministicReplay<I> {
         });
     }
 
+    /// Serializes and writes the replay to `path`, creating parent directories.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if creating the directory or writing `path` fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `path` has no parent directory.
     pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()>
     where
         Self: Encode,
@@ -177,6 +215,11 @@ impl<I> DeterministicReplay<I> {
             .with_context(|| format!("write replay file {}", path.display()))
     }
 
+    /// Loads and decodes a replay previously saved with [`Self::save_to_path`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or decoding `path` fails.
     pub fn load_from_path(path: &Path) -> anyhow::Result<Self>
     where
         for<'a> Self: Decode<'a>,
@@ -186,6 +229,11 @@ impl<I> DeterministicReplay<I> {
         bitcode::decode(&bytes).with_context(|| format!("decode replay file {}", path.display()))
     }
 
+    /// Replays all recorded inputs against [`Self::initial_world`] and asserts checkpoints.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any checkpoint hash mismatches or `initial_world` contains duplicates.
     pub fn assert_replay<F>(&self, mut apply_input: F)
     where
         I: Clone,
@@ -202,8 +250,7 @@ impl<I> DeterministicReplay<I> {
                 let actual = WorldSnapshot::from_world(&world).stable_hash();
                 assert_eq!(
                     actual, expected.hash,
-                    "deterministic replay mismatch at tick {}",
-                    tick
+                    "deterministic replay mismatch at tick {tick}",
                 );
             }
         }

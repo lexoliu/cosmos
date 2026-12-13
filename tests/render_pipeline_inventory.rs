@@ -1,3 +1,5 @@
+//! Integration tests checking compute shader pass completeness and label uniqueness.
+
 use cosmos_render::{ComputeShaderKind, shader};
 
 /// Every declared pass must have real WGSL behind it.

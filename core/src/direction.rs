@@ -1,17 +1,25 @@
 use bitcode::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
+/// Six axis-aligned unit directions in voxel space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Encode, Decode)]
 pub enum Direction {
+    /// Positive X (`+X`).
     PosX,
+    /// Negative X (`-X`).
     NegX,
+    /// Positive Y (`+Y`).
     PosY,
+    /// Negative Y (`-Y`).
     NegY,
+    /// Positive Z (`+Z`).
     PosZ,
+    /// Negative Z (`-Z`).
     NegZ,
 }
 
 impl Direction {
+    /// Returns the integer unit voxel offset `(dx, dy, dz)` for this direction.
     #[must_use]
     pub const fn offset(self) -> (i32, i32, i32) {
         match self {
@@ -24,8 +32,9 @@ impl Direction {
         }
     }
 
+    /// Returns all six cardinal directions in fixed canonical order.
     #[must_use]
-    pub const fn all() -> [Direction; 6] {
+    pub const fn all() -> [Self; 6] {
         [
             Self::PosX,
             Self::NegX,

@@ -20,7 +20,7 @@ use cosmos_planet::{
 };
 
 use crate::game_mode::GameMode;
-use crate::i18n::{Language, Localizer};
+use crate::i18n::Localizer;
 use crate::identity::{
     FriendList, LocalIdentity, default_friends_path, default_identity_path, format_short_code,
     parse_short_code,
@@ -38,6 +38,7 @@ use crate::settings::{
 };
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum AppScreen {
     StartMenu(StartMenuState),
     Loading(LoadingSession),
@@ -73,21 +74,17 @@ impl RemoteLoadingState {
     }
 
     #[must_use]
-    pub fn state(&self) -> &LoadingState {
+    pub const fn state(&self) -> &LoadingState {
         &self.state
     }
 
     #[must_use]
-    pub fn launch(&self) -> &RemoteSessionLaunch {
+    pub const fn launch(&self) -> &RemoteSessionLaunch {
         &self.launch
     }
 
     pub fn set_phase(&mut self, phase: LoadingPhase) {
         self.state = LoadingState::with_total(phase, 1);
-    }
-
-    pub fn mark_complete(&mut self) {
-        self.state.set_completed_steps(1);
     }
 }
 
@@ -102,6 +99,7 @@ const LOADING_CHUNKS_PER_FRAME: usize = 32;
 
 impl LoadingSession {
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         planets: &PlanetRegistry,
         biomes: &BiomeRegistry,
@@ -163,12 +161,12 @@ impl LoadingSession {
     }
 
     #[must_use]
-    pub fn state(&self) -> &LoadingState {
+    pub const fn state(&self) -> &LoadingState {
         &self.state
     }
 
     #[must_use]
-    pub fn is_complete(&self) -> bool {
+    pub const fn is_complete(&self) -> bool {
         self.state.is_complete()
     }
 
@@ -250,7 +248,7 @@ impl CosmosApp {
             creatures,
             behaviors,
             localizer: Localizer::load(settings.language),
-            save_dir: save_dir.clone(),
+            save_dir,
             settings,
             settings_path,
             local_identity,
@@ -273,21 +271,12 @@ impl CosmosApp {
     }
 
     #[must_use]
-    pub fn spawn_point(&self) -> Option<WorldPos> {
-        match &self.screen {
-            AppScreen::InGame(session) => session.active_planet().spawn_point,
-            AppScreen::StartMenu(_)
-            | AppScreen::Loading(_)
-            | AppScreen::RemoteLoading(_)
-            | AppScreen::Settings(_)
-            | AppScreen::Exiting => None,
-        }
-    }
-
-    #[must_use]
     pub fn render_preset(&mut self) -> u32 {
         match &mut self.screen {
-            AppScreen::StartMenu(_) => 0,
+            AppScreen::StartMenu(_)
+            | AppScreen::RemoteLoading(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => 0,
             AppScreen::Loading(session) => {
                 session.advance(LOADING_CHUNKS_PER_FRAME);
                 if session.is_complete() {
@@ -319,14 +308,12 @@ impl CosmosApp {
                 }
                 0
             }
-            AppScreen::RemoteLoading(_) => 0,
             AppScreen::InGame(session) => {
                 let voxel = session
                     .world_mut()
                     .get_voxel_lazy(WorldPos { x: 0, y: 0, z: 0 });
-                if voxel.material != 0 { 1 } else { 0 }
+                u32::from(voxel.material != 0)
             }
-            AppScreen::Settings(_) | AppScreen::Exiting => 0,
         }
     }
 
@@ -355,166 +342,186 @@ impl CosmosApp {
             | AppScreen::Exiting => return,
         };
 
-        self.screen = match selected {
-            StartMenuAction::NewGame => {
-                let active_planet = self
-                    .planets
-                    .get_by_name("start")
-                    .expect("missing start planet definition")
-                    .clone();
-                let save_name = match &self.screen {
-                    AppScreen::StartMenu(menu) => save::next_default_save_name(menu.save_slots()),
-                    AppScreen::Loading(_)
-                    | AppScreen::RemoteLoading(_)
-                    | AppScreen::InGame(_)
-                    | AppScreen::Settings(_)
-                    | AppScreen::Exiting => unreachable!("new game can only start from menu"),
-                };
-                self.save_dir =
-                    save::create_save_slot(&save_name, active_planet.seed, selected_mode)
-                        .expect("create save slot");
-                AppScreen::Loading(LoadingSession::new(
-                    &self.planets,
-                    &self.biomes,
-                    &self.vegetation,
-                    &self.pois,
-                    &self.creatures,
-                    &self.behaviors,
-                    active_planet,
-                    selected_mode,
-                    self.settings.render_distance.spawn_area(),
-                    None,
-                ))
-            }
-            StartMenuAction::Continue => {
-                let selected_save_dir = match &mut self.screen {
-                    AppScreen::StartMenu(menu) if !menu.save_browser_open() => {
-                        menu.open_save_browser();
-                        return;
-                    }
-                    AppScreen::StartMenu(menu) if !menu.continue_available() => {
-                        return;
-                    }
-                    AppScreen::StartMenu(menu) => menu
-                        .selected_save()
-                        .map(|save| save.save_dir.clone())
-                        .expect("continue selected without a highlighted save"),
-                    AppScreen::Loading(_)
-                    | AppScreen::RemoteLoading(_)
-                    | AppScreen::InGame(_)
-                    | AppScreen::Settings(_)
-                    | AppScreen::Exiting => unreachable!("continue can only start from menu"),
-                };
-                self.save_dir = selected_save_dir;
-                let snapshot = save::load_singleplayer_snapshot(&self.save_dir)
-                    .expect("load singleplayer save snapshot")
-                    .expect("continue selected without save data");
-                let active_planet = self
-                    .planets
-                    .get_by_name("start")
-                    .expect("missing start planet definition")
-                    .clone();
-                AppScreen::Loading(LoadingSession::new(
-                    &self.planets,
-                    &self.biomes,
-                    &self.vegetation,
-                    &self.pois,
-                    &self.creatures,
-                    &self.behaviors,
-                    active_planet,
-                    selected_mode,
-                    self.settings.render_distance.spawn_area(),
-                    Some(snapshot),
-                ))
-            }
-            StartMenuAction::HostGame => {
-                let (display_name, port) = match &mut self.screen {
-                    AppScreen::StartMenu(menu) => {
-                        let display_name = match DisplayName::new(menu.player_name_buffer()) {
-                            Ok(display_name) => display_name,
-                            Err(error) => {
-                                menu.set_network_error(error.to_string());
-                                return;
-                            }
-                        };
-                        let port = match menu.host_port_buffer().parse::<u16>() {
-                            Ok(port) => port,
-                            Err(error) => {
-                                menu.set_network_error(error.to_string());
-                                return;
-                            }
-                        };
-                        (display_name, port)
-                    }
-                    AppScreen::Loading(_)
-                    | AppScreen::RemoteLoading(_)
-                    | AppScreen::InGame(_)
-                    | AppScreen::Settings(_)
-                    | AppScreen::Exiting => unreachable!("host can only start from menu"),
-                };
-                let active_planet = self
-                    .planets
-                    .get_by_name("start")
-                    .expect("missing start planet definition")
-                    .clone();
-                let launch = self.host_launch(
-                    display_name,
-                    port,
-                    save::world_database_path(&self.save_dir),
-                    subscribe_region_from_center(
-                        active_planet
-                            .spawn_point
-                            .expect("start planet spawn point missing")
-                            .to_chunk_and_local()
-                            .0,
-                        1,
-                    ),
-                );
-                AppScreen::RemoteLoading(RemoteLoadingState::new(launch, LoadingPhase::OpenHost))
-            }
-            StartMenuAction::JoinServer => {
-                let (display_name, server_addr, invitation_code) = match &mut self.screen {
-                    AppScreen::StartMenu(menu) => {
-                        let display_name = match DisplayName::new(menu.player_name_buffer()) {
-                            Ok(display_name) => display_name,
-                            Err(error) => {
-                                menu.set_network_error(error.to_string());
-                                return;
-                            }
-                        };
-                        let server_addr = match menu.server_addr_buffer().parse::<SocketAddr>() {
-                            Ok(server_addr) => server_addr,
-                            Err(error) => {
-                                menu.set_network_error(error.to_string());
-                                return;
-                            }
-                        };
-                        (display_name, server_addr, menu.normalized_invitation_code())
-                    }
-                    AppScreen::Loading(_)
-                    | AppScreen::RemoteLoading(_)
-                    | AppScreen::InGame(_)
-                    | AppScreen::Settings(_)
-                    | AppScreen::Exiting => unreachable!("join can only start from menu"),
-                };
-                AppScreen::RemoteLoading(RemoteLoadingState::new(
-                    RemoteSessionLaunch::Join(JoinSessionLaunch {
-                        server_addr,
-                        player_name: display_name,
-                        invitation_code,
-                        session: next_session_id(),
-                        protocol: cosmos_server::ServerConfig::CURRENT_PROTOCOL,
-                        region: subscribe_region_from_center(
-                            cosmos_core::coord::ChunkCoord { x: 0, y: 0, z: 0 },
-                            1,
-                        ),
-                    }),
-                    LoadingPhase::ConnectServer,
-                ))
-            }
+        let next_screen = match selected {
+            StartMenuAction::NewGame => self.activate_new_game(selected_mode),
+            StartMenuAction::Continue => match self.activate_continue(selected_mode) {
+                Some(screen) => screen,
+                None => return,
+            },
+            StartMenuAction::HostGame => match self.activate_host_game() {
+                Some(screen) => screen,
+                None => return,
+            },
+            StartMenuAction::JoinServer => match self.activate_join_server() {
+                Some(screen) => screen,
+                None => return,
+            },
             StartMenuAction::Settings => AppScreen::Settings(SettingsScreenState::default()),
             StartMenuAction::Exit => AppScreen::Exiting,
         };
+        self.screen = next_screen;
+    }
+
+    fn activate_new_game(&mut self, selected_mode: GameMode) -> AppScreen {
+        let active_planet = self
+            .planets
+            .get_by_name("start")
+            .expect("missing start planet definition")
+            .clone();
+        let save_name = match &self.screen {
+            AppScreen::StartMenu(menu) => save::next_default_save_name(menu.save_slots()),
+            AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => unreachable!("new game can only start from menu"),
+        };
+        self.save_dir = save::create_save_slot(&save_name, active_planet.seed, selected_mode)
+            .expect("create save slot");
+        AppScreen::Loading(LoadingSession::new(
+            &self.planets,
+            &self.biomes,
+            &self.vegetation,
+            &self.pois,
+            &self.creatures,
+            &self.behaviors,
+            active_planet,
+            selected_mode,
+            self.settings.render_distance.spawn_area(),
+            None,
+        ))
+    }
+
+    fn activate_continue(&mut self, selected_mode: GameMode) -> Option<AppScreen> {
+        let selected_save_dir = match &mut self.screen {
+            AppScreen::StartMenu(menu) if !menu.save_browser_open() => {
+                menu.open_save_browser();
+                return None;
+            }
+            AppScreen::StartMenu(menu) if !menu.continue_available() => {
+                return None;
+            }
+            AppScreen::StartMenu(menu) => menu
+                .selected_save()
+                .map(|save| save.save_dir.clone())
+                .expect("continue selected without a highlighted save"),
+            AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => unreachable!("continue can only start from menu"),
+        };
+        self.save_dir = selected_save_dir;
+        let snapshot = save::load_singleplayer_snapshot(&self.save_dir)
+            .expect("load singleplayer save snapshot")
+            .expect("continue selected without save data");
+        let active_planet = self
+            .planets
+            .get_by_name("start")
+            .expect("missing start planet definition")
+            .clone();
+        Some(AppScreen::Loading(LoadingSession::new(
+            &self.planets,
+            &self.biomes,
+            &self.vegetation,
+            &self.pois,
+            &self.creatures,
+            &self.behaviors,
+            active_planet,
+            selected_mode,
+            self.settings.render_distance.spawn_area(),
+            Some(snapshot),
+        )))
+    }
+
+    fn activate_host_game(&mut self) -> Option<AppScreen> {
+        let (display_name, port) = match &mut self.screen {
+            AppScreen::StartMenu(menu) => {
+                let display_name = match DisplayName::new(menu.player_name_buffer()) {
+                    Ok(display_name) => display_name,
+                    Err(error) => {
+                        menu.set_network_error(error.to_string());
+                        return None;
+                    }
+                };
+                let port = match menu.host_port_buffer().parse::<u16>() {
+                    Ok(port) => port,
+                    Err(error) => {
+                        menu.set_network_error(error.to_string());
+                        return None;
+                    }
+                };
+                (display_name, port)
+            }
+            AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => unreachable!("host can only start from menu"),
+        };
+        let active_planet = self
+            .planets
+            .get_by_name("start")
+            .expect("missing start planet definition")
+            .clone();
+        let launch = Self::host_launch(
+            display_name,
+            port,
+            save::world_database_path(&self.save_dir),
+            subscribe_region_from_center(
+                active_planet
+                    .spawn_point
+                    .expect("start planet spawn point missing")
+                    .to_chunk_and_local()
+                    .0,
+                1,
+            ),
+        );
+        Some(AppScreen::RemoteLoading(RemoteLoadingState::new(
+            launch,
+            LoadingPhase::OpenHost,
+        )))
+    }
+
+    fn activate_join_server(&mut self) -> Option<AppScreen> {
+        let (display_name, server_addr, invitation_code) = match &mut self.screen {
+            AppScreen::StartMenu(menu) => {
+                let display_name = match DisplayName::new(menu.player_name_buffer()) {
+                    Ok(display_name) => display_name,
+                    Err(error) => {
+                        menu.set_network_error(error.to_string());
+                        return None;
+                    }
+                };
+                let server_addr = match menu.server_addr_buffer().parse::<SocketAddr>() {
+                    Ok(server_addr) => server_addr,
+                    Err(error) => {
+                        menu.set_network_error(error.to_string());
+                        return None;
+                    }
+                };
+                (display_name, server_addr, menu.normalized_invitation_code())
+            }
+            AppScreen::Loading(_)
+            | AppScreen::RemoteLoading(_)
+            | AppScreen::InGame(_)
+            | AppScreen::Settings(_)
+            | AppScreen::Exiting => unreachable!("join can only start from menu"),
+        };
+        Some(AppScreen::RemoteLoading(RemoteLoadingState::new(
+            RemoteSessionLaunch::Join(JoinSessionLaunch {
+                server_addr,
+                player_name: display_name,
+                invitation_code,
+                session: next_session_id(),
+                protocol: cosmos_server::ServerConfig::CURRENT_PROTOCOL,
+                region: subscribe_region_from_center(
+                    cosmos_core::coord::ChunkCoord { x: 0, y: 0, z: 0 },
+                    1,
+                ),
+            }),
+            LoadingPhase::ConnectServer,
+        )))
     }
 
     pub fn return_to_start_menu(&mut self) {
@@ -551,10 +558,6 @@ impl CosmosApp {
         self.in_game_remote_loading_phase = None;
     }
 
-    pub fn prepare_exit(&mut self) {
-        self.prepare_exit_with_thumbnail(None);
-    }
-
     pub fn prepare_exit_with_thumbnail(&mut self, thumbnail_jpeg: Option<&[u8]>) {
         let elapsed = self.elapsed_session_time();
         if let AppScreen::InGame(session) = &self.screen {
@@ -573,17 +576,6 @@ impl CosmosApp {
         self.pending_remote_launch = None;
         self.pending_host_bind = None;
         self.in_game_remote_loading_phase = None;
-    }
-
-    pub fn set_language(&mut self, language: Language) {
-        self.settings.language = language;
-        self.localizer = Localizer::load(language);
-        self.persist_settings();
-    }
-
-    pub fn cycle_language(&mut self) {
-        let next = self.localizer.language().next();
-        self.set_language(next);
     }
 
     pub fn apply_settings(&mut self, settings: AppSettings) {
@@ -619,7 +611,7 @@ impl CosmosApp {
         }
     }
 
-    pub fn request_reference_screenshot(&mut self) {
+    pub const fn request_reference_screenshot(&mut self) {
         self.reference_screenshot_requested = true;
     }
 
@@ -760,7 +752,7 @@ impl CosmosApp {
         self.refresh_start_menu_saves();
     }
 
-    pub fn export_selected_save(&mut self) {
+    pub fn export_selected_save(&self) {
         let (save_dir, default_name) = match &self.screen {
             AppScreen::StartMenu(menu) => {
                 let save = menu
@@ -826,11 +818,9 @@ impl CosmosApp {
             AppScreen::InGame(_) if self.pending_remote_launch.is_some() => {
                 self.in_game_remote_loading_phase = Some(phase);
             }
-            AppScreen::InGame(_) => {
-                panic!("remote loading phase can only update during remote loading")
-            }
             AppScreen::RemoteLoading(state) => state.set_phase(phase),
-            AppScreen::StartMenu(_)
+            AppScreen::InGame(_)
+            | AppScreen::StartMenu(_)
             | AppScreen::Loading(_)
             | AppScreen::Settings(_)
             | AppScreen::Exiting => {
@@ -894,6 +884,7 @@ impl CosmosApp {
         self.pending_host_bind = Some(SocketAddr::from(([0, 0, 0, 0], DEFAULT_HOST_PORT)));
     }
 
+    #[cfg(test)]
     #[must_use]
     pub const fn pending_host_bind(&self) -> Option<SocketAddr> {
         self.pending_host_bind
@@ -909,12 +900,12 @@ impl CosmosApp {
     }
 
     #[must_use]
-    pub fn in_game_remote_loading_phase(&self) -> Option<LoadingPhase> {
+    pub const fn in_game_remote_loading_phase(&self) -> Option<LoadingPhase> {
         self.in_game_remote_loading_phase
     }
 
     #[must_use]
-    pub fn remote_session_active(&self) -> bool {
+    pub const fn remote_session_active(&self) -> bool {
         self.remote_session_active
     }
 
@@ -926,7 +917,6 @@ impl CosmosApp {
     }
 
     fn host_launch(
-        &self,
         player_name: DisplayName,
         port: u16,
         storage_path: PathBuf,
@@ -967,7 +957,7 @@ mod tests {
     use cosmos_compiled_assets as compiled_assets;
     use cosmos_planet::{GameWorld, SpawnArea};
 
-    fn test_app(save_dir: std::path::PathBuf) -> CosmosApp {
+    fn test_app(save_dir: &std::path::Path) -> CosmosApp {
         let planets = compiled_assets::planets();
         let biomes = compiled_assets::biomes();
         let vegetation = compiled_assets::vegetation();
@@ -997,7 +987,7 @@ mod tests {
             creatures,
             behaviors,
             localizer: Localizer::load(Language::English),
-            save_dir: save_dir.clone(),
+            save_dir: save_dir.to_path_buf(),
             settings,
             settings_path: std::path::PathBuf::from("settings.toml"),
             local_identity,
@@ -1045,7 +1035,7 @@ mod tests {
     fn host_current_session_upgrades_in_place_without_disk_reload_or_loopback() {
         let tempdir = TempDir::new().expect("create tempdir");
         let save_dir = tempdir.path().join("slot");
-        let mut app = test_app(save_dir.clone());
+        let mut app = test_app(&save_dir);
         let mut session = test_session(&app);
         session.set_world_tick(420);
         let expected_pos = session.player_position();
@@ -1083,7 +1073,7 @@ mod tests {
     fn menu_host_game_uses_current_save_database() {
         let tempdir = TempDir::new().expect("create tempdir");
         let save_dir = tempdir.path().join("slot");
-        let mut app = test_app(save_dir.clone());
+        let mut app = test_app(&save_dir);
         let AppScreen::StartMenu(menu) = &mut app.screen else {
             panic!("test app must start on start menu");
         };
@@ -1109,7 +1099,7 @@ mod tests {
     fn join_server_forwards_invitation_code_and_pause_settings_preserves_session() {
         let tempdir = TempDir::new().expect("create tempdir");
         let save_dir = tempdir.path().join("slot");
-        let mut app = test_app(save_dir);
+        let mut app = test_app(&save_dir);
         if let AppScreen::StartMenu(menu) = &mut app.screen {
             menu.select(StartMenuAction::JoinServer);
             menu.player_name_buffer_mut().push_str("guest");

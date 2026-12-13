@@ -10,6 +10,7 @@ use egui::{Color32, CornerRadius, FontId, Margin, Shadow, Stroke, Vec2, style::S
 /// and why its panels washed out whatever they sat over. Doing the multiply
 /// here lets the palette below say what it means.
 pub const fn translucent(red: u8, green: u8, blue: u8, alpha: u8) -> Color32 {
+    #[allow(clippy::cast_possible_truncation)]
     Color32::from_rgba_premultiplied(
         ((red as u16 * alpha as u16) / 255) as u8,
         ((green as u16 * alpha as u16) / 255) as u8,
@@ -155,9 +156,9 @@ pub fn game_panel_frame() -> egui::Frame {
     }
 }
 
-/// Full-screen backdrop frame used by menu / loading / settings CentralPanels
+/// Full-screen backdrop frame used by menu / loading / settings `CentralPanel`s
 /// so text stays readable over whatever the compute presenter paints behind.
-pub fn menu_backdrop_frame() -> egui::Frame {
+pub const fn menu_backdrop_frame() -> egui::Frame {
     egui::Frame {
         fill: translucent(6, 9, 14, 210),
         stroke: Stroke::NONE,
@@ -174,6 +175,7 @@ pub const fn accent_color() -> Color32 {
 }
 
 #[must_use]
+#[allow(dead_code)]
 pub const fn weak_text_color() -> Color32 {
     COLOR_TEXT_WEAK
 }

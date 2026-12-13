@@ -11,11 +11,21 @@ use cosmos_voxel::VoxelWorld;
 
 use crate::{GameWorld, PlanetDef};
 
+/// Minimum interior air voxel count required to recognize an enclosed shelter.
 pub const MIN_SHELTER_VOLUME: usize = 27;
+/// Default flood-fill search radius in metres for shelter enclosure checks.
 pub const DEFAULT_SHELTER_RADIUS: i64 = 4;
+/// Default stack count granted for starter terrain materials.
 pub const DEFAULT_STARTER_STACK: u16 = 16;
+/// Starter stack count granted for wood to build an initial shelter.
 pub const SHELTER_STARTER_STACK: u16 = 64;
 
+/// Return whether `seed` lies inside an enclosed air cavity of at least
+/// `min_volume` voxels bounded within `max_radius` metres along every axis.
+///
+/// # Panics
+///
+/// Panics if `max_radius <= 0` or `min_volume == 0`.
 #[must_use]
 pub fn is_enclosed_air_volume(
     world: &VoxelWorld,
@@ -23,12 +33,8 @@ pub fn is_enclosed_air_volume(
     min_volume: usize,
     max_radius: i64,
 ) -> bool {
-    if max_radius <= 0 {
-        panic!("max_radius must be positive");
-    }
-    if min_volume == 0 {
-        panic!("min_volume must be positive");
-    }
+    assert!(max_radius > 0, "max_radius must be positive");
+    assert!(min_volume > 0, "min_volume must be positive");
     if world.get_voxel(seed).material != 0 {
         return false;
     }
@@ -61,6 +67,8 @@ pub fn is_enclosed_air_volume(
     visited.len() >= min_volume
 }
 
+/// Return whether placing a solid voxel at `placed_pos` encloses an adjacent
+/// shelter cavity satisfying `min_volume` and `max_radius`.
 #[must_use]
 pub fn placement_creates_shelter(
     world: &VoxelWorld,
@@ -80,11 +88,19 @@ pub fn placement_creates_shelter(
     })
 }
 
+/// Return the default starter quickbar slot index mapping (`0..HOTBAR_SIZE`).
 #[must_use]
 pub fn starter_quickbar() -> [usize; HOTBAR_SIZE] {
     std::array::from_fn(|index| index)
 }
 
+/// Build the starter player inventory populated with materials from `active_planet`
+/// and baseline survival/processor tools.
+///
+/// # Panics
+///
+/// Panics if a required starter item is missing from `items` or if the starter
+/// inventory overflows.
 #[must_use]
 pub fn starter_inventory(
     items: &ItemRegistry,
@@ -142,6 +158,11 @@ pub fn starter_inventory(
     inventory
 }
 
+/// Insert `stack` into `inventory`, panicking if the inventory overflows.
+///
+/// # Panics
+///
+/// Panics if `inventory` cannot absorb the entire `stack`.
 pub fn insert_stack(inventory: &mut Inventory, items: &ItemRegistry, stack: ItemStack) {
     let leftover = inventory.insert_stack(items, stack);
     assert!(
@@ -150,6 +171,8 @@ pub fn insert_stack(inventory: &mut Inventory, items: &ItemRegistry, stack: Item
     );
 }
 
+/// Extract up to `count` units of `material` from `inventory`, returning the
+/// extracted count.
 pub fn extract_stack(
     inventory: &mut Inventory,
     items: &ItemRegistry,
@@ -159,6 +182,7 @@ pub fn extract_stack(
     inventory.extract_material(items, material, count)
 }
 
+/// Map harvesting `material` to its progression event identifier, if any.
 #[must_use]
 pub fn gather_event_for_material(
     materials: &MaterialRegistry,
@@ -171,6 +195,8 @@ pub fn gather_event_for_material(
     }
 }
 
+/// Remove the solid voxel at `pos` via lazy generation and return its previous
+/// material ID, or `None` if the voxel is already empty.
 pub fn remove_voxel_for_player(world: &mut GameWorld, pos: WorldPos) -> Option<MaterialId> {
     let voxel = world.get_voxel_lazy(pos);
     if voxel.material == 0 {
@@ -180,6 +206,8 @@ pub fn remove_voxel_for_player(world: &mut GameWorld, pos: WorldPos) -> Option<M
     Some(voxel.material)
 }
 
+/// Place a voxel of `material` at `pos` inheriting local ambient temperature
+/// and pressure, returning `true` if placement encloses a shelter.
 pub fn place_voxel_for_player(
     world: &mut GameWorld,
     materials: &MaterialRegistry,

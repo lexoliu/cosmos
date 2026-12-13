@@ -6,25 +6,41 @@ use crate::diff::{ImageDiffStats, compare_jpeg_paths};
 use crate::jpeg::render_present_shader_to_jpeg;
 use crate::preset::ScenePreset;
 
+/// Specification for a golden-image snapshot test case.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SnapshotTest {
+    /// Identifier of the snapshot test case.
     pub name: &'static str,
+    /// Output render width in pixels.
     pub width: u32,
+    /// Output render height in pixels.
     pub height: u32,
+    /// Scene preset to render.
     pub preset: ScenePreset,
+    /// Maximum allowed mean absolute channel difference.
     pub tolerance: f32,
 }
 
+/// Outcome of comparing a rendered snapshot against a golden JPEG.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SnapshotVerdict {
+    /// Rendered output matched within [`SnapshotTest::tolerance`].
     Match,
+    /// Rendered output differed beyond [`SnapshotTest::tolerance`].
     Mismatch {
+        /// Measured image diff statistics.
         stats: ImageDiffStats,
+        /// Path where the rendered mismatched JPEG was saved.
         diff_image_path: PathBuf,
     },
 }
 
 impl SnapshotTest {
+    /// Renders the preset scene and compares it against `golden_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if rendering, JPEG decoding, or file copying fails.
     pub async fn run_against_golden(
         &self,
         golden_path: impl AsRef<Path>,

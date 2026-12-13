@@ -30,9 +30,10 @@ fn bench_chunk_ops(c: &mut Criterion) {
                 for index in 0..CHUNK_VOLUME {
                     let material = u16::try_from((index % 7) + 1)
                         .expect("benchmark material id overflowed u16");
+                    let offset = f32::from(u8::try_from(index % 9).expect("offset fits u8"));
                     let _ = chunk.set(
                         LocalPos::from_index(index),
-                        Voxel::solid(material).with_temperature_kelvin(293.0 + (index % 9) as f32),
+                        Voxel::solid(material).with_temperature_kelvin(293.0 + offset),
                     );
                 }
                 black_box(chunk);

@@ -103,6 +103,10 @@ impl Default for GameplaySettings {
 
 impl GameplaySettings {
     /// Asserts that gameplay settings stay within valid bounds.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `camera_fov_degrees` is outside `MIN_CAMERA_FOV_DEGREES..=MAX_CAMERA_FOV_DEGREES`.
     pub fn validate(self) {
         assert!(
             (MIN_CAMERA_FOV_DEGREES..=MAX_CAMERA_FOV_DEGREES).contains(&self.camera_fov_degrees),
@@ -153,6 +157,10 @@ impl Default for LookSettings {
 
 impl LookSettings {
     /// Asserts that look settings stay within valid bounds.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `mouse_sensitivity` is outside `0.1..=4.0`.
     pub fn validate(self) {
         assert!(
             (0.1..=4.0).contains(&self.mouse_sensitivity),
@@ -226,6 +234,10 @@ impl Default for AccessibilitySettings {
 
 impl AccessibilitySettings {
     /// Asserts that accessibility parameters are within supported ranges.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ui_scale` is outside `0.75..=1.75` or `subtitle_size` is outside `0.75..=2.0`.
     pub fn validate(self) {
         assert!(
             (0.75..=1.75).contains(&self.ui_scale),
@@ -248,6 +260,10 @@ pub struct CharacterBinding {
 
 impl CharacterBinding {
     /// Creates a normalized lowercase ASCII alphanumeric key binding.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key` is not an ASCII alphanumeric character.
     #[must_use]
     pub fn new(key: char) -> Self {
         assert!(
@@ -927,7 +943,11 @@ impl GamepadBindings {
     }
 
     /// Rebinds `action` to `binding`.
-    pub fn set_binding(&mut self, action: GamepadBindingAction, binding: GamepadButtonBinding) {
+    pub const fn set_binding(
+        &mut self,
+        action: GamepadBindingAction,
+        binding: GamepadButtonBinding,
+    ) {
         match action {
             GamepadBindingAction::Jump => self.jump = binding,
             GamepadBindingAction::Crouch => self.crouch = binding,
@@ -956,40 +976,40 @@ pub enum PendingBinding {
     Gamepad(GamepadBindingAction),
 }
 
-fn default_jump() -> InputBinding {
+const fn default_jump() -> InputBinding {
     InputBinding::named(NamedBindingKey::Space)
 }
-fn default_crouch() -> InputBinding {
+const fn default_crouch() -> InputBinding {
     InputBinding::named(NamedBindingKey::Control)
 }
-fn default_sprint() -> InputBinding {
+const fn default_sprint() -> InputBinding {
     InputBinding::named(NamedBindingKey::Shift)
 }
-fn default_build_tools() -> InputBinding {
+const fn default_build_tools() -> InputBinding {
     InputBinding::named(NamedBindingKey::F2)
 }
 fn default_inventory() -> InputBinding {
     InputBinding::character('e')
 }
-fn default_debug_overlay() -> InputBinding {
+const fn default_debug_overlay() -> InputBinding {
     InputBinding::named(NamedBindingKey::F3)
 }
-fn default_minimal_hud() -> InputBinding {
+const fn default_minimal_hud() -> InputBinding {
     InputBinding::named(NamedBindingKey::F1)
 }
-fn default_achievements() -> InputBinding {
+const fn default_achievements() -> InputBinding {
     InputBinding::named(NamedBindingKey::F4)
 }
-fn default_players() -> InputBinding {
+const fn default_players() -> InputBinding {
     InputBinding::named(NamedBindingKey::F5)
 }
-fn default_primary_action() -> InputBinding {
+const fn default_primary_action() -> InputBinding {
     InputBinding::mouse(MouseButtonBinding::Left)
 }
-fn default_secondary_action() -> InputBinding {
+const fn default_secondary_action() -> InputBinding {
     InputBinding::mouse(MouseButtonBinding::Right)
 }
-fn default_pause_menu() -> InputBinding {
+const fn default_pause_menu() -> InputBinding {
     InputBinding::named(NamedBindingKey::Escape)
 }
 
@@ -1237,6 +1257,10 @@ impl Default for AppSettings {
 
 impl AppSettings {
     /// Loads `settings.toml` from `path`, normalizing legacy fields or returning defaults.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading, parsing, or re-saving the settings file fails.
     pub fn load_or_default(path: &Path) -> anyhow::Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
@@ -1256,6 +1280,14 @@ impl AppSettings {
     }
 
     /// Validates and persists settings to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if creating parent directories, serializing, or writing `path` fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any setting is out of range or `path` has no parent directory.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         self.validate();
         let Some(parent) = path.parent() else {
@@ -1269,6 +1301,10 @@ impl AppSettings {
     }
 
     /// Asserts that all persisted settings remain within valid bounds.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `fps_cap` or any nested settings group is outside supported bounds.
     pub fn validate(&self) {
         if let Some(fps_cap) = self.fps_cap {
             assert!(
@@ -1305,7 +1341,7 @@ pub enum SettingsCategory {
     Language,
     /// Identity short code, BIP-39 mnemonic, keyfile backup, and friend list.
     Identity,
-    /// Graphics quality, render scale, HDR, VSync, and reference screenshot.
+    /// Graphics quality, render scale, HDR, `VSync`, and reference screenshot.
     Graphics,
     /// Audio bus sliders.
     Audio,
@@ -1350,6 +1386,10 @@ pub struct SettingsScreenState {
 }
 
 /// Returns the default path for `settings.toml`.
+///
+/// # Panics
+///
+/// Panics if the platform configuration directory is unavailable.
 #[must_use]
 pub fn default_settings_path() -> PathBuf {
     dirs::config_dir()

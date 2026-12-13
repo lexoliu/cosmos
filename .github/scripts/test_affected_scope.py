@@ -172,8 +172,20 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertFalse(plan["run_test_crates"])
         self.assertFalse(plan["run_test_client"])
         self.assertEqual(
-            plan["clippy_cmds"][0][:8],
-            ["cargo", "clippy", "-p", "cosmos", "--bench", "ray_march", "--bench", "script_runtime"],
+            plan["clippy_cmds"][0],
+            [
+                "cargo",
+                "clippy",
+                "-p",
+                "cosmos",
+                "--bench",
+                "ray_march",
+                "--bench",
+                "script_runtime",
+                "--",
+                "-D",
+                "warnings",
+            ],
         )
 
     def test_shader_asset_edit_propagates_only_through_render_dependents(self) -> None:
@@ -292,6 +304,9 @@ class AffectedScopeTests(unittest.TestCase):
             self.assertEqual(plan["client_shard_count"], 4)
             self.assertEqual(plan["client_shards"], [1, 2, 3, 4])
             self._assert_no_cosmos_lib_leak(plan)
+            for cmd in plan["clippy_cmds"]:
+                self.assertEqual(cmd[-3:], ["--", "-D", "warnings"])
+                self.assertNotIn("-A", cmd)
             self.assertEqual(plan["client_nextest_cmds"], [expected_root_cmd])
             self.assertNotIn(
                 ["cargo", "nextest", "run", "--workspace", "--no-tests", "warn"],

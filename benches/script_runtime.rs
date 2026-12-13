@@ -1,3 +1,5 @@
+//! Criterion benchmarks for Python and Wasm processor script execution.
+
 use cosmos::game_mode::GameMode;
 use cosmos::ingame::{InGameSession, InteractionProbeResult, InteractionTarget};
 use cosmos_compiled_assets as compiled_assets;
@@ -65,10 +67,8 @@ fn open_processor_editor(session: &mut InGameSession) {
 fn running_python_session() -> InGameSession {
     let mut session = benchmark_session();
     open_processor_editor(&mut session);
-    session
-        .script_editor_mut()
-        .expect("processor editor")
-        .editor_buffer = PYTHON_BENCH_SCRIPT.to_owned();
+    let editor = session.script_editor_mut().expect("processor editor");
+    PYTHON_BENCH_SCRIPT.clone_into(&mut editor.editor_buffer);
     assert!(session.save_script_editor(), "save python script");
     assert!(session.start_script_editor(), "start python script");
     let _ = session.drain_packets();
@@ -79,10 +79,8 @@ fn running_wasm_session() -> InGameSession {
     let mut session = benchmark_session();
     open_processor_editor(&mut session);
     session.set_script_editor_language(ScriptLanguage::Wasm);
-    session
-        .script_editor_mut()
-        .expect("processor editor")
-        .editor_buffer = WASM_BENCH_SCRIPT.to_owned();
+    let editor = session.script_editor_mut().expect("processor editor");
+    WASM_BENCH_SCRIPT.clone_into(&mut editor.editor_buffer);
     assert!(session.save_script_editor(), "save wasm script");
     assert!(session.start_script_editor(), "start wasm script");
     let _ = session.drain_packets();

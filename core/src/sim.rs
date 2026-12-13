@@ -69,6 +69,10 @@ pub fn chunk_rng(world_seed: u64, coord: ChunkCoord, tick: u64, salt: SimSalt) -
 
 /// Draws a deterministic uniform `f32` in `[0.0, 1.0)` from `rng`.
 #[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "24-bit values fit exactly in IEEE 754 f32 significand"
+)]
 pub fn next_unit_f32(rng: &mut Pcg64) -> f32 {
     const SCALE: f32 = 1.0 / ((1u32 << 24) as f32);
     (rng.next_u32() >> 8) as f32 * SCALE

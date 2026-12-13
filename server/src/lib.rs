@@ -1,5 +1,6 @@
 //! Headless Cosmos server.
 
+/// Authoritative multiplayer server implementation and runtime.
 pub mod server;
 
 pub use server::{

@@ -50,6 +50,6 @@ pub fn draw_hud_chip(ui: &mut egui::Ui, text: &str, emphasis: bool) {
     });
 }
 
-pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
+pub const fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     translucent(color.r(), color.g(), color.b(), alpha)
 }

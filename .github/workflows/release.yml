@@ -9,8 +9,38 @@ permissions:
   pull-requests: write
 
 jobs:
+  publishable:
+    name: Check publishable crates
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      any: ${{ steps.scan.outputs.any }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - id: scan
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+          root = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          dirs = ["."] + list(root.get("workspace", {}).get("members", []))
+          publishable = []
+          for d in dirs:
+              manifest = tomllib.loads((pathlib.Path(d) / "Cargo.toml").read_text(encoding="utf-8"))
+              pkg = manifest.get("package", {})
+              pub = pkg.get("publish", True)
+              if pub is not False and pub != []:
+                  publishable.append(pkg.get("name", d))
+          print("Publishable crates:", publishable or "none")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"any={'true' if publishable else 'false'}\n")
+          PY
+
   release-plz:
     name: Release
+    needs: publishable
+    if: needs.publishable.outputs.any == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

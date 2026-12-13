@@ -1,3 +1,5 @@
+//! Integration tests for application settings persistence and bindings.
+
 use std::fs;
 
 use cosmos::i18n::Language;

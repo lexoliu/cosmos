@@ -31,15 +31,15 @@ pub fn draw_compass_strip(ctx: &egui::Context, hud: &SurvivalHudViewModel, max_w
                         ui.separator();
                         let color = marker_color(marker.kind);
                         let badge = marker_glyph(marker.kind);
-                        let text = match marker.bearing_degrees {
-                            Some(bearing) => {
+                        let text = marker.bearing_degrees.map_or_else(
+                            || format!("{badge} {} {}m", marker.label, marker.distance_voxels),
+                            |bearing| {
                                 format!(
                                     "{badge} {} {}m ({bearing}°)",
                                     marker.label, marker.distance_voxels
                                 )
-                            }
-                            None => format!("{badge} {} {}m", marker.label, marker.distance_voxels),
-                        };
+                            },
+                        );
                         ui.small(RichText::new(text).color(color));
                     }
                 });

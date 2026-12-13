@@ -65,7 +65,7 @@ pub struct CjkFontFallback {
 impl CjkFontFallback {
     /// Returns `true` when no CJK fallback font faces were discovered.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.proportional.is_empty() && self.monospace.is_empty()
     }
 }

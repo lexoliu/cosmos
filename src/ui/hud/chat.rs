@@ -7,12 +7,12 @@ use crate::ui::fade::{chat_message_alpha, visible_chat_history_start};
 use crate::ui::frames::{chrome_panel_frame, compact_panel_frame, with_alpha};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ChatUiAction {
+pub enum ChatUiAction {
     Whisper(String),
     ToggleMute(String),
 }
 
-pub fn chat_color(kind: &ChatMessageKind) -> Color32 {
+pub const fn chat_color(kind: &ChatMessageKind) -> Color32 {
     match kind {
         ChatMessageKind::Player => Color32::WHITE,
         ChatMessageKind::Whisper { .. } => Color32::from_rgb(180, 140, 255),
@@ -24,6 +24,7 @@ pub fn chat_color(kind: &ChatMessageKind) -> Color32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_player_chat_action_label(
     ui: &mut egui::Ui,
     label: &str,
@@ -99,14 +100,16 @@ pub fn draw_chat_history_entries(
     chat_action
 }
 
-pub(crate) struct ChatAreaParams<'a> {
+#[allow(clippy::struct_field_names)]
+pub struct ChatAreaParams<'a> {
     pub chat_message_ages: &'a [Duration],
     pub chat_left_offset: f32,
     pub chat_panel_width: f32,
     pub chat_history_height: f32,
 }
 
-pub(crate) fn draw_chat_area(
+#[allow(clippy::needless_pass_by_value)]
+pub fn draw_chat_area(
     ctx: &egui::Context,
     session: &mut crate::ingame::InGameSession,
     hud: &SurvivalHudViewModel,

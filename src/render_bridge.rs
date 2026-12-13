@@ -191,16 +191,7 @@ impl RenderBridge {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> ArenaFlushStats {
-        if !self.presenter_synced {
-            presenter.scene_arena_mut().clear();
-            for (&coord, s64) in &self.resident {
-                presenter
-                    .upsert_chunk_s64(coord, s64)
-                    .expect("presenter scene arena exceeded GPU voxel budget");
-            }
-            self.pending_gpu_ops.clear();
-            self.presenter_synced = true;
-        } else {
+        if self.presenter_synced {
             for (coord, op) in self.pending_gpu_ops.drain() {
                 match op {
                     PendingGpuOp::Upsert => {
@@ -215,6 +206,15 @@ impl RenderBridge {
                     }
                 }
             }
+        } else {
+            presenter.scene_arena_mut().clear();
+            for (&coord, s64) in &self.resident {
+                presenter
+                    .upsert_chunk_s64(coord, s64)
+                    .expect("presenter scene arena exceeded GPU voxel budget");
+            }
+            self.pending_gpu_ops.clear();
+            self.presenter_synced = true;
         }
         presenter.flush_scene_arena(device, queue)
     }
@@ -257,6 +257,7 @@ impl RenderBridge {
     }
 
     #[must_use]
+    #[allow(clippy::unused_self)]
     pub fn decode_probe(&self, probe: InteractionProbe) -> InteractionProbeResult {
         if probe.has_hit == 0 {
             return InteractionProbeResult { hit: None };

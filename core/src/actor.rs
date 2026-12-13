@@ -5,55 +5,83 @@ use crate::coord::WorldPos;
 use crate::direction::Direction;
 use crate::voxel::Voxel;
 
+/// Discrete voxel pose of a world actor.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct ActorPose {
+    /// Current voxel position in metres.
     pub position: WorldPos,
+    /// Cardinal facing direction.
     pub facing: Direction,
+    /// Eye height above `position` in metres.
     pub eye_height: f32,
 }
 
+/// Locomotion capabilities of an actor.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct MovementProfile {
+    /// Nominal travel speed in `m/s`.
     pub speed: f32,
+    /// Whether the actor can move between voxels.
     pub can_translate: bool,
+    /// Whether the actor can traverse solid-occupied voxels.
     pub can_step_over_solids: bool,
 }
 
+/// Sensory and reach ranges of an actor in metres.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct SensorProfile {
+    /// Maximum line-of-sight range in metres.
     pub sight_range: f32,
+    /// Maximum interaction reach in metres.
     pub interaction_range: f32,
 }
 
+/// Combined movement and sensory capabilities of an actor.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct ActorProfile {
+    /// Movement parameters.
     pub movement: MovementProfile,
+    /// Sensory and reach parameters.
     pub sensors: SensorProfile,
 }
 
+/// Result of attempting a single-voxel actor step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveOutcome {
+    /// Actor stepped onto the destination voxel.
     Moved(WorldPos),
+    /// Destination voxel was obstructed by a non-vacuum material.
     Blocked(WorldPos),
+    /// Actor movement profile forbids translation.
     Immobile,
 }
 
+/// Result of a voxel line-of-sight ray check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SightLine {
+    /// Whether `target` is visible from the actor's position.
     pub visible: bool,
+    /// First blocking voxel or out-of-range target position, if occluded.
     pub obstructed_at: Option<WorldPos>,
 }
 
+/// Read-only voxel grid interface used by actor movement and sight queries.
 pub trait VoxelView {
+    /// Returns the voxel state at global coordinate `pos`.
     fn voxel_at(&self, pos: WorldPos) -> Voxel;
 }
 
+/// Common state and capability contract shared by players, creatures, and machines.
 pub trait WorldActor {
+    /// Returns the actor's current [`ActorPose`].
     fn pose(&self) -> ActorPose;
+    /// Updates the actor's [`ActorPose`].
     fn set_pose(&mut self, pose: ActorPose);
+    /// Returns the actor's [`ActorProfile`].
     fn profile(&self) -> ActorProfile;
 }
 
+/// Attempts to move `actor` by one voxel in `direction` against `world`.
 #[must_use]
 pub fn try_move_actor<A: WorldActor, W: VoxelView>(
     actor: &mut A,
@@ -83,17 +111,27 @@ pub fn try_move_actor<A: WorldActor, W: VoxelView>(
     MoveOutcome::Moved(next)
 }
 
+/// Returns `true` if `target` lies within `actor`'s Euclidean interaction range.
 #[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "relative voxel deltas fit accurately within f32 interaction range"
+)]
 pub fn can_interact_with<A: WorldActor>(actor: &A, target: WorldPos) -> bool {
     let pose = actor.pose();
     let dx = (pose.position.x - target.x) as f32;
     let dy = (pose.position.y - target.y) as f32;
     let dz = (pose.position.z - target.z) as f32;
-    let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+    let distance = dx.mul_add(dx, dy.mul_add(dy, dz * dz)).sqrt();
     distance <= actor.profile().sensors.interaction_range
 }
 
+/// Checks whether `actor` has an unobstructed voxel line of sight to `target`.
 #[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "squared voxel delta fits accurately within f32 sight range"
+)]
 pub fn can_see_target<A: WorldActor, W: VoxelView>(
     actor: &A,
     world: &W,

@@ -1,3 +1,5 @@
+//! Integration tests for QUIC network transport, auth, chat, and chunk streaming.
+
 use cosmos::identity::LocalIdentity;
 use cosmos::network_client::{RemoteClient, RemoteClientConfig};
 use cosmos_core::actor::ActorPose;
@@ -304,7 +306,7 @@ async fn remote_client_connects_to_real_server_and_streams_frames() {
         ServerPacket::Welcome { protocol }
             if *protocol == ServerConfig::CURRENT_PROTOCOL
     )));
-    assert!(!hello.entity_state.is_empty());
+    assert_ne!(hello.entity_state, [] as [ServerPacket; 0]);
 
     client
         .send_packet(&ClientPacket::chat("network hello"))
@@ -337,7 +339,7 @@ async fn remote_client_connects_to_real_server_and_streams_frames() {
         !frame.chunk_data.is_empty()
     })
     .await;
-    assert!(!chunks.chunk_data.is_empty());
+    assert_ne!(chunks.chunk_data, [] as [ServerPacket; 0]);
     assert!(
         chunks
             .chunk_data

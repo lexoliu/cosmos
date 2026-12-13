@@ -244,6 +244,13 @@ struct WireBlueprint {
 impl PortableBlueprint {
     /// Builds a [`PortableBlueprint`] from flat row-major (`x + size_x * (y + size_y * z)`)
     /// world `MaterialId` voxels, constructing a compact local palette and RLE stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlueprintLoadError`] if `size` is invalid, `grid.len()` mismatches
+    /// the bounding volume, any block entity is out of bounds, or the palette
+    /// exceeds `u16` capacity.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_material_grid(
         name: impl Into<String>,
         author_pubkey: [u8; 32],
@@ -311,6 +318,11 @@ impl PortableBlueprint {
     }
 
     /// Decodes the RLE voxel stream back into a flat row-major grid of `MaterialId`s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlueprintLoadError`] if the blueprint dimensions or RLE voxel stream
+    /// are invalid.
     pub fn decode_material_grid(&self) -> Result<Vec<MaterialId>, BlueprintLoadError> {
         let expected_len = validate_dimensions(self.size)?;
         let indices = decode_rle_indices(&self.voxels, expected_len, self.palette.len())?;
@@ -322,6 +334,11 @@ impl PortableBlueprint {
 
     /// Serializes this blueprint into `.cosmosbp` bytes (`b"COSBP" + schema_version + bitcode`)
     /// using named material palette indirection resolved against `registry`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlueprintLoadError`] if dimensions, schema version, RLE data,
+    /// block entity bounds, or registry material IDs are invalid.
     pub fn encode_cosmosbp(
         &self,
         registry: &MaterialRegistry,
@@ -388,6 +405,12 @@ impl PortableBlueprint {
     /// Decodes a `.cosmosbp` binary payload and resolves every palette material
     /// name against the receiver's `registry`, failing fast with
     /// [`BlueprintLoadError::UnknownMaterial`] if any material is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlueprintLoadError`] if the header magic or schema version is
+    /// invalid, bitcode decoding fails, RLE/bounds validation fails, or any
+    /// material name is missing from `registry`.
     pub fn decode_cosmosbp(
         bytes: &[u8],
         registry: &MaterialRegistry,
@@ -398,7 +421,7 @@ impl PortableBlueprint {
         }
         let version_bytes: [u8; 4] = bytes[COSMOSBP_MAGIC.len()..header_len]
             .try_into()
-            .expect("header slice length is exact");
+            .map_err(|_| BlueprintLoadError::InvalidMagic)?;
         let schema_version = u32::from_le_bytes(version_bytes);
         if schema_version == 0 || schema_version > BLUEPRINT_SCHEMA_VERSION {
             return Err(BlueprintLoadError::UnsupportedSchemaVersion {
@@ -458,6 +481,11 @@ impl PortableBlueprint {
 
     /// Encodes a compact QR-shareable payload (`<= 2048` bytes), applying
     /// `zstd` compression automatically if the raw `.cosmosbp` exceeds 2 KB.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlueprintLoadError`] if encoding or compression fails, or if
+    /// the compressed payload still exceeds [`MAX_QR_PAYLOAD_BYTES`].
     pub fn encode_qr_payload(
         &self,
         registry: &MaterialRegistry,
@@ -480,6 +508,11 @@ impl PortableBlueprint {
     }
 
     /// Decodes either a raw `.cosmosbp` payload or a `COSBPZ` QR-compressed payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlueprintLoadError`] if decompression exceeds the safety limit
+    /// or decoding/validation fails.
     pub fn decode_qr_payload(
         bytes: &[u8],
         registry: &MaterialRegistry,
@@ -501,6 +534,10 @@ impl PortableBlueprint {
     }
 
     /// Generates a QR code matrix for this blueprint when its payload fits in `<= 2048` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlueprintLoadError`] if QR payload encoding or QR matrix generation fails.
     pub fn generate_qr_matrix(
         &self,
         registry: &MaterialRegistry,
@@ -522,6 +559,11 @@ impl PortableBlueprint {
     }
 
     /// Converts an in-memory sparse [`crate::interaction::Blueprint`] into a [`PortableBlueprint`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlueprintLoadError`] if dimensions are invalid or any voxel coordinate
+    /// exceeds the bounding box.
     pub fn from_sparse_blueprint(
         name: impl Into<String>,
         author_pubkey: [u8; 32],
@@ -562,26 +604,31 @@ impl PortableBlueprint {
 
     /// Converts this portable blueprint back into a sparse [`crate::interaction::Blueprint`]
     /// when its extents fit inside `[u8; 3]` (`<= 32` per `LocalPos` constraint).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlueprintLoadError`] if dimensions exceed `32` per axis or RLE
+    /// decoding fails.
     pub fn to_sparse_blueprint(&self) -> Result<crate::interaction::Blueprint, BlueprintLoadError> {
         let (sx, sy, sz) = self.size;
-        let sx_u8 = u8::try_from(sx)
+        let width = u8::try_from(sx)
             .map_err(|_| BlueprintLoadError::InvalidDimensions { size: self.size })?;
-        let sy_u8 = u8::try_from(sy)
+        let height = u8::try_from(sy)
             .map_err(|_| BlueprintLoadError::InvalidDimensions { size: self.size })?;
-        let sz_u8 = u8::try_from(sz)
+        let depth = u8::try_from(sz)
             .map_err(|_| BlueprintLoadError::InvalidDimensions { size: self.size })?;
-        if sx_u8 > 32 || sy_u8 > 32 || sz_u8 > 32 {
+        if width > 32 || height > 32 || depth > 32 {
             return Err(BlueprintLoadError::InvalidDimensions { size: self.size });
         }
 
         let grid = self.decode_material_grid()?;
         let mut voxels = Vec::new();
-        for z in 0..sz_u8 {
-            for y in 0..sy_u8 {
-                for x in 0..sx_u8 {
+        for z in 0..depth {
+            for y in 0..height {
+                for x in 0..width {
                     let idx = usize::from(x)
-                        + usize::from(sx_u8)
-                            * (usize::from(y) + usize::from(sy_u8) * usize::from(z));
+                        + usize::from(width)
+                            * (usize::from(y) + usize::from(height) * usize::from(z));
                     let material = grid[idx];
                     if material != 0 {
                         voxels.push(crate::interaction::BlueprintVoxel {
@@ -593,13 +640,17 @@ impl PortableBlueprint {
             }
         }
         Ok(crate::interaction::Blueprint::new(
-            [sx_u8, sy_u8, sz_u8],
+            [width, height, depth],
             voxels,
         ))
     }
 }
 
 /// Returns the default blueprint directory under `dirs::data_dir()/cosmos/blueprints/`.
+///
+/// # Panics
+///
+/// Panics if the local data directory is unavailable.
 #[must_use]
 pub fn default_blueprints_dir() -> PathBuf {
     dirs::data_dir()
@@ -618,6 +669,11 @@ pub fn normalize_cosmosbp_path(mut path: PathBuf) -> PathBuf {
 }
 
 /// Saves a [`PortableBlueprint`] as `.cosmosbp` inside `dir`.
+///
+/// # Errors
+///
+/// Returns [`BlueprintLoadError`] if creating `dir`, encoding the blueprint,
+/// or writing the file fails.
 pub fn save_cosmosbp_in(
     dir: &Path,
     blueprint: &PortableBlueprint,
@@ -632,6 +688,11 @@ pub fn save_cosmosbp_in(
 }
 
 /// Exports a [`PortableBlueprint`] as `.cosmosbp` to an explicit filesystem path.
+///
+/// # Errors
+///
+/// Returns [`BlueprintLoadError`] if creating parent directories, encoding the
+/// blueprint, or writing the file fails.
 pub fn export_cosmosbp(
     path: &Path,
     blueprint: &PortableBlueprint,
@@ -647,6 +708,10 @@ pub fn export_cosmosbp(
 }
 
 /// Imports and resolves a `.cosmosbp` blueprint file against `registry`.
+///
+/// # Errors
+///
+/// Returns [`BlueprintLoadError`] if reading or decoding the file fails.
 pub fn import_cosmosbp(
     path: &Path,
     registry: &MaterialRegistry,
@@ -721,6 +786,12 @@ pub fn encode_rle_indices(indices: &[u16]) -> Vec<u8> {
 }
 
 /// Decodes varint `(run_len, palette_idx)` RLE bytes with strict bounds checking.
+///
+/// # Errors
+///
+/// Returns [`BlueprintLoadError`] if the RLE stream is malformed, contains
+/// out-of-range palette indices, or decodes to a voxel count other than
+/// `expected_count`.
 pub fn decode_rle_indices(
     rle: &[u8],
     expected_count: usize,
@@ -767,7 +838,7 @@ pub fn decode_rle_indices(
 
 fn write_varint(mut value: usize, out: &mut Vec<u8>) {
     loop {
-        let byte = (value & 0x7f) as u8;
+        let byte = value.to_le_bytes()[0] & 0x7f;
         value >>= 7;
         if value == 0 {
             out.push(byte);
@@ -955,7 +1026,7 @@ mod tests {
                 state ^= state << 13;
                 state ^= state >> 17;
                 state ^= state << 5;
-                ((state % 3) + 2) as MaterialId
+                MaterialId::try_from((state % 3) + 2).unwrap()
             })
             .collect::<Vec<_>>();
         let blueprint = PortableBlueprint::from_material_grid(

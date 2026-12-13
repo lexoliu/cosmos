@@ -98,11 +98,9 @@ pub fn draw_machine_panel(
 }
 
 fn draw_machine_buffer_entry(ui: &mut egui::Ui, entry: &MachineBufferEntryViewModel) {
-    let label = match entry.durability_percent {
-        Some(durability_percent) => {
-            format!("{} x{} ({}%)", entry.name, entry.count, durability_percent)
-        }
-        None => format!("{} x{}", entry.name, entry.count),
-    };
+    let label = entry.durability_percent.map_or_else(
+        || format!("{} x{}", entry.name, entry.count),
+        |durability_percent| format!("{} x{} ({}%)", entry.name, entry.count, durability_percent),
+    );
     ui.small(label);
 }

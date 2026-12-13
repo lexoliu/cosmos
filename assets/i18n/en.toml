@@ -400,6 +400,9 @@ berry_ration = "Berry Ration"
 coal_chunk = "Coal Chunk"
 furnace_core = "Furnace Core"
 steam_engine_parts = "Steam Engine Parts"
+flesh = "Flesh"
+bone = "Bone"
+chitin = "Chitin"
 
 [biome]
 desert = "Desert"

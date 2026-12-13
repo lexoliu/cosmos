@@ -90,26 +90,8 @@ jobs:
       - uses: water-rs/stow@main
         with:
           shared-key: linux-dev
-      - name: Defect-tier Clippy gate
-        run: >
-          cargo clippy --workspace --all-targets --
-          -A missing_docs
-          -A clippy::pedantic
-          -A clippy::nursery
-          -A clippy::cargo
-          -A dead_code
-          -A clippy::too_many_arguments
-          -A clippy::large_enum_variant
-          -D warnings
-      - name: Summarize remaining lint debt
-        run: |
-          cargo clippy --workspace --all-targets --message-format short 2>&1 | tee clippy.txt || true
-          echo "### Outstanding workspace lint debt" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          grep -oE 'warning: .*' clippy.txt | sed 's/warning: //' \
-            | sort | uniq -c | sort -rn | head -20 >> "$GITHUB_STEP_SUMMARY" || true
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "total: $(grep -c 'warning:' clippy.txt || true)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Strict workspace Clippy gate
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   test-full:
     name: Full workspace tests

@@ -19,7 +19,11 @@ pub fn draw_warning_overlay(
         egui::Id::new("warning_vignette"),
     ));
     for entry in &warning_overlay.entries {
-        let alpha = ((f32::from(entry.strength_percent) / 100.0) * pulse * 120.0).round() as u8;
+        let alpha_f = ((f32::from(entry.strength_percent) / 100.0) * pulse * 120.0)
+            .round()
+            .clamp(0.0, 255.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let alpha = alpha_f as u8;
         let color = warning_overlay_color(entry.kind, alpha);
         painter.rect_filled(
             egui::Rect::from_min_max(
@@ -71,10 +75,12 @@ pub fn draw_warning_overlay(
 }
 
 fn warning_overlay_pulse(frame_index: u32) -> f32 {
-    0.65 + ((frame_index as f32) * 0.15).sin().abs() * 0.35
+    #[allow(clippy::cast_precision_loss)]
+    let phase = (frame_index as f32) * 0.15;
+    phase.sin().abs().mul_add(0.35, 0.65)
 }
 
-fn warning_overlay_color(kind: WarningOverlayKind, alpha: u8) -> Color32 {
+const fn warning_overlay_color(kind: WarningOverlayKind, alpha: u8) -> Color32 {
     match kind {
         WarningOverlayKind::LowHealth => translucent(255, 64, 64, alpha),
         WarningOverlayKind::Freezing => translucent(90, 170, 255, alpha),

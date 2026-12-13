@@ -1,3 +1,5 @@
+//! Integration tests for start-menu and loading-screen view models.
+
 use cosmos::i18n::{Language, Localizer};
 use cosmos::loading::{LoadingPhase, LoadingState};
 use cosmos::menu::{StartMenuAction, StartMenuState};
@@ -92,7 +94,7 @@ fn start_menu_view_model_keeps_empty_save_browser_open_for_import() {
     let vm = StartMenuViewModel::from_state(&state, &localizer);
 
     assert!(vm.save_browser_open);
-    assert!(vm.save_slots.is_empty());
+    assert_eq!(vm.save_slots, Vec::new());
     assert_eq!(vm.no_saves_label, "No saves found.");
     assert_eq!(vm.import_save_label, "Import");
 }

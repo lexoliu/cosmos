@@ -400,6 +400,9 @@ berry_ration = "浆果口粮"
 coal_chunk = "煤块"
 furnace_core = "熔炉核心"
 steam_engine_parts = "蒸汽机部件"
+flesh = "血肉"
+bone = "骨骼"
+chitin = "几丁质"
 
 [biome]
 desert = "沙漠"

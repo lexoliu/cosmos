@@ -30,6 +30,10 @@ impl LoadingState {
     }
 
     /// Creates a loading tracker expecting `total_steps > 0`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `total_steps == 0`.
     #[must_use]
     pub fn with_total(phase: LoadingPhase, total_steps: usize) -> Self {
         assert!(
@@ -45,11 +49,15 @@ impl LoadingState {
     }
 
     /// Advances the discrete animation step.
-    pub fn advance(&mut self) {
+    pub const fn advance(&mut self) {
         self.frame = (self.frame + 1) % 4;
     }
 
     /// Updates completed step progress (`<= total_steps`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `completed_steps > self.total_steps`.
     pub fn set_completed_steps(&mut self, completed_steps: usize) {
         assert!(
             completed_steps <= self.total_steps,
@@ -60,25 +68,26 @@ impl LoadingState {
 
     /// Returns completed steps so far.
     #[must_use]
-    pub fn completed_steps(&self) -> usize {
+    pub const fn completed_steps(&self) -> usize {
         self.completed_steps
     }
 
     /// Returns total steps for this loading phase.
     #[must_use]
-    pub fn total_steps(&self) -> usize {
+    pub const fn total_steps(&self) -> usize {
         self.total_steps
     }
 
     /// Returns normalized progress in `0.0..=1.0`.
     #[must_use]
+    #[allow(clippy::cast_precision_loss)]
     pub fn progress_fraction(&self) -> f32 {
         self.completed_steps as f32 / self.total_steps as f32
     }
 
     /// Returns `true` when all steps have finished.
     #[must_use]
-    pub fn is_complete(&self) -> bool {
+    pub const fn is_complete(&self) -> bool {
         self.completed_steps == self.total_steps
     }
 
@@ -96,7 +105,7 @@ impl LoadingState {
 
     /// Returns the active [`LoadingPhase`].
     #[must_use]
-    pub fn phase(&self) -> LoadingPhase {
+    pub const fn phase(&self) -> LoadingPhase {
         self.phase
     }
 
@@ -119,7 +128,7 @@ impl LoadingState {
 
     /// Selects from pre-resolved loading phase strings.
     #[must_use]
-    pub fn label<'a>(
+    pub const fn label<'a>(
         &self,
         generate_world_text: &'a str,
         open_host_text: &'a str,

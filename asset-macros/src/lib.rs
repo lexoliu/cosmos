@@ -1,7 +1,9 @@
+//! Proc-macro expansion for embedded Cosmos TOML asset registries.
+
 use std::fs;
 use std::path::PathBuf;
 
-use cosmos_core::achievement::{AchievementRegistry, StaticAchievementCriteria};
+use cosmos_core::achievement::{AchievementCriteria, AchievementRegistry};
 use cosmos_core::behavior::{BehaviorNode, BehaviorTreeRegistry};
 use cosmos_core::biome::{BiomeDef, BiomeOreWeight, BiomeRegistry};
 use cosmos_core::creature::{CreatureDef, CreatureRegistry};
@@ -18,43 +20,48 @@ use proc_macro::TokenStream;
 use proc_macro2::Span;
 use quote::quote;
 
+/// Embeds and validates a Cosmos TOML asset registry at compile time.
 #[proc_macro]
 pub fn cosmos_asset(input: TokenStream) -> TokenStream {
-    let spec = parse_spec(input);
+    let spec = match syn::parse2::<AssetSpec>(input.into()) {
+        Ok(spec) => spec,
+        Err(error) => return error.into_compile_error().into(),
+    };
     match expand_asset(&spec) {
         Ok(tokens) => tokens.into(),
-        Err(error) => quote!(compile_error!(#error);).into(),
+        Err(error) => error.into_compile_error().into(),
     }
 }
 
 struct AssetSpec {
-    kind: String,
-    path: String,
+    kind: syn::LitStr,
+    path: syn::LitStr,
 }
 
-fn parse_spec(input: TokenStream) -> AssetSpec {
-    let input = input.to_string();
-    let mut parts = input.split(',').map(str::trim);
-    let kind = parts
-        .next()
-        .expect("asset kind")
-        .trim_matches('"')
-        .to_owned();
-    let path = parts
-        .next()
-        .expect("asset path")
-        .trim_matches('"')
-        .to_owned();
-    AssetSpec { kind, path }
+impl syn::parse::Parse for AssetSpec {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let kind: syn::LitStr = input.parse()?;
+        let _comma: syn::Token![,] = input.parse()?;
+        let path: syn::LitStr = input.parse()?;
+        if input.peek(syn::Token![,]) {
+            let _trailing: syn::Token![,] = input.parse()?;
+        }
+        if !input.is_empty() {
+            return Err(input.error("expected `cosmos_asset!(\"kind\", \"path\")`"));
+        }
+        Ok(Self { kind, path })
+    }
 }
 
-fn expand_asset(spec: &AssetSpec) -> Result<proc_macro2::TokenStream, String> {
+fn expand_asset(spec: &AssetSpec) -> Result<proc_macro2::TokenStream, syn::Error> {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
-        .map_err(|error| error.to_string())?;
-    let asset_path = manifest_dir.join(&spec.path);
-    let source = fs::read_to_string(&asset_path).map_err(|error| error.to_string())?;
-    match spec.kind.as_str() {
+        .map_err(|error| syn::Error::new(Span::call_site(), error.to_string()))?;
+    let asset_path = manifest_dir.join(spec.path.value());
+    let source = fs::read_to_string(&asset_path)
+        .map_err(|error| syn::Error::new(spec.path.span(), error.to_string()))?;
+    let kind = spec.kind.value();
+    let expanded = match kind.as_str() {
         "materials" => expand_materials(&source),
         "items" => expand_items(&source),
         "machines" => expand_machines(&source),
@@ -67,8 +74,19 @@ fn expand_asset(spec: &AssetSpec) -> Result<proc_macro2::TokenStream, String> {
         "pois" => expand_pois(&source),
         "creatures" => expand_creatures(&source),
         "behavior_trees" => expand_behavior_trees(&source),
-        other => Err(format!("unsupported cosmos_asset kind: {other}")),
-    }
+        other => {
+            return Err(syn::Error::new(
+                spec.kind.span(),
+                format!("unsupported cosmos_asset kind: {other}"),
+            ));
+        }
+    };
+    let expanded = expanded.map_err(|error| syn::Error::new(spec.path.span(), error))?;
+    let rel_path = &spec.path;
+    Ok(quote! {{
+        const _: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", #rel_path));
+        #expanded
+    }})
 }
 
 fn expand_materials(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -81,7 +99,7 @@ fn expand_materials(source: &str) -> Result<proc_macro2::TokenStream, String> {
             .ok_or_else(|| format!("missing material name for id {material_id}"))?;
         let def = registry[material_id].clone();
         let name_lit = syn::LitStr::new(name, Span::call_site());
-        let def_tokens = expand_material_def(&def)?;
+        let def_tokens = expand_material_def(&def);
         entries.push(quote! {
             cosmos_core::material::StaticMaterialEntry {
                 name: #name_lit,
@@ -104,11 +122,11 @@ fn registry_len_materials(registry: &MaterialRegistry) -> usize {
     len
 }
 
-fn expand_material_def(def: &MaterialDef) -> Result<proc_macro2::TokenStream, String> {
+fn expand_material_def(def: &MaterialDef) -> proc_macro2::TokenStream {
     let display_name_key = syn::LitStr::new(def.display_name_key.as_ref(), Span::call_site());
     let phase = expand_phase(def.phase_at_293k);
     let ignition_point = option_f32(def.ignition_point);
-    let signal = expand_signal(def.signal)?;
+    let signal = expand_signal(def.signal);
     let optical = expand_optical(def.optical);
     let density = f32_const(def.density);
     let melting_point = f32_const(def.melting_point);
@@ -129,7 +147,7 @@ fn expand_material_def(def: &MaterialDef) -> Result<proc_macro2::TokenStream, St
     let granular = def.granular;
     let is_soil = def.is_soil;
     let is_farmland = def.is_farmland;
-    Ok(quote! {
+    quote! {
         cosmos_core::material::MaterialDef {
             display_name_key: cosmos_core::text::static_str(#display_name_key),
             density: #density,
@@ -156,7 +174,7 @@ fn expand_material_def(def: &MaterialDef) -> Result<proc_macro2::TokenStream, St
             is_soil: #is_soil,
             is_farmland: #is_farmland,
         }
-    })
+    }
 }
 
 fn expand_items(source: &str) -> Result<proc_macro2::TokenStream, String> {
@@ -165,7 +183,7 @@ fn expand_items(source: &str) -> Result<proc_macro2::TokenStream, String> {
     let mut index = 0usize;
     while let Some(item) = registry.get(u16::try_from(index).map_err(|error| error.to_string())?) {
         let name = syn::LitStr::new(item.name.as_ref(), Span::call_site());
-        let kind = expand_item_kind(&item.kind)?;
+        let kind = expand_item_kind(&item.kind);
         let max_stack = item.max_stack;
         let material = option_u16(item.material);
         entries.push(quote! {
@@ -280,12 +298,14 @@ fn expand_achievements(source: &str) -> Result<proc_macro2::TokenStream, String>
         let id = syn::LitStr::new(achievement.id.as_str(), Span::call_site());
         let name = syn::LitStr::new(&achievement.name, Span::call_site());
         let description = syn::LitStr::new(&achievement.description, Span::call_site());
-        let parent = option_lit_str(achievement.parent.as_ref().map(|parent| parent.as_str()));
+        let parent = option_lit_str(
+            achievement
+                .parent
+                .as_ref()
+                .map(cosmos_core::achievement::AchievementId::as_str),
+        );
         let hidden = achievement.hidden;
-        let criteria = expand_achievement_criteria(&StaticAchievementCriteria {
-            event: Box::leak(achievement.criteria.event.clone().into_boxed_str()),
-            target: achievement.criteria.target,
-        });
+        let criteria = expand_achievement_criteria(&achievement.criteria);
         entries.push(quote! {
             cosmos_core::achievement::StaticAchievementDef {
                 id: #id,
@@ -304,7 +324,7 @@ fn expand_biomes(source: &str) -> Result<proc_macro2::TokenStream, String> {
     let registry = BiomeRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
     let mut entries = Vec::new();
     for (_, biome) in registry.iter() {
-        entries.push(expand_static_biome(biome)?);
+        entries.push(expand_static_biome(biome));
     }
     Ok(quote! { const { &[#(#entries),*] } })
 }
@@ -313,7 +333,7 @@ fn expand_planets(source: &str) -> Result<proc_macro2::TokenStream, String> {
     let registry = PlanetRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
     let mut entries = Vec::new();
     for planet in registry.iter() {
-        entries.push(expand_static_planet(planet)?);
+        entries.push(expand_static_planet(planet));
     }
     Ok(quote! { const { &[#(#entries),*] } })
 }
@@ -323,7 +343,7 @@ fn expand_vegetation(source: &str) -> Result<proc_macro2::TokenStream, String> {
         .map_err(|error: toml::de::Error| error.to_string())?;
     let mut entries = Vec::new();
     for species in registry.iter() {
-        entries.push(expand_static_species(species)?);
+        entries.push(expand_static_species(species));
     }
     Ok(quote! { const { &[#(#entries),*] } })
 }
@@ -332,7 +352,7 @@ fn expand_pois(source: &str) -> Result<proc_macro2::TokenStream, String> {
     let registry = PoiRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
     let mut entries = Vec::new();
     for poi in registry.iter() {
-        entries.push(expand_static_poi(poi)?);
+        entries.push(expand_static_poi(poi));
     }
     Ok(quote! { const { &[#(#entries),*] } })
 }
@@ -341,7 +361,7 @@ fn expand_creatures(source: &str) -> Result<proc_macro2::TokenStream, String> {
     let registry = CreatureRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
     let mut entries = Vec::new();
     for creature in registry.iter() {
-        entries.push(expand_static_creature(creature)?);
+        entries.push(expand_static_creature(creature));
     }
     Ok(quote! { const { &[#(#entries),*] } })
 }
@@ -356,7 +376,7 @@ fn expand_behavior_trees(source: &str) -> Result<proc_macro2::TokenStream, Strin
     Ok(quote! { const { &[#(#entries),*] } })
 }
 
-fn expand_static_biome(biome: &BiomeDef) -> Result<proc_macro2::TokenStream, String> {
+fn expand_static_biome(biome: &BiomeDef) -> proc_macro2::TokenStream {
     let name = syn::LitStr::new(&biome.name, Span::call_site());
     let surface_material = biome.surface_material;
     let subsurface_material = biome.subsurface_material;
@@ -366,7 +386,7 @@ fn expand_static_biome(biome: &BiomeDef) -> Result<proc_macro2::TokenStream, Str
     let ore_weights = expand_biome_ore_weights(&biome.ore_weights);
     let base_temperature = biome.base_temperature;
     let precipitation = biome.precipitation;
-    Ok(quote! {
+    quote! {
         cosmos_core::biome::StaticBiomeDef {
             name: #name,
             surface_material: #surface_material,
@@ -378,12 +398,10 @@ fn expand_static_biome(biome: &BiomeDef) -> Result<proc_macro2::TokenStream, Str
             base_temperature: #base_temperature,
             precipitation: #precipitation,
         }
-    })
+    }
 }
 
-fn expand_static_planet(
-    planet: &cosmos_planet::PlanetDef,
-) -> Result<proc_macro2::TokenStream, String> {
+fn expand_static_planet(planet: &cosmos_planet::PlanetDef) -> proc_macro2::TokenStream {
     let name = syn::LitStr::new(&planet.name, Span::call_site());
     let planet_kind = expand_planet_kind(planet.planet_kind);
     let center = expand_world_pos(planet.center);
@@ -408,7 +426,7 @@ fn expand_static_planet(
     let cave_params = expand_cave_params(planet.cave_params);
     let spawn_column = option_spawn_column(planet.spawn_column);
     let satellites = expand_static_satellites(&planet.satellites);
-    Ok(quote! {
+    quote! {
         cosmos_planet::StaticPlanetDef {
             name: #name,
             planet_kind: #planet_kind,
@@ -435,7 +453,7 @@ fn expand_static_planet(
             spawn_column: #spawn_column,
             satellites: #satellites,
         }
-    })
+    }
 }
 
 fn expand_static_satellites(
@@ -468,7 +486,7 @@ fn expand_static_satellites(
 
 fn expand_static_species(
     species: &cosmos_core::vegetation::VegetationSpeciesDef,
-) -> Result<proc_macro2::TokenStream, String> {
+) -> proc_macro2::TokenStream {
     let name = syn::LitStr::new(&species.name, Span::call_site());
     let trunk_material = species.trunk_material;
     let leaf_material = species.leaf_material;
@@ -477,7 +495,7 @@ fn expand_static_species(
     let growth_stages = expand_growth_stages(&species.growth_stages);
     let biomes = expand_str_slice(&species.biomes);
     let min_spacing = species.min_spacing;
-    Ok(quote! {
+    quote! {
         cosmos_planet::StaticVegetationSpeciesDef {
             name: #name,
             trunk_material: #trunk_material,
@@ -488,16 +506,16 @@ fn expand_static_species(
             biomes: #biomes,
             min_spacing: #min_spacing,
         }
-    })
+    }
 }
 
-fn expand_static_poi(poi: &cosmos_core::poi::PoiDef) -> Result<proc_macro2::TokenStream, String> {
+fn expand_static_poi(poi: &cosmos_core::poi::PoiDef) -> proc_macro2::TokenStream {
     let name = syn::LitStr::new(&poi.name, Span::call_site());
     let structure = expand_poi_structure(&poi.structure);
     let loot_table = expand_poi_loot_entries(&poi.loot_table);
     let creature_spawns = expand_poi_creature_spawns(&poi.creature_spawns);
     let min_spacing = poi.min_spacing;
-    Ok(quote! {
+    quote! {
         cosmos_core::poi::StaticPoiDef {
             name: #name,
             structure: #structure,
@@ -505,12 +523,12 @@ fn expand_static_poi(poi: &cosmos_core::poi::PoiDef) -> Result<proc_macro2::Toke
             creature_spawns: #creature_spawns,
             min_spacing: #min_spacing,
         }
-    })
+    }
 }
 
-fn expand_static_creature(creature: &CreatureDef) -> Result<proc_macro2::TokenStream, String> {
+fn expand_static_creature(creature: &CreatureDef) -> proc_macro2::TokenStream {
     let name = syn::LitStr::new(&creature.name, Span::call_site());
-    let body_plan = expand_static_body_plan(&creature.body_plan)?;
+    let body_plan = expand_static_body_plan(&creature.body_plan);
     let locomotion = expand_locomotion(creature.locomotion);
     let senses = expand_creature_senses(creature.senses);
     let behavior = syn::LitStr::new(&creature.behavior, Span::call_site());
@@ -518,7 +536,7 @@ fn expand_static_creature(creature: &CreatureDef) -> Result<proc_macro2::TokenSt
     let spawn_conditions = expand_static_spawn_conditions(&creature.spawn_conditions);
     let drops = expand_creature_drops(&creature.drops);
     let sounds = expand_static_creature_sounds(&creature.sounds);
-    Ok(quote! {
+    quote! {
         cosmos_core::creature::StaticCreatureDef {
             name: #name,
             body_plan: #body_plan,
@@ -530,24 +548,22 @@ fn expand_static_creature(creature: &CreatureDef) -> Result<proc_macro2::TokenSt
             drops: #drops,
             sounds: #sounds,
         }
-    })
+    }
 }
 
-fn expand_static_body_plan(
-    plan: &cosmos_core::creature::BodyPlan,
-) -> Result<proc_macro2::TokenStream, String> {
+fn expand_static_body_plan(plan: &cosmos_core::creature::BodyPlan) -> proc_macro2::TokenStream {
     let size = plan.size;
     let template = syn::LitStr::new(&plan.template, Span::call_site());
     let parts = expand_static_body_parts(&plan.parts);
     let variation = expand_body_variation(plan.variation);
-    Ok(quote! {
+    quote! {
         cosmos_core::creature::StaticBodyPlan {
             size: [#(#size),*],
             template: #template,
             parts: #parts,
             variation: #variation,
         }
-    })
+    }
 }
 
 fn expand_static_body_parts(
@@ -837,10 +853,10 @@ fn expand_world_pos_slice(positions: &[cosmos_core::coord::WorldPos]) -> proc_ma
     quote! { &[#(#tokens),*] }
 }
 
-fn expand_item_kind(kind: &ItemKind) -> Result<proc_macro2::TokenStream, String> {
+fn expand_item_kind(kind: &ItemKind) -> proc_macro2::TokenStream {
     match kind {
         ItemKind::Block { material } => {
-            Ok(quote!(cosmos_core::item::ItemKind::Block { material: #material }))
+            quote!(cosmos_core::item::ItemKind::Block { material: #material })
         }
         ItemKind::Tool {
             tool_type,
@@ -849,14 +865,14 @@ fn expand_item_kind(kind: &ItemKind) -> Result<proc_macro2::TokenStream, String>
             efficiency,
         } => {
             let tool_type = expand_tool_type(*tool_type);
-            Ok(quote! {
+            quote! {
                 cosmos_core::item::ItemKind::Tool {
                     tool_type: #tool_type,
                     tier: #tier,
                     durability: #durability,
                     efficiency: #efficiency,
                 }
-            })
+            }
         }
         ItemKind::Equipment { slot, stats } => {
             let slot = expand_equip_slot(*slot);
@@ -864,7 +880,7 @@ fn expand_item_kind(kind: &ItemKind) -> Result<proc_macro2::TokenStream, String>
             let radiation_resistance = stats.radiation_resistance;
             let oxygen_bonus = stats.oxygen_bonus;
             let inventory_bonus_slots = stats.inventory_bonus_slots;
-            Ok(quote! {
+            quote! {
                 cosmos_core::item::ItemKind::Equipment {
                     slot: #slot,
                     stats: cosmos_core::item::EquipStats {
@@ -874,15 +890,15 @@ fn expand_item_kind(kind: &ItemKind) -> Result<proc_macro2::TokenStream, String>
                         inventory_bonus_slots: #inventory_bonus_slots,
                     },
                 }
-            })
+            }
         }
         ItemKind::Consumable { effect } => {
             let effect = expand_consumable_effect(*effect);
-            Ok(quote!(cosmos_core::item::ItemKind::Consumable { effect: #effect }))
+            quote!(cosmos_core::item::ItemKind::Consumable { effect: #effect })
         }
-        ItemKind::Component => Ok(quote!(cosmos_core::item::ItemKind::Component)),
+        ItemKind::Component => quote!(cosmos_core::item::ItemKind::Component),
         ItemKind::Fuel { energy_per_unit } => {
-            Ok(quote!(cosmos_core::item::ItemKind::Fuel { energy_per_unit: #energy_per_unit }))
+            quote!(cosmos_core::item::ItemKind::Fuel { energy_per_unit: #energy_per_unit })
         }
     }
 }
@@ -896,8 +912,8 @@ fn expand_recipe_slots(slots: &[RecipeSlot]) -> proc_macro2::TokenStream {
     quote! { &[#(#entries),*] }
 }
 
-fn expand_achievement_criteria(criteria: &StaticAchievementCriteria) -> proc_macro2::TokenStream {
-    let event = syn::LitStr::new(criteria.event, Span::call_site());
+fn expand_achievement_criteria(criteria: &AchievementCriteria) -> proc_macro2::TokenStream {
+    let event = syn::LitStr::new(&criteria.event, Span::call_site());
     let target = criteria.target;
     quote! {
         cosmos_core::achievement::StaticAchievementCriteria {
@@ -936,14 +952,14 @@ fn expand_world_pos(pos: cosmos_core::coord::WorldPos) -> proc_macro2::TokenStre
 }
 
 fn option_spawn_column(column: Option<cosmos_planet::SpawnColumn>) -> proc_macro2::TokenStream {
-    match column {
-        Some(column) => {
+    column.map_or_else(
+        || quote!(None),
+        |column| {
             let x = column.x;
             let z = column.z;
             quote!(Some(cosmos_planet::SpawnColumn { x: #x, z: #z }))
-        }
-        None => quote!(None),
-    }
+        },
+    )
 }
 
 fn expand_noise_params(params: NoiseParams) -> proc_macro2::TokenStream {
@@ -1091,7 +1107,7 @@ fn expand_poi_structure(structure: &PoiStructure) -> proc_macro2::TokenStream {
             }
         },
         PoiStructure::Anomaly { effect, material } => {
-            let effect = expand_anomaly_effect(effect);
+            let effect = expand_anomaly_effect(*effect);
             quote! {
                 cosmos_core::poi::PoiStructure::Anomaly {
                     effect: #effect,
@@ -1102,7 +1118,7 @@ fn expand_poi_structure(structure: &PoiStructure) -> proc_macro2::TokenStream {
     }
 }
 
-fn expand_anomaly_effect(effect: &AnomalyEffect) -> proc_macro2::TokenStream {
+fn expand_anomaly_effect(effect: AnomalyEffect) -> proc_macro2::TokenStream {
     match effect {
         AnomalyEffect::AntiGravity { radius } => {
             quote!(cosmos_core::poi::AnomalyEffect::AntiGravity { radius: #radius })
@@ -1157,14 +1173,14 @@ fn expand_phase(phase: Phase) -> proc_macro2::TokenStream {
     }
 }
 
-fn expand_signal(signal: SignalBehavior) -> Result<proc_macro2::TokenStream, String> {
+fn expand_signal(signal: SignalBehavior) -> proc_macro2::TokenStream {
     match signal {
-        SignalBehavior::None => Ok(quote!(cosmos_core::signal::SignalBehavior::None)),
+        SignalBehavior::None => quote!(cosmos_core::signal::SignalBehavior::None),
         SignalBehavior::Wire { max_channels } => {
-            Ok(quote!(cosmos_core::signal::SignalBehavior::Wire { max_channels: #max_channels }))
+            quote!(cosmos_core::signal::SignalBehavior::Wire { max_channels: #max_channels })
         }
         SignalBehavior::Source { strength } => {
-            Ok(quote!(cosmos_core::signal::SignalBehavior::Source { strength: #strength }))
+            quote!(cosmos_core::signal::SignalBehavior::Source { strength: #strength })
         }
         SignalBehavior::Gate(kind) => {
             let kind = match kind {
@@ -1179,7 +1195,7 @@ fn expand_signal(signal: SignalBehavior) -> Result<proc_macro2::TokenStream, Str
                     quote!(cosmos_core::signal::GateKind::Comparator)
                 }
             };
-            Ok(quote!(cosmos_core::signal::SignalBehavior::Gate(#kind)))
+            quote!(cosmos_core::signal::SignalBehavior::Gate(#kind))
         }
         SignalBehavior::Sensor(kind) => {
             let kind = match kind {
@@ -1199,7 +1215,7 @@ fn expand_signal(signal: SignalBehavior) -> Result<proc_macro2::TokenStream, Str
                     quote!(cosmos_core::signal::SensorKind::ItemDetect)
                 }
             };
-            Ok(quote!(cosmos_core::signal::SignalBehavior::Sensor(#kind)))
+            quote!(cosmos_core::signal::SignalBehavior::Sensor(#kind))
         }
         SignalBehavior::Actuator(kind) => {
             let kind = match kind {
@@ -1219,10 +1235,10 @@ fn expand_signal(signal: SignalBehavior) -> Result<proc_macro2::TokenStream, Str
                     quote!(cosmos_core::signal::ActuatorKind::Dispenser)
                 }
             };
-            Ok(quote!(cosmos_core::signal::SignalBehavior::Actuator(#kind)))
+            quote!(cosmos_core::signal::SignalBehavior::Actuator(#kind))
         }
         SignalBehavior::Timer { period_ticks } => {
-            Ok(quote!(cosmos_core::signal::SignalBehavior::Timer { period_ticks: #period_ticks }))
+            quote!(cosmos_core::signal::SignalBehavior::Timer { period_ticks: #period_ticks })
         }
     }
 }
@@ -1323,35 +1339,57 @@ fn f32_array<const N: usize>(values: [f32; N]) -> proc_macro2::TokenStream {
 }
 
 fn option_f32(value: Option<f32>) -> proc_macro2::TokenStream {
-    match value {
-        Some(value) => {
+    value.map_or_else(
+        || quote!(None),
+        |value| {
             let value = f32_const(value);
             quote!(Some(#value))
-        }
-        None => quote!(None),
-    }
+        },
+    )
 }
 
 fn option_u16(value: Option<u16>) -> proc_macro2::TokenStream {
-    match value {
-        Some(value) => quote!(Some(#value)),
-        None => quote!(None),
-    }
+    value.map_or_else(|| quote!(None), |value| quote!(Some(#value)))
 }
 
 fn option_i64(value: Option<i64>) -> proc_macro2::TokenStream {
-    match value {
-        Some(value) => quote!(Some(#value)),
-        None => quote!(None),
-    }
+    value.map_or_else(|| quote!(None), |value| quote!(Some(#value)))
 }
 
 fn option_lit_str(value: Option<&str>) -> proc_macro2::TokenStream {
-    match value {
-        Some(value) => {
+    value.map_or_else(
+        || quote!(None),
+        |value| {
             let value = syn::LitStr::new(value, Span::call_site());
             quote!(Some(#value))
-        }
-        None => quote!(None),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AssetSpec;
+
+    #[test]
+    fn parses_asset_spec_with_and_without_trailing_comma() {
+        let parsed: AssetSpec = syn::parse2(quote::quote!("materials", "../assets/materials.toml"))
+            .expect("basic spec should parse");
+        assert_eq!(parsed.kind.value(), "materials");
+        assert_eq!(parsed.path.value(), "../assets/materials.toml");
+
+        let with_comma: AssetSpec =
+            syn::parse2(quote::quote!("creatures", "assets/creatures.toml",))
+                .expect("trailing comma spec should parse");
+        assert_eq!(with_comma.kind.value(), "creatures");
+        assert_eq!(with_comma.path.value(), "assets/creatures.toml");
+    }
+
+    #[test]
+    fn rejects_malformed_asset_spec() {
+        assert!(
+            syn::parse2::<AssetSpec>(quote::quote!(materials, "assets/materials.toml")).is_err()
+        );
+        assert!(syn::parse2::<AssetSpec>(quote::quote!("materials")).is_err());
+        assert!(syn::parse2::<AssetSpec>(quote::quote!("materials", "a.toml", "extra")).is_err());
     }
 }

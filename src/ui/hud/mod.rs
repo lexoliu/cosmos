@@ -35,6 +35,7 @@ pub use toasts::VisibleToast;
 
 /// Visibility toggles for non-essential HUD sub-panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[expect(clippy::struct_excessive_bools)]
 pub struct HudOverlayState {
     /// Hide non-essential HUD chrome (F1).
     pub minimal_hud: bool,
@@ -48,22 +49,22 @@ pub struct HudOverlayState {
 
 impl HudOverlayState {
     /// Toggles minimal HUD mode.
-    pub fn toggle_minimal_hud(&mut self) {
+    pub const fn toggle_minimal_hud(&mut self) {
         self.minimal_hud = !self.minimal_hud;
     }
 
     /// Toggles build tools panel.
-    pub fn toggle_build_tools(&mut self) {
+    pub const fn toggle_build_tools(&mut self) {
         self.show_build_tools = !self.show_build_tools;
     }
 
     /// Toggles multiplayer roster panel.
-    pub fn toggle_players(&mut self) {
+    pub const fn toggle_players(&mut self) {
         self.show_players = !self.show_players;
     }
 
     /// Toggles achievement tree panel.
-    pub fn toggle_achievements(&mut self) {
+    pub const fn toggle_achievements(&mut self) {
         self.show_achievements = !self.show_achievements;
     }
 }
@@ -112,7 +113,135 @@ pub struct InGameHudOutcome {
     pub pause_action: PauseMenuAction,
 }
 
+struct HudLayout {
+    chat_left_offset: f32,
+    chat_panel_width: f32,
+    chat_history_height: f32,
+    quickbar_bottom_offset: f32,
+    compass_max_width: f32,
+}
+
+fn compute_hud_layout(ctx: &egui::Context, chat_open: bool, quickbar_len: usize) -> HudLayout {
+    let screen_rect = ctx.content_rect();
+    let chat_left_offset = if screen_rect.width() < 1180.0 {
+        176.0
+    } else {
+        196.0
+    };
+    let chat_panel_width = if chat_open {
+        (screen_rect.width() * 0.3).clamp(280.0, 352.0)
+    } else {
+        (screen_rect.width() * 0.26).clamp(240.0, 320.0)
+    };
+    let chat_history_height = (screen_rect.height() * 0.18).clamp(120.0, 156.0);
+    let quickbar_cluster_width = bottom_cluster::quickbar_cluster_width(quickbar_len);
+    let chat_right_edge = screen_rect.left() + chat_left_offset + chat_panel_width;
+    let quickbar_left_edge = screen_rect.center().x - (quickbar_cluster_width / 2.0);
+    let quickbar_bottom_offset = if chat_open && chat_right_edge > quickbar_left_edge - 24.0 {
+        -128.0
+    } else {
+        -20.0
+    };
+    let compass_max_width = (screen_rect.width() * 0.6).clamp(280.0, 620.0);
+    HudLayout {
+        chat_left_offset,
+        chat_panel_width,
+        chat_history_height,
+        quickbar_bottom_offset,
+        compass_max_width,
+    }
+}
+
+struct OptionalHudPanels {
+    debug_overlay: Option<DebugOverlayViewModel>,
+    machine_panel: Option<MachinePanelViewModel>,
+    achievement_menu: Option<AchievementMenuViewModel>,
+}
+
+fn draw_hud_primary_layers(
+    ctx: &egui::Context,
+    session: &mut crate::ingame::InGameSession,
+    hud: &SurvivalHudViewModel,
+    hud_ctx: &InGameHudContext<'_>,
+    layout: &HudLayout,
+) {
+    let minimal = hud_ctx.hud_overlay.minimal_hud;
+    if !minimal {
+        world_overlays::draw_world_overlays(
+            ctx,
+            hud_ctx.camera,
+            hud_ctx.gameplay_settings.camera_fov_degrees,
+            &hud.world_overlays,
+        );
+        warning::draw_warning_overlay(ctx, &hud.warning_overlay, hud_ctx.frame_index);
+        survival::draw_survival_cluster(ctx, hud, hud_ctx.frame_index);
+    }
+
+    crosshair::draw_crosshair(ctx, hud_ctx.crosshair_style);
+
+    if !minimal {
+        target::draw_target_diagnostics(ctx, hud);
+        compass::draw_compass_strip(ctx, hud, layout.compass_max_width);
+        hint::draw_hint(ctx, hud);
+        bottom_cluster::draw_bottom_cluster(ctx, session, hud, layout.quickbar_bottom_offset);
+    }
+}
+
+fn draw_hud_secondary_panels(
+    ctx: &egui::Context,
+    session: &mut crate::ingame::InGameSession,
+    hud: &SurvivalHudViewModel,
+    hud_ctx: &InGameHudContext<'_>,
+    layout: &HudLayout,
+    panels: &OptionalHudPanels,
+) {
+    let localizer = hud_ctx.localizer;
+    let minimal = hud_ctx.hud_overlay.minimal_hud;
+
+    if hud_ctx.hud_overlay.show_build_tools {
+        build_tools::draw_build_tools(ctx, session, hud, localizer, hud_ctx.local_pubkey);
+    }
+    if !minimal {
+        chat::draw_chat_area(
+            ctx,
+            session,
+            hud,
+            chat::ChatAreaParams {
+                chat_message_ages: hud_ctx.chat_message_ages,
+                chat_left_offset: layout.chat_left_offset,
+                chat_panel_width: layout.chat_panel_width,
+                chat_history_height: layout.chat_history_height,
+            },
+        );
+    }
+    if hud_ctx.hud_overlay.show_players {
+        roster::draw_player_roster(ctx, session, hud, localizer);
+    }
+    if let Some(menu) = &panels.achievement_menu {
+        achievements::draw_achievements(
+            ctx,
+            &hud.achievement_title,
+            menu,
+            hud_ctx.hud_overlay.show_players,
+        );
+    }
+    if !minimal {
+        toasts::draw_toasts(ctx, hud_ctx.visible_toasts);
+    }
+    if !minimal && let Some(debug_overlay) = &panels.debug_overlay {
+        debug::draw_debug_overlay(ctx, debug_overlay);
+    }
+    if let Some(machine_panel) = &panels.machine_panel {
+        machine::draw_machine_panel(ctx, session, machine_panel);
+    }
+    script_editor::draw_script_editor(ctx, session, localizer);
+    if let Some(phase) = hud_ctx.in_game_remote_loading_phase {
+        remote_overlay::draw_remote_loading_overlay(ctx, phase, localizer);
+    }
+}
+
 /// Renders all active in-game HUD overlays and panels.
+#[expect(clippy::needless_pass_by_value)]
 pub fn show_in_game(
     ctx: &egui::Context,
     app: &mut CosmosApp,
@@ -136,115 +265,30 @@ pub fn show_in_game(
         hud_ctx.local_identity_code,
         hud_ctx.friends,
     );
-    let debug_overlay = hud_ctx.debug_overlay_visible.then(|| {
-        DebugOverlayViewModel::from_session(session, hud_ctx.smoothed_fps.round() as u16, localizer)
-    });
-    let machine_panel = MachinePanelViewModel::from_session(session, localizer);
-    let achievement_menu = hud_ctx.hud_overlay.show_achievements.then(|| {
-        AchievementMenuViewModel::from_localized_progress(
-            session.achievements(),
-            session.progress(),
-            localizer,
-        )
-    });
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let rounded_fps = hud_ctx.smoothed_fps.clamp(0.0, f32::from(u16::MAX)).round() as u16;
+    let panels = OptionalHudPanels {
+        debug_overlay: hud_ctx
+            .debug_overlay_visible
+            .then(|| DebugOverlayViewModel::from_session(session, rounded_fps, localizer)),
+        machine_panel: MachinePanelViewModel::from_session(session, localizer),
+        achievement_menu: hud_ctx.hud_overlay.show_achievements.then(|| {
+            AchievementMenuViewModel::from_localized_progress(
+                session.achievements(),
+                session.progress(),
+                localizer,
+            )
+        }),
+    };
     assert_eq!(
         hud_ctx.chat_message_ages.len(),
         session.chat().history().len(),
         "chat history tracker out of sync"
     );
-    let screen_rect = ctx.content_rect();
-    let chat_open = session.chat().is_open();
-    let chat_left_offset = if screen_rect.width() < 1180.0 {
-        176.0
-    } else {
-        196.0
-    };
-    let chat_panel_width = if chat_open {
-        (screen_rect.width() * 0.3).clamp(280.0, 352.0)
-    } else {
-        (screen_rect.width() * 0.26).clamp(240.0, 320.0)
-    };
-    let chat_history_height = (screen_rect.height() * 0.18).clamp(120.0, 156.0);
-    let quickbar_cluster_width = bottom_cluster::quickbar_cluster_width(hud.quickbar.len());
-    let chat_right_edge = screen_rect.left() + chat_left_offset + chat_panel_width;
-    let quickbar_left_edge = screen_rect.center().x - (quickbar_cluster_width / 2.0);
-    let quickbar_bottom_offset = if chat_open && chat_right_edge > quickbar_left_edge - 24.0 {
-        -128.0
-    } else {
-        -20.0
-    };
-    let compass_max_width = (screen_rect.width() * 0.6).clamp(280.0, 620.0);
+    let layout = compute_hud_layout(ctx, session.chat().is_open(), hud.quickbar.len());
 
-    let minimal = hud_ctx.hud_overlay.minimal_hud;
-
-    if !minimal {
-        world_overlays::draw_world_overlays(
-            ctx,
-            hud_ctx.camera,
-            hud_ctx.gameplay_settings.camera_fov_degrees,
-            &hud.world_overlays,
-        );
-        warning::draw_warning_overlay(ctx, &hud.warning_overlay, hud_ctx.frame_index);
-        survival::draw_survival_cluster(ctx, &hud, hud_ctx.frame_index);
-    }
-
-    crosshair::draw_crosshair(ctx, hud_ctx.crosshair_style);
-
-    if !minimal {
-        target::draw_target_diagnostics(ctx, &hud);
-        compass::draw_compass_strip(ctx, &hud, compass_max_width);
-        hint::draw_hint(ctx, &hud);
-        bottom_cluster::draw_bottom_cluster(ctx, session, &hud, quickbar_bottom_offset);
-    }
-
-    if hud_ctx.hud_overlay.show_build_tools {
-        build_tools::draw_build_tools(ctx, session, &hud, localizer, hud_ctx.local_pubkey);
-    }
-
-    if !minimal {
-        chat::draw_chat_area(
-            ctx,
-            session,
-            &hud,
-            chat::ChatAreaParams {
-                chat_message_ages: hud_ctx.chat_message_ages,
-                chat_left_offset,
-                chat_panel_width,
-                chat_history_height,
-            },
-        );
-    }
-
-    if hud_ctx.hud_overlay.show_players {
-        roster::draw_player_roster(ctx, session, &hud, localizer);
-    }
-
-    if let Some(menu) = achievement_menu {
-        achievements::draw_achievements(
-            ctx,
-            &hud.achievement_title,
-            &menu,
-            hud_ctx.hud_overlay.show_players,
-        );
-    }
-
-    if !minimal {
-        toasts::draw_toasts(ctx, hud_ctx.visible_toasts);
-    }
-
-    if !minimal && let Some(debug_overlay) = &debug_overlay {
-        debug::draw_debug_overlay(ctx, debug_overlay);
-    }
-
-    if let Some(machine_panel) = machine_panel {
-        machine::draw_machine_panel(ctx, session, &machine_panel);
-    }
-
-    script_editor::draw_script_editor(ctx, session, localizer);
-
-    if let Some(phase) = hud_ctx.in_game_remote_loading_phase {
-        remote_overlay::draw_remote_loading_overlay(ctx, phase, localizer);
-    }
+    draw_hud_primary_layers(ctx, session, &hud, &hud_ctx, &layout);
+    draw_hud_secondary_panels(ctx, session, &hud, &hud_ctx, &layout, &panels);
 
     let pause_action = if hud_ctx.pause_menu_visible {
         pause_menu::draw_pause_menu(

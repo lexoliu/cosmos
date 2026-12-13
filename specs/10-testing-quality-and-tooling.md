@@ -360,18 +360,18 @@ Delivery ordering is tracked in GitHub issues via native sub-issue and blocking 
 ## CI pipeline
 
 ```yaml
-# Fast per-change Linux CI gate (.github/workflows/ci.yml, <= 15 min per job)
+# Fast per-change Linux CI gate (.github/workflows/ci.yml, <= 20 min per sharded test job)
 stages:
   - python3 .github/scripts/affected_scope.py                  # exact package- & target-level affected scope
   - cargo fmt --all --check                                    # runs when Rust/fmt files change
-  - cargo clippy <affected-targets> -- -D warnings             # defect-tier / workspace lint gate (covers libs, bins, tests, benches)
+  - cargo clippy <affected-targets> -- -D warnings             # strict workspace lint gate (covers libs, bins, tests, benches)
   - cargo nextest run <affected-fast-targets>                  # all affected member crates, root bin & integration tests, 1/4/16 determinism, lavapipe
   - cargo test --doc <affected-lib-packages>                   # library doc-tests
   - CI result                                                  # always-running aggregator gate for branch rulesets & merge queue
 
 # Daily full certification (.github/workflows/nightly.yml on main + workflow_dispatch)
 nightly:
-  - cargo clippy --workspace --all-targets                     # full defect-tier gate + lint-debt summary
+  - cargo clippy --workspace --all-targets -- -D warnings      # full strict workspace lint gate
   - cargo nextest run --workspace                              # full suite including heavy root --lib world-prewarm tests + 1/4/16 determinism
   - cargo test --doc --workspace                               # all workspace doc-tests
   - cargo bench --workspace --no-run                           # release-profile benchmark compilation gate
@@ -380,4 +380,4 @@ nightly:
 CI environment:
 
 - Linux-only hosted runners (`ubuntu-latest`) using `water-rs/stow@main` signed prebuilt and local compilation caches plus `mold`; cross-platform GPU consistency is guaranteed by `wgpu` (verified headlessly on `lavapipe` Vulkan), cross-platform audio by `kira`/`cpal`, and cross-platform system capabilities by `waterkit`.
-- Per-change PR and merge-queue CI strictly enforces a 15-minute job timeout (`timeout-minutes: 15`) via exact package- and target-level affected-scope resolution (`.github/scripts/affected_scope.py`); longer-running workspace certification checks (the full root `--lib` world-prewarm unit suite and release-profile benchmark compilation) execute in `.github/workflows/nightly.yml`, which tracks failures on `main` via an auto-closing issue.
+- Per-change PR and merge-queue CI enforces tight job timeouts (`timeout-minutes: 15` for `lint`, `timeout-minutes: 20` for sharded `test-crates` and `test-client`) via exact package- and target-level affected-scope resolution (`.github/scripts/affected_scope.py`); longer-running workspace certification checks (the full root `--lib` world-prewarm unit suite and release-profile benchmark compilation) execute in `.github/workflows/nightly.yml`, which tracks failures on `main` via an auto-closing issue.

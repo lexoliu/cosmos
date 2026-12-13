@@ -3,79 +3,136 @@ use serde::{Deserialize, Serialize};
 use crate::item::ItemId;
 use crate::voxel::MaterialId;
 
+/// Single item entry in a point-of-interest loot table.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PoiLootEntry {
+    /// Item identifier to roll.
     pub item: ItemId,
+    /// Maximum stack count awarded when rolled.
     pub max_count: u8,
+    /// Drop probability in `0..=1`.
     pub probability: f32,
 }
 
+/// Creature spawn specification attached to a point of interest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoiCreatureSpawn {
+    /// Creature species identifier.
     pub species: String,
+    /// Number of creatures spawned around the POI.
     pub count: u8,
 }
 
+/// Compile-time static representation of a [`PoiCreatureSpawn`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StaticPoiCreatureSpawn {
+    /// Static creature species identifier.
     pub species: &'static str,
+    /// Number of creatures spawned around the POI.
     pub count: u8,
 }
 
+/// Environmental field hazard emitted by an anomaly point of interest.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum AnomalyEffect {
-    AntiGravity { radius: u8 },
-    Radiation { intensity: f32 },
-    TemperatureExtreme { temperature: f32 },
+    /// Reduced-gravity field within `radius` metres.
+    AntiGravity {
+        /// Effect radius in metres.
+        radius: u8,
+    },
+    /// Ionizing radiation field.
+    Radiation {
+        /// Normalized radiation intensity.
+        intensity: f32,
+    },
+    /// Localized thermal anomaly.
+    TemperatureExtreme {
+        /// Target anomaly temperature in kelvin (`K`).
+        temperature: f32,
+    },
 }
 
+/// Structural layout archetype for a point of interest.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum PoiStructure {
+    /// Decayed architectural ruin.
     Ruin {
+        /// Horizontal footprint `[width, depth]` in metres.
         footprint: [u8; 2],
+        /// Structure height in metres.
         height: u8,
+        /// Primary structural material.
         material: MaterialId,
+        /// Fractional structural decay in `0..=1`.
         decay: f32,
     },
+    /// Underground cavern network.
     Cave {
+        /// Number of connected chambers.
         room_count: u8,
+        /// Tunnel width in metres.
         corridor_width: u8,
     },
+    /// Crashed vessel or machinery wreck.
     Wreck {
+        /// Horizontal footprint `[width, depth]` in metres.
         footprint: [u8; 2],
+        /// Wreck height in metres.
         height: u8,
+        /// Primary hull material.
         material: MaterialId,
     },
+    /// Physical anomaly core with surrounding field effect.
     Anomaly {
+        /// Field effect emitted by the anomaly.
         effect: AnomalyEffect,
+        /// Core block material.
         material: MaterialId,
     },
 }
 
+/// Complete point-of-interest placement and encounter definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PoiDef {
+    /// Unique POI identifier.
     pub name: String,
+    /// Structural layout archetype.
     pub structure: PoiStructure,
+    /// Loot entries rolled for containers in the POI.
     pub loot_table: Vec<PoiLootEntry>,
+    /// Creatures spawned at the POI.
     pub creature_spawns: Vec<PoiCreatureSpawn>,
+    /// Minimum horizontal spacing between POIs in metres.
     pub min_spacing: u32,
 }
 
+/// Compile-time static representation of a [`PoiDef`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StaticPoiDef {
+    /// Unique static POI identifier.
     pub name: &'static str,
+    /// Structural layout archetype.
     pub structure: PoiStructure,
+    /// Static slice of loot entries.
     pub loot_table: &'static [PoiLootEntry],
+    /// Static slice of creature spawn specifications.
     pub creature_spawns: &'static [StaticPoiCreatureSpawn],
+    /// Minimum horizontal spacing between POIs in metres.
     pub min_spacing: u32,
 }
 
+/// Loaded registry of point-of-interest definitions.
 #[derive(Debug, Default, Clone)]
 pub struct PoiRegistry {
     pois: Vec<PoiDef>,
 }
 
 impl PoiRegistry {
+    /// Builds a [`PoiRegistry`] from compile-time static POI definitions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any POI fails [`Self::new`] validation.
     #[must_use]
     pub fn from_static_pois(pois: &'static [StaticPoiDef]) -> Self {
         Self::new(
@@ -98,6 +155,13 @@ impl PoiRegistry {
         )
     }
 
+    /// Validates and wraps a list of [`PoiDef`] entries into a [`PoiRegistry`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if any POI has an empty name, zero `min_spacing`, invalid structural
+    /// dimensions, out-of-range ruin `decay` (`0..=1`), or out-of-range loot
+    /// `probability` (`0..=1`).
     #[must_use]
     pub fn new(pois: Vec<PoiDef>) -> Self {
         for poi in &pois {
@@ -160,6 +224,15 @@ impl PoiRegistry {
         Self { pois }
     }
 
+    /// Parses a POI registry from TOML text containing `[[poi]]` entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`toml::de::Error`] if `input` is not valid POI registry TOML.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any parsed POI fails [`Self::new`] validation.
     pub fn from_toml_str(input: &str) -> Result<Self, toml::de::Error> {
         #[derive(Deserialize)]
         struct PoiTable {
@@ -170,17 +243,20 @@ impl PoiRegistry {
         Ok(Self::new(parsed.poi))
     }
 
+    /// Looks up a POI definition by its unique `name`.
     #[must_use]
     pub fn get_by_name(&self, name: &str) -> Option<&PoiDef> {
         self.pois.iter().find(|poi| poi.name == name)
     }
 
+    /// Iterates all registered [`PoiDef`] entries in definition order.
     pub fn iter(&self) -> impl Iterator<Item = &PoiDef> {
         self.pois.iter()
     }
 
+    /// Returns the number of registered POIs.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.pois.len()
     }
 
@@ -188,7 +264,7 @@ impl PoiRegistry {
     /// back empty means a truncated or misnamed asset, which callers check for
     /// rather than discovering later as a lookup failure.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.pois.is_empty()
     }
 }

@@ -400,6 +400,9 @@ berry_ration = "베리 전투식량"
 coal_chunk = "석탄 덩어리"
 furnace_core = "용광로 코어"
 steam_engine_parts = "증기 기관 부품"
+flesh = "살점"
+bone = "뼈"
+chitin = "키틴"
 
 [biome]
 desert = "사막"

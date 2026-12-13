@@ -9,12 +9,13 @@ use crate::ui::visuals::{accent_color, menu_backdrop_frame, translucent};
 
 /// Draws a smooth compute-style orbital arc spinner using `egui::Painter`.
 pub fn draw_orbital_spinner(ui: &mut egui::Ui, radius: f32, pulse_phase: f32) {
-    let diameter = radius * 2.0 + 8.0;
+    let diameter = radius.mul_add(2.0, 8.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(diameter), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     let center = rect.center();
+    #[expect(clippy::cast_possible_truncation)]
     let time = ui.ctx().input(|input| input.time as f32);
-    let base_angle = time * 2.8 + pulse_phase;
+    let base_angle = time.mul_add(2.8, pulse_phase);
 
     painter.circle_stroke(
         center,
@@ -27,7 +28,7 @@ pub fn draw_orbital_spinner(ui: &mut egui::Ui, radius: f32, pulse_phase: f32) {
         center,
         radius,
         base_angle,
-        base_angle + TAU * 0.34,
+        TAU.mul_add(0.34, base_angle),
         3.0,
         accent_color(),
     );
@@ -36,7 +37,7 @@ pub fn draw_orbital_spinner(ui: &mut egui::Ui, radius: f32, pulse_phase: f32) {
         center,
         radius * 0.66,
         -base_angle * 1.4,
-        -base_angle * 1.4 + TAU * 0.28,
+        TAU.mul_add(0.28, -base_angle * 1.4),
         2.0,
         translucent(160, 214, 255, 210),
     );
@@ -52,14 +53,14 @@ fn draw_arc(
     width: f32,
     color: Color32,
 ) {
-    const SEGMENTS: usize = 20;
+    const SEGMENTS: u8 = 20;
     let points = (0..=SEGMENTS)
         .map(|step| {
-            let t = step as f32 / SEGMENTS as f32;
-            let angle = start_angle + (end_angle - start_angle) * t;
+            let t = f32::from(step) / f32::from(SEGMENTS);
+            let angle = (end_angle - start_angle).mul_add(t, start_angle);
             Pos2::new(
-                center.x + angle.cos() * radius,
-                center.y + angle.sin() * radius,
+                angle.cos().mul_add(radius, center.x),
+                angle.sin().mul_add(radius, center.y),
             )
         })
         .collect::<Vec<_>>();

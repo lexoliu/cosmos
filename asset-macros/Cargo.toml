@@ -16,3 +16,6 @@ proc-macro2.workspace = true
 quote.workspace = true
 syn = { version = "2", default-features = false, features = ["parsing"] }
 toml.workspace = true
+
+[lints]
+workspace = true

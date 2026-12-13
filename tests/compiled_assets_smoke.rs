@@ -1,3 +1,5 @@
+//! Smoke tests validating compile-time expanded TOML asset registries.
+
 use cosmos_asset_macros::cosmos_asset;
 use cosmos_compiled_assets as compiled_assets;
 use cosmos_core::behavior::BehaviorTreeRegistry;

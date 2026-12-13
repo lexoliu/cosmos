@@ -19,3 +19,6 @@ cosmos-simulate = { path = "../simulate" }
 [dev-dependencies]
 blake3.workspace = true
 proptest.workspace = true
+
+[lints]
+workspace = true

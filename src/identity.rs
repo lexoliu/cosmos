@@ -71,6 +71,10 @@ pub fn format_short_code(code: IdentityCode) -> String {
 
 /// Parses a friend/player short code (`COSMOS-R5FS5HA2PUI2W` or legacy
 /// hyphenated `COSMOS-XXXX-XXXX-XXXXX`), normalizing ASCII case and whitespace.
+///
+/// # Errors
+///
+/// Returns [`IdentityError`] if `input` is not a valid identity short code.
 pub fn parse_short_code(input: &str) -> Result<IdentityCode, IdentityError> {
     input.trim().to_ascii_uppercase().parse::<IdentityCode>()
 }
@@ -98,6 +102,10 @@ impl LocalIdentity {
     }
 
     /// Loads `path` or generates and persists a fresh Ed25519 key pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading an existing keyfile or creating/writing `path` fails.
     pub fn load_or_generate(path: &Path) -> anyhow::Result<Self> {
         if path.exists() {
             return Self::load(path);
@@ -115,6 +123,10 @@ impl LocalIdentity {
     }
 
     /// Loads and validates a 32-byte Ed25519 secret key from `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading `path` fails or its byte length is not 32 bytes.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let bytes =
             std::fs::read(path).with_context(|| format!("read identity key {}", path.display()))?;
@@ -135,6 +147,10 @@ impl LocalIdentity {
     /// Derives the 24-word English BIP-39 mnemonic phrase for this identity.
     ///
     /// Callers must display this once to the user and never persist it on disk.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the 32-byte secret key fails BIP-39 mnemonic encoding (unreachable).
     #[must_use]
     pub fn export_mnemonic(&self) -> String {
         Mnemonic::from_entropy(&self.signing_key.to_bytes())
@@ -143,6 +159,11 @@ impl LocalIdentity {
     }
 
     /// Deterministically rebuilds a [`LocalIdentity`] from a 24-word BIP-39 mnemonic.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityRecoveryError`] if the phrase does not have 24 valid
+    /// English BIP-39 words or fails checksum/entropy validation.
     pub fn from_mnemonic(phrase: &str) -> Result<Self, IdentityRecoveryError> {
         let words = phrase.split_whitespace().collect::<Vec<_>>();
         if words.len() != MNEMONIC_WORD_COUNT {
@@ -167,6 +188,10 @@ impl LocalIdentity {
     }
 
     /// Exports the 32-byte private key file to `dest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if creating parent directories or writing `dest` fails.
     pub fn export_keyfile(&self, dest: &Path) -> anyhow::Result<()> {
         if let Some(parent) = dest.parent()
             && !parent.as_os_str().is_empty()
@@ -181,6 +206,10 @@ impl LocalIdentity {
 
     /// Saves this identity into `target`, renaming any pre-existing `target` to
     /// `identity.key.bak.<timestamp>` before writing so no key is overwritten.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if creating directories, backing up `target`, or writing fails.
     pub fn write_with_backup(&self, target: &Path) -> anyhow::Result<Option<PathBuf>> {
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
@@ -196,6 +225,10 @@ impl LocalIdentity {
 
     /// Imports an external keyfile from `source` into `target`, backing up any
     /// previous key at `target` to `identity.key.bak.<timestamp>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if loading `source` or writing/backing up `target` fails.
     pub fn import_keyfile_with_backup(
         source: &Path,
         target: &Path,
@@ -207,6 +240,10 @@ impl LocalIdentity {
 
     /// Restores an identity from a 24-word BIP-39 `phrase` into `target`,
     /// backing up any previous key at `target` to `identity.key.bak.<timestamp>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `phrase` is invalid or writing/backing up `target` fails.
     pub fn import_mnemonic_with_backup(
         phrase: &str,
         target: &Path,
@@ -302,6 +339,10 @@ pub struct FriendList {
 
 impl FriendList {
     /// Loads `path` or returns an empty friend list when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or parsing `path` fails.
     pub fn load_or_default(path: &Path) -> anyhow::Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
@@ -316,6 +357,14 @@ impl FriendList {
     }
 
     /// Persists the friend list to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if creating parent directories, serializing, or writing `path` fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `path` has no parent directory.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         let Some(parent) = path.parent() else {
             panic!("friends path {} has no parent directory", path.display());
@@ -372,6 +421,10 @@ struct FriendListFile {
 }
 
 /// Returns the default path for the local Ed25519 private key file.
+///
+/// # Panics
+///
+/// Panics if the platform data directory is unavailable.
 #[must_use]
 pub fn default_identity_path() -> PathBuf {
     dirs::data_dir()
@@ -381,6 +434,10 @@ pub fn default_identity_path() -> PathBuf {
 }
 
 /// Returns the default path for the client-side friend list file.
+///
+/// # Panics
+///
+/// Panics if the platform data directory is unavailable.
 #[must_use]
 pub fn default_friends_path() -> PathBuf {
     dirs::data_dir()

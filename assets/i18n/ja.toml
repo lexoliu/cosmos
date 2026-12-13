@@ -400,6 +400,9 @@ berry_ration = "ベリー携帯食"
 coal_chunk = "石炭塊"
 furnace_core = "炉コア"
 steam_engine_parts = "蒸気機関部品"
+flesh = "肉"
+bone = "骨"
+chitin = "キチン質"
 
 [biome]
 desert = "砂漠"

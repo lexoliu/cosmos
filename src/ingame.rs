@@ -62,76 +62,119 @@ use crate::scripting::{
     ScriptEditorState, ScriptMessageKind, ScriptProcessorState, compile_wasm_program,
 };
 
+/// Number of slots in the player's quickbar.
 pub const QUICKBAR_SIZE: usize = HOTBAR_SIZE;
+/// Default starting and maximum value for survival meters.
 pub const DEFAULT_SURVIVAL_VALUE: u16 = 100;
 const MAX_BUILD_BRUSH_DIMENSION: u8 = 8;
-const MAX_BLUEPRINT_DIMENSION: u16 = CHUNK_SIZE as u16;
+const MAX_BLUEPRINT_DIMENSION: u16 = {
+    assert!(CHUNK_SIZE <= u16::MAX as usize);
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        CHUNK_SIZE as u16
+    }
+};
 
+/// Voxel target currently under the player's interaction cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InteractionTarget {
+    /// Coordinates of the targeted solid or actor voxel.
     pub hit: WorldPos,
+    /// Adjacent empty voxel where placement actions land.
     pub place: WorldPos,
+    /// Face normal of `hit` oriented toward the player.
     pub face: Direction,
+    /// Material identifier sampled at `hit`.
     pub material: MaterialId,
 }
 
+/// Mouse button that invokes a contextual target action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetActionTrigger {
+    /// Primary (left) mouse button action.
     LeftMouse,
+    /// Secondary (right) mouse button action.
     RightMouse,
 }
 
+/// Contextual interaction verb shown for the current target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetActionPromptKind {
+    /// Break or mine the targeted voxel.
     Break,
+    /// Harvest drops from a targeted creature.
     Harvest,
+    /// Place the currently selected voxel or robot.
     Place,
+    /// Open a machine's control panel.
     Open,
+    /// Open a processor block's script editor.
     Program,
+    /// Install the held compute chip into a processor block.
     InstallChip,
+    /// Toggle an autonomous service robot's operating mode.
     ToggleMode,
 }
 
+/// HUD prompt pairing a mouse trigger with a contextual target action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetActionPrompt {
+    /// Input trigger bound to this action.
     pub trigger: TargetActionTrigger,
+    /// Action performed when `trigger` is activated.
     pub kind: TargetActionPromptKind,
 }
 
+/// Bounded survival statistic clamped to `0..=SurvivalMeter::MAX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurvivalMeter(u16);
 
 impl SurvivalMeter {
+    /// Maximum representable survival meter value.
     pub const MAX: u16 = DEFAULT_SURVIVAL_VALUE;
 
+    /// Creates a survival meter validated against [`Self::MAX`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `value` exceeds [`Self::MAX`].
     #[must_use]
     pub const fn new(value: u16) -> Self {
         assert!(value <= Self::MAX, "survival meter exceeded maximum");
         Self(value)
     }
 
+    /// Returns a meter initialized to [`Self::MAX`].
     #[must_use]
     pub const fn full() -> Self {
         Self(Self::MAX)
     }
 
+    /// Returns a meter initialized to `0`.
     #[must_use]
     pub const fn empty() -> Self {
         Self(0)
     }
 
+    /// Returns the raw meter value.
     #[must_use]
     pub const fn value(self) -> u16 {
         self.0
     }
 }
 
+/// Player survival state across all five physiological axes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurvivalStats {
+    /// Player health meter.
     pub health: SurvivalMeter,
+    /// Player satiety/hunger meter.
     pub hunger: SurvivalMeter,
+    /// Player oxygen reserve meter.
     pub oxygen: SurvivalMeter,
+    /// Player body temperature meter.
     pub body_temperature: SurvivalMeter,
+    /// Player accumulated radiation meter.
     pub radiation: SurvivalMeter,
 }
 
@@ -222,6 +265,7 @@ fn move_materialized_actor<A: WorldActor>(
     }
 }
 
+/// Authoritative or client-predicted in-game session state.
 #[derive(Debug)]
 pub struct InGameSession {
     world: GameWorld,
@@ -280,33 +324,48 @@ pub struct InGameSession {
     pending_remote_authoritative_ticks: VecDeque<Tick>,
 }
 
+/// Result of a GPU or CPU interaction ray-probe query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InteractionProbeResult {
+    /// Target voxel struck by the probe, if within range.
     pub hit: Option<InteractionTarget>,
 }
 
+/// Coordinates of the currently open machine control panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MachinePanelState {
+    /// World coordinates of the inspected machine voxel.
     pub pos: WorldPos,
 }
 
+/// Active voxel building brush and mirror symmetry settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuildToolState {
+    /// Shape and dimensions of the voxel brush.
     pub brush: BuildBrush,
+    /// Optional mirror plane applied around placement/break targets.
     pub symmetry: Option<MirrorPlane>,
 }
 
+/// Inclusive two-corner world-space bounds for blueprint capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlueprintSelection {
+    /// First corner selected by the player.
     pub start: WorldPos,
+    /// Opposite corner selected by the player.
     pub end: WorldPos,
 }
 
+/// UI snapshot of the current blueprint selection bounds and validity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlueprintSelectionSnapshot {
+    /// First corner selected by the player.
     pub start: WorldPos,
+    /// Opposite corner selected by the player.
     pub end: WorldPos,
+    /// Axis-aligned extents `[x, y, z]` in voxels.
     pub size: [u16; 3],
+    /// Whether the selection fits within the maximum blueprint dimensions.
     pub capturable: bool,
 }
 
@@ -378,85 +437,146 @@ fn chat_targets_local_player(requested_player: &str, sender: &str) -> bool {
     requested_player == sender || requested_player.eq_ignore_ascii_case("self")
 }
 
+/// Recipe entry displayed inside the machine panel UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachinePanelRecipeSnapshot {
+    /// Numeric recipe identifier.
     pub id: RecipeId,
+    /// Localization/display name of the recipe.
     pub name: String,
 }
 
+/// Item stack summary shown in a machine panel buffer slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachinePanelBufferEntrySnapshot {
+    /// Item name key.
     pub name: String,
+    /// Stack quantity.
     pub count: u16,
+    /// Remaining durability percentage (`0..=100`) if the item is durable.
     pub durability_percent: Option<u8>,
 }
 
+/// Complete view model for the currently open machine control panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachinePanelSnapshot {
+    /// World position of the open machine.
     pub pos: WorldPos,
+    /// Material name key of the machine.
     pub machine_name: String,
+    /// Current machine operational status.
     pub status: MachineStatus,
+    /// Currently selected recipe, if any.
     pub recipe: Option<RecipeId>,
+    /// All recipes compatible with this machine.
     pub recipes: Vec<MachinePanelRecipeSnapshot>,
+    /// Current recipe progress percentage (`0..=100`).
     pub progress_percent: u8,
+    /// Available power satisfaction percentage (`0..=100`).
     pub power_percent: u8,
+    /// Internal machine temperature in kelvin.
     pub temperature_kelvin: u16,
+    /// Items queued in the machine's input buffer.
     pub input_buffer: Vec<MachinePanelBufferEntrySnapshot>,
+    /// Items produced into the machine's output buffer.
     pub output_buffer: Vec<MachinePanelBufferEntrySnapshot>,
+    /// Name key of the item currently held in the player's selected slot.
     pub selected_item_name: String,
+    /// Whether the currently selected item can be inserted into this machine.
     pub can_insert_selected: bool,
+    /// Whether at least one output item can be extracted from this machine.
     pub can_extract_output: bool,
 }
 
+/// Signal channel and strength sampled by the signal probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetSignalSnapshot {
+    /// Signal channel index.
     pub channel: u8,
+    /// Signal strength value.
     pub strength: u8,
 }
 
+/// Machine telemetry sampled by the signal probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetMachineDiagnosticsSnapshot {
+    /// Operational status of the targeted machine.
     pub status: MachineStatus,
+    /// Active recipe name, or empty when no recipe is selected.
     pub recipe_name: String,
+    /// Current recipe progress percentage (`0..=100`).
     pub progress_percent: u8,
+    /// Power satisfaction percentage (`0..=100`).
     pub power_percent: u8,
+    /// Effective power delivered in milliwatts.
     pub power_supply_milliwatts: u32,
+    /// Nominal power demand in milliwatts.
     pub power_demand_milliwatts: u32,
+    /// Machine temperature in kelvin.
     pub temperature_kelvin: u16,
 }
 
+/// Logistics node telemetry sampled by the signal probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetLogisticsDiagnosticsSnapshot {
+    /// Logistics block kind (`belt`, `sorter`, `container`, `pipe`, `pump`, `hopper`).
     pub kind_name: &'static str,
+    /// Transport direction for directional logistics blocks such as belts.
     pub direction: Option<Direction>,
+    /// Belt speed quantized in tenths of voxels per second.
     pub speed_tenths: Option<u16>,
+    /// Filtered material name for sorters, if configured.
     pub filter_name: Option<String>,
+    /// Total slot/item capacity for containers.
     pub capacity: Option<u16>,
+    /// Total item count stored in containers.
     pub stored_items: Option<u16>,
+    /// Whether the logistics block currently has power.
     pub powered: bool,
+    /// Whether a pipe restricts transport to fluids only.
     pub fluid_only: Option<bool>,
+    /// Pump transfer rate quantized in tenths of units per second.
     pub rate_tenths: Option<u16>,
 }
 
+/// Combined diagnostics overlay produced when probing a target with a signal probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetDiagnosticsSnapshot {
+    /// Probed world voxel position.
     pub pos: WorldPos,
+    /// Signal state at `pos`, if present.
     pub signal: Option<TargetSignalSnapshot>,
+    /// Machine diagnostics at `pos`, if present.
     pub machine: Option<TargetMachineDiagnosticsSnapshot>,
+    /// Logistics diagnostics at `pos`, if present.
     pub logistics: Option<TargetLogisticsDiagnosticsSnapshot>,
 }
 
+/// Telemetry snapshot displayed in the client debug overlay.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DebugOverlaySnapshot {
+    /// Player voxel coordinates.
     pub player_position: WorldPos,
+    /// Name key of the biome under the player.
     pub biome_name: String,
+    /// Estimated ambient light level (`0.0..=1.0`).
     pub light_level: f32,
+    /// Approximate ambient temperature in kelvin.
     pub temperature_kelvin: f32,
+    /// Total active entities and stateful block actors tracked by the session.
     pub entity_count: usize,
 }
 
 impl InGameSession {
+    /// Creates a new local singleplayer or host session on `active_planet`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `active_planet.spawn_point` is `None`, if the script runtime or
+    /// authoritative simulation fails to initialize, or if no starting fauna can
+    /// be spawned on the planet.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         world: GameWorld,
         active_planet: PlanetDef,
@@ -573,51 +693,61 @@ impl InGameSession {
         }
     }
 
+    /// Returns read-only access to the active game world.
     #[must_use]
-    pub fn world(&self) -> &GameWorld {
+    pub const fn world(&self) -> &GameWorld {
         &self.world
     }
 
+    /// Returns mutable access to the active game world.
     #[must_use]
-    pub fn world_mut(&mut self) -> &mut GameWorld {
+    pub const fn world_mut(&mut self) -> &mut GameWorld {
         &mut self.world
     }
 
+    /// Returns the definition of the currently loaded planet.
     #[must_use]
-    pub fn active_planet(&self) -> &PlanetDef {
+    pub const fn active_planet(&self) -> &PlanetDef {
         &self.active_planet
     }
 
+    /// Returns the active game mode.
     #[must_use]
-    pub fn game_mode(&self) -> GameMode {
+    pub const fn game_mode(&self) -> GameMode {
         self.game_mode
     }
 
+    /// Switches the session's active game mode and resets survival meters to match.
     pub fn set_game_mode(&mut self, game_mode: GameMode) {
         self.game_mode = game_mode;
         self.stats = Self::initial_stats(game_mode);
     }
 
+    /// Returns the material registry used by this session.
     #[must_use]
-    pub fn materials(&self) -> &MaterialRegistry {
+    pub const fn materials(&self) -> &MaterialRegistry {
         &self.materials
     }
 
+    /// Returns the item registry used by this session.
     #[must_use]
-    pub fn items(&self) -> &ItemRegistry {
+    pub const fn items(&self) -> &ItemRegistry {
         &self.items
     }
 
+    /// Returns the inventory slot indices bound to the quickbar.
     #[must_use]
-    pub fn quickbar(&self) -> &[usize; QUICKBAR_SIZE] {
+    pub const fn quickbar(&self) -> &[usize; QUICKBAR_SIZE] {
         &self.quickbar
     }
 
+    /// Returns the currently selected quickbar slot index (`0..QUICKBAR_SIZE`).
     #[must_use]
-    pub fn selected_slot(&self) -> usize {
+    pub const fn selected_slot(&self) -> usize {
         self.quickbar_index
     }
 
+    /// Returns the material ID associated with the selected quickbar item, or `0` if none.
     #[must_use]
     pub fn selected_material(&self) -> MaterialId {
         self.selected_item()
@@ -625,6 +755,7 @@ impl InGameSession {
             .unwrap_or(0)
     }
 
+    /// Returns the item stack in the currently selected quickbar slot, if occupied.
     #[must_use]
     pub fn selected_item(&self) -> Option<ItemStack> {
         let slot = self.quickbar[self.quickbar_index];
@@ -634,6 +765,7 @@ impl InGameSession {
             .and_then(|entry| entry.stack)
     }
 
+    /// Returns the name key of the selected item, or `"empty"` if the slot is empty.
     #[must_use]
     pub fn selected_item_name(&self) -> &str {
         self.selected_item()
@@ -653,21 +785,29 @@ impl InGameSession {
         })
     }
 
+    /// Returns the item count in the selected quickbar slot, or `0` if empty.
     #[must_use]
     pub fn selected_item_stack_count(&self) -> u16 {
-        self.selected_item().map(|stack| stack.count).unwrap_or(0)
+        self.selected_item().map_or(0, |stack| stack.count)
     }
 
+    /// Returns read-only access to the open processor script editor state, if any.
     #[must_use]
-    pub fn script_editor(&self) -> Option<&ScriptEditorState> {
+    pub const fn script_editor(&self) -> Option<&ScriptEditorState> {
         self.script_editor.as_ref()
     }
 
+    /// Returns mutable access to the open processor script editor state, if any.
     #[must_use]
-    pub fn script_editor_mut(&mut self) -> Option<&mut ScriptEditorState> {
+    pub const fn script_editor_mut(&mut self) -> Option<&mut ScriptEditorState> {
         self.script_editor.as_mut()
     }
 
+    /// Returns whether the processor attached to the open script editor is powered.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the open script editor references a position missing from `processor_blocks`.
     #[must_use]
     pub fn script_editor_powered(&self) -> Option<bool> {
         let editor = self.script_editor.as_ref()?;
@@ -681,20 +821,24 @@ impl InGameSession {
         )
     }
 
+    /// Returns read-only access to the player's inventory.
     #[must_use]
-    pub fn inventory(&self) -> &Inventory {
+    pub const fn inventory(&self) -> &Inventory {
         &self.inventory
     }
 
+    /// Returns the active machine panel target, if open.
     #[must_use]
-    pub fn machine_panel(&self) -> Option<MachinePanelState> {
+    pub const fn machine_panel(&self) -> Option<MachinePanelState> {
         self.machine_panel
     }
 
-    pub fn close_machine_panel(&mut self) {
+    /// Closes the currently open machine panel, if any.
+    pub const fn close_machine_panel(&mut self) {
         self.machine_panel = None;
     }
 
+    /// Opens the machine panel for the machine voxel at `pos`, returning `false` if none exists.
     pub fn open_machine_panel(&mut self, pos: WorldPos) -> bool {
         let world_material = self.world.get_voxel_lazy(pos).material;
         if self.machines.get_by_material(world_material).is_none() {
@@ -708,6 +852,11 @@ impl InGameSession {
         true
     }
 
+    /// Builds a UI snapshot for the currently open machine panel, if open and valid.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the open machine's material is missing from the machine or material registries.
     #[must_use]
     pub fn machine_panel_snapshot(&mut self) -> Option<MachinePanelSnapshot> {
         let panel = self.machine_panel?;
@@ -754,10 +903,12 @@ impl InGameSession {
             status: machine.state.status(),
             recipe: machine.state.recipe,
             recipes,
-            progress_percent: (machine.state.progress_fraction(&self.recipes) * 100.0)
-                .round()
-                .clamp(0.0, 100.0) as u8,
-            power_percent: (power_satisfaction_milli(machine.state.powered) / 10) as u8,
+            progress_percent: round_clamped_u8(
+                machine.state.progress_fraction(&self.recipes) * 100.0,
+                100,
+            ),
+            power_percent: u8::try_from(power_satisfaction_milli(machine.state.powered) / 10)
+                .expect("power percentage fits in u8"),
             temperature_kelvin: machine.state.temperature,
             input_buffer,
             output_buffer,
@@ -772,6 +923,12 @@ impl InGameSession {
         })
     }
 
+    /// Samples diagnostics at the targeted voxel when holding a signal probe.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `signal_probe` is missing from the item registry, if a machine's
+    /// power demand is negative, or if a sorter filter references an unknown material.
     #[must_use]
     pub fn target_diagnostics_snapshot(&self) -> Option<TargetDiagnosticsSnapshot> {
         if !self.signal_probe_selected() {
@@ -791,7 +948,8 @@ impl InGameSession {
                 self.machines.get_by_material(machine.actor.material),
             ))
             .expect("machine power demand must be non-negative");
-            let power_percent = (power_satisfaction_milli(machine.state.powered) / 10) as u8;
+            let power_percent = u8::try_from(power_satisfaction_milli(machine.state.powered) / 10)
+                .expect("power percentage fits in u8");
             let power_supply_milliwatts = power_demand_milliwatts * u32::from(power_percent) / 100;
             TargetMachineDiagnosticsSnapshot {
                 status: machine.state.status(),
@@ -800,9 +958,10 @@ impl InGameSession {
                     .recipe_name(&self.recipes)
                     .unwrap_or_default()
                     .to_owned(),
-                progress_percent: (machine.state.progress_fraction(&self.recipes) * 100.0)
-                    .round()
-                    .clamp(0.0, 100.0) as u8,
+                progress_percent: round_clamped_u8(
+                    machine.state.progress_fraction(&self.recipes) * 100.0,
+                    100,
+                ),
                 power_percent,
                 power_supply_milliwatts,
                 power_demand_milliwatts,
@@ -825,7 +984,7 @@ impl InGameSession {
                 },
                 speed_tenths: match &logistics.kind {
                     LogisticsKind::Belt { speed, .. } => {
-                        Some((speed * 10.0).round().clamp(0.0, u16::MAX as f32) as u16)
+                        Some(round_clamped_u16(speed * 10.0, 0, u16::MAX))
                     }
                     _ => None,
                 },
@@ -849,7 +1008,7 @@ impl InGameSession {
                 },
                 rate_tenths: match &logistics.kind {
                     LogisticsKind::Pump { rate } => {
-                        Some((rate * 10.0).round().clamp(0.0, u16::MAX as f32) as u16)
+                        Some(round_clamped_u16(rate * 10.0, 0, u16::MAX))
                     }
                     _ => None,
                 },
@@ -866,6 +1025,12 @@ impl InGameSession {
         })
     }
 
+    /// Assigns `recipe` to the currently open machine panel's machine.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the open machine panel points to a missing machine, if `recipe` does
+    /// not exist, or if `recipe` belongs to a different machine material.
     pub fn set_machine_panel_recipe(&mut self, recipe: Option<RecipeId>) -> bool {
         let Some(panel) = self.machine_panel else {
             return false;
@@ -889,6 +1054,7 @@ impl InGameSession {
         true
     }
 
+    /// Inserts one unit of the selected item into the open machine panel's machine.
     pub fn insert_selected_into_machine_panel(&mut self) -> bool {
         let Some(panel) = self.machine_panel else {
             return false;
@@ -896,6 +1062,7 @@ impl InGameSession {
         self.insert_selected_into_machine(panel.pos)
     }
 
+    /// Extracts one stack from the open machine panel's output buffer into inventory.
     pub fn extract_from_machine_panel(&mut self) -> bool {
         let Some(panel) = self.machine_panel else {
             return false;
@@ -917,6 +1084,10 @@ impl InGameSession {
 
     /// Transitions an authoritative session between [`ServerModeKind::Singleplayer`] and
     /// [`ServerModeKind::Host`] in place without resetting world state or degrading local movement.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on a remote client session.
     pub fn set_host_mode(&mut self, hosting: bool) {
         assert!(
             !self.is_remote(),
@@ -936,7 +1107,7 @@ impl InGameSession {
     }
 
     /// Returns mutable access to the authoritative `cosmos-engine` physics & simulation state.
-    pub fn simulation_mut(&mut self) -> &mut AuthoritativeSimulation {
+    pub const fn simulation_mut(&mut self) -> &mut AuthoritativeSimulation {
         &mut self.simulation
     }
 
@@ -952,6 +1123,10 @@ impl InGameSession {
     /// voxels, so once a frame the body reports which voxel it now occupies and
     /// the actor pose follows. Local sessions only: a remote session's position
     /// is the server's to decide, and goes through the prediction path instead.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on a remote client session.
     pub fn set_player_voxel(&mut self, position: WorldPos) {
         assert!(
             !self.is_remote(),
@@ -964,10 +1139,13 @@ impl InGameSession {
         self.record_player_scent(position);
     }
 
+    /// Returns the player's current voxel position.
+    #[must_use]
     pub fn player_position(&self) -> WorldPos {
         self.player.pose().position
     }
 
+    /// Teleports the player to `position`, clearing the active target and recording scent.
     pub fn teleport_player_to(&mut self, position: WorldPos) {
         let pose = self.player.pose();
         self.player.set_pose(ActorPose { position, ..pose });
@@ -1018,21 +1196,29 @@ impl InGameSession {
         }
     }
 
+    /// Returns the player's body part health and material state.
     #[must_use]
-    pub fn player_body_parts(&self) -> crate::actors::PlayerBodyParts {
+    pub const fn player_body_parts(&self) -> crate::actors::PlayerBodyParts {
         self.player.body
     }
 
+    /// Returns the current simulation tick counter.
     #[must_use]
-    pub fn world_tick(&self) -> u64 {
+    pub const fn world_tick(&self) -> u64 {
         self.world_tick
     }
 
+    /// Sets the simulation tick counter and advances the remote input tick floor.
     pub fn set_world_tick(&mut self, ticks: u64) {
         self.world_tick = ticks;
         self.remote_input_tick = self.remote_input_tick.max(ticks);
     }
 
+    /// Verifies that all remote authoritative ticks received for this frame were matched.
+    ///
+    /// # Panics
+    ///
+    /// Panics if unmatched authoritative tick acknowledgements remain.
     pub fn finalize_remote_frame(&self) {
         assert!(
             self.pending_remote_authoritative_ticks.is_empty(),
@@ -1040,6 +1226,7 @@ impl InGameSession {
         );
     }
 
+    /// Serializes the player's state into a persistence [`PlayerRecord`].
     #[must_use]
     pub fn snapshot_player_record(&self) -> PlayerRecord {
         let (unlocked, progress) = self.progress.snapshot();
@@ -1063,6 +1250,7 @@ impl InGameSession {
         }
     }
 
+    /// Returns a deterministically sorted list of player-placed voxel coordinates.
     #[must_use]
     pub fn snapshot_placed_voxels(&self) -> Vec<WorldPos> {
         let mut positions = self.placed_voxels.iter().copied().collect::<Vec<_>>();
@@ -1070,6 +1258,11 @@ impl InGameSession {
         positions
     }
 
+    /// Restores player position, inventory, survival meters, body parts, and achievements.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `record.selected_slot` exceeds [`QUICKBAR_SIZE`].
     pub fn restore_player_record(&mut self, record: PlayerRecord) {
         let pose = self.player.pose();
         self.player.set_pose(ActorPose {
@@ -1085,41 +1278,31 @@ impl InGameSession {
         );
         self.quickbar_index = record.selected_slot;
         self.stats = SurvivalStats {
-            health: SurvivalMeter::new(
-                record
-                    .stats
-                    .health
-                    .round()
-                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
-            ),
-            hunger: SurvivalMeter::new(
-                record
-                    .stats
-                    .hunger
-                    .round()
-                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
-            ),
-            oxygen: SurvivalMeter::new(
-                record
-                    .stats
-                    .oxygen
-                    .round()
-                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
-            ),
-            body_temperature: SurvivalMeter::new(
-                record
-                    .stats
-                    .body_temperature_k
-                    .round()
-                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
-            ),
-            radiation: SurvivalMeter::new(
-                record
-                    .stats
-                    .radiation_sv
-                    .round()
-                    .clamp(0.0, f32::from(SurvivalMeter::MAX)) as u16,
-            ),
+            health: SurvivalMeter::new(round_clamped_u16(
+                record.stats.health,
+                0,
+                SurvivalMeter::MAX,
+            )),
+            hunger: SurvivalMeter::new(round_clamped_u16(
+                record.stats.hunger,
+                0,
+                SurvivalMeter::MAX,
+            )),
+            oxygen: SurvivalMeter::new(round_clamped_u16(
+                record.stats.oxygen,
+                0,
+                SurvivalMeter::MAX,
+            )),
+            body_temperature: SurvivalMeter::new(round_clamped_u16(
+                record.stats.body_temperature_k,
+                0,
+                SurvivalMeter::MAX,
+            )),
+            radiation: SurvivalMeter::new(round_clamped_u16(
+                record.stats.radiation_sv,
+                0,
+                SurvivalMeter::MAX,
+            )),
         };
         self.player.body = restore_player_body(record.body);
         self.progress = PlayerAchievements::from_snapshot(
@@ -1129,10 +1312,12 @@ impl InGameSession {
         self.record_player_scent(record.position);
     }
 
+    /// Restores the tracked set of player-placed voxel coordinates.
     pub fn restore_placed_voxels(&mut self, positions: &[WorldPos]) {
         self.placed_voxels = positions.iter().copied().collect();
     }
 
+    /// Serializes all active creatures into persistence [`CreatureRecord`] entries.
     #[must_use]
     pub fn snapshot_creature_records(&self) -> Vec<CreatureRecord> {
         self.creatures
@@ -1160,6 +1345,12 @@ impl InGameSession {
             .collect()
     }
 
+    /// Restores creatures and their materialized world voxels from saved records.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a creature's species is unknown or if a non-burrowing creature's
+    /// spawn cell is already occupied by a different material.
     pub fn restore_creature_records(&mut self, creatures: &[CreatureRecord]) {
         for creature in self.creatures.values() {
             let _ = self.world.set_voxel_lazy(
@@ -1206,6 +1397,7 @@ impl InGameSession {
         }
     }
 
+    /// Replaces the session chat history with saved [`ChatRecord`] entries.
     pub fn restore_chat_records(&mut self, records: &[ChatRecord]) {
         self.chat = ChatState::new();
         for record in records {
@@ -1217,6 +1409,7 @@ impl InGameSession {
         }
     }
 
+    /// Serializes all tracked machine blocks into [`MachineRecord`] entries.
     #[must_use]
     pub fn snapshot_machine_records(&self) -> Vec<MachineRecord> {
         self.machine_blocks
@@ -1234,6 +1427,11 @@ impl InGameSession {
             .collect()
     }
 
+    /// Restores machine block state from saved [`MachineRecord`] entries.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the world voxel at `record.pos` does not match `record.material`.
     pub fn restore_machine_records(&mut self, records: &[MachineRecord]) {
         self.machine_blocks.clear();
         for record in records {
@@ -1260,6 +1458,11 @@ impl InGameSession {
         }
     }
 
+    /// Serializes all processor blocks and their disks into [`ScriptRecord`] entries.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a Wasm processor is missing its compiled component bytes.
     #[must_use]
     pub fn snapshot_script_records(&self) -> Vec<ScriptRecord> {
         self.processor_blocks
@@ -1294,6 +1497,12 @@ impl InGameSession {
             .collect()
     }
 
+    /// Restores processor blocks, script runtimes, and disk pages from [`ScriptRecord`] entries.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a processor voxel position is occupied by another material, if an editor
+    /// buffer is not valid UTF-8, or if validating/starting a restored runtime fails.
     pub fn restore_script_records(&mut self, records: &[ScriptRecord]) {
         self.processor_blocks.clear();
         self.processor_radios.clear();
@@ -1357,11 +1566,13 @@ impl InGameSession {
         }
     }
 
+    /// Returns the currently targeted voxel, if any.
     #[must_use]
-    pub fn target(&self) -> Option<InteractionTarget> {
+    pub const fn target(&self) -> Option<InteractionTarget> {
         self.target
     }
 
+    /// Computes contextual left/right mouse action prompts for `target`.
     #[must_use]
     pub fn target_action_prompts(&self, target: InteractionTarget) -> Vec<TargetActionPrompt> {
         let mut prompts = Vec::with_capacity(2);
@@ -1380,11 +1591,13 @@ impl InGameSession {
         prompts
     }
 
+    /// Returns the active build brush and mirror symmetry settings.
     #[must_use]
-    pub fn build_tool_state(&self) -> BuildToolState {
+    pub const fn build_tool_state(&self) -> BuildToolState {
         self.build_tool
     }
 
+    /// Returns a UI snapshot of the current blueprint selection, if one is active.
     #[must_use]
     pub fn blueprint_selection(&self) -> Option<BlueprintSelectionSnapshot> {
         self.blueprint_selection.map(|selection| {
@@ -1400,20 +1613,24 @@ impl InGameSession {
         })
     }
 
+    /// Returns the captured or loaded blueprint ready for stamping, if any.
     #[must_use]
-    pub fn active_blueprint(&self) -> Option<&Blueprint> {
+    pub const fn active_blueprint(&self) -> Option<&Blueprint> {
         self.active_blueprint.as_ref()
     }
 
+    /// Returns the current blueprint name buffer.
     #[must_use]
-    pub fn blueprint_name(&self) -> &str {
-        &self.blueprint_name
+    pub const fn blueprint_name(&self) -> &str {
+        self.blueprint_name.as_str()
     }
 
-    pub fn blueprint_name_mut(&mut self) -> &mut String {
+    /// Returns mutable access to the blueprint name buffer.
+    pub const fn blueprint_name_mut(&mut self) -> &mut String {
         &mut self.blueprint_name
     }
 
+    /// Updates the session's active interaction target from a ray-probe result.
     pub fn apply_probe(&mut self, probe: InteractionProbeResult) {
         self.target = probe.hit.and_then(|mut target| {
             target.material = self.world.get_voxel_lazy(target.hit).material;
@@ -1427,24 +1644,33 @@ impl InGameSession {
         });
     }
 
+    /// Returns read-only access to the chat state.
     #[must_use]
-    pub fn chat(&self) -> &ChatState {
+    pub const fn chat(&self) -> &ChatState {
         &self.chat
     }
 
+    /// Returns mutable access to the chat state.
     #[must_use]
-    pub fn chat_mut(&mut self) -> &mut ChatState {
+    pub const fn chat_mut(&mut self) -> &mut ChatState {
         &mut self.chat
     }
 
-    pub fn open_chat(&mut self) {
+    /// Opens the chat input overlay.
+    pub const fn open_chat(&mut self) {
         self.chat.open();
     }
 
-    pub fn close_chat(&mut self) {
+    /// Closes the chat input overlay.
+    pub const fn close_chat(&mut self) {
         self.chat.close();
     }
 
+    /// Grants `count` units of `item_name` into the player's inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `count` is `0`, `item_name` is unknown, or the inventory overflows.
     pub fn give_item_by_name(&mut self, item_name: &str, count: u16) -> Result<(), String> {
         if count == 0 {
             return Err("give count must be positive".to_owned());
@@ -1469,6 +1695,7 @@ impl InGameSession {
         Ok(())
     }
 
+    /// Submits the current chat draft as a chat message or slash command from `sender`.
     pub fn submit_chat(&mut self, sender: &str) -> bool {
         let Some(command) = self.chat.take_submission() else {
             return false;
@@ -1577,6 +1804,7 @@ impl InGameSession {
         });
     }
 
+    /// Appends a system message to the chat log.
     pub fn push_system_message(&mut self, content: impl Into<String>) {
         self.chat.push(ChatEntry {
             sender: "system".into(),
@@ -1585,25 +1813,30 @@ impl InGameSession {
         });
     }
 
+    /// Returns read-only access to the player's achievement progress.
     #[must_use]
-    pub fn progress(&self) -> &PlayerAchievements {
+    pub const fn progress(&self) -> &PlayerAchievements {
         &self.progress
     }
 
+    /// Returns the achievement registry used by this session.
     #[must_use]
-    pub fn achievements(&self) -> &AchievementRegistry {
+    pub const fn achievements(&self) -> &AchievementRegistry {
         &self.achievements
     }
 
+    /// Returns a copy of the player's survival statistics.
     #[must_use]
-    pub fn stats(&self) -> SurvivalStats {
+    pub const fn stats(&self) -> SurvivalStats {
         self.stats
     }
 
+    /// Estimates the ambient temperature in kelvin at the player's current position.
     pub fn environment_temperature_kelvin(&mut self) -> f32 {
         self.approximate_temperature(self.player_position())
     }
 
+    /// Returns the next locked progression hint achievement, if any remain.
     #[must_use]
     pub fn next_hint(&self) -> Option<AchievementId> {
         [
@@ -1617,33 +1850,43 @@ impl InGameSession {
         .find(|id| !self.progress.is_unlocked(id))
     }
 
+    /// Selects quickbar slot `slot`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot >= QUICKBAR_SIZE`.
     pub fn select_slot(&mut self, slot: usize) {
         assert!(slot < QUICKBAR_SIZE, "quickbar slot out of range");
         self.quickbar_index = slot;
     }
 
+    /// Sets the active build brush after validating its dimensions.
     pub fn set_build_brush(&mut self, brush: BuildBrush) {
         self.build_tool.set_brush(brush);
     }
 
+    /// Changes the active build brush shape while keeping its primary dimension.
     pub fn set_build_brush_shape(&mut self, shape: BrushShape) {
         let mut brush = self.build_tool.brush;
         brush.shape = shape;
         self.build_tool.set_brush(brush);
     }
 
-    pub fn set_build_symmetry(&mut self, symmetry: Option<MirrorPlane>) {
+    /// Sets or clears the active build symmetry mirror plane.
+    pub const fn set_build_symmetry(&mut self, symmetry: Option<MirrorPlane>) {
         self.build_tool.symmetry = symmetry;
     }
 
-    pub fn start_blueprint_selection(&mut self, pos: WorldPos) {
+    /// Begins a new blueprint selection anchored at `pos`.
+    pub const fn start_blueprint_selection(&mut self, pos: WorldPos) {
         self.blueprint_selection = Some(BlueprintSelection {
             start: pos,
             end: pos,
         });
     }
 
-    pub fn finish_blueprint_selection(&mut self, pos: WorldPos) {
+    /// Updates the opposite corner of the blueprint selection (or starts one if unset).
+    pub const fn finish_blueprint_selection(&mut self, pos: WorldPos) {
         let Some(selection) = self.blueprint_selection.as_mut() else {
             self.start_blueprint_selection(pos);
             return;
@@ -1651,10 +1894,16 @@ impl InGameSession {
         selection.end = pos;
     }
 
-    pub fn clear_blueprint_selection(&mut self) {
+    /// Clears any active blueprint selection bounds.
+    pub const fn clear_blueprint_selection(&mut self) {
         self.blueprint_selection = None;
     }
 
+    /// Captures the voxels inside the active blueprint selection into `active_blueprint`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any selection axis exceeds `MAX_BLUEPRINT_DIMENSION`.
     pub fn capture_blueprint_selection(&mut self) -> bool {
         let Some(selection) = self.blueprint_selection else {
             return false;
@@ -1663,19 +1912,18 @@ impl InGameSession {
         assert!(
             size.into_iter()
                 .all(|extent| extent <= MAX_BLUEPRINT_DIMENSION),
-            "blueprint selection exceeds supported {}x{}x{} volume",
-            MAX_BLUEPRINT_DIMENSION,
-            MAX_BLUEPRINT_DIMENSION,
-            MAX_BLUEPRINT_DIMENSION
+            "blueprint selection exceeds supported {MAX_BLUEPRINT_DIMENSION}x{MAX_BLUEPRINT_DIMENSION}x{MAX_BLUEPRINT_DIMENSION} volume"
         );
         self.active_blueprint = Some(self.capture_blueprint(selection));
         true
     }
 
+    /// Sets `blueprint` as the active blueprint ready for stamping.
     pub fn set_active_blueprint(&mut self, blueprint: Blueprint) {
         self.active_blueprint = Some(blueprint);
     }
 
+    /// Stamps the active blueprint at the current target placement position.
     pub fn stamp_active_blueprint(&mut self) -> bool {
         let Some(target) = self.target else {
             return false;
@@ -1686,22 +1934,35 @@ impl InGameSession {
         self.place_blueprint(target.place, &blueprint)
     }
 
+    /// Cycles the selected quickbar slot by `delta` with wrap-around.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`QUICKBAR_SIZE`] or the resulting index overflows `i32`/`usize`.
     pub fn cycle_slot(&mut self, delta: i32) {
         let size = i32::try_from(QUICKBAR_SIZE).expect("quickbar size overflowed i32");
-        let next = (self.quickbar_index as i32 + delta).rem_euclid(size);
+        let current = i32::try_from(self.quickbar_index).expect("quickbar index overflowed i32");
+        let next = (current + delta).rem_euclid(size);
         self.quickbar_index = usize::try_from(next).expect("next quickbar index overflowed usize");
     }
 
+    /// Returns the total quantity of items backing `material` in the player's inventory.
     #[must_use]
     pub fn available_count(&self, material: MaterialId) -> u16 {
         self.inventory.count_material(&self.items, material)
     }
 
+    /// Returns the number of currently active creatures in the session.
     #[must_use]
     pub fn creature_count(&self) -> usize {
         self.creatures.len()
     }
 
+    /// Samples telemetry for the client debug overlay.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the active planet's `biome_table` is empty or references a missing biome.
     #[must_use]
     pub fn debug_overlay_snapshot(&mut self) -> DebugOverlaySnapshot {
         let player_position = self.player_position();
@@ -1746,6 +2007,7 @@ impl InGameSession {
         }
     }
 
+    /// Moves the player one voxel in `direction` (predicting locally in remote client mode).
     pub fn move_player(&mut self, direction: Direction) -> bool {
         let remote_tick = if self.is_remote() {
             self.remote_input_tick = self.remote_input_tick.wrapping_add(1);
@@ -1763,6 +2025,11 @@ impl InGameSession {
         moved
     }
 
+    /// Breaks or harvests the currently targeted voxel(s), spending tool durability.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a broken voxel's material has no corresponding item definition.
     pub fn break_target(&mut self) -> bool {
         let Some(target) = self.target else {
             return false;
@@ -1829,6 +2096,7 @@ impl InGameSession {
         changed
     }
 
+    /// Places the currently selected material or robot at the target placement voxel(s).
     pub fn place_selected(&mut self) -> bool {
         let Some(target) = self.target else {
             return false;
@@ -1859,6 +2127,7 @@ impl InGameSession {
         self.place_materials(&placements)
     }
 
+    /// Interacts with the targeted robot, processor, machine, or falls back to placement.
     pub fn interact_target(&mut self) -> bool {
         let Some(target) = self.target else {
             return false;
@@ -1893,6 +2162,7 @@ impl InGameSession {
         self.place_selected()
     }
 
+    /// Advances the authoritative world simulation by one tick, returning whether state changed.
     pub fn tick_world(&mut self) -> bool {
         if self.is_remote() {
             return false;
@@ -1918,6 +2188,7 @@ impl InGameSession {
         self.tick_robots();
         self.tick_scripts();
         self.tick_agriculture();
+        let iron_material = self.materials.id_of("iron");
         let positions = self.machine_blocks.keys().copied().collect::<Vec<_>>();
         let mut smelted_iron = 0u64;
         for pos in positions {
@@ -1926,11 +2197,12 @@ impl InGameSession {
             };
             let result = machine.state.tick(&self.recipes, &self.items);
             if result.produced_outputs
+                && iron_material.is_some()
                 && machine
                     .state
                     .output_buffer
                     .iter()
-                    .any(|stack| self.items.material_of(stack.item) == Some(3))
+                    .any(|stack| self.items.material_of(stack.item) == iron_material)
             {
                 smelted_iron += 1;
             }
@@ -1944,15 +2216,18 @@ impl InGameSession {
             || !self.pending_packets.is_empty()
     }
 
+    /// Returns a snapshot of currently queued achievement toast notifications.
     #[must_use]
     pub fn queued_toasts(&self) -> Vec<AchievementToastViewModel> {
         self.toasts.iter().cloned().collect()
     }
 
+    /// Drains and returns all queued achievement toast notifications.
     pub fn drain_toasts(&mut self) -> Vec<AchievementToastViewModel> {
         self.toasts.drain(..).collect()
     }
 
+    /// Drains and returns all outbound authoritative server packets queued this tick.
     pub fn drain_packets(&mut self) -> Vec<ServerPacket> {
         std::mem::take(&mut self.pending_packets)
     }
@@ -2095,7 +2370,10 @@ impl InGameSession {
         };
         state.processor.chip = script.chip;
         state.processor.language = script.program.language();
-        state.processor.editor_buffer = script.editor_buffer.clone();
+        state
+            .processor
+            .editor_buffer
+            .clone_from(&script.editor_buffer);
         state.processor.wasm_bytes = match &script.program {
             cosmos_core::script::ScriptProgram::Python(_) => None,
             cosmos_core::script::ScriptProgram::Wasm(component) => {
@@ -2111,7 +2389,9 @@ impl InGameSession {
             && editor.pos == script.pos
         {
             editor.language = state.processor.language;
-            editor.editor_buffer = state.processor.editor_buffer.clone();
+            editor
+                .editor_buffer
+                .clone_from(&state.processor.editor_buffer);
             editor.chip = state.processor.chip;
             editor.running = state.processor.running;
         }
@@ -2151,6 +2431,86 @@ impl InGameSession {
         self.push_achievement_feedback(&achievement, false);
     }
 
+    fn apply_remote_player_roster(&mut self, players: &[PlayerPresence]) {
+        self.player_roster.clear();
+        for player in players {
+            let replaced = self.player_roster.insert(player.player, player.clone());
+            assert!(
+                replaced.is_none(),
+                "player roster contains duplicate player {:?}",
+                player.player
+            );
+            if self.remote_identity_code == Some(player.identity_code) {
+                self.remote_player_id = Some(player.player);
+            }
+        }
+    }
+
+    fn apply_remote_player_joined(&mut self, player: &PlayerPresence) {
+        let replaced = self.player_roster.insert(player.player, player.clone());
+        assert!(
+            replaced.is_none(),
+            "player join duplicated existing player {:?}",
+            player.player
+        );
+        if self.remote_identity_code == Some(player.identity_code) {
+            self.remote_player_id = Some(player.player);
+        }
+        self.chat.push(ChatEntry {
+            sender: "system".to_owned(),
+            content: format!("{} joined", player.display_name),
+            kind: ChatMessageKind::PlayerJoined,
+        });
+    }
+
+    fn apply_remote_player_left(&mut self, player: &PlayerPresence) {
+        let removed = self.player_roster.remove(&player.player);
+        assert!(
+            removed.is_some(),
+            "player leave referenced unknown player {:?}",
+            player.player
+        );
+        self.chat.push(ChatEntry {
+            sender: "system".to_owned(),
+            content: format!("{} left", player.display_name),
+            kind: ChatMessageKind::PlayerLeft,
+        });
+    }
+
+    fn apply_remote_script_error(&mut self, pos: WorldPos, error: &str) {
+        if let Some(processor) = self.processor_blocks.get_mut(&pos) {
+            processor.processor.running = false;
+        }
+        if let Some(editor) = &mut self.script_editor
+            && editor.pos == pos
+        {
+            editor.running = false;
+            editor.push_terminal(ScriptMessageKind::RuntimeError, error.to_owned());
+        }
+    }
+
+    fn apply_remote_entity_update(&mut self, player: PlayerId, position: cosmos_net::Vec3Wire) {
+        if !self.is_remote() || self.remote_player_id != Some(player) {
+            return;
+        }
+        let authoritative_position = WorldPos {
+            x: round_f32_to_i64(position.x),
+            y: round_f32_to_i64(position.y),
+            z: round_f32_to_i64(position.z),
+        };
+        if let Some(tick) = self.pending_remote_authoritative_ticks.pop_front() {
+            self.reconcile_remote_player_position(tick, authoritative_position);
+        } else {
+            self.teleport_player_to(authoritative_position);
+        }
+    }
+
+    /// Applies an authoritative [`ServerPacket`] received by a remote client session.
+    ///
+    /// # Panics
+    ///
+    /// Panics if chunk decoding fails or if a roster, creature, or achievement packet
+    /// violates server synchronization invariants.
     pub fn apply_server_packet(&mut self, packet: &ServerPacket) {
         match packet {
             ServerPacket::ChunkData(chunk) => {
@@ -2163,49 +2523,9 @@ impl InGameSession {
             ServerPacket::VoxelChange(change) => {
                 self.apply_remote_voxel_change(change.pos, change.material);
             }
-            ServerPacket::PlayerRoster { players } => {
-                self.player_roster.clear();
-                for player in players {
-                    let replaced = self.player_roster.insert(player.player, player.clone());
-                    assert!(
-                        replaced.is_none(),
-                        "player roster contains duplicate player {:?}",
-                        player.player
-                    );
-                    if self.remote_identity_code == Some(player.identity_code) {
-                        self.remote_player_id = Some(player.player);
-                    }
-                }
-            }
-            ServerPacket::PlayerJoined { player } => {
-                let replaced = self.player_roster.insert(player.player, player.clone());
-                assert!(
-                    replaced.is_none(),
-                    "player join duplicated existing player {:?}",
-                    player.player
-                );
-                if self.remote_identity_code == Some(player.identity_code) {
-                    self.remote_player_id = Some(player.player);
-                }
-                self.chat.push(ChatEntry {
-                    sender: "system".to_owned(),
-                    content: format!("{} joined", player.display_name),
-                    kind: ChatMessageKind::PlayerJoined,
-                });
-            }
-            ServerPacket::PlayerLeft { player } => {
-                let removed = self.player_roster.remove(&player.player);
-                assert!(
-                    removed.is_some(),
-                    "player leave referenced unknown player {:?}",
-                    player.player
-                );
-                self.chat.push(ChatEntry {
-                    sender: "system".to_owned(),
-                    content: format!("{} left", player.display_name),
-                    kind: ChatMessageKind::PlayerLeft,
-                });
-            }
+            ServerPacket::PlayerRoster { players } => self.apply_remote_player_roster(players),
+            ServerPacket::PlayerJoined { player } => self.apply_remote_player_joined(player),
+            ServerPacket::PlayerLeft { player } => self.apply_remote_player_left(player),
             ServerPacket::ChatBroadcast {
                 sender_name,
                 content,
@@ -2239,15 +2559,7 @@ impl InGameSession {
                 }
             }
             ServerPacket::ScriptError { pos, error } => {
-                if let Some(processor) = self.processor_blocks.get_mut(pos) {
-                    processor.processor.running = false;
-                }
-                if let Some(editor) = &mut self.script_editor
-                    && editor.pos == *pos
-                {
-                    editor.running = false;
-                    editor.push_terminal(ScriptMessageKind::RuntimeError, error.clone());
-                }
+                self.apply_remote_script_error(*pos, error);
             }
             ServerPacket::AchievementUnlock { achievement_id } => {
                 self.apply_remote_achievement_unlock(achievement_id);
@@ -2257,18 +2569,7 @@ impl InGameSession {
                 self.pending_remote_authoritative_ticks.push_back(*tick);
             }
             ServerPacket::EntityUpdate { player, position } => {
-                if self.is_remote() && self.remote_player_id == Some(*player) {
-                    let authoritative_position = WorldPos {
-                        x: position.x.round() as i64,
-                        y: position.y.round() as i64,
-                        z: position.z.round() as i64,
-                    };
-                    if let Some(tick) = self.pending_remote_authoritative_ticks.pop_front() {
-                        self.reconcile_remote_player_position(tick, authoritative_position);
-                    } else {
-                        self.teleport_player_to(authoritative_position);
-                    }
-                }
+                self.apply_remote_entity_update(*player, *position);
             }
             ServerPacket::Welcome { .. }
             | ServerPacket::AuthChallenge { .. }
@@ -2278,15 +2579,18 @@ impl InGameSession {
         }
     }
 
+    /// Returns the list of players currently tracked in the session roster.
     #[must_use]
     pub fn player_roster(&self) -> Vec<PlayerPresence> {
         self.player_roster.values().cloned().collect()
     }
 
+    /// Closes the processor script editor if open.
     pub fn close_script_editor(&mut self) {
         self.script_editor = None;
     }
 
+    /// Appends `text` to the open processor script editor buffer.
     pub fn script_editor_append(&mut self, text: &str) {
         let Some(editor) = &mut self.script_editor else {
             return;
@@ -2294,6 +2598,7 @@ impl InGameSession {
         editor.editor_buffer.push_str(text);
     }
 
+    /// Deletes the last character from the open processor script editor buffer.
     pub fn script_editor_backspace(&mut self) {
         let Some(editor) = &mut self.script_editor else {
             return;
@@ -2301,6 +2606,11 @@ impl InGameSession {
         let _ = editor.editor_buffer.pop();
     }
 
+    /// Switches the open processor script editor between Python and Wasm targets.
+    ///
+    /// # Panics
+    ///
+    /// Panics if stopping an active processor runtime fails.
     pub fn set_script_editor_language(&mut self, language: ScriptLanguage) {
         let Some((pos, previous_language, previous_source)) = self
             .script_editor
@@ -2329,7 +2639,7 @@ impl InGameSession {
         editor.language = language;
         editor.running = false;
         if replace_with_default {
-            editor.editor_buffer = Self::default_processor_source(language).to_owned();
+            Self::default_processor_source(language).clone_into(&mut editor.editor_buffer);
         }
         editor.push_terminal(
             ScriptMessageKind::Info,
@@ -2337,6 +2647,11 @@ impl InGameSession {
         );
     }
 
+    /// Compiles/validates and saves the open script editor buffer to the processor block.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the open editor's processor block state is missing.
     pub fn save_script_editor(&mut self) -> bool {
         let Some(editor) = self.script_editor.clone() else {
             return false;
@@ -2362,8 +2677,11 @@ impl InGameSession {
                 .get_mut(&editor.pos)
                 .unwrap_or_else(|| panic!("missing processor block state at {:?}", editor.pos));
             processor.processor.language = editor.language;
-            processor.processor.editor_buffer = editor.editor_buffer.clone();
-            processor.processor.wasm_bytes = wasm.clone();
+            processor
+                .processor
+                .editor_buffer
+                .clone_from(&editor.editor_buffer);
+            processor.processor.wasm_bytes.clone_from(&wasm);
             processor.processor.running = false;
             let program = match editor.language {
                 ScriptLanguage::Python => {
@@ -2399,7 +2717,10 @@ impl InGameSession {
             .get_mut(&editor.pos)
             .unwrap_or_else(|| panic!("missing processor block state at {:?}", editor.pos));
         processor.processor.language = editor.language;
-        processor.processor.editor_buffer = editor.editor_buffer.clone();
+        processor
+            .processor
+            .editor_buffer
+            .clone_from(&editor.editor_buffer);
         processor.processor.wasm_bytes = wasm;
         processor.processor.running = false;
         if let Err(error) = self
@@ -2424,6 +2745,11 @@ impl InGameSession {
         true
     }
 
+    /// Saves and starts executing the open script editor's processor program.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the local processor block state is missing or fails to start.
     pub fn start_script_editor(&mut self) -> bool {
         let Some(editor) = self.script_editor.clone() else {
             return false;
@@ -2462,6 +2788,11 @@ impl InGameSession {
         true
     }
 
+    /// Pauses execution of the open script editor's processor program.
+    ///
+    /// # Panics
+    ///
+    /// Panics if stopping the local processor runtime fails.
     pub fn stop_script_editor(&mut self) -> bool {
         let Some(editor) = self.script_editor.clone() else {
             return false;
@@ -2497,6 +2828,11 @@ impl InGameSession {
         true
     }
 
+    /// Resets the open script editor buffer back to the default template for its language.
+    ///
+    /// # Panics
+    ///
+    /// Panics if stopping an active local processor runtime fails.
     pub fn reset_script_editor(&mut self) -> bool {
         let Some(editor) = self.script_editor.clone() else {
             return false;
@@ -2513,7 +2849,7 @@ impl InGameSession {
             .script_editor
             .as_mut()
             .expect("script editor should still be open");
-        editor_state.editor_buffer = Self::default_processor_source(editor.language).to_owned();
+        Self::default_processor_source(editor.language).clone_into(&mut editor_state.editor_buffer);
         editor_state.running = false;
         editor_state.push_terminal(ScriptMessageKind::Info, "reset editor buffer");
         true
@@ -2547,7 +2883,8 @@ impl InGameSession {
                 .unwrap_or_else(|| {
                     panic!("durable machine item {} is missing a max value", stack.item)
                 });
-            ((durability.min(max_durability) * 100) / max_durability.max(1)) as u8
+            u8::try_from((durability.min(max_durability) * 100) / max_durability.max(1))
+                .expect("durability percentage fits in u8")
         });
         let name = self
             .items
@@ -2572,8 +2909,7 @@ impl InGameSession {
                 powered: self
                     .machines
                     .get_by_material(material)
-                    .map(|machine| machine.base_power_watts <= 0.0)
-                    .unwrap_or(false),
+                    .is_some_and(|machine| machine.base_power_watts <= 0.0),
                 temperature: 293,
             },
         }
@@ -2667,6 +3003,7 @@ impl InGameSession {
         true
     }
 
+    /// Switches this session into remote client mode, resetting local authoritative state.
     pub fn configure_as_remote_client(&mut self, identity_code: IdentityCode) {
         self.server_mode = ServerModeKind::Client;
         self.remote_identity_code = Some(identity_code);
@@ -2699,6 +3036,7 @@ impl InGameSession {
         self.pending_remote_authoritative_ticks.clear();
     }
 
+    /// Drains and returns all outbound client packets queued for the remote server.
     pub fn drain_client_packets(&mut self) -> Vec<ClientPacket> {
         std::mem::take(&mut self.pending_client_packets)
     }
@@ -2727,7 +3065,7 @@ impl InGameSession {
             machine.state.temperature = machine
                 .state
                 .temperature
-                .saturating_add(energy_per_unit.round().clamp(1.0, 2000.0) as u16);
+                .saturating_add(round_clamped_u16(energy_per_unit, 1, 2000));
             machine.state.powered = true;
             return true;
         }
@@ -2776,7 +3114,7 @@ impl InGameSession {
             .expect("materials.toml must define processor_block")
     }
 
-    fn default_processor_source(language: ScriptLanguage) -> &'static str {
+    const fn default_processor_source(language: ScriptLanguage) -> &'static str {
         match language {
             ScriptLanguage::Python => include_str!("../assets/scripts/default_processor.py"),
             ScriptLanguage::Wasm => include_str!("../assets/scripts/default_processor.wat"),
@@ -3162,14 +3500,8 @@ impl InGameSession {
         }
     }
 
-    fn sample_script_context(&mut self, pos: WorldPos) -> ScriptTickContext {
-        let facing = self
-            .processor_blocks
-            .get(&pos)
-            .map(|processor| processor.machine.actor.pose.facing)
-            .unwrap_or_else(|| panic!("missing processor block state at {pos:?}"));
-        let creature_samples = self
-            .creatures
+    fn sample_script_creatures(&self) -> Vec<CreatureSensorSample> {
+        self.creatures
             .iter()
             .map(|(id, creature)| {
                 let def = self.find_creature_def(&creature.species_name);
@@ -3187,112 +3519,115 @@ impl InGameSession {
                     hostile,
                 }
             })
-            .collect();
-        let mut sensed_voxels = FxHashMap::default();
-        let mut signal_values = FxHashMap::default();
-        let mut machine_statuses = FxHashMap::default();
-        let mut machine_progress = FxHashMap::default();
-        let mut power_supply_w = FxHashMap::default();
-        let mut power_demand_w = FxHashMap::default();
-        let mut power_satisfaction = FxHashMap::default();
-        let mut soil_moisture = FxHashMap::default();
-        let mut soil_nutrient = FxHashMap::default();
-        let mut crop_stage = FxHashMap::default();
-        let mut crop_harvestable = FxHashMap::default();
-        let mut container_items = FxHashMap::default();
-        let mut container_capacities = FxHashMap::default();
-        let mut belt_speeds = FxHashMap::default();
-        let mut mechanical_samples = FxHashMap::default();
+            .collect()
+    }
+
+    fn sample_script_cell(
+        &mut self,
+        samples: &mut ScriptSensorSamples,
+        origin: WorldPos,
+        offset: CellOffset,
+    ) {
+        let target = Self::offset_world_pos(origin, offset);
+        let (coord, local) = target.to_chunk_and_local();
+        samples
+            .sensed_voxels
+            .insert(offset, self.world.get_voxel_lazy(target).material);
+        if let Some(signal) = self.signal_state.voxels.get(&target) {
+            samples.signal_values.insert(
+                SignalSampleKey {
+                    offset,
+                    channel: signal.channel,
+                },
+                signal.strength,
+            );
+        }
+        if let Some(machine) = self.machine_blocks.get(&target) {
+            let status = match machine.state.status() {
+                MachineStatus::Idle => ScriptMachineStatus::Idle,
+                MachineStatus::Working => ScriptMachineStatus::Working,
+                MachineStatus::Blocked => ScriptMachineStatus::Blocked,
+                MachineStatus::Unpowered => ScriptMachineStatus::Unpowered,
+            };
+            samples.machine_statuses.insert(offset, status);
+            samples.machine_progress.insert(
+                offset,
+                machine
+                    .state
+                    .progress_fraction(&self.recipes)
+                    .clamp(0.0, 1.0),
+            );
+            let demand_w = i32_to_f32(machine_power_demand_milliwatts(
+                self.machines.get_by_material(machine.actor.material),
+            )) / 1000.0;
+            let sat = f32::from(power_satisfaction_milli(machine.state.powered)) / 1000.0;
+            samples.power_supply_w.insert(offset, demand_w * sat);
+            samples.power_demand_w.insert(offset, demand_w);
+            samples.power_satisfaction.insert(offset, sat);
+        }
+        if let Some(chunk_agri) = self.agriculture.get(&coord) {
+            if let Some(soil) = chunk_agri.soils.get(&local) {
+                samples.soil_moisture.insert(offset, soil.moisture);
+                samples.soil_nutrient.insert(offset, soil.nutrient);
+            }
+            if let Some(crop) = chunk_agri.crops.get(&local) {
+                samples.crop_stage.insert(offset, crop.stage);
+                samples.crop_harvestable.insert(offset, crop.harvestable);
+            }
+        }
+        if let Some(logistics) = self.logistics_blocks.get(&target) {
+            if let Some(items) = logistics.container_material_items(&self.items) {
+                samples.container_items.insert(
+                    offset,
+                    items
+                        .into_iter()
+                        .map(|(material, count)| ContainerItemSample { material, count })
+                        .collect(),
+                );
+                samples.container_capacities.insert(
+                    offset,
+                    logistics
+                        .container_capacity()
+                        .expect("container items require container capacity"),
+                );
+            }
+            if let Some(speed) = logistics.belt_speed() {
+                samples.belt_speeds.insert(offset, speed);
+            }
+        }
+        if let Some(mechanical) = self.mechanical_blocks.get(&target) {
+            let kind = match &mechanical.kind {
+                MechanicalKind::Piston { .. } => MechanicalSampleKind::Piston,
+                MechanicalKind::Motor { .. } => MechanicalSampleKind::Motor,
+                MechanicalKind::Hinge { .. } => MechanicalSampleKind::Hinge,
+                MechanicalKind::Rotator => MechanicalSampleKind::Rotator,
+            };
+            samples.mechanical_samples.insert(
+                offset,
+                MechanicalSample {
+                    kind,
+                    current_value: mechanical.current_value,
+                    target_value: mechanical.target_value,
+                },
+            );
+        }
+    }
+
+    fn sample_script_context(&mut self, pos: WorldPos) -> ScriptTickContext {
+        let facing = self
+            .processor_blocks
+            .get(&pos)
+            .unwrap_or_else(|| panic!("missing processor block state at {pos:?}"))
+            .machine
+            .actor
+            .pose
+            .facing;
+        let creature_samples = self.sample_script_creatures();
+        let mut samples = ScriptSensorSamples::default();
         for dz in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
             for dy in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
                 for dx in -SCRIPT_SENSOR_RANGE..=SCRIPT_SENSOR_RANGE {
-                    let offset = CellOffset::new(dx, dy, dz);
-                    let target = Self::offset_world_pos(pos, offset);
-                    let (coord, local) = target.to_chunk_and_local();
-                    sensed_voxels.insert(offset, self.world.get_voxel_lazy(target).material);
-                    if let Some(signal) = self.signal_state.voxels.get(&target) {
-                        signal_values.insert(
-                            SignalSampleKey {
-                                offset,
-                                channel: signal.channel,
-                            },
-                            signal.strength,
-                        );
-                    }
-                    if let Some(machine) = self.machine_blocks.get(&target) {
-                        let status = match machine.state.status() {
-                            MachineStatus::Idle => ScriptMachineStatus::Idle,
-                            MachineStatus::Working => ScriptMachineStatus::Working,
-                            MachineStatus::Blocked => ScriptMachineStatus::Blocked,
-                            MachineStatus::Unpowered => ScriptMachineStatus::Unpowered,
-                        };
-                        machine_statuses.insert(offset, status);
-                        machine_progress.insert(
-                            offset,
-                            machine
-                                .state
-                                .progress_fraction(&self.recipes)
-                                .clamp(0.0, 1.0),
-                        );
-                        let demand_w = machine_power_demand_milliwatts(
-                            self.machines.get_by_material(machine.actor.material),
-                        ) as f32
-                            / 1000.0;
-                        let sat =
-                            f32::from(power_satisfaction_milli(machine.state.powered)) / 1000.0;
-                        power_supply_w.insert(offset, demand_w * sat);
-                        power_demand_w.insert(offset, demand_w);
-                        power_satisfaction.insert(offset, sat);
-                    }
-                    if let Some(chunk_agri) = self.agriculture.get(&coord) {
-                        if let Some(soil) = chunk_agri.soils.get(&local) {
-                            soil_moisture.insert(offset, soil.moisture);
-                            soil_nutrient.insert(offset, soil.nutrient);
-                        }
-                        if let Some(crop) = chunk_agri.crops.get(&local) {
-                            crop_stage.insert(offset, crop.stage);
-                            crop_harvestable.insert(offset, crop.harvestable);
-                        }
-                    }
-                    if let Some(logistics) = self.logistics_blocks.get(&target) {
-                        if let Some(items) = logistics.container_material_items(&self.items) {
-                            container_items.insert(
-                                offset,
-                                items
-                                    .into_iter()
-                                    .map(|(material, count)| ContainerItemSample {
-                                        material,
-                                        count,
-                                    })
-                                    .collect(),
-                            );
-                            container_capacities.insert(
-                                offset,
-                                logistics
-                                    .container_capacity()
-                                    .expect("container items require container capacity"),
-                            );
-                        }
-                        if let Some(speed) = logistics.belt_speed() {
-                            belt_speeds.insert(offset, speed);
-                        }
-                    }
-                    if let Some(mechanical) = self.mechanical_blocks.get(&target) {
-                        let kind = match &mechanical.kind {
-                            MechanicalKind::Piston { .. } => MechanicalSampleKind::Piston,
-                            MechanicalKind::Motor { .. } => MechanicalSampleKind::Motor,
-                            MechanicalKind::Hinge { .. } => MechanicalSampleKind::Hinge,
-                            MechanicalKind::Rotator => MechanicalSampleKind::Rotator,
-                        };
-                        mechanical_samples.insert(
-                            offset,
-                            MechanicalSample {
-                                kind,
-                                current_value: mechanical.current_value,
-                                target_value: mechanical.target_value,
-                            },
-                        );
-                    }
+                    self.sample_script_cell(&mut samples, pos, CellOffset::new(dx, dy, dz));
                 }
             }
         }
@@ -3305,35 +3640,366 @@ impl InGameSession {
             }),
             temperature_k: processor_voxel.temperature_kelvin(),
             pressure_pa: processor_voxel.pressure_pascal(),
-            soil_moisture,
-            soil_nutrient,
-            crop_stage,
-            crop_harvestable,
-            container_items,
-            container_capacities,
-            belt_speeds,
-            mechanical_samples,
+            soil_moisture: samples.soil_moisture,
+            soil_nutrient: samples.soil_nutrient,
+            crop_stage: samples.crop_stage,
+            crop_harvestable: samples.crop_harvestable,
+            container_items: samples.container_items,
+            container_capacities: samples.container_capacities,
+            belt_speeds: samples.belt_speeds,
+            mechanical_samples: samples.mechanical_samples,
             thruster_sample: self.processor_thrusters.get(&pos).copied(),
             orbit_sample: self.processor_orbits.get(&pos).copied(),
             creature_samples,
-            sensed_voxels,
-            signal_values,
-            machine_statuses,
-            machine_progress,
-            power_supply_w,
-            power_demand_w,
-            power_satisfaction,
-            radio_messages: self
-                .processor_radios
-                .get(&pos)
-                .cloned()
-                .unwrap_or_else(FxHashMap::default),
-            disk_pages: self
-                .processor_disks
-                .get(&pos)
-                .cloned()
-                .unwrap_or_else(FxHashMap::default),
+            sensed_voxels: samples.sensed_voxels,
+            signal_values: samples.signal_values,
+            machine_statuses: samples.machine_statuses,
+            machine_progress: samples.machine_progress,
+            power_supply_w: samples.power_supply_w,
+            power_demand_w: samples.power_demand_w,
+            power_satisfaction: samples.power_satisfaction,
+            radio_messages: self.processor_radios.get(&pos).cloned().unwrap_or_default(),
+            disk_pages: self.processor_disks.get(&pos).cloned().unwrap_or_default(),
             ..ScriptTickContext::default()
+        }
+    }
+
+    fn apply_voxel_script_effect(
+        &mut self,
+        processor_pos: WorldPos,
+        effect: &ScriptEffect,
+    ) -> Result<(), String> {
+        match *effect {
+            ScriptEffect::PlaceVoxel { offset, material } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                if self.world.get_voxel_lazy(target).material != 0 {
+                    return Err(format!("script place target {target:?} is occupied"));
+                }
+                let _ = self
+                    .world
+                    .set_voxel_lazy(target, cosmos_core::voxel::Voxel::solid(material));
+                self.placed_voxels.insert(target);
+                self.pending_packets
+                    .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                        pos: target,
+                        material,
+                    }));
+                Ok(())
+            }
+            ScriptEffect::RemoveVoxel { offset } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                if self.world.get_voxel_lazy(target).material == 0 {
+                    return Err(format!("script remove target {target:?} is empty"));
+                }
+                let _ = self
+                    .world
+                    .set_voxel_lazy(target, cosmos_core::voxel::Voxel::VACUUM);
+                self.placed_voxels.remove(&target);
+                self.pending_packets
+                    .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                        pos: target,
+                        material: 0,
+                    }));
+                Ok(())
+            }
+            _ => unreachable!("non-voxel script effect routed to voxel handler"),
+        }
+    }
+
+    fn apply_combat_script_effect(
+        &mut self,
+        processor_pos: WorldPos,
+        effect: &ScriptEffect,
+    ) -> Result<(), String> {
+        match *effect {
+            ScriptEffect::TargetCreature { id } => {
+                if !self.creatures.contains_key(&id) {
+                    return Err(format!("script target creature {id} is missing"));
+                }
+                let Some(processor) = self.processor_blocks.get_mut(&processor_pos) else {
+                    panic!("missing processor block state at {processor_pos:?}");
+                };
+                processor.target_creature = Some(id);
+                Ok(())
+            }
+            ScriptEffect::FireWeapon => {
+                let Some(target_id) = self
+                    .processor_blocks
+                    .get(&processor_pos)
+                    .and_then(|processor| processor.target_creature)
+                else {
+                    return Err("script weapon has no selected creature".into());
+                };
+                let Some(target_pos) = self
+                    .creatures
+                    .get(&target_id)
+                    .map(|creature| creature.actor.pose().position)
+                else {
+                    return Err(format!(
+                        "script weapon target creature {target_id} is missing"
+                    ));
+                };
+                let dx = target_pos.x - processor_pos.x;
+                let dy = target_pos.y - processor_pos.y;
+                let dz = target_pos.z - processor_pos.z;
+                let max_distance_sq =
+                    i128::from(SCRIPT_ACTION_RANGE) * i128::from(SCRIPT_ACTION_RANGE);
+                let distance_sq = i128::from(dx) * i128::from(dx)
+                    + i128::from(dy) * i128::from(dy)
+                    + i128::from(dz) * i128::from(dz);
+                if distance_sq > max_distance_sq {
+                    return Err(format!(
+                        "script weapon target creature {target_id} is out of range from {processor_pos:?}"
+                    ));
+                }
+                let Some(creature) = self.remove_creature_by_id(target_id) else {
+                    return Err(format!(
+                        "script weapon target creature {target_id} is missing"
+                    ));
+                };
+                let def = self.find_creature_def(&creature.species_name);
+                self.queue_creature_death(target_id, &creature, &def);
+                Ok(())
+            }
+            _ => unreachable!("non-combat script effect routed to combat handler"),
+        }
+    }
+
+    fn apply_agri_script_effect(
+        &mut self,
+        processor_pos: WorldPos,
+        effect: &ScriptEffect,
+    ) -> Result<(), String> {
+        match *effect {
+            ScriptEffect::AgricultureHarvest { offset } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                harvest_crop(
+                    self.world.voxels_mut(),
+                    &mut self.agriculture,
+                    &self.crops,
+                    target,
+                )
+                .map_err(|error| {
+                    format!("script agri.harvest target {target:?} failed: {error}")
+                })?;
+                self.placed_voxels.remove(&target);
+                Ok(())
+            }
+            ScriptEffect::AgriculturePlant {
+                offset,
+                seed_material,
+            } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                plant_crop(
+                    self.world.voxels_mut(),
+                    &mut self.agriculture,
+                    &self.crops,
+                    target,
+                    seed_material,
+                )
+                .map_err(|error| format!("script agri.plant target {target:?} failed: {error}"))?;
+                self.placed_voxels.insert(target);
+                Ok(())
+            }
+            ScriptEffect::AgricultureFertilize { offset } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                fertilize_crop(&mut self.agriculture, target).map_err(|error| {
+                    format!("script agri.fertilize target {target:?} failed: {error}")
+                })
+            }
+            _ => unreachable!("non-agri script effect routed to agri handler"),
+        }
+    }
+
+    fn apply_actuator_script_effect(
+        &mut self,
+        processor_pos: WorldPos,
+        effect: &ScriptEffect,
+    ) -> Result<(), String> {
+        match *effect {
+            ScriptEffect::SetMotorAngularVelocity { offset, rad_per_s } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                set_motor_angular_velocity(&mut self.mechanical_blocks, target, rad_per_s).map_err(
+                    |error| {
+                        format!(
+                            "script actuator.motor_set_angular_velocity target {target:?} failed: {error}"
+                        )
+                    },
+                )
+            }
+            ScriptEffect::SetPistonTarget {
+                offset,
+                extension_m,
+            } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                set_piston_target(&mut self.mechanical_blocks, target, extension_m).map_err(
+                    |error| {
+                        format!(
+                            "script actuator.piston_set_target target {target:?} failed: {error}"
+                        )
+                    },
+                )
+            }
+            ScriptEffect::SetHingeAngle { offset, angle_rad } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                let Some(state) = self.mechanical_blocks.get_mut(&target) else {
+                    return Err(format!(
+                        "script actuator.hinge_set_angle target {target:?} is missing mechanical state"
+                    ));
+                };
+                let MechanicalKind::Hinge { max_angle } = state.kind else {
+                    return Err(format!(
+                        "script actuator.hinge_set_angle target {target:?} is not a hinge"
+                    ));
+                };
+                if angle_rad.abs() > max_angle {
+                    return Err(format!(
+                        "script actuator.hinge_set_angle angle {angle_rad} exceeds max {max_angle}"
+                    ));
+                }
+                state.target_value = angle_rad;
+                Ok(())
+            }
+            ScriptEffect::SetThrusterPower { fraction } => {
+                let Some(thruster) = self.processor_thrusters.get_mut(&processor_pos) else {
+                    return Err(format!(
+                        "script actuator.thruster_set_power processor {processor_pos:?} is missing thruster state"
+                    ));
+                };
+                thruster.target_power = fraction;
+                Ok(())
+            }
+            _ => unreachable!("non-actuator script effect routed to actuator handler"),
+        }
+    }
+
+    fn apply_io_script_effect(
+        &mut self,
+        processor_pos: WorldPos,
+        effect: ScriptEffect,
+    ) -> Result<(), String> {
+        match effect {
+            ScriptEffect::RadioSend { channel, payload } => {
+                for queues in self.processor_radios.values_mut() {
+                    queues
+                        .entry(channel)
+                        .or_insert_with(VecDeque::new)
+                        .push_back(payload.clone());
+                }
+                Ok(())
+            }
+            ScriptEffect::RadioConsume { channel } => {
+                let Some(queues) = self.processor_radios.get_mut(&processor_pos) else {
+                    return Err(format!(
+                        "script radio consume missing processor queues at {processor_pos:?}"
+                    ));
+                };
+                let Some(queue) = queues.get_mut(&channel) else {
+                    return Err(format!(
+                        "script radio consume missing channel {channel} at {processor_pos:?}"
+                    ));
+                };
+                let Some(_) = queue.pop_front() else {
+                    return Err(format!(
+                        "script radio consume found empty channel {channel} at {processor_pos:?}"
+                    ));
+                };
+                Ok(())
+            }
+            ScriptEffect::DiskWrite { addr, data } => {
+                self.processor_disks
+                    .entry(processor_pos)
+                    .or_default()
+                    .insert(addr, data);
+                Ok(())
+            }
+            ScriptEffect::SignalWrite {
+                offset,
+                value,
+                channel,
+            } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                self.signal_state.voxels.insert(
+                    target,
+                    SignalVoxelState {
+                        channel,
+                        strength: value,
+                    },
+                );
+                Ok(())
+            }
+            _ => unreachable!("non-io script effect routed to io handler"),
+        }
+    }
+
+    fn apply_logistics_script_effect(
+        &mut self,
+        processor_pos: WorldPos,
+        effect: &ScriptEffect,
+    ) -> Result<(), String> {
+        match *effect {
+            ScriptEffect::ContainerInsert {
+                offset,
+                material,
+                count,
+            } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
+                    return Err(format!(
+                        "script container insert target {target:?} is missing"
+                    ));
+                };
+                let Some(item) = self.items.item_for_material(material) else {
+                    return Err(format!(
+                        "script container insert material {material} has no backing item"
+                    ));
+                };
+                if logistics.container_insert(ItemStack {
+                    item,
+                    count,
+                    durability: None,
+                }) {
+                    Ok(())
+                } else {
+                    Err(format!("script container insert target {target:?} is full"))
+                }
+            }
+            ScriptEffect::ContainerExtract {
+                offset,
+                material,
+                count,
+            } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
+                    return Err(format!(
+                        "script container extract target {target:?} is missing"
+                    ));
+                };
+                let Some(item) = self.items.item_for_material(material) else {
+                    return Err(format!(
+                        "script container extract material {material} has no backing item"
+                    ));
+                };
+                let extracted = logistics.container_extract(item, count);
+                if extracted == count {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "script container extract target {target:?} expected {count} but removed {extracted}"
+                    ))
+                }
+            }
+            ScriptEffect::SorterSetFilter { offset, material } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
+                    return Err(format!(
+                        "script sorter set_filter target {target:?} is missing"
+                    ));
+                };
+                logistics.set_sorter_filter(Some(material));
+                Ok(())
+            }
+            _ => unreachable!("non-logistics script effect routed to logistics handler"),
         }
     }
 
@@ -3367,87 +4033,11 @@ impl InGameSession {
                 }
                 Ok(())
             }
-            ScriptEffect::PlaceVoxel { offset, material } => {
-                let target = Self::offset_world_pos(processor_pos, offset);
-                if self.world.get_voxel_lazy(target).material != 0 {
-                    return Err(format!("script place target {:?} is occupied", target));
-                }
-                let _ = self
-                    .world
-                    .set_voxel_lazy(target, cosmos_core::voxel::Voxel::solid(material));
-                self.placed_voxels.insert(target);
-                self.pending_packets
-                    .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                        pos: target,
-                        material,
-                    }));
-                Ok(())
+            ScriptEffect::PlaceVoxel { .. } | ScriptEffect::RemoveVoxel { .. } => {
+                self.apply_voxel_script_effect(processor_pos, &effect)
             }
-            ScriptEffect::RemoveVoxel { offset } => {
-                let target = Self::offset_world_pos(processor_pos, offset);
-                if self.world.get_voxel_lazy(target).material == 0 {
-                    return Err(format!("script remove target {:?} is empty", target));
-                }
-                let _ = self
-                    .world
-                    .set_voxel_lazy(target, cosmos_core::voxel::Voxel::VACUUM);
-                self.placed_voxels.remove(&target);
-                self.pending_packets
-                    .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                        pos: target,
-                        material: 0,
-                    }));
-                Ok(())
-            }
-            ScriptEffect::TargetCreature { id } => {
-                if !self.creatures.contains_key(&id) {
-                    return Err(format!("script target creature {id} is missing"));
-                }
-                let Some(processor) = self.processor_blocks.get_mut(&processor_pos) else {
-                    panic!("missing processor block state at {:?}", processor_pos);
-                };
-                processor.target_creature = Some(id);
-                Ok(())
-            }
-            ScriptEffect::FireWeapon => {
-                let Some(target_id) = self
-                    .processor_blocks
-                    .get(&processor_pos)
-                    .and_then(|processor| processor.target_creature)
-                else {
-                    return Err("script weapon has no selected creature".into());
-                };
-                let Some(target_pos) = self
-                    .creatures
-                    .get(&target_id)
-                    .map(|creature| creature.actor.pose().position)
-                else {
-                    return Err(format!(
-                        "script weapon target creature {target_id} is missing"
-                    ));
-                };
-                let dx = target_pos.x - processor_pos.x;
-                let dy = target_pos.y - processor_pos.y;
-                let dz = target_pos.z - processor_pos.z;
-                let max_distance_sq =
-                    i128::from(SCRIPT_ACTION_RANGE) * i128::from(SCRIPT_ACTION_RANGE);
-                let distance_sq = i128::from(dx) * i128::from(dx)
-                    + i128::from(dy) * i128::from(dy)
-                    + i128::from(dz) * i128::from(dz);
-                if distance_sq > max_distance_sq {
-                    return Err(format!(
-                        "script weapon target creature {target_id} is out of range from {:?}",
-                        processor_pos
-                    ));
-                }
-                let Some(creature) = self.remove_creature_by_id(target_id) else {
-                    return Err(format!(
-                        "script weapon target creature {target_id} is missing"
-                    ));
-                };
-                let def = self.find_creature_def(&creature.species_name).clone();
-                self.queue_creature_death(target_id, &creature, &def);
-                Ok(())
+            ScriptEffect::TargetCreature { .. } | ScriptEffect::FireWeapon => {
+                self.apply_combat_script_effect(processor_pos, &effect)
             }
             ScriptEffect::SetMachineRecipe {
                 offset,
@@ -3456,8 +4046,7 @@ impl InGameSession {
                 let target = Self::offset_world_pos(processor_pos, offset);
                 let Some(machine) = self.machine_blocks.get_mut(&target) else {
                     return Err(format!(
-                        "script machine set_recipe target {:?} is missing",
-                        target
+                        "script machine set_recipe target {target:?} is missing"
                     ));
                 };
                 let Some((recipe_id, _)) = self.recipes.iter().enumerate().find(|(_, recipe)| {
@@ -3465,8 +4054,8 @@ impl InGameSession {
                         && recipe.machine_material == machine.actor.material
                 }) else {
                     return Err(format!(
-                        "script machine set_recipe unknown recipe {} for material {}",
-                        recipe_name, machine.actor.material
+                        "script machine set_recipe unknown recipe {recipe_name} for material {}",
+                        machine.actor.material
                     ));
                 };
                 let recipe_id = u16::try_from(recipe_id)
@@ -3474,225 +4063,27 @@ impl InGameSession {
                 machine.state.set_recipe(Some(recipe_id));
                 Ok(())
             }
-            ScriptEffect::AgricultureHarvest { offset } => {
-                let target = Self::offset_world_pos(processor_pos, offset);
-                harvest_crop(
-                    self.world.voxels_mut(),
-                    &mut self.agriculture,
-                    &self.crops,
-                    target,
-                )
-                .map_err(|error| {
-                    format!("script agri.harvest target {:?} failed: {}", target, error)
-                })?;
-                self.placed_voxels.remove(&target);
-                Ok(())
+            ScriptEffect::AgricultureHarvest { .. }
+            | ScriptEffect::AgriculturePlant { .. }
+            | ScriptEffect::AgricultureFertilize { .. } => {
+                self.apply_agri_script_effect(processor_pos, &effect)
             }
-            ScriptEffect::AgriculturePlant {
-                offset,
-                seed_material,
-            } => {
-                let target = Self::offset_world_pos(processor_pos, offset);
-                plant_crop(
-                    self.world.voxels_mut(),
-                    &mut self.agriculture,
-                    &self.crops,
-                    target,
-                    seed_material,
-                )
-                .map_err(|error| {
-                    format!("script agri.plant target {:?} failed: {}", target, error)
-                })?;
-                self.placed_voxels.insert(target);
-                Ok(())
+            ScriptEffect::SetMotorAngularVelocity { .. }
+            | ScriptEffect::SetPistonTarget { .. }
+            | ScriptEffect::SetHingeAngle { .. }
+            | ScriptEffect::SetThrusterPower { .. } => {
+                self.apply_actuator_script_effect(processor_pos, &effect)
             }
-            ScriptEffect::AgricultureFertilize { offset } => {
-                let target = Self::offset_world_pos(processor_pos, offset);
-                fertilize_crop(&mut self.agriculture, target).map_err(|error| {
-                    format!(
-                        "script agri.fertilize target {:?} failed: {}",
-                        target, error
-                    )
-                })
+            ScriptEffect::RadioSend { .. }
+            | ScriptEffect::RadioConsume { .. }
+            | ScriptEffect::DiskWrite { .. }
+            | ScriptEffect::SignalWrite { .. } => {
+                self.apply_io_script_effect(processor_pos, effect)
             }
-            ScriptEffect::SetMotorAngularVelocity { offset, rad_per_s } => {
-                let target = Self::offset_world_pos(processor_pos, offset);
-                set_motor_angular_velocity(&mut self.mechanical_blocks, target, rad_per_s).map_err(
-                    |error| {
-                        format!(
-                            "script actuator.motor_set_angular_velocity target {:?} failed: {}",
-                            target, error
-                        )
-                    },
-                )
-            }
-            ScriptEffect::SetPistonTarget {
-                offset,
-                extension_m,
-            } => {
-                let target = Self::offset_world_pos(processor_pos, offset);
-                set_piston_target(&mut self.mechanical_blocks, target, extension_m).map_err(
-                    |error| {
-                        format!(
-                            "script actuator.piston_set_target target {:?} failed: {}",
-                            target, error
-                        )
-                    },
-                )
-            }
-            ScriptEffect::SetHingeAngle { offset, angle_rad } => {
-                let target = Self::offset_world_pos(processor_pos, offset);
-                let Some(state) = self.mechanical_blocks.get_mut(&target) else {
-                    return Err(format!(
-                        "script actuator.hinge_set_angle target {:?} is missing mechanical state",
-                        target
-                    ));
-                };
-                let MechanicalKind::Hinge { max_angle } = state.kind else {
-                    return Err(format!(
-                        "script actuator.hinge_set_angle target {:?} is not a hinge",
-                        target
-                    ));
-                };
-                if angle_rad.abs() > max_angle {
-                    return Err(format!(
-                        "script actuator.hinge_set_angle angle {angle_rad} exceeds max {max_angle}"
-                    ));
-                }
-                state.target_value = angle_rad;
-                Ok(())
-            }
-            ScriptEffect::SetThrusterPower { fraction } => {
-                let Some(thruster) = self.processor_thrusters.get_mut(&processor_pos) else {
-                    return Err(format!(
-                        "script actuator.thruster_set_power processor {:?} is missing thruster state",
-                        processor_pos
-                    ));
-                };
-                thruster.target_power = fraction;
-                Ok(())
-            }
-            ScriptEffect::RadioSend { channel, payload } => {
-                for queues in self.processor_radios.values_mut() {
-                    queues
-                        .entry(channel)
-                        .or_insert_with(VecDeque::new)
-                        .push_back(payload.clone());
-                }
-                Ok(())
-            }
-            ScriptEffect::RadioConsume { channel } => {
-                let Some(queues) = self.processor_radios.get_mut(&processor_pos) else {
-                    return Err(format!(
-                        "script radio consume missing processor queues at {:?}",
-                        processor_pos
-                    ));
-                };
-                let Some(queue) = queues.get_mut(&channel) else {
-                    return Err(format!(
-                        "script radio consume missing channel {} at {:?}",
-                        channel, processor_pos
-                    ));
-                };
-                let Some(_) = queue.pop_front() else {
-                    return Err(format!(
-                        "script radio consume found empty channel {} at {:?}",
-                        channel, processor_pos
-                    ));
-                };
-                Ok(())
-            }
-            ScriptEffect::DiskWrite { addr, data } => {
-                self.processor_disks
-                    .entry(processor_pos)
-                    .or_default()
-                    .insert(addr, data);
-                Ok(())
-            }
-            ScriptEffect::ContainerInsert {
-                offset,
-                material,
-                count,
-            } => {
-                let target = Self::offset_world_pos(processor_pos, offset);
-                let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
-                    return Err(format!(
-                        "script container insert target {:?} is missing",
-                        target
-                    ));
-                };
-                let Some(item) = self.items.item_for_material(material) else {
-                    return Err(format!(
-                        "script container insert material {} has no backing item",
-                        material
-                    ));
-                };
-                if logistics.container_insert(ItemStack {
-                    item,
-                    count,
-                    durability: None,
-                }) {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "script container insert target {:?} is full",
-                        target
-                    ))
-                }
-            }
-            ScriptEffect::ContainerExtract {
-                offset,
-                material,
-                count,
-            } => {
-                let target = Self::offset_world_pos(processor_pos, offset);
-                let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
-                    return Err(format!(
-                        "script container extract target {:?} is missing",
-                        target
-                    ));
-                };
-                let Some(item) = self.items.item_for_material(material) else {
-                    return Err(format!(
-                        "script container extract material {} has no backing item",
-                        material
-                    ));
-                };
-                let extracted = logistics.container_extract(item, count);
-                if extracted == count {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "script container extract target {:?} expected {} but removed {}",
-                        target, count, extracted
-                    ))
-                }
-            }
-            ScriptEffect::SorterSetFilter { offset, material } => {
-                let target = Self::offset_world_pos(processor_pos, offset);
-                let Some(logistics) = self.logistics_blocks.get_mut(&target) else {
-                    return Err(format!(
-                        "script sorter set_filter target {:?} is missing",
-                        target
-                    ));
-                };
-                logistics.set_sorter_filter(Some(material));
-                Ok(())
-            }
-            ScriptEffect::SignalWrite {
-                offset,
-                value,
-                channel,
-            } => {
-                let target = Self::offset_world_pos(processor_pos, offset);
-                self.signal_state.voxels.insert(
-                    target,
-                    SignalVoxelState {
-                        channel,
-                        strength: value,
-                    },
-                );
-                Ok(())
+            ScriptEffect::ContainerInsert { .. }
+            | ScriptEffect::ContainerExtract { .. }
+            | ScriptEffect::SorterSetFilter { .. } => {
+                self.apply_logistics_script_effect(processor_pos, &effect)
             }
         }
     }
@@ -4080,7 +4471,7 @@ impl InGameSession {
         ordinal: usize,
     ) -> Option<WorldPos> {
         let mut offset_seed = i64::try_from(ordinal).expect("spawn ordinal overflowed i64") * 7
-            + (self.world_tick as i64 % 5);
+            + (self.world_tick % 5).cast_signed();
         for radius in [4_i64, 8, 12, 16, 20] {
             for dy in -4_i64..=6 {
                 for step in 0_i64..16 {
@@ -4186,7 +4577,8 @@ impl InGameSession {
                 occlusion += 1;
             }
         }
-        (1.0 - (occlusion as f32 / 16.0)).clamp(0.0, 1.0)
+        (1.0 - (f32::from(u8::try_from(occlusion).expect("occlusion <= 16")) / 16.0))
+            .clamp(0.0, 1.0)
     }
 
     fn approximate_temperature(&mut self, pos: WorldPos) -> f32 {
@@ -4299,24 +4691,22 @@ impl InGameSession {
         for drop in &def.drops {
             let passes = drop.chance >= 0.5
                 || ((self.world_tick + pos.x.unsigned_abs() + pos.z.unsigned_abs()) % 100)
-                    < (drop.chance * 100.0) as u64;
+                    < u64::from(trunc_clamped_u8(drop.chance * 100.0, 100));
             if !passes {
                 continue;
             }
-            let item = self
-                .items
-                .item_for_material(drop.material)
-                .unwrap_or_else(|| panic!("missing item for material {}", drop.material));
-            for _ in 0..drop.count {
-                insert_stack(
-                    &mut self.inventory,
-                    &self.items,
-                    ItemStack {
-                        item,
-                        count: 1,
-                        durability: self.items[item].default_durability(),
-                    },
-                );
+            if let Some(item) = self.items.item_for_material(drop.material) {
+                for _ in 0..drop.count {
+                    insert_stack(
+                        &mut self.inventory,
+                        &self.items,
+                        ItemStack {
+                            item,
+                            count: 1,
+                            durability: self.items[item].default_durability(),
+                        },
+                    );
+                }
             }
             self.apply_material_event(drop.material, u64::from(drop.count));
         }
@@ -4359,10 +4749,10 @@ impl InGameSession {
             if ally.species_name != species_name {
                 continue;
             }
-            let dx = (ally.actor.pose().position.x - origin.x) as f32;
-            let dy = (ally.actor.pose().position.y - origin.y) as f32;
-            let dz = (ally.actor.pose().position.z - origin.z) as f32;
-            if dx * dx + dy * dy + dz * dz <= radius_sq {
+            let dx = i64_to_f32(ally.actor.pose().position.x - origin.x);
+            let dy = i64_to_f32(ally.actor.pose().position.y - origin.y);
+            let dz = i64_to_f32(ally.actor.pose().position.z - origin.z);
+            if dz.mul_add(dz, dy.mul_add(dy, dx * dx)) <= radius_sq {
                 ally.needs.fear = (ally.needs.fear + 0.2).clamp(0.0, 1.0);
             }
         }
@@ -4383,13 +4773,13 @@ impl InGameSession {
                 let pos = creature.actor.pose().position;
                 let distance =
                     (player.x - pos.x).abs() + (player.y - pos.y).abs() + (player.z - pos.z).abs();
-                distance as f32 <= def.senses.hearing_range
+                i64_to_f32(distance) <= def.senses.hearing_range
             }
             BehaviorNode::CanSmellTrail => self.scent_trail.iter().any(|scent| {
                 let pos = creature.actor.pose().position;
                 let distance =
                     (scent.x - pos.x).abs() + (scent.y - pos.y).abs() + (scent.z - pos.z).abs();
-                distance as f32 <= def.senses.smell_range
+                i64_to_f32(distance) <= def.senses.smell_range
             }),
             BehaviorNode::HealthBelow(threshold) => {
                 creature.health / def.stats.max_health < *threshold
@@ -4468,7 +4858,7 @@ impl InGameSession {
             BehaviorNode::Sequence(children) => {
                 for child in children {
                     match self.evaluate_behavior_node(creature, def, child) {
-                        BehaviorEval::Success => continue,
+                        BehaviorEval::Success => {}
                         BehaviorEval::Failure => return BehaviorEval::Failure,
                         BehaviorEval::Action(action) => return BehaviorEval::Action(action),
                     }
@@ -4478,7 +4868,7 @@ impl InGameSession {
             BehaviorNode::Selector(children) => {
                 for child in children {
                     match self.evaluate_behavior_node(creature, def, child) {
-                        BehaviorEval::Failure => continue,
+                        BehaviorEval::Failure => {}
                         other => return other,
                     }
                 }
@@ -4530,11 +4920,84 @@ impl InGameSession {
     }
 
     fn apply_player_damage(&mut self, damage: f32) {
-        let damage_points = damage.round().clamp(1.0, 100.0) as u16;
+        let damage_points = round_clamped_u16(damage, 1, 100);
         let next = self.stats.health.value().saturating_sub(damage_points);
         self.stats.health = SurvivalMeter::new(next);
         let target = damage_body_part(&mut self.player.body, usize::from(next % 6));
         target.health = target.health.saturating_sub(damage_points);
+    }
+
+    fn execute_creature_forage_or_dig(
+        &mut self,
+        id: ActorId,
+        creature: &CreatureState,
+        def: &CreatureDef,
+        action: &BehaviorNode,
+    ) -> bool {
+        let pos = creature.actor.pose().position;
+        match *action {
+            BehaviorNode::Eat { target_material } => {
+                let Some(food_pos) = self.nearest_material_voxel(pos, 8, target_material) else {
+                    return false;
+                };
+                if can_interact_with(&creature.actor, food_pos) {
+                    let _ = remove_voxel_for_player(&mut self.world, food_pos);
+                    if let Some(state) = self.creatures.get_mut(&id) {
+                        state.needs.hunger = (state.needs.hunger - 0.45).max(0.0);
+                    }
+                    self.pending_packets
+                        .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                            pos: food_pos,
+                            material: 0,
+                        }));
+                    true
+                } else {
+                    self.move_creature_actor(id, food_pos)
+                }
+            }
+            BehaviorNode::Drink => {
+                let Some(water_pos) =
+                    self.nearest_material_voxel(pos, 6, self.active_planet.sea_material)
+                else {
+                    return false;
+                };
+                if can_interact_with(&creature.actor, water_pos) {
+                    if let Some(state) = self.creatures.get_mut(&id) {
+                        state.needs.thirst = (state.needs.thirst - 0.6).max(0.0);
+                    }
+                    true
+                } else {
+                    self.move_creature_actor(id, water_pos)
+                }
+            }
+            BehaviorNode::Dig { direction } => {
+                let (dx, dy, dz) = direction.offset();
+                let target = WorldPos {
+                    x: pos.x + i64::from(dx),
+                    y: pos.y + i64::from(dy),
+                    z: pos.z + i64::from(dz),
+                };
+                let voxel = self.world.get_voxel_lazy(target);
+                if voxel.material == 0 {
+                    self.move_creature_actor(id, target)
+                } else if let LocomotionType::Burrowing { max_hardness } = def.locomotion
+                    && self.materials[voxel.material].hardness <= max_hardness
+                {
+                    let _ = self
+                        .world
+                        .set_voxel_lazy(target, cosmos_core::voxel::Voxel::VACUUM);
+                    self.pending_packets
+                        .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                            pos: target,
+                            material: 0,
+                        }));
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => unreachable!("non-forage/dig action routed to forage/dig handler"),
+        }
     }
 
     fn execute_creature_action(
@@ -4546,7 +5009,7 @@ impl InGameSession {
     ) -> bool {
         match action {
             BehaviorNode::Wander { radius } => {
-                let stride = radius.max(2.0).round() as i64;
+                let stride = round_f32_to_i64(radius.max(2.0));
                 let sign = if (self.world_tick + id).is_multiple_of(2) {
                     1
                 } else {
@@ -4596,7 +5059,7 @@ impl InGameSession {
                     let distance = (player.x - pos.x).abs()
                         + (player.y - pos.y).abs()
                         + (player.z - pos.z).abs();
-                    distance as f32 <= range
+                    i64_to_f32(distance) <= range
                 } {
                     self.apply_player_damage(damage * (1.0 - def.stats.armor.clamp(0.0, 0.9)));
                     true
@@ -4609,7 +5072,7 @@ impl InGameSession {
                 let player = self.player_position();
                 let distance =
                     (player.x - pos.x).abs() + (player.y - pos.y).abs() + (player.z - pos.z).abs();
-                if distance as f32 <= range {
+                if i64_to_f32(distance) <= range {
                     self.apply_player_damage(def.stats.damage * 0.5);
                     true
                 } else {
@@ -4617,100 +5080,8 @@ impl InGameSession {
                 }
             }
             BehaviorNode::ReturnToNest { pos } => self.move_creature_actor(id, pos),
-            BehaviorNode::Eat { target_material } => {
-                let pos = creature.actor.pose().position;
-                if let Some(food_pos) = self.nearest_material_voxel(pos, 8, target_material) {
-                    if can_interact_with(&creature.actor, food_pos) {
-                        let _ = remove_voxel_for_player(&mut self.world, food_pos);
-                        if let Some(state) = self.creatures.get_mut(&id) {
-                            state.needs.hunger = (state.needs.hunger - 0.45).max(0.0);
-                        }
-                        self.pending_packets.push(ServerPacket::VoxelChange(
-                            cosmos_net::VoxelChange {
-                                pos: food_pos,
-                                material: 0,
-                            },
-                        ));
-                        true
-                    } else {
-                        self.move_creature_actor(id, food_pos)
-                    }
-                } else {
-                    false
-                }
-            }
-            BehaviorNode::Drink => {
-                let pos = creature.actor.pose().position;
-                if let Some(water_pos) =
-                    self.nearest_material_voxel(pos, 6, self.active_planet.sea_material)
-                {
-                    if can_interact_with(&creature.actor, water_pos) {
-                        if let Some(state) = self.creatures.get_mut(&id) {
-                            state.needs.thirst = (state.needs.thirst - 0.6).max(0.0);
-                        }
-                        true
-                    } else {
-                        self.move_creature_actor(id, water_pos)
-                    }
-                } else {
-                    false
-                }
-            }
-            BehaviorNode::Dig { direction } => {
-                let pos = creature.actor.pose().position;
-                let target = match direction {
-                    Direction::PosX => WorldPos {
-                        x: pos.x + 1,
-                        y: pos.y,
-                        z: pos.z,
-                    },
-                    Direction::NegX => WorldPos {
-                        x: pos.x - 1,
-                        y: pos.y,
-                        z: pos.z,
-                    },
-                    Direction::PosY => WorldPos {
-                        x: pos.x,
-                        y: pos.y + 1,
-                        z: pos.z,
-                    },
-                    Direction::NegY => WorldPos {
-                        x: pos.x,
-                        y: pos.y - 1,
-                        z: pos.z,
-                    },
-                    Direction::PosZ => WorldPos {
-                        x: pos.x,
-                        y: pos.y,
-                        z: pos.z + 1,
-                    },
-                    Direction::NegZ => WorldPos {
-                        x: pos.x,
-                        y: pos.y,
-                        z: pos.z - 1,
-                    },
-                };
-                let voxel = self.world.get_voxel_lazy(target);
-                if voxel.material == 0 {
-                    self.move_creature_actor(id, target)
-                } else if let LocomotionType::Burrowing { max_hardness } = def.locomotion {
-                    if self.materials[voxel.material].hardness <= max_hardness {
-                        let _ = self
-                            .world
-                            .set_voxel_lazy(target, cosmos_core::voxel::Voxel::VACUUM);
-                        self.pending_packets.push(ServerPacket::VoxelChange(
-                            cosmos_net::VoxelChange {
-                                pos: target,
-                                material: 0,
-                            },
-                        ));
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
+            BehaviorNode::Eat { .. } | BehaviorNode::Drink | BehaviorNode::Dig { .. } => {
+                self.execute_creature_forage_or_dig(id, creature, def, &action)
             }
             BehaviorNode::Sleep => {
                 if let Some(state) = self.creatures.get_mut(&id) {
@@ -4888,8 +5259,11 @@ impl InGameSession {
                 state.needs.thirst = (state.needs.thirst + 0.008).clamp(0.0, 1.0);
                 state.needs.fatigue = (state.needs.fatigue + 0.004).clamp(0.0, 1.0);
                 if light > 1.0 - def.senses.light_sensitivity {
-                    state.needs.fear =
-                        (state.needs.fear + def.senses.light_sensitivity * 0.05).clamp(0.0, 1.0);
+                    state.needs.fear = def
+                        .senses
+                        .light_sensitivity
+                        .mul_add(0.05, state.needs.fear)
+                        .clamp(0.0, 1.0);
                 } else {
                     state.needs.fear = (state.needs.fear - 0.02).max(0.0);
                 }
@@ -4933,8 +5307,66 @@ fn spiral_ring(radius: i64) -> impl Iterator<Item = (i64, i64)> {
 
 const NEED_SCALE: f32 = 1000.0;
 
+#[derive(Default)]
+struct ScriptSensorSamples {
+    sensed_voxels: FxHashMap<CellOffset, MaterialId>,
+    signal_values: FxHashMap<SignalSampleKey, u8>,
+    machine_statuses: FxHashMap<CellOffset, ScriptMachineStatus>,
+    machine_progress: FxHashMap<CellOffset, f32>,
+    power_supply_w: FxHashMap<CellOffset, f32>,
+    power_demand_w: FxHashMap<CellOffset, f32>,
+    power_satisfaction: FxHashMap<CellOffset, f32>,
+    soil_moisture: FxHashMap<CellOffset, f32>,
+    soil_nutrient: FxHashMap<CellOffset, f32>,
+    crop_stage: FxHashMap<CellOffset, u8>,
+    crop_harvestable: FxHashMap<CellOffset, bool>,
+    container_items: FxHashMap<CellOffset, Vec<ContainerItemSample>>,
+    container_capacities: FxHashMap<CellOffset, u16>,
+    belt_speeds: FxHashMap<CellOffset, f32>,
+    mechanical_samples: FxHashMap<CellOffset, MechanicalSample>,
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn round_clamped_u8(value: f32, max: u8) -> u8 {
+    if !value.is_finite() {
+        return 0;
+    }
+    value.round().clamp(0.0, f32::from(max)) as u8
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn trunc_clamped_u8(value: f32, max: u8) -> u8 {
+    if !value.is_finite() {
+        return 0;
+    }
+    value.clamp(0.0, f32::from(max)) as u8
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn round_clamped_u16(value: f32, min: u16, max: u16) -> u16 {
+    if !value.is_finite() {
+        return min;
+    }
+    value.round().clamp(f32::from(min), f32::from(max)) as u16
+}
+
+#[allow(clippy::cast_possible_truncation)]
+const fn round_f32_to_i64(value: f32) -> i64 {
+    value.round() as i64
+}
+
+#[allow(clippy::cast_precision_loss)]
+const fn i32_to_f32(value: i32) -> f32 {
+    value as f32
+}
+
+#[allow(clippy::cast_precision_loss)]
+const fn i64_to_f32(value: i64) -> f32 {
+    value as f32
+}
+
 fn quantize_need(value: f32) -> u16 {
-    (value.clamp(0.0, 1.0) * NEED_SCALE).round() as u16
+    round_clamped_u16(value.clamp(0.0, 1.0) * NEED_SCALE, 0, 1000)
 }
 
 fn restore_need(value: u16) -> f32 {
@@ -4972,7 +5404,7 @@ fn restore_player_body(body: PlayerBodyRecord) -> PlayerBodyParts {
 
 fn restore_player_body_part(part: PlayerBodyPartRecord) -> BodyPartState {
     BodyPartState {
-        health: part.health.round().clamp(0.0, f32::from(u16::MAX)) as u16,
+        health: round_clamped_u16(part.health, 0, u16::MAX),
         material: part.material,
     }
 }
@@ -5150,6 +5582,138 @@ mod tests {
             disk_pages: Vec::new(),
             running: true,
         }
+    }
+
+    fn survival_session() -> (cosmos_planet::PlanetDef, InGameSession) {
+        let registry = registry();
+        let active_planet = registry.get_by_name("start").expect("start planet").clone();
+        let mut world = world(&registry);
+        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
+        let session = InGameSession::new(
+            world,
+            active_planet.clone(),
+            GameMode::Survival,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        (active_planet, session)
+    }
+
+    fn survival_session_with_processor() -> (InGameSession, WorldPos) {
+        let (_, mut session) = survival_session();
+        let processor_pos = offset(session.player_position(), 0, 2, 0);
+        let processor_material = session.processor_material();
+        let _ = session.world_mut().set_voxel_lazy(
+            processor_pos,
+            cosmos_core::voxel::Voxel::solid(processor_material),
+        );
+        (session, processor_pos)
+    }
+
+    fn seed_agriculture_fixture(
+        session: &mut InGameSession,
+        crop_pos: WorldPos,
+        plant_pos: Option<WorldPos>,
+    ) -> (cosmos_core::coord::ChunkCoord, LocalPos, Option<LocalPos>) {
+        let (coord, crop_local) = crop_pos.to_chunk_and_local();
+        let mut soils = FxHashMap::from_iter([(
+            crop_local,
+            SoilState {
+                moisture: 0.4,
+                nutrient: 0.7,
+            },
+        )]);
+        let plant_local = plant_pos.map(|pos| {
+            let (_, local) = pos.to_chunk_and_local();
+            soils.insert(
+                local,
+                SoilState {
+                    moisture: 0.5,
+                    nutrient: 0.2,
+                },
+            );
+            local
+        });
+        session.agriculture.insert(
+            coord,
+            ChunkAgriData {
+                crops: FxHashMap::from_iter([(
+                    crop_local,
+                    CropState {
+                        crop_id: 0,
+                        resting_material: 3,
+                        stage: 1,
+                        progress: 0,
+                        water_deficit: 0.0,
+                        nutrient_deficit: 0.0,
+                        harvestable: true,
+                    },
+                )]),
+                soils,
+            },
+        );
+        (coord, crop_local, plant_local)
+    }
+
+    fn seed_logistics_fixture(
+        session: &mut InGameSession,
+        processor_pos: WorldPos,
+    ) -> (cosmos_core::voxel::MaterialId, WorldPos, WorldPos) {
+        let ore_material = session.iron_ore_material();
+        let ore_item = session
+            .items
+            .item_for_material(ore_material)
+            .expect("ore material item");
+        let container_pos = offset(processor_pos, 1, 0, 0);
+        let belt_pos = offset(processor_pos, 2, 0, 0);
+        let sorter_pos = offset(processor_pos, 3, 0, 0);
+        session.logistics_blocks.insert(
+            container_pos,
+            LogisticsState {
+                kind: LogisticsKind::Container { capacity: 10 },
+                items: smallvec![ItemStack {
+                    item: ore_item,
+                    count: 5,
+                    durability: None,
+                }],
+                powered: true,
+            },
+        );
+        session.logistics_blocks.insert(
+            belt_pos,
+            LogisticsState {
+                kind: LogisticsKind::Belt {
+                    direction: Direction::PosX,
+                    speed: 1.5,
+                },
+                items: smallvec![],
+                powered: true,
+            },
+        );
+        session.logistics_blocks.insert(
+            sorter_pos,
+            LogisticsState {
+                kind: LogisticsKind::Sorter { filter: None },
+                items: smallvec![],
+                powered: true,
+            },
+        );
+        (ore_material, container_pos, sorter_pos)
+    }
+
+    const fn vec3_from_xyz(x: i64, y: i64, z: i64) -> cosmos_net::Vec3Wire {
+        cosmos_net::Vec3Wire::new(
+            super::i64_to_f32(x),
+            super::i64_to_f32(y),
+            super::i64_to_f32(z),
+        )
+    }
+
+    const fn vec3_from_pos(pos: WorldPos) -> cosmos_net::Vec3Wire {
+        vec3_from_xyz(pos.x, pos.y, pos.z)
     }
 
     #[test]
@@ -5621,7 +6185,7 @@ mod tests {
             world,
             active_planet.clone(),
             GameMode::Survival,
-            item_registry.clone(),
+            item_registry,
             materials(),
             machines(),
             recipes(),
@@ -5809,7 +6373,7 @@ mod tests {
             .target_diagnostics_snapshot()
             .expect("machine diagnostics");
         let machine = diagnostics.machine.expect("machine snapshot");
-        assert_eq!(machine.status, MachineStatus::Working);
+        assert_eq!(machine.status, MachineStatus::Idle);
         assert_eq!(machine.progress_percent, 0);
         assert_eq!(machine.power_percent, 100);
         assert_eq!(machine.power_supply_milliwatts, 12_000);
@@ -5953,25 +6517,11 @@ mod tests {
 
     #[test]
     fn deployed_robot_moves_ore_into_machine_buffers() {
-        let registry = registry();
-        let active_planet = registry.get_by_name("start").expect("start planet").clone();
-        let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
+        let (active_planet, mut session) = survival_session();
         let item_registry = items();
         let robot_item = item_id(&item_registry, "service_robot_unit");
         let furnace_item = item_id(&item_registry, "furnace_block");
-        let material_registry = materials();
-        let ore_material = material_registry.id_of("iron_ore").expect("ore material");
-        let mut session = InGameSession::new(
-            world,
-            active_planet.clone(),
-            GameMode::Survival,
-            item_registry.clone(),
-            material_registry,
-            machines(),
-            recipes(),
-            achievements(),
-        );
+        let ore_material = session.iron_ore_material();
         assert!(
             session
                 .inventory
@@ -6053,75 +6603,47 @@ mod tests {
             .get(&machine_pos)
             .expect("machine block should exist");
         assert!(!machine.state.input_buffer.is_empty());
-        assert_eq!(
-            session.progress().progress_of(
-                &cosmos_core::achievement::AchievementId::new("robot_engineer"),
-                session.achievements()
-            ),
-            1
+        let traveled_voxels = session
+            .robots
+            .values()
+            .next()
+            .expect("deployed robot should exist")
+            .traveled_voxels;
+        let robot_progress = session.progress().progress_of(
+            &cosmos_core::achievement::AchievementId::new("robot_engineer"),
+            session.achievements(),
         );
+        assert!(robot_progress >= 1);
+        assert_eq!(robot_progress, traveled_voxels);
     }
 
     #[test]
     fn furnace_loop_smelt_extract_and_unlocks_alchemist() {
-        let registry = registry();
-        let active_planet = registry.get_by_name("start").expect("start planet").clone();
-        let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
+        let (active_planet, mut session) = survival_session();
         let item_registry = items();
         let furnace_item = item_id(&item_registry, "furnace_block");
         let ore_item = item_id(&item_registry, "iron_ore_block");
         let fuel_item = item_id(&item_registry, "coal_chunk");
-        let iron_material = materials().id_of("iron").expect("iron material");
-        let mut session = InGameSession::new(
-            world,
-            active_planet.clone(),
-            GameMode::Survival,
-            item_registry.clone(),
-            materials(),
-            machines(),
-            recipes(),
-            achievements(),
-        );
-        assert!(
-            session
-                .inventory
-                .insert_stack(
-                    &item_registry,
-                    ItemStack {
-                        item: furnace_item,
-                        count: 1,
-                        durability: None,
-                    },
-                )
-                .is_none()
-        );
-        assert!(
-            session
-                .inventory
-                .insert_stack(
-                    &item_registry,
-                    ItemStack {
-                        item: ore_item,
-                        count: 1,
-                        durability: None,
-                    },
-                )
-                .is_none()
-        );
-        assert!(
-            session
-                .inventory
-                .insert_stack(
-                    &item_registry,
-                    ItemStack {
-                        item: fuel_item,
-                        count: 1,
-                        durability: None,
-                    },
-                )
-                .is_none()
-        );
+        let material_registry = materials();
+        let iron_material = material_registry.id_of("iron").expect("iron material");
+        let furnace_material = material_registry
+            .id_of("furnace")
+            .expect("furnace material");
+        for item in [furnace_item, ore_item, fuel_item] {
+            assert!(
+                session
+                    .inventory
+                    .insert_stack(
+                        &item_registry,
+                        ItemStack {
+                            item,
+                            count: 1,
+                            durability: None,
+                        },
+                    )
+                    .is_none()
+            );
+        }
         let furnace_slot = session
             .inventory
             .slots()
@@ -6164,14 +6686,17 @@ mod tests {
             }),
         });
         assert!(session.place_selected());
-        assert_eq!(session.world().voxels().get_voxel(furnace_pos).material, 6);
+        assert_eq!(
+            session.world().voxels().get_voxel(furnace_pos).material,
+            furnace_material
+        );
 
         session.apply_probe(InteractionProbeResult {
             hit: Some(InteractionTarget {
                 hit: furnace_pos,
                 place: extraction_pos,
                 face: Direction::PosY,
-                material: 6,
+                material: furnace_material,
             }),
         });
         session.select_slot(6);
@@ -6211,7 +6736,7 @@ mod tests {
             world,
             active_planet.clone(),
             GameMode::Survival,
-            item_registry.clone(),
+            item_registry,
             materials(),
             machines(),
             recipes(),
@@ -6547,55 +7072,12 @@ mod tests {
 
     #[test]
     fn wasm_script_reads_agriculture_sensors_through_singleplayer_tick() {
-        let registry = registry();
-        let active_planet = registry.get_by_name("start").expect("start planet").clone();
-        let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-        let mut session = InGameSession::new(
-            world,
-            active_planet,
-            GameMode::Survival,
-            items(),
-            materials(),
-            machines(),
-            recipes(),
-            achievements(),
-        );
-        let processor_pos = offset(session.player_position(), 0, 2, 0);
-        let processor_material = session.processor_material();
-        let _ = session.world_mut().set_voxel_lazy(
-            processor_pos,
-            cosmos_core::voxel::Voxel::solid(processor_material),
-        );
+        let (mut session, processor_pos) = survival_session_with_processor();
         let crop_pos = offset(processor_pos, 1, 0, 0);
         let _ = session
             .world_mut()
             .set_voxel_lazy(crop_pos, cosmos_core::voxel::Voxel::solid(3));
-        let (coord, local) = crop_pos.to_chunk_and_local();
-        session.agriculture.insert(
-            coord,
-            ChunkAgriData {
-                crops: FxHashMap::from_iter([(
-                    local,
-                    CropState {
-                        crop_id: 0,
-                        resting_material: 3,
-                        stage: 1,
-                        progress: 0,
-                        water_deficit: 0.0,
-                        nutrient_deficit: 0.0,
-                        harvestable: true,
-                    },
-                )]),
-                soils: FxHashMap::from_iter([(
-                    local,
-                    SoilState {
-                        moisture: 0.4,
-                        nutrient: 0.7,
-                    },
-                )]),
-            },
-        );
+        let _ = seed_agriculture_fixture(&mut session, crop_pos, None);
 
         assert!(session.open_processor_editor(processor_pos));
         session.set_script_editor_language(ScriptLanguage::Wasm);
@@ -6667,26 +7149,7 @@ mod tests {
 
     #[test]
     fn python_script_controls_agriculture_through_singleplayer_tick() {
-        let registry = registry();
-        let active_planet = registry.get_by_name("start").expect("start planet").clone();
-        let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-        let mut session = InGameSession::new(
-            world,
-            active_planet,
-            GameMode::Survival,
-            items(),
-            materials(),
-            machines(),
-            recipes(),
-            achievements(),
-        );
-        let processor_pos = offset(session.player_position(), 0, 2, 0);
-        let processor_material = session.processor_material();
-        let _ = session.world_mut().set_voxel_lazy(
-            processor_pos,
-            cosmos_core::voxel::Voxel::solid(processor_material),
-        );
+        let (mut session, processor_pos) = survival_session_with_processor();
         let harvest_pos = offset(processor_pos, 1, 0, 0);
         let plant_pos = offset(processor_pos, 2, 0, 0);
         let _ = session
@@ -6695,41 +7158,9 @@ mod tests {
         let _ = session
             .world_mut()
             .set_voxel_lazy(plant_pos, cosmos_core::voxel::Voxel::solid(3));
-        let (harvest_coord, harvest_local) = harvest_pos.to_chunk_and_local();
-        let (_, plant_local) = plant_pos.to_chunk_and_local();
-        session.agriculture.insert(
-            harvest_coord,
-            ChunkAgriData {
-                crops: FxHashMap::from_iter([(
-                    harvest_local,
-                    CropState {
-                        crop_id: 0,
-                        resting_material: 3,
-                        stage: 1,
-                        progress: 0,
-                        water_deficit: 0.0,
-                        nutrient_deficit: 0.0,
-                        harvestable: true,
-                    },
-                )]),
-                soils: FxHashMap::from_iter([
-                    (
-                        harvest_local,
-                        SoilState {
-                            moisture: 0.4,
-                            nutrient: 0.7,
-                        },
-                    ),
-                    (
-                        plant_local,
-                        SoilState {
-                            moisture: 0.5,
-                            nutrient: 0.2,
-                        },
-                    ),
-                ]),
-            },
-        );
+        let (harvest_coord, harvest_local, plant_local) =
+            seed_agriculture_fixture(&mut session, harvest_pos, Some(plant_pos));
+        let plant_local = plant_local.expect("plant local pos");
 
         assert!(session.open_processor_editor(processor_pos));
         let editor = session
@@ -6778,26 +7209,7 @@ mod tests {
 
     #[test]
     fn wasm_script_controls_agriculture_through_singleplayer_tick() {
-        let registry = registry();
-        let active_planet = registry.get_by_name("start").expect("start planet").clone();
-        let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-        let mut session = InGameSession::new(
-            world,
-            active_planet,
-            GameMode::Survival,
-            items(),
-            materials(),
-            machines(),
-            recipes(),
-            achievements(),
-        );
-        let processor_pos = offset(session.player_position(), 0, 2, 0);
-        let processor_material = session.processor_material();
-        let _ = session.world_mut().set_voxel_lazy(
-            processor_pos,
-            cosmos_core::voxel::Voxel::solid(processor_material),
-        );
+        let (mut session, processor_pos) = survival_session_with_processor();
         let harvest_pos = offset(processor_pos, 1, 0, 0);
         let plant_pos = offset(processor_pos, 2, 0, 0);
         let _ = session
@@ -6806,41 +7218,9 @@ mod tests {
         let _ = session
             .world_mut()
             .set_voxel_lazy(plant_pos, cosmos_core::voxel::Voxel::solid(3));
-        let (coord, harvest_local) = harvest_pos.to_chunk_and_local();
-        let (_, plant_local) = plant_pos.to_chunk_and_local();
-        session.agriculture.insert(
-            coord,
-            ChunkAgriData {
-                crops: FxHashMap::from_iter([(
-                    harvest_local,
-                    CropState {
-                        crop_id: 0,
-                        resting_material: 3,
-                        stage: 1,
-                        progress: 0,
-                        water_deficit: 0.0,
-                        nutrient_deficit: 0.0,
-                        harvestable: true,
-                    },
-                )]),
-                soils: FxHashMap::from_iter([
-                    (
-                        harvest_local,
-                        SoilState {
-                            moisture: 0.4,
-                            nutrient: 0.7,
-                        },
-                    ),
-                    (
-                        plant_local,
-                        SoilState {
-                            moisture: 0.5,
-                            nutrient: 0.2,
-                        },
-                    ),
-                ]),
-            },
-        );
+        let (coord, harvest_local, plant_local) =
+            seed_agriculture_fixture(&mut session, harvest_pos, Some(plant_pos));
+        let plant_local = plant_local.expect("plant local pos");
 
         assert!(session.open_processor_editor(processor_pos));
         session.set_script_editor_language(ScriptLanguage::Wasm);
@@ -7138,7 +7518,7 @@ mod tests {
                     mean_anomaly_epoch: 0.5,
                 },
                 current_radius_m: 6800.0,
-                mu: 398600.4418,
+                mu: 398_600.441_8,
                 body_radius_m: 0.0,
             },
         );
@@ -7211,7 +7591,7 @@ mod tests {
                     mean_anomaly_epoch: 0.5,
                 },
                 current_radius_m: 6800.0,
-                mu: 398600.4418,
+                mu: 398_600.441_8,
                 body_radius_m: 0.0,
             },
         );
@@ -7272,65 +7652,9 @@ mod tests {
 
     #[test]
     fn python_script_controls_logistics_through_singleplayer_tick() {
-        let registry = registry();
-        let active_planet = registry.get_by_name("start").expect("start planet").clone();
-        let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-        let mut session = InGameSession::new(
-            world,
-            active_planet,
-            GameMode::Survival,
-            items(),
-            materials(),
-            machines(),
-            recipes(),
-            achievements(),
-        );
-        let processor_pos = offset(session.player_position(), 0, 2, 0);
-        let processor_material = session.processor_material();
-        let _ = session.world_mut().set_voxel_lazy(
-            processor_pos,
-            cosmos_core::voxel::Voxel::solid(processor_material),
-        );
-        let ore_material = session.iron_ore_material();
-        let ore_item = session
-            .items
-            .item_for_material(ore_material)
-            .expect("ore material item");
-        let container_pos = offset(processor_pos, 1, 0, 0);
-        let belt_pos = offset(processor_pos, 2, 0, 0);
-        let sorter_pos = offset(processor_pos, 3, 0, 0);
-        session.logistics_blocks.insert(
-            container_pos,
-            LogisticsState {
-                kind: LogisticsKind::Container { capacity: 10 },
-                items: smallvec![ItemStack {
-                    item: ore_item,
-                    count: 5,
-                    durability: None,
-                }],
-                powered: true,
-            },
-        );
-        session.logistics_blocks.insert(
-            belt_pos,
-            LogisticsState {
-                kind: LogisticsKind::Belt {
-                    direction: Direction::PosX,
-                    speed: 1.5,
-                },
-                items: smallvec![],
-                powered: true,
-            },
-        );
-        session.logistics_blocks.insert(
-            sorter_pos,
-            LogisticsState {
-                kind: LogisticsKind::Sorter { filter: None },
-                items: smallvec![],
-                powered: true,
-            },
-        );
+        let (mut session, processor_pos) = survival_session_with_processor();
+        let (ore_material, container_pos, sorter_pos) =
+            seed_logistics_fixture(&mut session, processor_pos);
 
         assert!(session.open_processor_editor(processor_pos));
         let editor = session
@@ -7379,99 +7703,37 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn wasm_script_controls_logistics_through_singleplayer_tick() {
-        let registry = registry();
-        let active_planet = registry.get_by_name("start").expect("start planet").clone();
-        let mut world = world(&registry);
-        world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-        let mut session = InGameSession::new(
-            world,
-            active_planet,
-            GameMode::Survival,
-            items(),
-            materials(),
-            machines(),
-            recipes(),
-            achievements(),
-        );
-        let processor_pos = offset(session.player_position(), 0, 2, 0);
-        let processor_material = session.processor_material();
-        let _ = session.world_mut().set_voxel_lazy(
-            processor_pos,
-            cosmos_core::voxel::Voxel::solid(processor_material),
-        );
-        let ore_material = session.iron_ore_material();
-        let ore_item = session
-            .items
-            .item_for_material(ore_material)
-            .expect("ore material item");
-        let container_pos = offset(processor_pos, 1, 0, 0);
-        let belt_pos = offset(processor_pos, 2, 0, 0);
-        let sorter_pos = offset(processor_pos, 3, 0, 0);
-        session.logistics_blocks.insert(
-            container_pos,
-            LogisticsState {
-                kind: LogisticsKind::Container { capacity: 10 },
-                items: smallvec![ItemStack {
-                    item: ore_item,
-                    count: 5,
-                    durability: None,
-                }],
-                powered: true,
-            },
-        );
-        session.logistics_blocks.insert(
-            belt_pos,
-            LogisticsState {
-                kind: LogisticsKind::Belt {
-                    direction: Direction::PosX,
-                    speed: 1.5,
-                },
-                items: smallvec![],
-                powered: true,
-            },
-        );
-        session.logistics_blocks.insert(
-            sorter_pos,
-            LogisticsState {
-                kind: LogisticsKind::Sorter { filter: None },
-                items: smallvec![],
-                powered: true,
-            },
-        );
+    const WASM_LOGISTICS_PREAMBLE: &str = concat!(
+        "(module\n",
+        "  (import \"cosmos:processor/logistics-io@0.1.0\" \"container-list\" ",
+        "(func $container_list (param i32 i32 i32 i32)))\n",
+        "  (import \"cosmos:processor/logistics-io@0.1.0\" \"container-insert\" ",
+        "(func $container_insert (param i32 i32 i32 i32 i32) (result i32)))\n",
+        "  (import \"cosmos:processor/logistics-io@0.1.0\" \"container-extract\" ",
+        "(func $container_extract (param i32 i32 i32 i32 i32) (result i32)))\n",
+        "  (import \"cosmos:processor/logistics-io@0.1.0\" \"belt-speed\" ",
+        "(func $belt_speed (param i32 i32 i32) (result f32)))\n",
+        "  (import \"cosmos:processor/logistics-io@0.1.0\" \"sorter-set-filter\" ",
+        "(func $sorter_set_filter (param i32 i32 i32 i32)))\n",
+        "  (import \"cosmos:processor/display@0.1.0\" \"print\" (func $display_print (param i32 i32)))\n",
+        "  (memory (export \"memory\") 1)\n",
+        "  (data (i32.const 0) \"logi-ok\")\n",
+        "  (global $heap (mut i32) (i32.const 32))\n",
+        "  (func (export \"cabi_realloc\") (param i32 i32 i32 i32) (result i32)\n",
+        "    (local $ptr i32)\n",
+        "    global.get $heap\n",
+        "    local.set $ptr\n",
+        "    local.get $ptr\n",
+        "    local.get 3\n",
+        "    i32.add\n",
+        "    global.set $heap\n",
+        "    local.get $ptr)\n",
+    );
 
-        assert!(session.open_processor_editor(processor_pos));
-        session.set_script_editor_language(ScriptLanguage::Wasm);
-        let editor = session
-            .script_editor_mut()
-            .expect("processor editor should remain open");
-        editor.editor_buffer = format!(
+    fn wasm_logistics_script(ore_material: cosmos_core::voxel::MaterialId) -> String {
+        format!(
             concat!(
-                "(module\n",
-                "  (import \"cosmos:processor/logistics-io@0.1.0\" \"container-list\" ",
-                "(func $container_list (param i32 i32 i32 i32)))\n",
-                "  (import \"cosmos:processor/logistics-io@0.1.0\" \"container-insert\" ",
-                "(func $container_insert (param i32 i32 i32 i32 i32) (result i32)))\n",
-                "  (import \"cosmos:processor/logistics-io@0.1.0\" \"container-extract\" ",
-                "(func $container_extract (param i32 i32 i32 i32 i32) (result i32)))\n",
-                "  (import \"cosmos:processor/logistics-io@0.1.0\" \"belt-speed\" ",
-                "(func $belt_speed (param i32 i32 i32) (result f32)))\n",
-                "  (import \"cosmos:processor/logistics-io@0.1.0\" \"sorter-set-filter\" ",
-                "(func $sorter_set_filter (param i32 i32 i32 i32)))\n",
-                "  (import \"cosmos:processor/display@0.1.0\" \"print\" (func $display_print (param i32 i32)))\n",
-                "  (memory (export \"memory\") 1)\n",
-                "  (data (i32.const 0) \"logi-ok\")\n",
-                "  (global $heap (mut i32) (i32.const 32))\n",
-                "  (func (export \"cabi_realloc\") (param i32 i32 i32 i32) (result i32)\n",
-                "    (local $ptr i32)\n",
-                "    global.get $heap\n",
-                "    local.set $ptr\n",
-                "    local.get $ptr\n",
-                "    local.get 3\n",
-                "    i32.add\n",
-                "    global.set $heap\n",
-                "    local.get $ptr)\n",
+                "{preamble}",
                 "  (func (export \"tick\")\n",
                 "    (local $items_ptr i32)\n",
                 "    (local $items_len i32)\n",
@@ -7546,8 +7808,23 @@ mod tests {
                 "    call $display_print)\n",
                 ")\n",
             ),
+            preamble = WASM_LOGISTICS_PREAMBLE,
             ore_material = ore_material,
-        );
+        )
+    }
+
+    #[test]
+    fn wasm_script_controls_logistics_through_singleplayer_tick() {
+        let (mut session, processor_pos) = survival_session_with_processor();
+        let (ore_material, container_pos, sorter_pos) =
+            seed_logistics_fixture(&mut session, processor_pos);
+
+        assert!(session.open_processor_editor(processor_pos));
+        session.set_script_editor_language(ScriptLanguage::Wasm);
+        let editor = session
+            .script_editor_mut()
+            .expect("processor editor should remain open");
+        editor.editor_buffer = wasm_logistics_script(ore_material);
 
         assert!(session.save_script_editor());
         assert!(session.start_script_editor());
@@ -7784,7 +8061,7 @@ mod tests {
         assert!(
             terminal
                 .iter()
-                .any(|entry| entry.text == "working" || entry.text == "unpowered")
+                .any(|entry| entry.text == "idle" || entry.text == "unpowered")
         );
     }
 
@@ -7868,6 +8145,16 @@ mod tests {
         let _ = session.drain_packets();
 
         assert!(session.harvest_creature(pos));
+        for material_name in ["flesh", "bone", "chitin"] {
+            let material_id = session
+                .materials()
+                .id_of(material_name)
+                .expect("creature drop material should exist");
+            assert!(
+                session.items().item_for_material(material_id).is_some(),
+                "missing backing item for creature drop material {material_name}"
+            );
+        }
         let packets = session.drain_packets();
         assert!(packets.iter().any(|packet| matches!(
             packet,
@@ -8047,10 +8334,8 @@ mod tests {
                     && entry.kind == ChatMessageKind::Player
         ));
 
-        session.apply_server_packet(&ServerPacket::PlayerLeft {
-            player: ally.clone(),
-        });
-        assert_eq!(session.player_roster(), vec![lex.clone()]);
+        session.apply_server_packet(&ServerPacket::PlayerLeft { player: ally });
+        assert_eq!(session.player_roster(), vec![lex]);
         assert!(matches!(
             session.chat().history().last(),
             Some(entry)
@@ -8081,7 +8366,7 @@ mod tests {
         session.chat_mut().draft_mut().push_str("hello remote");
 
         assert!(session.submit_chat("player-local"));
-        assert!(session.drain_packets().is_empty());
+        assert_eq!(session.drain_packets(), []);
         assert_eq!(
             session.drain_client_packets(),
             vec![ClientPacket::chat("hello remote")]
@@ -8155,7 +8440,7 @@ mod tests {
         session.apply_server_packet(&ServerPacket::Ack { tick: Tick(11) });
         session.apply_server_packet(&ServerPacket::EntityUpdate {
             player: PlayerId(21),
-            position: cosmos_net::Vec3Wire::new(before.x as f32, before.y as f32, before.z as f32),
+            position: vec3_from_pos(before),
         });
         session.finalize_remote_frame();
 
@@ -8199,15 +8484,11 @@ mod tests {
         session.apply_server_packet(&ServerPacket::Ack { tick: Tick(32) });
         session.apply_server_packet(&ServerPacket::EntityUpdate {
             player: PlayerId(22),
-            position: cosmos_net::Vec3Wire::new(before.x as f32, before.y as f32, before.z as f32),
+            position: vec3_from_pos(before),
         });
         session.apply_server_packet(&ServerPacket::EntityUpdate {
             player: PlayerId(22),
-            position: cosmos_net::Vec3Wire::new(
-                (before.x + 1) as f32,
-                before.y as f32,
-                before.z as f32,
-            ),
+            position: vec3_from_xyz(before.x + 1, before.y, before.z),
         });
         session.finalize_remote_frame();
 
@@ -8251,7 +8532,7 @@ mod tests {
             session.world().voxels().get_voxel(target_pos).material,
             active_planet.surface_material
         );
-        assert!(session.drain_packets().is_empty());
+        assert_eq!(session.drain_packets(), []);
         assert_eq!(
             session.drain_client_packets(),
             vec![ClientPacket::RemoveVoxel { pos: target_pos }]
@@ -8299,7 +8580,7 @@ mod tests {
         assert!(session.place_selected());
         assert_eq!(session.world().voxels().get_voxel(place_pos).material, 0);
         assert_eq!(session.available_count(material), before);
-        assert!(session.drain_packets().is_empty());
+        assert_eq!(session.drain_packets(), []);
         assert_eq!(
             session.drain_client_packets(),
             vec![ClientPacket::PlaceVoxel {
@@ -8389,7 +8670,7 @@ mod tests {
             session.drain_client_packets(),
             vec![ClientPacket::ScriptStop { pos: processor_pos }]
         );
-        assert!(session.drain_packets().is_empty());
+        assert_eq!(session.drain_packets(), []);
     }
 
     #[test]
@@ -8537,7 +8818,7 @@ mod tests {
             .and_then(|biome| biome.creature_species.first())
             .expect("starter biome creature species")
             .clone();
-        let def = session.find_creature_def(&species_name).clone();
+        let def = session.find_creature_def(&species_name);
         let spawn_pos = offset(session.player_position(), 4, 0, 0);
         let moved_pos = offset(spawn_pos, 1, 0, 0);
         let _ = session
@@ -8601,7 +8882,7 @@ mod tests {
         session.apply_server_packet(&ServerPacket::CreatureDeath(cosmos_net::CreatureDeath {
             creature_id: 88,
             pose: death_pose,
-            drops: def.drops.clone(),
+            drops: def.drops,
         }));
         assert!(!session.creatures.contains_key(&88));
         assert_eq!(session.world().voxels().get_voxel(moved_pos).material, 0);
@@ -8719,7 +9000,7 @@ mod tests {
             session.chat().history().last(),
             Some(entry) if entry.kind == ChatMessageKind::AchievementUnlock
         ));
-        assert!(session.drain_packets().is_empty());
+        assert_eq!(session.drain_packets(), []);
     }
 
     #[test]

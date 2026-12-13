@@ -40,8 +40,11 @@ const SALT_ORBITAL_WRECK: u64 = 0x0B17_4100_1234_5678;
 /// 3D POI region coordinate relative to [`PlanetDef::center`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PoiRegionCoord {
+    /// Region X index relative to planet center.
     pub x: i32,
+    /// Region Y index relative to planet center.
     pub y: i32,
+    /// Region Z index relative to planet center.
     pub z: i32,
 }
 
@@ -49,9 +52,13 @@ pub struct PoiRegionCoord {
 /// around a planet.
 #[derive(Debug, Clone)]
 pub struct PoiInstance<'a> {
+    /// POI definition from [`PoiRegistry`].
     pub def: &'a PoiDef,
+    /// Region coordinate that owns this POI instance.
     pub region: PoiRegionCoord,
+    /// World voxel origin of the POI instance.
     pub origin: WorldPos,
+    /// Outward radial unit normal from the planet center at `origin`.
     pub r_hat: [f64; 3],
 }
 
@@ -59,10 +66,15 @@ pub struct PoiInstance<'a> {
 /// `ChunkBlockEntities` (`BlockEntity::Container(Inventory)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoiLootContainer {
+    /// World voxel position of the loot container block.
     pub world_pos: WorldPos,
+    /// Chunk coordinate containing `world_pos`.
     pub chunk: ChunkCoord,
+    /// Chunk-local coordinate of the container block.
     pub local: LocalPos,
+    /// Material ID stamped for the container block.
     pub material: MaterialId,
+    /// Rolled loot item stacks contained inside the block.
     pub stacks: Vec<ItemStack>,
 }
 
@@ -82,10 +94,15 @@ impl PoiLootContainer {
 /// Deterministic guardian creature spawn record inside a POI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoiGuardianSpawn {
+    /// World voxel position of the guardian spawn point.
     pub world_pos: WorldPos,
+    /// Chunk coordinate containing `world_pos`.
     pub chunk: ChunkCoord,
+    /// Chunk-local coordinate of the guardian spawn point.
     pub local: LocalPos,
+    /// Creature species identifier from [`CreatureRegistry`].
     pub species: String,
+    /// Number of guardians to spawn.
     pub count: u8,
 }
 
@@ -93,26 +110,33 @@ pub struct PoiGuardianSpawn {
 /// tangent plane `(u, v)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BspRoom {
+    /// Minimum local X bound (inclusive).
     pub x0: i32,
+    /// Minimum local Z bound (inclusive).
     pub z0: i32,
+    /// Maximum local X bound (inclusive).
     pub x1: i32,
+    /// Maximum local Z bound (inclusive).
     pub z1: i32,
 }
 
 impl BspRoom {
+    /// Room width along local X in voxels.
     #[must_use]
     pub const fn width(self) -> i32 {
         self.x1 - self.x0 + 1
     }
 
+    /// Room depth along local Z in voxels.
     #[must_use]
     pub const fn depth(self) -> i32 {
         self.z1 - self.z0 + 1
     }
 
+    /// Local `(x, z)` midpoint of the room.
     #[must_use]
     pub const fn center(self) -> (i32, i32) {
-        ((self.x0 + self.x1) / 2, (self.z0 + self.z1) / 2)
+        (self.x0.midpoint(self.x1), self.z0.midpoint(self.z1))
     }
 }
 
@@ -120,16 +144,22 @@ impl BspRoom {
 /// exterior perimeter wall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BspDoorway {
+    /// Minimum local X coordinate of the doorway opening.
     pub x: i32,
+    /// Minimum local Z coordinate of the doorway opening.
     pub z: i32,
     /// When true, the opening spans along Z (cutting a constant-X wall);
     /// otherwise it spans along X (cutting a constant-Z wall).
     pub along_z: bool,
+    /// Opening width in voxels along the doorway axis.
     pub width: i32,
+    /// Opening height in voxels above the floor.
     pub height: i32,
 }
 
 impl BspDoorway {
+    /// Return whether local coordinate `(lx, ly, lz)` falls inside this
+    /// doorway opening.
     #[must_use]
     pub const fn contains(self, lx: i32, ly: i32, lz: i32) -> bool {
         if ly < 1 || ly > self.height {
@@ -146,20 +176,30 @@ impl BspDoorway {
 /// Structural column placed at BSP room corners/junctions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BspPillar {
+    /// Local X coordinate of the column.
     pub x: i32,
+    /// Local Z coordinate of the column.
     pub z: i32,
 }
 
 /// Architectural classification of a voxel in a BSP ruin's local frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuinVoxelKind {
+    /// Coordinate lies outside the ruin bounding box.
     Outside,
+    /// Sub-floor foundation anchor block.
     Foundation(MaterialId),
+    /// Ground-level floor slab block.
     Floor(MaterialId),
+    /// Vertical corner or junction structural column block.
     Pillar(MaterialId),
+    /// Exterior or partition wall block.
     Wall(MaterialId),
+    /// Top-level roof slab block.
     Roof(MaterialId),
+    /// Stamped salvage loot container block.
     LootContainer(MaterialId),
+    /// Carved interior air (rooms, doorways, or weathered gaps).
     InteriorAir,
 }
 
@@ -167,22 +207,39 @@ pub enum RuinVoxelKind {
 /// radial normal `r_hat`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BspRuinPlan {
+    /// POI definition name.
     pub poi_name: String,
+    /// Owning 3D POI region coordinate.
     pub region: PoiRegionCoord,
+    /// World voxel origin of the ruin.
     pub origin: WorldPos,
+    /// Outward planetary unit normal at `origin`.
     pub r_hat: [f64; 3],
+    /// Minimum local X bound of the ruin footprint.
     pub x0: i32,
+    /// Maximum local X bound of the ruin footprint.
     pub x1: i32,
+    /// Minimum local Z bound of the ruin footprint.
     pub z0: i32,
+    /// Maximum local Z bound of the ruin footprint.
     pub z1: i32,
+    /// Total ruin height in voxels above floor level.
     pub height: i32,
+    /// Structural material ID used for masonry.
     pub material: MaterialId,
+    /// Weathering decay probability (`0.0..=1.0`).
     pub decay: f32,
+    /// Subdivided rectangular interior rooms.
     pub rooms: Vec<BspRoom>,
+    /// Carved interior and exterior doorway openings.
     pub doorways: Vec<BspDoorway>,
+    /// Structural corner/junction pillars.
     pub pillars: Vec<BspPillar>,
+    /// Local `(lx, ly, lz)` positions reserved for loot containers.
     pub container_locals: Vec<(i32, i32, i32)>,
+    /// World-space loot container metadata records.
     pub loot_containers: Vec<PoiLootContainer>,
+    /// World-space guardian spawn metadata records.
     pub guardian_spawns: Vec<PoiGuardianSpawn>,
 }
 
@@ -194,7 +251,7 @@ impl BspRuinPlan {
         let hx = f64::from(self.x0.abs().max(self.x1.abs())) + 2.0;
         let hz = f64::from(self.z0.abs().max(self.z1.abs())) + 2.0;
         let hy = f64::from(self.height.max(3)) + 3.0;
-        (hx * hx + hy * hy + hz * hz).sqrt()
+        hx.mul_add(hx, hy.mul_add(hy, hz * hz)).sqrt()
     }
 
     /// Classify a local integer coordinate `(lx, ly, lz)` in the ruin's
@@ -217,11 +274,7 @@ impl BspRuinPlan {
             return RuinVoxelKind::Outside;
         }
 
-        let decay_seed = planet_seed
-            ^ SALT_RUIN_DECAY
-            ^ (self.region.x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (self.region.y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-            ^ (self.region.z as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let decay_seed = mix_region_seed(planet_seed ^ SALT_RUIN_DECAY, self.region);
         let decay_roll = unit_hash_i32(decay_seed, lx, ly, lz);
 
         if ly < 0 {
@@ -266,8 +319,12 @@ impl BspRuinPlan {
         });
 
         if on_outer_wall || on_partition_wall {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "ruin height and local Y coordinate are small and exact in f32"
+            )]
             let height_ratio = ly as f32 / (self.height.max(1) as f32);
-            let wall_decay = (self.decay * (0.45 + 0.85 * height_ratio)).min(0.9);
+            let wall_decay = (self.decay * height_ratio.mul_add(0.85, 0.45)).min(0.9);
             if decay_roll < wall_decay {
                 return RuinVoxelKind::InteriorAir;
             }
@@ -281,12 +338,19 @@ impl BspRuinPlan {
 /// 3D volumetric anomaly zone with physical field modifiers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnomalyRegion {
+    /// POI definition name.
     pub poi_name: String,
+    /// Owning 3D POI region coordinate.
     pub region: PoiRegionCoord,
+    /// World voxel center of the anomaly sphere.
     pub origin: WorldPos,
+    /// Outward planetary unit normal at `origin`.
     pub r_hat: [f64; 3],
+    /// Volumetric influence radius in metres.
     pub radius_m: f32,
+    /// Physical anomaly effect descriptor.
     pub effect: AnomalyEffect,
+    /// Core marker material ID stamped at the anomaly epicenter.
     pub material: MaterialId,
 }
 
@@ -315,8 +379,11 @@ impl Default for AnomalyFieldSample {
 /// `cosmos_physics::VoxelBody` in vacuum orbit.
 #[derive(Debug, Clone)]
 pub struct OrbitalWreckTemplate {
+    /// POI definition name.
     pub poi_name: String,
+    /// Owning orbital 3D POI region coordinate.
     pub region: PoiRegionCoord,
+    /// Deterministic physics body identifier.
     pub body_id: u64,
     /// World-space orbital center strictly above `planet.outer_atmosphere_radius()`.
     pub world_position: [f64; 3],
@@ -340,23 +407,49 @@ pub struct OrbitalWreckTemplate {
 /// volumetric anomaly regions) intersecting a chunk.
 #[derive(Debug, Default, Clone)]
 pub struct PoiChunkMetadata {
+    /// Loot containers located inside the chunk.
     pub loot_containers: Vec<PoiLootContainer>,
+    /// Guardian spawns located inside the chunk.
     pub guardian_spawns: Vec<PoiGuardianSpawn>,
+    /// Volumetric anomaly regions intersecting the chunk.
     pub anomalies: Vec<AnomalyRegion>,
 }
 
+/// Fail-fast validation error for [`PoiRegistry`] cross-references and SI bounds.
 #[derive(Debug, Error)]
 pub enum PoiValidationError {
+    /// A POI referenced a missing or non-solid material ID.
     #[error("poi '{poi}' references unknown material {material}")]
-    UnknownMaterial { poi: String, material: MaterialId },
+    UnknownMaterial {
+        /// Referencing POI name.
+        poi: String,
+        /// Unrecognized or gaseous material ID.
+        material: MaterialId,
+    },
+    /// A POI loot table entry referenced an unknown item ID.
     #[error("poi '{poi}' loot entry references unknown item {item}")]
-    UnknownItem { poi: String, item: ItemId },
+    UnknownItem {
+        /// Referencing POI name.
+        poi: String,
+        /// Unrecognized item ID.
+        item: ItemId,
+    },
+    /// A POI creature spawn referenced an unknown creature species.
     #[error("poi '{poi}' references unknown guardian creature '{species}'")]
-    UnknownCreature { poi: String, species: String },
+    UnknownCreature {
+        /// Referencing POI name.
+        poi: String,
+        /// Missing creature species name.
+        species: String,
+    },
+    /// An anomaly effect parameter was non-finite or out of SI bounds.
     #[error("poi '{poi}' has invalid anomaly parameter '{field}': {reason}")]
     InvalidAnomaly {
+        /// Name of the POI with the invalid anomaly.
         poi: String,
+        /// Name of the invalid parameter field.
         field: &'static str,
+        /// Explanation of the violated invariant.
         reason: String,
     },
 }
@@ -460,17 +553,23 @@ pub fn validate_poi_registry(
 pub fn anomaly_radius_m(effect: &AnomalyEffect) -> f32 {
     match effect {
         AnomalyEffect::AntiGravity { radius } => f32::from(*radius).max(8.0),
-        AnomalyEffect::Radiation { intensity } => {
-            (12.0 + intensity.clamp(0.0, 2.0) * 10.0).clamp(12.0, 28.0)
-        }
+        AnomalyEffect::Radiation { intensity } => intensity
+            .clamp(0.0, 2.0)
+            .mul_add(10.0, 12.0)
+            .clamp(12.0, 28.0),
         AnomalyEffect::TemperatureExtreme { .. } => 16.0,
     }
 }
 
 /// Enumerate all surface/cave/anomaly POI instances whose structure can
-/// intersect `coord`. Orbital shipwrecks are never included here because they
-/// are instantiated as orbital `VoxelBody` templates rather than static chunk
-/// terrain.
+/// intersect `coord`.
+///
+/// Orbital shipwrecks are never included here because they are instantiated as
+/// orbital `VoxelBody` templates rather than static chunk terrain.
+///
+/// # Panics
+///
+/// Panics if a candidate POI region coordinate exceeds `i32` bounds.
 #[must_use]
 pub fn poi_instances_for_chunk<'a>(
     planet: &PlanetDef,
@@ -486,33 +585,42 @@ pub fn poi_instances_for_chunk<'a>(
     let max_z = i64::from(coord.z) * CHUNK_SIZE_I64 + CHUNK_SIZE_I64 - 1 - planet.center.z + extent;
 
     // Fast reject chunks outside the planetary surface/cave POI radial band.
-    let closest_x = 0_i64.clamp(min_x, max_x) as f64;
-    let closest_y = 0_i64.clamp(min_y, max_y) as f64;
-    let closest_z = 0_i64.clamp(min_z, max_z) as f64;
-    let min_dist = (closest_x * closest_x + closest_y * closest_y + closest_z * closest_z).sqrt();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "planet-relative chunk bounds fit within f64 52-bit mantissa"
+    )]
+    let (closest_x, closest_y, closest_z, far_x, far_y, far_z, radius_f64) = (
+        0_i64.clamp(min_x, max_x) as f64,
+        0_i64.clamp(min_y, max_y) as f64,
+        0_i64.clamp(min_z, max_z) as f64,
+        min_x.abs().max(max_x.abs()) as f64,
+        min_y.abs().max(max_y.abs()) as f64,
+        min_z.abs().max(max_z.abs()) as f64,
+        planet.radius as f64,
+    );
+    let min_dist = closest_x
+        .mul_add(
+            closest_x,
+            closest_y.mul_add(closest_y, closest_z * closest_z),
+        )
+        .sqrt();
+    let max_dist = far_x
+        .mul_add(far_x, far_y.mul_add(far_y, far_z * far_z))
+        .sqrt();
 
-    let far_x = min_x.abs().max(max_x.abs()) as f64;
-    let far_y = min_y.abs().max(max_y.abs()) as f64;
-    let far_z = min_z.abs().max(max_z.abs()) as f64;
-    let max_dist = (far_x * far_x + far_y * far_y + far_z * far_z).sqrt();
-
-    let band_inner = (planet.radius as f64 - 128.0).max(0.0);
-    let band_outer = planet.radius as f64 + f64::from(planet.noise_params.amplitude) + 96.0;
+    let band_inner = (radius_f64 - 128.0).max(0.0);
+    let band_outer = radius_f64 + f64::from(planet.noise_params.amplitude) + 96.0;
     if max_dist < band_inner || min_dist > band_outer {
         return Vec::new();
     }
 
-    let min_rx = min_x.div_euclid(POI_REGION_SIZE);
-    let max_rx = max_x.div_euclid(POI_REGION_SIZE);
-    let min_ry = min_y.div_euclid(POI_REGION_SIZE);
-    let max_ry = max_y.div_euclid(POI_REGION_SIZE);
-    let min_rz = min_z.div_euclid(POI_REGION_SIZE);
-    let max_rz = max_z.div_euclid(POI_REGION_SIZE);
+    let region_ranges = [(min_x, max_x), (min_y, max_y), (min_z, max_z)]
+        .map(|(lo, hi)| lo.div_euclid(POI_REGION_SIZE)..=hi.div_euclid(POI_REGION_SIZE));
 
     let mut instances = Vec::new();
-    for rz in min_rz..=max_rz {
-        for ry in min_ry..=max_ry {
-            for rx in min_rx..=max_rx {
+    for rz in region_ranges[2].clone() {
+        for ry in region_ranges[1].clone() {
+            for rx in region_ranges[0].clone() {
                 let region = PoiRegionCoord {
                     x: i32::try_from(rx).expect("poi region x overflowed i32"),
                     y: i32::try_from(ry).expect("poi region y overflowed i32"),
@@ -542,10 +650,17 @@ pub fn generate_poi<'a>(
     region: PoiRegionCoord,
 ) -> Option<PoiInstance<'a>> {
     let (min_d, max_d) = region_radial_bounds(region);
-    let surface_band_inner = (planet.radius as f64 - 96.0).max(0.0);
-    let surface_band_outer = planet.radius as f64 + f64::from(planet.noise_params.amplitude) + 48.0;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "planetary radius and orbital clearance fit within f64 52-bit mantissa"
+    )]
+    let (radius_f64, orbit_min_r) = (
+        planet.radius as f64,
+        (planet.outer_atmosphere_radius() + MIN_ORBITAL_WRECK_CLEARANCE_M) as f64,
+    );
+    let surface_band_inner = (radius_f64 - 96.0).max(0.0);
+    let surface_band_outer = radius_f64 + f64::from(planet.noise_params.amplitude) + 48.0;
 
-    let orbit_min_r = (planet.outer_atmosphere_radius() + MIN_ORBITAL_WRECK_CLEARANCE_M) as f64;
     let orbit_max_r = orbit_min_r + 512.0;
 
     if max_d >= surface_band_inner && min_d <= surface_band_outer {
@@ -580,23 +695,37 @@ fn generate_surface_shell_poi<'a>(
     let surface_r = crate::generator::surface_radius_for_unit(planet, r_hat);
 
     // Avoid placing surface ruins or surface anomalies deep under ocean water.
-    if !matches!(def.structure, PoiStructure::Cave { .. })
-        && planet
-            .sea_level
-            .is_some_and(|sea_r| surface_r < sea_r as f64 + 1.0)
-    {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "sea level radius fits within f64 52-bit mantissa"
+    )]
+    let under_sea = planet
+        .sea_level
+        .is_some_and(|sea_r| surface_r < sea_r as f64 + 1.0);
+    if !matches!(def.structure, PoiStructure::Cave { .. }) && under_sea {
         return None;
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "planetary radius fits within f64 52-bit mantissa"
+    )]
+    let min_cave_r = planet.radius as f64 * 0.45;
     let target_r = match def.structure {
         PoiStructure::Ruin { .. } | PoiStructure::Anomaly { .. } => surface_r,
-        PoiStructure::Cave { .. } => (surface_r - 36.0).max(planet.radius as f64 * 0.45),
+        PoiStructure::Cave { .. } => (surface_r - 36.0).max(min_cave_r),
         PoiStructure::Wreck { .. } => return None,
     };
 
-    let rel_x = (r_hat[0] * target_r).round() as i64;
-    let rel_y = (r_hat[1] * target_r).round() as i64;
-    let rel_z = (r_hat[2] * target_r).round() as i64;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "planet-relative radial projection fits in i64"
+    )]
+    let (rel_x, rel_y, rel_z) = (
+        (r_hat[0] * target_r).round() as i64,
+        (r_hat[1] * target_r).round() as i64,
+        (r_hat[2] * target_r).round() as i64,
+    );
 
     // Ensure the projected spherical position belongs uniquely to `region`.
     if rel_x.div_euclid(POI_REGION_SIZE) != i64::from(region.x)
@@ -652,12 +781,22 @@ fn generate_orbital_shell_poi<'a>(
         region.y,
         region.z,
     );
-    let orbit_r = (planet.outer_atmosphere_radius() + MIN_ORBITAL_WRECK_CLEARANCE_M) as f64
-        + f64::from(alt_roll) * 512.0;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "orbital radius fits within f64 52-bit mantissa"
+    )]
+    let base_orbit_r = (planet.outer_atmosphere_radius() + MIN_ORBITAL_WRECK_CLEARANCE_M) as f64;
+    let orbit_r = f64::from(alt_roll).mul_add(512.0, base_orbit_r);
 
-    let rel_x = (r_hat[0] * orbit_r).round() as i64;
-    let rel_y = (r_hat[1] * orbit_r).round() as i64;
-    let rel_z = (r_hat[2] * orbit_r).round() as i64;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "planet-relative orbital projection fits in i64"
+    )]
+    let (rel_x, rel_y, rel_z) = (
+        (r_hat[0] * orbit_r).round() as i64,
+        (r_hat[1] * orbit_r).round() as i64,
+        (r_hat[2] * orbit_r).round() as i64,
+    );
 
     if rel_x.div_euclid(POI_REGION_SIZE) != i64::from(region.x)
         || rel_y.div_euclid(POI_REGION_SIZE) != i64::from(region.y)
@@ -770,11 +909,7 @@ pub fn generate_bsp_ruin_plan(
     let z0 = -(depth / 2);
     let z1 = z0 + depth - 1;
 
-    let bsp_seed = planet.seed
-        ^ SALT_BSP_SPLIT
-        ^ (instance.region.x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (instance.region.y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ (instance.region.z as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let bsp_seed = mix_region_seed(planet.seed ^ SALT_BSP_SPLIT, instance.region);
 
     let root = BspRoom { x0, z0, x1, z1 };
     let mut rooms = Vec::new();
@@ -788,10 +923,10 @@ pub fn generate_bsp_ruin_plan(
         .iter()
         .find(|r| r.z0 == z0)
         .copied()
-        .or(rooms.first().copied())
+        .or_else(|| rooms.first().copied())
     {
         let door_w = 2.min((entry_room.width() - 2).max(1));
-        let door_x = ((entry_room.x0 + entry_room.x1) / 2).clamp(
+        let door_x = entry_room.x0.midpoint(entry_room.x1).clamp(
             entry_room.x0 + 1,
             (entry_room.x1 - door_w).max(entry_room.x0 + 1),
         );
@@ -821,6 +956,40 @@ pub fn generate_bsp_ruin_plan(
         }
     }
 
+    let entities = populate_ruin_entities(planet.seed, instance, &rooms);
+
+    Some(BspRuinPlan {
+        poi_name: instance.def.name.clone(),
+        region: instance.region,
+        origin: instance.origin,
+        r_hat: instance.r_hat,
+        x0,
+        x1,
+        z0,
+        z1,
+        height,
+        material,
+        decay,
+        rooms,
+        doorways,
+        pillars,
+        container_locals: entities.container_locals,
+        loot_containers: entities.loot_containers,
+        guardian_spawns: entities.guardian_spawns,
+    })
+}
+
+struct RuinEntities {
+    container_locals: Vec<(i32, i32, i32)>,
+    loot_containers: Vec<PoiLootContainer>,
+    guardian_spawns: Vec<PoiGuardianSpawn>,
+}
+
+fn populate_ruin_entities(
+    planet_seed: u64,
+    instance: &PoiInstance<'_>,
+    rooms: &[BspRoom],
+) -> RuinEntities {
     let frame = radial_tangent_frame(instance.r_hat);
     let mut container_locals = Vec::new();
     let mut loot_containers = Vec::new();
@@ -831,9 +1000,9 @@ pub fn generate_bsp_ruin_plan(
             let lx = cx.clamp(room.x0 + 1, (room.x1 - 1).max(room.x0 + 1));
             let lz = cz.clamp(room.z0 + 1, (room.z1 - 1).max(room.z0 + 1));
             let stacks = roll_loot_table(
-                planet.seed,
+                planet_seed,
                 instance.region,
-                room_idx as u32,
+                u32::try_from(room_idx).expect("BSP room count fits in u32"),
                 &instance.def.loot_table,
                 room_idx == 0,
             );
@@ -858,10 +1027,16 @@ pub fn generate_bsp_ruin_plan(
         if spawn.count == 0 {
             continue;
         }
-        let room = rooms[spawn_idx % rooms.len().max(1)];
-        let (cx, cz) = room.center();
-        let gx = (cx + 1).clamp(room.x0 + 1, (room.x1 - 1).max(room.x0 + 1));
-        let gz = cz.clamp(room.z0 + 1, (room.z1 - 1).max(room.z0 + 1));
+        let target_room = rooms[spawn_idx % rooms.len().max(1)];
+        let (cx, cz) = target_room.center();
+        let gx = (cx + 1).clamp(
+            target_room.x0 + 1,
+            (target_room.x1 - 1).max(target_room.x0 + 1),
+        );
+        let gz = cz.clamp(
+            target_room.z0 + 1,
+            (target_room.z1 - 1).max(target_room.z0 + 1),
+        );
         let world_pos = local_to_world_pos(instance.origin, frame, [gx, 1, gz]);
         let (chunk, local) = world_pos.to_chunk_and_local();
         guardian_spawns.push(PoiGuardianSpawn {
@@ -873,25 +1048,11 @@ pub fn generate_bsp_ruin_plan(
         });
     }
 
-    Some(BspRuinPlan {
-        poi_name: instance.def.name.clone(),
-        region: instance.region,
-        origin: instance.origin,
-        r_hat: instance.r_hat,
-        x0,
-        x1,
-        z0,
-        z1,
-        height,
-        material,
-        decay,
-        rooms,
-        doorways,
-        pillars,
+    RuinEntities {
         container_locals,
         loot_containers,
         guardian_spawns,
-    })
+    }
 }
 
 fn split_bsp_room(
@@ -930,18 +1091,57 @@ fn split_bsp_room(
         can_split_x
     };
 
-    if split_x {
-        let lo = room.x0 + MIN_ROOM_SPAN - 1;
-        let hi = room.x1 - (MIN_ROOM_SPAN - 1);
-        let span = (hi - lo + 1).max(1);
-        let roll = unit_hash_i32(
-            seed ^ 0x1111_u64.wrapping_mul(u64::from(depth_level) + 1),
-            room.x0,
-            room.z0,
-            room.x1,
-        );
-        let split = lo + ((roll * span as f32).floor() as i32).clamp(0, span - 1);
+    let (first, second, doorway) =
+        partition_bsp_room(seed, room, depth_level, door_height, MIN_ROOM_SPAN, split_x);
 
+    out_doorways.push(doorway);
+    split_bsp_room(
+        seed,
+        first,
+        depth_level + 1,
+        door_height,
+        out_rooms,
+        out_doorways,
+    );
+    split_bsp_room(
+        seed,
+        second,
+        depth_level + 1,
+        door_height,
+        out_rooms,
+        out_doorways,
+    );
+}
+
+fn partition_bsp_room(
+    seed: u64,
+    room: BspRoom,
+    depth_level: u8,
+    door_height: i32,
+    min_room_span: i32,
+    split_x: bool,
+) -> (BspRoom, BspRoom, BspDoorway) {
+    let (lo, hi) = if split_x {
+        (room.x0 + min_room_span - 1, room.x1 - (min_room_span - 1))
+    } else {
+        (room.z0 + min_room_span - 1, room.z1 - (min_room_span - 1))
+    };
+    let span = (hi - lo + 1).max(1);
+    let salt = if split_x { 0x1111_u64 } else { 0x2222_u64 };
+    let roll = unit_hash_i32(
+        seed ^ salt.wrapping_mul(u64::from(depth_level) + 1),
+        room.x0,
+        room.z0,
+        if split_x { room.x1 } else { room.z1 },
+    );
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "BSP room span is bounded by ruin footprint (u8)"
+    )]
+    let split = lo + ((roll * span as f32).floor() as i32).clamp(0, span - 1);
+
+    if split_x {
         let left = BspRoom {
             x0: room.x0,
             z0: room.z0,
@@ -954,46 +1154,23 @@ fn split_bsp_room(
             x1: room.x1,
             z1: room.z1,
         };
-
         let door_w = 2.min((room.depth() - 2).max(1));
-        let door_z =
-            ((room.z0 + room.z1) / 2).clamp(room.z0 + 1, (room.z1 - door_w).max(room.z0 + 1));
-        out_doorways.push(BspDoorway {
-            x: split,
-            z: door_z,
-            along_z: true,
-            width: door_w,
-            height: door_height,
-        });
-
-        split_bsp_room(
-            seed,
+        let door_z = room
+            .z0
+            .midpoint(room.z1)
+            .clamp(room.z0 + 1, (room.z1 - door_w).max(room.z0 + 1));
+        (
             left,
-            depth_level + 1,
-            door_height,
-            out_rooms,
-            out_doorways,
-        );
-        split_bsp_room(
-            seed,
             right,
-            depth_level + 1,
-            door_height,
-            out_rooms,
-            out_doorways,
-        );
+            BspDoorway {
+                x: split,
+                z: door_z,
+                along_z: true,
+                width: door_w,
+                height: door_height,
+            },
+        )
     } else {
-        let lo = room.z0 + MIN_ROOM_SPAN - 1;
-        let hi = room.z1 - (MIN_ROOM_SPAN - 1);
-        let span = (hi - lo + 1).max(1);
-        let roll = unit_hash_i32(
-            seed ^ 0x2222_u64.wrapping_mul(u64::from(depth_level) + 1),
-            room.x0,
-            room.z0,
-            room.z1,
-        );
-        let split = lo + ((roll * span as f32).floor() as i32).clamp(0, span - 1);
-
         let front = BspRoom {
             x0: room.x0,
             z0: room.z0,
@@ -1006,34 +1183,22 @@ fn split_bsp_room(
             x1: room.x1,
             z1: room.z1,
         };
-
         let door_w = 2.min((room.width() - 2).max(1));
-        let door_x =
-            ((room.x0 + room.x1) / 2).clamp(room.x0 + 1, (room.x1 - door_w).max(room.x0 + 1));
-        out_doorways.push(BspDoorway {
-            x: door_x,
-            z: split,
-            along_z: false,
-            width: door_w,
-            height: door_height,
-        });
-
-        split_bsp_room(
-            seed,
+        let door_x = room
+            .x0
+            .midpoint(room.x1)
+            .clamp(room.x0 + 1, (room.x1 - door_w).max(room.x0 + 1));
+        (
             front,
-            depth_level + 1,
-            door_height,
-            out_rooms,
-            out_doorways,
-        );
-        split_bsp_room(
-            seed,
             back,
-            depth_level + 1,
-            door_height,
-            out_rooms,
-            out_doorways,
-        );
+            BspDoorway {
+                x: door_x,
+                z: split,
+                along_z: false,
+                width: door_w,
+                height: door_height,
+            },
+        )
     }
 }
 
@@ -1062,22 +1227,38 @@ pub fn anomaly_regions_for_chunk(
     pois: &PoiRegistry,
     coord: ChunkCoord,
 ) -> Vec<AnomalyRegion> {
-    let min_x = (i64::from(coord.x) * CHUNK_SIZE_I64) as f64;
-    let min_y = (i64::from(coord.y) * CHUNK_SIZE_I64) as f64;
-    let min_z = (i64::from(coord.z) * CHUNK_SIZE_I64) as f64;
-    let max_x = min_x + (CHUNK_SIZE_I64 - 1) as f64;
-    let max_y = min_y + (CHUNK_SIZE_I64 - 1) as f64;
-    let max_z = min_z + (CHUNK_SIZE_I64 - 1) as f64;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "chunk world bounds fit within f64 52-bit mantissa"
+    )]
+    let (min_x, min_y, min_z, span) = (
+        (i64::from(coord.x) * CHUNK_SIZE_I64) as f64,
+        (i64::from(coord.y) * CHUNK_SIZE_I64) as f64,
+        (i64::from(coord.z) * CHUNK_SIZE_I64) as f64,
+        (CHUNK_SIZE_I64 - 1) as f64,
+    );
+    let max_x = min_x + span;
+    let max_y = min_y + span;
+    let max_z = min_z + span;
 
     poi_instances_for_chunk(planet, pois, coord)
         .into_iter()
         .filter_map(|instance| anomaly_region_from_instance(&instance))
         .filter(|zone| {
-            let cx = (zone.origin.x as f64).clamp(min_x, max_x) - zone.origin.x as f64;
-            let cy = (zone.origin.y as f64).clamp(min_y, max_y) - zone.origin.y as f64;
-            let cz = (zone.origin.z as f64).clamp(min_z, max_z) - zone.origin.z as f64;
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "anomaly origin coordinates fit within f64 52-bit mantissa"
+            )]
+            let (ox, oy, oz) = (
+                zone.origin.x as f64,
+                zone.origin.y as f64,
+                zone.origin.z as f64,
+            );
+            let cx = ox.clamp(min_x, max_x) - ox;
+            let cy = oy.clamp(min_y, max_y) - oy;
+            let cz = oz.clamp(min_z, max_z) - oz;
             let r = f64::from(zone.radius_m);
-            cx * cx + cy * cy + cz * cz <= r * r
+            cx.mul_add(cx, cy.mul_add(cy, cz * cz)) <= r * r
         })
         .collect()
 }
@@ -1105,22 +1286,28 @@ pub fn evaluate_anomaly_regions(
     let mut strongest_temp_dev = -1.0_f32;
 
     for zone in regions {
-        let dx = (world_pos.x - zone.origin.x) as f32;
-        let dy = (world_pos.y - zone.origin.y) as f32;
-        let dz = (world_pos.z - zone.origin.z) as f32;
-        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "anomaly-local offset is within one region and exact in f32"
+        )]
+        let (dx, dy, dz) = (
+            (world_pos.x - zone.origin.x) as f32,
+            (world_pos.y - zone.origin.y) as f32,
+            (world_pos.z - zone.origin.z) as f32,
+        );
+        let dist = dx.mul_add(dx, dy.mul_add(dy, dz * dz)).sqrt();
         if dist > zone.radius_m {
             continue;
         }
         let norm = (dist / zone.radius_m.max(1e-3)).clamp(0.0, 1.0);
-        let falloff = (1.0 - norm * norm).max(0.05);
+        let falloff = norm.mul_add(-norm, 1.0).max(0.05);
 
         match zone.effect {
             AnomalyEffect::AntiGravity { .. } => {
                 sample.gravity_scale = 0.0;
             }
             AnomalyEffect::Radiation { intensity } => {
-                sample.radiation_sv_per_h += intensity * falloff;
+                sample.radiation_sv_per_h = intensity.mul_add(falloff, sample.radiation_sv_per_h);
             }
             AnomalyEffect::TemperatureExtreme { temperature } => {
                 let dev = (temperature - 293.15).abs();
@@ -1221,7 +1408,7 @@ fn cave_shrine_records(
         if spawn.count == 0 {
             continue;
         }
-        let room_idx = (idx as u8) % room_count.max(1);
+        let room_idx = u8::try_from(idx % usize::from(room_count.max(1))).unwrap_or(0);
         let offset_u = i32::from(room_idx) * step - (i32::from(room_count) * step) / 2;
         let world_pos = local_to_world_pos(instance.origin, frame, [offset_u, 0, -1]);
         let (chunk, local) = world_pos.to_chunk_and_local();
@@ -1256,11 +1443,22 @@ pub fn build_orbital_wreck_template(
     let width = footprint[1].max(6);
     let height = height.max(5);
 
-    let dx = (instance.origin.x - planet.center.x) as f64;
-    let dy = (instance.origin.y - planet.center.y) as f64;
-    let dz = (instance.origin.z - planet.center.z) as f64;
-    let mut orbit_r = (dx * dx + dy * dy + dz * dz).sqrt();
-    let min_orbit_r = (planet.outer_atmosphere_radius() + MIN_ORBITAL_WRECK_CLEARANCE_M) as f64;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "orbital distances and planet centers fit within f64 52-bit mantissa"
+    )]
+    let (dx, dy, dz, min_orbit_r, center_f64) = (
+        (instance.origin.x - planet.center.x) as f64,
+        (instance.origin.y - planet.center.y) as f64,
+        (instance.origin.z - planet.center.z) as f64,
+        (planet.outer_atmosphere_radius() + MIN_ORBITAL_WRECK_CLEARANCE_M) as f64,
+        [
+            planet.center.x as f64,
+            planet.center.y as f64,
+            planet.center.z as f64,
+        ],
+    );
+    let mut orbit_r = dx.mul_add(dx, dy.mul_add(dy, dz * dz)).sqrt();
     let r_hat = if orbit_r > 1e-6 {
         [dx / orbit_r, dy / orbit_r, dz / orbit_r]
     } else {
@@ -1271,9 +1469,9 @@ pub fn build_orbital_wreck_template(
     }
 
     let world_position = [
-        planet.center.x as f64 + r_hat[0] * orbit_r,
-        planet.center.y as f64 + r_hat[1] * orbit_r,
-        planet.center.z as f64 + r_hat[2] * orbit_r,
+        r_hat[0].mul_add(orbit_r, center_f64[0]),
+        r_hat[1].mul_add(orbit_r, center_f64[1]),
+        r_hat[2].mul_add(orbit_r, center_f64[2]),
     ];
 
     // Circular orbital velocity tangent to the orbital plane: v = sqrt(G * M / r).
@@ -1285,11 +1483,7 @@ pub fn build_orbital_wreck_template(
         tangent_u[2] * orbital_speed,
     ];
 
-    let wreck_seed = planet.seed
-        ^ SALT_ORBITAL_WRECK
-        ^ (instance.region.x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (instance.region.y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ (instance.region.z as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let wreck_seed = mix_region_seed(planet.seed ^ SALT_ORBITAL_WRECK, instance.region);
     let body_id = mix64(wreck_seed ^ 0xB0D1_1D00_u64);
 
     let angular_velocity_rad_s = [
@@ -1301,10 +1495,36 @@ pub fn build_orbital_wreck_template(
     let pitch = (f64::from(unit_hash_i32(wreck_seed ^ 5, 5, 6, 7)) - 0.5) * 0.6;
     let rotation_quat = euler_yaw_pitch_to_quat(yaw, pitch);
 
-    let mut chunks: FxHashMap<ChunkCoord, ChunkData> = FxHashMap::default();
     let len_i = i32::from(length);
     let h_i = i32::from(height);
     let w_i = i32::from(width);
+    let mut chunks = carve_wreck_hull(wreck_seed, len_i, h_i, w_i, material);
+    let (loot_containers, guardian_spawns) =
+        populate_wreck_entities(planet.seed, instance, len_i, w_i, &mut chunks);
+
+    Some(OrbitalWreckTemplate {
+        poi_name: instance.def.name.clone(),
+        region: instance.region,
+        body_id,
+        world_position,
+        orbital_velocity_m_s,
+        angular_velocity_rad_s,
+        rotation_quat,
+        dimensions_m: [length, height, width],
+        chunks,
+        loot_containers,
+        guardian_spawns,
+    })
+}
+
+fn carve_wreck_hull(
+    wreck_seed: u64,
+    len_i: i32,
+    h_i: i32,
+    w_i: i32,
+    material: MaterialId,
+) -> FxHashMap<ChunkCoord, ChunkData> {
+    let mut chunks: FxHashMap<ChunkCoord, ChunkData> = FxHashMap::default();
     let bulkhead_a = len_i / 3;
     let bulkhead_b = (len_i * 2) / 3;
     let mid_z = w_i / 2;
@@ -1364,17 +1584,30 @@ pub fn build_orbital_wreck_template(
             }
         }
     }
+    chunks
+}
+
+fn populate_wreck_entities(
+    planet_seed: u64,
+    instance: &PoiInstance<'_>,
+    len_i: i32,
+    w_i: i32,
+    chunks: &mut FxHashMap<ChunkCoord, ChunkData>,
+) -> (Vec<PoiLootContainer>, Vec<PoiGuardianSpawn>) {
+    let bulkhead_a = len_i / 3;
+    let bulkhead_b = (len_i * 2) / 3;
+    let mid_z = w_i / 2;
 
     // Place loot containers inside midship cargo and bow bridge compartments.
     let mut loot_containers = Vec::new();
     let container_spots = [
         WorldPos {
-            x: i64::from((bulkhead_a + bulkhead_b) / 2),
+            x: i64::from(bulkhead_a.midpoint(bulkhead_b)),
             y: 1,
             z: i64::from((w_i - 2).max(1)),
         },
         WorldPos {
-            x: i64::from((bulkhead_b + len_i - 2) / 2),
+            x: i64::from(bulkhead_b.midpoint(len_i - 2)),
             y: 1,
             z: i64::from(mid_z),
         },
@@ -1382,16 +1615,16 @@ pub fn build_orbital_wreck_template(
     if !instance.def.loot_table.is_empty() {
         for (idx, pos) in container_spots.into_iter().enumerate() {
             let stacks = roll_loot_table(
-                planet.seed ^ SALT_ORBITAL_WRECK,
+                planet_seed ^ SALT_ORBITAL_WRECK,
                 instance.region,
-                idx as u32,
+                u32::try_from(idx).expect("container spot index fits in u32"),
                 &instance.def.loot_table,
                 idx == 0,
             );
             if stacks.is_empty() {
                 continue;
             }
-            set_template_voxel(&mut chunks, pos, LOOT_CONTAINER_MATERIAL);
+            set_template_voxel(chunks, pos, LOOT_CONTAINER_MATERIAL);
             let (chunk, local) = pos.to_chunk_and_local();
             loot_containers.push(PoiLootContainer {
                 world_pos: pos,
@@ -1409,9 +1642,9 @@ pub fn build_orbital_wreck_template(
             continue;
         }
         let gx = if idx % 2 == 0 {
-            i64::from((bulkhead_a + bulkhead_b) / 2)
+            i64::from(bulkhead_a.midpoint(bulkhead_b))
         } else {
-            i64::from((1 + bulkhead_a) / 2)
+            i64::from(1_i32.midpoint(bulkhead_a))
         };
         let pos = WorldPos {
             x: gx,
@@ -1428,19 +1661,7 @@ pub fn build_orbital_wreck_template(
         });
     }
 
-    Some(OrbitalWreckTemplate {
-        poi_name: instance.def.name.clone(),
-        region: instance.region,
-        body_id,
-        world_position,
-        orbital_velocity_m_s,
-        angular_velocity_rad_s,
-        rotation_quat,
-        dimensions_m: [length, height, width],
-        chunks,
-        loot_containers,
-        guardian_spawns,
-    })
+    (loot_containers, guardian_spawns)
 }
 
 /// Generate an [`OrbitalWreckTemplate`] for a specific orbital region if it
@@ -1457,11 +1678,16 @@ pub fn generate_orbital_wreck_for_region(
 
 /// Enumerate deterministic orbital shipwreck `VoxelBody` templates orbiting
 /// `planet` strictly above its outer atmosphere.
+///
+/// # Panics
+///
+/// Panics if a generated orbital region coordinate exceeds `i32` bounds.
 #[must_use]
 pub fn orbital_wrecks_for_planet(
     planet: &PlanetDef,
     pois: &PoiRegistry,
 ) -> Vec<OrbitalWreckTemplate> {
+    const ORBITAL_SLOT_COUNT: u32 = 6;
     let Some(def) = pois.get_by_name("orbital_wreck") else {
         return Vec::new();
     };
@@ -1472,19 +1698,23 @@ pub fn orbital_wrecks_for_planet(
     // Deterministically seed 6 evenly-spaced orbital inclination bands around
     // the planet so every planet with `orbital_wreck` has reproducible, well-
     // separated derelict ships in vacuum orbit.
-    const ORBITAL_SLOT_COUNT: u32 = 6;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "orbital radius fits within f64 52-bit mantissa"
+    )]
     let base_orbit_r = (planet.outer_atmosphere_radius() + MIN_ORBITAL_WRECK_CLEARANCE_M) as f64;
     let mut wrecks = Vec::new();
     let mut used_regions = FxHashSet::default();
 
     for slot in 0..ORBITAL_SLOT_COUNT {
+        let slot_i32 = i32::try_from(slot).unwrap_or(0);
         let slot_seed =
             planet.seed ^ SALT_ORBITAL_WRECK ^ u64::from(slot).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let azimuth = (f64::from(slot)
-            + f64::from(unit_hash_i32(slot_seed, slot as i32, 0, 1)) * 0.6)
+        let azimuth = f64::from(unit_hash_i32(slot_seed, slot_i32, 0, 1))
+            .mul_add(0.6, f64::from(slot))
             * (TAU / f64::from(ORBITAL_SLOT_COUNT));
-        let elevation = (f64::from(unit_hash_i32(slot_seed, slot as i32, 1, 2)) - 0.5) * 1.1;
-        let alt_offset = f64::from(unit_hash_i32(slot_seed, slot as i32, 2, 3)) * 512.0;
+        let elevation = (f64::from(unit_hash_i32(slot_seed, slot_i32, 1, 2)) - 0.5) * 1.1;
+        let alt_offset = f64::from(unit_hash_i32(slot_seed, slot_i32, 2, 3)) * 512.0;
         let orbit_r = base_orbit_r + alt_offset;
         let cos_el = elevation.cos();
         let r_hat = [
@@ -1493,9 +1723,15 @@ pub fn orbital_wrecks_for_planet(
             cos_el * azimuth.sin(),
         ];
 
-        let rel_x = (r_hat[0] * orbit_r).round() as i64;
-        let rel_y = (r_hat[1] * orbit_r).round() as i64;
-        let rel_z = (r_hat[2] * orbit_r).round() as i64;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "planet-relative orbital position fits in i64"
+        )]
+        let (rel_x, rel_y, rel_z) = (
+            (r_hat[0] * orbit_r).round() as i64,
+            (r_hat[1] * orbit_r).round() as i64,
+            (r_hat[2] * orbit_r).round() as i64,
+        );
         let region = PoiRegionCoord {
             x: i32::try_from(rel_x.div_euclid(POI_REGION_SIZE)).expect("orbital region x overflow"),
             y: i32::try_from(rel_y.div_euclid(POI_REGION_SIZE)).expect("orbital region y overflow"),
@@ -1541,23 +1777,25 @@ fn roll_loot_table(
     guarantee_non_empty: bool,
 ) -> Vec<ItemStack> {
     let mut stacks = Vec::new();
-    let base_seed = seed
-        ^ SALT_POI_LOOT
-        ^ (region.x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (region.y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ (region.z as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
+    let base_seed = mix_region_seed(seed ^ SALT_POI_LOOT, region)
         ^ u64::from(container_index).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    let container_i32 = i32::try_from(container_index).unwrap_or(0);
 
     for (entry_idx, entry) in loot_table.iter().enumerate() {
         if entry.max_count == 0 || entry.probability <= 0.0 {
             continue;
         }
-        let prob_roll = unit_hash_i32(base_seed, entry_idx as i32, 0, container_index as i32);
+        let entry_i32 = i32::try_from(entry_idx).unwrap_or(0);
+        let prob_roll = unit_hash_i32(base_seed, entry_i32, 0, container_i32);
         if prob_roll <= entry.probability {
-            let count_roll = unit_hash_i32(base_seed, entry_idx as i32, 1, container_index as i32);
-            let count = 1
-                + ((count_roll * f32::from(entry.max_count)).floor() as u16)
-                    .min(u16::from(entry.max_count - 1));
+            let count_roll = unit_hash_i32(base_seed, entry_i32, 1, container_i32);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "count_roll is in [0, 1] and max_count is u16"
+            )]
+            let extra = (count_roll * f32::from(entry.max_count)).floor() as u16;
+            let count = 1 + extra.min(u16::from(entry.max_count - 1));
             stacks.push(ItemStack {
                 item: entry.item,
                 count,
@@ -1605,10 +1843,14 @@ pub(crate) fn local_to_world_pos(
     let dx = f64::from(delta[0]);
     let dy = f64::from(delta[1]);
     let dz = f64::from(delta[2]);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "local POI offsets are small relative to world origin"
+    )]
     WorldPos {
-        x: origin.x + (u[0] * dx + up[0] * dy + v[0] * dz).round() as i64,
-        y: origin.y + (u[1] * dx + up[1] * dy + v[1] * dz).round() as i64,
-        z: origin.z + (u[2] * dx + up[2] * dy + v[2] * dz).round() as i64,
+        x: origin.x + v[0].mul_add(dz, u[0].mul_add(dx, up[0] * dy)).round() as i64,
+        y: origin.y + v[1].mul_add(dz, u[1].mul_add(dx, up[1] * dy)).round() as i64,
+        z: origin.z + v[2].mul_add(dz, u[2].mul_add(dx, up[2] * dy)).round() as i64,
     }
 }
 
@@ -1620,42 +1862,53 @@ fn region_radial_bounds(region: PoiRegionCoord) -> (f64, f64) {
     let min_z = i64::from(region.z) * POI_REGION_SIZE;
     let max_z = min_z + POI_REGION_SIZE - 1;
 
-    let cx = 0_i64.clamp(min_x, max_x) as f64;
-    let cy = 0_i64.clamp(min_y, max_y) as f64;
-    let cz = 0_i64.clamp(min_z, max_z) as f64;
-    let min_d = (cx * cx + cy * cy + cz * cz).sqrt();
-
-    let fx = min_x.abs().max(max_x.abs()) as f64;
-    let fy = min_y.abs().max(max_y.abs()) as f64;
-    let fz = min_z.abs().max(max_z.abs()) as f64;
-    let max_d = (fx * fx + fy * fy + fz * fz).sqrt();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "POI region bounds relative to planet center fit within f64 52-bit mantissa"
+    )]
+    let (cx, cy, cz, fx, fy, fz) = (
+        0_i64.clamp(min_x, max_x) as f64,
+        0_i64.clamp(min_y, max_y) as f64,
+        0_i64.clamp(min_z, max_z) as f64,
+        min_x.abs().max(max_x.abs()) as f64,
+        min_y.abs().max(max_y.abs()) as f64,
+        min_z.abs().max(max_z.abs()) as f64,
+    );
+    let min_d = cx.mul_add(cx, cy.mul_add(cy, cz * cz)).sqrt();
+    let max_d = fx.mul_add(fx, fy.mul_add(fy, fz * fz)).sqrt();
     (min_d, max_d)
 }
 
 fn sample_region_point_rel(seed: u64, region: PoiRegionCoord) -> [f64; 3] {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "POI region coordinates fit within f64 52-bit mantissa"
+    )]
+    let (region_size_f64, base_x, base_y, base_z) = (
+        POI_REGION_SIZE as f64,
+        (i64::from(region.x) * POI_REGION_SIZE) as f64,
+        (i64::from(region.y) * POI_REGION_SIZE) as f64,
+        (i64::from(region.z) * POI_REGION_SIZE) as f64,
+    );
     let ox = f64::from(unit_hash_i32(
         seed ^ SALT_POI_OFFSET_X,
         region.x,
         region.y,
         region.z,
-    )) * POI_REGION_SIZE as f64;
+    )) * region_size_f64;
     let oy = f64::from(unit_hash_i32(
         seed ^ SALT_POI_OFFSET_Y,
         region.x,
         region.y,
         region.z,
-    )) * POI_REGION_SIZE as f64;
+    )) * region_size_f64;
     let oz = f64::from(unit_hash_i32(
         seed ^ SALT_POI_OFFSET_Z,
         region.x,
         region.y,
         region.z,
-    )) * POI_REGION_SIZE as f64;
-    [
-        (i64::from(region.x) * POI_REGION_SIZE) as f64 + ox,
-        (i64::from(region.y) * POI_REGION_SIZE) as f64 + oy,
-        (i64::from(region.z) * POI_REGION_SIZE) as f64 + oz,
-    ]
+    )) * region_size_f64;
+    [base_x + ox, base_y + oy, base_z + oz]
 }
 
 fn spacing_in_regions(min_spacing: u32) -> i32 {
@@ -1669,22 +1922,48 @@ fn is_primary_region_3d(seed: u64, region: PoiRegionCoord, spacing_regions: i32)
     let cell_y = region.y.div_euclid(spacing_regions);
     let cell_z = region.z.div_euclid(spacing_regions);
 
-    let ox = ((unit_hash_i32(seed ^ SALT_POI_PRIMARY_X, cell_x, cell_y, cell_z)
-        * spacing_regions as f32)
-        .floor() as i32)
-        .rem_euclid(spacing_regions);
-    let oy = ((unit_hash_i32(seed ^ SALT_POI_PRIMARY_Y, cell_x, cell_y, cell_z)
-        * spacing_regions as f32)
-        .floor() as i32)
-        .rem_euclid(spacing_regions);
-    let oz = ((unit_hash_i32(seed ^ SALT_POI_PRIMARY_Z, cell_x, cell_y, cell_z)
-        * spacing_regions as f32)
-        .floor() as i32)
-        .rem_euclid(spacing_regions);
+    let ox = primary_axis_offset(
+        seed ^ SALT_POI_PRIMARY_X,
+        cell_x,
+        cell_y,
+        cell_z,
+        spacing_regions,
+    );
+    let oy = primary_axis_offset(
+        seed ^ SALT_POI_PRIMARY_Y,
+        cell_x,
+        cell_y,
+        cell_z,
+        spacing_regions,
+    );
+    let oz = primary_axis_offset(
+        seed ^ SALT_POI_PRIMARY_Z,
+        cell_x,
+        cell_y,
+        cell_z,
+        spacing_regions,
+    );
 
     region.x == cell_x * spacing_regions + ox
         && region.y == cell_y * spacing_regions + oy
         && region.z == cell_z * spacing_regions + oz
+}
+
+fn primary_axis_offset(
+    seed: u64,
+    cell_x: i32,
+    cell_y: i32,
+    cell_z: i32,
+    spacing_regions: i32,
+) -> i32 {
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "spacing_regions is bounded by small POI spacing in regions"
+    )]
+    let offset =
+        (unit_hash_i32(seed, cell_x, cell_y, cell_z) * spacing_regions as f32).floor() as i32;
+    offset.rem_euclid(spacing_regions)
 }
 
 fn max_static_structure_extent(pois: &PoiRegistry) -> i64 {
@@ -1697,7 +1976,14 @@ fn max_static_structure_extent(pois: &PoiRegistry) -> i64 {
                 room_count,
                 corridor_width,
             } => i64::from(room_count.saturating_mul(12).max(*corridor_width)) + 6,
-            PoiStructure::Anomaly { effect, .. } => anomaly_radius_m(effect).ceil() as i64 + 4,
+            PoiStructure::Anomaly { effect, .. } => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "anomaly radius is bounded within [8.0, 28.0]"
+                )]
+                let r = anomaly_radius_m(effect).ceil() as i64;
+                r + 4
+            }
             PoiStructure::Wreck { .. } => 0,
         })
         .max()
@@ -1713,14 +1999,14 @@ fn euler_yaw_pitch_to_quat(yaw: f64, pitch: f64) -> [f64; 4] {
 
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
+        a[1].mul_add(b[2], -(a[2] * b[1])),
+        a[2].mul_add(b[0], -(a[0] * b[2])),
+        a[0].mul_add(b[1], -(a[1] * b[0])),
     ]
 }
 
 fn normalize3(v: [f64; 3]) -> [f64; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let len = v[0].mul_add(v[0], v[1].mul_add(v[1], v[2] * v[2])).sqrt();
     if len > 1e-12 {
         [v[0] / len, v[1] / len, v[2] / len]
     } else {
@@ -1729,7 +2015,7 @@ fn normalize3(v: [f64; 3]) -> [f64; 3] {
 }
 
 #[inline]
-fn mix64(mut hash: u64) -> u64 {
+const fn mix64(mut hash: u64) -> u64 {
     hash ^= hash >> 30;
     hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     hash ^= hash >> 27;
@@ -1737,13 +2023,39 @@ fn mix64(mut hash: u64) -> u64 {
     hash ^ (hash >> 31)
 }
 
+#[inline]
+fn mix_region_seed(base_seed: u64, region: PoiRegionCoord) -> u64 {
+    base_seed
+        ^ i64::from(region.x)
+            .cast_unsigned()
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ i64::from(region.y)
+            .cast_unsigned()
+            .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ i64::from(region.z)
+            .cast_unsigned()
+            .wrapping_mul(0x94D0_49BB_1331_11EB)
+}
+
 fn unit_hash_i32(seed: u64, x: i32, y: i32, z: i32) -> f32 {
     let hash = mix64(
-        seed ^ (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-            ^ (z as u64).wrapping_mul(0x94D0_49BB_1331_11EB),
+        seed ^ i64::from(x)
+            .cast_unsigned()
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ i64::from(y)
+                .cast_unsigned()
+                .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ i64::from(z)
+                .cast_unsigned()
+                .wrapping_mul(0x94D0_49BB_1331_11EB),
     );
-    (hash as f64 / u64::MAX as f64) as f32
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "unit hash normalizes full u64 to [0, 1] f32"
+    )]
+    let normalized = (hash as f64 / u64::MAX as f64) as f32;
+    normalized
 }
 
 #[cfg(test)]
@@ -2038,6 +2350,10 @@ mod tests {
         );
         assert_eq!(wrecks_a.len(), wrecks_b.len());
 
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "orbital radius fits within f64 52-bit mantissa"
+        )]
         let min_orbit_r = (planet.outer_atmosphere_radius() + MIN_ORBITAL_WRECK_CLEARANCE_M) as f64;
         for (a, b) in wrecks_a.iter().zip(wrecks_b.iter()) {
             assert_eq!(a.body_id, b.body_id);
@@ -2047,10 +2363,19 @@ mod tests {
             assert_eq!(a.loot_containers, b.loot_containers);
             assert_eq!(a.guardian_spawns, b.guardian_spawns);
 
-            let dx = a.world_position[0] - planet.center.x as f64;
-            let dy = a.world_position[1] - planet.center.y as f64;
-            let dz = a.world_position[2] - planet.center.z as f64;
-            let orbit_r = (dx * dx + dy * dy + dz * dz).sqrt();
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "planet center fits within f64 52-bit mantissa"
+            )]
+            let (cx, cy, cz) = (
+                planet.center.x as f64,
+                planet.center.y as f64,
+                planet.center.z as f64,
+            );
+            let dx = a.world_position[0] - cx;
+            let dy = a.world_position[1] - cy;
+            let dz = a.world_position[2] - cz;
+            let orbit_r = dx.mul_add(dx, dy.mul_add(dy, dz * dz)).sqrt();
             assert!(
                 orbit_r >= min_orbit_r - 1.0,
                 "orbital wreck must sit in vacuum orbit above atmosphere: orbit_r={orbit_r}, min={min_orbit_r}"
@@ -2059,12 +2384,12 @@ mod tests {
             // Verify circular orbital speed matches sqrt(G * M / r) and velocity is tangent to r.
             let expected_speed = (GRAVITATIONAL_CONSTANT * planet.mass_kg / orbit_r).sqrt();
             let v = a.orbital_velocity_m_s;
-            let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            let speed = v[0].mul_add(v[0], v[1].mul_add(v[1], v[2] * v[2])).sqrt();
             assert!(
                 (speed - expected_speed).abs() < 1e-3,
                 "orbital speed mismatch: actual={speed}, expected={expected_speed}"
             );
-            let radial_dot = (dx * v[0] + dy * v[1] + dz * v[2]) / (orbit_r * speed);
+            let radial_dot = dx.mul_add(v[0], dy.mul_add(v[1], dz * v[2])) / (orbit_r * speed);
             assert!(
                 radial_dot.abs() < 1e-6,
                 "circular orbital velocity must be perpendicular to radius, dot={radial_dot}"

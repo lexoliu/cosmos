@@ -1,21 +1,30 @@
 use cosmos_core::coord::WorldPos;
 use cosmos_core::direction::Direction;
 
+/// Relative horizontal camera movement direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CameraMove {
+    /// Move in the camera's forward facing direction.
     Forward,
+    /// Move opposite the camera's forward facing direction.
     Backward,
+    /// Strafe left relative to the camera's heading.
     Left,
+    /// Strafe right relative to the camera's heading.
     Right,
 }
 
+/// First-person camera position and orientation in world coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraState {
+    /// Integer voxel position of the camera anchor.
     pub position: WorldPos,
     /// Eye offset within `position`, in voxels. x/z sit inside `[0, 1)`; y is
     /// the eye height above the feet, so it is larger than one voxel.
     pub eye_offset: [f32; 3],
+    /// Horizontal yaw angle in radians (`0` faces `-Z`).
     pub yaw_radians: f32,
+    /// Vertical pitch angle in radians, clamped to `[-1.45, 1.45]`.
     pub pitch_radians: f32,
 }
 
@@ -26,6 +35,7 @@ impl CameraState {
     /// Standing eye height above the feet, matching `PlayerBody`.
     const DEFAULT_EYE_OFFSET: [f32; 3] = [0.5, 1.62, 0.5];
 
+    /// Construct a camera placed at `position` with default standing eye height and look angles.
     #[must_use]
     pub const fn from_spawn(position: WorldPos) -> Self {
         Self {
@@ -36,6 +46,11 @@ impl CameraState {
         }
     }
 
+    /// Update the sub-voxel eye offset relative to `position`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any coordinate of `(x, y, z)` is NaN or infinite.
     pub fn set_eye_offset(&mut self, x: f32, y: f32, z: f32) {
         assert!(
             x.is_finite() && y.is_finite() && z.is_finite(),
@@ -44,10 +59,12 @@ impl CameraState {
         self.eye_offset = [x, y, z];
     }
 
-    pub fn set_position(&mut self, position: WorldPos) {
+    /// Set the camera's anchor voxel position.
+    pub const fn set_position(&mut self, position: WorldPos) {
         self.position = position;
     }
 
+    /// Return the nearest cardinal direction corresponding to `movement` from the current yaw.
     #[must_use]
     pub fn direction(self, movement: CameraMove) -> Direction {
         let basis = match movement {
@@ -59,10 +76,12 @@ impl CameraState {
         cardinal_direction(basis)
     }
 
+    /// Apply raw pointer deltas using default sensitivity and non-inverted pitch.
     pub fn turn(&mut self, delta_x: f64, delta_y: f64) {
         self.turn_with_profile(delta_x, delta_y, 1.0, false);
     }
 
+    /// Apply raw pointer deltas scaled by `sensitivity` with optional Y-axis inversion.
     pub fn turn_with_profile(
         &mut self,
         delta_x: f64,
@@ -70,32 +89,39 @@ impl CameraState {
         sensitivity: f32,
         invert_y: bool,
     ) {
-        let pitch_delta = if invert_y {
-            delta_y as f32
-        } else {
-            -(delta_y as f32)
-        };
+        #[allow(clippy::cast_possible_truncation)]
+        let (dx, dy) = (delta_x as f32, delta_y as f32);
+        let pitch_delta = if invert_y { dy } else { -dy };
         let look_sensitivity = Self::BASE_LOOK_SENSITIVITY * sensitivity;
-        self.yaw_radians += delta_x as f32 * look_sensitivity;
-        self.pitch_radians = (self.pitch_radians + pitch_delta * look_sensitivity)
+        self.yaw_radians = dx.mul_add(look_sensitivity, self.yaw_radians);
+        self.pitch_radians = pitch_delta
+            .mul_add(look_sensitivity, self.pitch_radians)
             .clamp(-Self::MAX_PITCH, Self::MAX_PITCH);
     }
 
+    /// Return the nearest cardinal direction the camera is currently facing.
     #[must_use]
     pub fn facing_direction(self) -> Direction {
         cardinal_direction(self.yaw_radians)
     }
 
+    /// Return the camera's yaw wrapped to integer compass degrees in `[0, 360)`.
     #[must_use]
     pub fn heading_degrees(self) -> u16 {
-        self.yaw_radians.to_degrees().round().rem_euclid(360.0) as u16
+        let degrees = self.yaw_radians.to_degrees().round().rem_euclid(360.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            degrees as u16
+        }
     }
 }
 
 #[must_use]
 fn cardinal_direction(yaw_radians: f32) -> Direction {
     let turns = yaw_radians / std::f32::consts::FRAC_PI_2;
-    match turns.round().rem_euclid(4.0) as i32 {
+    #[allow(clippy::cast_possible_truncation)]
+    let index = turns.round().rem_euclid(4.0) as i32;
+    match index {
         0 => Direction::NegZ,
         1 => Direction::PosX,
         2 => Direction::PosZ,

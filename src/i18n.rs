@@ -98,6 +98,10 @@ pub struct Localizer {
 
 impl Localizer {
     /// Loads the built-in locale bundle for `language` with English fallback.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the built-in localization TOML files fail to parse.
     #[must_use]
     pub fn load(language: Language) -> Self {
         let source = match language {
@@ -111,6 +115,11 @@ impl Localizer {
     }
 
     /// Parses `selected_toml` and `fallback_en_toml` into flattened key maps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalizationLoadError`] if either TOML source cannot be parsed
+    /// or contains non-string leaves.
     pub fn from_toml_sources(
         language: Language,
         selected_toml: &str,
@@ -203,6 +212,11 @@ impl Localizer {
 }
 
 /// Parses a localization TOML document and flattens nested tables into dotted keys.
+///
+/// # Errors
+///
+/// Returns [`LocalizationLoadError`] if `source` is invalid TOML or contains
+/// non-string leaves.
 pub fn parse_locale_map(source: &str) -> Result<FxHashMap<String, String>, LocalizationLoadError> {
     let parsed: toml::Value =
         toml::from_str(source).map_err(|error| LocalizationLoadError::Toml(error.to_string()))?;
@@ -268,6 +282,11 @@ fn interpolate_template(template: &str, params: &[(&str, &str)]) -> String {
 
 /// Formats a Unix timestamp in the player's local wall-clock time without a
 /// `"UTC"` suffix.
+///
+/// # Panics
+///
+/// Panics if `timestamp` overflows `i64` or falls outside the representable
+/// `DateTime` range.
 #[must_use]
 pub fn format_local_timestamp(timestamp: u64) -> String {
     let secs = i64::try_from(timestamp).expect("timestamp overflowed i64");
@@ -279,6 +298,11 @@ pub fn format_local_timestamp(timestamp: u64) -> String {
 
 /// Formats a Unix timestamp with an explicit fixed UTC offset in seconds (for
 /// deterministic tests across host time zones) without a `"UTC"` suffix.
+///
+/// # Panics
+///
+/// Panics if `timestamp` overflows `i64`, falls outside the representable
+/// `DateTime` range, or `offset_seconds` is an invalid fixed offset.
 #[must_use]
 pub fn format_timestamp_with_offset(timestamp: u64, offset_seconds: i32) -> String {
     let secs = i64::try_from(timestamp).expect("timestamp overflowed i64");

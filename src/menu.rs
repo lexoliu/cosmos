@@ -90,23 +90,27 @@ impl StartMenuState {
 
     /// Currently highlighted menu action.
     #[must_use]
-    pub fn selected(&self) -> StartMenuAction {
+    pub const fn selected(&self) -> StartMenuAction {
         Self::ITEMS[self.selected_action]
     }
 
     /// Selected game mode for new worlds.
     #[must_use]
-    pub fn selected_mode(&self) -> GameMode {
+    pub const fn selected_mode(&self) -> GameMode {
         self.selected_mode
     }
 
     /// Whether at least one singleplayer save exists.
     #[must_use]
-    pub fn continue_available(&self) -> bool {
+    pub const fn continue_available(&self) -> bool {
         !self.save_slots.is_empty()
     }
 
     /// Selects a menu action and closes the save browser when switching away from Continue.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `action` is not present in [`Self::ITEMS`].
     pub fn select(&mut self, action: StartMenuAction) {
         self.selected_action = Self::ITEMS
             .iter()
@@ -119,7 +123,7 @@ impl StartMenuState {
     }
 
     /// Sets the selected game mode.
-    pub fn select_mode(&mut self, mode: GameMode) {
+    pub const fn select_mode(&mut self, mode: GameMode) {
         self.selected_mode = mode;
     }
 
@@ -141,7 +145,7 @@ impl StartMenuState {
 
     /// Whether the Continue save browser panel is open.
     #[must_use]
-    pub fn save_browser_open(&self) -> bool {
+    pub const fn save_browser_open(&self) -> bool {
         self.save_browser_open
     }
 
@@ -154,7 +158,7 @@ impl StartMenuState {
     }
 
     /// Closes the Continue save browser panel.
-    pub fn close_save_browser(&mut self) {
+    pub const fn close_save_browser(&mut self) {
         self.save_browser_open = false;
     }
 
@@ -166,7 +170,7 @@ impl StartMenuState {
 
     /// Returns the highlighted save slot index, if any.
     #[must_use]
-    pub fn selected_save_index(&self) -> Option<usize> {
+    pub const fn selected_save_index(&self) -> Option<usize> {
         self.selected_save
     }
 
@@ -177,6 +181,10 @@ impl StartMenuState {
     }
 
     /// Selects a save slot by index.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index >= self.save_slots().len()`.
     pub fn select_save(&mut self, index: usize) {
         assert!(
             index < self.save_slots.len(),
@@ -194,7 +202,7 @@ impl StartMenuState {
 
     /// Mutable access to the save rename text buffer.
     #[must_use]
-    pub fn rename_buffer_mut(&mut self) -> &mut String {
+    pub const fn rename_buffer_mut(&mut self) -> &mut String {
         &mut self.rename_buffer
     }
 
@@ -206,7 +214,7 @@ impl StartMenuState {
 
     /// Mutable access to the player display name buffer.
     #[must_use]
-    pub fn player_name_buffer_mut(&mut self) -> &mut String {
+    pub const fn player_name_buffer_mut(&mut self) -> &mut String {
         &mut self.player_name_buffer
     }
 
@@ -218,7 +226,7 @@ impl StartMenuState {
 
     /// Mutable access to the host port buffer.
     #[must_use]
-    pub fn host_port_buffer_mut(&mut self) -> &mut String {
+    pub const fn host_port_buffer_mut(&mut self) -> &mut String {
         &mut self.host_port_buffer
     }
 
@@ -230,7 +238,7 @@ impl StartMenuState {
 
     /// Mutable access to the remote server address buffer.
     #[must_use]
-    pub fn server_addr_buffer_mut(&mut self) -> &mut String {
+    pub const fn server_addr_buffer_mut(&mut self) -> &mut String {
         &mut self.server_addr_buffer
     }
 
@@ -242,7 +250,7 @@ impl StartMenuState {
 
     /// Mutable access to the Join Server invitation code input buffer.
     #[must_use]
-    pub fn invitation_code_buffer_mut(&mut self) -> &mut String {
+    pub const fn invitation_code_buffer_mut(&mut self) -> &mut String {
         &mut self.invitation_code_buffer
     }
 
@@ -254,6 +262,10 @@ impl StartMenuState {
     }
 
     /// Populates the default player name when empty.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `name` is blank after trimming.
     pub fn set_default_player_name(&mut self, name: String) {
         assert!(
             !name.trim().is_empty(),
@@ -271,6 +283,10 @@ impl StartMenuState {
     }
 
     /// Records a network error message for display on the start menu.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `message` is blank after trimming.
     pub fn set_network_error(&mut self, message: String) {
         assert!(
             !message.trim().is_empty(),
@@ -285,12 +301,12 @@ impl StartMenuState {
     }
 
     /// Moves menu selection forward.
-    pub fn move_next(&mut self) {
+    pub const fn move_next(&mut self) {
         self.selected_action = (self.selected_action + 1) % Self::ITEMS.len();
     }
 
     /// Moves menu selection backward.
-    pub fn move_prev(&mut self) {
+    pub const fn move_prev(&mut self) {
         self.selected_action = if self.selected_action == 0 {
             Self::ITEMS.len() - 1
         } else {
@@ -299,25 +315,19 @@ impl StartMenuState {
     }
 
     /// Cycles game mode forward.
-    pub fn cycle_mode_next(&mut self) {
+    pub const fn cycle_mode_next(&mut self) {
         self.selected_mode = self.selected_mode.next();
     }
 
     /// Cycles game mode backward.
-    pub fn cycle_mode_prev(&mut self) {
+    pub const fn cycle_mode_prev(&mut self) {
         self.selected_mode = self.selected_mode.previous();
     }
 
     /// Returns whether `action` is enabled.
     #[must_use]
-    pub fn is_enabled(&self, action: StartMenuAction) -> bool {
-        match action {
-            StartMenuAction::Continue => true,
-            StartMenuAction::NewGame
-            | StartMenuAction::HostGame
-            | StartMenuAction::JoinServer
-            | StartMenuAction::Settings
-            | StartMenuAction::Exit => true,
-        }
+    #[allow(clippy::unused_self)]
+    pub const fn is_enabled(&self, _action: StartMenuAction) -> bool {
+        true
     }
 }

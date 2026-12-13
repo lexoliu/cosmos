@@ -13,7 +13,9 @@ pub use gameplay::{
 };
 pub use generator::{generate_chunk, generate_chunks_parallel, resolve_spawn_point};
 pub use planet::{
-    CaveParams, NoiseParams, PlanetDef, PlanetKind, PlanetRegistry, SpawnColumn, StaticPlanetDef,
+    CaveParams, GRAVITATIONAL_CONSTANT, NoiseParams, PlanetDef, PlanetKind, PlanetLoadError,
+    PlanetRegistry, SatelliteDef, SpawnColumn, StaticPlanetDef, StaticSatelliteDef,
+    validate_planet_def,
 };
 pub use poi::{
     POI_REGION_SIZE, PoiInstance, PoiRegionCoord, generate_poi, poi_instances_for_chunk,

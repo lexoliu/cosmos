@@ -321,7 +321,7 @@ pub const fn creature_profile(speed: f32, sight_range: f32) -> ActorProfile {
         movement: MovementProfile {
             speed,
             can_translate: true,
-            can_step_over_solids: true,
+            can_step_over_solids: false,
         },
         sensors: SensorProfile {
             sight_range,

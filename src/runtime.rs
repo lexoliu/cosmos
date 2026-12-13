@@ -31,7 +31,10 @@ use cosmos_engine::{
     EngineCommand, EngineConfig, EngineConsumers, EngineRuntime, ServerMode, SimulationStages,
     TickPacing,
 };
-use cosmos_render::{DynamicResolutionController, GpuContext, RenderScale, build_material_palette};
+use cosmos_render::{
+    AtmosphereComposition, DynamicResolutionController, GpuContext, PlanetAtmosphereConfig,
+    RenderScale, build_material_palette,
+};
 
 struct ActiveToast {
     toast: AchievementToastViewModel,
@@ -1322,10 +1325,18 @@ impl ClientRuntime {
         self.cursor_grabbed = want_grab;
     }
 
+    const fn is_local_singleplayer_paused(&self) -> bool {
+        self.pause_menu_visible
+            && matches!(&self.app.screen, AppScreen::InGame(session) if !session.is_remote())
+    }
+
     /// Integrate the player body and let gameplay follow it.
     fn advance_player_body(&mut self, frame_seconds: f32) {
         // Read before taking the mutable borrow of the screen below.
         let inputs_locked = self.in_game_inputs_locked();
+        if self.is_local_singleplayer_paused() {
+            return;
+        }
         let AppScreen::InGame(session) = &mut self.app.screen else {
             self.player_body = None;
             return;
@@ -1433,7 +1444,7 @@ impl ClientRuntime {
     /// machine throughput and creature behaviour all sped up on a fast machine
     /// and crawled on a slow one. Ticks are now metered against wall time.
     fn advance_world_simulation(&mut self, now: Instant) {
-        if !matches!(self.app.screen, AppScreen::InGame(_)) {
+        if !matches!(self.app.screen, AppScreen::InGame(_)) || self.is_local_singleplayer_paused() {
             self.world_tick_clock = None;
             return;
         }
@@ -1604,6 +1615,36 @@ impl ClientRuntime {
         let sun_dir = crate::world_time::sun_direction(world_tick);
         gpu.presenter
             .set_sun_direction(sun_dir[0], sun_dir[1], sun_dir[2]);
+        if let AppScreen::InGame(session) = &self.app.screen {
+            let planet = session.active_planet();
+            let composition = if planet.has_atmosphere {
+                match planet.planet_kind {
+                    cosmos_planet::PlanetKind::Starter | cosmos_planet::PlanetKind::GasGiant => {
+                        AtmosphereComposition::EarthLike
+                    }
+                    cosmos_planet::PlanetKind::Desert => AtmosphereComposition::Desert,
+                    cosmos_planet::PlanetKind::Frozen => AtmosphereComposition::Frozen,
+                    cosmos_planet::PlanetKind::Volcanic => AtmosphereComposition::Volcanic,
+                    cosmos_planet::PlanetKind::Radiation => AtmosphereComposition::Radiation,
+                    cosmos_planet::PlanetKind::AsteroidBelt => AtmosphereComposition::Airless,
+                }
+            } else {
+                AtmosphereComposition::Airless
+            };
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "planet radius and atmosphere height fit within f32 visual precision"
+            )]
+            let atmo_cfg = PlanetAtmosphereConfig::from_planet_params(
+                [planet.center.x, planet.center.y, planet.center.z],
+                planet.radius as f32,
+                planet.has_atmosphere,
+                planet.atmosphere_height as f32,
+                planet.surface_pressure_pa,
+                composition,
+            );
+            gpu.presenter.set_atmosphere(atmo_cfg);
+        }
         // The scene buffer is megabytes; re-sending it every frame was pure
         // bus traffic. The bridge stamps a generation on each change and
         // streams only dirty chunk ranges into the persistent GPU scene arena.

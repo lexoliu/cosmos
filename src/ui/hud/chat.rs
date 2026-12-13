@@ -104,6 +104,7 @@ pub fn draw_chat_history_entries(
 pub struct ChatAreaParams<'a> {
     pub chat_message_ages: &'a [Duration],
     pub chat_left_offset: f32,
+    pub chat_bottom_offset: f32,
     pub chat_panel_width: f32,
     pub chat_history_height: f32,
 }
@@ -123,10 +124,7 @@ pub fn draw_chat_area(
     egui::Area::new("chat_area".into())
         .anchor(
             Align2::LEFT_BOTTOM,
-            [
-                params.chat_left_offset,
-                if chat_open { -20.0 } else { -16.0 },
-            ],
+            [params.chat_left_offset, params.chat_bottom_offset],
         )
         .show(ctx, |ui| {
             let chat_frame = if chat_open {

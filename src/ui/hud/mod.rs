@@ -115,36 +115,29 @@ pub struct InGameHudOutcome {
 
 struct HudLayout {
     chat_left_offset: f32,
+    chat_bottom_offset: f32,
     chat_panel_width: f32,
     chat_history_height: f32,
     quickbar_bottom_offset: f32,
     compass_max_width: f32,
 }
 
-fn compute_hud_layout(ctx: &egui::Context, chat_open: bool, quickbar_len: usize) -> HudLayout {
+fn compute_hud_layout(ctx: &egui::Context, chat_open: bool, _quickbar_len: usize) -> HudLayout {
     let screen_rect = ctx.content_rect();
-    let chat_left_offset = if screen_rect.width() < 1180.0 {
-        176.0
-    } else {
-        196.0
-    };
+    // Anchor chat at bottom-left clear of the bottom-center hotbar row.
+    let chat_left_offset = 16.0;
+    let chat_bottom_offset = -96.0;
     let chat_panel_width = if chat_open {
-        (screen_rect.width() * 0.3).clamp(280.0, 352.0)
+        (screen_rect.width() * 0.3).clamp(260.0, 352.0)
     } else {
         (screen_rect.width() * 0.26).clamp(240.0, 320.0)
     };
     let chat_history_height = (screen_rect.height() * 0.18).clamp(120.0, 156.0);
-    let quickbar_cluster_width = bottom_cluster::quickbar_cluster_width(quickbar_len);
-    let chat_right_edge = screen_rect.left() + chat_left_offset + chat_panel_width;
-    let quickbar_left_edge = screen_rect.center().x - (quickbar_cluster_width / 2.0);
-    let quickbar_bottom_offset = if chat_open && chat_right_edge > quickbar_left_edge - 24.0 {
-        -128.0
-    } else {
-        -20.0
-    };
+    let quickbar_bottom_offset = -20.0;
     let compass_max_width = (screen_rect.width() * 0.6).clamp(280.0, 620.0);
     HudLayout {
         chat_left_offset,
+        chat_bottom_offset,
         chat_panel_width,
         chat_history_height,
         quickbar_bottom_offset,
@@ -174,7 +167,12 @@ fn draw_hud_primary_layers(
             &hud.world_overlays,
         );
         warning::draw_warning_overlay(ctx, &hud.warning_overlay, hud_ctx.frame_index);
-        survival::draw_survival_cluster(ctx, hud, hud_ctx.frame_index);
+        survival::draw_survival_cluster(
+            ctx,
+            hud,
+            hud_ctx.frame_index,
+            layout.quickbar_bottom_offset,
+        );
     }
 
     crosshair::draw_crosshair(ctx, hud_ctx.crosshair_style);
@@ -209,6 +207,7 @@ fn draw_hud_secondary_panels(
             chat::ChatAreaParams {
                 chat_message_ages: hud_ctx.chat_message_ages,
                 chat_left_offset: layout.chat_left_offset,
+                chat_bottom_offset: layout.chat_bottom_offset,
                 chat_panel_width: layout.chat_panel_width,
                 chat_history_height: layout.chat_history_height,
             },
@@ -420,7 +419,7 @@ mod layout_tests {
             };
             for _ in 0..2 {
                 let _ = ctx.run(input(), |ctx| {
-                    super::survival::draw_survival_cluster(ctx, &hud, 0);
+                    super::survival::draw_survival_cluster(ctx, &hud, 0, -20.0);
                     super::bottom_cluster::draw_bottom_cluster(ctx, &mut session, &hud, -20.0);
                 });
             }
@@ -466,5 +465,31 @@ mod layout_tests {
                 layout.quickbar.width()
             );
         }
+    }
+
+    #[test]
+    fn smart_contextual_survival_indicators_hide_when_nominal_and_surface_on_hazards() {
+        let mut session = session_for_hud();
+        let mut hud = hud_view_model(&mut session);
+
+        let nominal = super::survival::ContextualStatusFlags::from_hud(&hud);
+        assert!(!nominal.any_active());
+
+        hud.oxygen_value = 60;
+        let low_o2 = super::survival::ContextualStatusFlags::from_hud(&hud);
+        assert!(low_o2.show_oxygen);
+        assert!(low_o2.any_active());
+
+        hud.oxygen_value = 100;
+        hud.body_temperature_band = crate::interaction::SurvivalHazardBand::Warning;
+        assert!(super::survival::ContextualStatusFlags::from_hud(&hud).show_temperature);
+
+        hud.body_temperature_band = crate::interaction::SurvivalHazardBand::Safe;
+        hud.radiation_value = 12;
+        assert!(super::survival::ContextualStatusFlags::from_hud(&hud).show_radiation);
+
+        hud.radiation_value = 0;
+        hud.body_silhouette.left_leg.health_value = 70;
+        assert!(super::survival::ContextualStatusFlags::from_hud(&hud).show_injuries);
     }
 }

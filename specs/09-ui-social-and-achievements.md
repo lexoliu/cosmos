@@ -102,39 +102,39 @@ Missing keys fall back to the English locale file. If the English key is also mi
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│ [Compass/Direction]              [Achievement toast area]    │
-│                                  [System messages]           │
+│ [Coords*]         [Compass/Direction]    [Achievement toast] │
+│                                          [System messages]   │
 │                                                              │
 │                                                              │
 │                         [+]  ← crosshair                     │
-│                      [interaction prompt]                     │
+│                      [interaction prompt]                    │
 │                                                              │
 │                                                              │
-│ [Body part       ]                                           │
-│ [silhouette      ]   [Chat messages]                         │
-│ [HP ████████░░  ]                                            │
-│ [HU ██████░░░░  ]   [1][2][3][4][5][6][7][8][9] ← hotbar   │
-│ [O₂ ██████████  ]   [ selected item name ]                   │
-│ [°C ████████░░  ]                                            │
-│ [☢  ░░░░░░░░░░  ]   [Equipment durability icons]            │
+│ [Chat messages]          [ selected item name ]              │
+│                      [Temp/Rad/Injury*]  [O₂ bubbles*]       │
+│                      [♥♥♥♥♥♥♥♥♥♥]        [🍗🍗🍗🍗🍗🍗🍗🍗🍗🍗]   │
+│                      [1][2][3][4][5][6][7][8][9] ← hotbar    │
 └──────────────────────────────────────────────────────────────┘
+  * shown contextually only when active / non-nominal / enabled
 ```
 
 ### Survival indicators
 
-- **Left side, bottom**: five vertical bars for HP, hunger, oxygen, body temperature (K), radiation (Sv).
-- Bars change colour at thresholds: green → yellow (50%) → red (25%).
-- **Body part silhouette**: small humanoid outline showing per-part health via colour coding (green → yellow → red → dark/destroyed). Damaged parts pulse. Located above stat bars.
-- **Equipment durability**: small icons next to each equipped slot showing remaining durability as a fill bar.
+- **Above hotbar, bottom centre** (aligned to hotbar width, no bottom-left panel):
+  - **Primary row (always visible)**: Health hearts on the left, hunger icons on the right (10 discrete icons each, half-icon precision).
+  - **Smart contextual row (shown only when non-nominal)**:
+    - **Oxygen (`O₂`)**: 10 air bubbles right-aligned directly above hunger when oxygen drops below 100% or enters warning/critical.
+    - **Body temperature (K)** and **Radiation (Sv)**: compact SI status pills left-aligned above health only when outside safe bounds or non-zero.
+    - **Body part injury badge**: compact damaged-limb indicator left-aligned above health only when any body part falls below 100% (colour-coded green → yellow → red → dark, pulsing below 50%).
 - **Warning overlay**: screen edge vignette effects for critical states (red pulse = low HP, blue tint = freezing, orange = overheating, green haze = radiation, darkening = low O₂).
 
 ### Hotbar
 
-- Bottom centre: 9 slots showing item/material icons.
+- Bottom centre: 9 slots showing 3D isometric voxel/tool icons.
 - Number keys 1-9 for quick-select, scroll wheel to cycle.
 - Selected slot highlighted with border.
-- Item name and count displayed below hotbar.
-- Durability bar on tool slots.
+- Selected item name floats cleanly above the survival status strip.
+- Durability bar tucked inside the bottom edge of tool slots.
 
 ### Crosshair and interaction
 

@@ -45,6 +45,8 @@ pub mod sources {
         pub const BRDF_WGSL: &str = shader_source!("common/brdf.wgsl");
         /// Spatiotemporal blue-noise (`STBN`) sampling helpers.
         pub const STBN_WGSL: &str = shader_source!("common/stbn.wgsl");
+        /// Shared GPU light table, Cook-Torrance BRDF, and `ReSTIR` DI/GI helpers.
+        pub const RESTIR_WGSL: &str = shader_source!("common/restir.wgsl");
     }
 
     /// Primary S64 ray-march compute shader.
@@ -55,7 +57,9 @@ pub mod sources {
     pub const SHADE_WGSL: &str = shader_source!("shade.wgsl");
     /// Soft sun-disc shadow visibility compute shader.
     pub const SHADOW_WGSL: &str = shader_source!("shadow.wgsl");
-    /// Half-resolution single-bounce diffuse GI compute shader.
+    /// `ReSTIR` direct illumination compute shader for sun and emissive voxels.
+    pub const RESTIR_DI_WGSL: &str = shader_source!("restir_di.wgsl");
+    /// Half-resolution `ReSTIR` global illumination compute shader.
     pub const GI_WGSL: &str = shader_source!("gi.wgsl");
     /// À-trous spatial/temporal denoiser compute shader.
     pub const DENOISE_WGSL: &str = shader_source!("denoise.wgsl");
@@ -103,6 +107,7 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
     ("common/brdf.wgsl", sources::common::BRDF_WGSL),
     ("common/stbn.wgsl", sources::common::STBN_WGSL),
+    ("common/restir.wgsl", sources::common::RESTIR_WGSL),
 ];
 
 const INCLUDE_PREFIX: &str = "//!include";
@@ -157,6 +162,7 @@ pub const fn source_for(kind: ComputeShaderKind) -> &'static str {
     match kind {
         ComputeShaderKind::Raymarch => sources::RAYMARCH_WGSL,
         ComputeShaderKind::Shadow => sources::SHADOW_WGSL,
+        ComputeShaderKind::RestirDi => sources::RESTIR_DI_WGSL,
         ComputeShaderKind::Gi => sources::GI_WGSL,
         ComputeShaderKind::Denoise => sources::DENOISE_WGSL,
         ComputeShaderKind::Shade => sources::SHADE_WGSL,
@@ -245,6 +251,7 @@ mod tests {
             ("raymarch", sources::RAYMARCH_WGSL),
             ("shade", sources::SHADE_WGSL),
             ("shadow", sources::SHADOW_WGSL),
+            ("restir_di", sources::RESTIR_DI_WGSL),
             ("gi", sources::GI_WGSL),
             ("reflect", sources::REFLECT_WGSL),
             ("volumetric", sources::VOLUMETRIC_WGSL),

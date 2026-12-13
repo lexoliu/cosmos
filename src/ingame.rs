@@ -34,13 +34,12 @@ use cosmos_planet::{
     GameWorld, PlanetDef, extract_stack, gather_event_for_material, insert_stack,
     place_voxel_for_player, remove_voxel_for_player, starter_inventory, starter_quickbar,
 };
-use cosmos_script::runtime::{
-    ContainerItemSample, MechanicalSample, MechanicalSampleKind, OrbitContextSample, ThrusterSample,
-};
 use cosmos_script::{
-    CellOffset, CreatureSensorSample, GlobalScriptBudget, SCRIPT_ACTION_RANGE, SCRIPT_SENSOR_RANGE,
-    ScriptEffect, ScriptRuntime, ScriptTickContext, ScriptTickResult, ScriptValidator,
-    SignalSampleKey, sensor_distance_ahead,
+    CellOffset, ContainerItemSample, CreatureSensorSample, GlobalScriptBudget,
+    MachineStatus as ScriptMachineStatus, MechanicalSample, MechanicalSampleKind,
+    OrbitContextSample, SCRIPT_ACTION_RANGE, SCRIPT_SENSOR_RANGE, ScriptEffect, ScriptRuntime,
+    ScriptTickContext, ScriptTickResult, ScriptValidator, SignalSampleKey, ThrusterSample,
+    sensor_distance_ahead,
 };
 use cosmos_storage::{
     ChatRecord, CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerAchievementRecord,
@@ -242,7 +241,7 @@ pub struct InGameSession {
     processor_thrusters: FxHashMap<WorldPos, ThrusterSample>,
     processor_orbits: FxHashMap<WorldPos, OrbitContextSample>,
     processor_radios: FxHashMap<WorldPos, FxHashMap<u8, VecDeque<Vec<u8>>>>,
-    processor_disks: FxHashMap<WorldPos, FxHashMap<u64, Vec<u8>>>,
+    processor_disks: FxHashMap<WorldPos, FxHashMap<u32, Vec<u8>>>,
     logistics_blocks: FxHashMap<WorldPos, LogisticsState>,
     processor_blocks: FxHashMap<WorldPos, ProcessorBlockState>,
     signal_state: SignalNetworkState,
@@ -1326,22 +1325,15 @@ impl InGameSession {
                     Some(component.component_bytes.clone())
                 }
             };
-            state.processor.compiled_cache = None;
             state.processor.running = record.running;
             self.next_script_id = self.next_script_id.max(record.id + 1);
             self.machine_blocks
                 .insert(record.pos, state.machine.clone());
-            let compiled_cache = self
-                .script_runtime
-                .validate_and_upsert_with_cache(
-                    &self.script_validator,
-                    state.processor.as_instance(),
-                    None,
-                )
+            self.script_runtime
+                .validate_and_upsert(&self.script_validator, state.processor.as_instance())
                 .unwrap_or_else(|error| {
                     panic!("restore processor runtime at {:?}: {error}", record.pos)
                 });
-            state.processor.compiled_cache = compiled_cache;
             if state.processor.running {
                 self.script_runtime
                     .start(state.processor.runtime_id())
@@ -1354,7 +1346,11 @@ impl InGameSession {
                 record
                     .disk_pages
                     .iter()
-                    .map(|page| (page.addr, page.data.clone()))
+                    .filter_map(|page| {
+                        u32::try_from(page.addr)
+                            .ok()
+                            .map(|addr| (addr, page.data.clone()))
+                    })
                     .collect(),
             );
             self.processor_blocks.insert(record.pos, state);
@@ -2106,7 +2102,6 @@ impl InGameSession {
                 Some(component.component_bytes.clone())
             }
         };
-        state.processor.compiled_cache = None;
         state.processor.running = script.running;
         self.machine_blocks
             .insert(script.pos, state.machine.clone());
@@ -2368,7 +2363,6 @@ impl InGameSession {
             processor.processor.language = editor.language;
             processor.processor.editor_buffer = editor.editor_buffer.clone();
             processor.processor.wasm_bytes = wasm.clone();
-            processor.processor.compiled_cache = None;
             processor.processor.running = false;
             let program = match editor.language {
                 ScriptLanguage::Python => {
@@ -2406,26 +2400,20 @@ impl InGameSession {
         processor.processor.language = editor.language;
         processor.processor.editor_buffer = editor.editor_buffer.clone();
         processor.processor.wasm_bytes = wasm;
-        processor.processor.compiled_cache = None;
         processor.processor.running = false;
-        let compiled_cache = match self.script_runtime.validate_and_upsert_with_cache(
-            &self.script_validator,
-            processor.processor.as_instance(),
-            None,
-        ) {
-            Ok(compiled_cache) => compiled_cache,
-            Err(error) => {
-                self.script_editor
-                    .as_mut()
-                    .expect("script editor should still be open")
-                    .push_terminal(
-                        ScriptMessageKind::ValidationError,
-                        anyhow::Error::to_string(&error),
-                    );
-                return false;
-            }
-        };
-        processor.processor.compiled_cache = compiled_cache;
+        if let Err(error) = self
+            .script_runtime
+            .validate_and_upsert(&self.script_validator, processor.processor.as_instance())
+        {
+            self.script_editor
+                .as_mut()
+                .expect("script editor should still be open")
+                .push_terminal(
+                    ScriptMessageKind::ValidationError,
+                    anyhow::Error::to_string(&error),
+                );
+            return false;
+        }
         let editor_state = self
             .script_editor
             .as_mut()
@@ -2606,7 +2594,6 @@ impl InGameSession {
                 language: ScriptLanguage::Python,
                 editor_buffer: Self::default_processor_source(ScriptLanguage::Python).to_owned(),
                 wasm_bytes: None,
-                compiled_cache: None,
                 running: false,
             },
             target_creature: None,
@@ -2664,7 +2651,6 @@ impl InGameSession {
             .get_mut(&pos)
             .unwrap_or_else(|| panic!("missing processor block state at {pos:?}"));
         processor.processor.chip = chip;
-        processor.processor.compiled_cache = None;
         processor.processor.running = false;
         let _ = self.script_runtime.stop(processor.processor.runtime_id());
         if let Some(editor) = &mut self.script_editor
@@ -3186,7 +3172,6 @@ impl InGameSession {
             .iter()
             .map(|(id, creature)| {
                 let def = self.find_creature_def(&creature.species_name);
-                let max_health = def.stats.max_health;
                 let hostile = behavior_tree_can_attack(
                     self.world
                         .behaviors()
@@ -3195,21 +3180,20 @@ impl InGameSession {
                 );
                 CreatureSensorSample {
                     id: *id,
-                    species_name: creature.species_name.clone(),
+                    species: creature.species_name.clone(),
                     pos: creature.actor.pose().position,
-                    health_percent: ((creature.health / max_health) * 100.0).round() as i32,
+                    health: creature.health,
                     hostile,
                 }
             })
             .collect();
         let mut sensed_voxels = FxHashMap::default();
         let mut signal_values = FxHashMap::default();
-        let mut machine_status_codes = FxHashMap::default();
-        let mut machine_recipe_names = FxHashMap::default();
-        let mut machine_progress_milli = FxHashMap::default();
-        let mut power_supply_milliwatts = FxHashMap::default();
-        let mut power_demand_milliwatts = FxHashMap::default();
-        let mut power_satisfaction_levels_milli = FxHashMap::default();
+        let mut machine_statuses = FxHashMap::default();
+        let mut machine_progress = FxHashMap::default();
+        let mut power_supply_w = FxHashMap::default();
+        let mut power_demand_w = FxHashMap::default();
+        let mut power_satisfaction = FxHashMap::default();
         let mut soil_moisture = FxHashMap::default();
         let mut soil_nutrient = FxHashMap::default();
         let mut crop_stage = FxHashMap::default();
@@ -3235,29 +3219,29 @@ impl InGameSession {
                         );
                     }
                     if let Some(machine) = self.machine_blocks.get(&target) {
-                        machine_status_codes.insert(offset, machine.state.status().code());
-                        machine_recipe_names.insert(
+                        let status = match machine.state.status() {
+                            MachineStatus::Idle => ScriptMachineStatus::Idle,
+                            MachineStatus::Working => ScriptMachineStatus::Working,
+                            MachineStatus::Blocked => ScriptMachineStatus::Blocked,
+                            MachineStatus::Unpowered => ScriptMachineStatus::Unpowered,
+                        };
+                        machine_statuses.insert(offset, status);
+                        machine_progress.insert(
                             offset,
                             machine
                                 .state
-                                .recipe_name(&self.recipes)
-                                .unwrap_or_default()
-                                .to_owned(),
+                                .progress_fraction(&self.recipes)
+                                .clamp(0.0, 1.0),
                         );
-                        machine_progress_milli.insert(
-                            offset,
-                            (machine.state.progress_fraction(&self.recipes) * 1000.0)
-                                .round()
-                                .clamp(0.0, 1000.0) as u16,
-                        );
-                        let demand_milli = machine_power_demand_milliwatts(
+                        let demand_w = machine_power_demand_milliwatts(
                             self.machines.get_by_material(machine.actor.material),
-                        );
-                        let satisfaction_milli = power_satisfaction_milli(machine.state.powered);
-                        power_supply_milliwatts
-                            .insert(offset, demand_milli * i32::from(satisfaction_milli) / 1000);
-                        power_demand_milliwatts.insert(offset, demand_milli);
-                        power_satisfaction_levels_milli.insert(offset, satisfaction_milli);
+                        ) as f32
+                            / 1000.0;
+                        let sat =
+                            f32::from(power_satisfaction_milli(machine.state.powered)) / 1000.0;
+                        power_supply_w.insert(offset, demand_w * sat);
+                        power_demand_w.insert(offset, demand_w);
+                        power_satisfaction.insert(offset, sat);
                     }
                     if let Some(chunk_agri) = self.agriculture.get(&coord) {
                         if let Some(soil) = chunk_agri.soils.get(&local) {
@@ -3311,11 +3295,15 @@ impl InGameSession {
                 }
             }
         }
+        let processor_voxel = self.world.get_voxel_lazy(pos);
         ScriptTickContext {
+            world_seed: self.active_planet.seed,
             tick: self.world_tick,
-            sensor_distance: sensor_distance_ahead(pos, facing, SCRIPT_SENSOR_RANGE, |target| {
+            sensor_distance_m: sensor_distance_ahead(pos, facing, SCRIPT_SENSOR_RANGE, |target| {
                 self.world.get_voxel_lazy(target).material
             }),
+            temperature_k: processor_voxel.temperature_kelvin(),
+            pressure_pa: processor_voxel.pressure_pascal(),
             soil_moisture,
             soil_nutrient,
             crop_stage,
@@ -3326,20 +3314,14 @@ impl InGameSession {
             mechanical_samples,
             thruster_sample: self.processor_thrusters.get(&pos).copied(),
             orbit_sample: self.processor_orbits.get(&pos).copied(),
-            processor_temperature_kelvin: self
-                .world
-                .get_voxel_lazy(pos)
-                .temperature_kelvin()
-                .round() as i32,
             creature_samples,
             sensed_voxels,
             signal_values,
-            machine_status_codes,
-            machine_recipe_names,
-            machine_progress_milli,
-            power_supply_milliwatts,
-            power_demand_milliwatts,
-            power_satisfaction_milli: power_satisfaction_levels_milli,
+            machine_statuses,
+            machine_progress,
+            power_supply_w,
+            power_demand_w,
+            power_satisfaction,
             radio_messages: self
                 .processor_radios
                 .get(&pos)
@@ -3350,6 +3332,7 @@ impl InGameSession {
                 .get(&pos)
                 .cloned()
                 .unwrap_or_else(FxHashMap::default),
+            ..ScriptTickContext::default()
         }
     }
 
@@ -3369,6 +3352,18 @@ impl InGameSession {
                     pos: processor_pos,
                     text,
                 });
+                Ok(())
+            }
+            ScriptEffect::DisplayClear | ScriptEffect::DisplayPixel { .. } => Ok(()),
+            ScriptEffect::Log { level, message } => {
+                if let Some(editor) = &mut self.script_editor
+                    && editor.pos == processor_pos
+                {
+                    editor.push_terminal(
+                        ScriptMessageKind::Info,
+                        format!("[{}] {message}", level.as_str()),
+                    );
+                }
                 Ok(())
             }
             ScriptEffect::PlaceVoxel { offset, material } => {
@@ -3402,27 +3397,6 @@ impl InGameSession {
                         material: 0,
                     }));
                 Ok(())
-            }
-            ScriptEffect::MoveRobot { target } => {
-                let world_target = Self::offset_world_pos(processor_pos, target);
-                let Some(robot_id) = self.robot_id_at(world_target).or_else(|| {
-                    self.robots
-                        .iter()
-                        .min_by_key(|(_, robot)| {
-                            let pos = robot.pose().position;
-                            (pos.x - processor_pos.x).abs()
-                                + (pos.y - processor_pos.y).abs()
-                                + (pos.z - processor_pos.z).abs()
-                        })
-                        .map(|(id, _)| *id)
-                }) else {
-                    return Err("processor has no robot to control".into());
-                };
-                if self.move_robot_actor(robot_id, world_target) {
-                    Ok(())
-                } else {
-                    Err(format!("robot could not move toward {:?}", world_target))
-                }
             }
             ScriptEffect::TargetCreature { id } => {
                 if !self.creatures.contains_key(&id) {
@@ -3540,42 +3514,69 @@ impl InGameSession {
                     )
                 })
             }
-            ScriptEffect::SetMotorSpeed { offset, rpm } => {
+            ScriptEffect::SetMotorAngularVelocity { offset, rad_per_s } => {
                 let target = Self::offset_world_pos(processor_pos, offset);
-                set_motor_angular_velocity(&mut self.mechanical_blocks, target, rpm).map_err(
+                set_motor_angular_velocity(&mut self.mechanical_blocks, target, rad_per_s).map_err(
                     |error| {
                         format!(
-                            "script motor.set_speed target {:?} failed: {}",
+                            "script actuator.motor_set_angular_velocity target {:?} failed: {}",
                             target, error
                         )
                     },
                 )
             }
-            ScriptEffect::SetPistonTarget { offset, position } => {
+            ScriptEffect::SetPistonTarget {
+                offset,
+                extension_m,
+            } => {
                 let target = Self::offset_world_pos(processor_pos, offset);
-                set_piston_target(&mut self.mechanical_blocks, target, position).map_err(|error| {
-                    format!(
-                        "script piston.set_target target {:?} failed: {}",
-                        target, error
-                    )
-                })
+                set_piston_target(&mut self.mechanical_blocks, target, extension_m).map_err(
+                    |error| {
+                        format!(
+                            "script actuator.piston_set_target target {:?} failed: {}",
+                            target, error
+                        )
+                    },
+                )
             }
-            ScriptEffect::SetThrusterPower { power } => {
+            ScriptEffect::SetHingeAngle { offset, angle_rad } => {
+                let target = Self::offset_world_pos(processor_pos, offset);
+                let Some(state) = self.mechanical_blocks.get_mut(&target) else {
+                    return Err(format!(
+                        "script actuator.hinge_set_angle target {:?} is missing mechanical state",
+                        target
+                    ));
+                };
+                let MechanicalKind::Hinge { max_angle } = state.kind else {
+                    return Err(format!(
+                        "script actuator.hinge_set_angle target {:?} is not a hinge",
+                        target
+                    ));
+                };
+                if angle_rad.abs() > max_angle {
+                    return Err(format!(
+                        "script actuator.hinge_set_angle angle {angle_rad} exceeds max {max_angle}"
+                    ));
+                }
+                state.target_value = angle_rad;
+                Ok(())
+            }
+            ScriptEffect::SetThrusterPower { fraction } => {
                 let Some(thruster) = self.processor_thrusters.get_mut(&processor_pos) else {
                     return Err(format!(
-                        "script thruster.set_power processor {:?} is missing thruster state",
+                        "script actuator.thruster_set_power processor {:?} is missing thruster state",
                         processor_pos
                     ));
                 };
-                thruster.target_power = power;
+                thruster.target_power = fraction;
                 Ok(())
             }
-            ScriptEffect::RadioSend { channel, data } => {
+            ScriptEffect::RadioSend { channel, payload } => {
                 for queues in self.processor_radios.values_mut() {
                     queues
                         .entry(channel)
                         .or_insert_with(VecDeque::new)
-                        .push_back(data.clone());
+                        .push_back(payload.clone());
                 }
                 Ok(())
             }
@@ -3714,7 +3715,7 @@ impl InGameSession {
             .collect::<FxHashMap<_, _>>();
         for result in self.script_runtime.tick(&budgets, contexts) {
             match result {
-                ScriptTickResult::Output(output) | ScriptTickResult::Pending(output) => {
+                ScriptTickResult::Output(output) => {
                     for effect in output.effects {
                         if let Err(error) = self.apply_script_effect(output.pos, effect) {
                             if let Some(editor) = &mut self.script_editor
@@ -3743,15 +3744,15 @@ impl InGameSession {
                     let Some(processor) = self.processor_blocks.get_mut(&trap.pos) else {
                         panic!("script trap missing processor block at {:?}", trap.pos);
                     };
-                    processor.processor.running = false;
-                    processor.processor.compiled_cache = self
-                        .script_runtime
-                        .serialize_compiled_module(trap.processor)
-                        .expect("serialize trapped processor module");
+                    if trap.circuit_breaker_tripped {
+                        processor.processor.running = false;
+                    }
                     if let Some(editor) = &mut self.script_editor
                         && editor.pos == trap.pos
                     {
-                        editor.running = false;
+                        if trap.circuit_breaker_tripped {
+                            editor.running = false;
+                        }
                         editor.push_terminal(ScriptMessageKind::RuntimeError, trap.error.clone());
                     }
                     self.pending_packets.push(ServerPacket::ScriptError {
@@ -3770,7 +3771,7 @@ impl InGameSession {
             .into_iter()
             .flat_map(|disk| disk.iter())
             .map(|(addr, data)| ScriptDiskPageRecord {
-                addr: *addr,
+                addr: u64::from(*addr),
                 data: data.clone(),
             })
             .collect::<Vec<_>>();
@@ -5009,8 +5010,7 @@ mod tests {
     use cosmos_net::{ClientPacket, PlayerId, PlayerPresence, ServerPacket, Tick};
     use cosmos_physics::KeplerOrbit;
     use cosmos_planet::{GameWorld, PlanetRegistry, SpawnArea, VegetationRegistry};
-    use cosmos_script::SCRIPT_ACTION_RANGE;
-    use cosmos_script::runtime::{OrbitContextSample, ThrusterSample};
+    use cosmos_script::{OrbitContextSample, SCRIPT_ACTION_RANGE, ThrusterSample};
     use rustc_hash::FxHashMap;
     use smallvec::smallvec;
 
@@ -5079,10 +5079,10 @@ mod tests {
     fn wasm_terminal_script() -> &'static str {
         concat!(
             "(module\n",
-            "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "  (import \"cosmos:processor/display@0.1.0\" \"print\" (func $display_print (param i32 i32)))\n",
             "  (memory (export \"memory\") 1)\n",
             "  (data (i32.const 0) \"wasm ok\")\n",
-            "  (func (export \"cosmos:processor/guest#tick\")\n",
+            "  (func (export \"tick\")\n",
             "    i32.const 0\n",
             "    i32.const 7\n",
             "    call $display_print)\n",
@@ -6412,7 +6412,7 @@ mod tests {
             .script_editor_mut()
             .expect("processor editor should remain open");
         editor.editor_buffer = format!(
-            "def tick():\n    creatures = sensor.creatures({sensor_range})\n    display.print(str(len(creatures)))\n    display.print(creatures[0]['type'])\n",
+            "def tick():\n    creatures = sensor.creatures({sensor_range}.0)\n    display.print(str(len(creatures)))\n    display.print(creatures[0].species)\n",
         );
 
         assert!(session.save_script_editor());
@@ -6459,7 +6459,7 @@ mod tests {
             .script_editor_mut()
             .expect("processor editor should remain open");
         editor.editor_buffer =
-            "def tick():\n    display.print(str(sensor.distance()))\n".to_owned();
+            "def tick():\n    display.print(f'{sensor.distance():.0f}')\n".to_owned();
 
         assert!(session.save_script_editor());
         assert!(session.start_script_editor());
@@ -6603,14 +6603,14 @@ mod tests {
             .expect("processor editor should remain open");
         editor.editor_buffer = concat!(
             "(module\n",
-            "  (import \"cosmos:processor/agriculture\" \"soil-moisture\" (func $soil_moisture (param i32 i32 i32) (result f32)))\n",
-            "  (import \"cosmos:processor/agriculture\" \"soil-nutrient\" (func $soil_nutrient (param i32 i32 i32) (result f32)))\n",
-            "  (import \"cosmos:processor/agriculture\" \"crop-stage\" (func $crop_stage (param i32 i32 i32) (result i32)))\n",
-            "  (import \"cosmos:processor/agriculture\" \"crop-harvestable\" (func $crop_harvestable (param i32 i32 i32) (result i32)))\n",
-            "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "  (import \"cosmos:processor/agri@0.1.0\" \"soil-moisture\" (func $soil_moisture (param i32 i32 i32) (result f32)))\n",
+            "  (import \"cosmos:processor/agri@0.1.0\" \"soil-nutrient\" (func $soil_nutrient (param i32 i32 i32) (result f32)))\n",
+            "  (import \"cosmos:processor/agri@0.1.0\" \"crop-stage\" (func $crop_stage (param i32 i32 i32) (result i32)))\n",
+            "  (import \"cosmos:processor/agri@0.1.0\" \"crop-harvestable\" (func $crop_harvestable (param i32 i32 i32) (result i32)))\n",
+            "  (import \"cosmos:processor/display@0.1.0\" \"print\" (func $display_print (param i32 i32)))\n",
             "  (memory (export \"memory\") 1)\n",
             "  (data (i32.const 0) \"agri-ok\")\n",
-            "  (func (export \"cosmos:processor/guest#tick\")\n",
+            "  (func (export \"tick\")\n",
             "    i32.const 1\n",
             "    i32.const 0\n",
             "    i32.const 0\n",
@@ -6848,13 +6848,13 @@ mod tests {
             .expect("processor editor should remain open");
         editor.editor_buffer = concat!(
             "(module\n",
-            "  (import \"cosmos:processor/agriculture\" \"harvest\" (func $harvest (param i32 i32 i32)))\n",
-            "  (import \"cosmos:processor/agriculture\" \"plant\" (func $plant (param i32 i32 i32 i32)))\n",
-            "  (import \"cosmos:processor/agriculture\" \"fertilize\" (func $fertilize (param i32 i32 i32)))\n",
-            "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "  (import \"cosmos:processor/agri@0.1.0\" \"harvest\" (func $harvest (param i32 i32 i32)))\n",
+            "  (import \"cosmos:processor/agri@0.1.0\" \"plant\" (func $plant (param i32 i32 i32 i32)))\n",
+            "  (import \"cosmos:processor/agri@0.1.0\" \"fertilize\" (func $fertilize (param i32 i32 i32)))\n",
+            "  (import \"cosmos:processor/display@0.1.0\" \"print\" (func $display_print (param i32 i32)))\n",
             "  (memory (export \"memory\") 1)\n",
             "  (data (i32.const 0) \"agri-act\")\n",
-            "  (func (export \"cosmos:processor/guest#tick\")\n",
+            "  (func (export \"tick\")\n",
             "    i32.const 1\n",
             "    i32.const 0\n",
             "    i32.const 0\n",
@@ -6957,7 +6957,10 @@ mod tests {
         let editor = session
             .script_editor_mut()
             .expect("processor editor should remain open");
-        editor.editor_buffer = "def tick():\n    motor.set_speed(1, 0, 0, 32.5)\n    piston.set_target(2, 0, 0, 3.0)\n    display.print('mech-ok')\n".to_owned();
+        let target_rad_per_s = 32.5_f32 * std::f32::consts::TAU / 60.0;
+        editor.editor_buffer = format!(
+            "def tick():\n    actuator.motor_set_angular_velocity(1, 0, 0, {target_rad_per_s})\n    actuator.piston_set_target(2, 0, 0, 3.0)\n    display.print('mech-ok')\n"
+        );
 
         assert!(session.save_script_editor());
         assert!(session.start_script_editor());
@@ -6968,13 +6971,14 @@ mod tests {
             .expect("processor editor should remain open");
         assert!(editor.running);
         assert!(editor.terminal.iter().any(|entry| entry.text == "mech-ok"));
-        assert_eq!(
-            session
-                .mechanical_blocks
-                .get(&motor_pos)
-                .expect("motor state should exist")
-                .target_value,
-            32.5
+        let motor_rad_per_s = session
+            .mechanical_blocks
+            .get(&motor_pos)
+            .expect("motor state should exist")
+            .target_value;
+        assert!(
+            (motor_rad_per_s - target_rad_per_s).abs() < 1e-4,
+            "motor_rad_per_s={motor_rad_per_s}"
         );
         assert_eq!(
             session
@@ -7036,30 +7040,33 @@ mod tests {
         let editor = session
             .script_editor_mut()
             .expect("processor editor should remain open");
-        editor.editor_buffer = concat!(
-            "(module\n",
-            "  (import \"cosmos:processor/motor\" \"set-speed\" (func $motor_set_speed (param i32 i32 i32 f32)))\n",
-            "  (import \"cosmos:processor/piston\" \"set-target\" (func $piston_set_target (param i32 i32 i32 f32)))\n",
-            "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
-            "  (memory (export \"memory\") 1)\n",
-            "  (data (i32.const 0) \"mech-ok\")\n",
-            "  (func (export \"cosmos:processor/guest#tick\")\n",
-            "    i32.const 1\n",
-            "    i32.const 0\n",
-            "    i32.const 0\n",
-            "    f32.const 32.5\n",
-            "    call $motor_set_speed\n",
-            "    i32.const 2\n",
-            "    i32.const 0\n",
-            "    i32.const 0\n",
-            "    f32.const 3\n",
-            "    call $piston_set_target\n",
-            "    i32.const 0\n",
-            "    i32.const 7\n",
-            "    call $display_print)\n",
-            ")\n",
-        )
-        .to_owned();
+        let target_rad_per_s = 32.5_f32 * std::f32::consts::TAU / 60.0;
+        editor.editor_buffer = format!(
+            concat!(
+                "(module\n",
+                "  (import \"cosmos:processor/actuator@0.1.0\" \"motor-set-angular-velocity\" (func $motor_set_speed (param i32 i32 i32 f32)))\n",
+                "  (import \"cosmos:processor/actuator@0.1.0\" \"piston-set-target\" (func $piston_set_target (param i32 i32 i32 f32)))\n",
+                "  (import \"cosmos:processor/display@0.1.0\" \"print\" (func $display_print (param i32 i32)))\n",
+                "  (memory (export \"memory\") 1)\n",
+                "  (data (i32.const 0) \"mech-ok\")\n",
+                "  (func (export \"tick\")\n",
+                "    i32.const 1\n",
+                "    i32.const 0\n",
+                "    i32.const 0\n",
+                "    f32.const {target_rad_per_s}\n",
+                "    call $motor_set_speed\n",
+                "    i32.const 2\n",
+                "    i32.const 0\n",
+                "    i32.const 0\n",
+                "    f32.const 3\n",
+                "    call $piston_set_target\n",
+                "    i32.const 0\n",
+                "    i32.const 7\n",
+                "    call $display_print)\n",
+                ")\n",
+            ),
+            target_rad_per_s = target_rad_per_s,
+        );
 
         assert!(session.save_script_editor());
         assert!(session.start_script_editor());
@@ -7070,13 +7077,14 @@ mod tests {
             .expect("processor editor should remain open");
         assert!(editor.running);
         assert!(editor.terminal.iter().any(|entry| entry.text == "mech-ok"));
-        assert_eq!(
-            session
-                .mechanical_blocks
-                .get(&motor_pos)
-                .expect("motor state should exist")
-                .target_value,
-            32.5
+        let motor_rad_per_s = session
+            .mechanical_blocks
+            .get(&motor_pos)
+            .expect("motor state should exist")
+            .target_value;
+        assert!(
+            (motor_rad_per_s - target_rad_per_s).abs() < 1e-4,
+            "motor_rad_per_s={motor_rad_per_s}"
         );
         assert_eq!(
             session
@@ -7128,8 +7136,9 @@ mod tests {
                     argument_periapsis: 0.4,
                     mean_anomaly_epoch: 0.5,
                 },
-                current_radius: 6800.0,
+                current_radius_m: 6800.0,
                 mu: 398600.4418,
+                body_radius_m: 0.0,
             },
         );
 
@@ -7137,7 +7146,7 @@ mod tests {
         let editor = session
             .script_editor_mut()
             .expect("processor editor should remain open");
-        editor.editor_buffer = "def tick():\n    current = orbit.current()\n    transfer = orbit.hohmann(12000.0)\n    display.print(f'{current[\"semi_major_axis\"]:.1f}')\n    display.print(str(transfer['burn1_dv'] > 0.0))\n    display.print(f'{orbit.circularize():.3f}')\n    thruster.set_power(0.75)\n".to_owned();
+        editor.editor_buffer = "def tick():\n    current = orbit.current()\n    transfer = orbit.hohmann(12000.0)\n    display.print(f'{current.semi_major_axis_m:.1f}')\n    display.print(str(transfer.burn1_dv > 0.0))\n    display.print(f'{orbit.circularize():.3f}')\n    actuator.thruster_set_power(0.75)\n".to_owned();
 
         assert!(session.save_script_editor());
         assert!(session.start_script_editor());
@@ -7200,8 +7209,9 @@ mod tests {
                     argument_periapsis: 0.4,
                     mean_anomaly_epoch: 0.5,
                 },
-                current_radius: 6800.0,
+                current_radius_m: 6800.0,
                 mu: 398600.4418,
+                body_radius_m: 0.0,
             },
         );
 
@@ -7212,14 +7222,14 @@ mod tests {
             .expect("processor editor should remain open");
         editor.editor_buffer = concat!(
             "(module\n",
-            "  (import \"cosmos:processor/thruster\" \"set-power\" (func $thruster_set_power (param f32)))\n",
-            "  (import \"cosmos:processor/orbit\" \"current\" (func $orbit_current (param i32)))\n",
-            "  (import \"cosmos:processor/orbit\" \"hohmann\" (func $orbit_hohmann (param f64 i32)))\n",
-            "  (import \"cosmos:processor/orbit\" \"circularize\" (func $orbit_circularize (result f64)))\n",
-            "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+            "  (import \"cosmos:processor/actuator@0.1.0\" \"thruster-set-power\" (func $thruster_set_power (param f32)))\n",
+            "  (import \"cosmos:processor/orbit@0.1.0\" \"current\" (func $orbit_current (param i32)))\n",
+            "  (import \"cosmos:processor/orbit@0.1.0\" \"hohmann\" (func $orbit_hohmann (param f64 i32)))\n",
+            "  (import \"cosmos:processor/orbit@0.1.0\" \"circularize\" (func $orbit_circularize (result f64)))\n",
+            "  (import \"cosmos:processor/display@0.1.0\" \"print\" (func $display_print (param i32 i32)))\n",
             "  (memory (export \"memory\") 1)\n",
             "  (data (i32.const 0) \"orbit-ok\")\n",
-            "  (func (export \"cosmos:processor/guest#tick\")\n",
+            "  (func (export \"tick\")\n",
             "    f32.const 0.75\n",
             "    call $thruster_set_power\n",
             "    i32.const 16\n",
@@ -7326,7 +7336,7 @@ mod tests {
             .script_editor_mut()
             .expect("processor editor should remain open");
         editor.editor_buffer = format!(
-            "def tick():\n    items = container.list(1, 0, 0)\n    display.print(str(len(items)))\n    display.print(str(items[0]['material']))\n    display.print(str(items[0]['count']))\n    display.print(f'{{belt.speed(2, 0, 0):.1f}}')\n    display.print(str(container.insert(1, 0, 0, {ore_material}, 2)))\n    display.print(str(container.extract(1, 0, 0, {ore_material}, 3)))\n    sorter.set_filter(3, 0, 0, {ore_material})\n",
+            "def tick():\n    items = logistics_io.container_list(1, 0, 0)\n    display.print(str(len(items)))\n    display.print(str(items[0][0]))\n    display.print(str(items[0][1]))\n    display.print(f'{{logistics_io.belt_speed(2, 0, 0):.1f}}')\n    display.print(str(logistics_io.container_insert(1, 0, 0, {ore_material}, 2)))\n    display.print(str(logistics_io.container_extract(1, 0, 0, {ore_material}, 3)))\n    logistics_io.sorter_set_filter(3, 0, 0, {ore_material})\n",
         );
 
         assert!(session.save_script_editor());
@@ -7345,7 +7355,7 @@ mod tests {
         );
         assert!(terminal.iter().any(|entry| entry.text == "5"));
         assert!(terminal.iter().any(|entry| entry.text == "1.5"));
-        assert!(terminal.iter().any(|entry| entry.text == "True"));
+        assert!(terminal.iter().any(|entry| entry.text == "2"));
         assert!(terminal.iter().any(|entry| entry.text == "3"));
 
         let container = session
@@ -7438,17 +7448,17 @@ mod tests {
         editor.editor_buffer = format!(
             concat!(
                 "(module\n",
-                "  (import \"cosmos:processor/container\" \"list\" ",
+                "  (import \"cosmos:processor/logistics-io@0.1.0\" \"container-list\" ",
                 "(func $container_list (param i32 i32 i32 i32)))\n",
-                "  (import \"cosmos:processor/container\" \"insert\" ",
+                "  (import \"cosmos:processor/logistics-io@0.1.0\" \"container-insert\" ",
                 "(func $container_insert (param i32 i32 i32 i32 i32) (result i32)))\n",
-                "  (import \"cosmos:processor/container\" \"extract\" ",
+                "  (import \"cosmos:processor/logistics-io@0.1.0\" \"container-extract\" ",
                 "(func $container_extract (param i32 i32 i32 i32 i32) (result i32)))\n",
-                "  (import \"cosmos:processor/belt\" \"speed\" ",
+                "  (import \"cosmos:processor/logistics-io@0.1.0\" \"belt-speed\" ",
                 "(func $belt_speed (param i32 i32 i32) (result f32)))\n",
-                "  (import \"cosmos:processor/sorter\" \"set-filter\" ",
+                "  (import \"cosmos:processor/logistics-io@0.1.0\" \"sorter-set-filter\" ",
                 "(func $sorter_set_filter (param i32 i32 i32 i32)))\n",
-                "  (import \"cosmos:processor/display\" \"print\" (func $display_print (param i32 i32)))\n",
+                "  (import \"cosmos:processor/display@0.1.0\" \"print\" (func $display_print (param i32 i32)))\n",
                 "  (memory (export \"memory\") 1)\n",
                 "  (data (i32.const 0) \"logi-ok\")\n",
                 "  (global $heap (mut i32) (i32.const 32))\n",
@@ -7461,7 +7471,7 @@ mod tests {
                 "    i32.add\n",
                 "    global.set $heap\n",
                 "    local.get $ptr)\n",
-                "  (func (export \"cosmos:processor/guest#tick\")\n",
+                "  (func (export \"tick\")\n",
                 "    (local $items_ptr i32)\n",
                 "    (local $items_len i32)\n",
                 "    i32.const 1\n",
@@ -7627,7 +7637,7 @@ mod tests {
             .script_editor_mut()
             .expect("processor editor should remain open");
         editor.editor_buffer =
-            format!("def tick():\n    weapon.target_nearest_creature({sensor_range})\n");
+            format!("def tick():\n    actuator.weapon_target_nearest_creature({sensor_range}.0)\n");
 
         assert!(session.save_script_editor());
         assert!(session.start_script_editor());
@@ -7691,8 +7701,9 @@ mod tests {
         let editor = session
             .script_editor_mut()
             .expect("processor editor should remain open");
-        editor.editor_buffer =
-            format!("def tick():\n    weapon.target_creature({target_id})\n    weapon.fire()\n");
+        editor.editor_buffer = format!(
+            "def tick():\n    actuator.weapon_target_creature({target_id})\n    actuator.weapon_fire()\n"
+        );
 
         assert!(session.save_script_editor());
         assert!(session.start_script_editor());
@@ -7750,7 +7761,7 @@ mod tests {
         let editor = session
             .script_editor_mut()
             .expect("processor editor should remain open");
-        editor.editor_buffer = "def tick():\n    if machine.recipe(1, 0, 0) == '':\n        machine.set_recipe(1, 0, 0, 'iron_ingot')\n    else:\n        display.print(machine.recipe(1, 0, 0))\n".to_owned();
+        editor.editor_buffer = "def tick():\n    machine_io.set_recipe(1, 0, 0, 'iron_ingot')\n    display.print(machine_io.status(1, 0, 0))\n".to_owned();
 
         assert!(session.save_script_editor());
         assert!(session.start_script_editor());
@@ -7769,7 +7780,11 @@ mod tests {
             .script_editor()
             .expect("processor editor should remain open")
             .terminal;
-        assert!(terminal.iter().any(|entry| entry.text == "iron_ingot"));
+        assert!(
+            terminal
+                .iter()
+                .any(|entry| entry.text == "working" || entry.text == "unpowered")
+        );
     }
 
     #[test]
@@ -8787,7 +8802,7 @@ mod tests {
         session.restore_script_records(&[python_script_record(
             103,
             processor_pos,
-            "def tick():\n    disk.write(9, b'ore')\n    data = disk.read(9)\n    if data == b'ore':\n        display.print('ore')\n",
+            "def tick():\n    data = disk.read(9)\n    if data == b'ore':\n        display.print('ore')\n    disk.write(9, b'ore')\n",
         )]);
 
         let _ = session.tick_world();

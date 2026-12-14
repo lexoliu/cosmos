@@ -7,6 +7,10 @@ use cosmos_core::coord::{LocalPos, WorldPos};
 use cosmos_core::direction::Direction;
 use cosmos_core::identity::IdentityCode;
 use cosmos_core::voxel::MaterialId;
+use cosmos_engine::player_sim::{
+    CORE_TEMP_SAFE_MAX_K, CORE_TEMP_SAFE_MIN_K, LETHAL_HYPERTHERMIA_K,
+    RADIATION_LETHAL_THRESHOLD_SV, RADIATION_SICKNESS_THRESHOLD_SV, SEVERE_HYPOTHERMIA_K,
+};
 use cosmos_industry::MachineStatus;
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +21,7 @@ use crate::i18n::Localizer;
 use crate::identity::FriendList;
 use crate::ingame::{
     BuildToolState, DebugOverlaySnapshot, InGameSession, InteractionTarget, MachinePanelSnapshot,
-    SurvivalMeter, SurvivalStats, TargetActionPrompt, TargetActionPromptKind, TargetActionTrigger,
+    SurvivalStats, TargetActionPrompt, TargetActionPromptKind, TargetActionTrigger,
 };
 use crate::settings::GameplaySettings;
 
@@ -42,12 +46,13 @@ pub fn body_temperature_kelvin_from_meter(value: u16) -> f32 {
     (f32::from(value.min(100)) / 100.0).mul_add(BODY_TEMP_SPAN_KELVIN, BODY_TEMP_MIN_KELVIN)
 }
 
-/// Classifies body temperature in SI kelvins into green/yellow/red hazard bands.
+/// Classifies body temperature in SI kelvins into green/yellow/red hazard bands
+/// aligned with `specs/02-gameplay-and-progression.md` (`308.0..=312.0 K` safe core band).
 #[must_use]
 pub fn body_temperature_hazard_band(kelvin: f32) -> SurvivalHazardBand {
-    if (308.15..=312.15).contains(&kelvin) {
+    if (CORE_TEMP_SAFE_MIN_K..=CORE_TEMP_SAFE_MAX_K).contains(&kelvin) {
         SurvivalHazardBand::Safe
-    } else if (306.15..=314.15).contains(&kelvin) {
+    } else if (306.0..=314.0).contains(&kelvin) {
         SurvivalHazardBand::Warning
     } else {
         SurvivalHazardBand::Critical
@@ -816,8 +821,13 @@ pub struct WarningOverlayEntryViewModel {
     pub kind: WarningOverlayKind,
     /// Localized warning text.
     pub label: String,
+    /// Optional formatted SI telemetry reading displayed alongside the banner label (e.g. `307.4 K`).
+    pub detail: Option<String>,
     /// Severity in `1..=100`.
     pub strength_percent: u8,
+    /// Whether this warning is severe enough to surface a top-center status pill in addition to
+    /// the screen-edge visual effect.
+    pub show_banner: bool,
 }
 
 /// Combined critical survival state vignettes.
@@ -1449,10 +1459,29 @@ fn estimate_atmospheric_pressure_pa(session: &InGameSession) -> f32 {
 }
 
 impl WarningOverlayViewModel {
-    /// Evaluates screen-edge critical state vignettes from survival stats and ambient temperature.
+    /// Evaluates screen-edge critical state vignettes from survival meters and ambient temperature.
     #[must_use]
     pub fn from_state(
         stats: SurvivalStats,
+        environment_temperature_kelvin: f32,
+        localizer: &Localizer,
+    ) -> Self {
+        Self::from_si_state(
+            stats,
+            body_temperature_kelvin_from_meter(stats.body_temperature.value()),
+            radiation_sieverts_from_meter(stats.radiation.value()),
+            environment_temperature_kelvin,
+            localizer,
+        )
+    }
+
+    /// Evaluates screen-edge critical state vignettes using exact SI core body temperature (`K`),
+    /// radiation dose (`Sv`), and local ambient temperature (`K`).
+    #[must_use]
+    pub fn from_si_state(
+        stats: SurvivalStats,
+        body_temperature_kelvin: f32,
+        radiation_sieverts: f32,
         environment_temperature_kelvin: f32,
         localizer: &Localizer,
     ) -> Self {
@@ -1461,31 +1490,45 @@ impl WarningOverlayViewModel {
             &mut entries,
             WarningOverlayKind::LowHealth,
             localizer.get("hud.warning_low_health").to_owned(),
+            None,
             remaining_meter_strength(stats.health.value(), 25),
+            true,
         );
         push_warning(
             &mut entries,
             WarningOverlayKind::LowOxygen,
             localizer.get("hud.warning_low_oxygen").to_owned(),
+            None,
             remaining_meter_strength(stats.oxygen.value(), 25),
+            true,
         );
         push_warning(
             &mut entries,
             WarningOverlayKind::Radiation,
             localizer.get("hud.warning_radiation").to_owned(),
-            accumulated_meter_strength(stats.radiation.value(), 50),
+            Some(format_radiation_sieverts(radiation_sieverts)),
+            radiation_warning_strength(radiation_sieverts),
+            true,
         );
+        let cold_strength =
+            cold_warning_strength(body_temperature_kelvin, environment_temperature_kelvin);
         push_warning(
             &mut entries,
             WarningOverlayKind::Freezing,
             localizer.get("hud.warning_freezing").to_owned(),
-            cold_warning_strength(environment_temperature_kelvin),
+            Some(format_body_temperature_kelvin(body_temperature_kelvin)),
+            cold_strength,
+            body_temperature_kelvin < CORE_TEMP_SAFE_MIN_K,
         );
+        let heat_strength =
+            heat_warning_strength(body_temperature_kelvin, environment_temperature_kelvin);
         push_warning(
             &mut entries,
             WarningOverlayKind::Overheating,
             localizer.get("hud.warning_overheating").to_owned(),
-            heat_warning_strength(environment_temperature_kelvin),
+            Some(format_body_temperature_kelvin(body_temperature_kelvin)),
+            heat_strength,
+            body_temperature_kelvin > CORE_TEMP_SAFE_MAX_K,
         );
         Self { entries }
     }
@@ -1819,9 +1862,8 @@ impl SurvivalHudViewModel {
         local_identity_code: IdentityCode,
         friends: &FriendList,
     ) -> Self {
-        let stats = session.stats();
-        let body_temp_k = body_temperature_kelvin_from_meter(stats.body_temperature.value());
-        let radiation_sv = radiation_sieverts_from_meter(stats.radiation.value());
+        let body_temp_k = session.body_temperature_kelvin();
+        let radiation_sv = session.radiation_sieverts();
         Self::from_si_readings(
             session,
             camera,
@@ -1927,17 +1969,23 @@ impl SurvivalHudViewModel {
             chat_action_unmute: localizer.get("hud.chat_action_unmute").to_owned(),
             achievement_title: localizer.get("hud.achievements").to_owned(),
             toasts,
-            warning_overlay: WarningOverlayViewModel::from_state(
-                SurvivalStats {
-                    health,
-                    hunger,
-                    oxygen,
-                    body_temperature,
-                    radiation,
-                },
-                environment_temperature_kelvin,
-                localizer,
-            ),
+            warning_overlay: if session.game_mode() == GameMode::Creative {
+                WarningOverlayViewModel::default()
+            } else {
+                WarningOverlayViewModel::from_si_state(
+                    SurvivalStats {
+                        health,
+                        hunger,
+                        oxygen,
+                        body_temperature,
+                        radiation,
+                    },
+                    body_temperature_kelvin,
+                    radiation_sieverts,
+                    environment_temperature_kelvin,
+                    localizer,
+                )
+            },
         }
     }
 }
@@ -2035,7 +2083,9 @@ fn push_warning(
     entries: &mut Vec<WarningOverlayEntryViewModel>,
     kind: WarningOverlayKind,
     label: String,
+    detail: Option<String>,
     strength_percent: u8,
+    show_banner: bool,
 ) {
     if strength_percent == 0 {
         return;
@@ -2043,7 +2093,9 @@ fn push_warning(
     entries.push(WarningOverlayEntryViewModel {
         kind,
         label,
+        detail,
         strength_percent,
+        show_banner,
     });
 }
 
@@ -2142,38 +2194,85 @@ const fn remaining_meter_strength(value: u16, threshold: u16) -> u8 {
     (((threshold - value) * 100).div_ceil(threshold)) as u8
 }
 
-#[expect(clippy::cast_possible_truncation)]
-fn accumulated_meter_strength(value: u16, threshold: u16) -> u8 {
-    if value < threshold {
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn radiation_warning_strength(radiation_sieverts: f32) -> u8 {
+    if radiation_sieverts < RADIATION_SICKNESS_THRESHOLD_SV {
         return 0;
     }
-    (((value - threshold) * 100) / (SurvivalMeter::MAX - threshold).max(1)) as u8
-}
-
-fn cold_warning_strength(environment_temperature_kelvin: f32) -> u8 {
-    const FREEZING_POINT_KELVIN: f32 = 273.15;
-    const MAX_COLD_DELTA: f32 = 60.0;
-    proportional_temperature_strength(
-        FREEZING_POINT_KELVIN - environment_temperature_kelvin,
-        MAX_COLD_DELTA,
-    )
-}
-
-fn heat_warning_strength(environment_temperature_kelvin: f32) -> u8 {
-    const HEAT_WARNING_KELVIN: f32 = 320.0;
-    const MAX_HEAT_DELTA: f32 = 80.0;
-    proportional_temperature_strength(
-        environment_temperature_kelvin - HEAT_WARNING_KELVIN,
-        MAX_HEAT_DELTA,
-    )
+    let span = (RADIATION_LETHAL_THRESHOLD_SV - RADIATION_SICKNESS_THRESHOLD_SV).max(0.01);
+    (((radiation_sieverts - RADIATION_SICKNESS_THRESHOLD_SV) / span).clamp(0.0, 1.0) * 100.0)
+        .ceil()
+        .max(1.0) as u8
 }
 
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn proportional_temperature_strength(delta_kelvin: f32, max_delta: f32) -> u8 {
-    if delta_kelvin <= 0.0 {
-        return 0;
-    }
-    ((delta_kelvin.min(max_delta) / max_delta) * 100.0).ceil() as u8
+fn cold_warning_strength(body_temperature_kelvin: f32, environment_temperature_kelvin: f32) -> u8 {
+    // Early physiological chilling starts below `309.4 K` (gentle corner frost cue),
+    // crosses active hypothermia damage at `CORE_TEMP_SAFE_MIN_K` (`308.0 K` -> 28%),
+    // and saturates at `SEVERE_HYPOTHERMIA_K` (`301.0 K` -> 100%).
+    const CHILL_ONSET_K: f32 = 309.4;
+    const HYPOTHERMIA_ONSET_PERCENT: f32 = 28.0;
+    // Extreme cryogenic exposure (below normal snow-forest temperatures, e.g. deep space or
+    // ice desert) provides a subtle immediate edge shimmer while core temperature drops.
+    const EXTREME_CRYO_AMBIENT_K: f32 = 245.0;
+
+    let core_pct = if body_temperature_kelvin < CORE_TEMP_SAFE_MIN_K {
+        let t = ((CORE_TEMP_SAFE_MIN_K - body_temperature_kelvin)
+            / (CORE_TEMP_SAFE_MIN_K - SEVERE_HYPOTHERMIA_K))
+            .clamp(0.0, 1.0);
+        t.mul_add(100.0 - HYPOTHERMIA_ONSET_PERCENT, HYPOTHERMIA_ONSET_PERCENT)
+    } else if body_temperature_kelvin < CHILL_ONSET_K {
+        let t = ((CHILL_ONSET_K - body_temperature_kelvin)
+            / (CHILL_ONSET_K - CORE_TEMP_SAFE_MIN_K))
+            .clamp(0.0, 1.0);
+        t * HYPOTHERMIA_ONSET_PERCENT
+    } else {
+        0.0
+    };
+
+    let ambient_floor_pct = if environment_temperature_kelvin < EXTREME_CRYO_AMBIENT_K {
+        (((EXTREME_CRYO_AMBIENT_K - environment_temperature_kelvin) / 100.0) * 18.0)
+            .clamp(1.0, 18.0)
+    } else {
+        0.0
+    };
+
+    core_pct.max(ambient_floor_pct).ceil().min(100.0) as u8
+}
+
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn heat_warning_strength(body_temperature_kelvin: f32, environment_temperature_kelvin: f32) -> u8 {
+    // Symmetric physiological hyperthermia curve: early warmth cue above `310.9 K`,
+    // active hyperthermia at `CORE_TEMP_SAFE_MAX_K` (`312.0 K` -> 28%), saturating at
+    // `LETHAL_HYPERTHERMIA_K` (`317.0 K` -> 100%).
+    const HEAT_ONSET_K: f32 = 310.9;
+    const HYPERTHERMIA_ONSET_PERCENT: f32 = 28.0;
+    const EXTREME_HEAT_AMBIENT_K: f32 = 340.0;
+
+    let core_pct = if body_temperature_kelvin > CORE_TEMP_SAFE_MAX_K {
+        let t = ((body_temperature_kelvin - CORE_TEMP_SAFE_MAX_K)
+            / (LETHAL_HYPERTHERMIA_K - CORE_TEMP_SAFE_MAX_K))
+            .clamp(0.0, 1.0);
+        t.mul_add(
+            100.0 - HYPERTHERMIA_ONSET_PERCENT,
+            HYPERTHERMIA_ONSET_PERCENT,
+        )
+    } else if body_temperature_kelvin > HEAT_ONSET_K {
+        let t = ((body_temperature_kelvin - HEAT_ONSET_K) / (CORE_TEMP_SAFE_MAX_K - HEAT_ONSET_K))
+            .clamp(0.0, 1.0);
+        t * HYPERTHERMIA_ONSET_PERCENT
+    } else {
+        0.0
+    };
+
+    let ambient_floor_pct = if environment_temperature_kelvin > EXTREME_HEAT_AMBIENT_K {
+        (((environment_temperature_kelvin - EXTREME_HEAT_AMBIENT_K) / 120.0) * 18.0)
+            .clamp(1.0, 18.0)
+    } else {
+        0.0
+    };
+
+    core_pct.max(ambient_floor_pct).ceil().min(100.0) as u8
 }
 
 fn next_hint_for_session(

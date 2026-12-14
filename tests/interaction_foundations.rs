@@ -248,6 +248,78 @@ fn warning_overlay_detects_overheating() {
 }
 
 #[test]
+fn warning_overlay_tracks_physiological_hypothermia_progression() {
+    let localizer = Localizer::load(Language::English);
+
+    // Stepping onto a normal snow forest (260 K) while core temperature is still nominal (310.15 K)
+    // must not immediately flash a Freezing banner or frost vignette.
+    let warm_in_snow = WarningOverlayViewModel::from_si_state(
+        SurvivalStats::default(),
+        310.15,
+        0.0,
+        260.0,
+        &localizer,
+    );
+    assert!(
+        !warm_in_snow
+            .entries
+            .iter()
+            .any(|entry| entry.kind == WarningOverlayKind::Freezing),
+        "healthy 310.15 K core in 260 K snow forest should not instantly trigger Freezing"
+    );
+
+    // As core temperature begins chilling below 309.4 K but stays above 308.0 K, subtle corner
+    // frost appears without surfacing the top warning banner yet.
+    let early_chill = WarningOverlayViewModel::from_si_state(
+        SurvivalStats::default(),
+        308.6,
+        0.0,
+        260.0,
+        &localizer,
+    );
+    let early_entry = early_chill
+        .entries
+        .iter()
+        .find(|entry| entry.kind == WarningOverlayKind::Freezing)
+        .expect("early chilling must start subtle frost effect");
+    assert!(early_entry.strength_percent > 0 && early_entry.strength_percent < 28);
+    assert!(!early_entry.show_banner);
+
+    // Dropping below the 308.0 K safe core band activates the hypothermia banner with SI reading.
+    let active_hypothermia = WarningOverlayViewModel::from_si_state(
+        SurvivalStats::default(),
+        306.5,
+        0.0,
+        260.0,
+        &localizer,
+    );
+    let active_entry = active_hypothermia
+        .entries
+        .iter()
+        .find(|entry| entry.kind == WarningOverlayKind::Freezing)
+        .expect("hypothermia below 308.0 K must activate Freezing");
+    assert!(active_entry.strength_percent >= 28);
+    assert!(active_entry.show_banner);
+    assert_eq!(active_entry.detail.as_deref(), Some("306.5 K"));
+
+    // Severe hypothermia (<= 301.0 K) saturates frost severity at 100%.
+    let severe = WarningOverlayViewModel::from_si_state(
+        SurvivalStats::default(),
+        301.0,
+        0.0,
+        260.0,
+        &localizer,
+    );
+    let severe_entry = severe
+        .entries
+        .iter()
+        .find(|entry| entry.kind == WarningOverlayKind::Freezing)
+        .expect("severe hypothermia must report Freezing");
+    assert_eq!(severe_entry.strength_percent, 100);
+    assert!(severe_entry.show_banner);
+}
+
+#[test]
 fn body_silhouette_reports_part_health() {
     let localizer = Localizer::load(Language::English);
     let silhouette = BodySilhouetteViewModel::from_parts(

@@ -1487,6 +1487,12 @@ impl ClientRuntime {
         for _ in 0..ticks {
             session.tick_world();
         }
+        if let Some(spawn_pos) = session.take_respawn_position() {
+            self.player_body = Some(PlayerBody::spawn_on_surface(
+                session.world().voxels(),
+                spawn_pos,
+            ));
+        }
         // Drain unconsumed outbound server packets in local singleplayer so
         // `pending_packets` never grows unboundedly over long sessions.
         if !session.is_remote() {

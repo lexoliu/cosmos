@@ -166,7 +166,12 @@ fn draw_hud_primary_layers(
             hud_ctx.gameplay_settings.camera_fov_degrees,
             &hud.world_overlays,
         );
-        warning::draw_warning_overlay(ctx, &hud.warning_overlay, hud_ctx.frame_index);
+        warning::draw_warning_overlay(
+            ctx,
+            &hud.warning_overlay,
+            hud_ctx.frame_index,
+            hud.next_hint.is_some(),
+        );
         survival::draw_survival_cluster(
             ctx,
             hud,

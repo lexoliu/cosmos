@@ -14,11 +14,14 @@ use cosmos_core::crop::CropRegistry;
 use cosmos_core::direction::Direction;
 use cosmos_core::identity::IdentityCode;
 use cosmos_core::item::{HOTBAR_SIZE, Inventory, ItemRegistry, ItemStack};
-use cosmos_core::material::MaterialRegistry;
+use cosmos_core::material::{MaterialRegistry, Phase};
 use cosmos_core::recipe::{RecipeId, RecipeRegistry};
 use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_core::voxel::MaterialId;
-use cosmos_engine::{AuthoritativeSimulation, ServerModeKind, SimulationConfig};
+use cosmos_engine::player_sim::{
+    CORE_TEMP_NORM_K, EquipmentLoadout, PlayerStats, SurvivalEnvironment,
+};
+use cosmos_engine::{AuthoritativeSimulation, ServerModeKind, SimulationConfig, TICK_DT_SECONDS};
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
 use cosmos_industry::mechanical::{set_motor_angular_velocity, set_piston_target};
 use cosmos_industry::{
@@ -367,6 +370,9 @@ pub struct InGameSession {
     pending_client_packets: Vec<ClientPacket>,
     server_mode: ServerModeKind,
     stats: SurvivalStats,
+    player_stats: PlayerStats,
+    equipment: EquipmentLoadout,
+    pending_respawn: Option<WorldPos>,
     scent_trail: VecDeque<WorldPos>,
     machine_panel: Option<MachinePanelState>,
     world_tick: u64,
@@ -711,6 +717,9 @@ impl InGameSession {
             pending_client_packets: Vec::new(),
             server_mode: ServerModeKind::Singleplayer,
             stats: Self::initial_stats(game_mode),
+            player_stats: PlayerStats::default(),
+            equipment: EquipmentLoadout::default(),
+            pending_respawn: None,
             scent_trail: VecDeque::new(),
             machine_panel: None,
             world_tick: crate::world_time::NEW_WORLD_TICK,
@@ -1291,11 +1300,11 @@ impl InGameSession {
             selected_slot: self.quickbar_index,
             equipment: PlayerEquipmentRecord::default(),
             stats: PlayerStatsRecord {
-                health: f32::from(self.stats.health.value()),
-                hunger: f32::from(self.stats.hunger.value()),
-                oxygen: f32::from(self.stats.oxygen.value()),
-                body_temperature_k: f32::from(self.stats.body_temperature.value()),
-                radiation_sv: f32::from(self.stats.radiation.value()),
+                health: self.player_stats.health,
+                hunger: self.player_stats.hunger,
+                oxygen: self.player_stats.oxygen,
+                body_temperature_k: self.player_stats.body_temperature_k,
+                radiation_sv: self.player_stats.radiation_dose_sv,
             },
             body: player_body_record(self.player.body),
             blueprints: Vec::new(),
@@ -1331,33 +1340,27 @@ impl InGameSession {
             QUICKBAR_SIZE
         );
         self.quickbar_index = record.selected_slot;
-        self.stats = SurvivalStats {
-            health: SurvivalMeter::new(round_clamped_u16(
-                record.stats.health,
-                0,
-                SurvivalMeter::MAX,
-            )),
-            hunger: SurvivalMeter::new(round_clamped_u16(
-                record.stats.hunger,
-                0,
-                SurvivalMeter::MAX,
-            )),
-            oxygen: SurvivalMeter::new(round_clamped_u16(
-                record.stats.oxygen,
-                0,
-                SurvivalMeter::MAX,
-            )),
-            body_temperature: SurvivalMeter::new(round_clamped_u16(
-                record.stats.body_temperature_k,
-                0,
-                SurvivalMeter::MAX,
-            )),
-            radiation: SurvivalMeter::new(round_clamped_u16(
-                record.stats.radiation_sv,
-                0,
-                SurvivalMeter::MAX,
-            )),
+        let restored_temp_k = if record.stats.body_temperature_k.is_finite()
+            && record.stats.body_temperature_k > 0.0
+        {
+            record.stats.body_temperature_k
+        } else {
+            CORE_TEMP_NORM_K
         };
+        let restored_radiation_sv = if record.stats.radiation_sv.is_finite() {
+            record.stats.radiation_sv.max(0.0)
+        } else {
+            0.0
+        };
+        self.player_stats = PlayerStats {
+            health: record.stats.health.clamp(0.0, 100.0),
+            max_health: 100.0,
+            hunger: record.stats.hunger.clamp(0.0, 100.0),
+            oxygen: record.stats.oxygen.clamp(0.0, 100.0),
+            body_temperature_k: restored_temp_k,
+            radiation_dose_sv: restored_radiation_sv,
+        };
+        self.sync_survival_meters();
         self.player.body = restore_player_body(record.body);
         self.progress = PlayerAchievements::from_snapshot(
             record.achievements.unlocked,
@@ -1895,9 +1898,38 @@ impl InGameSession {
         self.stats
     }
 
-    /// Estimates the ambient temperature in kelvin at the player's current position.
+    /// Returns the player's continuous SI physiological survival state.
+    #[must_use]
+    pub const fn player_stats(&self) -> PlayerStats {
+        self.player_stats
+    }
+
+    /// Returns the player's core body temperature in SI kelvin (nominal `310.15 K`).
+    #[must_use]
+    pub const fn body_temperature_kelvin(&self) -> f32 {
+        self.player_stats.body_temperature_k
+    }
+
+    /// Returns the player's accumulated equivalent radiation dose in SI sieverts (`Sv`).
+    #[must_use]
+    pub const fn radiation_sieverts(&self) -> f32 {
+        self.player_stats.radiation_dose_sv
+    }
+
+    /// Consumes a pending respawn target produced when survival health reaches zero.
+    #[must_use]
+    pub const fn take_respawn_position(&mut self) -> Option<WorldPos> {
+        self.pending_respawn.take()
+    }
+
+    /// Samples the physical SI survival environment at the player's current position.
+    pub fn survival_environment(&mut self) -> SurvivalEnvironment {
+        self.sample_survival_environment(self.player_position())
+    }
+
+    /// Samples the ambient voxel temperature in SI kelvin at the player's current position.
     pub fn environment_temperature_kelvin(&mut self) -> f32 {
-        self.approximate_temperature(self.player_position())
+        self.sample_voxel_temperature_kelvin(self.player_position())
     }
 
     /// Returns the next locked progression hint achievement, if any remain.
@@ -2263,6 +2295,7 @@ impl InGameSession {
         self.tick_robots();
         self.tick_scripts();
         self.tick_agriculture();
+        let survival_changed = self.tick_survival();
         let iron_material = self.materials.id_of("iron");
         let positions = self.machine_blocks.keys().copied().collect::<Vec<_>>();
         let mut smelted_iron = 0u64;
@@ -2288,6 +2321,7 @@ impl InGameSession {
         bodies_stepped > 0
             || sim_updates > 0
             || creature_changed
+            || survival_changed
             || !self.pending_packets.is_empty()
     }
 
@@ -4664,35 +4698,142 @@ impl InGameSession {
             .clamp(0.0, 1.0)
     }
 
-    fn approximate_temperature(&mut self, pos: WorldPos) -> f32 {
-        let ground = self
-            .world
-            .get_voxel_lazy(WorldPos {
-                x: pos.x,
-                y: pos.y - 1,
-                z: pos.z,
-            })
-            .material;
-        for biome_name in &self.active_planet.biome_table {
-            let biome = self
-                .world
-                .biomes()
-                .get_by_name(biome_name)
-                .unwrap_or_else(|| panic!("active planet references missing biome {biome_name}"));
-            if biome.surface_material == ground {
-                return biome.base_temperature;
+    const fn radial_up_step(&self, pos: WorldPos) -> [i64; 3] {
+        let dx = pos.x - self.active_planet.center.x;
+        let dy = pos.y - self.active_planet.center.y;
+        let dz = pos.z - self.active_planet.center.z;
+        let (ax, ay, az) = (dx.unsigned_abs(), dy.unsigned_abs(), dz.unsigned_abs());
+        if ax == 0 && ay == 0 && az == 0 {
+            return [0, 1, 0];
+        }
+        if ay >= ax && ay >= az {
+            [0, if dy >= 0 { 1 } else { -1 }, 0]
+        } else if ax >= az {
+            [if dx >= 0 { 1 } else { -1 }, 0, 0]
+        } else {
+            [0, 0, if dz >= 0 { 1 } else { -1 }]
+        }
+    }
+
+    fn sample_voxel_temperature_kelvin(&mut self, pos: WorldPos) -> f32 {
+        let body_voxel = self.world.get_voxel_lazy(pos);
+        if body_voxel.material == 0 {
+            return body_voxel.temperature_kelvin();
+        }
+        let up = self.radial_up_step(pos);
+        let head_voxel = self.world.get_voxel_lazy(WorldPos {
+            x: pos.x + up[0],
+            y: pos.y + up[1],
+            z: pos.z + up[2],
+        });
+        if head_voxel.material == 0 {
+            head_voxel.temperature_kelvin()
+        } else {
+            body_voxel.temperature_kelvin()
+        }
+    }
+
+    fn sample_survival_environment(&mut self, pos: WorldPos) -> SurvivalEnvironment {
+        let up = self.radial_up_step(pos);
+        let head_pos = WorldPos {
+            x: pos.x + up[0],
+            y: pos.y + up[1],
+            z: pos.z + up[2],
+        };
+        let body_voxel = self.world.get_voxel_lazy(pos);
+        let head_voxel = self.world.get_voxel_lazy(head_pos);
+
+        let ambient_temperature_k = if body_voxel.material == 0 {
+            body_voxel.temperature_kelvin()
+        } else if head_voxel.material == 0 {
+            head_voxel.temperature_kelvin()
+        } else {
+            body_voxel.temperature_kelvin()
+        };
+        let ambient_pressure_pa = head_voxel.pressure_pascal();
+        let head_submerged = head_voxel.fluid_level > 0
+            && self
+                .materials
+                .get(head_voxel.fluid_type)
+                .is_some_and(|material| material.phase_at_293k == Phase::Liquid);
+        let air_id = self.materials.id_of("air");
+        let oxygen_id = self.materials.id_of("oxygen");
+        let breathable_gas = !head_submerged
+            && head_voxel.fluid_level > 0
+            && (Some(head_voxel.fluid_type) == air_id || Some(head_voxel.fluid_type) == oxygen_id);
+
+        SurvivalEnvironment {
+            ambient_temperature_k,
+            ambient_pressure_pa,
+            breathable_gas,
+            head_submerged,
+            radiation_flux_sv_per_s: 0.0,
+        }
+    }
+
+    fn sync_survival_meters(&mut self) {
+        // Maps `[304.15 K, 310.15 K]` linearly into the legacy `0..=100` meter range while
+        // `body_temperature_kelvin()` exposes the exact unclamped SI core temperature.
+        const BODY_TEMP_METER_MIN_K: f32 = 304.15;
+        const BODY_TEMP_METER_SPAN_K: f32 = 6.0;
+        let temp_meter = ((self.player_stats.body_temperature_k - BODY_TEMP_METER_MIN_K)
+            / BODY_TEMP_METER_SPAN_K)
+            * 100.0;
+        let rad_meter = self.player_stats.radiation_dose_sv * 100.0;
+        self.stats = SurvivalStats {
+            health: SurvivalMeter::new(round_clamped_u16(
+                self.player_stats.health,
+                0,
+                SurvivalMeter::MAX,
+            )),
+            hunger: SurvivalMeter::new(round_clamped_u16(
+                self.player_stats.hunger,
+                0,
+                SurvivalMeter::MAX,
+            )),
+            oxygen: SurvivalMeter::new(round_clamped_u16(
+                self.player_stats.oxygen,
+                0,
+                SurvivalMeter::MAX,
+            )),
+            body_temperature: SurvivalMeter::new(round_clamped_u16(
+                temp_meter,
+                0,
+                SurvivalMeter::MAX,
+            )),
+            radiation: SurvivalMeter::new(round_clamped_u16(rad_meter, 0, SurvivalMeter::MAX)),
+        };
+    }
+
+    fn tick_survival(&mut self) -> bool {
+        if self.game_mode != GameMode::Survival {
+            return false;
+        }
+        let before = self.player_stats;
+        let torso_ratio = f32::from(self.player.body.torso.health.min(100)) / 100.0;
+        self.player_stats.sync_max_health_from_torso(torso_ratio);
+        let env = self.sample_survival_environment(self.player_position());
+        let outcome = self
+            .player_stats
+            .step(&env, &self.equipment, false, TICK_DT_SECONDS);
+        if outcome.dead {
+            self.player_stats = PlayerStats::default();
+            self.player.body = PlayerActorState::new(self.player_position()).body;
+            if let Some(spawn) = self.active_planet.spawn_point {
+                let pose = self.player.pose();
+                self.player.set_pose(ActorPose {
+                    position: spawn,
+                    ..pose
+                });
+                self.pending_respawn = Some(spawn);
             }
         }
-        self.world
-            .biomes()
-            .get_by_name(
-                self.active_planet
-                    .biome_table
-                    .first()
-                    .expect("active planet must reference at least one biome"),
-            )
-            .expect("first planet biome must exist")
-            .base_temperature
+        self.sync_survival_meters();
+        self.player_stats != before
+    }
+
+    fn approximate_temperature(&mut self, pos: WorldPos) -> f32 {
+        self.sample_voxel_temperature_kelvin(pos)
     }
 
     fn spawn_creature(&mut self, def: &CreatureDef, pos: WorldPos) {
@@ -9503,5 +9644,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn survival_temperature_samples_voxel_field_drifts_and_recovers() {
+        let (_, mut session) = survival_session();
+        let pos = session.player_position();
+        let head = WorldPos {
+            x: pos.x,
+            y: pos.y + 1,
+            z: pos.z,
+        };
+        let air_id = session.materials.id_of("air").expect("air material");
+
+        // Place breathable freezing air (240 K) directly around the player and verify
+        // environment_temperature_kelvin reads the real voxel temperature rather than ground ID.
+        let cold_air = cosmos_core::voxel::Voxel::new(0, air_id, 255, 240.0, 101_325.0);
+        let _ = session.world_mut().set_voxel_lazy(pos, cold_air);
+        let _ = session.world_mut().set_voxel_lazy(head, cold_air);
+        assert!(
+            (session.environment_temperature_kelvin() - 240.0).abs() < 0.5,
+            "ambient temperature must reflect actual voxel temperature"
+        );
+        assert!((session.body_temperature_kelvin() - super::CORE_TEMP_NORM_K).abs() < 1e-3);
+
+        // Step 200 ticks (10 seconds) in cold air: core temperature must cool noticeably,
+        // and stepping further into hypothermia must drain health.
+        for _ in 0..200 {
+            let _ = session.world_mut().set_voxel_lazy(pos, cold_air);
+            let _ = session.world_mut().set_voxel_lazy(head, cold_air);
+            session.tick_world();
+        }
+        let chilled_temp = session.body_temperature_kelvin();
+        assert!(
+            chilled_temp < 308.0,
+            "10 s in 240 K air must cool core below 308 K safe band, got {chilled_temp} K"
+        );
+        assert!(
+            session.player_stats().health < 100.0,
+            "hypothermia below 308 K must apply thermal damage"
+        );
+
+        // Returning to temperate breathable air (293 K) warms core temperature back toward 310.15 K.
+        let warm_air = cosmos_core::voxel::Voxel::new(0, air_id, 255, 293.0, 101_325.0);
+        for _ in 0..100 {
+            let _ = session.world_mut().set_voxel_lazy(pos, warm_air);
+            let _ = session.world_mut().set_voxel_lazy(head, warm_air);
+            session.tick_world();
+        }
+        assert!(
+            session.body_temperature_kelvin() > chilled_temp,
+            "warm ambient air must recover core temperature"
+        );
+
+        // SI persistence round-trip preserves exact kelvin core temperature without 0..=100 truncation.
+        let saved_temp = session.body_temperature_kelvin();
+        let record = session.snapshot_player_record();
+        assert!((record.stats.body_temperature_k - saved_temp).abs() < 1e-3);
+        let (_, mut restored) = survival_session();
+        restored.restore_player_record(record);
+        assert!((restored.body_temperature_kelvin() - saved_temp).abs() < 1e-3);
+    }
+
+    #[test]
+    fn creative_mode_does_not_freeze_or_drain_survival_stats() {
+        let reg = registry();
+        let active_planet = reg.get_by_name("start").expect("start planet").clone();
+        let mut game_world = world(&reg);
+        game_world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
+        let mut session = InGameSession::new(
+            game_world,
+            active_planet,
+            GameMode::Creative,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let pos = session.player_position();
+        let air_id = session.materials.id_of("air").expect("air material");
+        let cold_air = cosmos_core::voxel::Voxel::new(0, air_id, 255, 200.0, 101_325.0);
+        let _ = session.world_mut().set_voxel_lazy(pos, cold_air);
+        for _ in 0..40 {
+            session.tick_world();
+        }
+        assert!((session.body_temperature_kelvin() - super::CORE_TEMP_NORM_K).abs() < 1e-3);
+        assert!((session.player_stats().health - 100.0).abs() < 1e-3);
     }
 }

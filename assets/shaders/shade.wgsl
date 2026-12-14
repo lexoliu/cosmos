@@ -26,8 +26,14 @@
 //!include "common/brdf.wgsl"
 //!include "procedural_tex.wgsl"
 
-fn ao_occluder_weight(world: vec3<i32>) -> f32 {
-    let mat = sample_scene(world).material;
+fn is_liquid_water(material: u32) -> bool {
+    return material != 0u
+        && material == params.water_material_id
+        && material_opacity_of(material) < 0.95;
+}
+
+fn ao_occluder_weight(world: vec3<i32>, cache: ptr<function, ChunkCache>) -> f32 {
+    let mat = sample_scene_cached_lod(world, cache, SCENE_LOD_L2).material;
     if (mat == 0u) {
         return 0.0;
     }
@@ -38,12 +44,16 @@ fn ao_occluder_weight(world: vec3<i32>) -> f32 {
     return 1.0;
 }
 
-/// Corner ambient occlusion: count occupied neighbours around the hit face.
-///
-/// Eight traversal queries per shaded pixel, affordable because `sample_scene`
-/// is a hash lookup plus bit tests. Transparent and porous materials contribute
-/// reduced occlusion so foliage and glass never darken adjacent ground like bricks.
-fn voxel_ao(hit_voxel: vec3<i32>, normal: vec3<f32>) -> f32 {
+fn corner_ao_term(side_a: f32, side_b: f32, corner: f32) -> f32 {
+    let occ = select(side_a + side_b + corner, 3.0, side_a >= 0.99 && side_b >= 0.99);
+    return mix(1.0, 0.72, occ / 3.0);
+}
+
+/// Smooth bilinear 4-corner voxel ambient occlusion using a single shared
+/// `ChunkCache` across all eight face-plane neighbours. Transparent and porous
+/// materials contribute reduced occlusion so foliage and glass never darken
+/// adjacent ground like solid bricks.
+fn voxel_ao(hit_voxel: vec3<i32>, surface_world: vec3<f32>, normal: vec3<f32>) -> f32 {
     let face_axis = vec3<i32>(
         i32(round(normal.x)),
         i32(round(normal.y)),
@@ -51,25 +61,36 @@ fn voxel_ao(hit_voxel: vec3<i32>, normal: vec3<f32>) -> f32 {
     );
     var tangent_a = vec3<i32>(1, 0, 0);
     var tangent_b = vec3<i32>(0, 1, 0);
+    var u = fract(surface_world.x);
+    var v = fract(surface_world.y);
     if (face_axis.y != 0) {
         tangent_a = vec3<i32>(1, 0, 0);
         tangent_b = vec3<i32>(0, 0, 1);
+        u = fract(surface_world.x);
+        v = fract(surface_world.z);
     } else if (face_axis.x != 0) {
         tangent_a = vec3<i32>(0, 1, 0);
         tangent_b = vec3<i32>(0, 0, 1);
+        u = fract(surface_world.y);
+        v = fract(surface_world.z);
     }
 
     let root = hit_voxel + face_axis;
-    var occupied = 0.0;
-    occupied += ao_occluder_weight(root + tangent_a);
-    occupied += ao_occluder_weight(root - tangent_a);
-    occupied += ao_occluder_weight(root + tangent_b);
-    occupied += ao_occluder_weight(root - tangent_b);
-    occupied += ao_occluder_weight(root + tangent_a + tangent_b);
-    occupied += ao_occluder_weight(root + tangent_a - tangent_b);
-    occupied += ao_occluder_weight(root - tangent_a + tangent_b);
-    occupied += ao_occluder_weight(root - tangent_a - tangent_b);
-    return mix(1.0, 0.55, occupied / 8.0);
+    var cache = empty_chunk_cache();
+    let pa = ao_occluder_weight(root + tangent_a, &cache);
+    let na = ao_occluder_weight(root - tangent_a, &cache);
+    let pb = ao_occluder_weight(root + tangent_b, &cache);
+    let nb = ao_occluder_weight(root - tangent_b, &cache);
+    let pp = ao_occluder_weight(root + tangent_a + tangent_b, &cache);
+    let pn = ao_occluder_weight(root + tangent_a - tangent_b, &cache);
+    let np = ao_occluder_weight(root - tangent_a + tangent_b, &cache);
+    let nn = ao_occluder_weight(root - tangent_a - tangent_b, &cache);
+
+    let c00 = corner_ao_term(na, nb, nn);
+    let c10 = corner_ao_term(pa, nb, pn);
+    let c01 = corner_ao_term(na, pb, np);
+    let c11 = corner_ao_term(pa, pb, pp);
+    return mix(mix(c00, c10, u), mix(c01, c11, u), v);
 }
 
 fn safe_decode_normal(encoded: vec3<u32>) -> vec3<f32> {
@@ -109,7 +130,11 @@ fn upsample_half_bilateral(
         if (tap_pd.w <= 0.0) {
             continue;
         }
-        let tap_n = safe_decode_normal(textureLoad(normal_material_in, full_tap, 0).xyz);
+        let tap_nm = textureLoad(normal_material_in, full_tap, 0);
+        if (is_liquid_water(unpack_gbuffer_material(tap_nm.w))) {
+            continue;
+        }
+        let tap_n = safe_decode_normal(tap_nm.xyz);
         let n_dot = max(dot(centre_normal, tap_n), 0.0);
         let depth_rel = abs(tap_pd.w - centre_depth) / max(centre_depth, 0.25);
         let w = pow(n_dot, 8.0) * exp(-depth_rel * 12.0);
@@ -138,8 +163,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let normal_material = textureLoad(normal_material_in, coord, 0);
-    let geometric = safe_decode_normal(normal_material.xyz);
     let material = unpack_gbuffer_material(normal_material.w);
+    if (is_liquid_water(material)) {
+        // Liquid water is fully shaded by `water.wgsl` (Fresnel reflection,
+        // Snell seabed refraction, caustics, and Beer-Lambert absorption).
+        textureStore(hdr_out, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    let geometric = safe_decode_normal(normal_material.xyz);
     let body_slot = unpack_gbuffer_body_slot(normal_material.w);
     let is_dynamic = body_slot != 0u;
 
@@ -151,37 +182,36 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let metallic = material_metallic_of(material);
     var albedo: vec3<f32>;
     var roughness: f32;
-    var n: vec3<f32>;
     if (is_dynamic) {
         let body = dynamic_bodies[body_slot - 1u];
         let local_hit = quat_rotate(body.inv_rotation, pos_depth.xyz - body.pos_rel_radius.xyz);
         let local_n = normalize(quat_rotate(body.inv_rotation, geometric));
         let local_v = normalize(quat_rotate(body.inv_rotation, v));
-        let proc = evaluate_procedural_surface(
+        let proc = evaluate_procedural_surface_ex(
             material,
             local_hit,
             local_n,
             local_v,
             pos_depth.w,
+            false,
         );
         albedo = proc.albedo;
         roughness = proc.roughness;
-        n = normalize(quat_rotate(body.rotation, proc.normal));
     } else {
-        let proc = evaluate_procedural_surface(
+        let proc = evaluate_procedural_surface_ex(
             material,
             surface_world,
             geometric,
             v,
             pos_depth.w,
+            false,
         );
         albedo = proc.albedo;
         roughness = proc.roughness;
-        n = proc.normal;
     }
     // Metals have no diffuse lobe.
     let diffuse_albedo = albedo * (1.0 - metallic);
-    let n_dot_v = max(dot(n, v), 1e-4);
+    let n_dot_v = max(dot(geometric, v), 1e-4);
 
     // Direct illumination resolved by ReSTIR DI (both sun/celestial lights and
     // active emissive voxels, with Cook-Torrance GGX BRDF and S64 visibility).
@@ -190,11 +220,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Voxel corner AO applies to near-field opaque static L2 geometry only;
     // porous foliage already resolves 3D micro-voxel self-shadowing, and
     // dynamic bodies / distant L1/L0 macro-voxels shade cleanly without it.
-    let ao = select(
-        1.0,
-        voxel_ao(voxel_pos, geometric),
-        !is_dynamic && pos_depth.w <= 256.0 && !material_is_porous_foliage(material),
-    );
+    var ao = 1.0;
+    if (!is_dynamic && pos_depth.w <= 256.0 && !material_is_porous_foliage(material)) {
+        ao = voxel_ao(voxel_pos, surface_world, geometric);
+    }
 
     // Half-resolution ReSTIR GI (denoised) — zero fake unoccluded sky ambient so
     // sealed underground caves with zero emitters remain genuinely dark.
@@ -207,6 +236,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let spec_ao = clamp(pow(n_dot_v + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
     let reflection = upsample_half_bilateral(reflect_in, coord, pos_depth.w, geometric) * spec_ao;
 
+    // Subtle GI-gated grazing dielectric Fresnel sheen so sunlit grass, bark,
+    // and stone edges catch natural rim scatter while sealed caves stay dark.
+    let grazing = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 5.0);
+    let dielectric_sheen = (1.0 - metallic)
+        * (1.0 - roughness)
+        * (1.0 - roughness)
+        * grazing
+        * 0.14
+        * gi_irradiance
+        * spec_ao;
+
     // Additive subsurface scattering (`sss.wgsl`, zero when `subsurface == 0`).
     let sss = textureLoad(sss_in, coord, 0).rgb;
 
@@ -215,6 +255,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(
         hdr_out,
         coord,
-        vec4<f32>(direct + gi + reflection + sss + emission, 1.0),
+        vec4<f32>(direct + gi + reflection + dielectric_sheen + sss + emission, 1.0),
     );
 }

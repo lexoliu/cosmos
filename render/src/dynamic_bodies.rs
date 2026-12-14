@@ -1002,6 +1002,13 @@ impl DynamicBodyScene {
         active.sort_unstable_by_key(|b| b.id);
 
         if active.is_empty() {
+            let already_empty = self.descriptors.len() == 1
+                && self.descriptors[0].grid_dims_flags[3] == 0
+                && self.bvh_nodes.len() == 1
+                && self.bvh_nodes[0].node_info[2] == BVH_NODE_EMPTY;
+            if already_empty {
+                return false;
+            }
             self.descriptors.clear();
             self.descriptors.push(DynamicBodyGpu::empty());
             self.bvh_nodes.clear();
@@ -1353,6 +1360,19 @@ impl GpuDynamicBodyManager {
         self.last_flush
     }
 
+    /// Number of currently active dynamic bodies in the GPU BVH.
+    #[must_use]
+    pub fn active_body_count(&self) -> u32 {
+        u32::try_from(
+            self.scene
+                .bodies
+                .values()
+                .filter(|b| b.has_voxels && (b.flags & DYNAMIC_BODY_FLAG_ACTIVE) != 0)
+                .count(),
+        )
+        .unwrap_or(u32::MAX)
+    }
+
     /// Whether any S64 payload, transform, membership, or camera-relative
     /// descriptor update is pending for `(camera_origin_m, camera_offset_m)`.
     #[must_use]
@@ -1361,6 +1381,13 @@ impl GpuDynamicBodyManager {
         camera_origin_m: [i64; 3],
         camera_offset_m: [f32; 3],
     ) -> bool {
+        if self.scene.bodies.is_empty()
+            && !self.scene.descriptors_dirty
+            && !self.scene.arena.full_sync_needed
+            && self.scene.arena.dirty_ranges.is_empty()
+        {
+            return false;
+        }
         let offset_changed =
             self.scene.last_camera_offset.map(f32::to_bits) != camera_offset_m.map(f32::to_bits);
         self.scene.descriptors_dirty

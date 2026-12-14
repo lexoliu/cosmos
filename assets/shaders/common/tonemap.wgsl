@@ -49,9 +49,12 @@ fn agx_curve(x: f32) -> f32 {
 }
 
 fn agx_look(color: vec3<f32>) -> vec3<f32> {
-    let luma = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+    // Apply power contrast first, then restore saturation around the powered
+    // luminance (canonical Troy Sobotka AgX look order) so dark foliage and
+    // shadow midtones stay rich and legible instead of crushing toward black.
     let powered = pow(max(color, vec3<f32>(0.0)), vec3<f32>(AGX_LOOK_POWER));
-    return max(luma + AGX_LOOK_SATURATION * (powered - luma), vec3<f32>(0.0));
+    let luma = dot(powered, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return max(vec3<f32>(luma) + AGX_LOOK_SATURATION * (powered - vec3<f32>(luma)), vec3<f32>(0.0));
 }
 
 /// Scene-referred linear radiance to display-referred output.
@@ -76,5 +79,5 @@ fn agx_display_to_linear(display: vec3<f32>) -> vec3<f32> {
 fn vignette(uv: vec2<f32>) -> f32 {
     let centred = uv - vec2<f32>(0.5);
     let dist = length(centred);
-    return 1.0 - smoothstep(0.55, 1.05, dist) * 0.45;
+    return 1.0 - smoothstep(0.58, 1.15, dist) * 0.20;
 }

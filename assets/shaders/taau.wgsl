@@ -46,6 +46,7 @@ struct ExposureState {
 @group(0) @binding(7) var history_in: texture_2d<f32>;
 @group(0) @binding(8) var history_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(9) var<storage, read> exposure: ExposureState;
+@group(0) @binding(10) var linear_sampler: sampler;
 
 const MAX_F16_COLOR: f32 = 65504.0;
 
@@ -130,17 +131,11 @@ fn clip_aabb(aabb_min: vec3<f32>, aabb_max: vec3<f32>, center: vec3<f32>, histor
     return history;
 }
 
-/// Bilinear fetch from `history_in` at normalized output UV.
+/// Hardware bilinear fetch from `history_in` at normalized output UV (1 TMU tap
+/// instead of 4 manual `textureLoad`s — cuts 5-tap Catmull-Rom from 20 to 5 loads).
 fn sample_history_bilinear(uv: vec2<f32>) -> vec4<f32> {
-    let out_size = vec2<f32>(f32(taau.output_width), f32(taau.output_height));
-    let pos = uv * out_size - vec2<f32>(0.5, 0.5);
-    let base = vec2<i32>(floor(pos));
-    let f = fract(pos);
-    let c00 = textureLoad(history_in, clamp_output(base), 0);
-    let c10 = textureLoad(history_in, clamp_output(base + vec2<i32>(1, 0)), 0);
-    let c01 = textureLoad(history_in, clamp_output(base + vec2<i32>(0, 1)), 0);
-    let c11 = textureLoad(history_in, clamp_output(base + vec2<i32>(1, 1)), 0);
-    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+    let clamped_uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    return textureSampleLevel(history_in, linear_sampler, clamped_uv, 0.0);
 }
 
 /// 5-tap Catmull-Rom bicubic history lookup (Jimenez / Filmic SMAA) to prevent

@@ -26,6 +26,18 @@ pub const MATERIAL_FLAG_POROUS_FOLIAGE: f32 = 1.0;
 /// trunk faces and concentric growth rings on cut end-grain faces.
 pub const MATERIAL_FLAG_WOOD_BARK: f32 = 2.0;
 
+/// Optical flag marking grassy turf materials (`material.grass`).
+pub const MATERIAL_FLAG_GRASS_TURF: f32 = 3.0;
+
+/// Optical flag marking wind-sculpted snow materials (`material.snow`).
+pub const MATERIAL_FLAG_SNOW_DRIFT: f32 = 4.0;
+
+/// Optical flag marking granular soils and sands (`material.sand`, `dirt`, `gravel`, `clay`, `farmland`).
+pub const MATERIAL_FLAG_GRANULAR_SOIL: f32 = 5.0;
+
+/// Optical flag marking molten lava with animated basalt crust and glowing cracks (`material.lava`).
+pub const MATERIAL_FLAG_MOLTEN_LAVA: f32 = 6.0;
+
 /// One palette entry carrying every field of [`OpticalProps`].
 ///
 /// Field packing is dictated by WGSL alignment rules: four `vec4<f32>`s
@@ -112,15 +124,32 @@ pub fn build_material_palette(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
             continue;
         };
         let mut gpu = MaterialGpu::from_optical(&def.optical);
-        if def.display_name_key.as_ref() == "material.wood" {
-            gpu.subsurface_color_pad[3] = MATERIAL_FLAG_WOOD_BARK;
-        } else if def.phase_at_293k == Phase::Solid
-            && def.optical.opacity > 0.0
-            && def.optical.opacity < 0.95
-            && def.optical.roughness >= 0.5
-            && def.optical.subsurface > 0.25
-        {
-            gpu.subsurface_color_pad[3] = MATERIAL_FLAG_POROUS_FOLIAGE;
+        match def.display_name_key.as_ref() {
+            "material.wood" => {
+                gpu.subsurface_color_pad[3] = MATERIAL_FLAG_WOOD_BARK;
+            }
+            "material.grass" => {
+                gpu.subsurface_color_pad[3] = MATERIAL_FLAG_GRASS_TURF;
+            }
+            "material.snow" => {
+                gpu.subsurface_color_pad[3] = MATERIAL_FLAG_SNOW_DRIFT;
+            }
+            "material.sand" | "material.dirt" | "material.gravel" | "material.clay"
+            | "material.farmland" => {
+                gpu.subsurface_color_pad[3] = MATERIAL_FLAG_GRANULAR_SOIL;
+            }
+            "material.lava" => {
+                gpu.subsurface_color_pad[3] = MATERIAL_FLAG_MOLTEN_LAVA;
+            }
+            _ if def.phase_at_293k == Phase::Solid
+                && def.optical.opacity > 0.0
+                && def.optical.opacity < 0.95
+                && def.optical.roughness >= 0.5
+                && def.optical.subsurface > 0.25 =>
+            {
+                gpu.subsurface_color_pad[3] = MATERIAL_FLAG_POROUS_FOLIAGE;
+            }
+            _ => {}
         }
         palette.push(gpu);
     }

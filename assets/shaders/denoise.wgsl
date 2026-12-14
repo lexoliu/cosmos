@@ -81,45 +81,14 @@ fn run_temporal(coord: vec2<i32>, half_size: vec2<i32>, full_limit: vec2<i32>) {
         return;
     }
 
-    let centre_n = safe_decode_normal(textureLoad(normal_material_in, centre_full, 0).xyz);
-    let half_limit = half_size - vec2<i32>(1, 1);
-
-    // 1. Gather 3x3 edge-consistent spatial neighbourhood moments from the
-    //    current 1-spp buffer for disocclusion & lighting-change clamping.
-    var m1 = vec3<f32>(0.0);
-    var m2 = vec3<f32>(0.0);
-    var nb_w = 0.0;
-    for (var dy = -1; dy <= 1; dy += 1) {
-        for (var dx = -1; dx <= 1; dx += 1) {
-            let tap = clamp(coord + vec2<i32>(dx, dy), vec2<i32>(0, 0), half_limit);
-            let tap_full = full_res_coord(tap, full_limit);
-            let tap_pd = textureLoad(pos_depth_in, tap_full, 0);
-            if (tap_pd.w <= 0.0) {
-                continue;
-            }
-            let tap_n = safe_decode_normal(textureLoad(normal_material_in, tap_full, 0).xyz);
-            let depth_rel = abs(tap_pd.w - centre_pd.w) / max(centre_pd.w, 0.25);
-            if (dot(centre_n, tap_n) > 0.9 && depth_rel < 0.08) {
-                let c = textureLoad(signal_in, tap, 0).rgb;
-                m1 += c;
-                m2 += c * c;
-                nb_w += 1.0;
-            }
-        }
-    }
-    let mu = select(current, m1 / nb_w, nb_w > 0.0);
-    let sigma = select(
-        vec3<f32>(0.05),
-        sqrt(max(m2 / nb_w - mu * mu, vec3<f32>(0.0))),
-        nb_w > 1.0,
-    );
-
     if (params.history_valid == 0u) {
         textureStore(signal_out, coord, vec4<f32>(current, 1.0));
         return;
     }
 
-    // 2. Reproject using the full-res `rg16float` motion vector.
+    // Reproject using the full-res `rg16float` motion vector first so matte
+    // pixels with zero current and zero previous signal (e.g. reflection buffer
+    // on rough foliage/terrain) skip all 16-byte G-buffer neighbourhood loads.
     let uv = (vec2<f32>(coord) + vec2<f32>(0.5, 0.5)) / vec2<f32>(half_size);
     let motion = textureLoad(motion_in, centre_full, 0).xy;
     let prev_uv = uv + motion;
@@ -138,6 +107,53 @@ fn run_temporal(coord: vec2<i32>, half_size: vec2<i32>, full_limit: vec2<i32>) {
     let prev_pos = prev_uv * vec2<f32>(prev_half_size) - vec2<f32>(0.5, 0.5);
     let prev_base = vec2<i32>(floor(prev_pos));
     let frac = fract(prev_pos);
+
+    if (all(current <= vec3<f32>(1e-5))) {
+        let p00 = textureLoad(history_in, clamp(prev_base, vec2<i32>(0), prev_half_limit), 0).rgb;
+        let p11 = textureLoad(history_in, clamp(prev_base + vec2<i32>(1, 1), vec2<i32>(0), prev_half_limit), 0).rgb;
+        if (all(p00 <= vec3<f32>(1e-5)) && all(p11 <= vec3<f32>(1e-5))) {
+            textureStore(signal_out, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+            return;
+        }
+    }
+
+    let centre_n = safe_decode_normal(textureLoad(normal_material_in, centre_full, 0).xyz);
+    let half_limit = half_size - vec2<i32>(1, 1);
+
+    // 1. Gather 5-tap edge-consistent cross neighbourhood moments (hoisted
+    //    centre + 4 cardinals) from the current 1-spp buffer for disocclusion
+    //    & lighting-change clamping, cutting 16-byte G-buffer bandwidth ~2x.
+    var m1 = current;
+    var m2 = current * current;
+    var nb_w = 1.0;
+    let cross_offsets = array<vec2<i32>, 4>(
+        vec2<i32>(-1, 0),
+        vec2<i32>(1, 0),
+        vec2<i32>(0, -1),
+        vec2<i32>(0, 1),
+    );
+    for (var k = 0u; k < 4u; k += 1u) {
+        let tap = clamp(coord + cross_offsets[k], vec2<i32>(0, 0), half_limit);
+        let tap_full = full_res_coord(tap, full_limit);
+        let tap_pd = textureLoad(pos_depth_in, tap_full, 0);
+        if (tap_pd.w <= 0.0) {
+            continue;
+        }
+        let tap_n = safe_decode_normal(textureLoad(normal_material_in, tap_full, 0).xyz);
+        let depth_rel = abs(tap_pd.w - centre_pd.w) / max(centre_pd.w, 0.25);
+        if (dot(centre_n, tap_n) > 0.9 && depth_rel < 0.08) {
+            let c = textureLoad(signal_in, tap, 0).rgb;
+            m1 += c;
+            m2 += c * c;
+            nb_w += 1.0;
+        }
+    }
+    let mu = m1 / nb_w;
+    let sigma = select(
+        vec3<f32>(0.05),
+        sqrt(max(m2 / nb_w - mu * mu, vec3<f32>(0.0))),
+        nb_w > 1.0,
+    );
 
     let cam_delta = camera_delta_from_prev();
     let expected_prev_depth = length(centre_pd.xyz + cam_delta);
@@ -222,15 +238,43 @@ fn run_atrous(coord: vec2<i32>, half_size: vec2<i32>, full_limit: vec2<i32>) {
         return;
     }
 
+    let centre_signal = textureLoad(signal_in, coord, 0).rgb;
+    let half_limit = half_size - vec2<i32>(1, 1);
+    // Fast skip for all-zero matte regions (e.g. reflection buffer on rough
+    // surfaces): avoids loading 16-byte G-buffer neighbours when there is no
+    // radiance to filter.
+    if (all(centre_signal <= vec3<f32>(1e-5))) {
+        let s_l = textureLoad(signal_in, clamp(coord + vec2<i32>(-denoise.stride, 0), vec2<i32>(0), half_limit), 0).rgb;
+        let s_r = textureLoad(signal_in, clamp(coord + vec2<i32>(denoise.stride, 0), vec2<i32>(0), half_limit), 0).rgb;
+        let s_u = textureLoad(signal_in, clamp(coord + vec2<i32>(0, -denoise.stride), vec2<i32>(0), half_limit), 0).rgb;
+        let s_d = textureLoad(signal_in, clamp(coord + vec2<i32>(0, denoise.stride), vec2<i32>(0), half_limit), 0).rgb;
+        if (all(max(max(s_l, s_r), max(s_u, s_d)) <= vec3<f32>(1e-5))) {
+            textureStore(signal_out, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+            return;
+        }
+    }
+
     let centre_normal = safe_decode_normal(textureLoad(normal_material_in, centre_full, 0).xyz);
     let centre_depth = centre_pos_depth.w;
+    let inv_depth_scale = 1.0 / (DEPTH_TOLERANCE * centre_depth + 1e-3);
 
-    var sum = vec3<f32>(0.0);
-    var weight_sum = 0.0;
-    let half_limit = half_size - vec2<i32>(1, 1);
+    // 3x3 separable SVGF à-trous wavelet kernel [0.25, 0.5, 0.25]:
+    // 9 taps per pass instead of 25 (~2.8x less G-buffer bandwidth) while
+    // preserving crisp voxel normal/depth edges across multi-stride iterations.
+    const K3 = array<f32, 3>(0.25, 0.5, 0.25);
+    var sum = centre_signal * 0.25;
+    var weight_sum = 0.25;
 
-    for (var dy = -2; dy <= 2; dy += 1) {
-        for (var dx = -2; dx <= 2; dx += 1) {
+    for (var dy = -1; dy <= 1; dy += 1) {
+        for (var dx = -1; dx <= 1; dx += 1) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            // Wide strides (>= 8 half-res px) skip diagonal corners (5-tap cross)
+            // to cut cache-thrashing long-stride G-buffer reads in half.
+            if (denoise.stride >= 8 && dx != 0 && dy != 0) {
+                continue;
+            }
             let tap = clamp(
                 coord + vec2<i32>(dx, dy) * denoise.stride,
                 vec2<i32>(0, 0),
@@ -241,26 +285,27 @@ fn run_atrous(coord: vec2<i32>, half_size: vec2<i32>, full_limit: vec2<i32>) {
             if (tap_pos_depth.w <= 0.0) {
                 continue;
             }
-
-            let tap_normal =
-                safe_decode_normal(textureLoad(normal_material_in, tap_full, 0).xyz);
-            let normal_weight = pow(max(dot(centre_normal, tap_normal), 0.0), NORMAL_SHARPNESS);
-            if (normal_weight <= 0.0) {
+            let depth_err = abs(tap_pos_depth.w - centre_depth) * inv_depth_scale;
+            if (depth_err > 5.0) {
                 continue;
             }
 
-            let depth_difference = abs(tap_pos_depth.w - centre_depth);
-            let depth_weight = exp(-depth_difference / (DEPTH_TOLERANCE * centre_depth + 1e-3));
-
-            let kernel_weight = KERNEL[dx + 2] * KERNEL[dy + 2];
-            let weight = kernel_weight * normal_weight * depth_weight;
+            let tap_normal =
+                safe_decode_normal(textureLoad(normal_material_in, tap_full, 0).xyz);
+            let n_dot = max(dot(centre_normal, tap_normal), 0.0);
+            if (n_dot < 0.75) {
+                continue;
+            }
+            let normal_weight = pow(n_dot, NORMAL_SHARPNESS);
+            let depth_weight = exp(-depth_err);
+            let weight = K3[dx + 1] * K3[dy + 1] * normal_weight * depth_weight;
             sum += textureLoad(signal_in, tap, 0).rgb * weight;
             weight_sum += weight;
         }
     }
 
     // Every neighbour rejected: keep the raw sample rather than emitting black.
-    let filtered = select(sum / weight_sum, textureLoad(signal_in, coord, 0).rgb, weight_sum <= 0.0);
+    let filtered = select(sum / weight_sum, centre_signal, weight_sum <= 0.0);
     textureStore(signal_out, coord, vec4<f32>(filtered, 1.0));
 }
 

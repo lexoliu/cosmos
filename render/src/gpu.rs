@@ -33,16 +33,25 @@ pub struct GpuContext {
     pub capabilities: PlatformCapabilities,
     /// Compute-graph presenter and persistent scene arena.
     pub presenter: ComputePresenter,
+    vsync_enabled: Option<bool>,
 }
 
 /// Negotiate optional pure-`wgpu` features supported by `adapter` without
 /// failing on hardware that lacks them.
+///
+/// `MAPPABLE_PRIMARY_BUFFERS` is requested strictly on integrated/UMA adapters
+/// (e.g. Apple Silicon) so discrete GPUs keep large storage buffers such as the
+/// S64 scene arena in device-local VRAM instead of host-visible `PCIe` memory.
 #[must_use]
 pub fn optional_device_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    adapter.features()
-        & (wgpu::Features::SHADER_F16
-            | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
-            | wgpu::Features::TIMESTAMP_QUERY)
+    let mut desired = wgpu::Features::SHADER_F16 | wgpu::Features::TIMESTAMP_QUERY;
+    if matches!(
+        adapter.get_info().device_type,
+        wgpu::DeviceType::IntegratedGpu
+    ) {
+        desired |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+    }
+    adapter.features() & desired
 }
 
 /// Request a device with negotiated optional features, falling back cleanly
@@ -155,6 +164,7 @@ impl GpuContext {
             render_ctx,
             capabilities: detected_capabilities,
             presenter,
+            vsync_enabled: None,
         })
     }
 
@@ -164,8 +174,12 @@ impl GpuContext {
     ///
     /// Returns [`RenderError::NoPresentModes`] if the surface reports no present modes.
     pub fn set_vsync_enabled(&mut self, vsync_enabled: bool) -> Result<(), RenderError> {
+        if self.vsync_enabled == Some(vsync_enabled) {
+            return Ok(());
+        }
         let capabilities = self.surface.get_capabilities(&self.adapter);
         let present_mode = select_present_mode(&capabilities.present_modes, vsync_enabled)?;
+        self.vsync_enabled = Some(vsync_enabled);
         if self.surface_config.present_mode == present_mode {
             return Ok(());
         }

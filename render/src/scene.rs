@@ -9,6 +9,9 @@
 //! word 1            hash_capacity (power of two, 0 when the scene is empty)
 //! word 2            hash_base     (word index of the chunk hash table)
 //! word 3            payload_base  (word index of the S64 payload)
+//! word 4..7         scene AABB min voxel `[x, y, z]` (`i32` bits, inclusive)
+//! word 7..10        scene AABB max voxel `[x, y, z]` (`i32` bits, exclusive)
+//! word 10..12       reserved (`0`, 16-byte header alignment)
 //! hash table        hash_capacity * 4 words: [coord.x, coord.y, coord.z, offset + 1]
 //! payload           S64 words, split low half then high half per word
 //! ```
@@ -29,8 +32,8 @@ use cosmos_core::voxel::MaterialId;
 use crate::chunk_gpu::ChunkGpuManager;
 use crate::s64::S64Lod;
 
-/// Header words in front of the hash table.
-pub const SCENE_HEADER_WORDS: usize = 4;
+/// Header words in front of the hash table (48 bytes, 16-byte aligned).
+pub const SCENE_HEADER_WORDS: usize = 12;
 /// `u32` words per chunk hash slot.
 pub const SCENE_HASH_SLOT_WORDS: usize = 4;
 /// Returned by [`SceneView::chunk_payload_offset`] when no chunk is loaded.
@@ -131,11 +134,22 @@ pub fn pack_scene_words(chunk_gpu: &ChunkGpuManager) -> Vec<u32> {
     let mut chunks = chunk_gpu.iter().map(|(_, chunk)| chunk).collect::<Vec<_>>();
     chunks.sort_by_key(|chunk| (chunk.coord.z, chunk.coord.y, chunk.coord.x));
 
+    let mut min_chunk = [i32::MAX; 3];
+    let mut max_chunk = [i32::MIN; 3];
+    let mut active_chunks = 0usize;
+
     for chunk in chunks {
         let source = chunk.s64_words();
         if source.is_empty() {
             continue;
         }
+        active_chunks += 1;
+        min_chunk[0] = min_chunk[0].min(chunk.coord.x);
+        min_chunk[1] = min_chunk[1].min(chunk.coord.y);
+        min_chunk[2] = min_chunk[2].min(chunk.coord.z);
+        max_chunk[0] = max_chunk[0].max(chunk.coord.x);
+        max_chunk[1] = max_chunk[1].max(chunk.coord.y);
+        max_chunk[2] = max_chunk[2].max(chunk.coord.z);
 
         let offset = payload_words.len() / 2;
         for &word in source {
@@ -154,11 +168,36 @@ pub fn pack_scene_words(chunk_gpu: &ChunkGpuManager) -> Vec<u32> {
         );
     }
 
+    let (aabb_min, aabb_max) = if active_chunks == 0 {
+        ([0i32; 3], [0i32; 3])
+    } else {
+        (
+            [
+                min_chunk[0].saturating_mul(CHUNK_AXIS),
+                min_chunk[1].saturating_mul(CHUNK_AXIS),
+                min_chunk[2].saturating_mul(CHUNK_AXIS),
+            ],
+            [
+                max_chunk[0].saturating_add(1).saturating_mul(CHUNK_AXIS),
+                max_chunk[1].saturating_add(1).saturating_mul(CHUNK_AXIS),
+                max_chunk[2].saturating_add(1).saturating_mul(CHUNK_AXIS),
+            ],
+        )
+    };
+
     let mut words = Vec::with_capacity(payload_base + payload_words.len());
     words.push(u32::try_from(chunk_count).expect("chunk count overflowed u32"));
     words.push(u32::try_from(capacity).expect("hash capacity overflowed u32"));
     words.push(u32::try_from(hash_base).expect("hash base overflowed u32"));
     words.push(u32::try_from(payload_base).expect("payload base overflowed u32"));
+    words.push(aabb_min[0].cast_unsigned());
+    words.push(aabb_min[1].cast_unsigned());
+    words.push(aabb_min[2].cast_unsigned());
+    words.push(aabb_max[0].cast_unsigned());
+    words.push(aabb_max[1].cast_unsigned());
+    words.push(aabb_max[2].cast_unsigned());
+    words.push(0);
+    words.push(0);
     words.extend(hash_table);
     words.extend(payload_words);
     words

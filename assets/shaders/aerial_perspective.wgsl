@@ -74,20 +74,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let r = length(p_planet);
         let alt = r - bottom_r;
 
-        if (alt >= 0.0 && r <= top_r) {
+        // Clamp negative altitudes slightly below nominal sea-level radius so
+        // carved valleys and coastal lowlands keep smooth aerial perspective,
+        // and add gentle altitude-stratified valley mist for crisp depth layering.
+        if (r >= bottom_r - 256.0 && r <= top_r) {
+            let clamped_alt = max(alt, 0.0);
+            let clamped_r = max(r, bottom_r);
             let up = p_planet / max(r, 1e-4);
             let sun_mu = dot(up, sun);
-            let dens = atmo_density_at(alt, atmo);
+            let dens = atmo_density_at(clamped_alt, atmo);
+            let valley_mist = exp(-clamped_alt / 80.0) * 0.00012;
             let sigma_r = atmo.rayleigh_scattering.rgb * dens.x;
-            let sigma_m = atmo.mie_scattering_extinction.rgb * dens.y;
-            let sigma_t = max(atmo_extinction_at(alt, atmo), vec3<f32>(1e-7));
+            let sigma_m = atmo.mie_scattering_extinction.rgb * dens.y
+                + vec3<f32>(valley_mist);
+            let sigma_t = max(
+                atmo_extinction_at(clamped_alt, atmo) + vec3<f32>(valley_mist * 1.1),
+                vec3<f32>(1e-7),
+            );
 
-            let t_uv = transmittance_lut_uv(r, sun_mu, bottom_r, top_r);
+            let t_uv = transmittance_lut_uv(clamped_r, sun_mu, bottom_r, top_r);
             let sun_trans = textureSampleLevel(transmittance_lut, linear_sampler, t_uv, 0.0).rgb;
-            let sun_ground = atmo_intersect_sphere(p_planet, sun, vec3<f32>(0.0), bottom_r);
+            let sun_ground = atmo_intersect_sphere(p_planet, sun, vec3<f32>(0.0), bottom_r - 256.0);
             let sun_vis = select(1.0, 0.0, sun_ground.x > 0.0);
 
-            let ms_uv = multiscatter_lut_uv(r, sun_mu, bottom_r, top_r);
+            let ms_uv = multiscatter_lut_uv(clamped_r, sun_mu, bottom_r, top_r);
             let psi_ms = textureSampleLevel(multiscatter_lut, linear_sampler, ms_uv, 0.0).rgb;
 
             let scatter_single = (sigma_r * phase_r + sigma_m * phase_m) * sun_trans * sun_vis;

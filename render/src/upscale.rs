@@ -118,6 +118,7 @@ struct TaauParams {
 pub struct ComputeTAAU {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
+    linear_sampler: wgpu::Sampler,
     params_buffer: wgpu::Buffer,
     history: [wgpu::Texture; 2],
     history_views: [wgpu::TextureView; 2],
@@ -168,8 +169,8 @@ impl ComputeTAAU {
                 tex2d_entry(5, wgpu::TextureSampleType::Uint),
                 // 6: previous normal_material (rgba32uint)
                 tex2d_entry(6, wgpu::TextureSampleType::Uint),
-                // 7: previous output history (rgba16float, output_width x output_height)
-                tex2d_entry(7, wgpu::TextureSampleType::Float { filterable: false }),
+                // 7: previous output history (rgba16float, output_width x output_height, hardware linear)
+                tex2d_entry(7, wgpu::TextureSampleType::Float { filterable: true }),
                 // 8: current output history write (rgba16float, output_width x output_height)
                 wgpu::BindGroupLayoutEntry {
                     binding: 8,
@@ -192,7 +193,25 @@ impl ComputeTAAU {
                     },
                     count: None,
                 },
+                // 10: clamp-to-edge linear sampler for 5-tap hardware Catmull-Rom history
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
+        });
+
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("compute taau linear sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -221,6 +240,7 @@ impl ComputeTAAU {
         Self {
             pipeline,
             bind_group_layout,
+            linear_sampler,
             params_buffer,
             history,
             history_views,
@@ -332,6 +352,10 @@ impl TemporalUpscaler for ComputeTAAU {
                 wgpu::BindGroupEntry {
                     binding: 9,
                     resource: inputs.exposure.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
                 },
             ],
         });

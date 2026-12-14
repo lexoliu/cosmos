@@ -42,7 +42,15 @@ fn cloud_height_gradient(h: f32, cloud_type: f32) -> f32 {
 }
 
 /// Sample cloud extinction density at planet-centered position `p_planet` (m).
-fn sample_cloud_density(p_planet: vec3<f32>, bottom_r: f32, cloud_base: f32, cloud_top: f32) -> f32 {
+/// Uses trig-free local tangent-plane weather projection and skips 32^3 detail
+/// erosion during secondary sun-shadow marching (`include_detail = false`).
+fn sample_cloud_density_ex(
+    p_planet: vec3<f32>,
+    bottom_r: f32,
+    cloud_base: f32,
+    cloud_top: f32,
+    include_detail: bool,
+) -> f32 {
     let r = length(p_planet);
     let alt = r - bottom_r;
     if (alt < cloud_base || alt > cloud_top) {
@@ -50,15 +58,13 @@ fn sample_cloud_density(p_planet: vec3<f32>, bottom_r: f32, cloud_base: f32, clo
     }
     let h = clamp((alt - cloud_base) / max(cloud_top - cloud_base, 1.0), 0.0, 1.0);
 
-    // Spherical-shell horizontal coordinates with wind advection.
+    // Wind-advected planetary horizontal coordinates (trig-free octahedral/tangent UVs).
     let wind_offset = atmo.wind_and_flags.xyz * params.time_s;
     let p_advected = p_planet + wind_offset;
-    let dir = p_planet / max(r, 1.0);
-    // Equirectangular / tangent-mapped weather UVs over the planetary shell.
     let weather_uv = vec2<f32>(
-        atan2(dir.z, dir.x) / (2.0 * SKY_PI) + 0.5 + wind_offset.x * 0.00004,
-        asin(clamp(dir.y, -1.0, 1.0)) / SKY_PI + 0.5 + wind_offset.z * 0.00004,
-    ) * 6.0;
+        p_advected.x * 0.000085 + 0.5,
+        p_advected.z * 0.000085 + 0.5,
+    );
     let weather = textureSampleLevel(weather_map, repeat_sampler, weather_uv, 0.0);
     let coverage = clamp(weather.r + atmo.cloud_shell.z, 0.0, 1.0);
     let water_density = max(weather.g, coverage * 0.6);
@@ -83,12 +89,15 @@ fn sample_cloud_density(p_planet: vec3<f32>, bottom_r: f32, cloud_base: f32, clo
         return 0.0;
     }
 
-    // High-frequency 32^3 Worley detail erosion at cloud edges.
-    let detail_uvw = p_advected * 0.0024 + vec3<f32>(0.0, params.time_s * 0.004, 0.0);
-    let detail_sample = textureSampleLevel(cloud_detail_noise, repeat_sampler, detail_uvw, 0.0);
-    let detail_fbm = detail_sample.r * 0.625 + detail_sample.g * 0.25 + detail_sample.b * 0.125;
-    let detail_mod = mix(detail_fbm, 1.0 - detail_fbm, clamp(h * 4.0, 0.0, 1.0));
-    let final_density = remap_cloud(shaped, detail_mod * 0.22, 1.0);
+    var final_density = shaped;
+    if (include_detail) {
+        // High-frequency 32^3 Worley detail erosion at cloud edges.
+        let detail_uvw = p_advected * 0.0024 + vec3<f32>(0.0, params.time_s * 0.004, 0.0);
+        let detail_sample = textureSampleLevel(cloud_detail_noise, repeat_sampler, detail_uvw, 0.0);
+        let detail_fbm = detail_sample.r * 0.625 + detail_sample.g * 0.25 + detail_sample.b * 0.125;
+        let detail_mod = mix(detail_fbm, 1.0 - detail_fbm, clamp(h * 4.0, 0.0, 1.0));
+        final_density = remap_cloud(shaped, detail_mod * 0.22, 1.0);
+    }
 
     return final_density * water_density * atmo.cloud_shell.w;
 }
@@ -193,23 +202,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var transmittance = 1.0;
     var light_accum = vec3<f32>(0.0);
+    var t = t_start + jitter * dt;
+    var empty_streak = 0u;
 
     for (var i = 0u; i < steps; i += 1u) {
-        if (transmittance < 0.02) {
+        if (transmittance < 0.02 || t >= t_end) {
             break;
         }
-        let t = t_start + (f32(i) + jitter) * dt;
+        let step_mul = select(1.0, 2.5, empty_streak >= 3u);
         let p = origin_p + view * t;
-        let density = sample_cloud_density(p, bottom_r, cloud_base, cloud_top);
+        let density = sample_cloud_density_ex(p, bottom_r, cloud_base, cloud_top, empty_streak < 3u);
         if (density <= 1e-4) {
+            empty_streak += 1u;
+            t += dt * step_mul;
             continue;
         }
+        // Entering a cloud from coarse empty-space march: step back onto exact edge.
+        if (empty_streak >= 3u) {
+            empty_streak = 0u;
+            t = max(t - dt * 1.5, t_start);
+            continue;
+        }
+        empty_streak = 0u;
 
-        // 6-step shadow march toward the sun.
+        // 5-step coarse shadow march toward the sun (detail erosion omitted for speed).
         var sun_tau = 0.0;
-        for (var s = 0u; s < SUN_MARCH_STEPS; s += 1u) {
+        for (var s = 0u; s < 5u; s += 1u) {
             let sp = p + sun * (sun_step_len * (f32(s) + 0.5));
-            sun_tau += sample_cloud_density(sp, bottom_r, cloud_base, cloud_top)
+            sun_tau += sample_cloud_density_ex(sp, bottom_r, cloud_base, cloud_top, false)
                 * sun_step_len * CLOUD_EXTINCTION;
         }
 
@@ -222,7 +242,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let scatter_l = cloud_multi_scatter(sun_tau, cos_theta);
         let h_frac = clamp((p_r - r_inner) / max(r_outer - r_inner, 1.0), 0.0, 1.0);
-        let ambient_sky = mix(vec3<f32>(0.04, 0.06, 0.10), vec3<f32>(0.18, 0.24, 0.34), h_frac)
+        // Physically tinted ambient sky + warm ground-bounce lighting on cloud undersides.
+        let horizon_glow = mix(vec3<f32>(0.06, 0.07, 0.11), sun_trans * 0.22, 0.45);
+        let ambient_sky = mix(horizon_glow, vec3<f32>(0.22, 0.28, 0.40) * sun_trans + vec3<f32>(0.04, 0.06, 0.10), h_frac)
             * max(sun_vis, 0.08);
 
         let sample_sigma = density * CLOUD_EXTINCTION;
@@ -232,9 +254,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         light_accum += transmittance * step_radiance;
         transmittance *= step_trans;
+        t += dt;
     }
 
-    // Blend distant cloud radiance subtly into the horizon sky.
-    let composite = bg * transmittance + light_accum;
+    // Softly blend distant cloud edges into the horizon sky via atmospheric distance fade.
+    let dist_fade = 1.0 - smoothstep(MAX_CLOUD_MARCH_DIST * 0.55, MAX_CLOUD_MARCH_DIST, t_start);
+    let final_trans = mix(1.0, transmittance, dist_fade);
+    let composite = bg * final_trans + light_accum * dist_fade;
     textureStore(hdr_out, coord, vec4<f32>(max(composite, vec3<f32>(0.0)), 1.0));
 }

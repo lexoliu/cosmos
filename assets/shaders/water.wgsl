@@ -113,6 +113,16 @@ fn radial_gerstner_normal(world_pos: vec3<f32>, r_hat: vec3<f32>) -> vec3<f32> {
         grad += d * slope;
     }
 
+    // Distance-faded fine capillary wind ripples (12..40 m fade avoids far shimmer).
+    let cam_dist = length(world_pos - camera_origin());
+    let cap_fade = (1.0 - smoothstep(10.0, 38.0, cam_dist)) * amp_scale;
+    if (cap_fade > 1e-3) {
+        let c1 = dirs[1];
+        let c2 = dirs[3];
+        grad += c1 * (6.6 * 0.0045 * cap_fade * cos(dot(uv, c1) * 6.6 + params.time_s * 4.4));
+        grad += c2 * (11.2 * 0.0028 * cap_fade * cos(dot(uv, c2) * 11.2 - params.time_s * 5.2));
+    }
+
     return normalize(r_hat - t_axis * grad.x - b_axis * grad.y);
 }
 
@@ -473,18 +483,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fresnel = fresnel_dielectric_exact(cos_v, IOR_AIR, IOR_WATER);
 
     // Reflection: trace scene geometry (trees, cliffs) before sky fallback,
-    // plus shadow-gated GGX-style solar glint on wave facets.
+    // plus shadow-gated GGX microfacet solar glint on wave facets.
     let refl_dir = reflect(view, n);
     let reflected_col = trace_water_above_surface(entry_pos, refl_dir, n, r_hat);
     let sun = sun_dir();
     let surf_sun_vis = trace_shadow_transmittance(entry_pos + n * 0.03, sun, 96.0);
     let half_vec = normalize(sun - view);
     let n_dot_h = max(dot(n, half_vec), 0.0);
+    let n_dot_l = max(dot(n, sun), 0.0);
+    let alpha_w = 0.045;
+    let a2_w = alpha_w * alpha_w;
+    let denom_w = n_dot_h * n_dot_h * (a2_w - 1.0) + 1.0;
+    let ggx_d = a2_w / max(3.14159265 * denom_w * denom_w, 1e-5);
     let sun_glint = atmo.solar_irradiance_alt.rgb
         * surf_sun_vis
-        * pow(n_dot_h, 256.0)
-        * max(dot(sun, r_hat), 0.0)
-        * 4.0;
+        * min(ggx_d * 0.08, 12.0)
+        * n_dot_l
+        * max(dot(sun, r_hat), 0.0);
 
     // Secondary Snell refraction ray from water entry into submerged S64 geometry.
     let refr_dir = normalize(refract(view, n, IOR_AIR / IOR_WATER));
@@ -492,6 +507,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let refr_hit = trace_water_medium(refr_origin, refr_dir, MAX_WATER_TRACE_DIST);
     let refracted_col = shade_submerged(refr_hit, refr_origin, refr_dir, r_hat, surf_sun_vis);
 
-    let water_col = mix(refracted_col, reflected_col, fresnel) + sun_glint * (0.25 + 0.75 * fresnel);
+    var water_col = mix(refracted_col, reflected_col, fresnel) + sun_glint * (0.20 + 0.80 * fresnel);
+
+    // Subtle organic shoreline contact foam where shallow water meets solid terrain.
+    if (refr_hit.kind == 1u && refr_hit.distance < 0.55) {
+        let frame = radial_tangent_frame(r_hat);
+        let foam_uv = vec2<f32>(dot(entry_pos, frame[0]), dot(entry_pos, frame[1]));
+        let foam_wave = 0.5 + 0.5 * sin(foam_uv.x * 5.2 + params.time_s * 1.9 + sin(foam_uv.y * 4.1 - params.time_s * 1.4));
+        let shore = smoothstep(0.55, 0.04, refr_hit.distance) * smoothstep(0.32, 0.82, foam_wave);
+        let foam_lit = (atmo.solar_irradiance_alt.rgb * surf_sun_vis * max(dot(sun, r_hat), 0.0) * 0.22
+            + water_sky_sample(r_hat, r_hat) * 0.35);
+        water_col = mix(water_col, foam_lit, shore * 0.58);
+    }
+
     textureStore(hdr_out, coord, vec4<f32>(max(water_col, vec3<f32>(0.0)), 1.0));
 }

@@ -275,7 +275,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Sample the 160x90x64 temporal froxel volume for distance-accurate
-    // aerial perspective and transmittance across the 4 km voxel horizon.
+    // aerial perspective and transmittance across the 4 km voxel horizon,
+    // smoothly ramping in over 0..3 m so close-up blocks stay razor crisp.
+    let near_w = smoothstep(0.0, 3.0, pos_depth.w);
     let slice = froxel_depth_to_slice(pos_depth.w);
     let froxel = textureSampleLevel(
         aerial_froxels,
@@ -283,7 +285,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         vec3<f32>(clamp(uv.x, 0.0, 1.0), clamp(uv.y, 0.0, 1.0), slice),
         0.0,
     );
-    let attenuated = surface * clamp(froxel.a, 0.0, 1.0);
-    let result = max(attenuated + froxel.rgb, vec3<f32>(0.0));
+    let eff_trans = mix(1.0, clamp(froxel.a, 0.0, 1.0), near_w);
+    let attenuated = surface * eff_trans;
+    let result = max(attenuated + froxel.rgb * near_w, vec3<f32>(0.0));
     textureStore(hdr_out, coord, vec4<f32>(result, 1.0));
 }

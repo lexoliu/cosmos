@@ -117,6 +117,7 @@ pub struct ClientRuntime {
     pause_menu_visible: bool,
     last_frame_started_at: Option<Instant>,
     smoothed_fps: f32,
+    last_window_title: String,
 }
 
 /// Movement keys held down right now.
@@ -275,6 +276,7 @@ impl ClientRuntime {
             pause_menu_visible: false,
             last_frame_started_at: None,
             smoothed_fps: 0.0,
+            last_window_title: String::new(),
         }
     }
 
@@ -671,7 +673,7 @@ impl ClientRuntime {
         event_loop.run_app(&mut runtime)
     }
 
-    fn update_window_title(&self) {
+    fn update_window_title(&mut self) {
         let Some(window) = &self.window else {
             return;
         };
@@ -728,7 +730,10 @@ impl ClientRuntime {
             }
             AppScreen::Exiting => self.app.localizer.get("menu.title").to_owned(),
         };
-        window.set_title(&title);
+        if self.last_window_title != title {
+            window.set_title(&title);
+            self.last_window_title = title;
+        }
     }
 
     fn current_language_label(&self) -> &str {
@@ -746,10 +751,15 @@ impl ClientRuntime {
             return;
         };
         if let Some(frame_interval) = self.frame_interval() {
-            let next_redraw_at = Instant::now() + frame_interval;
-            self.next_redraw_at = Some(next_redraw_at);
-            event_loop.set_control_flow(ControlFlow::WaitUntil(next_redraw_at));
-            return;
+            // Anchor deadline to frame start rather than frame end so a 60 FPS
+            // cap holds 60 FPS instead of adding render time to the sleep period.
+            let anchor = self.last_frame_started_at.unwrap_or_else(Instant::now);
+            let next_redraw_at = anchor + frame_interval;
+            if next_redraw_at > Instant::now() {
+                self.next_redraw_at = Some(next_redraw_at);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(next_redraw_at));
+                return;
+            }
         }
         self.next_redraw_at = None;
         event_loop.set_control_flow(ControlFlow::Poll);
@@ -1119,15 +1129,15 @@ impl ClientRuntime {
             self.save_thumbnail = None;
             return;
         };
-        if !path.exists() {
-            self.save_thumbnail = None;
-            return;
-        }
         if self
             .save_thumbnail
             .as_ref()
             .is_some_and(|thumbnail| thumbnail.path == path)
         {
+            return;
+        }
+        if !path.exists() {
+            self.save_thumbnail = None;
             return;
         }
         let bytes = std::fs::read(&path)
@@ -1385,6 +1395,9 @@ impl ClientRuntime {
         let ceiling = self.app.settings.render_scale;
         if !self.app.settings.dynamic_resolution {
             self.dynamic_resolution = None;
+            if let Some(gpu) = &mut self.gpu {
+                let _ = gpu.presenter.poll_gpu_frame_ms(&gpu.device, &gpu.queue);
+            }
             return ceiling;
         }
         // Aim at the frame cap when there is one, otherwise at 60 Hz.
@@ -1399,7 +1412,12 @@ impl ClientRuntime {
             slot => slot.insert(DynamicResolutionController::new(target_ms, ceiling)),
         };
         if self.last_frame_seconds > 0.0 {
-            controller.update_from_frame_time(self.last_frame_seconds * 1000.0);
+            let cpu_ms = self.last_frame_seconds * 1000.0;
+            if let Some(gpu) = &mut self.gpu {
+                let _ = gpu.update_drs(controller, cpu_ms);
+            } else {
+                controller.update_from_frame_time(cpu_ms);
+            }
         }
         controller.render_scale()
     }
@@ -1468,6 +1486,11 @@ impl ClientRuntime {
         };
         for _ in 0..ticks {
             session.tick_world();
+        }
+        // Drain unconsumed outbound server packets in local singleplayer so
+        // `pending_packets` never grows unboundedly over long sessions.
+        if !session.is_remote() {
+            let _ = session.drain_packets();
         }
         // Unconditional: the world's dirty set decides whether there is any
         // work, and it catches voxel edits from agriculture, machines and

@@ -6,9 +6,10 @@
 //! buffer alongside the primary directional sun/celestial light descriptor.
 //!
 //! Buffer layout of the unified GPU light table (16-byte aligned throughout):
-//! - Bytes `0..48`: [`LightTableHeader`] (directional sun descriptor, emissive
-//!   light count, total emissive power, and monotonic generation counter).
-//! - Bytes `48..`: `max(emissive_count, 1)` entries of [`EmissiveLightGpu`],
+//! - Bytes `0..80`: [`LightTableHeader`] (directional sun descriptor, emissive
+//!   light count, total emissive power, world-space emissive AABB, and monotonic
+//!   generation counter).
+//! - Bytes `80..`: `max(emissive_count, 1)` entries of [`EmissiveLightGpu`],
 //!   each carrying its world-space centre, luminous power, HDR radiance,
 //!   half-extent, exposed 6-face bitmask, and O(1) Walker alias table entry.
 
@@ -103,7 +104,7 @@ pub fn is_emissive_material(mat: &MaterialGpu) -> bool {
     luminance(rad) > 1e-6
 }
 
-/// Header at the start of the unified GPU light table storage buffer (48 bytes).
+/// Header at the start of the unified GPU light table storage buffer (80 bytes).
 /// Mirrors the leading fields of `LightTable` in `assets/shaders/common/restir.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -120,6 +121,11 @@ pub struct LightTableHeader {
     pub sun_dir_radius: [f32; 4],
     /// `rgb` = `SUN_RADIANCE * sun_strength`, `w` = scalar solar power.
     pub sun_radiance_power: [f32; 4],
+    /// `xyz` = world-space AABB min across all active emissive lights,
+    /// `w` = max single-light radiant flux (`lum * area_scale * exposed_faces`).
+    pub emissive_aabb_min_max_flux: [f32; 4],
+    /// `xyz` = world-space AABB max across all active emissive lights, `w` = 0.
+    pub emissive_aabb_max_pad: [f32; 4],
 }
 
 impl LightTableHeader {
@@ -131,6 +137,27 @@ impl LightTableHeader {
         emissive_count: u32,
         total_emissive_power: f32,
         generation: u32,
+    ) -> Self {
+        Self::for_sun_with_bounds(
+            sun_dir,
+            emissive_count,
+            total_emissive_power,
+            generation,
+            [-1.0e9, -1.0e9, -1.0e9, 1.0e9],
+            [1.0e9, 1.0e9, 1.0e9, 0.0],
+        )
+    }
+
+    /// Build the light-table header including tight world-space bounds over
+    /// active emissive lights for exact shader-side half-space and range culling.
+    #[must_use]
+    pub fn for_sun_with_bounds(
+        sun_dir: [f32; 3],
+        emissive_count: u32,
+        total_emissive_power: f32,
+        generation: u32,
+        emissive_aabb_min_max_flux: [f32; 4],
+        emissive_aabb_max_pad: [f32; 4],
     ) -> Self {
         let dir = normalize_dir(sun_dir);
         let strength = sun_strength_for_dir(dir);
@@ -147,6 +174,8 @@ impl LightTableHeader {
             generation,
             sun_dir_radius: [dir[0], dir[1], dir[2], SUN_ANGULAR_RADIUS_RAD],
             sun_radiance_power: [rad[0], rad[1], rad[2], power],
+            emissive_aabb_min_max_flux,
+            emissive_aabb_max_pad,
         }
     }
 }
@@ -583,9 +612,12 @@ pub struct GpuLightTable {
     per_chunk: FxHashMap<ChunkCoord, Vec<RawEmissiveVoxel>>,
     packed_lights: Vec<EmissiveLightGpu>,
     total_emissive_power: f32,
+    emissive_aabb_min_max_flux: [f32; 4],
+    emissive_aabb_max_pad: [f32; 4],
     truncated: bool,
     generation: u32,
     last_uploaded_generation: u32,
+    last_uploaded_header: Option<LightTableHeader>,
     dirty: bool,
     buffer: wgpu::Buffer,
     buffer_capacity_lights: usize,
@@ -602,9 +634,12 @@ impl GpuLightTable {
             per_chunk: FxHashMap::default(),
             packed_lights: Vec::new(),
             total_emissive_power: 0.0,
+            emissive_aabb_min_max_flux: [0.0; 4],
+            emissive_aabb_max_pad: [0.0; 4],
             truncated: false,
             generation: 1,
             last_uploaded_generation: 0,
+            last_uploaded_header: None,
             dirty: true,
             buffer,
             buffer_capacity_lights: cap,
@@ -687,13 +722,16 @@ impl GpuLightTable {
                 self.buffer_capacity_lights = next_cap.max(required_lights);
             }
 
-            let header = LightTableHeader::for_sun(
+            let header = LightTableHeader::for_sun_with_bounds(
                 sun_dir,
                 self.packed_lights.len() as u32,
                 self.total_emissive_power,
                 self.generation,
+                self.emissive_aabb_min_max_flux,
+                self.emissive_aabb_max_pad,
             );
             queue.write_buffer(&self.buffer, 0, bytes_of(&header));
+            self.last_uploaded_header = Some(header);
             let entries_offset = std::mem::size_of::<LightTableHeader>() as u64;
             if self.packed_lights.is_empty() {
                 queue.write_buffer(
@@ -709,13 +747,18 @@ impl GpuLightTable {
                 );
             }
         } else {
-            let header = LightTableHeader::for_sun(
+            let header = LightTableHeader::for_sun_with_bounds(
                 sun_dir,
                 self.packed_lights.len() as u32,
                 self.total_emissive_power,
                 self.generation,
+                self.emissive_aabb_min_max_flux,
+                self.emissive_aabb_max_pad,
             );
-            queue.write_buffer(&self.buffer, 0, bytes_of(&header));
+            if self.last_uploaded_header != Some(header) {
+                queue.write_buffer(&self.buffer, 0, bytes_of(&header));
+                self.last_uploaded_header = Some(header);
+            }
         }
 
         let changed = self.generation != self.last_uploaded_generation;
@@ -787,6 +830,24 @@ impl GpuLightTable {
         }
 
         self.total_emissive_power = build_alias_table(&mut self.packed_lights);
+        if self.packed_lights.is_empty() {
+            self.emissive_aabb_min_max_flux = [0.0; 4];
+            self.emissive_aabb_max_pad = [0.0; 4];
+        } else {
+            let mut bmin = [f32::INFINITY; 3];
+            let mut bmax = [f32::NEG_INFINITY; 3];
+            let mut max_flux = 0.0_f32;
+            for light in &self.packed_lights {
+                let half = light.radiance_half_extent[3];
+                for axis in 0..3 {
+                    bmin[axis] = bmin[axis].min(light.pos_power[axis] - half);
+                    bmax[axis] = bmax[axis].max(light.pos_power[axis] + half);
+                }
+                max_flux = max_flux.max(light.pos_power[3]);
+            }
+            self.emissive_aabb_min_max_flux = [bmin[0], bmin[1], bmin[2], max_flux];
+            self.emissive_aabb_max_pad = [bmax[0], bmax[1], bmax[2], 0.0];
+        }
     }
 
     /// Underlying GPU storage buffer (`LightTableHeader` followed by `EmissiveLightGpu` entries).
@@ -866,7 +927,7 @@ mod tests {
 
     #[test]
     fn gpu_structs_match_wgsl_alignment_and_sizes() {
-        assert_eq!(std::mem::size_of::<LightTableHeader>(), 48);
+        assert_eq!(std::mem::size_of::<LightTableHeader>(), 80);
         assert_eq!(std::mem::size_of::<EmissiveLightGpu>(), 48);
         assert_eq!(std::mem::size_of::<RestirParams>(), 32);
         assert_eq!(std::mem::size_of::<DiReservoirGpu>(), 16);

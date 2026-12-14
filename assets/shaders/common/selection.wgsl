@@ -12,7 +12,7 @@ fn apply_voxel_selection_outline(
     normal_material: vec4<u32>,
     is_hdr: bool,
 ) -> vec3<f32> {
-    if (params.target_voxel_active == 0u || pos_depth.w <= 0.0) {
+    if ((params.target_voxel_active & 1u) == 0u || pos_depth.w <= 0.0) {
         return color;
     }
     if (unpack_gbuffer_body_slot(normal_material.w) != 0u) {

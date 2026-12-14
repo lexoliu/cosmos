@@ -54,6 +54,9 @@ fn bilinear_color(output_coord: vec2<u32>) -> vec4<f32> {
 /// point: a bilinear tap would just pick two of the samples and throw the
 /// anti-aliasing away.
 fn resolve_color(output_coord: vec2<u32>) -> vec4<f32> {
+    if (params.render_width == params.output_width && params.render_height == params.output_height) {
+        return textureLoad(input_image, vec2<i32>(output_coord), 0);
+    }
     let render_size = vec2<f32>(f32(params.render_width), f32(params.render_height));
     let output_size = vec2<f32>(f32(params.output_width), f32(params.output_height));
     let scale = render_size / output_size;

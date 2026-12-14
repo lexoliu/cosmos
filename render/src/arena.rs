@@ -6,8 +6,6 @@
 //! and chunk streaming mutate only touched payload blocks and hash slots
 //! instead of repacking and re-uploading the entire loaded world.
 
-use std::sync::{Arc, Mutex};
-
 use bytemuck::cast_slice;
 use cosmos_core::coord::{CHUNK_SIZE, ChunkCoord};
 use rustc_hash::FxHashMap;
@@ -252,6 +250,8 @@ pub struct SceneArena {
     dirty_ranges: Vec<DirtyWordRange>,
     full_sync_needed: bool,
     lod_counts: LodCounts,
+    bounds_min_chunk: [i32; 3],
+    bounds_max_chunk: [i32; 3],
 }
 
 impl Default for SceneArena {
@@ -298,7 +298,60 @@ impl SceneArena {
             dirty_ranges: Vec::new(),
             full_sync_needed: true,
             lod_counts: LodCounts::default(),
+            bounds_min_chunk: [i32::MAX; 3],
+            bounds_max_chunk: [i32::MIN; 3],
         }
+    }
+
+    fn write_bounds_header(&mut self) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            reason = "CHUNK_SIZE is 32"
+        )]
+        const CHUNK_AXIS: i32 = CHUNK_SIZE as i32;
+        if self.slots.is_empty() {
+            self.words[4..10].fill(0);
+        } else {
+            self.words[4] = self.bounds_min_chunk[0]
+                .saturating_mul(CHUNK_AXIS)
+                .cast_unsigned();
+            self.words[5] = self.bounds_min_chunk[1]
+                .saturating_mul(CHUNK_AXIS)
+                .cast_unsigned();
+            self.words[6] = self.bounds_min_chunk[2]
+                .saturating_mul(CHUNK_AXIS)
+                .cast_unsigned();
+            self.words[7] = self.bounds_max_chunk[0]
+                .saturating_add(1)
+                .saturating_mul(CHUNK_AXIS)
+                .cast_unsigned();
+            self.words[8] = self.bounds_max_chunk[1]
+                .saturating_add(1)
+                .saturating_mul(CHUNK_AXIS)
+                .cast_unsigned();
+            self.words[9] = self.bounds_max_chunk[2]
+                .saturating_add(1)
+                .saturating_mul(CHUNK_AXIS)
+                .cast_unsigned();
+        }
+        self.record_dirty(0, 10);
+    }
+
+    fn recompute_chunk_bounds(&mut self) {
+        let mut min_c = [i32::MAX; 3];
+        let mut max_c = [i32::MIN; 3];
+        for &coord in self.slots.keys() {
+            min_c[0] = min_c[0].min(coord.x);
+            min_c[1] = min_c[1].min(coord.y);
+            min_c[2] = min_c[2].min(coord.z);
+            max_c[0] = max_c[0].max(coord.x);
+            max_c[1] = max_c[1].max(coord.y);
+            max_c[2] = max_c[2].max(coord.z);
+        }
+        self.bounds_min_chunk = min_c;
+        self.bounds_max_chunk = max_c;
+        self.write_bounds_header();
     }
 
     /// Raw packed `u32` scene words matching the GPU storage buffer layout.
@@ -473,7 +526,23 @@ impl SceneArena {
             self.adjust_lod_count(lod, 1);
             self.insert_hash_slot(coord, new_offset);
             self.words[0] = u32::try_from(self.slots.len()).expect("chunk count overflowed u32");
-            self.record_dirty(0, 1);
+            let prev_min = self.bounds_min_chunk;
+            let prev_max = self.bounds_max_chunk;
+            self.bounds_min_chunk = [
+                self.bounds_min_chunk[0].min(coord.x),
+                self.bounds_min_chunk[1].min(coord.y),
+                self.bounds_min_chunk[2].min(coord.z),
+            ];
+            self.bounds_max_chunk = [
+                self.bounds_max_chunk[0].max(coord.x),
+                self.bounds_max_chunk[1].max(coord.y),
+                self.bounds_max_chunk[2].max(coord.z),
+            ];
+            if self.bounds_min_chunk != prev_min || self.bounds_max_chunk != prev_max {
+                self.write_bounds_header();
+            } else {
+                self.record_dirty(0, 1);
+            }
         }
 
         Ok(())
@@ -493,7 +562,18 @@ impl SceneArena {
         self.adjust_lod_count(old.lod, -1);
         self.delete_hash_slot(coord);
         self.words[0] = u32::try_from(self.slots.len()).expect("chunk count overflowed u32");
-        self.record_dirty(0, 1);
+        if self.slots.is_empty()
+            || coord.x == self.bounds_min_chunk[0]
+            || coord.y == self.bounds_min_chunk[1]
+            || coord.z == self.bounds_min_chunk[2]
+            || coord.x == self.bounds_max_chunk[0]
+            || coord.y == self.bounds_max_chunk[1]
+            || coord.z == self.bounds_max_chunk[2]
+        {
+            self.recompute_chunk_bounds();
+        } else {
+            self.record_dirty(0, 1);
+        }
         true
     }
 
@@ -509,7 +589,10 @@ impl SceneArena {
         }
         self.payload_bump_u64 = 0;
         self.lod_counts = LodCounts::default();
+        self.bounds_min_chunk = [i32::MAX; 3];
+        self.bounds_max_chunk = [i32::MIN; 3];
         self.words[0] = 0;
+        self.words[4..SCENE_HEADER_WORDS].fill(0);
         let hash_end = self.payload_base();
         self.words[SCENE_HEADER_WORDS..hash_end].fill(0);
         self.dirty_ranges.clear();
@@ -555,8 +638,10 @@ impl SceneArena {
         ranges.sort_unstable_by_key(|r| (r.start_u32, r.end_u32));
         let mut merged: Vec<DirtyWordRange> = Vec::with_capacity(ranges.len());
         for range in ranges {
+            // Coalesce adjacent or near-adjacent dirty ranges (gap <= 64 words = 256 B)
+            // to avoid issuing many tiny queue uploads on neighbouring chunk updates.
             if let Some(last) = merged.last_mut()
-                && range.start_u32 <= last.end_u32
+                && range.start_u32 <= last.end_u32.saturating_add(64)
             {
                 last.end_u32 = last.end_u32.max(range.end_u32);
                 continue;
@@ -630,6 +715,7 @@ impl SceneArena {
         next_words[1] = u32::try_from(new_capacity).expect("hash capacity overflowed u32");
         next_words[2] = u32::try_from(SCENE_HEADER_WORDS).expect("header words fit in u32");
         next_words[3] = u32::try_from(new_payload_base).expect("payload base overflowed u32");
+        next_words[4..SCENE_HEADER_WORDS].copy_from_slice(&self.words[4..SCENE_HEADER_WORDS]);
         next_words[new_payload_base..new_payload_base + payload_u32_len]
             .copy_from_slice(&self.words[old_payload_base..old_payload_base + payload_u32_len]);
 
@@ -848,7 +934,9 @@ impl GpuSceneArena {
     ) -> wgpu::Buffer {
         let usage = match upload_path {
             BufferUploadPath::SharedMappablePrimary => {
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_WRITE
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::MAP_WRITE
+                    | wgpu::BufferUsages::COPY_DST
             }
             BufferUploadPath::StagingWriteBuffer => {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
@@ -979,13 +1067,20 @@ impl GpuSceneArena {
         let total_dirty_bytes: usize = ranges.iter().map(|r| r.byte_len()).sum();
         let range_count = ranges.len();
 
-        match self.upload_path {
-            BufferUploadPath::SharedMappablePrimary => {
-                self.flush_uma_zero_copy(device, &ranges);
-            }
-            BufferUploadPath::StagingWriteBuffer => {
-                self.flush_via_ring_buffer(device, queue, &ranges);
-            }
+        // Always stream dirty slices non-blockingly via `queue.write_buffer`:
+        // - avoids the full CPU/GPU pipeline drain of `map_async + wait_indefinitely()`
+        //   on UMA primary buffers while in-flight frames read the arena;
+        // - avoids the redundant ring-buffer copy + extra `queue.submit` on discrete GPUs.
+        let _ = (
+            device,
+            self.ring_buffer.as_ref(),
+            self.ring_capacity,
+            self.ring_head,
+        );
+        let words = self.arena.words();
+        for range in &ranges {
+            let bytes: &[u8] = cast_slice(&words[range.start_u32..range.end_u32]);
+            queue.write_buffer(&self.gpu_buffer, range.byte_offset(), bytes);
         }
 
         let stats = ArenaFlushStats {
@@ -999,93 +1094,6 @@ impl GpuSceneArena {
         };
         self.last_flush = stats;
         stats
-    }
-
-    fn flush_uma_zero_copy(&self, device: &wgpu::Device, ranges: &[DirtyWordRange]) {
-        let slice = self.gpu_buffer.slice(..);
-        let mapped = Arc::new(Mutex::new(None));
-        let mapped_clone = mapped.clone();
-        slice.map_async(wgpu::MapMode::Write, move |result| {
-            *mapped_clone.lock().expect("uma map lock poisoned") = Some(result);
-        });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        mapped
-            .lock()
-            .expect("uma map result lock poisoned")
-            .take()
-            .expect("uma map callback did not fire")
-            .expect("uma map_async failed");
-
-        {
-            let mut dst = slice.get_mapped_range_mut();
-            let words = self.arena.words();
-            for range in ranges {
-                let src = cast_slice(&words[range.start_u32..range.end_u32]);
-                let dst_start =
-                    usize::try_from(range.byte_offset()).expect("dirty range offset fits in usize");
-                dst[dst_start..dst_start + src.len()].copy_from_slice(src);
-            }
-        }
-        self.gpu_buffer.unmap();
-    }
-
-    fn flush_via_ring_buffer(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        ranges: &[DirtyWordRange],
-    ) {
-        let ring = self
-            .ring_buffer
-            .as_ref()
-            .expect("staging upload path requires a ring buffer");
-        let words = self.arena.words();
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("scene arena ring upload"),
-        });
-        let mut pending_copies = false;
-
-        for range in ranges {
-            let full_bytes: &[u8] = cast_slice(&words[range.start_u32..range.end_u32]);
-            let mut dst_offset = range.byte_offset();
-            let mut src_pos = 0usize;
-
-            while src_pos < full_bytes.len() {
-                let remaining = (full_bytes.len() - src_pos) as u64;
-                if self.ring_head + remaining > self.ring_capacity {
-                    if pending_copies {
-                        queue.submit(Some(encoder.finish()));
-                        encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("scene arena ring upload wrap"),
-                        });
-                    }
-                    self.ring_head = 0;
-                }
-                let chunk_len = remaining.min(self.ring_capacity - self.ring_head);
-                let chunk_usize = usize::try_from(chunk_len).expect("chunk len fits in usize");
-                queue.write_buffer(
-                    ring,
-                    self.ring_head,
-                    &full_bytes[src_pos..src_pos + chunk_usize],
-                );
-                encoder.copy_buffer_to_buffer(
-                    ring,
-                    self.ring_head,
-                    &self.gpu_buffer,
-                    dst_offset,
-                    chunk_len,
-                );
-                self.ring_head += chunk_len;
-                dst_offset += chunk_len;
-                src_pos += chunk_usize;
-                pending_copies = true;
-            }
-        }
-
-        if pending_copies {
-            queue.submit(Some(encoder.finish()));
-        }
     }
 }
 

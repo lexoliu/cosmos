@@ -321,7 +321,12 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         let n_dot_sun = max(dot(n, sun_sample_dir), 0.0);
         if (n_dot_sun > 0.0 && dot(geometric, sun_sample_dir) > 0.0 && any(sun_irradiance > vec3<f32>(0.0))) {
             let shadow_origin = hit_pos + geometric * 2e-3;
-            let sun_vis = trace_shadow_transmittance(shadow_origin, sun_sample_dir, SECONDARY_MAX_DISTANCE);
+            let sun_vis = trace_shadow_transmittance_impl(
+                shadow_origin,
+                sun_sample_dir,
+                SECONDARY_MAX_DISTANCE,
+                bounce == 0u,
+            );
             if (any(sun_vis > vec3<f32>(0.0))) {
                 let brdf = cook_torrance_brdf(n, v, sun_sample_dir, albedo, roughness, metallic, f0);
                 let pdf_bsdf_sun = eval_bsdf_pdf(n, v, sun_sample_dir, roughness, spec_prob);

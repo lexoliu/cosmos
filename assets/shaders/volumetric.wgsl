@@ -92,7 +92,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         t += dt;
         let p = origin + view * t;
         // Sample points are in open air, so no surface offset is needed.
-        let sun_vis = trace_shadow_transmittance(p, sun, SHADOW_DISTANCE);
+        // Half-resolution shafts use analytic canopy extinction to stay fast.
+        let sun_vis = trace_shadow_transmittance_coarse(p, sun, SHADOW_DISTANCE);
         if (any(sun_vis > vec3<f32>(0.0))) {
             accum += shaft_tint * sun_vis * phase * exp(-t * 0.018) * dt;
         }

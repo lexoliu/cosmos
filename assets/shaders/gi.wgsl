@@ -181,14 +181,18 @@ fn eval_bounce_radiance(
         let sun_d = light_table.sun_dir_radius.xyz;
         let raw_ndl = dot(n_s, sun_d);
         if (raw_ndl > 0.0) {
-            let sun_vis = trace_shadow_transmittance(x_s + n_s * eps, sun_d, GI_SHADOW_MAX_DISTANCE);
+            let sun_vis = trace_shadow_transmittance_coarse(
+                x_s + n_s * eps,
+                sun_d,
+                GI_SHADOW_MAX_DISTANCE,
+            );
             if (any(sun_vis > vec3<f32>(0.0))) {
                 rad += (hit_diffuse / RESTIR_PI) * light_table.sun_radiance_power.rgb * sun_vis * raw_ndl;
             }
         } else {
             let sub = material_subsurface_of(material);
             if (sub > 0.1) {
-                let back_vis = trace_shadow_transmittance(
+                let back_vis = trace_shadow_transmittance_coarse(
                     x_s - n_s * 0.15,
                     sun_d,
                     GI_SHADOW_MAX_DISTANCE,
@@ -208,13 +212,13 @@ fn eval_bounce_radiance(
     //     leaf clusters keep rich forest-green interior shading instead of 1-spp
     //     black crevices, while foliage in sealed underground caves stays dark.
     if (material_is_porous_foliage(material)) {
-        let up_vis = trace_shadow_transmittance(
+        let up_vis = trace_shadow_transmittance_coarse(
             x_s + n_s * eps,
             vec3<f32>(0.0, 1.0, 0.0),
             16.0,
         );
         if (any(up_vis > vec3<f32>(0.0))) {
-            rad += hit_diffuse * sky_radiance_indirect(vec3<f32>(0.0, 1.0, 0.0)) * up_vis * 0.65;
+            rad += hit_diffuse * sky_radiance_indirect(vec3<f32>(0.0, 1.0, 0.0)) * up_vis * 0.85;
         }
     }
 

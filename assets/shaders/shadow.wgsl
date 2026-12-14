@@ -110,8 +110,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Half the pixel's world-space footprint on this surface: the angle one
     // pixel subtends, carried out to the depth the surface sits at.
-    let pixel_radius = 0.5 * pos_depth.w * radians(params.camera_fov_degrees)
-        / f32(params.width);
+    // Porous 12.5 cm leaf micro-voxels disable tangential origin jitter so rays
+    // are never pushed sideways into neighbouring leaf clusters (still sampling
+    // the full solar disc for soft penumbrae).
+    let material = unpack_gbuffer_material(normal_material.w);
+    let pixel_radius = select(
+        0.5 * pos_depth.w * radians(params.camera_fov_degrees) / f32(params.width),
+        0.0,
+        material_is_porous_foliage(material),
+    );
 
     var lit = vec3<f32>(0.0);
     for (var tap = 0u; tap < taps; tap += 1u) {

@@ -1,7 +1,7 @@
 [[biome]]
 name = "desert"
-surface_material = 2
-subsurface_material = 3
+surface_material = 20
+subsurface_material = 2
 vegetation_density = 0.08
 tree_species = ["cactus"]
 creature_species = ["sand_worm"]
@@ -14,7 +14,7 @@ precipitation = 0.04
 
 [[biome]]
 name = "savanna"
-surface_material = 3
+surface_material = 19
 subsurface_material = 3
 vegetation_density = 0.3
 tree_species = ["oak"]
@@ -28,7 +28,7 @@ precipitation = 0.28
 
 [[biome]]
 name = "tropical_forest"
-surface_material = 6
+surface_material = 19
 subsurface_material = 3
 vegetation_density = 0.92
 tree_species = ["mangrove", "oak"]
@@ -42,7 +42,7 @@ precipitation = 0.96
 
 [[biome]]
 name = "grassland"
-surface_material = 3
+surface_material = 19
 subsurface_material = 3
 vegetation_density = 0.18
 tree_species = ["birch"]
@@ -56,7 +56,7 @@ precipitation = 0.24
 
 [[biome]]
 name = "temperate_forest"
-surface_material = 6
+surface_material = 19
 subsurface_material = 3
 vegetation_density = 0.84
 tree_species = ["oak", "birch"]
@@ -70,7 +70,7 @@ precipitation = 0.58
 
 [[biome]]
 name = "swamp"
-surface_material = 3
+surface_material = 19
 subsurface_material = 22
 vegetation_density = 0.72
 tree_species = ["mangrove"]
@@ -84,8 +84,8 @@ precipitation = 0.9
 
 [[biome]]
 name = "tundra"
-surface_material = 2
-subsurface_material = 2
+surface_material = 17
+subsurface_material = 3
 vegetation_density = 0.06
 tree_species = ["frost_pine"]
 creature_species = ["ice_bear"]
@@ -98,7 +98,7 @@ precipitation = 0.18
 
 [[biome]]
 name = "boreal_forest"
-surface_material = 2
+surface_material = 19
 subsurface_material = 3
 vegetation_density = 0.62
 tree_species = ["frost_pine"]
@@ -112,8 +112,8 @@ precipitation = 0.44
 
 [[biome]]
 name = "snow_forest"
-surface_material = 5
-subsurface_material = 2
+surface_material = 17
+subsurface_material = 3
 vegetation_density = 0.48
 tree_species = ["frost_pine"]
 creature_species = ["ice_bear", "wolf"]
@@ -126,8 +126,8 @@ precipitation = 0.54
 
 [[biome]]
 name = "ice_desert"
-surface_material = 5
-subsurface_material = 2
+surface_material = 17
+subsurface_material = 16
 vegetation_density = 0.02
 tree_species = ["frost_pine"]
 creature_species = ["ice_bear"]
@@ -140,8 +140,8 @@ precipitation = 0.08
 
 [[biome]]
 name = "taiga"
-surface_material = 2
-subsurface_material = 2
+surface_material = 17
+subsurface_material = 3
 vegetation_density = 0.38
 tree_species = ["frost_pine"]
 creature_species = ["wolf", "ice_bear"]
@@ -154,8 +154,8 @@ precipitation = 0.31
 
 [[biome]]
 name = "glacier"
-surface_material = 5
-subsurface_material = 5
+surface_material = 16
+subsurface_material = 16
 vegetation_density = 0.0
 tree_species = ["frost_pine"]
 creature_species = ["ice_bear"]

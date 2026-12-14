@@ -31,7 +31,8 @@ use cosmos_core::material::OpticalProps;
 use cosmos_render::shader::{resolved_source_for, sources};
 use cosmos_render::{
     ComputePresenter, ComputeShaderKind, KULLA_CONTY_LUT_SIZE, KullaContyLut, KullaContyLutData,
-    MaterialGpu, QualityTier, RenderScale, S64, S64Builder, request_device_with_optional_features,
+    MATERIAL_FLAG_POROUS_FOLIAGE, MATERIAL_FLAG_WOOD_BARK, MaterialGpu, QualityTier, RenderScale,
+    S64, S64Builder, request_device_with_optional_features,
 };
 
 struct ThreadWaker(thread::Thread);
@@ -898,5 +899,244 @@ fn zero_enable_f16_and_zero_allocation_drs_with_pbr_sss() {
         presenter.total_texture_allocations(),
         initial_allocs,
         "SSS + Kulla-Conty render graph must keep zero GPU texture reallocations across DRS transitions"
+    );
+}
+
+/// Verifies that porous foliage materials (`MATERIAL_FLAG_POROUS_FOLIAGE`):
+/// 1. Reveal open sky/background through 3D sub-voxel gaps (not solid opaque bricks),
+/// 2. Cast genuine dappled/attenuated shadows on the ground (darker than open sun,
+///    lighter than a solid opaque stone roof), and
+/// 3. Sway organically in atmospheric wind as `time_s` advances (moving both
+///    foliage silhouettes and cast shadows) while staying still at zero wind.
+#[test]
+fn porous_foliage_transparency_dappled_shadows_and_wind_sway() {
+    let gpu = shared_test_gpu();
+    let mut builder = S64Builder::new();
+
+    let mut leaves = translucent_material(
+        [0.16, 0.42, 0.12],
+        0.78,
+        1.42,
+        0.72,
+        [0.42, 0.14, 0.55],
+        0.65,
+        [0.34, 0.74, 0.16],
+    );
+    leaves.subsurface_color_pad[3] = MATERIAL_FLAG_POROUS_FOLIAGE;
+    let stone = opaque_material([0.52, 0.52, 0.54], 0.92, 0.0, 0.0, 1.54);
+    let palette = vec![MaterialGpu::empty(), leaves, stone];
+
+    // 1. Overhead canopy shadow test: stone floor at y = 4, overhead roofs at y = 11:
+    //    - x in 0..12: solid opaque stone roof
+    //    - x in 12..21: porous foliage canopy
+    //    - x in 21..32: open sunlit sky
+    let shadow_chunk = build_chunk_s64(&mut builder, |voxels| {
+        for z in 0..32u8 {
+            for x in 0..32u8 {
+                voxels[LocalPos::new(x, 4, z).to_index()] = 2;
+            }
+            for x in 0..12u8 {
+                voxels[LocalPos::new(x, 11, z).to_index()] = 2;
+            }
+            for x in 12..21u8 {
+                voxels[LocalPos::new(x, 11, z).to_index()] = 1;
+            }
+        }
+    });
+
+    let (vp_w, vp_h) = if gpu.is_cpu_adapter {
+        (64, 36)
+    } else {
+        (128, 72)
+    };
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, vp_w, vp_h);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &palette);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &shadow_chunk)
+        .expect("insert canopy shadow chunk");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+    presenter.set_camera_origin(16, 9, 25);
+    presenter.set_camera_offset(0.0, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, -0.45);
+    presenter.set_camera_fov_degrees(60.0);
+    presenter.set_sun_direction(0.0, 0.98, 0.20);
+    presenter.set_time_s(0.0);
+
+    let (w, h, hdr_t0) = presenter.render_and_readback_hdr_shaded(&gpu.device, &gpu.queue);
+    let stone_roof_shade = mean_rgb_region(
+        &hdr_t0,
+        w,
+        (w * 3) / 16,
+        (w * 5) / 16,
+        (h * 5) / 8,
+        (h * 7) / 8,
+    );
+    let canopy_shade = mean_rgb_region(
+        &hdr_t0,
+        w,
+        (w * 7) / 16,
+        (w * 9) / 16,
+        (h * 5) / 8,
+        (h * 7) / 8,
+    );
+    let open_sun = mean_rgb_region(
+        &hdr_t0,
+        w,
+        (w * 11) / 16,
+        (w * 13) / 16,
+        (h * 5) / 8,
+        (h * 7) / 8,
+    );
+
+    let stone_lum = luminance(stone_roof_shade);
+    let canopy_lum = luminance(canopy_shade);
+    let open_lum = luminance(open_sun);
+    assert!(
+        canopy_lum < open_lum * 0.85,
+        "porous foliage canopy must cast a real shadow below open sunlight: canopy={canopy_lum}, open={open_lum}"
+    );
+    assert!(
+        canopy_lum > stone_lum * 1.15,
+        "porous foliage canopy must transmit dappled/filtered light brighter than a solid stone roof: canopy={canopy_lum}, stone_roof={stone_lum}"
+    );
+
+    // 2. Wind sway animation on both canopy silhouettes and ground shadows.
+    presenter.set_wind_velocity([6.0, 0.0, 3.0]);
+    presenter.set_time_s(1.35);
+    let (_, _, hdr_wind) = presenter.render_and_readback_hdr_shaded(&gpu.device, &gpu.queue);
+    let mut wind_diff = 0.0f32;
+    for i in 0..hdr_t0.len() {
+        wind_diff += (hdr_t0[i][0] - hdr_wind[i][0]).abs()
+            + (hdr_t0[i][1] - hdr_wind[i][1]).abs()
+            + (hdr_t0[i][2] - hdr_wind[i][2]).abs();
+    }
+    let avg_wind_diff = wind_diff / (hdr_t0.len() as f32);
+    assert!(
+        avg_wind_diff > 0.005,
+        "advancing time with atmospheric wind must sway porous foliage and dappled shadows (avg_diff={avg_wind_diff})"
+    );
+
+    // Zero wind keeps foliage completely stationary.
+    presenter.set_wind_velocity([0.0, 0.0, 0.0]);
+    presenter.set_time_s(0.0);
+    let (_, _, hdr_still_a) = presenter.render_and_readback_hdr_shaded(&gpu.device, &gpu.queue);
+    presenter.set_time_s(1.35);
+    let (_, _, hdr_still_b) = presenter.render_and_readback_hdr_shaded(&gpu.device, &gpu.queue);
+    let mut still_diff = 0.0f32;
+    for i in 0..hdr_still_a.len() {
+        still_diff += (hdr_still_a[i][0] - hdr_still_b[i][0]).abs()
+            + (hdr_still_a[i][1] - hdr_still_b[i][1]).abs()
+            + (hdr_still_a[i][2] - hdr_still_b[i][2]).abs();
+    }
+    assert!(
+        still_diff / (hdr_still_a.len() as f32) < 0.02,
+        "zero-wind foliage must remain steady across time (avg_diff={})",
+        still_diff / (hdr_still_a.len() as f32)
+    );
+
+    // 3. Direct see-through porosity test: a 1-voxel-thick leaf wall reveals both
+    //    green leaf clusters and open sky pixels (zero alpha in shaded HDR buffer).
+    let wall_chunk = build_chunk_s64(&mut builder, |voxels| {
+        for y in 6..26u8 {
+            for x in 6..26u8 {
+                voxels[LocalPos::new(x, y, 14).to_index()] = 1;
+            }
+        }
+    });
+    presenter.scene_arena_mut().clear();
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &wall_chunk)
+        .expect("insert leaf wall");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+    presenter.set_camera_origin(16, 16, 22);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_time_s(0.0);
+
+    let (ww, wh, wall_hdr) = presenter.render_and_readback_hdr_shaded(&gpu.device, &gpu.queue);
+    let mut sky_pixels = 0u32;
+    let mut leaf_pixels = 0u32;
+    for y in (wh / 4)..((wh * 3) / 4) {
+        for x in (ww / 4)..((ww * 3) / 4) {
+            let px = wall_hdr[(y * ww + x) as usize];
+            if px[3] < 0.5 {
+                sky_pixels += 1;
+            } else {
+                leaf_pixels += 1;
+            }
+        }
+    }
+    let total = (sky_pixels + leaf_pixels).max(1) as f32;
+    let sky_frac = (sky_pixels as f32) / total;
+    assert!(
+        sky_frac > 0.05 && sky_frac < 0.70,
+        "1-voxel porous leaf wall must reveal open sky gaps while keeping lush leaf coverage (sky_frac={sky_frac:.3}, sky={sky_pixels}, leaf={leaf_pixels})"
+    );
+}
+
+/// Verifies that woody trunk materials (`MATERIAL_FLAG_WOOD_BARK`) render
+/// anisotropic vertically furrowed bark texture (stronger horizontal luminance
+/// variation across bark fissures than vertical variation along the trunk).
+#[test]
+fn wood_bark_renders_anisotropic_vertical_furrows() {
+    let gpu = shared_test_gpu();
+    let mut builder = S64Builder::new();
+
+    let mut wood = opaque_material([0.42, 0.27, 0.14], 0.92, 0.0, 0.0, 1.45);
+    wood.subsurface_color_pad[3] = MATERIAL_FLAG_WOOD_BARK;
+    let palette = vec![MaterialGpu::empty(), wood];
+
+    let trunk_chunk = build_chunk_s64(&mut builder, |voxels| {
+        for y in 6..26u8 {
+            for x in 12..20u8 {
+                voxels[LocalPos::new(x, y, 12).to_index()] = 1;
+            }
+        }
+    });
+
+    let dim = if gpu.is_cpu_adapter { 64 } else { 128 };
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, dim, dim);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &palette);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &trunk_chunk)
+        .expect("insert wood trunk chunk");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+    presenter.set_camera_origin(16, 16, 15);
+    presenter.set_camera_offset(0.0, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, 0.0);
+    // Raking horizontal sunlight highlights vertical bark furrows clearly.
+    presenter.set_sun_direction(0.75, 0.35, 0.56);
+
+    let (w, h, hdr) = presenter.render_and_readback_hdr_shaded(&gpu.device, &gpu.queue);
+    let x0 = (w * 3) / 8;
+    let x1 = (w * 5) / 8;
+    let y0 = (h * 3) / 8;
+    let y1 = (h * 5) / 8;
+
+    let mut horiz_grad_sum = 0.0f32;
+    let mut vert_grad_sum = 0.0f32;
+    let mut count = 0u32;
+    for y in y0..(y1 - 1) {
+        for x in x0..(x1 - 1) {
+            let c = hdr[(y * w + x) as usize];
+            let right = hdr[(y * w + x + 1) as usize];
+            let down = hdr[((y + 1) * w + x) as usize];
+            let l_center = luminance([c[0], c[1], c[2]]);
+            let l_right = luminance([right[0], right[1], right[2]]);
+            let l_down = luminance([down[0], down[1], down[2]]);
+            horiz_grad_sum += (l_right - l_center).abs();
+            vert_grad_sum += (l_down - l_center).abs();
+            count += 1;
+        }
+    }
+    let mean_horiz = horiz_grad_sum / (count.max(1) as f32);
+    let mean_vert = vert_grad_sum / (count.max(1) as f32);
+    assert!(
+        mean_horiz > 0.008 && mean_horiz > mean_vert * 1.35,
+        "wood bark must exhibit strong vertical furrow anisotropy (mean_horiz={mean_horiz:.4}, mean_vert={mean_vert:.4})"
     );
 }

@@ -26,10 +26,23 @@
 //!include "common/brdf.wgsl"
 //!include "procedural_tex.wgsl"
 
+fn ao_occluder_weight(world: vec3<i32>) -> f32 {
+    let mat = sample_scene(world).material;
+    if (mat == 0u) {
+        return 0.0;
+    }
+    let op = material_opacity_of(mat);
+    if (op < 0.95) {
+        return op * 0.35;
+    }
+    return 1.0;
+}
+
 /// Corner ambient occlusion: count occupied neighbours around the hit face.
 ///
-/// Eight traversal queries per shaded pixel, affordable because `voxel_occupied`
-/// is a hash lookup plus bit tests.
+/// Eight traversal queries per shaded pixel, affordable because `sample_scene`
+/// is a hash lookup plus bit tests. Transparent and porous materials contribute
+/// reduced occlusion so foliage and glass never darken adjacent ground like bricks.
 fn voxel_ao(hit_voxel: vec3<i32>, normal: vec3<f32>) -> f32 {
     let face_axis = vec3<i32>(
         i32(round(normal.x)),
@@ -47,16 +60,16 @@ fn voxel_ao(hit_voxel: vec3<i32>, normal: vec3<f32>) -> f32 {
     }
 
     let root = hit_voxel + face_axis;
-    var occupied: i32 = 0;
-    if (voxel_occupied(root + tangent_a)) { occupied += 1; }
-    if (voxel_occupied(root - tangent_a)) { occupied += 1; }
-    if (voxel_occupied(root + tangent_b)) { occupied += 1; }
-    if (voxel_occupied(root - tangent_b)) { occupied += 1; }
-    if (voxel_occupied(root + tangent_a + tangent_b)) { occupied += 1; }
-    if (voxel_occupied(root + tangent_a - tangent_b)) { occupied += 1; }
-    if (voxel_occupied(root - tangent_a + tangent_b)) { occupied += 1; }
-    if (voxel_occupied(root - tangent_a - tangent_b)) { occupied += 1; }
-    return mix(1.0, 0.55, f32(occupied) / 8.0);
+    var occupied = 0.0;
+    occupied += ao_occluder_weight(root + tangent_a);
+    occupied += ao_occluder_weight(root - tangent_a);
+    occupied += ao_occluder_weight(root + tangent_b);
+    occupied += ao_occluder_weight(root - tangent_b);
+    occupied += ao_occluder_weight(root + tangent_a + tangent_b);
+    occupied += ao_occluder_weight(root + tangent_a - tangent_b);
+    occupied += ao_occluder_weight(root - tangent_a + tangent_b);
+    occupied += ao_occluder_weight(root - tangent_a - tangent_b);
+    return mix(1.0, 0.55, occupied / 8.0);
 }
 
 fn safe_decode_normal(encoded: vec3<u32>) -> vec3<f32> {
@@ -174,10 +187,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // active emissive voxels, with Cook-Torrance GGX BRDF and S64 visibility).
     let direct = textureLoad(di_in, coord, 0).rgb;
 
-    // Voxel corner AO applies to near-field static L2 indirect illumination only;
-    // dynamic bodies and distant L1/L0 macro-voxels shade cleanly without static
-    // neighbour probes.
-    let ao = select(1.0, voxel_ao(voxel_pos, geometric), !is_dynamic && pos_depth.w <= 256.0);
+    // Voxel corner AO applies to near-field opaque static L2 geometry only;
+    // porous foliage already resolves 3D micro-voxel self-shadowing, and
+    // dynamic bodies / distant L1/L0 macro-voxels shade cleanly without it.
+    let ao = select(
+        1.0,
+        voxel_ao(voxel_pos, geometric),
+        !is_dynamic && pos_depth.w <= 256.0 && !material_is_porous_foliage(material),
+    );
 
     // Half-resolution ReSTIR GI (denoised) — zero fake unoccluded sky ambient so
     // sealed underground caves with zero emitters remain genuinely dark.

@@ -86,6 +86,31 @@ fn compiled_asset_bundle_covers_default_runtime_registries() {
         .expect("compiled biomes missing temperate_forest");
     assert!(biome.tree_species.iter().any(|species| species == "oak"));
 
+    for (_id, biome) in biomes.iter() {
+        let surface = materials
+            .get(biome.surface_material)
+            .expect("biome surface material must exist");
+        let subsurface = materials
+            .get(biome.subsurface_material)
+            .expect("biome subsurface material must exist");
+        assert_eq!(
+            surface.phase_at_293k,
+            cosmos_core::material::Phase::Solid,
+            "biome {} surface_material ({}) must be solid, not {:?}",
+            biome.name,
+            surface.display_name_key,
+            surface.phase_at_293k,
+        );
+        assert_eq!(
+            subsurface.phase_at_293k,
+            cosmos_core::material::Phase::Solid,
+            "biome {} subsurface_material ({}) must be solid, not {:?}",
+            biome.name,
+            subsurface.display_name_key,
+            subsurface.phase_at_293k,
+        );
+    }
+
     let start = planets
         .get_by_name("start")
         .expect("compiled planets missing start");

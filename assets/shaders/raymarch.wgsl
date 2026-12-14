@@ -9,6 +9,7 @@
 //!include "common/types.wgsl"
 
 @group(0) @binding(0) var<uniform> params: Params;
+//!include "common/material.wgsl"
 //!include "common/scene.wgsl"
 @group(0) @binding(2) var<storage, read_write> interaction_probe: InteractionProbe;
 @group(0) @binding(3) var pos_depth_out: texture_storage_2d<rgba32float, write>;
@@ -42,7 +43,7 @@ fn clear_interaction_probe() {
 /// so the client can target a block without re-tracing on the CPU.
 fn update_interaction_probe() {
     clear_interaction_probe();
-    let hit = trace_scene(camera_origin(), forward_dir(), PROBE_MAX_DISTANCE);
+    let hit = trace_scene_solid(camera_origin(), forward_dir(), PROBE_MAX_DISTANCE);
     if (!hit.hit) {
         return;
     }
@@ -113,6 +114,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var body_disp = vec3<f32>(0.0, 0.0, 0.0);
             if (hit.body_index != SCENE_NO_BODY) {
                 body_disp = dynamic_body_world_displacement(hit.body_index, surf_rel_curr);
+            } else if (material_is_porous_foliage(hit.material) && params.time_s > 0.0 && params.wind_strength > 1e-4) {
+                let world_hit = origin + surf_rel_curr;
+                let prev_t = max(params.time_s - params.delta_time_s, 0.0);
+                body_disp = foliage_wind_offset_at(world_hit, params.time_s)
+                    - foliage_wind_offset_at(world_hit, prev_t);
             } else {
                 body_disp = body_displacement_at(origin + surf_rel_curr);
             }

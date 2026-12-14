@@ -16,7 +16,7 @@ struct MaterialGpu {
     metallic_emission_opacity_ior: vec4<f32>,
     // rgb = volumetric absorption (m^-1), w = subsurface scattering factor [0, 1]
     absorption_subsurface: vec4<f32>,
-    // rgb = subsurface scattering color, w = reserved
+    // rgb = subsurface scattering color, w = optical flags (1.0 = porous foliage)
     subsurface_color_pad: vec4<f32>,
 }
 
@@ -71,6 +71,19 @@ fn material_subsurface_of(id: u32) -> f32 {
 
 fn material_subsurface_color_of(id: u32) -> vec3<f32> {
     return max(material_of(id).subsurface_color_pad.rgb, vec3<f32>(0.0));
+}
+
+/// True for rough, translucent foliage materials (e.g. leaves) that trace a
+/// deterministic 3D porous sub-voxel cluster structure with open air gaps.
+fn material_is_porous_foliage(id: u32) -> bool {
+    let flag = material_of(id).subsurface_color_pad.w;
+    return flag >= 0.5 && flag < 1.5;
+}
+
+/// True for woody tree-trunk / timber materials that shade with anisotropic
+/// vertical bark ridges on side faces and concentric growth rings on end grain.
+fn material_is_wood_bark(id: u32) -> bool {
+    return material_of(id).subsurface_color_pad.w >= 1.5;
 }
 
 /// Normal-incidence reflectance. Dielectrics derive F0 from the index of

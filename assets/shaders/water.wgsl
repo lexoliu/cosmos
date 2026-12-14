@@ -27,6 +27,9 @@
 
 const IOR_AIR: f32 = 1.0;
 const IOR_WATER: f32 = 1.333;
+/// Physical refractive indices of liquid water across R (656 nm), G (532 nm),
+/// and B (450 nm) for chromatic dispersion along the Snell's window critical rim.
+const IOR_WATER_RGB: vec3<f32> = vec3<f32>(1.331, 1.335, 1.343);
 /// Beer-Lambert spectral absorption coefficient (m^-1): red attenuates rapidly
 /// while blue-green penetrates metres deeper.
 const WATER_ABSORPTION: vec3<f32> = vec3<f32>(0.38, 0.13, 0.055);
@@ -208,11 +211,38 @@ fn underwater_caustics(world_pos: vec3<f32>, r_hat: vec3<f32>, sun: vec3<f32>, d
     return ridge * exp(-depth_m * 0.075) * sun_up;
 }
 
-/// Evaluate sky radiance for water reflection and Snell's window refraction,
-/// modulated by the planet's Bruneton transmittance LUT.
-fn water_sky_sample(dir: vec3<f32>) -> vec3<f32> {
+/// Evaluate sky radiance along `dir` relative to local planetary radial vertical
+/// `r_hat`, modulated by the planet's Bruneton transmittance LUT (zero hardcoded
+/// Cartesian up axis).
+fn water_sky_sample(dir: vec3<f32>, r_hat: vec3<f32>) -> vec3<f32> {
     let sun = sun_dir();
-    let base_sky = sky_radiance_ex(dir, true);
+    let elev = clamp(dot(dir, r_hat), -1.0, 1.0);
+    let height = clamp(elev * 0.5 + 0.5, 0.0, 1.0);
+    let zenith = mix(HORIZON_TINT, ZENITH_TINT, smoothstep(0.05, 0.85, height));
+    let cos_theta = clamp(dot(dir, sun), -1.0, 1.0);
+
+    var base_sky = zenith;
+    base_sky += RAYLEIGH_BETA * rayleigh_phase(cos_theta) * 12.0;
+    base_sky += SUN_TINT * henyey_greenstein(cos_theta, 0.78) * MIE_BETA * 6.0;
+    base_sky *= SKY_INTENSITY;
+
+    if (cos_theta > 0.9994) {
+        base_sky += SUN_TINT * 24.0;
+    } else if (cos_theta > 0.9982) {
+        let t = (cos_theta - 0.9982) / 0.0012;
+        base_sky += SUN_TINT * (3.5 + t * 12.0);
+    }
+
+    if (elev < 0.0) {
+        let depth = clamp(-elev, 0.0, 1.0);
+        base_sky = mix(base_sky, GROUND_TINT, depth * 0.85);
+    }
+
+    let sun_up = dot(sun, r_hat);
+    let day_factor = clamp(sun_up * 1.5 + 0.15, 0.04, 1.0);
+    base_sky = mix(NIGHT_TINT, base_sky * day_factor, day_factor);
+    base_sky = max(base_sky, vec3<f32>(0.0));
+
     if (atmo.wind_and_flags.w < 0.5) {
         return base_sky * 0.05;
     }
@@ -220,11 +250,14 @@ fn water_sky_sample(dir: vec3<f32>) -> vec3<f32> {
     let top_r = max(atmo.atmo_radii_scales.x, bottom_r + 1.0);
     let origin_p = -atmo.planet_center_radius.xyz;
     let r = max(length(origin_p), bottom_r);
-    let up = origin_p / max(r, 1.0);
-    let sun_mu = dot(up, sun);
+    let sun_mu = sun_up;
     let t_uv = transmittance_lut_uv(r, sun_mu, bottom_r, top_r);
     let sun_trans = textureSampleLevel(transmittance_lut, linear_sampler, t_uv, 0.0).rgb;
-    let tint = mix(vec3<f32>(0.55, 0.65, 0.85), sun_trans * 1.35, 0.55);
+    // Near the horizon (low `elev`), longer atmospheric path reddens/softens the refracted sky.
+    let view_t_uv = transmittance_lut_uv(r, max(elev, 0.0), bottom_r, top_r);
+    let view_trans = textureSampleLevel(transmittance_lut, linear_sampler, view_t_uv, 0.0).rgb;
+    let tint = mix(vec3<f32>(0.55, 0.65, 0.85), sun_trans * 1.35, 0.55)
+        * mix(vec3<f32>(0.45, 0.52, 0.62), vec3<f32>(1.0), clamp(view_trans, vec3<f32>(0.0), vec3<f32>(1.0)));
     return max(base_sky * tint, vec3<f32>(0.0));
 }
 
@@ -237,25 +270,29 @@ fn water_absorption_coeff() -> vec3<f32> {
 }
 
 /// Shade a submerged solid voxel hit with Beer-Lambert depth absorption,
-/// underwater caustics, and Henyey-Greenstein forward-scattering fog.
+/// shadow-gated underwater caustics, and Henyey-Greenstein forward-scattering fog.
 fn shade_submerged(
     hit: WaterTraceHit,
     ray_origin: vec3<f32>,
     ray_dir: vec3<f32>,
     r_hat: vec3<f32>,
+    surface_sun_vis: vec3<f32>,
 ) -> vec3<f32> {
     let sun = sun_dir();
     let daylight = max(dot(sun, r_hat), 0.0);
     let cos_theta = clamp(dot(ray_dir, sun), -1.0, 1.0);
     let hg = henyey_greenstein(cos_theta, 0.72);
-    let fog_radiance = WATER_SCATTER_TINT * (0.25 + 1.85 * daylight) * (0.65 + 2.2 * hg);
+    let vis_luma = dot(surface_sun_vis, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let fog_radiance = WATER_SCATTER_TINT
+        * (0.14 + 1.15 * daylight * vis_luma)
+        * (0.65 + 1.8 * hg);
 
     let d = max(hit.distance, 0.0);
     let absorption = water_absorption_coeff();
     let beer = exp(-d * absorption);
 
     if (hit.kind != 1u) {
-        return fog_radiance * (vec3<f32>(1.0) - beer) + WATER_SCATTER_TINT * 0.25 * beer;
+        return fog_radiance * (vec3<f32>(1.0) - beer) + WATER_SCATTER_TINT * 0.18 * beer;
     }
 
     let hit_pos = ray_origin + ray_dir * d;
@@ -264,15 +301,46 @@ fn shade_submerged(
     let emission = albedo * material_emission_of(hit.material);
     let n_dot_l = max(dot(n, sun), 0.0);
 
-    // Estimate vertical water column above the seabed point for solar attenuation + caustics.
+    // Physical shadow + Beer-Lambert water-column transmittance toward the sun so
+    // submerged terrain under trees, cliffs, or caves stays properly shadowed.
+    let sun_vis = trace_shadow_transmittance(hit_pos + n * 0.025, sun, 64.0);
     let caustics = underwater_caustics(hit_pos, r_hat, sun, d);
-    let sun_atten = exp(-d * absorption * 0.5);
-    let direct = (albedo / SKY_PI) * atmo.solar_irradiance_alt.rgb * sun_atten * daylight
-        * (n_dot_l * (0.75 + 1.45 * caustics) + 0.12);
-    let ambient = albedo * WATER_SCATTER_TINT * (0.35 + 0.65 * daylight);
+    let direct = (albedo / SKY_PI) * atmo.solar_irradiance_alt.rgb * sun_vis * daylight
+        * (n_dot_l * (0.75 + 1.45 * caustics));
+    let ambient = albedo * WATER_SCATTER_TINT * (0.18 + 0.55 * daylight * vis_luma);
     let seabed = direct + ambient + emission;
 
     return seabed * beer + fog_radiance * (vec3<f32>(1.0) - beer);
+}
+
+/// Evaluate an above-water ray (used for both surface reflection and underwater
+/// Snell's window refraction): traces the S64 scene (including porous foliage,
+/// overhangs, cliffs, and dynamic bodies) before falling back to the physical
+/// radial sky.
+fn trace_water_above_surface(
+    entry_pos: vec3<f32>,
+    ray_dir: vec3<f32>,
+    out_normal: vec3<f32>,
+    r_hat: vec3<f32>,
+) -> vec3<f32> {
+    let start = entry_pos + out_normal * 0.04;
+    let hit = trace_scene(start, ray_dir, 96.0);
+    if (!hit.hit) {
+        return water_sky_sample(ray_dir, r_hat);
+    }
+    let hit_pos = start + ray_dir * hit.distance;
+    let hit_n = normalize(vec3<f32>(hit.normal));
+    let albedo = material_albedo_of(hit.material);
+    let emission = albedo * material_emission_of(hit.material);
+    let sun = sun_dir();
+    let n_dot_l = max(dot(hit_n, sun), 0.0);
+    var direct = vec3<f32>(0.0);
+    if (n_dot_l > 0.0) {
+        let vis = trace_shadow_transmittance(hit_pos + hit_n * 0.02, sun, 64.0);
+        direct = (albedo / SKY_PI) * atmo.solar_irradiance_alt.rgb * vis * n_dot_l;
+    }
+    let amb = albedo * sky_radiance_indirect(hit_n) * 0.55;
+    return max(direct + amb + emission, vec3<f32>(0.0));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -297,37 +365,80 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let daylight = max(dot(sun, r_hat), 0.0);
         let cos_theta = clamp(dot(view, sun), -1.0, 1.0);
         let hg = henyey_greenstein(cos_theta, 0.72);
-        let fog_radiance = WATER_SCATTER_TINT * (0.25 + 1.85 * daylight) * (0.65 + 2.2 * hg);
+        let cam_sun_vis = trace_shadow_transmittance(origin, sun, 64.0);
+        let cam_vis_luma = dot(cam_sun_vis, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let fog_radiance = WATER_SCATTER_TINT * (0.14 + 1.15 * daylight * cam_vis_luma) * (0.65 + 1.8 * hg);
 
         if (hit.kind == 2u) {
             // Ray exited water into air — evaluate water surface seen from below:
-            // Snell's window at shallow angles, Total Internal Reflection (TIR) at steep angles.
+            // Snell's window (compressing the 180° above-water hemisphere into the
+            // 48.6° critical cone with Cauchy R/G/B chromatic dispersion, tracing
+            // overhead trees/cliffs + radial sky) and 100% Total Internal Reflection
+            // (TIR) outside the critical angle.
             let exit_pos = origin + view * hit.distance;
             let surf_up = radial_up_at(exit_pos);
-            let n_wave = radial_gerstner_normal(exit_pos, surf_up);
-            let n_down = -n_wave;
+            let exit_face = normalize(vec3<f32>(hit.normal));
+            // `hit.normal` from `trace_water_medium` points back into the water (`-step_sign`),
+            // so the outward air-side normal is `-exit_face` on vertical waterfall walls and
+            // `+radial_gerstner_normal` on the free top water surface.
+            let is_top_surface = abs(dot(exit_face, surf_up)) > 0.5 || dot(exit_face, exit_face) < 0.5;
+            let raw_out = select(-exit_face, radial_gerstner_normal(exit_pos, surf_up), is_top_surface);
+            let n_out = select(raw_out, -raw_out, dot(raw_out, view) < 0.0);
+            let n_down = -n_out;
 
             let cos_i = max(dot(-view, n_down), 0.0);
-            let eta = IOR_WATER / IOR_AIR;
-            let sin2_t = eta * eta * max(1.0 - cos_i * cos_i, 0.0);
-            let fresnel = fresnel_dielectric_exact(cos_i, IOR_WATER, IOR_AIR);
+            let sin_i2 = max(1.0 - cos_i * cos_i, 0.0);
 
             // Internal reflection ray bouncing back down into the underwater volume.
             let r_tir = reflect(view, n_down);
             let tir_hit = trace_water_medium(exit_pos + r_tir * 0.08, r_tir, MAX_WATER_TRACE_DIST);
-            let internal_col = shade_submerged(tir_hit, exit_pos + r_tir * 0.08, r_tir, surf_up);
+            let internal_col = shade_submerged(tir_hit, exit_pos + r_tir * 0.08, r_tir, surf_up, cam_sun_vis);
 
-            var surf_col = internal_col;
-            if (sin2_t < 1.0) {
-                // Inside Snell's window: refract into sky above and blend via Fresnel.
-                let refr_sky = normalize(refract(view, n_down, eta));
-                let sky_col = water_sky_sample(refr_sky);
-                surf_col = mix(sky_col, internal_col, fresnel);
+            // Exact unpolarized Fresnel reflectance per RGB wavelength (returns 1.0 in TIR).
+            let fr = fresnel_dielectric_exact(cos_i, IOR_WATER_RGB.r, IOR_AIR);
+            let fg = fresnel_dielectric_exact(cos_i, IOR_WATER_RGB.g, IOR_AIR);
+            let fb = fresnel_dielectric_exact(cos_i, IOR_WATER_RGB.b, IOR_AIR);
+            let fresnel_rgb = vec3<f32>(fr, fg, fb);
+
+            let eta_r = IOR_WATER_RGB.r / IOR_AIR;
+            let eta_g = IOR_WATER_RGB.g / IOR_AIR;
+            let eta_b = IOR_WATER_RGB.b / IOR_AIR;
+            let sin2_t_r = eta_r * eta_r * sin_i2;
+            let sin2_t_g = eta_g * eta_g * sin_i2;
+            let sin2_t_b = eta_b * eta_b * sin_i2;
+
+            var refr_rgb = internal_col;
+            if (sin2_t_r < 1.0) {
+                // Primary refracted ray (green/mean channel when inside its cone, else red rim)
+                // traces overhead terrain/trees/cliffs as well as the physical radial sky.
+                let primary_eta = select(eta_r, eta_g, sin2_t_g < 1.0);
+                let refr_primary = normalize(refract(view, n_down, primary_eta));
+                let above_col = trace_water_above_surface(exit_pos, refr_primary, n_out, surf_up);
+
+                // Near the critical boundary (`sin^2(theta_t) > 0.72`), evaluate distinct
+                // red and blue Snell directions for physical prismatic rim dispersion.
+                if (sin2_t_r > 0.72) {
+                    let dir_r = normalize(refract(view, n_down, eta_r));
+                    let col_r = water_sky_sample(dir_r, surf_up).r;
+                    let col_g = select(internal_col.g, above_col.g, sin2_t_g < 1.0);
+                    var col_b = internal_col.b;
+                    if (sin2_t_b < 1.0) {
+                        let dir_b = normalize(refract(view, n_down, eta_b));
+                        col_b = water_sky_sample(dir_b, surf_up).b;
+                    }
+                    // Blend dispersed sky with traced overhead geometry occlusion.
+                    let sky_lum = max(dot(water_sky_sample(refr_primary, surf_up), vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+                    let geo_ratio = clamp(dot(above_col, vec3<f32>(0.2126, 0.7152, 0.0722)) / sky_lum, 0.0, 1.0);
+                    refr_rgb = mix(above_col, vec3<f32>(col_r, col_g, col_b), geo_ratio);
+                } else {
+                    refr_rgb = above_col;
+                }
             }
 
+            let surf_col = mix(refr_rgb, internal_col, fresnel_rgb);
             let beer = exp(-hit.distance * water_absorption_coeff());
             // Underwater light-shaft glow near the sun direction.
-            let shaft = atmo.solar_irradiance_alt.rgb * 0.06 * daylight * hg * (1.0 - beer.b);
+            let shaft = atmo.solar_irradiance_alt.rgb * cam_sun_vis * 0.06 * daylight * hg * (1.0 - beer.b);
             let final_col = surf_col * beer + fog_radiance * (vec3<f32>(1.0) - beer) + shaft;
             // Alpha = 2.0 marks an underwater pixel so atmosphere & clouds pass it through untouched.
             textureStore(hdr_out, coord, vec4<f32>(max(final_col, vec3<f32>(0.0)), 2.0));
@@ -335,8 +446,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         // Submerged view of seabed or deep underwater fog.
-        let sub_col = shade_submerged(hit, origin, view, r_hat);
-        let shaft = atmo.solar_irradiance_alt.rgb * 0.05 * daylight * hg;
+        let sub_col = shade_submerged(hit, origin, view, r_hat, cam_sun_vis);
+        let shaft = atmo.solar_irradiance_alt.rgb * cam_sun_vis * 0.05 * daylight * hg;
         textureStore(hdr_out, coord, vec4<f32>(max(sub_col + shaft, vec3<f32>(0.0)), 2.0));
         return;
     }
@@ -361,13 +472,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cos_v = max(dot(-view, n), 0.001);
     let fresnel = fresnel_dielectric_exact(cos_v, IOR_AIR, IOR_WATER);
 
-    // Reflection: sky + sharp GGX-style solar glint on wave facets.
+    // Reflection: trace scene geometry (trees, cliffs) before sky fallback,
+    // plus shadow-gated GGX-style solar glint on wave facets.
     let refl_dir = reflect(view, n);
-    let reflected_sky = water_sky_sample(refl_dir);
+    let reflected_col = trace_water_above_surface(entry_pos, refl_dir, n, r_hat);
     let sun = sun_dir();
+    let surf_sun_vis = trace_shadow_transmittance(entry_pos + n * 0.03, sun, 96.0);
     let half_vec = normalize(sun - view);
     let n_dot_h = max(dot(n, half_vec), 0.0);
     let sun_glint = atmo.solar_irradiance_alt.rgb
+        * surf_sun_vis
         * pow(n_dot_h, 256.0)
         * max(dot(sun, r_hat), 0.0)
         * 4.0;
@@ -376,8 +490,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let refr_dir = normalize(refract(view, n, IOR_AIR / IOR_WATER));
     let refr_origin = entry_pos + refr_dir * 0.06;
     let refr_hit = trace_water_medium(refr_origin, refr_dir, MAX_WATER_TRACE_DIST);
-    let refracted_col = shade_submerged(refr_hit, refr_origin, refr_dir, r_hat);
+    let refracted_col = shade_submerged(refr_hit, refr_origin, refr_dir, r_hat, surf_sun_vis);
 
-    let water_col = mix(refracted_col, reflected_sky, fresnel) + sun_glint * (0.25 + 0.75 * fresnel);
+    let water_col = mix(refracted_col, reflected_col, fresnel) + sun_glint * (0.25 + 0.75 * fresnel);
     textureStore(hdr_out, coord, vec4<f32>(max(water_col, vec3<f32>(0.0)), 1.0));
 }

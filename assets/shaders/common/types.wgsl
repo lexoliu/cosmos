@@ -60,9 +60,12 @@ struct Params {
     cloud_steps: u32,
     /// Material id treated as liquid water when opacity < 0.95 (default 5).
     water_material_id: u32,
-    _pad_atmo0: u32,
-    _pad_atmo1: u32,
-    _pad_atmo2: u32,
+    /// Horizontal planetary wind velocity X component (m/s, 0 in vacuum).
+    wind_x: f32,
+    /// Horizontal planetary wind velocity Z component (m/s, 0 in vacuum).
+    wind_z: f32,
+    /// Normalized foliage wind sway amplitude (`0.0` in vacuum or zero wind).
+    wind_strength: f32,
 }
 
 /// Dynamic `VoxelBody` motion region for body-relative motion vector emission.

@@ -9,8 +9,22 @@
 //! four `vec4<f32>`s, 64 bytes, 16-byte aligned.
 
 use bytemuck::{Pod, Zeroable};
-use cosmos_core::material::{MaterialRegistry, OpticalProps};
+use cosmos_core::material::{MaterialRegistry, OpticalProps, Phase};
 use cosmos_core::voxel::MaterialId;
+
+/// Optical flag marking rough, translucent foliage materials (such as leaves).
+///
+/// Stored in the fourth lane of [`MaterialGpu::subsurface_color_pad`] so
+/// shaders ray-march a deterministic 3D porous sub-voxel cluster structure
+/// with wind sway rather than a flat solid cube.
+pub const MATERIAL_FLAG_POROUS_FOLIAGE: f32 = 1.0;
+
+/// Optical flag marking woody tree-trunk / timber materials (`material.wood`).
+///
+/// Stored in the fourth lane of [`MaterialGpu::subsurface_color_pad`] so
+/// procedural surface evaluation renders anisotropic furrowed bark on vertical
+/// trunk faces and concentric growth rings on cut end-grain faces.
+pub const MATERIAL_FLAG_WOOD_BARK: f32 = 2.0;
 
 /// One palette entry carrying every field of [`OpticalProps`].
 ///
@@ -28,7 +42,8 @@ pub struct MaterialGpu {
     pub metallic_emission_opacity_ior: [f32; 4],
     /// `rgb` = volumetric Beer-Lambert absorption (m⁻¹), `w` = subsurface factor `[0, 1]`.
     pub absorption_subsurface: [f32; 4],
-    /// `rgb` = subsurface scattering tint, `w` = reserved (`0.0`).
+    /// `rgb` = subsurface scattering tint, `w` = optical material flags (`0.0` =
+    /// solid/continuous medium, `1.0` = porous foliage cluster).
     pub subsurface_color_pad: [f32; 4],
 }
 
@@ -96,7 +111,18 @@ pub fn build_material_palette(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
             palette.push(MaterialGpu::empty());
             continue;
         };
-        palette.push(MaterialGpu::from_optical(&def.optical));
+        let mut gpu = MaterialGpu::from_optical(&def.optical);
+        if def.display_name_key.as_ref() == "material.wood" {
+            gpu.subsurface_color_pad[3] = MATERIAL_FLAG_WOOD_BARK;
+        } else if def.phase_at_293k == Phase::Solid
+            && def.optical.opacity > 0.0
+            && def.optical.opacity < 0.95
+            && def.optical.roughness >= 0.5
+            && def.optical.subsurface > 0.25
+        {
+            gpu.subsurface_color_pad[3] = MATERIAL_FLAG_POROUS_FOLIAGE;
+        }
+        palette.push(gpu);
     }
     // Index 0 is the empty material regardless of what the registry says, so
     // shading a hole never lights up.
@@ -187,25 +213,43 @@ mod tests {
                 ],
                 "{name}: absorption/subsurface mismatch"
             );
+            let expected_flag = if name == "wood" {
+                super::MATERIAL_FLAG_WOOD_BARK
+            } else {
+                0.0
+            };
             assert_eq!(
                 entry.subsurface_color_pad,
                 [
                     def.optical.subsurface_color[0],
                     def.optical.subsurface_color[1],
                     def.optical.subsurface_color[2],
-                    0.0,
+                    expected_flag,
                 ],
                 "{name}: subsurface_color mismatch"
             );
         }
 
-        // Verify water's non-zero translucency fields survived intact.
+        // Verify water's non-zero translucency fields survived intact without foliage flag.
         let water_id = registry.id_of("water").expect("water exists");
         let water_gpu = palette[usize::from(water_id)];
         assert!(water_gpu.metallic_emission_opacity_ior[2] < 1.0);
         assert!(water_gpu.absorption_subsurface[0] > 0.0);
         assert!(water_gpu.absorption_subsurface[3] > 0.0);
         assert!(water_gpu.subsurface_color_pad[2] > 0.0);
+        assert_eq!(water_gpu.subsurface_color_pad[3], 0.0);
+
+        // Leaves are solid, rough, partially opaque foliage with subsurface scattering.
+        let leaves_id = registry.id_of("leaves").expect("leaves exists");
+        assert_eq!(
+            palette[usize::from(leaves_id)].subsurface_color_pad[3],
+            super::MATERIAL_FLAG_POROUS_FOLIAGE
+        );
+        // Smooth translucent media (ice, glass) stay continuous slabs.
+        let ice_id = registry.id_of("ice").expect("ice exists");
+        let glass_id = registry.id_of("glass").expect("glass exists");
+        assert_eq!(palette[usize::from(ice_id)].subsurface_color_pad[3], 0.0);
+        assert_eq!(palette[usize::from(glass_id)].subsurface_color_pad[3], 0.0);
     }
 
     #[test]

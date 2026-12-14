@@ -769,9 +769,273 @@ fn trace_dynamic_bodies(
     return best;
 }
 
+/// Sub-voxel resolution along each axis for porous foliage clusters (`8^3`, 12.5 cm micro-voxels).
+const FOLIAGE_SUB_RES: i32 = 8;
+const FOLIAGE_SUB_MAX_STEPS: u32 = 24u;
+
+fn foliage_hash3(cell: vec3<i32>) -> f32 {
+    var h = (u32(cell.x) * 0x9E3779B1u)
+        ^ (u32(cell.y) * 0x85EBCA77u)
+        ^ (u32(cell.z) * 0xC2B2AE3Du);
+    h = (h ^ (h >> 16u)) * 0x45D9F3Bu;
+    h = h ^ (h >> 16u);
+    return f32(h & 0x00FFFFFFu) / 16777216.0;
+}
+
+fn foliage_value_noise(p: vec3<f32>) -> f32 {
+    let i = vec3<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let n000 = foliage_hash3(i + vec3<i32>(0, 0, 0));
+    let n100 = foliage_hash3(i + vec3<i32>(1, 0, 0));
+    let n010 = foliage_hash3(i + vec3<i32>(0, 1, 0));
+    let n110 = foliage_hash3(i + vec3<i32>(1, 1, 0));
+    let n001 = foliage_hash3(i + vec3<i32>(0, 0, 1));
+    let n101 = foliage_hash3(i + vec3<i32>(1, 0, 1));
+    let n011 = foliage_hash3(i + vec3<i32>(0, 1, 1));
+    let n111 = foliage_hash3(i + vec3<i32>(1, 1, 1));
+    let nx00 = mix(n000, n100, u.x);
+    let nx10 = mix(n010, n110, u.x);
+    let nx01 = mix(n001, n101, u.x);
+    let nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+/// Smooth traveling wind displacement (metres) for porous foliage clusters at
+/// continuous world position `p` and simulation time `time_s`.
+/// Coupled to the active planet's wind vector (`params.wind_x/z/strength`);
+/// exact zero in vacuum or at `time_s <= 0.0`.
+fn foliage_wind_offset_at(p: vec3<f32>, time_s: f32) -> vec3<f32> {
+    let strength = params.wind_strength;
+    if (time_s <= 0.0 || strength <= 1e-4) {
+        return vec3<f32>(0.0);
+    }
+    let w_raw = vec2<f32>(params.wind_x, params.wind_z);
+    let w_len = length(w_raw);
+    let w_dir = select(vec2<f32>(0.90, 0.436), w_raw / max(w_len, 1e-4), w_len > 1e-4);
+    let w_perp = vec2<f32>(-w_dir.y, w_dir.x);
+
+    let along = dot(p.xz, w_dir);
+    let across = dot(p.xz, w_perp);
+    // Traveling low-frequency wind gust envelope across the forest canopy.
+    let gust = 0.65 + 0.35 * sin(time_s * 0.55 - along * 0.08 + across * 0.04);
+    let amp = strength * gust;
+
+    let phase_sway = time_s * 2.0 - along * 0.42 + p.y * 0.24;
+    let phase_flutter = time_s * 3.8 + p.x * 1.15 - p.z * 0.95 + p.y * 0.72;
+    let sway_along = (sin(phase_sway) * 0.16 + sin(phase_flutter) * 0.05) * amp;
+    let sway_across = (cos(phase_sway * 0.87 + 1.2) * 0.08 + cos(phase_flutter * 1.13) * 0.035) * amp;
+    let sway_y = sin(phase_sway * 1.35 + 0.6) * 0.035 * amp;
+
+    let horiz = w_dir * sway_along + w_perp * sway_across;
+    return vec3<f32>(horiz.x, sway_y, horiz.y);
+}
+
+/// Deterministic 3D clustered foliage occupancy for sub-voxel `(voxel, sub)`.
+/// Evaluated in continuous world-space micro-coordinates (wrapped modulo 4096
+/// to preserve exact f32 precision at planetary coordinates) with smooth wind
+/// sway advection so adjacent leaf voxels form cohesive organic leaf clusters
+/// with real air gaps and synchronized swaying shadows.
+fn foliage_micro_solid(voxel: vec3<i32>, sub: vec3<i32>, opacity: f32) -> bool {
+    let m = (voxel * FOLIAGE_SUB_RES + sub) & vec3<i32>(4095);
+    let p_base = (vec3<f32>(m) + vec3<f32>(0.5)) * (1.0 / f32(FOLIAGE_SUB_RES));
+    let p = p_base - foliage_wind_offset_at(p_base, params.time_s);
+    let clump = foliage_value_noise(p * 2.25);
+    let twig = foliage_value_noise(p * 5.0 + vec3<f32>(19.3, 7.1, 31.7));
+    let density = clump * 0.68 + twig * 0.32;
+    let threshold = mix(0.66, 0.42, clamp(opacity, 0.0, 1.0));
+    return density >= threshold;
+}
+
+fn default_face_normal(dir: vec3<f32>, step_sign: vec3<i32>) -> vec3<i32> {
+    let ad = abs(dir);
+    if (ad.x >= ad.y && ad.x >= ad.z) {
+        return vec3<i32>(-step_sign.x, 0, 0);
+    }
+    if (ad.y >= ad.z) {
+        return vec3<i32>(0, -step_sign.y, 0);
+    }
+    return vec3<i32>(0, 0, -step_sign.z);
+}
+
+/// Exact integer-cell micro-DDA through an 8x8x8 porous foliage voxel.
+/// Returns a hit on the first solid leaf micro-voxel, or a miss if the ray
+/// passes cleanly through open air gaps inside the voxel.
+fn trace_foliage_voxel_hit(
+    voxel: vec3<i32>,
+    origin_cell: vec3<i32>,
+    origin_frac: vec3<f32>,
+    dir: vec3<f32>,
+    t_enter: f32,
+    entry_normal: vec3<i32>,
+    max_distance: f32,
+    material: u32,
+) -> RayHit {
+    let inv_sub = 1.0 / f32(FOLIAGE_SUB_RES);
+    let v_rel = vec3<f32>(voxel - origin_cell);
+    let enter_local = clamp(
+        origin_frac + dir * t_enter - v_rel,
+        vec3<f32>(0.0),
+        vec3<f32>(0.99999),
+    );
+    var sub = clamp(
+        vec3<i32>(floor(enter_local * f32(FOLIAGE_SUB_RES))),
+        vec3<i32>(0),
+        vec3<i32>(FOLIAGE_SUB_RES - 1),
+    );
+    let step_sign = vec3<i32>(axis_sign(dir.x), axis_sign(dir.y), axis_sign(dir.z));
+    let opacity = material_opacity_of(material);
+    var t_curr = t_enter;
+    var sub_n = entry_normal;
+
+    for (var s = 0u; s < FOLIAGE_SUB_MAX_STEPS; s += 1u) {
+        if (foliage_micro_solid(voxel, sub, opacity)) {
+            var hit_n = sub_n;
+            if (hit_n.x == 0 && hit_n.y == 0 && hit_n.z == 0) {
+                hit_n = default_face_normal(dir, step_sign);
+            }
+            return RayHit(true, voxel, hit_n, vec3<f32>(hit_n), t_curr, material, SCENE_NO_BODY);
+        }
+
+        var t_axis = vec3<f32>(1e30, 1e30, 1e30);
+        if (abs(dir.x) > 1e-6) {
+            let bound = v_rel.x + f32(select(sub.x, sub.x + 1, dir.x > 0.0)) * inv_sub;
+            t_axis.x = (bound - origin_frac.x) / dir.x;
+        }
+        if (abs(dir.y) > 1e-6) {
+            let bound = v_rel.y + f32(select(sub.y, sub.y + 1, dir.y > 0.0)) * inv_sub;
+            t_axis.y = (bound - origin_frac.y) / dir.y;
+        }
+        if (abs(dir.z) > 1e-6) {
+            let bound = v_rel.z + f32(select(sub.z, sub.z + 1, dir.z > 0.0)) * inv_sub;
+            t_axis.z = (bound - origin_frac.z) / dir.z;
+        }
+
+        if (t_axis.x <= t_axis.y && t_axis.x <= t_axis.z) {
+            t_curr = max(t_axis.x, t_curr);
+            if (t_curr > max_distance) {
+                break;
+            }
+            sub.x += step_sign.x;
+            sub_n = vec3<i32>(-step_sign.x, 0, 0);
+            if (sub.x < 0 || sub.x >= FOLIAGE_SUB_RES) {
+                break;
+            }
+        } else if (t_axis.y <= t_axis.z) {
+            t_curr = max(t_axis.y, t_curr);
+            if (t_curr > max_distance) {
+                break;
+            }
+            sub.y += step_sign.y;
+            sub_n = vec3<i32>(0, -step_sign.y, 0);
+            if (sub.y < 0 || sub.y >= FOLIAGE_SUB_RES) {
+                break;
+            }
+        } else {
+            t_curr = max(t_axis.z, t_curr);
+            if (t_curr > max_distance) {
+                break;
+            }
+            sub.z += step_sign.z;
+            sub_n = vec3<i32>(0, 0, -step_sign.z);
+            if (sub.z < 0 || sub.z >= FOLIAGE_SUB_RES) {
+                break;
+            }
+        }
+    }
+
+    return scene_ray_miss();
+}
+
+/// March a shadow ray through an 8x8x8 porous foliage voxel, returning RGB
+/// Beer-Lambert transmittance across the solid leaf clusters intersected
+/// (`vec3(1.0)` when the ray passes entirely through open air gaps).
+fn trace_foliage_voxel_shadow_transmittance(
+    voxel: vec3<i32>,
+    origin_cell: vec3<i32>,
+    origin_frac: vec3<f32>,
+    dir: vec3<f32>,
+    t_enter: f32,
+    max_distance: f32,
+    material: u32,
+) -> vec3<f32> {
+    let inv_sub = 1.0 / f32(FOLIAGE_SUB_RES);
+    let v_rel = vec3<f32>(voxel - origin_cell);
+    let enter_local = clamp(
+        origin_frac + dir * t_enter - v_rel,
+        vec3<f32>(0.0),
+        vec3<f32>(0.99999),
+    );
+    var sub = clamp(
+        vec3<i32>(floor(enter_local * f32(FOLIAGE_SUB_RES))),
+        vec3<i32>(0),
+        vec3<i32>(FOLIAGE_SUB_RES - 1),
+    );
+    let step_sign = vec3<i32>(axis_sign(dir.x), axis_sign(dir.y), axis_sign(dir.z));
+    let opacity = material_opacity_of(material);
+    var t_curr = t_enter;
+    var solid_dist = 0.0;
+
+    for (var s = 0u; s < FOLIAGE_SUB_MAX_STEPS; s += 1u) {
+        var t_axis = vec3<f32>(1e30, 1e30, 1e30);
+        if (abs(dir.x) > 1e-6) {
+            let bound = v_rel.x + f32(select(sub.x, sub.x + 1, dir.x > 0.0)) * inv_sub;
+            t_axis.x = (bound - origin_frac.x) / dir.x;
+        }
+        if (abs(dir.y) > 1e-6) {
+            let bound = v_rel.y + f32(select(sub.y, sub.y + 1, dir.y > 0.0)) * inv_sub;
+            t_axis.y = (bound - origin_frac.y) / dir.y;
+        }
+        if (abs(dir.z) > 1e-6) {
+            let bound = v_rel.z + f32(select(sub.z, sub.z + 1, dir.z > 0.0)) * inv_sub;
+            t_axis.z = (bound - origin_frac.z) / dir.z;
+        }
+
+        var t_next = min(t_axis.x, min(t_axis.y, t_axis.z));
+        t_next = max(t_next, t_curr);
+        let seg_end = min(t_next, max_distance);
+        if (foliage_micro_solid(voxel, sub, opacity)) {
+            solid_dist += max(seg_end - t_curr, 0.0);
+        }
+
+        if (t_next > max_distance) {
+            break;
+        }
+        t_curr = t_next;
+
+        if (t_axis.x <= t_axis.y && t_axis.x <= t_axis.z) {
+            sub.x += step_sign.x;
+            if (sub.x < 0 || sub.x >= FOLIAGE_SUB_RES) {
+                break;
+            }
+        } else if (t_axis.y <= t_axis.z) {
+            sub.y += step_sign.y;
+            if (sub.y < 0 || sub.y >= FOLIAGE_SUB_RES) {
+                break;
+            }
+        } else {
+            sub.z += step_sign.z;
+            if (sub.z < 0 || sub.z >= FOLIAGE_SUB_RES) {
+                break;
+            }
+        }
+    }
+
+    if (solid_dist <= 1e-5) {
+        return vec3<f32>(1.0);
+    }
+    let sigma = material_absorption_of(material) * 3.0 + vec3<f32>(2.4);
+    return exp(-solid_dist * sigma);
+}
+
 /// Hierarchical LOD-aware ray march across static L2 (<= 256 m), L1 (<= 1 km),
 /// and L0 (<= 4 km) S64 chunks using exact integer-cell plane stepping.
-fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
+fn trace_static_scene_impl(
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    max_distance: f32,
+    porous_foliage: bool,
+) -> RayHit {
     if (scene_is_empty()) {
         return scene_ray_miss();
     }
@@ -788,18 +1052,27 @@ fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> R
         let min_lod = lod_for_distance(t);
         let sample = sample_scene_cached_lod(voxel, &cache, min_lod);
         if (sample.material != 0u) {
-            var hit_n = normal;
-            if (hit_n.x == 0 && hit_n.y == 0 && hit_n.z == 0) {
-                let ad = abs(dir);
-                if (ad.x >= ad.y && ad.x >= ad.z) {
-                    hit_n = vec3<i32>(-step_sign.x, 0, 0);
-                } else if (ad.y >= ad.z) {
-                    hit_n = vec3<i32>(0, -step_sign.y, 0);
-                } else {
-                    hit_n = vec3<i32>(0, 0, -step_sign.z);
+            if (porous_foliage && min_lod == SCENE_LOD_L2 && material_is_porous_foliage(sample.material)) {
+                let leaf_hit = trace_foliage_voxel_hit(
+                    voxel,
+                    origin_cell,
+                    origin_frac,
+                    dir,
+                    t,
+                    normal,
+                    max_distance,
+                    sample.material,
+                );
+                if (leaf_hit.hit) {
+                    return leaf_hit;
                 }
+            } else {
+                var hit_n = normal;
+                if (hit_n.x == 0 && hit_n.y == 0 && hit_n.z == 0) {
+                    hit_n = default_face_normal(dir, step_sign);
+                }
+                return RayHit(true, voxel, hit_n, vec3<f32>(hit_n), t, sample.material, SCENE_NO_BODY);
             }
-            return RayHit(true, voxel, hit_n, vec3<f32>(hit_n), t, sample.material, SCENE_NO_BODY);
         }
 
         let align_mask = ~(sample.skip - 1);
@@ -859,6 +1132,16 @@ fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> R
     return scene_ray_miss();
 }
 
+/// Visual ray march across static chunks with 3D porous foliage clusters.
+fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
+    return trace_static_scene_impl(origin, dir, max_distance, true);
+}
+
+/// Whole-voxel ray march across static chunks (used for player block targeting).
+fn trace_static_scene_solid(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
+    return trace_static_scene_impl(origin, dir, max_distance, false);
+}
+
 /// Unified scene ray march intersecting both static world chunks and rotated
 /// dynamic VoxelBody instances, returning the closest hit.
 fn trace_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
@@ -877,14 +1160,134 @@ fn trace_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
     return static_hit;
 }
 
-/// Shadow visibility query intersecting static terrain and shadow-casting
-/// dynamic VoxelBody instances with early-out on first occluder.
-fn trace_shadow(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> bool {
-    if (trace_static_scene(origin, dir, max_distance).hit) {
-        return true;
+/// Whole-voxel scene ray march for interaction targeting so players target whole
+/// leaf blocks reliably without clicking through sub-voxel foliage gaps.
+fn trace_scene_solid(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
+    let static_hit = trace_static_scene_solid(origin, dir, max_distance);
+    let dyn_limit = select(max_distance, static_hit.distance, static_hit.hit);
+    let dyn_hit = trace_dynamic_bodies(
+        origin,
+        dir,
+        dyn_limit,
+        DYNAMIC_BODY_FLAG_ACTIVE,
+        false,
+    );
+    if (dyn_hit.hit) {
+        return dyn_hit;
     }
+    return static_hit;
+}
+
+/// Physical RGB shadow transmittance through static terrain, porous 3D foliage
+/// clusters, translucent media (glass/ice/water), and shadow-casting dynamic bodies.
+/// Returns `vec3(1.0)` when fully lit and `vec3(0.0)` when fully occluded.
+fn trace_shadow_transmittance(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> vec3<f32> {
     let flags = DYNAMIC_BODY_FLAG_ACTIVE | DYNAMIC_BODY_FLAG_CAST_SHADOWS;
-    return trace_dynamic_bodies(origin, dir, max_distance, flags, true).hit;
+    if (trace_dynamic_bodies(origin, dir, max_distance, flags, true).hit) {
+        return vec3<f32>(0.0);
+    }
+    if (scene_is_empty()) {
+        return vec3<f32>(1.0);
+    }
+
+    let origin_cell = vec3<i32>(floor(origin));
+    let origin_frac = origin - vec3<f32>(origin_cell);
+    let step_sign = vec3<i32>(axis_sign(dir.x), axis_sign(dir.y), axis_sign(dir.z));
+    var voxel = origin_cell;
+    var t = 0.0;
+    var cache = empty_chunk_cache();
+    var transmittance = vec3<f32>(1.0);
+
+    for (var i = 0u; i < SCENE_MAX_STEPS; i += 1u) {
+        let min_lod = lod_for_distance(t);
+        let sample = sample_scene_cached_lod(voxel, &cache, min_lod);
+
+        let align_mask = ~(sample.skip - 1);
+        let cell = vec3<i32>(voxel.x & align_mask, voxel.y & align_mask, voxel.z & align_mask);
+        let cell_max = cell + vec3<i32>(sample.skip - 1);
+
+        var t_axis = vec3<f32>(1e30, 1e30, 1e30);
+        if (abs(dir.x) > 1e-6) {
+            let bound = select(cell.x, cell.x + sample.skip, dir.x > 0.0);
+            t_axis.x = (f32(bound - origin_cell.x) - origin_frac.x) / dir.x;
+        }
+        if (abs(dir.y) > 1e-6) {
+            let bound = select(cell.y, cell.y + sample.skip, dir.y > 0.0);
+            t_axis.y = (f32(bound - origin_cell.y) - origin_frac.y) / dir.y;
+        }
+        if (abs(dir.z) > 1e-6) {
+            let bound = select(cell.z, cell.z + sample.skip, dir.z > 0.0);
+            t_axis.z = (f32(bound - origin_cell.z) - origin_frac.z) / dir.z;
+        }
+
+        if (sample.material != 0u) {
+            let opacity = material_opacity_of(sample.material);
+            if (opacity >= 0.99) {
+                return vec3<f32>(0.0);
+            }
+            if (min_lod == SCENE_LOD_L2 && material_is_porous_foliage(sample.material)) {
+                transmittance *= trace_foliage_voxel_shadow_transmittance(
+                    voxel,
+                    origin_cell,
+                    origin_frac,
+                    dir,
+                    t,
+                    max_distance,
+                    sample.material,
+                );
+            } else {
+                let t_exit = min(t_axis.x, min(t_axis.y, t_axis.z));
+                let step_m = clamp(min(t_exit, max_distance) - t, 0.02, 4.0);
+                let abs_coeff = material_absorption_of(sample.material);
+                let has_abs = any(abs_coeff > vec3<f32>(1e-5));
+                let sigma = select(vec3<f32>(opacity * 0.85), abs_coeff, has_abs);
+                transmittance *= exp(-step_m * sigma);
+            }
+            if (max(max(transmittance.r, transmittance.g), transmittance.b) < 0.005) {
+                return vec3<f32>(0.0);
+            }
+        }
+
+        if (t_axis.x <= t_axis.y && t_axis.x <= t_axis.z) {
+            t = max(t_axis.x, t);
+            if (t > max_distance) {
+                break;
+            }
+            voxel = vec3<i32>(
+                select(cell.x - 1, cell.x + sample.skip, dir.x > 0.0),
+                clamp(origin_cell.y + i32(floor(origin_frac.y + dir.y * t)), cell.y, cell_max.y),
+                clamp(origin_cell.z + i32(floor(origin_frac.z + dir.z * t)), cell.z, cell_max.z),
+            );
+        } else if (t_axis.y <= t_axis.z) {
+            t = max(t_axis.y, t);
+            if (t > max_distance) {
+                break;
+            }
+            voxel = vec3<i32>(
+                clamp(origin_cell.x + i32(floor(origin_frac.x + dir.x * t)), cell.x, cell_max.x),
+                select(cell.y - 1, cell.y + sample.skip, dir.y > 0.0),
+                clamp(origin_cell.z + i32(floor(origin_frac.z + dir.z * t)), cell.z, cell_max.z),
+            );
+        } else {
+            t = max(t_axis.z, t);
+            if (t > max_distance) {
+                break;
+            }
+            voxel = vec3<i32>(
+                clamp(origin_cell.x + i32(floor(origin_frac.x + dir.x * t)), cell.x, cell_max.x),
+                clamp(origin_cell.y + i32(floor(origin_frac.y + dir.y * t)), cell.y, cell_max.y),
+                select(cell.z - 1, cell.z + sample.skip, dir.z > 0.0),
+            );
+        }
+    }
+
+    return transmittance;
+}
+
+/// Binary shadow visibility wrapper for legacy callers.
+fn trace_shadow(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> bool {
+    let tr = trace_shadow_transmittance(origin, dir, max_distance);
+    return max(max(tr.r, tr.g), tr.b) < 0.5;
 }
 
 fn face_id(normal: vec3<i32>) -> u32 {

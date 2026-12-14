@@ -106,9 +106,9 @@ pub(crate) struct Params {
     prev_camera_fov_degrees: f32,
     cloud_steps: u32,
     water_material_id: u32,
-    _pad_atmo0: u32,
-    _pad_atmo1: u32,
-    _pad_atmo2: u32,
+    wind_x: f32,
+    wind_z: f32,
+    wind_strength: f32,
 }
 
 impl Params {
@@ -160,9 +160,9 @@ impl Params {
             prev_camera_fov_degrees: camera.fov_degrees,
             cloud_steps: QualityTier::HIGH.cloud_steps,
             water_material_id: DEFAULT_WATER_MATERIAL_ID,
-            _pad_atmo0: 0,
-            _pad_atmo1: 0,
-            _pad_atmo2: 0,
+            wind_x: 0.0,
+            wind_z: 0.0,
+            wind_strength: 0.0,
         }
     }
 }
@@ -463,7 +463,7 @@ impl GraphTextures {
 
         let (shadow_mask, shadow_mask_view) = make(
             "graph shadow_mask",
-            wgpu::TextureFormat::R32Float,
+            wgpu::TextureFormat::Rgba16Float,
             width,
             height,
         );
@@ -749,6 +749,7 @@ impl GraphPipelines {
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba32Uint),
                 storage_buffer_entry(5, false),
                 storage_buffer_entry(6, true),
+                storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
                 storage_buffer_entry(17, true),
                 storage_buffer_entry(18, true),
@@ -762,9 +763,10 @@ impl GraphPipelines {
                 uniform_buffer_entry(0),
                 storage_buffer_entry(1, true),
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
-                storage_texture_entry(3, wgpu::TextureFormat::R32Float),
+                storage_texture_entry(3, wgpu::TextureFormat::Rgba16Float),
                 texture_entry(4, wgpu::TextureSampleType::Uint),
                 texture_3d_entry(14),
+                storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
                 storage_buffer_entry(17, true),
                 storage_buffer_entry(18, true),
@@ -911,6 +913,9 @@ impl GraphPipelines {
                 texture_entry(7, wgpu::TextureSampleType::Float { filterable: true }),
                 sampler_entry(8),
                 storage_buffer_entry(15, true),
+                storage_buffer_entry(16, true),
+                storage_buffer_entry(17, true),
+                storage_buffer_entry(18, true),
             ],
         });
         let water = make_pipeline(device, "graph water", &water_layout, &water_shader);
@@ -925,6 +930,7 @@ impl GraphPipelines {
                 texture_entry(5, wgpu::TextureSampleType::Float { filterable: true }),
                 sampler_entry(6),
                 texture_3d_entry(14),
+                storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
                 storage_buffer_entry(17, true),
                 storage_buffer_entry(18, true),
@@ -1721,6 +1727,19 @@ impl ComputePresenter {
 
     fn build_params(&self) -> Params {
         let jitter = self.current_jitter(self.preset);
+        let atmo_cfg = self.atmosphere.config();
+        let (wind_x, wind_z, wind_strength) = if atmo_cfg.has_atmosphere {
+            let wx = atmo_cfg.wind_velocity_m_s[0];
+            let wz = atmo_cfg.wind_velocity_m_s[2];
+            let speed = wx.hypot(wz);
+            if speed > 1e-4 {
+                (wx, wz, (speed / 6.0).clamp(0.25, 2.0))
+            } else {
+                (0.0, 0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0, 0.0)
+        };
         Params {
             width: self.render_width,
             height: self.render_height,
@@ -1763,9 +1782,9 @@ impl ComputePresenter {
             prev_camera_fov_degrees: self.prev_camera_fov_degrees,
             cloud_steps: self.quality.cloud_steps,
             water_material_id: self.water_material_id,
-            _pad_atmo0: 0,
-            _pad_atmo1: 0,
-            _pad_atmo2: 0,
+            wind_x,
+            wind_z,
+            wind_strength,
         }
     }
 
@@ -2842,6 +2861,10 @@ impl ComputePresenter {
                     resource: self.body_motions.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: self.material_palette.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
                     binding: 16,
                     resource: dyn_bodies_buf.as_entire_binding(),
                 },
@@ -2923,6 +2946,10 @@ impl ComputePresenter {
                 wgpu::BindGroupEntry {
                     binding: 14,
                     resource: wgpu::BindingResource::TextureView(self.stbn.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: self.material_palette.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 16,
@@ -3449,6 +3476,18 @@ impl ComputePresenter {
                     binding: 15,
                     resource: self.material_palette.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: dyn_bodies_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: dyn_bvh_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: dyn_s64_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -3613,6 +3652,10 @@ impl ComputePresenter {
                 wgpu::BindGroupEntry {
                     binding: 14,
                     resource: wgpu::BindingResource::TextureView(self.stbn.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: self.material_palette.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 16,

@@ -1134,3 +1134,107 @@ fn wood_bark_renders_anisotropic_vertical_furrows() {
         "wood bark must exhibit strong vertical furrow anisotropy (mean_horiz={mean_horiz:.4}, mean_vert={mean_vert:.4})"
     );
 }
+
+/// Depth-occluded 3D voxel selection outline in `composite.wgsl` must draw only
+/// a thin perimeter hairline on visible outer faces of the targeted block:
+/// - the interior of the targeted face stays pixel-identical (never obscuring
+///   surface textures like wood growth rings),
+/// - buried/back edges never bleed onto neighbouring blocks or across the face,
+/// - visible perimeter edges of the targeted block show a clean subtle outline.
+#[test]
+fn selection_outline_is_depth_occluded_and_preserves_face_interior() {
+    let gpu = shared_test_gpu();
+    let mut builder = S64Builder::new();
+    let mut wood = opaque_material([0.42, 0.28, 0.16], 0.84, 0.0, 0.0, 1.50);
+    wood.subsurface_color_pad[3] = MATERIAL_FLAG_WOOD_BARK;
+    let grass = opaque_material([0.24, 0.44, 0.18], 0.88, 0.0, 0.0, 1.50);
+    let palette = vec![MaterialGpu::empty(), wood, grass];
+
+    // Flush ground floor at y = 4 with a wood block embedded at (16, 4, 16).
+    let floor_chunk = build_chunk_s64(&mut builder, |voxels| {
+        for z in 10..23u8 {
+            for x in 10..23u8 {
+                let mat = if x == 16 && z == 16 { 1 } else { 2 };
+                voxels[LocalPos::new(x, 4, z).to_index()] = mat;
+            }
+        }
+    });
+
+    let dim = if gpu.is_cpu_adapter { 96 } else { 192 };
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Bgra8UnormSrgb, dim, dim);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &palette);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &floor_chunk)
+        .expect("insert selection test floor");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+    // Look nearly straight down onto the embedded wood block top face (y = 5.0).
+    presenter.set_camera_origin(16, 7, 16);
+    presenter.set_camera_offset(0.5, 0.2, 0.5);
+    presenter.set_camera_angles(0.0, -1.52);
+    presenter.set_camera_fov_degrees(60.0);
+    presenter.set_sun_direction(0.35, 0.88, 0.32);
+
+    presenter.set_target_voxel(None);
+    presenter.reset_temporal_history();
+    presenter.set_frame_index(0);
+    presenter.reset_exposure_state(&gpu.queue, 1.0);
+    let base = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
+
+    presenter.set_target_voxel(Some([16, 4, 16]));
+    presenter.reset_temporal_history();
+    presenter.set_frame_index(0);
+    presenter.reset_exposure_state(&gpu.queue, 1.0);
+    let selected = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
+
+    let w = base.width as usize;
+    let h = base.height as usize;
+    let pixel_diff = |x: usize, y: usize| -> u8 {
+        let i = (y * w + x) * 3;
+        base.rgb[i]
+            .abs_diff(selected.rgb[i])
+            .max(base.rgb[i + 1].abs_diff(selected.rgb[i + 1]))
+            .max(base.rgb[i + 2].abs_diff(selected.rgb[i + 2]))
+    };
+
+    // 1. Center interior of the wood block top face (growth rings) must be 100% untouched.
+    let mut center_max_diff = 0u8;
+    for y in (h * 7 / 16)..(h * 9 / 16) {
+        for x in (w * 7 / 16)..(w * 9 / 16) {
+            center_max_diff = center_max_diff.max(pixel_diff(x, y));
+        }
+    }
+    assert_eq!(
+        center_max_diff, 0,
+        "selection outline must not obscure or draw across the targeted face interior"
+    );
+
+    // 2. Outer neighbouring grass blocks (frame corners) must be 100% untouched.
+    let mut outer_max_diff = 0u8;
+    for y in 0..(h / 8) {
+        for x in 0..(w / 8) {
+            outer_max_diff = outer_max_diff.max(pixel_diff(x, y));
+        }
+    }
+    assert_eq!(
+        outer_max_diff, 0,
+        "selection outline must not bleed onto adjacent blocks"
+    );
+
+    // 3. The visible perimeter edges of the targeted block must be highlighted cleanly,
+    //    affecting only a thin ring (between 0.5% and 8% of total pixels).
+    let mut changed_pixels = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            if pixel_diff(x, y) >= 8 {
+                changed_pixels += 1;
+            }
+        }
+    }
+    let changed_frac = (changed_pixels as f32) / ((w * h) as f32);
+    assert!(
+        changed_frac > 0.005 && changed_frac < 0.08,
+        "selection outline must form a thin visible perimeter hairline (changed_frac={changed_frac:.4}, changed={changed_pixels})"
+    );
+}

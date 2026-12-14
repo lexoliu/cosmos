@@ -4,6 +4,7 @@
 
 //!include "common/types.wgsl"
 //!include "common/tonemap.wgsl"
+//!include "common/selection.wgsl"
 
 struct ExposureState {
     value: f32,
@@ -18,6 +19,8 @@ struct ExposureState {
 @group(0) @binding(3) var vol_in: texture_2d<f32>;
 @group(0) @binding(4) var<storage, read> exposure: ExposureState;
 @group(0) @binding(5) var hdr_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var pos_depth_in: texture_2d<f32>;
+@group(0) @binding(7) var normal_material_in: texture_2d<u32>;
 
 const BLOOM_INTENSITY: f32 = 0.045;
 const MAX_F16_RADIANCE: f32 = 65504.0;
@@ -58,7 +61,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         (f32(gid.x) + 0.5) / f32(params.width),
         (f32(gid.y) + 0.5) / f32(params.height),
     );
-    let scrgb = clamp(exposed * vignette(uv), vec3<f32>(0.0), vec3<f32>(MAX_F16_RADIANCE));
+    var scrgb = clamp(exposed * vignette(uv), vec3<f32>(0.0), vec3<f32>(MAX_F16_RADIANCE));
+    let pos_depth = textureLoad(pos_depth_in, coord, 0);
+    let normal_material = textureLoad(normal_material_in, coord, 0);
+    scrgb = apply_voxel_selection_outline(scrgb, pos_depth, normal_material, true);
     // Float swap chains composite in linear scRGB with uncapped HDR headroom.
     textureStore(hdr_out, coord, vec4<f32>(scrgb, 1.0));
 }

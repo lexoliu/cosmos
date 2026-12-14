@@ -53,6 +53,8 @@ pub mod sources {
         pub const RESTIR_WGSL: &str = shader_source!("common/restir.wgsl");
         /// Shared inward S64 thickness + Beer-Lambert subsurface scattering helpers.
         pub const SSS_WGSL: &str = shader_source!("common/sss.wgsl");
+        /// Depth-occluded 3D voxel selection hairline outline helpers.
+        pub const SELECTION_WGSL: &str = shader_source!("common/selection.wgsl");
     }
 
     /// Seamless 3D triplanar procedural textures, tetrahedral normal perturbation, and POM.
@@ -142,6 +144,7 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/stbn.wgsl", sources::common::STBN_WGSL),
     ("common/restir.wgsl", sources::common::RESTIR_WGSL),
     ("common/sss.wgsl", sources::common::SSS_WGSL),
+    ("common/selection.wgsl", sources::common::SELECTION_WGSL),
     ("procedural_tex.wgsl", sources::PROCEDURAL_TEX_WGSL),
 ];
 

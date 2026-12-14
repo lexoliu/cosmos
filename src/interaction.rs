@@ -935,15 +935,6 @@ pub struct TargetDiagnosticsViewModel {
     pub lines: Vec<String>,
 }
 
-/// Targeted voxel wireframe overlay descriptor.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TargetWireframeViewModel {
-    /// Targeted voxel coordinates.
-    pub voxel: WorldPos,
-    /// Hit face normal direction.
-    pub face: Direction,
-}
-
 /// World-space signal strength badge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignalOverlayEntry {
@@ -979,11 +970,9 @@ pub struct LogisticsOverlayEntry {
     pub kind_label: String,
 }
 
-/// Combined world-space overlays projected onto the HUD.
+/// Combined world-space diagnostic overlays projected onto the HUD.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorldOverlaysViewModel {
-    /// Targeted voxel wireframe outline.
-    pub target_wireframe: Option<TargetWireframeViewModel>,
     /// Whether signal/power/logistics world overlays are enabled (probe held).
     pub show_overlays: bool,
     /// Signal-strength overlay badges.
@@ -1096,7 +1085,7 @@ pub struct SurvivalHudViewModel {
     pub target: TargetViewModel,
     /// Signal probe diagnostics view model.
     pub target_diagnostics: Option<TargetDiagnosticsViewModel>,
-    /// World-space target wireframe and signal/power/logistics overlays.
+    /// World-space signal/power/logistics diagnostic overlays.
     pub world_overlays: WorldOverlaysViewModel,
     /// Hint badge prefix.
     pub next_hint_label: String,
@@ -1751,14 +1740,10 @@ fn push_logistics_diagnostics(
 }
 
 impl WorldOverlaysViewModel {
-    /// Collects targeted voxel wireframe and active signal/power/logistics world
-    /// overlays from `session`.
+    /// Collects active signal/power/logistics world diagnostic overlays from
+    /// `session`.
     #[must_use]
     pub fn from_session(session: &InGameSession, localizer: &Localizer) -> Self {
-        let target_wireframe = session.target().map(|target| TargetWireframeViewModel {
-            voxel: target.hit,
-            face: target.face,
-        });
         let show_overlays = session.selected_item_name() == "signal_probe";
         let mut signal_nodes = Vec::new();
         let mut power_nodes = Vec::new();
@@ -1790,7 +1775,6 @@ impl WorldOverlaysViewModel {
         }
 
         Self {
-            target_wireframe,
             show_overlays,
             signal_nodes,
             power_nodes,

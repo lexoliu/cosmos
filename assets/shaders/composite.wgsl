@@ -23,6 +23,7 @@ struct ExposureState {
 @group(0) @binding(5) var ldr_out: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(6) var pos_depth_in: texture_2d<f32>;
 @group(0) @binding(7) var normal_material_in: texture_2d<u32>;
+@group(0) @binding(8) var linear_sampler: sampler;
 
 const BLOOM_INTENSITY: f32 = 0.045;
 
@@ -33,31 +34,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
     let hdr = textureLoad(hdr_in, coord, 0).rgb;
-    // True bilinear upsample of the half-res bloom and volumetric buffers so
-    // 2x2 pixel blocks never stair-step across god rays or bright highlights.
+    // Hardware bilinear upsample of the half-res bloom and volumetric buffers,
+    // clamped strictly inside the active DRS sub-viewport (2 TMU taps vs 8 loads).
     let half_size = vec2<f32>(
         f32(max(params.width / 2u, 1u)),
         f32(max(params.height / 2u, 1u)),
     );
-    let half_max = vec2<i32>(max(i32(params.width) / 2 - 1, 0), max(i32(params.height) / 2 - 1, 0));
-    let half_pos = (vec2<f32>(gid.xy) + vec2<f32>(0.5, 0.5)) / vec2<f32>(f32(params.width), f32(params.height))
-        * half_size - vec2<f32>(0.5, 0.5);
-    let half_base = vec2<i32>(floor(half_pos));
-    let half_frac = fract(half_pos);
-    let c00 = clamp(half_base, vec2<i32>(0, 0), half_max);
-    let c10 = clamp(half_base + vec2<i32>(1, 0), vec2<i32>(0, 0), half_max);
-    let c01 = clamp(half_base + vec2<i32>(0, 1), vec2<i32>(0, 0), half_max);
-    let c11 = clamp(half_base + vec2<i32>(1, 1), vec2<i32>(0, 0), half_max);
-    let b00 = textureLoad(bloom_in, c00, 0).rgb;
-    let b10 = textureLoad(bloom_in, c10, 0).rgb;
-    let b01 = textureLoad(bloom_in, c01, 0).rgb;
-    let b11 = textureLoad(bloom_in, c11, 0).rgb;
-    let bloom = mix(mix(b00, b10, half_frac.x), mix(b01, b11, half_frac.x), half_frac.y);
-    let v00 = textureLoad(vol_in, c00, 0).rgb;
-    let v10 = textureLoad(vol_in, c10, 0).rgb;
-    let v01 = textureLoad(vol_in, c01, 0).rgb;
-    let v11 = textureLoad(vol_in, c11, 0).rgb;
-    let vol = mix(mix(v00, v10, half_frac.x), mix(v01, v11, half_frac.x), half_frac.y);
+    let half_px = clamp(
+        (vec2<f32>(gid.xy) + vec2<f32>(0.5, 0.5)) / vec2<f32>(f32(params.width), f32(params.height))
+            * half_size,
+        vec2<f32>(0.5, 0.5),
+        max(half_size - vec2<f32>(0.5, 0.5), vec2<f32>(0.5, 0.5)),
+    );
+    let bloom = textureSampleLevel(
+        bloom_in,
+        linear_sampler,
+        half_px / vec2<f32>(textureDimensions(bloom_in, 0)),
+        0.0,
+    ).rgb;
+    let vol = textureSampleLevel(
+        vol_in,
+        linear_sampler,
+        half_px / vec2<f32>(textureDimensions(vol_in, 0)),
+        0.0,
+    ).rgb;
     let combined = hdr + bloom * BLOOM_INTENSITY + vol;
     let exposed = combined * exposure.value * params.exposure;
     var ldr = agx_tonemap(exposed);

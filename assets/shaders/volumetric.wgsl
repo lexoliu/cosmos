@@ -19,9 +19,8 @@
 //!include "common/sky.wgsl"
 //!include "common/stbn.wgsl"
 
-const VOL_STEPS: u32 = 24u;
 const VOL_MAX_DISTANCE: f32 = 96.0;
-const SHADOW_DISTANCE: f32 = 64.0;
+const SHADOW_DISTANCE: f32 = 48.0;
 const HG_G: f32 = 0.78;
 
 @compute @workgroup_size(8, 8, 1)
@@ -38,26 +37,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(vol_out, coord, vec4<f32>(0.0));
         return;
     }
-    let origin = camera_origin();
-    let cam_mat = sample_scene(vec3<i32>(floor(origin))).material;
-    if (cam_mat != 0u && cam_mat == params.water_material_id && material_opacity_of(cam_mat) < 0.95) {
-        textureStore(vol_out, coord, vec4<f32>(0.0));
-        return;
-    }
 
     let full_coord = vec2<i32>(coord.x * 2 + 1, coord.y * 2 + 1);
     let max_xy = vec2<i32>(max(i32(params.width) - 1, 0), max(i32(params.height) - 1, 0));
     let read = clamp(full_coord, vec2<i32>(0, 0), max_xy);
-
-    let pos_depth = textureLoad(pos_depth_in, read, 0);
-    var march_distance = VOL_MAX_DISTANCE;
-    if (pos_depth.w > 0.0) {
-        march_distance = min(pos_depth.w, VOL_MAX_DISTANCE);
-    }
-    if (march_distance < 0.5) {
-        textureStore(vol_out, coord, vec4<f32>(0.0));
-        return;
-    }
 
     let sun = sun_dir();
     let origin_p = -atmo.planet_center_radius.xyz;
@@ -72,23 +55,47 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let t_uv = transmittance_lut_uv(cam_r, sun_mu, bottom_r, top_r);
-    let sun_trans = textureSampleLevel(transmittance_lut, linear_sampler, t_uv, 0.0).rgb;
-    let shaft_tint = atmo.solar_irradiance_alt.rgb * sun_trans * 0.12;
-
     let uv = vec2<f32>(
         (f32(read.x) + 0.5 + params.jitter_x) / f32(params.width),
         (f32(read.y) + 0.5 + params.jitter_y) / f32(params.height),
     );
     let view = view_ray(uv);
     let phase = henyey_greenstein(clamp(dot(view, sun), -1.0, 1.0), HG_G);
+    if (phase * daylight < 0.012) {
+        textureStore(vol_out, coord, vec4<f32>(0.0));
+        return;
+    }
 
+    let origin = camera_origin();
+    let cam_mat = sample_scene(vec3<i32>(floor(origin))).material;
+    if (cam_mat != 0u && cam_mat == params.water_material_id && material_opacity_of(cam_mat) < 0.95) {
+        textureStore(vol_out, coord, vec4<f32>(0.0));
+        return;
+    }
+
+    let pos_depth = textureLoad(pos_depth_in, read, 0);
+    var march_distance = VOL_MAX_DISTANCE;
+    if (pos_depth.w > 0.0) {
+        march_distance = min(pos_depth.w, VOL_MAX_DISTANCE);
+    }
+    if (march_distance < 0.5) {
+        textureStore(vol_out, coord, vec4<f32>(0.0));
+        return;
+    }
+
+    let t_uv = transmittance_lut_uv(cam_r, sun_mu, bottom_r, top_r);
+    let sun_trans = textureSampleLevel(transmittance_lut, linear_sampler, t_uv, 0.0).rgb;
+    let shaft_tint = atmo.solar_irradiance_alt.rgb * sun_trans * 0.12;
+
+    // Adaptive step budget: 14 STBN-jittered steps toward the solar aureole,
+    // scaling down smoothly to 6 steps off-axis where phase intensity is low.
+    let steps = u32(clamp(round(6.0 + phase * 8.0), 6.0, 14.0));
     let jitter = stbn_scalar(gid.xy, params.frame_index, 3u);
-    let dt = march_distance / f32(VOL_STEPS);
+    let dt = march_distance / f32(steps);
     var accum = vec3<f32>(0.0);
     var t = max((jitter - 0.5) * dt, 0.0);
 
-    for (var i = 0u; i < VOL_STEPS; i += 1u) {
+    for (var i = 0u; i < steps; i += 1u) {
         t += dt;
         let p = origin + view * t;
         // Sample points are in open air, so no surface offset is needed.

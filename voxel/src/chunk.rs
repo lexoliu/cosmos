@@ -84,10 +84,19 @@ impl ChunkExtData {
     pub fn is_all_default(&self) -> bool {
         let default_temp = default_temperature_raw();
         let default_pressure = default_pressure_raw();
-        self.fluid_type.iter().all(|&v| v == 0)
-            && self.fluid_level.iter().all(|&v| v == 0)
+        // O(1) fast reject: atmospheric or thermal chunks almost always differ
+        // at slot 0, avoiding a 98 KB scan across empty fluid arrays first.
+        if self.pressure[0] != default_pressure
+            || self.temperature[0] != default_temp
+            || self.fluid_type[0] != 0
+            || self.fluid_level[0] != 0
+        {
+            return false;
+        }
+        self.pressure.iter().all(|&v| v == default_pressure)
             && self.temperature.iter().all(|&v| v == default_temp)
-            && self.pressure.iter().all(|&v| v == default_pressure)
+            && self.fluid_level.iter().all(|&v| v == 0)
+            && self.fluid_type.iter().all(|&v| v == 0)
     }
 
     /// Returns the SI temperature in kelvin at `local_pos`.
@@ -376,6 +385,71 @@ impl ChunkData {
 
         l1_set_dirty(&mut self.l1_dirty, local_pos);
         prev
+    }
+
+    /// Writes `voxel` at linear `index` (`0..CHUNK_VOLUME`) during bulk chunk
+    /// generation without decoding the previous voxel, scanning `ext`, or
+    /// updating `l1_dirty` per voxel. Call [`Self::mark_all_l1_dirty`] once
+    /// after bulk population completes.
+    pub fn set_bulk_at(&mut self, index: usize, voxel: Voxel) {
+        self.material[index] = voxel.material;
+        let default_temp = default_temperature_raw();
+        let default_pressure = default_pressure_raw();
+        let temp_raw = encode_temperature_kelvin(voxel.temperature_kelvin());
+        let pressure_raw = encode_pressure_pascal(voxel.pressure_pascal());
+
+        let needs_ext = voxel.fluid_type != 0
+            || voxel.fluid_level != 0
+            || temp_raw != default_temp
+            || pressure_raw != default_pressure;
+
+        if needs_ext {
+            let ext = self.ext.get_or_insert_with(ChunkExtData::new_default_boxed);
+            ext.fluid_type[index] = voxel.fluid_type;
+            ext.fluid_level[index] = voxel.fluid_level;
+            ext.temperature[index] = temp_raw;
+            ext.pressure[index] = pressure_raw;
+        } else if let Some(ext) = self.ext.as_deref_mut() {
+            ext.fluid_type[index] = 0;
+            ext.fluid_level[index] = 0;
+            ext.temperature[index] = default_temp;
+            ext.pressure[index] = default_pressure;
+        }
+    }
+
+    /// Fills the entire chunk with `voxel` in O(N) bulk slice fills and marks
+    /// all 512 L1 sub-blocks dirty.
+    pub fn fill_voxel(&mut self, voxel: Voxel) {
+        self.material.fill(voxel.material);
+        let default_temp = default_temperature_raw();
+        let default_pressure = default_pressure_raw();
+        let temp_raw = encode_temperature_kelvin(voxel.temperature_kelvin());
+        let pressure_raw = encode_pressure_pascal(voxel.pressure_pascal());
+        let needs_ext = voxel.fluid_type != 0
+            || voxel.fluid_level != 0
+            || temp_raw != default_temp
+            || pressure_raw != default_pressure;
+        if needs_ext {
+            let ext = self.ext.get_or_insert_with(ChunkExtData::new_default_boxed);
+            ext.fluid_type.fill(voxel.fluid_type);
+            ext.fluid_level.fill(voxel.fluid_level);
+            ext.temperature.fill(temp_raw);
+            ext.pressure.fill(pressure_raw);
+        } else {
+            self.ext = None;
+        }
+        self.l1_dirty = L1_DIRTY_ALL;
+    }
+
+    /// Reclaims `ext` if every extended voxel field currently holds its default.
+    pub fn reclaim_ext_if_default(&mut self) {
+        if self
+            .ext
+            .as_deref()
+            .is_some_and(ChunkExtData::is_all_default)
+        {
+            self.ext = None;
+        }
     }
 
     /// Fills the entire chunk with `material` and marks all 512 L1 sub-blocks dirty.

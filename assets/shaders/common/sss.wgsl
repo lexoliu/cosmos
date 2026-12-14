@@ -43,12 +43,21 @@ fn measure_inward_thickness(
 ) -> ThicknessResult {
     let inward = -geom_n;
     let step_sign = vec3<i32>(axis_sign(inward.x), axis_sign(inward.y), axis_sign(inward.z));
+    let inv_inward = vec3<f32>(
+        select(0.0, 1.0 / inward.x, abs(inward.x) > 1e-5),
+        select(0.0, 1.0 / inward.y, abs(inward.y) > 1e-5),
+        select(0.0, 1.0 / inward.z, abs(inward.z) > 1e-5),
+    );
     let origin = start_world + inward * 0.002;
+
+    let is_foliage = material_is_porous_foliage(material);
+    let max_steps = select(SSS_MAX_STEPS, 4u, is_foliage);
+    let max_dist = select(SSS_MAX_THICKNESS_M, 2.5, is_foliage);
 
     var t = 0.0;
     var cache = empty_chunk_cache();
 
-    for (var i = 0u; i < SSS_MAX_STEPS; i += 1u) {
+    for (var i = 0u; i < max_steps; i += 1u) {
         let probe = origin + inward * (t + 1e-3);
         let voxel = vec3<i32>(floor(probe));
         let sample = sample_scene_cached_lod(voxel, &cache, SCENE_LOD_L2);
@@ -61,28 +70,28 @@ fn measure_inward_thickness(
             return ThicknessResult(max(t, 0.05), false, origin + inward * t);
         }
 
-        // Advance to the next voxel boundary along `inward`.
-        var t_next = SSS_MAX_THICKNESS_M + 1.0;
+        // Advance to the next voxel boundary along `inward` using precomputed inverse direction.
+        var t_next = max_dist + 1.0;
         if (abs(inward.x) > 1e-5) {
             let bound = select(f32(voxel.x), f32(voxel.x + 1), step_sign.x > 0);
-            t_next = min(t_next, (bound - origin.x) / inward.x);
+            t_next = min(t_next, (bound - origin.x) * inv_inward.x);
         }
         if (abs(inward.y) > 1e-5) {
             let bound = select(f32(voxel.y), f32(voxel.y + 1), step_sign.y > 0);
-            t_next = min(t_next, (bound - origin.y) / inward.y);
+            t_next = min(t_next, (bound - origin.y) * inv_inward.y);
         }
         if (abs(inward.z) > 1e-5) {
             let bound = select(f32(voxel.z), f32(voxel.z + 1), step_sign.z > 0);
-            t_next = min(t_next, (bound - origin.z) / inward.z);
+            t_next = min(t_next, (bound - origin.z) * inv_inward.z);
         }
 
         t = max(t_next, t + 0.25);
-        if (t >= SSS_MAX_THICKNESS_M) {
+        if (t >= max_dist) {
             break;
         }
     }
 
-    return ThicknessResult(SSS_MAX_THICKNESS_M, false, origin + inward * SSS_MAX_THICKNESS_M);
+    return ThicknessResult(max_dist, false, origin + inward * max_dist);
 }
 
 /// Evaluate subsurface scattering radiance at a surface hit point.
@@ -101,12 +110,33 @@ fn evaluate_sss(
     let sss_color = material_subsurface_color_of(material);
     let l = sun_dir();
 
+    // Opaque bulk materials with tiny terminator-wrap subsurface (e.g. grass = 0.08,
+    // wood = 0.02) skip the 16-step inward thickness march and backlit ray,
+    // evaluating only soft terminator wrap scattering when grazing the sun.
+    if (subsurface < 0.12 && !any(absorption > vec3<f32>(1e-5))) {
+        let n_dot_l = max(dot(geom_n, l), 0.0);
+        let front_wrap = max(wrap_diffuse(geom_n, l, subsurface) - n_dot_l, 0.0);
+        if (front_wrap <= 1e-4) {
+            return vec3<f32>(0.0);
+        }
+        let front_sun_vis = trace_shadow_transmittance_coarse(
+            surface_world + geom_n * 0.005,
+            l,
+            32.0,
+        );
+        let sun_irradiance = SSS_SUN_RADIANCE * sun_strength() * SSS_INV_PI;
+        return max(
+            sss_color * subsurface * exp(-1.5) * front_sun_vis * (front_wrap * 0.35) * sun_irradiance,
+            vec3<f32>(0.0),
+        );
+    }
+
     // Measure inward `-N` thickness via S64 traversal and evaluate Beer-Lambert
     // volumetric transmittance `exp(-thickness * absorption)`. For opaque
-    // materials whose optical registry leaves `absorption == 0` (e.g. grass,
-    // wood, snow), apply a physical default extinction floor (1.5 m^-1) so
-    // thick solid terrain does not stay at transmittance = 1.0, while explicit
-    // translucent media (ice, leaves, water) follow their exact `absorption`.
+    // materials whose optical registry leaves `absorption == 0` (e.g. snow),
+    // apply a physical default extinction floor (1.5 m^-1) so thick solid
+    // terrain does not stay at transmittance = 1.0, while explicit translucent
+    // media (ice, leaves, water) follow their exact `absorption`.
     let thick = measure_inward_thickness(surface_world, geom_n, material);
     let has_absorption = any(absorption > vec3<f32>(1e-5));
     let eff_absorption = select(vec3<f32>(1.5), absorption, has_absorption);
@@ -120,7 +150,7 @@ fn evaluate_sss(
     let front_wrap = max(wrap_diffuse(geom_n, l, subsurface) - n_dot_l, 0.0);
     var front_sun_vis = vec3<f32>(0.0);
     if (front_wrap > 1e-4) {
-        front_sun_vis = trace_shadow_transmittance(surface_world + geom_n * 0.005, l, 64.0);
+        front_sun_vis = trace_shadow_transmittance_coarse(surface_world + geom_n * 0.005, l, 32.0);
     }
 
     // Backlit transmission when the inward `-N` ray exited into open air on the
@@ -132,7 +162,7 @@ fn evaluate_sss(
         let forward_lobe = pow(clamp(dot(v, -h_back), 0.0, 1.0), 2.5);
         let back_drive = back_wrap * 0.65 + forward_lobe * max(dot(-geom_n, l) + subsurface, 0.0) * 0.45;
         if (back_drive > 1e-4) {
-            let back_vis = trace_shadow_transmittance(thick.exit_pos, l, 64.0);
+            let back_vis = trace_shadow_transmittance_coarse(thick.exit_pos, l, 32.0);
             back_term = back_vis * back_drive;
         }
     }

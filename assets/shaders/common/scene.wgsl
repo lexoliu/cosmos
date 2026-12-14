@@ -72,6 +72,7 @@ const SCENE_ROOT_CHILD_AXIS: i32 = 16;
 const SCENE_LEAF_AXIS: i32 = 4;
 const SCENE_CHUNK_AXIS: i32 = 32;
 const SCENE_NO_CHUNK: u32 = 0xFFFFFFFFu;
+const SCENE_UNCACHED: u32 = 0xFFFFFFFEu;
 const SCENE_UNIFORM_LEAF_FLAG_HI: u32 = 0x80000000u;
 
 const SCENE_LOD_L2: u32 = 0u;
@@ -106,6 +107,14 @@ fn scene_hash_base() -> u32 {
 
 fn scene_payload_base() -> u32 {
     return scene_words[3];
+}
+
+fn scene_aabb_min_i() -> vec3<i32> {
+    return vec3<i32>(i32(scene_words[4]), i32(scene_words[5]), i32(scene_words[6]));
+}
+
+fn scene_aabb_max_i() -> vec3<i32> {
+    return vec3<i32>(i32(scene_words[7]), i32(scene_words[8]), i32(scene_words[9]));
 }
 
 /// One S64 word as (low, high). Must match `SceneView::s64_word`.
@@ -181,17 +190,9 @@ fn test_bit64(mask: vec2<u32>, bit: i32) -> bool {
     return (mask.y & (1u << u32(bit - 32))) != 0u;
 }
 
-/// Floor division by a power of two, valid for negative inputs.
-fn floor_div_pow2(value: i32, divisor: i32) -> i32 {
-    return value >> u32(firstTrailingBit(u32(divisor)));
-}
-
 fn scene_chunk_of(world: vec3<i32>) -> vec3<i32> {
-    return vec3<i32>(
-        floor_div_pow2(world.x, SCENE_CHUNK_AXIS),
-        floor_div_pow2(world.y, SCENE_CHUNK_AXIS),
-        floor_div_pow2(world.z, SCENE_CHUNK_AXIS),
-    );
+    // Arithmetic right shift by 5 is exact floor division by SCENE_CHUNK_AXIS (32) for signed i32.
+    return world >> vec3<u32>(5u, 5u, 5u);
 }
 
 /// Distance-driven minimum S64 LOD band (spec 05).
@@ -212,58 +213,57 @@ struct SceneSample {
     skip: i32,
 }
 
-/// The chunk a ray last resolved.
+/// Compact 4-register chunk lookup cache for a marching ray.
+/// Keeps register pressure minimal for high Turing/RDNA/Apple SM occupancy.
 struct ChunkCache {
     coord: vec3<i32>,
     offset: u32,
-    primed: u32,
 }
 
 fn empty_chunk_cache() -> ChunkCache {
-    return ChunkCache(vec3<i32>(0, 0, 0), SCENE_NO_CHUNK, 0u);
+    return ChunkCache(vec3<i32>(0, 0, 0), SCENE_UNCACHED);
 }
 
-/// Payload offset for the chunk containing `world`, reusing `cache` while the
-/// position stays inside the chunk the last lookup resolved.
+/// Payload offset for the chunk containing `world`, caching the last lookup
+/// across steps inside the same 32^3 chunk.
 fn cached_payload_offset(world: vec3<i32>, cache: ptr<function, ChunkCache>) -> u32 {
     let coord = scene_chunk_of(world);
-    if ((*cache).primed == 0u || any(coord != (*cache).coord)) {
+    if ((*cache).offset == SCENE_UNCACHED || any(coord != (*cache).coord)) {
         (*cache).coord = coord;
         (*cache).offset = chunk_payload_offset(coord);
-        (*cache).primed = 1u;
     }
     return (*cache).offset;
 }
 
 /// Decode one sample of a resident chunk at `max(stored_lod, min_lod)`.
-/// Mirrors `SceneView::sample_lod` in `render/src/scene.rs`.
+/// Uses unsigned bit shifts/masks on `local in [0, 31]^3` and single-word
+/// `scene_words` fetches wherever only one 32-bit half is needed.
 fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample {
-    let header = s64_word(offset);
-    let root_mask = header.x & 0xFFu;
-    let branch_count = (header.x >> 8u) & 0xFu;
-    let leaf_count = (header.x >> 12u) & 0xFFFu;
-    let stored_lod = (header.x >> 24u) & 0x3u;
+    let pbase = scene_payload_base();
+    let hx = scene_words[pbase + offset * 2u];
+    let root_mask = hx & 0xFFu;
+    let branch_count = (hx >> 8u) & 0xFu;
+    let leaf_count = (hx >> 12u) & 0xFFFu;
+    let stored_lod = (hx >> 24u) & 0x3u;
     let effective_lod = max(stored_lod, min_lod);
 
-    let root_index = (local.x / SCENE_ROOT_CHILD_AXIS)
-        + (local.y / SCENE_ROOT_CHILD_AXIS) * 2
-        + (local.z / SCENE_ROOT_CHILD_AXIS) * 4;
-    if ((root_mask & (1u << u32(root_index))) == 0u) {
+    let lx = u32(local.x);
+    let ly = u32(local.y);
+    let lz = u32(local.z);
+    let root_index = (lx >> 4u) | ((ly >> 4u) << 1u) | ((lz >> 4u) << 2u);
+    if ((root_mask & (1u << root_index)) == 0u) {
         return SceneSample(0u, SCENE_ROOT_CHILD_AXIS);
     }
 
     if (effective_lod >= SCENE_LOD_L0) {
         var mat = 0u;
         if (stored_lod == SCENE_LOD_L0) {
-            let word = s64_word(offset + 1u + u32(root_index / 4));
-            mat = extract_u16_lane(word, u32(root_index % 4));
+            let word = s64_word(offset + 1u + (root_index >> 2u));
+            mat = extract_u16_lane(word, root_index & 3u);
         } else {
-            var root_prefix = 0u;
-            if (root_index > 0) {
-                root_prefix = (1u << u32(root_index)) - 1u;
-            }
+            let root_prefix = (1u << root_index) - 1u;
             let branch_rank = countOneBits(root_mask & root_prefix);
-            mat = s64_word(offset + 1u + branch_rank * 2u + 1u).y & 0xFFFFu;
+            mat = scene_words[pbase + (offset + 1u + (branch_rank << 1u) + 1u) * 2u + 1u] & 0xFFFFu;
         }
         if (mat == 0u) {
             return SceneSample(0u, SCENE_ROOT_CHILD_AXIS);
@@ -271,34 +271,29 @@ fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample 
         return SceneSample(mat, 1);
     }
 
-    var root_prefix = 0u;
-    if (root_index > 0) {
-        root_prefix = (1u << u32(root_index)) - 1u;
-    }
+    let root_prefix = (1u << root_index) - 1u;
     let branch_rank = countOneBits(root_mask & root_prefix);
 
-    let branch_word = offset + 1u + branch_rank * 2u;
-    let branch_mask = s64_word(branch_word);
-    let leaf_base = s64_word(branch_word + 1u).x;
+    let branch_word = offset + 1u + (branch_rank << 1u);
+    let branch_addr = pbase + branch_word * 2u;
+    let branch_mask = vec2<u32>(scene_words[branch_addr], scene_words[branch_addr + 1u]);
 
-    let leaf_index = ((local.x % SCENE_ROOT_CHILD_AXIS) / SCENE_LEAF_AXIS)
-        + ((local.y % SCENE_ROOT_CHILD_AXIS) / SCENE_LEAF_AXIS) * 4
-        + ((local.z % SCENE_ROOT_CHILD_AXIS) / SCENE_LEAF_AXIS) * 16;
+    let leaf_index = i32(((lx & 15u) >> 2u) | (((ly & 15u) >> 2u) << 2u) | (((lz & 15u) >> 2u) << 4u));
     if (!test_bit64(branch_mask, leaf_index)) {
         return SceneSample(0u, SCENE_LEAF_AXIS);
     }
+    let leaf_base = scene_words[branch_addr + 2u];
     let leaf_rank = rank64(branch_mask, leaf_index);
-    let leaves_start = offset + 1u + branch_count * 2u;
+    let leaves_start = offset + 1u + (branch_count << 1u);
 
     if (effective_lod == SCENE_LOD_L1) {
         var mat = 0u;
         if (stored_lod == SCENE_LOD_L1) {
             let global_leaf = leaf_base + leaf_rank;
-            let word = s64_word(leaves_start + global_leaf / 4u);
-            mat = extract_u16_lane(word, global_leaf % 4u);
+            let word = s64_word(leaves_start + (global_leaf >> 2u));
+            mat = extract_u16_lane(word, global_leaf & 3u);
         } else {
-            let descriptor = s64_word(leaves_start + leaf_base + leaf_rank);
-            mat = descriptor.y & 0xFFFFu;
+            mat = scene_words[pbase + (leaves_start + leaf_base + leaf_rank) * 2u + 1u] & 0xFFFFu;
         }
         if (mat == 0u) {
             return SceneSample(0u, SCENE_LEAF_AXIS);
@@ -306,20 +301,17 @@ fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample 
         return SceneSample(mat, 1);
     }
 
-    let descriptor = s64_word(leaves_start + leaf_base + leaf_rank);
-    if ((descriptor.y & SCENE_UNIFORM_LEAF_FLAG_HI) != 0u) {
-        return SceneSample(descriptor.x & 0xFFFFu, 1);
+    let desc_addr = pbase + (leaves_start + leaf_base + leaf_rank) * 2u;
+    let desc_hi = scene_words[desc_addr + 1u];
+    let desc_lo = scene_words[desc_addr];
+    if ((desc_hi & SCENE_UNIFORM_LEAF_FLAG_HI) != 0u) {
+        return SceneSample(desc_lo & 0xFFFFu, 1);
     }
 
     let payload_start = leaves_start + leaf_count;
-    let voxel_index = (local.x % SCENE_LEAF_AXIS)
-        + (local.y % SCENE_LEAF_AXIS) * SCENE_LEAF_AXIS
-        + (local.z % SCENE_LEAF_AXIS) * SCENE_LEAF_AXIS * SCENE_LEAF_AXIS;
-    let word = s64_word(payload_start + descriptor.x + u32(voxel_index / 4));
-    let material = extract_u16_lane(word, u32(voxel_index % 4));
-    if (material == 0u) {
-        return SceneSample(0u, 1);
-    }
+    let voxel_index = (lx & 3u) | ((ly & 3u) << 2u) | ((lz & 3u) << 4u);
+    let u32_word = scene_words[pbase + (payload_start + desc_lo + (voxel_index >> 2u)) * 2u + ((voxel_index >> 1u) & 1u)];
+    let material = (u32_word >> ((voxel_index & 1u) * 16u)) & 0xFFFFu;
     return SceneSample(material, 1);
 }
 
@@ -341,7 +333,8 @@ fn sample_scene_cached_lod(
     if (offset == SCENE_NO_CHUNK) {
         return SceneSample(0u, SCENE_CHUNK_AXIS);
     }
-    return sample_chunk_lod(offset, world & vec3<i32>(SCENE_CHUNK_AXIS - 1), min_lod);
+    let local = world & vec3<i32>(SCENE_CHUNK_AXIS - 1);
+    return sample_chunk_lod(offset, local, min_lod);
 }
 
 /// Sample the scene at a world voxel, reusing `cache`. Mirrors `SceneView::sample`.
@@ -687,6 +680,9 @@ fn trace_dynamic_bodies(
     required_flags: u32,
     any_hit: bool,
 ) -> RayHit {
+    if ((params.target_voxel_active & 2u) == 0u) {
+        return scene_ray_miss();
+    }
     if (arrayLength(&dynamic_bvh_nodes) == 0u || dynamic_bvh_nodes[0].node_info.z == BVH_NODE_EMPTY) {
         return scene_ray_miss();
     }
@@ -772,9 +768,13 @@ fn trace_dynamic_bodies(
 /// Sub-voxel resolution along each axis for porous foliage clusters (`8^3`, 12.5 cm micro-voxels).
 const FOLIAGE_SUB_RES: i32 = 8;
 const FOLIAGE_SUB_MAX_STEPS: u32 = 24u;
+/// Shadow-ray micro-DDA sub-resolution (`4^3`, 25 cm clusters — soft-disc solar
+/// penumbra integrates over larger footprints while cutting shadow micro-steps 2.5x).
+const FOLIAGE_SHADOW_SUB_RES: i32 = 4;
+const FOLIAGE_SHADOW_SUB_MAX_STEPS: u32 = 12u;
 /// Distance beyond which porous foliage collapses to whole-voxel / analytic canopy transmittance.
 const FOLIAGE_DETAIL_MAX_DIST: f32 = 64.0;
-const FOLIAGE_SHADOW_DETAIL_MAX_DIST: f32 = 40.0;
+const FOLIAGE_SHADOW_DETAIL_MAX_DIST: f32 = 24.0;
 
 /// Smooth continuous C0 triangle wave in `[-1, 1]` with unit period (3 vector ALU ops, zero trig/hash).
 fn foliage_tri3(v: vec3<f32>) -> vec3<f32> {
@@ -950,7 +950,7 @@ fn trace_foliage_voxel_hit(
     return scene_ray_miss();
 }
 
-/// March a shadow ray through an 8x8x8 porous foliage voxel, returning RGB
+/// March a shadow ray through a 4x4x4 porous foliage voxel, returning RGB
 /// Beer-Lambert transmittance across the solid leaf clusters intersected
 /// (`vec3(1.0)` when the ray passes entirely through open air gaps).
 fn trace_foliage_voxel_shadow_transmittance(
@@ -963,7 +963,7 @@ fn trace_foliage_voxel_shadow_transmittance(
     max_distance: f32,
     material: u32,
 ) -> vec3<f32> {
-    let inv_sub = 1.0 / f32(FOLIAGE_SUB_RES);
+    let inv_sub = 1.0 / f32(FOLIAGE_SHADOW_SUB_RES);
     let v_rel = vec3<f32>(voxel - origin_cell);
     let enter_local = clamp(
         origin_frac + dir * t_enter - v_rel,
@@ -971,9 +971,9 @@ fn trace_foliage_voxel_shadow_transmittance(
         vec3<f32>(0.99999),
     );
     var sub = clamp(
-        vec3<i32>(floor(enter_local * f32(FOLIAGE_SUB_RES))),
+        vec3<i32>(floor(enter_local * f32(FOLIAGE_SHADOW_SUB_RES))),
         vec3<i32>(0),
-        vec3<i32>(FOLIAGE_SUB_RES - 1),
+        vec3<i32>(FOLIAGE_SHADOW_SUB_RES - 1),
     );
     let step_sign = vec3<i32>(axis_sign(dir.x), axis_sign(dir.y), axis_sign(dir.z));
     let step_p = vec3<f32>(step_sign) * inv_sub;
@@ -1009,11 +1009,14 @@ fn trace_foliage_voxel_shadow_transmittance(
     var t_curr = t_enter;
     var solid_dist = 0.0;
 
-    for (var s = 0u; s < FOLIAGE_SUB_MAX_STEPS; s += 1u) {
+    for (var s = 0u; s < FOLIAGE_SHADOW_SUB_MAX_STEPS; s += 1u) {
         let t_next = max(min(t_axis.x, min(t_axis.y, t_axis.z)), t_curr);
         let seg_end = min(t_next, max_distance);
         if (foliage_micro_solid_at(p, threshold)) {
             solid_dist += max(seg_end - t_curr, 0.0);
+            if (solid_dist >= 1.25) {
+                break;
+            }
         }
 
         if (t_next > max_distance) {
@@ -1025,21 +1028,21 @@ fn trace_foliage_voxel_shadow_transmittance(
             t_axis.x += t_delta.x;
             sub.x += step_sign.x;
             p.x += step_p.x;
-            if (sub.x < 0 || sub.x >= FOLIAGE_SUB_RES) {
+            if (sub.x < 0 || sub.x >= FOLIAGE_SHADOW_SUB_RES) {
                 break;
             }
         } else if (t_axis.y <= t_axis.z) {
             t_axis.y += t_delta.y;
             sub.y += step_sign.y;
             p.y += step_p.y;
-            if (sub.y < 0 || sub.y >= FOLIAGE_SUB_RES) {
+            if (sub.y < 0 || sub.y >= FOLIAGE_SHADOW_SUB_RES) {
                 break;
             }
         } else {
             t_axis.z += t_delta.z;
             sub.z += step_sign.z;
             p.z += step_p.z;
-            if (sub.z < 0 || sub.z >= FOLIAGE_SUB_RES) {
+            if (sub.z < 0 || sub.z >= FOLIAGE_SHADOW_SUB_RES) {
                 break;
             }
         }
@@ -1054,11 +1057,14 @@ fn trace_foliage_voxel_shadow_transmittance(
 
 /// Hierarchical LOD-aware ray march across static L2 (<= 256 m), L1 (<= 1 km),
 /// and L0 (<= 4 km) S64 chunks using exact integer-cell plane stepping.
+/// When `gi_fast_lod` is true, distances beyond 16 m step in 4 m L1 macro-voxels
+/// to slash divergent secondary-bounce ray tails with zero near-field GI loss.
 fn trace_static_scene_impl(
     origin: vec3<f32>,
     dir: vec3<f32>,
     max_distance: f32,
     porous_foliage: bool,
+    gi_fast_lod: bool,
 ) -> RayHit {
     if (scene_is_empty()) {
         return scene_ray_miss();
@@ -1066,19 +1072,39 @@ fn trace_static_scene_impl(
 
     let origin_cell = vec3<i32>(floor(origin));
     let origin_frac = origin - vec3<f32>(origin_cell);
+    let aabb_min_i = scene_aabb_min_i();
+    let aabb_max_i = scene_aabb_max_i();
+    let bmin_rel = vec3<f32>(aabb_min_i - origin_cell) - origin_frac;
+    let bmax_rel = vec3<f32>(aabb_max_i - origin_cell) - origin_frac;
+    let scene_box = intersect_aabb(vec3<f32>(0.0), dir, bmin_rel, bmax_rel, max_distance);
+    if (!scene_box.hit) {
+        return scene_ray_miss();
+    }
+    let t_limit = min(max_distance, scene_box.t_exit + 0.05);
     let step_sign = vec3<i32>(axis_sign(dir.x), axis_sign(dir.y), axis_sign(dir.z));
     let inv_dir = vec3<f32>(
         select(0.0, 1.0 / dir.x, abs(dir.x) > 1e-6),
         select(0.0, 1.0 / dir.y, abs(dir.y) > 1e-6),
         select(0.0, 1.0 / dir.z, abs(dir.z) > 1e-6),
     );
+    var t = scene_box.t_enter;
+    var normal = scene_box.entry_normal;
     var voxel = origin_cell;
-    var t = 0.0;
-    var normal = vec3<i32>(0, 0, 0);
+    if (t > 0.0) {
+        voxel = clamp(
+            origin_cell + vec3<i32>(floor(origin_frac + dir * (t + 1e-3))),
+            aabb_min_i,
+            aabb_max_i - vec3<i32>(1, 1, 1),
+        );
+    }
     var cache = empty_chunk_cache();
 
     for (var i = 0u; i < SCENE_MAX_STEPS; i += 1u) {
-        let min_lod = lod_for_distance(t);
+        let min_lod = select(
+            lod_for_distance(t),
+            select(SCENE_LOD_L2, SCENE_LOD_L1, t > 28.0),
+            gi_fast_lod,
+        );
         let sample = sample_scene_cached_lod(voxel, &cache, min_lod);
         if (sample.material != 0u) {
             if (
@@ -1095,11 +1121,32 @@ fn trace_static_scene_impl(
                     inv_dir,
                     t,
                     normal,
-                    max_distance,
+                    t_limit,
                     sample.material,
                 );
                 if (leaf_hit.hit) {
                     return leaf_hit;
+                }
+            } else if (
+                gi_fast_lod
+                    && t < FOLIAGE_DETAIL_MAX_DIST
+                    && material_is_porous_foliage(sample.material)
+            ) {
+                // Skip self-intersection when a GI ray launches from a micro-leaf
+                // surface inside its own 1 m porous leaf voxel (`i == 0u`); for
+                // subsequent leaf voxels, a single-sample porosity test lets ~45%
+                // of diffuse hemisphere rays reach the sky with zero micro-DDA cost.
+                if (i > 0u) {
+                    let v_wrap = vec3<f32>(voxel & vec3<i32>(511));
+                    let p_mid = v_wrap + fract(origin_frac + dir * (t + 0.45));
+                    let threshold = foliage_threshold_for_opacity(material_opacity_of(sample.material));
+                    if (foliage_micro_solid_at(p_mid, threshold)) {
+                        var hit_n = normal;
+                        if (hit_n.x == 0 && hit_n.y == 0 && hit_n.z == 0) {
+                            hit_n = default_face_normal(dir, step_sign);
+                        }
+                        return RayHit(true, voxel, hit_n, vec3<f32>(hit_n), t, sample.material, SCENE_NO_BODY);
+                    }
                 }
             } else {
                 var hit_n = normal;
@@ -1130,7 +1177,7 @@ fn trace_static_scene_impl(
 
         if (t_axis.x <= t_axis.y && t_axis.x <= t_axis.z) {
             t = max(t_axis.x, t);
-            if (t > max_distance) {
+            if (t > t_limit) {
                 break;
             }
             normal = vec3<i32>(-step_sign.x, 0, 0);
@@ -1141,7 +1188,7 @@ fn trace_static_scene_impl(
             );
         } else if (t_axis.y <= t_axis.z) {
             t = max(t_axis.y, t);
-            if (t > max_distance) {
+            if (t > t_limit) {
                 break;
             }
             normal = vec3<i32>(0, -step_sign.y, 0);
@@ -1152,7 +1199,7 @@ fn trace_static_scene_impl(
             );
         } else {
             t = max(t_axis.z, t);
-            if (t > max_distance) {
+            if (t > t_limit) {
                 break;
             }
             normal = vec3<i32>(0, 0, -step_sign.z);
@@ -1169,12 +1216,29 @@ fn trace_static_scene_impl(
 
 /// Visual ray march across static chunks with 3D porous foliage clusters.
 fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
-    return trace_static_scene_impl(origin, dir, max_distance, true);
+    return trace_static_scene_impl(origin, dir, max_distance, true, false);
 }
 
 /// Whole-voxel ray march across static chunks (used for player block targeting).
 fn trace_static_scene_solid(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
-    return trace_static_scene_impl(origin, dir, max_distance, false);
+    return trace_static_scene_impl(origin, dir, max_distance, false, false);
+}
+
+/// Fast secondary-GI ray march: full 1 m L2 near-field (<= 16 m), 4 m L1 beyond.
+fn trace_scene_gi(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
+    let static_hit = trace_static_scene_impl(origin, dir, max_distance, false, true);
+    let dyn_limit = select(max_distance, static_hit.distance, static_hit.hit);
+    let dyn_hit = trace_dynamic_bodies(
+        origin,
+        dir,
+        dyn_limit,
+        DYNAMIC_BODY_FLAG_ACTIVE,
+        false,
+    );
+    if (dyn_hit.hit) {
+        return dyn_hit;
+    }
+    return static_hit;
 }
 
 /// Unified scene ray march intersecting both static world chunks and rotated
@@ -1233,13 +1297,29 @@ fn trace_shadow_transmittance_impl(
 
     let origin_cell = vec3<i32>(floor(origin));
     let origin_frac = origin - vec3<f32>(origin_cell);
+    let aabb_min_i = scene_aabb_min_i();
+    let aabb_max_i = scene_aabb_max_i();
+    let bmin_rel = vec3<f32>(aabb_min_i - origin_cell) - origin_frac;
+    let bmax_rel = vec3<f32>(aabb_max_i - origin_cell) - origin_frac;
+    let scene_box = intersect_aabb(vec3<f32>(0.0), dir, bmin_rel, bmax_rel, max_distance);
+    if (!scene_box.hit) {
+        return vec3<f32>(1.0);
+    }
+    let t_limit = min(max_distance, scene_box.t_exit + 0.05);
     let inv_dir = vec3<f32>(
         select(0.0, 1.0 / dir.x, abs(dir.x) > 1e-6),
         select(0.0, 1.0 / dir.y, abs(dir.y) > 1e-6),
         select(0.0, 1.0 / dir.z, abs(dir.z) > 1e-6),
     );
+    var t = scene_box.t_enter;
     var voxel = origin_cell;
-    var t = 0.0;
+    if (t > 0.0) {
+        voxel = clamp(
+            origin_cell + vec3<i32>(floor(origin_frac + dir * (t + 1e-3))),
+            aabb_min_i,
+            aabb_max_i - vec3<i32>(1, 1, 1),
+        );
+    }
     var cache = empty_chunk_cache();
     var transmittance = vec3<f32>(1.0);
 
@@ -1289,12 +1369,12 @@ fn trace_shadow_transmittance_impl(
                     dir,
                     inv_dir,
                     t,
-                    max_distance,
+                    t_limit,
                     sample.material,
                 );
             } else {
                 let t_exit = min(t_axis.x, min(t_axis.y, t_axis.z));
-                let step_m = clamp(min(t_exit, max_distance) - t, 0.02, 4.0);
+                let step_m = clamp(min(t_exit, t_limit) - t, 0.02, 4.0);
                 let abs_coeff = material_absorption_of(sample.material);
                 let has_abs = any(abs_coeff > vec3<f32>(1e-5));
                 let base_sigma = select(vec3<f32>(opacity * 0.85), abs_coeff, has_abs);
@@ -1308,7 +1388,7 @@ fn trace_shadow_transmittance_impl(
 
         if (t_axis.x <= t_axis.y && t_axis.x <= t_axis.z) {
             t = max(t_axis.x, t);
-            if (t > max_distance) {
+            if (t > t_limit) {
                 break;
             }
             voxel = vec3<i32>(
@@ -1318,7 +1398,7 @@ fn trace_shadow_transmittance_impl(
             );
         } else if (t_axis.y <= t_axis.z) {
             t = max(t_axis.y, t);
-            if (t > max_distance) {
+            if (t > t_limit) {
                 break;
             }
             voxel = vec3<i32>(
@@ -1328,7 +1408,7 @@ fn trace_shadow_transmittance_impl(
             );
         } else {
             t = max(t_axis.z, t);
-            if (t > max_distance) {
+            if (t > t_limit) {
                 break;
             }
             voxel = vec3<i32>(

@@ -32,7 +32,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let normal_material = textureLoad(normal_material_in, coord, 0);
     let material = unpack_gbuffer_material(normal_material.w);
-    if (material_subsurface_of(material) <= 1e-4) {
+    if (
+        material_subsurface_of(material) <= 1e-4
+            || (material == params.water_material_id && material_opacity_of(material) < 0.95)
+    ) {
         textureStore(sss_out, coord, vec4<f32>(0.0));
         return;
     }

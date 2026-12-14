@@ -31,7 +31,7 @@ use cosmos_net::{
     ScriptId, ServerPacket, Tick,
 };
 use cosmos_planet::{
-    GameWorld, PlanetDef, extract_stack, gather_event_for_material, insert_stack,
+    GameWorld, PlanetDef, PlanetRegistry, extract_stack, gather_event_for_material, insert_stack,
     place_voxel_for_player, remove_voxel_for_player, starter_inventory, starter_quickbar,
 };
 use cosmos_script::{
@@ -322,6 +322,7 @@ pub struct InGameSession {
     simulation: AuthoritativeSimulation,
     sim_config: SimulationConfig,
     active_planet: PlanetDef,
+    planets: PlanetRegistry,
     game_mode: GameMode,
     items: ItemRegistry,
     materials: MaterialRegistry,
@@ -665,6 +666,7 @@ impl InGameSession {
             simulation,
             sim_config: SimulationConfig::default(),
             active_planet,
+            planets: cosmos_compiled_assets::planets(),
             game_mode,
             items,
             materials,
@@ -1682,13 +1684,22 @@ impl InGameSession {
         &mut self.blueprint_name
     }
 
+    /// Returns the cached compiled planet registry for this session.
+    #[must_use]
+    pub const fn planets(&self) -> &PlanetRegistry {
+        &self.planets
+    }
+
     /// Updates the session's active interaction target from a ray-probe result.
     pub fn apply_probe(&mut self, probe: InteractionProbeResult) {
         self.target = probe.hit.and_then(|mut target| {
-            target.material = self.world.get_voxel_lazy(target.hit).material;
-            if target.material != 0
-                && can_see_target(&self.player, &self.world, target.hit).visible
-                && can_interact_with(&self.player, target.hit)
+            // Check reach before touching chunk storage so aiming at distant
+            // unloaded chunks never stalls the main thread with terrain gen.
+            if !can_interact_with(&self.player, target.hit) {
+                return None;
+            }
+            target.material = self.world.voxels().get_voxel(target.hit).material;
+            if target.material != 0 && can_see_target(&self.player, &self.world, target.hit).visible
             {
                 Some(target)
             } else {

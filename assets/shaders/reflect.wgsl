@@ -53,10 +53,13 @@ fn shade_reflection_hit_diffuse(hit: RayHit, hit_world: vec3<f32>) -> vec3<f32> 
     let diffuse_albedo = albedo * (1.0 - metallic);
     let direct = (diffuse_albedo * BRDF_INV_PI) * REFL_SUN_RADIANCE * sun_strength() * n_dot_l * sun_vis;
 
+    // Gate ambient sky fill on local outward sky visibility so reflective
+    // surfaces inside sealed underground caves never leak outdoor daylight.
+    let sky_vis = trace_shadow_transmittance_coarse(hit_world + hit_n * 0.02, hit_n, 16.0);
     let sky_amb = sky_radiance_indirect(hit_n);
     let ground_amb = sky_radiance_indirect(vec3<f32>(hit_n.x, -abs(hit_n.y) - 0.2, hit_n.z)) * 0.35;
     let hemi = mix(ground_amb, sky_amb, clamp(0.5 + 0.5 * hit_n.y, 0.0, 1.0));
-    let ambient = diffuse_albedo * hemi * 0.35;
+    let ambient = diffuse_albedo * hemi * sky_vis * 0.35;
 
     let emissive = albedo * emission;
     return direct + ambient + emissive;

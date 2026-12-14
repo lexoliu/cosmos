@@ -363,9 +363,13 @@ pub struct ParticleSystem {
     tile_counts_buf: wgpu::Buffer,
     tile_indices_buf: wgpu::Buffer,
     allocated_tiles: u32,
+    last_tiles: (u32, u32),
 
     pending_commands: Vec<EmitterCommandGpu>,
     pending_total_emit: u32,
+    /// Conservative upper bound on remaining particle lifetime (seconds) so
+    /// frames with zero live particles skip update, tile-binning, and full-res copy.
+    remaining_max_life_s: f32,
 
     emit_pipeline: wgpu::ComputePipeline,
     emit_bgl: wgpu::BindGroupLayout,
@@ -521,8 +525,13 @@ impl ParticleSystem {
             tile_counts_buf,
             tile_indices_buf,
             allocated_tiles,
+            last_tiles: (
+                max_width.max(1).div_ceil(PARTICLE_TILE_SIZE),
+                max_height.max(1).div_ceil(PARTICLE_TILE_SIZE),
+            ),
             pending_commands: Vec::new(),
             pending_total_emit: 0,
+            remaining_max_life_s: 0.0,
             emit_pipeline,
             emit_bgl,
             update_pipeline,
@@ -557,6 +566,10 @@ impl ParticleSystem {
             .unwrap_or_else(|| req.emitter_type.is_additive());
         let start = self.pending_total_emit;
         self.pending_total_emit = self.pending_total_emit.saturating_add(req.count);
+        // Particle shader adds up to +40% random lifetime jitter plus settle margin.
+        self.remaining_max_life_s = self
+            .remaining_max_life_s
+            .max(req.life_s.max(0.05).mul_add(1.6, 0.25));
         self.pending_commands.push(EmitterCommandGpu {
             origin_spread: [
                 req.origin_m[0],
@@ -606,6 +619,7 @@ impl ParticleSystem {
     pub fn clear_all(&mut self, queue: &wgpu::Queue) {
         self.pending_commands.clear();
         self.pending_total_emit = 0;
+        self.remaining_max_life_s = 0.0;
         let zeros = vec![ParticleGpu::zeroed(); MAX_PARTICLES as usize];
         queue.write_buffer(&self.particles_buf, 0, cast_slice(&zeros));
         let free: Vec<u32> = (0..MAX_PARTICLES).collect();
@@ -630,6 +644,10 @@ impl ParticleSystem {
 
     /// Encode `particle_emit`, `particle_update`, `particle_bin`, and tile-sorted
     /// `particle_render` (`hdr_in` -> `hdr_out`).
+    ///
+    /// Returns `true` when particle passes executed and wrote `hdr_out_view`, or
+    /// `false` when no particles can be alive (allowing the caller to feed
+    /// `hdr_in_view` directly into post-processing with zero full-res copy).
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -648,19 +666,26 @@ impl ParticleSystem {
         hdr_in_view: &wgpu::TextureView,
         hdr_out_view: &wgpu::TextureView,
         render_extent: (u32, u32),
-    ) {
+        delta_time_s: f32,
+    ) -> bool {
+        if self.pending_total_emit == 0 && self.remaining_max_life_s <= 0.0 {
+            return false;
+        }
         let tiles_x = render_extent.0.max(1).div_ceil(PARTICLE_TILE_SIZE);
         let tiles_y = render_extent.1.max(1).div_ceil(PARTICLE_TILE_SIZE);
-        queue.write_buffer(
-            &self.tile_meta_buf,
-            0,
-            bytemuck::bytes_of(&TileMetaGpu {
-                tiles_x,
-                tiles_y,
-                max_per_tile: MAX_PARTICLES_PER_TILE,
-                _pad: 0,
-            }),
-        );
+        if self.last_tiles != (tiles_x, tiles_y) {
+            queue.write_buffer(
+                &self.tile_meta_buf,
+                0,
+                bytemuck::bytes_of(&TileMetaGpu {
+                    tiles_x,
+                    tiles_y,
+                    max_per_tile: MAX_PARTICLES_PER_TILE,
+                    _pad: 0,
+                }),
+            );
+            self.last_tiles = (tiles_x, tiles_y);
+        }
 
         // 1. Emit queued emitter commands.
         if self.pending_total_emit > 0 {
@@ -838,6 +863,8 @@ impl ParticleSystem {
             cpass.set_bind_group(0, &render_bg, &[]);
             cpass.dispatch_workgroups(tiles_x, tiles_y, 1);
         }
+        self.remaining_max_life_s = (self.remaining_max_life_s - delta_time_s.max(0.0)).max(0.0);
+        true
     }
 }
 

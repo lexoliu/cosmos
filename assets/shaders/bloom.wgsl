@@ -4,11 +4,19 @@
 
 //!include "common/types.wgsl"
 
+struct ExposureState {
+    value: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+}
+
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var hdr_in: texture_2d<f32>;
 @group(0) @binding(2) var bloom_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var<storage, read> exposure: ExposureState;
 
-const BLOOM_THRESHOLD: f32 = 1.0;
+const BLOOM_THRESHOLD: f32 = 1.15;
 const BLOOM_KNEE: f32 = 0.55;
 
 fn luminance(c: vec3<f32>) -> f32 {
@@ -57,12 +65,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l = fetch_clamped(center + vec2<i32>(-1, 1), max_xy);
     let m = fetch_clamped(center + vec2<i32>(1, 1), max_xy);
 
+    // Threshold in post-exposure space so sunlit grass/snow never blooms milky
+    // in bright daylight while torches, lava, and the sun glow cleanly at any EV,
+    // then convert back to scene-linear radiance for `composite.wgsl`.
+    let ev_scale = max(exposure.value * params.exposure, 1e-4);
+    let inv_ev = 1.0 / ev_scale;
+
     // 5 overlapping 2x2 groups with Karis averaging to suppress single-pixel fireflies.
-    let g0 = soft_threshold((j + k + l + m) * 0.25);
-    let g1 = soft_threshold((a + b + d + e) * 0.25);
-    let g2 = soft_threshold((b + c + e + f) * 0.25);
-    let g3 = soft_threshold((d + e + g + h) * 0.25);
-    let g4 = soft_threshold((e + f + h + i) * 0.25);
+    let g0 = soft_threshold((j + k + l + m) * (0.25 * ev_scale));
+    let g1 = soft_threshold((a + b + d + e) * (0.25 * ev_scale));
+    let g2 = soft_threshold((b + c + e + f) * (0.25 * ev_scale));
+    let g3 = soft_threshold((d + e + g + h) * (0.25 * ev_scale));
+    let g4 = soft_threshold((e + f + h + i) * (0.25 * ev_scale));
 
     let w0 = 0.5 * karis_weight(g0);
     let w1 = 0.125 * karis_weight(g1);
@@ -70,7 +84,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w3 = 0.125 * karis_weight(g3);
     let w4 = 0.125 * karis_weight(g4);
     let w_sum = max(w0 + w1 + w2 + w3 + w4, 1e-5);
-    let bloom = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / w_sum;
+    let bloom = ((g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / w_sum) * inv_ev;
 
     textureStore(bloom_out, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(bloom, 1.0));
 }

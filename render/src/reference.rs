@@ -311,16 +311,21 @@ pub fn agx_tonemap_rgb(color_in: [f32; 3]) -> [f32; 3] {
         curved[i] = agx_curve(norm);
     }
 
-    let luma = luminance(curved);
+    let powered = [
+        curved[0].max(0.0).powf(AGX_LOOK_POWER),
+        curved[1].max(0.0).powf(AGX_LOOK_POWER),
+        curved[2].max(0.0).powf(AGX_LOOK_POWER),
+    ];
+    let luma = luminance(powered);
     let looked = [
         AGX_LOOK_SATURATION
-            .mul_add(curved[0].max(0.0).powf(AGX_LOOK_POWER) - luma, luma)
+            .mul_add(powered[0] - luma, luma)
             .max(0.0),
         AGX_LOOK_SATURATION
-            .mul_add(curved[1].max(0.0).powf(AGX_LOOK_POWER) - luma, luma)
+            .mul_add(powered[1] - luma, luma)
             .max(0.0),
         AGX_LOOK_SATURATION
-            .mul_add(curved[2].max(0.0).powf(AGX_LOOK_POWER) - luma, luma)
+            .mul_add(powered[2] - luma, luma)
             .max(0.0),
     ];
 

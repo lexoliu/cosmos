@@ -72,21 +72,23 @@ fn effective_render_materials<'a>(
     let Some(ext) = chunk.ext.as_deref() else {
         return RenderMaterialBuf::Borrowed(&chunk.material);
     };
-    let has_visible_liquid = chunk
-        .material
-        .iter()
-        .zip(ext.fluid_type.iter())
-        .zip(ext.fluid_level.iter())
-        .any(|((&mat, &fluid), &level)| {
-            mat == 0 && level > 0 && is_liquid_material(liquid_materials, fluid)
-        });
-    if !has_visible_liquid {
-        return RenderMaterialBuf::Borrowed(&chunk.material);
-    }
-    let mut merged = chunk.material.clone();
+    let mut first_visible = None;
     for i in 0..CHUNK_VOLUME {
-        if merged[i] == 0
-            && ext.fluid_level[i] > 0
+        if ext.fluid_level[i] > 0
+            && chunk.material[i] == 0
+            && is_liquid_material(liquid_materials, ext.fluid_type[i])
+        {
+            first_visible = Some(i);
+            break;
+        }
+    }
+    let Some(start_idx) = first_visible else {
+        return RenderMaterialBuf::Borrowed(&chunk.material);
+    };
+    let mut merged = chunk.material.clone();
+    for i in start_idx..CHUNK_VOLUME {
+        if ext.fluid_level[i] > 0
+            && merged[i] == 0
             && is_liquid_material(liquid_materials, ext.fluid_type[i])
         {
             merged[i] = ext.fluid_type[i];

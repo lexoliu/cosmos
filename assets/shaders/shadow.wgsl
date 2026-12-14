@@ -75,7 +75,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dir = sun_dir();
     let normal_material = textureLoad(normal_material_in, coord, 0);
     let normal = normalize(decode_normal(normal_material.xyz));
+    let material = unpack_gbuffer_material(normal_material.w);
     let body_slot = unpack_gbuffer_body_slot(normal_material.w);
+
+    // Liquid water computes its own surface and submerged shadows inside `water.wgsl`.
+    if (material == params.water_material_id && material_opacity_of(material) < 0.95) {
+        textureStore(shadow_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
+        return;
+    }
 
     // Dynamic bodies that opt out of receiving shadows stay fully lit on sunward faces.
     if (body_slot != 0u) {
@@ -108,41 +115,76 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let taps = max(params.shadow_taps, 1u);
     let count = f32(taps);
 
-    // Half the pixel's world-space footprint on this surface: the angle one
-    // pixel subtends, carried out to the depth the surface sits at.
+    let is_foliage = material_is_porous_foliage(material);
     // Porous 12.5 cm leaf micro-voxels disable tangential origin jitter so rays
-    // are never pushed sideways into neighbouring leaf clusters (still sampling
-    // the full solar disc for soft penumbrae).
-    let material = unpack_gbuffer_material(normal_material.w);
+    // are never pushed sideways into neighbouring leaf clusters, and converge
+    // cleanly in 4 STBN-rotated solar-disc taps with TAAU accumulation while
+    // solid surfaces (ground, walls, trunks, bodies) retain full `shadow_taps`.
+    let effective_taps = select(taps, min(taps, 4u), is_foliage);
+    let effective_count = f32(effective_taps);
     let pixel_radius = select(
         0.5 * pos_depth.w * radians(params.camera_fov_degrees) / f32(params.width),
         0.0,
-        material_is_porous_foliage(material),
+        is_foliage,
     );
 
+    // Single-call-site progressive variance-adaptive soft-disc shadow loop.
+    // Keeping only one call to `trace_shadow_transmittance` avoids 3x shader
+    // inlining and register spilling. For `effective_taps >= 4`:
+    //   - First 3 taps span the outer disc; if all 3 agree within 0.04 (open
+    //     sun, solid umbra, or uniform canopy shade), exit early.
+    //   - At 8 taps (on 16-tap High tier), if the running mean stabilized within
+    //     0.015 of the 4-tap mean, exit early; sharp penumbra edges run all 16.
     var lit = vec3<f32>(0.0);
-    for (var tap = 0u; tap < taps; tap += 1u) {
-        let index = f32(tap) + jitter.x;
-
-        // Where in the pixel this sample stands, and where on the sun it looks.
-        // Different phases so the two do not correlate into a single stripe.
-        let across_pixel = disc_sample(index, count, jitter.y) * pixel_radius;
-        let across_sun = disc_sample(index, count, jitter.z) * SUN_ANGULAR_RADIUS;
-
+    var min_vis = vec3<f32>(1e9);
+    var max_vis = vec3<f32>(-1e9);
+    var mean_4 = vec3<f32>(0.0);
+    var samples_taken = 0.0;
+    for (var tap = 0u; tap < effective_taps; tap += 1u) {
+        var across_pixel: vec2<f32>;
+        var across_sun: vec2<f32>;
+        if (effective_taps >= 4u && tap < 3u) {
+            let p_angle = f32(tap) * (TAU / 3.0) + jitter.y * TAU;
+            let s_angle = f32(tap) * (TAU / 3.0) + jitter.z * TAU;
+            across_pixel = vec2<f32>(cos(p_angle), sin(p_angle)) * (0.72 * pixel_radius);
+            across_sun = vec2<f32>(cos(s_angle), sin(s_angle)) * (0.72 * SUN_ANGULAR_RADIUS);
+        } else if (effective_taps >= 4u) {
+            let rem_count = max(effective_count - 3.0, 1.0);
+            let index = f32(tap - 3u) + jitter.x;
+            across_pixel = disc_sample(index, rem_count, jitter.y) * pixel_radius;
+            across_sun = disc_sample(index, rem_count, jitter.z) * SUN_ANGULAR_RADIUS;
+        } else {
+            let index = f32(tap) + jitter.x;
+            across_pixel = disc_sample(index, effective_count, jitter.y) * pixel_radius;
+            across_sun = disc_sample(index, effective_count, jitter.z) * SUN_ANGULAR_RADIUS;
+        }
         let tap_dir = normalize(
             dir + sun_basis[0] * across_sun.x + sun_basis[1] * across_sun.y,
         );
-        if (dot(tap_dir, normal) <= 0.0) {
-            continue;
+        var sample_vis = vec3<f32>(0.0);
+        if (dot(tap_dir, normal) > 0.0) {
+            let origin = world_pos
+                + surface_basis[0] * across_pixel.x
+                + surface_basis[1] * across_pixel.y
+                + normal * normal_bias;
+            sample_vis = trace_shadow_transmittance(origin + tap_dir * 1e-3, tap_dir, SHADOW_MAX_DISTANCE);
         }
-
-        let origin = world_pos
-            + surface_basis[0] * across_pixel.x
-            + surface_basis[1] * across_pixel.y
-            + normal * normal_bias;
-
-        lit += trace_shadow_transmittance(origin + tap_dir * 1e-3, tap_dir, SHADOW_MAX_DISTANCE);
+        lit += sample_vis;
+        samples_taken += 1.0;
+        if (effective_taps >= 4u && tap < 3u) {
+            min_vis = min(min_vis, sample_vis);
+            max_vis = max(max_vis, sample_vis);
+            if (tap == 2u && all(max_vis - min_vis <= vec3<f32>(0.04))) {
+                break;
+            }
+        } else if (effective_taps >= 12u) {
+            if (tap == 3u) {
+                mean_4 = lit * 0.25;
+            } else if (tap == 7u && all(abs(lit * 0.125 - mean_4) <= vec3<f32>(0.015))) {
+                break;
+            }
+        }
     }
 
-    textureStore(shadow_out, coord, vec4<f32>(lit / count, 1.0));
+    textureStore(shadow_out, coord, vec4<f32>(lit / max(samples_taken, 1.0), 1.0));
 }

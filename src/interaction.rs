@@ -1319,8 +1319,7 @@ fn find_looked_at_planet(
     );
 
     let mut best: Option<(f32, &str)> = None;
-    let planets = cosmos_compiled_assets::planets();
-    for planet in planets.iter() {
+    for planet in session.planets().iter() {
         if &planet.name == active_name {
             continue;
         }

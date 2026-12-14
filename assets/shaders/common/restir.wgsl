@@ -36,6 +36,8 @@ struct LightTable {
     generation: u32,
     sun_dir_radius: vec4<f32>,
     sun_radiance_power: vec4<f32>,
+    emissive_aabb_min_max_flux: vec4<f32>,
+    emissive_aabb_max_pad: vec4<f32>,
     lights: array<EmissiveLight>,
 }
 
@@ -134,6 +136,50 @@ fn restir_brdf(
         * restir_distribution_ggx(n_dot_h, roughness)
         * restir_visibility_smith(max(n_dot_l, 1e-4), n_dot_v, roughness);
     return diffuse_albedo / RESTIR_PI + specular;
+}
+
+struct AliasLightSample {
+    index: u32,
+    light: EmissiveLight,
+}
+
+/// Exact half-space and minimum-distance bound test against the world-space
+/// AABB of all active emissive lights. Returns `false` when every active
+/// emissive lies strictly behind the surface tangent plane or beyond the
+/// perceptual irradiance horizon, avoiding all random light-table fetches.
+fn restir_emissives_in_hemisphere(surf_pos: vec3<f32>, geom_n: vec3<f32>) -> bool {
+    if (light_table.emissive_count == 0u || light_table.total_emissive_power <= 0.0) {
+        return false;
+    }
+    let bmin = light_table.emissive_aabb_min_max_flux.xyz;
+    let bmax = light_table.emissive_aabb_max_pad.xyz;
+    let p_far = vec3<f32>(
+        select(bmin.x, bmax.x, geom_n.x >= 0.0),
+        select(bmin.y, bmax.y, geom_n.y >= 0.0),
+        select(bmin.z, bmax.z, geom_n.z >= 0.0),
+    );
+    if (dot(geom_n, p_far - surf_pos) <= 1e-3) {
+        return false;
+    }
+    let nearest = clamp(surf_pos, bmin, bmax) - surf_pos;
+    let min_dist_sq = dot(nearest, nearest);
+    let max_flux = light_table.emissive_aabb_min_max_flux.w;
+    return max_flux / (min_dist_sq + 1.0) >= 5e-4;
+}
+
+/// Draw one emissive light index AND its descriptor in O(1) via Walker's Alias
+/// Method, avoiding the second 48 B storage fetch whenever `frac < alias_prob`.
+fn restir_sample_alias_entry(u: f32) -> AliasLightSample {
+    let count = light_table.emissive_count;
+    let scaled = clamp(u, 0.0, 0.9999999) * f32(count);
+    let idx = min(u32(scaled), count - 1u);
+    let frac = scaled - f32(idx);
+    let entry = light_table.lights[idx];
+    if (frac < entry.alias_prob) {
+        return AliasLightSample(idx, entry);
+    }
+    let alt = min(entry.alias_index, count - 1u);
+    return AliasLightSample(alt, light_table.lights[alt]);
 }
 
 /// Draw one emissive light index in O(1) proportional to luminous power via

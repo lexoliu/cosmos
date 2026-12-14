@@ -73,17 +73,23 @@ fn material_subsurface_color_of(id: u32) -> vec3<f32> {
     return max(material_of(id).subsurface_color_pad.rgb, vec3<f32>(0.0));
 }
 
+/// Integer surface-class selector packed into `subsurface_color_pad.w`:
+/// 0 = default rock/stone/metal, 1 = porous foliage, 2 = wood bark,
+/// 3 = grass turf, 4 = snow drift, 5 = granular sand/soil, 6 = molten lava.
+fn material_surface_class(id: u32) -> u32 {
+    return u32(max(round(material_of(id).subsurface_color_pad.w), 0.0));
+}
+
 /// True for rough, translucent foliage materials (e.g. leaves) that trace a
 /// deterministic 3D porous sub-voxel cluster structure with open air gaps.
 fn material_is_porous_foliage(id: u32) -> bool {
-    let flag = material_of(id).subsurface_color_pad.w;
-    return flag >= 0.5 && flag < 1.5;
+    return material_surface_class(id) == 1u;
 }
 
 /// True for woody tree-trunk / timber materials that shade with anisotropic
 /// vertical bark ridges on side faces and concentric growth rings on end grain.
 fn material_is_wood_bark(id: u32) -> bool {
-    return material_of(id).subsurface_color_pad.w >= 1.5;
+    return material_surface_class(id) == 2u;
 }
 
 /// Normal-incidence reflectance. Dielectrics derive F0 from the index of

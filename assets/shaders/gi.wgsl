@@ -38,13 +38,17 @@
 //!include "common/stbn.wgsl"
 //!include "common/restir.wgsl"
 
-const GI_MAX_DISTANCE: f32 = 64.0;
-const GI_SHADOW_MAX_DISTANCE: f32 = 96.0;
+const GI_MAX_DISTANCE: f32 = 48.0;
+const GI_SHADOW_MAX_DISTANCE: f32 = 64.0;
 const GI_BOUNCE_LIGHT_CANDIDATES: u32 = 4u;
 const GI_SPATIAL_RADIUS_HALF_PX: f32 = 8.0;
 const GI_KIND_EMPTY: f32 = 0.0;
 const GI_KIND_SURFACE: f32 = 1.0;
 const GI_KIND_SKY: f32 = 2.0;
+
+/// Workgroup-shared bounce emissive candidate tile (208 bytes of shared memory).
+var<workgroup> wg_gi_lights: array<EmissiveLight, 4>;
+var<workgroup> wg_gi_indices: array<u32, 4>;
 
 struct GiPrimaryPoint {
     valid: bool,
@@ -67,6 +71,10 @@ fn load_gi_primary(half_coord: vec2<i32>, full_limit: vec2<i32>) -> GiPrimaryPoi
         return GiPrimaryPoint(false, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.0, vec3<f32>(0.0));
     }
     let nm = textureLoad(normal_material_in, read_coord, 0);
+    let mat = unpack_gbuffer_material(nm.w);
+    if (mat == params.water_material_id && material_opacity_of(mat) < 0.95) {
+        return GiPrimaryPoint(false, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.0, vec3<f32>(0.0));
+    }
     let n_v = restir_safe_normal(nm.xyz);
     let uv = jittered_screen_uv(vec2<u32>(read_coord));
     let x_v = camera_origin() + view_ray(uv) * pd.w;
@@ -208,33 +216,31 @@ fn eval_bounce_radiance(
         }
     }
 
-    // 1b. Canopy multi-scatter sky transmittance for porous foliage so deep
-    //     leaf clusters keep rich forest-green interior shading instead of 1-spp
-    //     black crevices, while foliage in sealed underground caves stays dark.
+    // 1b. Canopy multi-scatter sky transmittance for porous foliage: secondary
+    //     GI rays use whole-voxel S64 traversal (`trace_scene_gi`) for speed,
+    //     so leaf hits transmit overhead sky radiance gated by a short 16 m
+    //     zenith transmittance check — matching 4-bounce porous canopy lighting
+    //     in `reference_pathtrace.wgsl` while keeping sealed caves pitch dark.
     if (material_is_porous_foliage(material)) {
-        let up_vis = trace_shadow_transmittance_coarse(
-            x_s + n_s * eps,
-            vec3<f32>(0.0, 1.0, 0.0),
-            16.0,
-        );
+        let up_dir = vec3<f32>(0.0, 1.0, 0.0);
+        let up_vis = trace_shadow_transmittance_coarse(x_s + n_s * eps, up_dir, 16.0);
         if (any(up_vis > vec3<f32>(0.0))) {
-            rad += hit_diffuse * sky_radiance_indirect(vec3<f32>(0.0, 1.0, 0.0)) * up_vis * 0.85;
+            rad += hit_diffuse * sky_radiance_indirect(up_dir) * up_vis * 0.95;
         }
     }
 
     // 2. Direct emissive voxel lighting at secondary hit via power-weighted RIS
     //    over the GPU light table + S64 visibility ray (produces true indirect
     //    colour bleeding in Cornell-box and emissive-room scenes).
-    if (light_table.emissive_count > 0u && light_table.total_emissive_power > 0.0) {
+    if (restir_emissives_in_hemisphere(x_s, n_s)) {
         var w_sum = 0.0;
         var chosen_idx = RESTIR_INVALID_LIGHT;
         var chosen_pdf = 0.0;
         let inv_cand = 1.0 / f32(GI_BOUNCE_LIGHT_CANDIDATES);
 
         for (var c = 0u; c < GI_BOUNCE_LIGHT_CANDIDATES; c += 1u) {
-            let u_light = fract((f32(c) + rnd_emissive.x) * inv_cand);
-            let light_idx = restir_sample_alias_light(u_light);
-            let light = light_table.lights[light_idx];
+            let light_idx = wg_gi_indices[c];
+            let light = wg_gi_lights[c];
             let source_pdf = light.pos_power.w / light_table.total_emissive_power;
             if (source_pdf <= 0.0) {
                 continue;
@@ -253,11 +259,14 @@ fn eval_bounce_radiance(
         }
 
         if (chosen_idx != RESTIR_INVALID_LIGHT && chosen_pdf > 0.0 && w_sum > 0.0) {
-            let light = light_table.lights[chosen_idx];
-            if (restir_trace_light_visibility(x_s, n_s, light, rnd_emissive.zw)) {
-                let weight = (w_sum * inv_cand) / chosen_pdf;
-                let irr = restir_eval_emissive_irradiance(x_s, n_s, light);
-                rad += (hit_diffuse / RESTIR_PI) * irr * weight;
+            let est_contrib = w_sum * inv_cand;
+            if (est_contrib >= 5e-4) {
+                let light = light_table.lights[chosen_idx];
+                if (restir_trace_light_visibility(x_s, n_s, light, rnd_emissive.zw)) {
+                    let weight = est_contrib / chosen_pdf;
+                    let irr = restir_eval_emissive_irradiance(x_s, n_s, light);
+                    rad += (hit_diffuse / RESTIR_PI) * irr * weight;
+                }
             }
         }
     }
@@ -284,7 +293,7 @@ fn gi_sample_visible(x_v: vec3<f32>, n_v: vec3<f32>, r: GiReservoir) -> bool {
         if (dot(n_v, dir) <= 0.0) {
             return false;
         }
-        return !trace_scene(origin, dir, GI_MAX_DISTANCE).hit;
+        return !trace_scene_gi(origin, dir, GI_MAX_DISTANCE).hit;
     }
     let x_s = r.sample_pos_kind.xyz;
     let n_s = r.sample_normal_m.xyz;
@@ -298,7 +307,7 @@ fn gi_sample_visible(x_v: vec3<f32>, n_v: vec3<f32>, r: GiReservoir) -> bool {
     if (dot(n_v, dir) <= 0.0) {
         return false;
     }
-    let hit = trace_scene(origin, dir, max(dist - 0.06, 0.01));
+    let hit = trace_scene_gi(origin, dir, max(dist - 0.06, 0.01));
     return !hit.hit;
 }
 
@@ -323,7 +332,7 @@ fn run_gi_initial_temporal(
     let dir = sample_cosine_hemisphere(p.n_v, rnd_ray);
     let eps = max(2e-3, p.depth * 2e-5);
     let origin = p.x_v + p.n_v * eps;
-    let hit = trace_scene(origin, dir, GI_MAX_DISTANCE);
+    let hit = trace_scene_gi(origin, dir, GI_MAX_DISTANCE);
 
     var curr = restir_empty_gi_reservoir();
     let cos_v = max(dot(p.n_v, dir), 1e-4);
@@ -550,7 +559,25 @@ fn run_gi_spatial_and_resolve(
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_index) local_idx: u32,
+) {
+    if (restir.mode == 0u) {
+        if (local_idx < GI_BOUNCE_LIGHT_CANDIDATES
+            && light_table.emissive_count > 0u
+            && light_table.total_emissive_power > 0.0)
+        {
+            let tile_u = stbn_scalar(wid.xy, params.frame_index, 8u);
+            let u_light = fract((f32(local_idx) + tile_u) / f32(GI_BOUNCE_LIGHT_CANDIDATES));
+            let sampled = restir_sample_alias_entry(u_light);
+            wg_gi_indices[local_idx] = sampled.index;
+            wg_gi_lights[local_idx] = sampled.light;
+        }
+        workgroupBarrier();
+    }
+
     let half_u = half_render_size(params.width, params.height);
     if (gid.x >= half_u.x || gid.y >= half_u.y) {
         return;

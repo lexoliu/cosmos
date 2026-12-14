@@ -107,9 +107,7 @@ pub fn generate_chunk(
     // chunk is deep-space vacuum.
     if chunk_is_strictly_vacuum(planet, coord) {
         let vacuum = Voxel::VACUUM.with_temperature_kelvin(DEEP_SPACE_TEMP_K);
-        for index in 0..CHUNK_VOLUME {
-            chunk.set(LocalPos::from_index(index), vacuum);
-        }
+        chunk.fill_voxel(vacuum);
         return chunk;
     }
 
@@ -199,8 +197,8 @@ fn fill_chunk_terrain_and_atmosphere(
                 .is_some_and(|sea_r| distance <= sea_r as f64 && planet.sea_material != 0);
         let in_atmo = planet.has_atmosphere && distance < outer_atmosphere_r;
         if distance > surface_radius && !in_sea && !in_atmo {
-            chunk.set(
-                local,
+            chunk.set_bulk_at(
+                index,
                 Voxel::VACUUM.with_temperature_kelvin(DEEP_SPACE_TEMP_K),
             );
             continue;
@@ -252,9 +250,11 @@ fn fill_chunk_terrain_and_atmosphere(
             make_open_air_or_vacuum(planet, distance, sample.temperature_k)
         };
 
-        chunk.set(local, voxel);
+        chunk.set_bulk_at(index, voxel);
     }
 
+    chunk.mark_all_l1_dirty();
+    chunk.reclaim_ext_if_default();
     (surface_radii, has_surface_or_interior)
 }
 

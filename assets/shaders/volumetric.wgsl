@@ -7,6 +7,7 @@
 //!include "common/types.wgsl"
 
 @group(0) @binding(0) var<uniform> params: Params;
+//!include "common/material.wgsl"
 //!include "common/scene.wgsl"
 @group(0) @binding(2) var pos_depth_in: texture_2d<f32>;
 @group(0) @binding(3) var vol_out: texture_storage_2d<rgba16float, write>;
@@ -31,8 +32,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
 
-    // Vacuum / airless worlds have no atmospheric medium to scatter god rays.
+    // Vacuum / airless worlds have no atmospheric medium to scatter god rays,
+    // and underwater cameras render refracted underwater shafts inside `water.wgsl`.
     if (atmo.wind_and_flags.w < 0.5 || atmo.rayleigh_scattering.w <= 1e-6) {
+        textureStore(vol_out, coord, vec4<f32>(0.0));
+        return;
+    }
+    let origin = camera_origin();
+    let cam_mat = sample_scene(vec3<i32>(floor(origin))).material;
+    if (cam_mat != 0u && cam_mat == params.water_material_id && material_opacity_of(cam_mat) < 0.95) {
         textureStore(vol_out, coord, vec4<f32>(0.0));
         return;
     }
@@ -77,7 +85,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let jitter = stbn_scalar(gid.xy, params.frame_index, 3u);
     let dt = march_distance / f32(VOL_STEPS);
-    let origin = camera_origin();
     var accum = vec3<f32>(0.0);
     var t = max((jitter - 0.5) * dt, 0.0);
 
@@ -85,8 +92,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         t += dt;
         let p = origin + view * t;
         // Sample points are in open air, so no surface offset is needed.
-        if (!trace_shadow(p, sun, SHADOW_DISTANCE)) {
-            accum += shaft_tint * phase * exp(-t * 0.018) * dt;
+        // Half-resolution shafts use analytic canopy extinction to stay fast.
+        let sun_vis = trace_shadow_transmittance_coarse(p, sun, SHADOW_DISTANCE);
+        if (any(sun_vis > vec3<f32>(0.0))) {
+            accum += shaft_tint * sun_vis * phase * exp(-t * 0.018) * dt;
         }
     }
     accum *= daylight * 0.045;

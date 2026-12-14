@@ -80,40 +80,50 @@ fn histogram_main(
     }
 }
 
-var<workgroup> wg_weighted_log: array<f32, 64>;
 var<workgroup> wg_bin_counts: array<f32, 64>;
 
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(local_invocation_index) bin: u32) {
     let count = f32(atomicLoad(&histogram[bin]));
-    let log_val = bin_to_log_lum(bin);
-    // Exclude pure-black bin 0 from the weighted sum unless the whole frame is pitch black.
-    let weight = select(count, 0.0, bin == 0u);
-    wg_weighted_log[bin] = weight * log_val;
-    wg_bin_counts[bin] = weight;
+    // Exclude pure-black bin 0 from the trimmed histogram unless the whole frame is pitch black.
+    wg_bin_counts[bin] = select(count, 0.0, bin == 0u);
     workgroupBarrier();
 
-    // Parallel 64 -> 1 tree reduction.
-    var stride = 32u;
-    loop {
-        if (stride == 0u) {
-            break;
-        }
-        if (bin < stride) {
-            wg_weighted_log[bin] += wg_weighted_log[bin + stride];
-            wg_bin_counts[bin] += wg_bin_counts[bin + stride];
-        }
-        workgroupBarrier();
-        stride = stride >> 1u;
-    }
-
     if (bin == 0u) {
-        let non_black_pixels = wg_bin_counts[0];
-        let target_log_lum = select(
-            MIN_LOG_LUM,
-            clamp(wg_weighted_log[0] / max(non_black_pixels, 1.0), MIN_LOG_LUM, MAX_LOG_LUM),
-            non_black_pixels > 0.5,
-        );
+        var total = 0.0;
+        for (var b = 1u; b < HISTOGRAM_BINS; b += 1u) {
+            total += wg_bin_counts[b];
+        }
+
+        // Trim the darkest 20% deep-shadow tail and brightest 4% specular outliers
+        // so standing beneath a shaded tree canopy does not crank exposure up and
+        // blow out sunlit foliage or snow to pure white.
+        var target_log_lum = MIN_LOG_LUM;
+        if (total > 0.5) {
+            let low_cut = total * 0.20;
+            let high_cut = total * 0.96;
+            var cum = 0.0;
+            var weighted_log = 0.0;
+            var kept = 0.0;
+            for (var b = 1u; b < HISTOGRAM_BINS; b += 1u) {
+                let c = wg_bin_counts[b];
+                if (c > 0.0) {
+                    let lo = max(cum, low_cut);
+                    let hi = min(cum + c, high_cut);
+                    let keep = max(hi - lo, 0.0);
+                    if (keep > 0.0) {
+                        weighted_log += keep * bin_to_log_lum(b);
+                        kept += keep;
+                    }
+                    cum += c;
+                }
+            }
+            target_log_lum = clamp(
+                weighted_log / max(kept, 1.0),
+                MIN_LOG_LUM,
+                MAX_LOG_LUM,
+            );
+        }
 
         let dt = clamp(params.delta_time_s, 1e-4, 2.0);
         let prev_log_lum = state.adapted_log_lum;

@@ -102,6 +102,9 @@ pub struct ClientRuntime {
     cursor_grabbed: bool,
     /// Wall time the previous frame took, for integrating the player body.
     last_frame_seconds: f32,
+    /// Accumulated unpaused visual animation time in seconds (drives foliage wind
+    /// sway, radial Gerstner water waves, drifting clouds, and star scintillation).
+    render_time_s: f32,
     /// Trades internal resolution for frame rate when the budget is missed.
     /// `None` while the player has dynamic resolution turned off.
     dynamic_resolution: Option<DynamicResolutionController>,
@@ -263,6 +266,7 @@ impl ClientRuntime {
             held_movement: HeldMovement::default(),
             cursor_grabbed: false,
             last_frame_seconds: 0.0,
+            render_time_s: 0.0,
             dynamic_resolution: None,
             chunk_streamer: None,
             next_redraw_at: None,
@@ -1553,6 +1557,9 @@ impl ClientRuntime {
         }
         self.last_frame_started_at = Some(frame_started_at);
         self.frame_index = self.frame_index.wrapping_add(1);
+        if !self.is_local_singleplayer_paused() && self.last_frame_seconds > 0.0 {
+            self.render_time_s += self.last_frame_seconds.clamp(1.0 / 240.0, 0.1);
+        }
         frame_started_at
     }
 
@@ -1576,6 +1583,7 @@ impl ClientRuntime {
 
         let in_game = matches!(self.app.screen, AppScreen::InGame(_));
         let render_scale = self.resolve_render_scale();
+        let paused = self.is_local_singleplayer_paused();
         let Some(gpu) = &mut self.gpu else {
             return preset;
         };
@@ -1584,6 +1592,15 @@ impl ClientRuntime {
         gpu.set_render_scale(render_scale);
         gpu.set_quality(self.app.settings.graphics_quality.tier());
         gpu.presenter.set_frame_index(self.frame_index);
+        let frame_dt = if paused {
+            1e-4
+        } else if self.last_frame_seconds > 0.0 {
+            self.last_frame_seconds.clamp(1.0 / 240.0, 0.1)
+        } else {
+            1.0 / 60.0
+        };
+        gpu.presenter.set_delta_time_s(frame_dt);
+        gpu.presenter.set_time_s(self.render_time_s);
         if let (Some(camera), AppScreen::InGame(session)) = (&mut self.camera, &self.app.screen) {
             // Local sessions get their camera from the player body, which has
             // sub-voxel precision; only a remote session's position comes from
@@ -1616,34 +1633,8 @@ impl ClientRuntime {
         gpu.presenter
             .set_sun_direction(sun_dir[0], sun_dir[1], sun_dir[2]);
         if let AppScreen::InGame(session) = &self.app.screen {
-            let planet = session.active_planet();
-            let composition = if planet.has_atmosphere {
-                match planet.planet_kind {
-                    cosmos_planet::PlanetKind::Starter | cosmos_planet::PlanetKind::GasGiant => {
-                        AtmosphereComposition::EarthLike
-                    }
-                    cosmos_planet::PlanetKind::Desert => AtmosphereComposition::Desert,
-                    cosmos_planet::PlanetKind::Frozen => AtmosphereComposition::Frozen,
-                    cosmos_planet::PlanetKind::Volcanic => AtmosphereComposition::Volcanic,
-                    cosmos_planet::PlanetKind::Radiation => AtmosphereComposition::Radiation,
-                    cosmos_planet::PlanetKind::AsteroidBelt => AtmosphereComposition::Airless,
-                }
-            } else {
-                AtmosphereComposition::Airless
-            };
-            #[allow(
-                clippy::cast_precision_loss,
-                reason = "planet radius and atmosphere height fit within f32 visual precision"
-            )]
-            let atmo_cfg = PlanetAtmosphereConfig::from_planet_params(
-                [planet.center.x, planet.center.y, planet.center.z],
-                planet.radius as f32,
-                planet.has_atmosphere,
-                planet.atmosphere_height as f32,
-                planet.surface_pressure_pa,
-                composition,
-            );
-            gpu.presenter.set_atmosphere(atmo_cfg);
+            gpu.presenter
+                .set_atmosphere(Self::planet_atmosphere_config(session.active_planet()));
         }
         // The scene buffer is megabytes; re-sending it every frame was pure
         // bus traffic. The bridge stamps a generation on each change and
@@ -1664,6 +1655,35 @@ impl ClientRuntime {
             self.uploaded_scene_generation = wanted_generation;
         }
         preset
+    }
+
+    fn planet_atmosphere_config(planet: &cosmos_planet::PlanetDef) -> PlanetAtmosphereConfig {
+        let composition = if planet.has_atmosphere {
+            match planet.planet_kind {
+                cosmos_planet::PlanetKind::Starter | cosmos_planet::PlanetKind::GasGiant => {
+                    AtmosphereComposition::EarthLike
+                }
+                cosmos_planet::PlanetKind::Desert => AtmosphereComposition::Desert,
+                cosmos_planet::PlanetKind::Frozen => AtmosphereComposition::Frozen,
+                cosmos_planet::PlanetKind::Volcanic => AtmosphereComposition::Volcanic,
+                cosmos_planet::PlanetKind::Radiation => AtmosphereComposition::Radiation,
+                cosmos_planet::PlanetKind::AsteroidBelt => AtmosphereComposition::Airless,
+            }
+        } else {
+            AtmosphereComposition::Airless
+        };
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "planet radius and atmosphere height fit within f32 visual precision"
+        )]
+        PlanetAtmosphereConfig::from_planet_params(
+            [planet.center.x, planet.center.y, planet.center.z],
+            planet.radius as f32,
+            planet.has_atmosphere,
+            planet.atmosphere_height as f32,
+            planet.surface_pressure_pa,
+            composition,
+        )
     }
 
     fn render_egui_overlay(

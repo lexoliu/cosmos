@@ -340,7 +340,7 @@ fn sky_radiance_indirect_cpu(view_dir: [f32; 3], sun_dir: [f32; 3]) -> [f32; 3] 
     for c in 0..3 {
         color[c] += rayleigh_beta[c] * rayleigh_phase * 12.0;
         color[c] += sun_tint[c] * hg * 0.012 * 6.0;
-        color[c] *= 0.30;
+        color[c] *= 0.44;
     }
     if view_dir[1] < 0.0 {
         let depth = (-view_dir[1]).clamp(0.0, 1.0) * 0.85;

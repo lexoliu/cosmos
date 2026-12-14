@@ -173,15 +173,52 @@ fn eval_bounce_radiance(
     let eps = max(2e-3, length(x_s - camera_origin()) * 2e-5);
     var rad = vec3<f32>(0.0);
 
-    // 1. Direct sun at secondary hit point with true S64 shadow visibility.
+    // 1. Direct sun at secondary hit point with physical S64 shadow transmittance.
     //    Sealed underground caves fail this visibility test -> zero sky/sun leak.
+    //    Translucent foliage hit from behind transmits warm chlorophyll-filtered
+    //    sunlight downward so canopy undersides and forest floors stay naturally lit.
     if (light_table.directional_count > 0u) {
         let sun_d = light_table.sun_dir_radius.xyz;
-        let ndl = max(dot(n_s, sun_d), 0.0);
-        if (ndl > 0.0) {
-            if (!trace_shadow(x_s + n_s * eps, sun_d, GI_SHADOW_MAX_DISTANCE)) {
-                rad += (hit_diffuse / RESTIR_PI) * light_table.sun_radiance_power.rgb * ndl;
+        let raw_ndl = dot(n_s, sun_d);
+        if (raw_ndl > 0.0) {
+            let sun_vis = trace_shadow_transmittance_coarse(
+                x_s + n_s * eps,
+                sun_d,
+                GI_SHADOW_MAX_DISTANCE,
+            );
+            if (any(sun_vis > vec3<f32>(0.0))) {
+                rad += (hit_diffuse / RESTIR_PI) * light_table.sun_radiance_power.rgb * sun_vis * raw_ndl;
             }
+        } else {
+            let sub = material_subsurface_of(material);
+            if (sub > 0.1) {
+                let back_vis = trace_shadow_transmittance_coarse(
+                    x_s - n_s * 0.15,
+                    sun_d,
+                    GI_SHADOW_MAX_DISTANCE,
+                );
+                if (any(back_vis > vec3<f32>(0.0))) {
+                    let sss_tint = material_subsurface_color_of(material);
+                    rad += (sss_tint * sub * 0.42 / RESTIR_PI)
+                        * light_table.sun_radiance_power.rgb
+                        * back_vis
+                        * (-raw_ndl);
+                }
+            }
+        }
+    }
+
+    // 1b. Canopy multi-scatter sky transmittance for porous foliage so deep
+    //     leaf clusters keep rich forest-green interior shading instead of 1-spp
+    //     black crevices, while foliage in sealed underground caves stays dark.
+    if (material_is_porous_foliage(material)) {
+        let up_vis = trace_shadow_transmittance_coarse(
+            x_s + n_s * eps,
+            vec3<f32>(0.0, 1.0, 0.0),
+            16.0,
+        );
+        if (any(up_vis > vec3<f32>(0.0))) {
+            rad += hit_diffuse * sky_radiance_indirect(vec3<f32>(0.0, 1.0, 0.0)) * up_vis * 0.85;
         }
     }
 

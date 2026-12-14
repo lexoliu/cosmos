@@ -45,10 +45,9 @@ fn shade_reflection_hit_diffuse(hit: RayHit, hit_world: vec3<f32>) -> vec3<f32> 
 
     let l = sun_dir();
     let n_dot_l = max(dot(hit_n, l), 0.0);
-    var sun_vis = 0.0;
+    var sun_vis = vec3<f32>(0.0);
     if (n_dot_l > 0.0) {
-        let shadow_hit = trace_scene(hit_world + hit_n * 0.005, l, 48.0);
-        sun_vis = select(1.0, 0.0, shadow_hit.hit);
+        sun_vis = trace_shadow_transmittance(hit_world + hit_n * 0.005, l, 48.0);
     }
 
     let diffuse_albedo = albedo * (1.0 - metallic);

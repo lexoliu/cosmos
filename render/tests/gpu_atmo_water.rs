@@ -510,6 +510,89 @@ fn water_flat_waves_fresnel_depth_refraction_and_tir() {
 }
 
 #[test]
+fn water_receives_shadows_and_underwater_snell_respects_overhead_geometry() {
+    let gpu = shared_test_gpu();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 96, 64);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+    presenter.set_sun_direction(0.0, 0.96, 0.28);
+    presenter.set_wind_velocity([0.0, 0.0, 0.0]);
+    presenter.set_time_s(0.0);
+
+    // Uniform 3 m water pool (y = 10..=12 over stone bed y = 9) with an opaque
+    // stone overhang at y = 20 covering only the left half (x in 0..16).
+    let mut pool = [0u16; CHUNK_VOLUME];
+    for z in 0..32usize {
+        for x in 0..32usize {
+            for y in 0..=9usize {
+                pool[LocalPos::new(x as u8, y as u8, z as u8).to_index()] = 1;
+            }
+            for y in 10..=12usize {
+                pool[LocalPos::new(x as u8, y as u8, z as u8).to_index()] = 5;
+            }
+            if x < 16 {
+                pool[LocalPos::new(x as u8, 20, z as u8).to_index()] = 1;
+            }
+        }
+    }
+    let mut builder = S64Builder::new();
+    let pool_s64 = builder.build_for_chunk_material(&pool);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &pool_s64)
+        .expect("insert shadowed water pool");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+
+    // 1. Above-water view: shadowed left water must be significantly darker than sunlit right water.
+    presenter.set_camera_origin(16, 17, -6);
+    presenter.set_camera_offset(0.0, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, -0.55);
+    let (w, h, above_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let shaded_water = mean_rgb(&above_hdr, w, 12, 24, 38, 48);
+    let sunlit_water = mean_rgb(&above_hdr, w, 58, 24, 84, 48);
+    let shaded_lum = shaded_water[0] + shaded_water[1] + shaded_water[2];
+    let sunlit_lum = sunlit_water[0] + sunlit_water[1] + sunlit_water[2];
+    assert!(
+        sunlit_lum > shaded_lum * 1.8,
+        "water under an opaque roof must be shadowed rather than glowing at full sun: shaded={shaded_water:?}, sunlit={sunlit_water:?}"
+    );
+
+    // 2. Underwater view looking straight up inside Snell's window:
+    //    under the opaque roof (x = 8) must be occluded, while open water (x = 24) transmits bright sky.
+    presenter.set_camera_origin(8, 11, -16);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, 1.45);
+    let (_, _, under_roof_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let under_roof = mean_rgb(
+        &under_roof_hdr,
+        w,
+        w / 2 - 8,
+        h / 2 - 8,
+        w / 2 + 8,
+        h / 2 + 8,
+    );
+
+    presenter.set_camera_origin(24, 11, -16);
+    let (_, _, under_sky_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let under_sky = mean_rgb(
+        &under_sky_hdr,
+        w,
+        w / 2 - 8,
+        h / 2 - 8,
+        w / 2 + 8,
+        h / 2 + 8,
+    );
+
+    let roof_lum = under_roof[0] + under_roof[1] + under_roof[2];
+    let sky_lum = under_sky[0] + under_sky[1] + under_sky[2];
+    assert!(
+        sky_lum > roof_lum * 2.0 && sky_lum > 0.25,
+        "underwater Snell's window must refract overhead geometry occlusion instead of leaking open sky through roofs: roof={under_roof:?}, open_sky={under_sky:?}"
+    );
+}
+
+#[test]
 fn volumetric_shaft_occluded_and_tinted_by_transmittance() {
     let gpu = shared_test_gpu();
     let mut presenter =

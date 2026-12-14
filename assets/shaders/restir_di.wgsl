@@ -279,8 +279,8 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
         let l_sun = light_table.sun_dir_radius.xyz;
         let n_dot_l = max(dot(s.shade_n, l_sun), 0.0);
         if (n_dot_l > 0.0) {
-            let lit = textureLoad(shadow_in, coord, 0).r;
-            if (lit > 0.0) {
+            let lit = textureLoad(shadow_in, coord, 0).rgb;
+            if (any(lit > vec3<f32>(0.0))) {
                 let brdf = restir_brdf(
                     s.shade_n,
                     s.v,

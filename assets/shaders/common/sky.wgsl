@@ -15,7 +15,7 @@ const ZENITH_TINT: vec3<f32> = vec3<f32>(0.42, 0.62, 0.95);
 const HORIZON_TINT: vec3<f32> = vec3<f32>(0.85, 0.88, 0.92);
 const NIGHT_TINT: vec3<f32> = vec3<f32>(0.012, 0.018, 0.04);
 const GROUND_TINT: vec3<f32> = vec3<f32>(0.10, 0.11, 0.13);
-const SKY_INTENSITY: f32 = 0.30;
+const SKY_INTENSITY: f32 = 0.44;
 
 /// Per-planet Bruneton/Hillaire atmosphere parameters derived from `PlanetDef`
 /// scale heights, surface pressure, and gas scattering composition.

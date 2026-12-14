@@ -27,9 +27,10 @@
 //!include "common/types.wgsl"
 
 @group(0) @binding(0) var<uniform> params: Params;
+//!include "common/material.wgsl"
 //!include "common/scene.wgsl"
 @group(0) @binding(2) var pos_depth_in: texture_2d<f32>;
-@group(0) @binding(3) var shadow_out: texture_storage_2d<r32float, write>;
+@group(0) @binding(3) var shadow_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var normal_material_in: texture_2d<u32>;
 
 //!include "common/camera.wgsl"
@@ -67,7 +68,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pos_depth = textureLoad(pos_depth_in, coord, 0);
     if (pos_depth.w <= 0.0) {
         // Sky is unshadowed.
-        textureStore(shadow_out, coord, vec4<f32>(1.0, 0.0, 0.0, 0.0));
+        textureStore(shadow_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
         return;
     }
 
@@ -80,7 +81,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (body_slot != 0u) {
         let body = dynamic_bodies[body_slot - 1u];
         if ((body.grid_dims_flags.w & DYNAMIC_BODY_FLAG_RECEIVE_SHADOWS) == 0u) {
-            textureStore(shadow_out, coord, vec4<f32>(1.0, 0.0, 0.0, 0.0));
+            textureStore(shadow_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
             return;
         }
     }
@@ -89,7 +90,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // for them is both correct and about half the shadow rays in a typical
     // frame.
     if (dot(normal, dir) <= 0.0) {
-        textureStore(shadow_out, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+        textureStore(shadow_out, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;
     }
 
@@ -109,10 +110,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Half the pixel's world-space footprint on this surface: the angle one
     // pixel subtends, carried out to the depth the surface sits at.
-    let pixel_radius = 0.5 * pos_depth.w * radians(params.camera_fov_degrees)
-        / f32(params.width);
+    // Porous 12.5 cm leaf micro-voxels disable tangential origin jitter so rays
+    // are never pushed sideways into neighbouring leaf clusters (still sampling
+    // the full solar disc for soft penumbrae).
+    let material = unpack_gbuffer_material(normal_material.w);
+    let pixel_radius = select(
+        0.5 * pos_depth.w * radians(params.camera_fov_degrees) / f32(params.width),
+        0.0,
+        material_is_porous_foliage(material),
+    );
 
-    var lit = 0.0;
+    var lit = vec3<f32>(0.0);
     for (var tap = 0u; tap < taps; tap += 1u) {
         let index = f32(tap) + jitter.x;
 
@@ -133,9 +141,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             + surface_basis[1] * across_pixel.y
             + normal * normal_bias;
 
-        let occluded = trace_shadow(origin + tap_dir * 1e-3, tap_dir, SHADOW_MAX_DISTANCE);
-        lit += select(1.0, 0.0, occluded);
+        lit += trace_shadow_transmittance(origin + tap_dir * 1e-3, tap_dir, SHADOW_MAX_DISTANCE);
     }
 
-    textureStore(shadow_out, coord, vec4<f32>(lit / count, 0.0, 0.0, 0.0));
+    textureStore(shadow_out, coord, vec4<f32>(lit / count, 1.0));
 }

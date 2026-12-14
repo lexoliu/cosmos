@@ -24,6 +24,7 @@ struct ParticleCounters {
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
+//!include "common/material.wgsl"
 //!include "common/scene.wgsl"
 @group(0) @binding(2) var<storage, read_write> particles: array<Particle>;
 @group(0) @binding(3) var<storage, read_write> free_list: array<u32>;

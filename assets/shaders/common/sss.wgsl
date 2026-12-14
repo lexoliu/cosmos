@@ -118,32 +118,32 @@ fn evaluate_sss(
     // front faces.
     let n_dot_l = max(dot(geom_n, l), 0.0);
     let front_wrap = max(wrap_diffuse(geom_n, l, subsurface) - n_dot_l, 0.0);
-    var front_sun_vis = 0.0;
+    var front_sun_vis = vec3<f32>(0.0);
     if (front_wrap > 1e-4) {
-        let shadow_hit = trace_scene(surface_world + geom_n * 0.005, l, 64.0);
-        front_sun_vis = select(1.0, 0.0, shadow_hit.hit);
+        front_sun_vis = trace_shadow_transmittance(surface_world + geom_n * 0.005, l, 64.0);
     }
 
     // Backlit transmission when the inward `-N` ray exited into open air on the
     // far side of the slab and sunlight reaches that back face.
-    var back_term = 0.0;
+    var back_term = vec3<f32>(0.0);
     if (thick.exited_to_air) {
         let back_wrap = wrap_diffuse(-geom_n, l, subsurface);
         let h_back = normalize(l + geom_n * 0.25);
         let forward_lobe = pow(clamp(dot(v, -h_back), 0.0, 1.0), 2.5);
         let back_drive = back_wrap * 0.65 + forward_lobe * max(dot(-geom_n, l) + subsurface, 0.0) * 0.45;
         if (back_drive > 1e-4) {
-            let back_shadow = trace_scene(thick.exit_pos, l, 64.0);
-            let back_vis = select(1.0, 0.0, back_shadow.hit);
-            back_term = back_drive * back_vis;
+            let back_vis = trace_shadow_transmittance(thick.exit_pos, l, 64.0);
+            back_term = back_vis * back_drive;
         }
     }
 
+    let is_foliage = material_is_porous_foliage(material);
+    let back_scale = select(0.85, 0.50, is_foliage);
     let sun_irradiance = SSS_SUN_RADIANCE * sun_strength() * SSS_INV_PI;
     let sss_direct = sss_color
         * subsurface
         * transmittance
-        * (front_wrap * front_sun_vis * 0.35 + back_term * 0.85)
+        * (front_sun_vis * (front_wrap * 0.35) + back_term * back_scale)
         * sun_irradiance;
 
     // Diffuse sky transmittance through thin slabs whose back face opens to air
@@ -151,7 +151,8 @@ fn evaluate_sss(
     var sss_ambient = vec3<f32>(0.0);
     if (thick.exited_to_air) {
         let sky_back = sky_radiance_indirect(-geom_n);
-        sss_ambient = sss_color * subsurface * transmittance * sky_back * 0.15;
+        let amb_scale = select(0.15, 0.12, is_foliage);
+        sss_ambient = sss_color * subsurface * transmittance * sky_back * amb_scale;
     }
 
     return max(sss_direct + sss_ambient, vec3<f32>(0.0));

@@ -1,12 +1,14 @@
-use cosmos_core::coord::{ChunkCoord, WorldPos};
+use cosmos_compiled_assets as compiled_assets;
+use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, WorldPos};
 use cosmos_core::direction::Direction;
+use cosmos_core::material::Phase;
 use cosmos_core::voxel::MaterialId;
 use cosmos_engine::RenderSnapshot;
 use cosmos_render::{
     ArenaFlushStats, ChunkRebuildInput, ComputePresenter, InteractionProbe, PartialRebuildStats,
     S64, S64Lod, SceneArena, rebuild_chunks_parallel,
 };
-use cosmos_voxel::VoxelWorld;
+use cosmos_voxel::{ChunkData, VoxelWorld};
 use rustc_hash::FxHashMap;
 
 use crate::ingame::{InteractionProbeResult, InteractionTarget};
@@ -25,6 +27,72 @@ pub struct RenderBridge {
     presenter_synced: bool,
     generation: u64,
     last_rebuild_stats: PartialRebuildStats,
+    liquid_materials: Vec<bool>,
+}
+
+fn build_liquid_material_table() -> Vec<bool> {
+    let materials = compiled_assets::materials();
+    let mut table = vec![false; materials.len()];
+    for (id, slot) in table.iter_mut().enumerate() {
+        let Ok(mat_id) = MaterialId::try_from(id) else {
+            break;
+        };
+        if let Some(def) = materials.get(mat_id) {
+            *slot = def.phase_at_293k == Phase::Liquid;
+        }
+    }
+    table
+}
+
+fn is_liquid_material(table: &[bool], material: MaterialId) -> bool {
+    table.get(usize::from(material)).copied().unwrap_or(false)
+}
+
+enum RenderMaterialBuf<'a> {
+    Borrowed(&'a [MaterialId; CHUNK_VOLUME]),
+    Owned(Box<[MaterialId; CHUNK_VOLUME]>),
+}
+
+impl RenderMaterialBuf<'_> {
+    fn as_array(&self) -> &[MaterialId; CHUNK_VOLUME] {
+        match self {
+            Self::Borrowed(buf) => buf,
+            Self::Owned(buf) => buf,
+        }
+    }
+}
+
+/// Merge open liquid fluid cells (`material == 0`, `fluid_level > 0`, liquid phase)
+/// into the rendered S64 material array while keeping gases transparent (`0`).
+/// Returns a zero-copy borrow when the chunk contains no visible liquid fluid.
+fn effective_render_materials<'a>(
+    chunk: &'a ChunkData,
+    liquid_materials: &[bool],
+) -> RenderMaterialBuf<'a> {
+    let Some(ext) = chunk.ext.as_deref() else {
+        return RenderMaterialBuf::Borrowed(&chunk.material);
+    };
+    let has_visible_liquid = chunk
+        .material
+        .iter()
+        .zip(ext.fluid_type.iter())
+        .zip(ext.fluid_level.iter())
+        .any(|((&mat, &fluid), &level)| {
+            mat == 0 && level > 0 && is_liquid_material(liquid_materials, fluid)
+        });
+    if !has_visible_liquid {
+        return RenderMaterialBuf::Borrowed(&chunk.material);
+    }
+    let mut merged = chunk.material.clone();
+    for i in 0..CHUNK_VOLUME {
+        if merged[i] == 0
+            && ext.fluid_level[i] > 0
+            && is_liquid_material(liquid_materials, ext.fluid_type[i])
+        {
+            merged[i] = ext.fluid_type[i];
+        }
+    }
+    RenderMaterialBuf::Owned(merged)
 }
 
 impl Default for RenderBridge {
@@ -55,6 +123,7 @@ impl RenderBridge {
             presenter_synced: false,
             generation: 0,
             last_rebuild_stats: PartialRebuildStats::default(),
+            liquid_materials: build_liquid_material_table(),
         }
     }
 
@@ -70,23 +139,32 @@ impl RenderBridge {
         }
 
         let mut removed = Vec::new();
-        let mut inputs = Vec::with_capacity(dirty.len());
+        let mut prepared: Vec<(ChunkCoord, [u64; 8], RenderMaterialBuf<'_>)> =
+            Vec::with_capacity(dirty.len());
         for (coord, dirty_mask) in dirty {
             match world.get_chunk(coord) {
                 Some(chunk) => {
-                    inputs.push(ChunkRebuildInput {
+                    prepared.push((
                         coord,
-                        existing: self.resident.get(&coord),
-                        material: &chunk.material,
                         dirty_mask,
-                        target_lod: S64Lod::L2,
-                    });
+                        effective_render_materials(chunk, &self.liquid_materials),
+                    ));
                 }
                 // Dirtied and then gone: the chunk unloaded, so it must leave
                 // the resident set or it would keep rendering as a ghost.
                 None => removed.push(coord),
             }
         }
+        let inputs: Vec<ChunkRebuildInput<'_>> = prepared
+            .iter()
+            .map(|(coord, dirty_mask, material)| ChunkRebuildInput {
+                coord: *coord,
+                existing: self.resident.get(coord),
+                material: material.as_array(),
+                dirty_mask: *dirty_mask,
+                target_lod: S64Lod::L2,
+            })
+            .collect();
 
         let rebuilt = if inputs.is_empty() {
             Vec::new()
@@ -133,14 +211,24 @@ impl RenderBridge {
             return false;
         }
 
-        let inputs: Vec<ChunkRebuildInput<'_>> = snapshot
+        let prepared: Vec<(ChunkCoord, [u64; 8], RenderMaterialBuf<'_>)> = snapshot
             .dirty_chunks
             .iter()
-            .map(|entry| ChunkRebuildInput {
-                coord: entry.coord,
-                existing: self.resident.get(&entry.coord),
-                material: &entry.data.material,
-                dirty_mask: entry.l1_dirty_mask,
+            .map(|entry| {
+                (
+                    entry.coord,
+                    entry.l1_dirty_mask,
+                    effective_render_materials(&entry.data, &self.liquid_materials),
+                )
+            })
+            .collect();
+        let inputs: Vec<ChunkRebuildInput<'_>> = prepared
+            .iter()
+            .map(|(coord, dirty_mask, material)| ChunkRebuildInput {
+                coord: *coord,
+                existing: self.resident.get(coord),
+                material: material.as_array(),
+                dirty_mask: *dirty_mask,
                 target_lod: S64Lod::L2,
             })
             .collect();
@@ -391,5 +479,28 @@ mod tests {
         assert_eq!(bridge.uploaded_chunk_count(), 0);
 
         handle.shutdown().expect("shutdown engine");
+    }
+
+    #[test]
+    fn liquid_fluids_surface_in_s64_while_gases_stay_transparent() {
+        let mut world = VoxelWorld::new();
+        let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+        let mut chunk = ChunkData::new(coord);
+        // Open air (gas, id 1) stays invisible (0); ocean water (liquid, id 5) renders.
+        chunk.set(
+            cosmos_core::coord::LocalPos::new(2, 2, 2),
+            Voxel::new(0, 1, 255, 293.0, 101_325.0),
+        );
+        chunk.set(
+            cosmos_core::coord::LocalPos::new(4, 4, 4),
+            Voxel::new(0, 5, 255, 293.0, 101_325.0),
+        );
+        world.insert_chunk(chunk);
+
+        let mut bridge = RenderBridge::new();
+        assert!(bridge.sync_world(&mut world));
+        let view = SceneView::new(bridge.payload_words());
+        assert_eq!(view.sample([2, 2, 2]).material, 0);
+        assert_eq!(view.sample([4, 4, 4]).material, 5);
     }
 }

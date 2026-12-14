@@ -64,7 +64,9 @@ pub use impostor::{PlanetImpostorDesc, PlanetImpostorGpu};
 pub use kulla_conty::{
     KULLA_CONTY_LUT_SIZE, KULLA_CONTY_SAMPLES, KullaContyLut, KullaContyLutData,
 };
-pub use material_gpu::{MaterialGpu, build_material_palette};
+pub use material_gpu::{
+    MATERIAL_FLAG_POROUS_FOLIAGE, MATERIAL_FLAG_WOOD_BARK, MaterialGpu, build_material_palette,
+};
 pub use particles::{
     MAX_EMITTER_COMMANDS, MAX_PARTICLES, MAX_PARTICLES_PER_TILE, PARTICLE_TILE_SIZE,
     ParticleEmitterRequest, ParticleEmitterType, ParticleGpu, ParticleSystem,

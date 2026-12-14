@@ -229,6 +229,149 @@ fn procedural_normal_3d(
     return select(geom_n, perturbed, dot(perturbed, geom_n) > 0.1);
 }
 
+/// Seamless 3D anisotropic tree-bark height field in `[0, 1]`.
+///
+/// Combines vertically stretched meandering bark ridges/fissures, scaly plate
+/// cross-cracks, and fine fibrous bark grain evaluated in continuous world space
+/// so adjacent trunk voxels share seamless bark plates across corners.
+fn wood_bark_height_3d(world_pos: vec3<f32>, fine_w: f32) -> f32 {
+    let warp_a = (fbm_3d(world_pos * vec3<f32>(2.1, 0.55, 2.1) + vec3<f32>(3.7, 11.3, 7.9)) - 0.5) * 0.55;
+    let warp_b = (fbm_3d(world_pos * vec3<f32>(2.3, 0.60, 2.3) + vec3<f32>(19.1, 2.7, 13.5)) - 0.5) * 0.55;
+    let p_bark = vec3<f32>(
+        world_pos.x * 5.8 + warp_a * 2.4,
+        world_pos.y * 1.15,
+        world_pos.z * 5.8 + warp_b * 2.4,
+    );
+    // Primary deep longitudinal bark fissures & raised plates.
+    let furrow_primary = ridged_3d(p_bark);
+    // Secondary narrower sub-furrows along the bark plates.
+    let furrow_sub = ridged_3d(p_bark * vec3<f32>(2.05, 1.45, 2.05) + vec3<f32>(11.2, 4.3, 8.7));
+    // Horizontal scaly plate breaks (lenticels / bark cracks).
+    let plate_break = smoothstep(
+        0.16,
+        0.82,
+        value_noise_3d(vec3<f32>(world_pos.x * 6.5, world_pos.y * 4.4, world_pos.z * 6.5) + vec3<f32>(5.1, 17.3, 2.9)),
+    );
+    var fibers = 0.5;
+    if (fine_w > 1e-3) {
+        let grain = value_noise_3d(vec3<f32>(world_pos.x * 18.0, world_pos.y * 4.8, world_pos.z * 18.0));
+        fibers = mix(0.5, grain, fine_w);
+    }
+    let h = furrow_primary * 0.54 + furrow_sub * 0.22 + plate_break * 0.14 + fibers * 0.10;
+    return clamp(h, 0.0, 1.0);
+}
+
+/// Isotropic 4-tap tetrahedral normal perturbation from `wood_bark_height_3d`.
+fn wood_bark_normal_3d(
+    pos: vec3<f32>,
+    geom_n: vec3<f32>,
+    bump_strength: f32,
+    fine_w: f32,
+) -> vec3<f32> {
+    if (bump_strength <= 1e-4) {
+        return geom_n;
+    }
+    const K0: vec3<f32> = vec3<f32>(1.0, -1.0, -1.0);
+    const K1: vec3<f32> = vec3<f32>(-1.0, -1.0, 1.0);
+    const K2: vec3<f32> = vec3<f32>(-1.0, 1.0, -1.0);
+    const K3: vec3<f32> = vec3<f32>(1.0, 1.0, 1.0);
+    const EPS: f32 = 0.016;
+
+    let h0 = wood_bark_height_3d(pos + K0 * EPS, fine_w);
+    let h1 = wood_bark_height_3d(pos + K1 * EPS, fine_w);
+    let h2 = wood_bark_height_3d(pos + K2 * EPS, fine_w);
+    let h3 = wood_bark_height_3d(pos + K3 * EPS, fine_w);
+    let grad = (K0 * h0 + K1 * h1 + K2 * h2 + K3 * h3) / (4.0 * EPS);
+
+    let tangent_grad = grad - geom_n * dot(grad, geom_n);
+    var offset = tangent_grad * bump_strength;
+    let slope_len = length(offset);
+    if (slope_len > 0.48) {
+        offset *= 0.48 / slope_len;
+    }
+    let perturbed = normalize(geom_n - offset);
+    return select(geom_n, perturbed, dot(perturbed, geom_n) > 0.15);
+}
+
+/// Evaluate realistic 3D tree-trunk bark (vertical furrows, scaly plates, subtle
+/// moss flecks) on side faces and concentric growth rings on cut top/bottom faces.
+fn evaluate_wood_bark_surface(
+    base_albedo: vec3<f32>,
+    base_roughness: f32,
+    world_pos: vec3<f32>,
+    geom_n: vec3<f32>,
+    view_dir: vec3<f32>,
+    distance: f32,
+) -> ProceduralSurface {
+    let fine_fade = 1.0 - smoothstep(5.0, 14.0, distance);
+    let bark_fade = 1.0 - smoothstep(18.0, 56.0, distance);
+    let pom_fade = 1.0 - smoothstep(8.0, 22.0, distance);
+
+    // Cut end-grain face (+Y / -Y): concentric heartwood/sapwood rings + bark rim.
+    if (abs(geom_n.y) >= 0.72) {
+        let local_xz = fract(world_pos.xz) - vec2<f32>(0.5, 0.5);
+        let radius = length(local_xz);
+        let ring_warp = (fbm_3d(world_pos * 3.6 + vec3<f32>(4.1, 8.3, 1.7)) - 0.5) * 0.085;
+        let r_w = max(radius + ring_warp, 0.0);
+        let ring_wave = 0.5 + 0.5 * sin(r_w * 54.0);
+        let ring_dark = smoothstep(0.12, 0.78, ring_wave);
+        let radial_ray = value_noise_3d(vec3<f32>(
+            atan2(local_xz.y, local_xz.x) * 6.0,
+            world_pos.y * 2.0,
+            r_w * 10.0,
+        ));
+        let heartwood = mix(
+            vec3<f32>(0.84, 0.72, 0.56),
+            vec3<f32>(1.24, 1.12, 0.92),
+            smoothstep(0.12, 0.36, r_w),
+        );
+        let ring_col = base_albedo * heartwood * mix(0.68, 1.12, ring_dark) * mix(0.92, 1.06, radial_ray);
+        let outer_bark_mask = smoothstep(0.41, 0.47, r_w);
+        let bark_edge = base_albedo * vec3<f32>(0.42, 0.38, 0.34);
+        let final_albedo = mix(ring_col, bark_edge, outer_bark_mask);
+        let end_n = procedural_normal_3d(world_pos, geom_n, 6u, 0.028 * bark_fade, fine_fade, 0.0);
+        let end_rough = clamp(mix(base_roughness - 0.08, 0.97, outer_bark_mask), 0.35, 0.98);
+        return ProceduralSurface(final_albedo, end_rough, end_n, mix(ring_dark, 0.2, outer_bark_mask));
+    }
+
+    // Side trunk faces: light single-step tangent relief + deep furrowed bark.
+    let n_dot_v = clamp(dot(geom_n, view_dir), 0.0, 1.0);
+    let basis = procedural_tangent_basis(geom_n);
+    let v_t = dot(view_dir, basis[0]);
+    let v_b = dot(view_dir, basis[1]);
+    let v_z = max(n_dot_v, 0.35);
+    var sample_pos = world_pos;
+    var h = wood_bark_height_3d(sample_pos, fine_fade);
+    if (pom_fade > 1e-3) {
+        let offset = (basis[0] * v_t + basis[1] * v_b) * ((1.0 - h) * 0.042 * pom_fade / v_z);
+        sample_pos = world_pos - offset;
+        h = wood_bark_height_3d(sample_pos, fine_fade);
+    }
+
+    let bark_n = wood_bark_normal_3d(sample_pos, geom_n, 0.095 * bark_fade, fine_fade);
+
+    // Rich botanical bark shading: dark espresso fissures, warm brown plates,
+    // sun-weathered silvery-tan ridges, and subtle low-frequency moss flecks.
+    let fissure_mask = smoothstep(0.18, 0.56, h);
+    let ridge_highlight = smoothstep(0.68, 0.94, h);
+    let macro_var = fbm_3d(sample_pos * vec3<f32>(0.9, 0.45, 0.9) + vec3<f32>(13.3, 2.1, 6.7));
+    let moss_patch = smoothstep(0.66, 0.84, fbm_3d(sample_pos * 1.15 + vec3<f32>(29.4, 7.2, 41.8)))
+        * (1.0 - fissure_mask * 0.55)
+        * 0.32;
+
+    let crevice_col = base_albedo * vec3<f32>(0.34, 0.29, 0.24);
+    let plate_col = base_albedo * vec3<f32>(1.06, 0.98, 0.88) * mix(0.84, 1.18, macro_var);
+    let ridge_col = base_albedo * vec3<f32>(1.26, 1.18, 1.08);
+    var bark_albedo = mix(crevice_col, plate_col, fissure_mask);
+    bark_albedo = mix(bark_albedo, ridge_col, ridge_highlight * 0.45);
+    bark_albedo = mix(bark_albedo, vec3<f32>(0.18, 0.30, 0.14), moss_patch);
+    bark_albedo = mix(base_albedo * 0.85, bark_albedo, 0.35 + 0.65 * bark_fade);
+
+    // Fissures are maximally matte; weathered bark ridges catch subtle grazing light.
+    let bark_rough = clamp(mix(0.98, max(base_roughness - 0.10, 0.72), fissure_mask), 0.65, 0.99);
+    return ProceduralSurface(bark_albedo, bark_rough, bark_n, h);
+}
+
 /// Evaluate complete seamless 3D triplanar procedural texture, POM, and normal
 /// perturbation for a voxel surface hit.
 fn evaluate_procedural_surface(
@@ -248,6 +391,50 @@ fn evaluate_procedural_surface(
     let crack_fade = 1.0 - smoothstep(6.0, 14.0, distance);
     let detail_fade = 1.0 - smoothstep(10.0, 28.0, distance);
     let pom_fade = 1.0 - smoothstep(8.0, 22.0, distance);
+
+    // Tree trunks and timber use seamless 3D furrowed vertical bark + end-grain growth rings.
+    if (material_is_wood_bark(material)) {
+        return evaluate_wood_bark_surface(
+            base_albedo,
+            base_roughness,
+            world_pos,
+            geom_n,
+            view_dir,
+            distance,
+        );
+    }
+
+    // Porous foliage uses soft organic leaf-cluster color variation and wind-
+    // advected micro-leaf normal flutter instead of rock-crack POM relief.
+    if (material_is_porous_foliage(material)) {
+        let p_sway = world_pos - foliage_wind_offset_at(world_pos, params.time_s);
+        let canopy_macro = fbm_3d(p_sway * 0.75);
+        let leaf_cluster = value_noise_3d(p_sway * 4.2 + vec3<f32>(7.3, 13.1, 5.9));
+        let leaf_vein = select(
+            0.5,
+            value_noise_3d(p_sway * 10.5 + vec3<f32>(21.7, 3.3, 17.1)),
+            fine_fade > 1e-3,
+        );
+        // Sunlit warm-chartreuse tips vs rich deep emerald interior tufts.
+        let tip_weight = smoothstep(0.32, 0.78, canopy_macro * 0.55 + leaf_cluster * 0.45);
+        let shade_tint = mix(
+            vec3<f32>(0.72, 0.84, 0.76),
+            vec3<f32>(1.24, 1.18, 0.80),
+            tip_weight,
+        );
+        let fine_mod = 1.0 + (leaf_vein - 0.5) * 0.22 * fine_fade;
+        let leaf_albedo = base_albedo * mix(vec3<f32>(1.0), shade_tint, 0.65 + 0.35 * detail_fade) * fine_mod;
+        let leaf_n = procedural_normal_3d(
+            p_sway,
+            geom_n,
+            material,
+            0.032 * detail_fade,
+            fine_fade,
+            0.0,
+        );
+        let leaf_rough = clamp(base_roughness + (0.5 - tip_weight) * 0.10, 0.35, 0.96);
+        return ProceduralSurface(leaf_albedo, leaf_rough, leaf_n, tip_weight);
+    }
 
     // Rough matte materials (stone, dirt, wood) get full craggy POM + bump detail;
     // polished metals and smooth ice keep reflections crisp.

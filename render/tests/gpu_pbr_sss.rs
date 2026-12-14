@@ -927,18 +927,18 @@ fn porous_foliage_transparency_dappled_shadows_and_wind_sway() {
     let palette = vec![MaterialGpu::empty(), leaves, stone];
 
     // 1. Overhead canopy shadow test: stone floor at y = 4, overhead roofs at y = 11:
-    //    - x in 0..12: solid opaque stone roof
-    //    - x in 12..21: porous foliage canopy
-    //    - x in 21..32: open sunlit sky
+    //    - x in 0..14: solid opaque stone roof (left ROI projects to x in [8.85, 12.50])
+    //    - x in 14..18: porous foliage canopy (center ROI projects to x in [14.98, 17.02])
+    //    - x in 18..32: open sunlit sky (right ROI projects to x in [19.50, 23.15])
     let shadow_chunk = build_chunk_s64(&mut builder, |voxels| {
         for z in 0..32u8 {
             for x in 0..32u8 {
                 voxels[LocalPos::new(x, 4, z).to_index()] = 2;
             }
-            for x in 0..12u8 {
+            for x in 0..14u8 {
                 voxels[LocalPos::new(x, 11, z).to_index()] = 2;
             }
-            for x in 12..21u8 {
+            for x in 14..18u8 {
                 voxels[LocalPos::new(x, 11, z).to_index()] = 1;
             }
         }
@@ -965,14 +965,8 @@ fn porous_foliage_transparency_dappled_shadows_and_wind_sway() {
     presenter.set_time_s(0.0);
 
     let (w, h, hdr_t0) = presenter.render_and_readback_hdr_shaded(&gpu.device, &gpu.queue);
-    let stone_roof_shade = mean_rgb_region(
-        &hdr_t0,
-        w,
-        (w * 3) / 16,
-        (w * 5) / 16,
-        (h * 5) / 8,
-        (h * 7) / 8,
-    );
+    let stone_roof_shade =
+        mean_rgb_region(&hdr_t0, w, w / 16, (w * 3) / 16, (h * 5) / 8, (h * 7) / 8);
     let canopy_shade = mean_rgb_region(
         &hdr_t0,
         w,
@@ -984,8 +978,8 @@ fn porous_foliage_transparency_dappled_shadows_and_wind_sway() {
     let open_sun = mean_rgb_region(
         &hdr_t0,
         w,
-        (w * 11) / 16,
         (w * 13) / 16,
+        (w * 15) / 16,
         (h * 5) / 8,
         (h * 7) / 8,
     );

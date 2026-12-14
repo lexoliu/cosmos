@@ -1,12 +1,10 @@
 use cosmos_core::coord::WorldPos;
-use cosmos_core::direction::Direction;
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 use glam::Vec3;
 
 use crate::camera::CameraState;
 use crate::interaction::{
-    LogisticsOverlayEntry, PowerOverlayEntry, SignalOverlayEntry, TargetWireframeViewModel,
-    WorldOverlaysViewModel,
+    LogisticsOverlayEntry, PowerOverlayEntry, SignalOverlayEntry, WorldOverlaysViewModel,
 };
 
 /// Projects a world-space point into `screen_rect` using `camera` and vertical
@@ -54,14 +52,16 @@ pub fn project_world_point(
     Some(Pos2::new(screen_x, screen_y))
 }
 
-/// Draws the targeted voxel wireframe box and active signal/power/logistics
-/// world-space diagnostic overlays.
+/// Draws active signal/power/logistics world-space diagnostic overlays.
 pub fn draw_world_overlays(
     ctx: &egui::Context,
     camera: Option<CameraState>,
     fov_degrees: f32,
     overlays: &WorldOverlaysViewModel,
 ) {
+    if !overlays.show_overlays {
+        return;
+    }
     let Some(camera) = camera else {
         return;
     };
@@ -71,14 +71,6 @@ pub fn draw_world_overlays(
         egui::Id::new("world_diagnostic_overlays"),
     ));
 
-    if let Some(target) = &overlays.target_wireframe {
-        draw_voxel_wireframe(&painter, camera, fov_degrees, screen_rect, target);
-    }
-
-    if !overlays.show_overlays {
-        return;
-    }
-
     for signal in &overlays.signal_nodes {
         draw_signal_badge(&painter, camera, fov_degrees, screen_rect, signal);
     }
@@ -87,71 +79,6 @@ pub fn draw_world_overlays(
     }
     for logistics in &overlays.logistics_nodes {
         draw_logistics_arrow(&painter, camera, fov_degrees, screen_rect, logistics);
-    }
-}
-
-fn draw_voxel_wireframe(
-    painter: &egui::Painter,
-    camera: CameraState,
-    fov_degrees: f32,
-    screen_rect: Rect,
-    target: &TargetWireframeViewModel,
-) {
-    const EDGES: [(usize, usize); 12] = [
-        (0, 1),
-        (1, 2),
-        (2, 3),
-        (3, 0),
-        (4, 5),
-        (5, 6),
-        (6, 7),
-        (7, 4),
-        (0, 4),
-        (1, 5),
-        (2, 6),
-        (3, 7),
-    ];
-
-    let min = world_pos_to_vec3(target.voxel) - Vec3::splat(0.01);
-    let max = min + Vec3::splat(1.02);
-    let corners = [
-        Vec3::new(min.x, min.y, min.z),
-        Vec3::new(max.x, min.y, min.z),
-        Vec3::new(max.x, max.y, min.z),
-        Vec3::new(min.x, max.y, min.z),
-        Vec3::new(min.x, min.y, max.z),
-        Vec3::new(max.x, min.y, max.z),
-        Vec3::new(max.x, max.y, max.z),
-        Vec3::new(min.x, max.y, max.z),
-    ];
-    let projected = corners
-        .iter()
-        .map(|&corner| project_world_point(camera, fov_degrees, screen_rect, corner))
-        .collect::<Vec<_>>();
-
-    let edge_stroke = Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(235, 245, 255, 210));
-    for (a, b) in EDGES {
-        if let (Some(pa), Some(pb)) = (projected[a], projected[b]) {
-            painter.line_segment([pa, pb], edge_stroke);
-        }
-    }
-
-    // Highlight targeted placement face.
-    let face_indices: [usize; 4] = match target.face {
-        Direction::NegZ => [0, 1, 2, 3],
-        Direction::PosZ => [4, 5, 6, 7],
-        Direction::NegX => [0, 3, 7, 4],
-        Direction::PosX => [1, 2, 6, 5],
-        Direction::NegY => [0, 1, 5, 4],
-        Direction::PosY => [3, 2, 6, 7],
-    };
-    let face_stroke = Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(96, 195, 255, 235));
-    for i in 0..4 {
-        let a = face_indices[i];
-        let b = face_indices[(i + 1) % 4];
-        if let (Some(pa), Some(pb)) = (projected[a], projected[b]) {
-            painter.line_segment([pa, pb], face_stroke);
-        }
     }
 }
 

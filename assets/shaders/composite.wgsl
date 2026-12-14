@@ -6,6 +6,7 @@
 
 //!include "common/types.wgsl"
 //!include "common/tonemap.wgsl"
+//!include "common/selection.wgsl"
 
 struct ExposureState {
     value: f32,
@@ -20,6 +21,8 @@ struct ExposureState {
 @group(0) @binding(3) var vol_in: texture_2d<f32>;
 @group(0) @binding(4) var<storage, read> exposure: ExposureState;
 @group(0) @binding(5) var ldr_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(6) var pos_depth_in: texture_2d<f32>;
+@group(0) @binding(7) var normal_material_in: texture_2d<u32>;
 
 const BLOOM_INTENSITY: f32 = 0.045;
 
@@ -63,6 +66,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         (f32(gid.y) + 0.5) / f32(params.height),
     );
     ldr *= vignette(uv);
+    let pos_depth = textureLoad(pos_depth_in, coord, 0);
+    let normal_material = textureLoad(normal_material_in, coord, 0);
+    ldr = apply_voxel_selection_outline(ldr, pos_depth, normal_material, false);
     // No sRGB encode here. AgX's curve is display-referred: it already emits
     // the value the display should receive. Encoding it a second time lifted
     // middle grey from 128 to 182 and pushed the whole frame into the top of

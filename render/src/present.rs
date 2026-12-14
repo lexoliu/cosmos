@@ -109,6 +109,10 @@ pub(crate) struct Params {
     wind_x: f32,
     wind_z: f32,
     wind_strength: f32,
+    target_voxel_x: i32,
+    target_voxel_y: i32,
+    target_voxel_z: i32,
+    target_voxel_active: u32,
 }
 
 impl Params {
@@ -163,6 +167,10 @@ impl Params {
             wind_x: 0.0,
             wind_z: 0.0,
             wind_strength: 0.0,
+            target_voxel_x: 0,
+            target_voxel_y: 0,
+            target_voxel_z: 0,
+            target_voxel_active: 0,
         }
     }
 }
@@ -1070,6 +1078,8 @@ impl GraphPipelines {
                 texture_entry(3, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_buffer_entry(4, true),
                 storage_texture_entry(5, format_kind.render_texture_format()),
+                texture_entry(6, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(7, wgpu::TextureSampleType::Uint),
             ],
         });
         let composite = make_pipeline(
@@ -1351,6 +1361,7 @@ pub struct ComputePresenter {
     delta_time_s: f32,
     time_s: f32,
     water_material_id: u32,
+    target_voxel: Option<[i32; 3]>,
     atmosphere_configured_explicitly: bool,
 }
 
@@ -1704,6 +1715,7 @@ impl ComputePresenter {
             delta_time_s: DEFAULT_DELTA_TIME_S,
             time_s: 0.0,
             water_material_id: DEFAULT_WATER_MATERIAL_ID,
+            target_voxel: None,
             atmosphere_configured_explicitly: false,
         };
         presenter.write_overlay_params(None);
@@ -1785,6 +1797,10 @@ impl ComputePresenter {
             wind_x,
             wind_z,
             wind_strength,
+            target_voxel_x: self.target_voxel.map_or(0, |v| v[0]),
+            target_voxel_y: self.target_voxel.map_or(0, |v| v[1]),
+            target_voxel_z: self.target_voxel.map_or(0, |v| v[2]),
+            target_voxel_active: u32::from(self.target_voxel.is_some()),
         }
     }
 
@@ -2034,6 +2050,12 @@ impl ComputePresenter {
     /// Set the integer voxel origin of the camera.
     pub const fn set_camera_origin(&mut self, x: i32, y: i32, z: i32) {
         self.camera_origin = [x, y, z];
+    }
+
+    /// Set the targeted world voxel for the depth-occluded 3D selection hairline
+    /// outline, or `None` to hide the selection outline.
+    pub const fn set_target_voxel(&mut self, voxel: Option<[i32; 3]>) {
+        self.target_voxel = voxel;
     }
 
     /// Set camera yaw and pitch in radians.
@@ -3999,6 +4021,7 @@ impl ComputePresenter {
         }
 
         // 3. Final HDR/LDR composite.
+        let curr_hist = self.history_index;
         let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("graph composite bg"),
             layout: &self.graph_pipelines.composite_layout,
@@ -4028,6 +4051,18 @@ impl ComputePresenter {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(&self.render_target_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.pos_depth_views[curr_hist],
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.normal_material_views[curr_hist],
+                    ),
                 },
             ],
         });

@@ -140,7 +140,7 @@ Missing keys fall back to the English locale file. If the English key is also mi
 
 - Centre crosshair for voxel targeting.
 - Hit position + face normal from ray march GPU readback (one pixel read-back per frame).
-- Target block outline rendered as wireframe overlay (no generic Break/Place popup over ordinary terrain; diagnostics appear only when holding the Signal Probe).
+- Target block highlight rendered in the compute composite pass as a thin, depth-occluded perimeter hairline on visible outer faces only — never drawing X-ray back/buried edges or tinting the block's surface material (no generic Break/Place popup over ordinary terrain; diagnostics appear only when holding the Signal Probe).
 
 ### Compass
 

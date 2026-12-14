@@ -1635,6 +1635,20 @@ impl ClientRuntime {
         if let AppScreen::InGame(session) = &self.app.screen {
             gpu.presenter
                 .set_atmosphere(Self::planet_atmosphere_config(session.active_planet()));
+            let target_voxel = if !paused && session.script_editor().is_none() {
+                session.target().map(|target| {
+                    [
+                        i32::try_from(target.hit.x).expect("target voxel x overflowed i32"),
+                        i32::try_from(target.hit.y).expect("target voxel y overflowed i32"),
+                        i32::try_from(target.hit.z).expect("target voxel z overflowed i32"),
+                    ]
+                })
+            } else {
+                None
+            };
+            gpu.presenter.set_target_voxel(target_voxel);
+        } else {
+            gpu.presenter.set_target_voxel(None);
         }
         // The scene buffer is megabytes; re-sending it every frame was pure
         // bus traffic. The bridge stamps a generation on each change and

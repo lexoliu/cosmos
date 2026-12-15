@@ -6,15 +6,49 @@ use crate::ui::visuals::translucent;
 /// Width (and height) of one square hotbar slot tile, in points.
 pub const SLOT_WIDTH: f32 = 46.0;
 
+/// Visual descriptor for a single inventory or catalog slot tile.
+#[derive(Debug, Clone)]
+pub struct SlotTileVisual<'a> {
+    /// Item registry identifier (`"empty"` when unoccupied).
+    pub item_id: &'a str,
+    /// Localized display label.
+    pub label: &'a str,
+    /// Stack quantity (`0` for empty slots).
+    pub count: u16,
+    /// Optional durability percentage (`0..=100`).
+    pub durability_percent: Option<u8>,
+    /// Whether the tile is highlighted as active/selected.
+    pub selected: bool,
+    /// Optional top-left hotkey badge (e.g. `1..=9` for hotbar slots).
+    pub hotkey_badge: Option<usize>,
+}
+
 /// Draws one custom-painted hotbar slot tile with hotkey badge, 3D isometric
 /// voxel / tool icon, overlaid stack count, and sleek inner durability bar.
 pub fn draw_quickbar_slot(ui: &mut egui::Ui, slot: &QuickbarSlotViewModel) -> egui::Response {
+    draw_slot_tile(
+        ui,
+        &SlotTileVisual {
+            item_id: &slot.item_id,
+            label: &slot.label,
+            count: slot.count,
+            durability_percent: slot.durability_percent,
+            selected: slot.selected,
+            hotkey_badge: Some(slot.index + 1),
+        },
+    )
+}
+
+/// Draws one reusable inventory / catalog slot tile in the unified Cosmos visual style.
+pub fn draw_slot_tile(ui: &mut egui::Ui, slot: &SlotTileVisual<'_>) -> egui::Response {
     let hover_text = if slot.count == 0 {
-        slot.label.clone()
+        slot.label.to_owned()
     } else if let Some(dur) = slot.durability_percent {
         format!("{} ({dur}%)", slot.label)
-    } else {
+    } else if slot.count > 1 {
         format!("{} x{}", slot.label, slot.count)
+    } else {
+        slot.label.to_owned()
     };
 
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(SLOT_WIDTH), egui::Sense::click());
@@ -57,26 +91,28 @@ pub fn draw_quickbar_slot(ui: &mut egui::Ui, slot: &QuickbarSlotViewModel) -> eg
     response.on_hover_text(hover_text)
 }
 
-fn draw_slot_contents(painter: &egui::Painter, rect: Rect, slot: &QuickbarSlotViewModel) {
-    // Hotkey index badge tucked neatly in top-left corner.
-    painter.text(
-        rect.left_top() + Vec2::new(4.5, 2.5),
-        egui::Align2::LEFT_TOP,
-        (slot.index + 1).to_string(),
-        FontId::monospace(9.5),
-        if slot.selected {
-            Color32::from_rgb(200, 235, 255)
-        } else {
-            Color32::from_rgb(142, 160, 180)
-        },
-    );
+/// Paints an item icon, stack count, and optional durability bar inside `rect`.
+pub fn draw_slot_contents(painter: &egui::Painter, rect: Rect, slot: &SlotTileVisual<'_>) {
+    if let Some(badge) = slot.hotkey_badge {
+        painter.text(
+            rect.left_top() + Vec2::new(4.5, 2.5),
+            egui::Align2::LEFT_TOP,
+            badge.to_string(),
+            FontId::monospace(9.5),
+            if slot.selected {
+                Color32::from_rgb(200, 235, 255)
+            } else {
+                Color32::from_rgb(142, 160, 180)
+            },
+        );
+    }
 
     if slot.count == 0 {
         return;
     }
 
     let icon_center = rect.center() + Vec2::new(0.0, 1.0);
-    let base_color = item_icon_color(&slot.item_id);
+    let base_color = item_icon_color(slot.item_id);
 
     if slot.item_id.contains("pickaxe") {
         draw_pickaxe_icon(painter, icon_center, base_color);

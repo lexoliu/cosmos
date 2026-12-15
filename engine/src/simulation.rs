@@ -18,7 +18,7 @@ use cosmos_simulate::{
     ActiveChunks, BurningState, BurningStepConfig, ClausiusClapeyronTable, FluidStepConfig,
     GRAVITATIONAL_CONSTANT, GranularStepConfig, GravityField as SimGravityField, SimKind,
     ThermalState, WeatherPlanetParams, WeatherState, WeatherStepConfig, step_burning_with_state,
-    step_chemistry_with_materials, step_fluid, step_granular_with_config,
+    step_chemistry_with_materials, step_fluid_with_wakes, step_granular_with_config,
     step_phase_change_with_state, step_thermal_with_state, step_weather_world,
 };
 use cosmos_voxel::{L1_DIRTY_ALL, L1DirtyMask, VoxelWorld};
@@ -293,6 +293,12 @@ impl AuthoritativeSimulation {
             updates += phase.changed_voxels;
             if stats.updated_voxels + stats.convective_exchanges + phase.changed_voxels > 0 {
                 mark_dirty_all(dirty_masks, &thermal_coords);
+            } else {
+                for &coord in &thermal_coords {
+                    let _ =
+                        self.active_chunks
+                            .record_chunk_activity(SimKind::Thermal, coord, false);
+                }
             }
         }
 
@@ -303,24 +309,21 @@ impl AuthoritativeSimulation {
                 world_seed,
                 ..sim_cfg.fluid
             };
-            let stats = step_fluid(voxels, &fluid_coords, materials, fluid_cfg, tick);
-            let changed = stats.downward_moves
-                + stats.lateral_equalizations
-                + stats.pressure_equalizations
-                + stats.density_swaps
-                + stats.gas_transfers;
+            let (stats, cross_chunk_wakes) =
+                step_fluid_with_wakes(voxels, &fluid_coords, materials, fluid_cfg, tick);
+            let liquid_changed =
+                stats.downward_moves + stats.lateral_equalizations + stats.density_swaps;
+            let changed = liquid_changed + stats.pressure_equalizations + stats.gas_transfers;
             updates += changed;
             if changed > 0 {
                 mark_dirty_all(dirty_masks, &fluid_coords);
-                if stats.downward_moves + stats.lateral_equalizations > 0 {
-                    wake_fluid_boundary_neighbors(
-                        voxels,
-                        materials,
-                        &fluid_coords,
-                        &mut self.active_chunks,
-                    );
+            }
+            for target_coord in cross_chunk_wakes {
+                if voxels.get_chunk(target_coord).is_some() {
+                    self.active_chunks.activate(SimKind::Fluid, target_coord);
                 }
-            } else {
+            }
+            if liquid_changed == 0 && stats.gas_transfers == 0 {
                 for &coord in &fluid_coords {
                     let _ = self
                         .active_chunks
@@ -462,66 +465,6 @@ fn mark_dirty_all(
     if let Some(masks) = dirty_masks.as_deref_mut() {
         for &coord in coords {
             masks.entry(coord).or_insert(L1_DIRTY_ALL);
-        }
-    }
-}
-
-/// Wakes adjacent chunks whenever a liquid voxel touches a chunk's outer face so
-/// waterfalls and rivers propagate across chunk seams without eagerly simulating
-/// idle neighbouring chunks.
-fn wake_fluid_boundary_neighbors(
-    voxels: &VoxelWorld,
-    materials: &MaterialRegistry,
-    fluid_coords: &[ChunkCoord],
-    active_chunks: &mut ActiveChunks,
-) {
-    use cosmos_core::coord::{CHUNK_SIZE, LocalPos};
-    use cosmos_core::material::Phase;
-
-    let max_c = u8::try_from(CHUNK_SIZE - 1).expect("chunk size fits in u8");
-    let is_liquid = |voxel: cosmos_core::voxel::Voxel| -> bool {
-        voxel.material == 0
-            && voxel.fluid_level > 0
-            && materials
-                .get(voxel.fluid_type)
-                .is_some_and(|def| matches!(def.phase_at_293k, Phase::Liquid))
-    };
-
-    for &coord in fluid_coords {
-        let Some(chunk) = voxels.get_chunk(coord) else {
-            continue;
-        };
-        let mut face_mask = 0u8;
-        for a in 0..=max_c {
-            for b in 0..=max_c {
-                if (face_mask & (1 << 0)) == 0 && is_liquid(chunk.get(LocalPos::new(max_c, a, b))) {
-                    face_mask |= 1 << 0;
-                }
-                if (face_mask & (1 << 1)) == 0 && is_liquid(chunk.get(LocalPos::new(0, a, b))) {
-                    face_mask |= 1 << 1;
-                }
-                if (face_mask & (1 << 2)) == 0 && is_liquid(chunk.get(LocalPos::new(a, max_c, b))) {
-                    face_mask |= 1 << 2;
-                }
-                if (face_mask & (1 << 3)) == 0 && is_liquid(chunk.get(LocalPos::new(a, 0, b))) {
-                    face_mask |= 1 << 3;
-                }
-                if (face_mask & (1 << 4)) == 0 && is_liquid(chunk.get(LocalPos::new(a, b, max_c))) {
-                    face_mask |= 1 << 4;
-                }
-                if (face_mask & (1 << 5)) == 0 && is_liquid(chunk.get(LocalPos::new(a, b, 0))) {
-                    face_mask |= 1 << 5;
-                }
-                if face_mask == 0b11_1111 {
-                    break;
-                }
-            }
-            if face_mask == 0b11_1111 {
-                break;
-            }
-        }
-        if face_mask != 0 {
-            active_chunks.wake_boundary_faces(SimKind::Fluid, coord, face_mask);
         }
     }
 }

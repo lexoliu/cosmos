@@ -188,12 +188,14 @@ fn draw_hud_primary_layers(
             hud_ctx.frame_index,
             hud.next_hint.is_some(),
         );
-        survival::draw_survival_cluster(
-            ctx,
-            hud,
-            hud_ctx.frame_index,
-            layout.quickbar_bottom_offset,
-        );
+        if !hud_ctx.hud_overlay.show_inventory {
+            survival::draw_survival_cluster(
+                ctx,
+                hud,
+                hud_ctx.frame_index,
+                layout.quickbar_bottom_offset,
+            );
+        }
     }
 
     if !hud_ctx.pause_menu_visible && !hud_ctx.hud_overlay.show_inventory && !session.is_dead() {
@@ -204,7 +206,9 @@ fn draw_hud_primary_layers(
         target::draw_target_diagnostics(ctx, hud);
         compass::draw_compass_strip(ctx, hud, layout.compass_max_width);
         hint::draw_hint(ctx, hud);
-        bottom_cluster::draw_bottom_cluster(ctx, session, hud, layout.quickbar_bottom_offset);
+        if !hud_ctx.hud_overlay.show_inventory {
+            bottom_cluster::draw_bottom_cluster(ctx, session, hud, layout.quickbar_bottom_offset);
+        }
     }
 }
 
@@ -248,7 +252,11 @@ fn draw_hud_secondary_panels(
         );
     }
     if !minimal {
-        toasts::draw_toasts(ctx, hud_ctx.visible_toasts);
+        toasts::draw_toasts(
+            ctx,
+            hud_ctx.visible_toasts,
+            hud_ctx.hud_overlay.show_fps_overlay,
+        );
     }
     if !minimal && let Some(debug_overlay) = &panels.debug_overlay {
         debug::draw_debug_overlay(ctx, debug_overlay);

@@ -36,7 +36,7 @@ pub use fluid::{
     FLUID_FLOW_COEFF, FLUID_KINEMATIC_VISCOSITY_REF_M2_S, FluidStepConfig, FluidStepStats,
     GAS_LEVEL_TO_DENSITY_SCALE, RADIAL_SHELL_HALF_WIDTH_M, fluid_transfer_rate,
     hydrostatic_potential_m, ideal_gas_pressure_pa, local_gravity_m_s2, radial_altitude_m,
-    step_fluid, update_gas_pressure,
+    step_fluid, step_fluid_with_wakes, update_gas_pressure,
 };
 pub use granular::{
     GranularStepConfig, GranularStepStats, step_granular, step_granular_with_config,

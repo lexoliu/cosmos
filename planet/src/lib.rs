@@ -16,8 +16,8 @@ pub mod world;
 pub use gameplay::{
     DEFAULT_SHELTER_RADIUS, DEFAULT_STARTER_STACK, MIN_SHELTER_VOLUME, SHELTER_STARTER_STACK,
     extract_stack, gather_event_for_material, insert_stack, is_enclosed_air_volume,
-    place_voxel_for_player, placement_creates_shelter, remove_voxel_for_player, starter_inventory,
-    starter_quickbar,
+    place_voxel_for_player, placement_creates_shelter, remove_voxel_for_player,
+    remove_voxel_or_liquid_for_player, starter_inventory, starter_quickbar,
 };
 pub use generator::{
     generate_chunk, generate_chunks_parallel, resolve_spawn_point, sample_tree_anchors_for_chunk,

@@ -5,7 +5,7 @@ use rustc_hash::FxHashSet;
 use cosmos_core::coord::WorldPos;
 use cosmos_core::direction::Direction;
 use cosmos_core::item::{HOTBAR_SIZE, Inventory, ItemRegistry, ItemStack};
-use cosmos_core::material::MaterialRegistry;
+use cosmos_core::material::{MaterialRegistry, Phase};
 use cosmos_core::voxel::{DEFAULT_TEMPERATURE_KELVIN, MaterialId, VACUUM_MATERIAL_ID, Voxel};
 use cosmos_voxel::VoxelWorld;
 
@@ -206,15 +206,45 @@ pub fn remove_voxel_for_player(world: &mut GameWorld, pos: WorldPos) -> Option<M
     Some(voxel.material)
 }
 
+/// Remove a solid voxel or canonical liquid cell at `pos`, returning its material ID.
+pub fn remove_voxel_or_liquid_for_player(
+    world: &mut GameWorld,
+    materials: &MaterialRegistry,
+    pos: WorldPos,
+) -> Option<MaterialId> {
+    let voxel = world.get_voxel_lazy(pos);
+    if voxel.material != 0 {
+        let _ = world.set_voxel_lazy(pos, Voxel::VACUUM);
+        return Some(voxel.material);
+    }
+    if voxel.fluid_level > 0
+        && materials
+            .get(voxel.fluid_type)
+            .is_some_and(|def| matches!(def.phase_at_293k, Phase::Liquid))
+    {
+        let _ = world.set_voxel_lazy(pos, Voxel::VACUUM);
+        return Some(voxel.fluid_type);
+    }
+    None
+}
+
 /// Place a voxel of `material` at `pos` inheriting local ambient temperature
 /// and pressure, returning `true` if placement encloses a shelter.
+///
+/// Liquid, gas, and plasma materials are written in canonical spec 03 fluid
+/// encoding (`material = 0`, `fluid_type = material`, `fluid_level = 255`) so
+/// the radial fluid solver simulates them immediately.
 pub fn place_voxel_for_player(
     world: &mut GameWorld,
     materials: &MaterialRegistry,
     pos: WorldPos,
     material: MaterialId,
 ) -> bool {
-    let _ = &materials[material];
+    let def = &materials[material];
+    let is_fluid = matches!(
+        def.phase_at_293k,
+        Phase::Liquid | Phase::Gas | Phase::Plasma
+    );
     let previous = world.get_voxel_lazy(pos);
     let (ambient_temp_k, ambient_pressure_pa) = if !previous.is_vacuum() {
         (previous.temperature_kelvin(), previous.pressure_pascal())
@@ -223,14 +253,27 @@ pub fn place_voxel_for_player(
     } else {
         (DEFAULT_TEMPERATURE_KELVIN, 0.0)
     };
-    let placed = Voxel::new(
-        material,
-        VACUUM_MATERIAL_ID,
-        0,
-        ambient_temp_k,
-        ambient_pressure_pa,
-    );
+    let placed = if is_fluid {
+        Voxel::new(
+            VACUUM_MATERIAL_ID,
+            material,
+            u8::MAX,
+            ambient_temp_k,
+            ambient_pressure_pa,
+        )
+    } else {
+        Voxel::new(
+            material,
+            VACUUM_MATERIAL_ID,
+            0,
+            ambient_temp_k,
+            ambient_pressure_pa,
+        )
+    };
     let _ = world.set_voxel_lazy(pos, placed);
+    if is_fluid {
+        return false;
+    }
     placement_creates_shelter(
         world.voxels(),
         pos,

@@ -46,6 +46,11 @@ pub const RADIAL_SHELL_HALF_WIDTH_M: f64 = 0.5;
 /// Safety cap on cells visited in a single equipotential BFS flood-fill.
 const MAX_EQUIPOTENTIAL_CELLS: usize = 4096;
 
+/// Minimum liquid level required to spill laterally into a dry (vacuum or gas)
+/// neighbour, modelling thin-film surface tension (~12.5% of a 1 m voxel) so a
+/// single placed water cell forms a realistic shallow pool rather than 255 1-unit cells.
+const MIN_LATERAL_SPILL_LEVEL: u8 = 32;
+
 /// Configuration for a single unified fluid/gas simulation tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FluidStepConfig {
@@ -534,15 +539,25 @@ fn collect_inward_liquid_moves(
                     if drop <= RADIAL_SHELL_HALF_WIDTH_M {
                         continue;
                     }
+                    let (n_coord, _) = n_pos.to_chunk_and_local();
+                    if world.get_chunk(n_coord).is_none() {
+                        continue;
+                    }
                     let n_voxel = world.get_voxel(n_pos);
                     if is_solid_blocker(n_voxel, materials) {
                         continue;
                     }
                     let n_species = voxel_fluid_species(n_voxel, materials);
-                    if n_species.is_some() && n_species != Some(species) {
+                    let n_is_gas = n_species.is_some_and(|s| is_gas_voxel(n_voxel, s, materials));
+                    if n_species.is_some() && n_species != Some(species) && !n_is_gas {
                         continue;
                     }
-                    let free_cap = usize::from(u8::MAX.saturating_sub(n_voxel.fluid_level));
+                    let n_level = if n_species == Some(species) {
+                        n_voxel.fluid_level
+                    } else {
+                        0
+                    };
+                    let free_cap = usize::from(u8::MAX.saturating_sub(n_level));
                     if free_cap == 0 {
                         continue;
                     }
@@ -557,15 +572,22 @@ fn collect_inward_liquid_moves(
                 let def = &materials[species];
                 let rate =
                     fluid_transfer_rate(def.viscosity, def.density, g_local, config.dt_seconds);
-                let desired_f =
-                    (f64::from(voxel.fluid_level) * f64::from(rate)).min(total_free_cap as f64);
-                let mut total_out = desired_f.floor() as usize;
-                let frac = desired_f - (total_out as f64);
-                if frac > 0.0 && f64::from(next_unit_f32(&mut rng)) < frac {
-                    total_out = (total_out + 1)
-                        .min(usize::from(voxel.fluid_level))
-                        .min(total_free_cap);
-                }
+                let total_out = if voxel.fluid_level <= 12 {
+                    // Drain tiny free-falling droplets cleanly rather than leaving 1-unit
+                    // floating remnants lingering in mid-air via exponential decay.
+                    usize::from(voxel.fluid_level).min(total_free_cap)
+                } else {
+                    let desired_f =
+                        (f64::from(voxel.fluid_level) * f64::from(rate)).min(total_free_cap as f64);
+                    let mut out = desired_f.floor() as usize;
+                    let frac = desired_f - (out as f64);
+                    if frac > 0.0 && f64::from(next_unit_f32(&mut rng)) < frac {
+                        out = (out + 1)
+                            .min(usize::from(voxel.fluid_level))
+                            .min(total_free_cap);
+                    }
+                    out
+                };
                 if total_out == 0 {
                     continue;
                 }
@@ -647,12 +669,20 @@ fn collect_lateral_liquid_equalizations(
                     if (r_n - r_self).abs() > RADIAL_SHELL_HALF_WIDTH_M {
                         continue;
                     }
+                    let (n_coord, _) = n_pos.to_chunk_and_local();
+                    if world.get_chunk(n_coord).is_none() {
+                        continue;
+                    }
                     let n_voxel = world.get_voxel(n_pos);
                     if is_solid_blocker(n_voxel, materials) {
                         continue;
                     }
                     let n_species = voxel_fluid_species(n_voxel, materials);
-                    if n_species.is_some() && n_species != Some(species) {
+                    let n_is_gas = n_species.is_some_and(|s| is_gas_voxel(n_voxel, s, materials));
+                    if n_species.is_some() && n_species != Some(species) && !n_is_gas {
+                        continue;
+                    }
+                    if n_species != Some(species) && voxel.fluid_level < MIN_LATERAL_SPILL_LEVEL {
                         continue;
                     }
                     let n_level = if n_species == Some(species) {
@@ -1028,11 +1058,24 @@ fn apply_liquid_transfers(
             continue;
         }
         let to_species = voxel_fluid_species(to, materials);
-        if to_species.is_some() && to_species != Some(transfer.species) {
+        let to_is_gas = to_species.is_some_and(|s| is_gas_voxel(to, s, materials));
+        if to_species.is_some() && to_species != Some(transfer.species) && !to_is_gas {
             continue;
         }
+        let displaced_gas = if to_is_gas {
+            to_species.map(|gas_id| {
+                (
+                    gas_id,
+                    to.fluid_level,
+                    to.temperature_kelvin(),
+                    to.pressure_pascal(),
+                )
+            })
+        } else {
+            None
+        };
 
-        let prev_to_level = if to_species.is_some() {
+        let prev_to_level = if to_species == Some(transfer.species) {
             to.fluid_level
         } else {
             0
@@ -1049,8 +1092,15 @@ fn apply_liquid_transfers(
         from.material = VACUUM_MATERIAL_ID;
         from.fluid_level -= actual;
         if from.fluid_level == 0 {
-            from.fluid_type = VACUUM_MATERIAL_ID;
-            from.set_pressure_pascal(0.0);
+            if let Some((gas_id, gas_level, gas_temp, gas_pressure)) = displaced_gas {
+                from.fluid_type = gas_id;
+                from.fluid_level = gas_level;
+                from.set_temperature_kelvin(gas_temp);
+                from.set_pressure_pascal(gas_pressure);
+            } else {
+                from.fluid_type = VACUUM_MATERIAL_ID;
+                from.set_pressure_pascal(0.0);
+            }
         } else {
             from.fluid_type = transfer.species;
         }
@@ -1176,6 +1226,10 @@ fn collect_gas_pressure_moves(
 
                 for dir in Direction::all() {
                     let n_pos = neighbor_pos(pos, dir);
+                    let (n_coord, _) = n_pos.to_chunk_and_local();
+                    if world.get_chunk(n_coord).is_none() {
+                        continue;
+                    }
                     let n_voxel = world.get_voxel(n_pos);
                     if is_solid_blocker(n_voxel, materials) {
                         continue;
@@ -1382,6 +1436,77 @@ mod tests {
         assert!(stats.downward_moves >= 1);
         assert!(world.get_voxel(below).fluid_level > 0);
         assert!(world.get_voxel(source).fluid_level < 200);
+    }
+
+    #[test]
+    fn liquid_falls_and_spreads_through_ambient_atmosphere_conserving_mass() {
+        let materials = test_materials();
+        let water = materials.id_of("water").expect("water");
+        let air = materials.id_of("air").expect("air");
+        let stone = materials.id_of("stone").expect("stone");
+        let mut world = VoxelWorld::new();
+        let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+
+        // Floor at y = 2 and ambient air everywhere above it (matching planetary terrain).
+        for z in 4..13 {
+            for x in 4..13 {
+                let _ = world.set_voxel(WorldPos { x, y: 2, z }, Voxel::solid(stone));
+                for y in 3..9 {
+                    let _ = world.set_voxel(
+                        WorldPos { x, y, z },
+                        Voxel::new(0, air, u8::MAX, 293.15, 101_325.0),
+                    );
+                }
+            }
+        }
+        // Place a 2-block water pillar above the floor.
+        let top = WorldPos { x: 8, y: 5, z: 8 };
+        let mid = WorldPos { x: 8, y: 4, z: 8 };
+        let _ = world.set_voxel(top, Voxel::new(0, water, u8::MAX, 293.15, 101_325.0));
+        let _ = world.set_voxel(mid, Voxel::new(0, water, u8::MAX, 293.15, 101_325.0));
+
+        for tick in 1..=60 {
+            let _ = step_fluid(
+                &mut world,
+                &[coord],
+                &materials,
+                FluidStepConfig::default(),
+                tick,
+            );
+        }
+
+        // The suspended top cell must drain completely and water must spread laterally at y = 3.
+        let top_after = world.get_voxel(top);
+        assert_ne!(
+            top_after.fluid_type, water,
+            "suspended water column should drain downward through air"
+        );
+        let floor_center = world.get_voxel(WorldPos { x: 8, y: 3, z: 8 });
+        let floor_side = world.get_voxel(WorldPos { x: 9, y: 3, z: 8 });
+        assert_eq!(floor_center.fluid_type, water);
+        assert!(floor_center.fluid_level > 0);
+        assert_eq!(
+            floor_side.fluid_type, water,
+            "water must spread laterally into adjacent air cells on the floor"
+        );
+        assert!(floor_side.fluid_level > 0);
+
+        let mut total_water = 0u32;
+        for z in 4..13 {
+            for y in 3..9 {
+                for x in 4..13 {
+                    let v = world.get_voxel(WorldPos { x, y, z });
+                    if v.material == 0 && v.fluid_type == water {
+                        total_water += u32::from(v.fluid_level);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            total_water,
+            u32::from(u8::MAX) * 2,
+            "liquid flow through air must conserve total water mass"
+        );
     }
 
     #[test]

@@ -874,6 +874,11 @@ impl InGameSession {
     pub fn set_game_mode(&mut self, game_mode: GameMode) {
         self.game_mode = game_mode;
         self.stats = Self::initial_stats(game_mode);
+        if game_mode == GameMode::Creative {
+            self.death_state = None;
+            self.player_stats = PlayerStats::default();
+            self.player.body = PlayerActorState::new(self.player_position()).body;
+        }
     }
 
     /// Returns the material registry used by this session.
@@ -3130,6 +3135,9 @@ impl InGameSession {
     }
 
     fn spend_selected_tool_durability(&mut self, amount: u32) {
+        if self.game_mode == GameMode::Creative {
+            return;
+        }
         let Some(stack) = self.selected_item() else {
             return;
         };
@@ -3578,25 +3586,27 @@ impl InGameSession {
         if placements.is_empty() {
             return false;
         }
-        let mut requirements = FxHashMap::<MaterialId, u16>::default();
-        for &(_, material) in placements {
-            let count = requirements.entry(material).or_insert(0);
-            *count = count
-                .checked_add(1)
-                .expect("build material requirement overflowed u16");
-        }
-        if requirements
-            .iter()
-            .any(|(&material, &count)| self.available_count(material) < count)
-        {
-            return false;
-        }
-        for (&material, &count) in &requirements {
-            let extracted = extract_stack(&mut self.inventory, &self.items, material, count);
-            assert_eq!(
-                extracted, count,
-                "inventory extraction must match validated build placement count"
-            );
+        if self.game_mode != GameMode::Creative {
+            let mut requirements = FxHashMap::<MaterialId, u16>::default();
+            for &(_, material) in placements {
+                let count = requirements.entry(material).or_insert(0);
+                *count = count
+                    .checked_add(1)
+                    .expect("build material requirement overflowed u16");
+            }
+            if requirements
+                .iter()
+                .any(|(&material, &count)| self.available_count(material) < count)
+            {
+                return false;
+            }
+            for (&material, &count) in &requirements {
+                let extracted = extract_stack(&mut self.inventory, &self.items, material, count);
+                assert_eq!(
+                    extracted, count,
+                    "inventory extraction must match validated build placement count"
+                );
+            }
         }
         let mut built_any = false;
         let mut built_shelter = false;
@@ -9930,6 +9940,26 @@ mod tests {
         }
         assert!((session.body_temperature_kelvin() - super::CORE_TEMP_NORM_K).abs() < 1e-3);
         assert!((session.player_stats().health - 100.0).abs() < 1e-3);
+
+        // Placing blocks in Creative mode must not consume inventory stacks.
+        let selected_before = session
+            .selected_item()
+            .expect("creative starter quickbar has selected block");
+        let place_pos = WorldPos {
+            x: pos.x + 1,
+            y: pos.y + 1,
+            z: pos.z,
+        };
+        let _ = session.world_mut().set_voxel_lazy(
+            place_pos,
+            cosmos_core::voxel::Voxel::new(0, air_id, 255, 293.15, 101_325.0),
+        );
+        assert!(session.place_materials(&[(place_pos, session.selected_material())]));
+        assert_eq!(
+            session.selected_item().map(|s| s.count),
+            Some(selected_before.count),
+            "Creative placement must not decrement inventory count"
+        );
     }
 
     #[test]

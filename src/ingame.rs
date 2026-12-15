@@ -986,6 +986,54 @@ impl InGameSession {
         &self.inventory
     }
 
+    /// Handles a left click on inventory slot `slot_index` (pick up, merge, or swap with cursor).
+    pub fn inventory_click_slot(&mut self, slot_index: usize) {
+        self.inventory.click_slot(&self.items, slot_index);
+    }
+
+    /// Handles a right click on inventory slot `slot_index` (split stack or place a single unit).
+    pub fn inventory_right_click_slot(&mut self, slot_index: usize) {
+        self.inventory.right_click_slot(&self.items, slot_index);
+    }
+
+    /// Quick-moves the stack in `slot_index` between hotbar and backpack slots.
+    pub fn inventory_quick_move_slot(&mut self, slot_index: usize) {
+        self.inventory.quick_move_slot(&self.items, slot_index);
+    }
+
+    /// Returns any held cursor stack back into the inventory when closing the inventory UI.
+    pub fn inventory_close_cleanup(&mut self) {
+        self.inventory.return_cursor_to_inventory(&self.items);
+    }
+
+    /// In Creative mode, takes a full stack of `item` onto the cursor (or inserts directly
+    /// into inventory/hotbar when `quick_insert` is true).
+    pub fn inventory_creative_take(&mut self, item: cosmos_core::item::ItemId, quick_insert: bool) {
+        if self.game_mode != GameMode::Creative {
+            return;
+        }
+        let Some(def) = self.items.get(item) else {
+            return;
+        };
+        let stack = ItemStack {
+            item,
+            count: def.max_stack,
+            durability: def.default_durability(),
+        };
+        if quick_insert {
+            let _ = self.inventory.insert_stack(&self.items, stack);
+        } else {
+            self.inventory.set_cursor(Some(stack));
+        }
+    }
+
+    /// In Creative mode, clears any item stack currently held on the cursor.
+    pub fn inventory_creative_clear_cursor(&mut self) {
+        if self.game_mode == GameMode::Creative {
+            self.inventory.set_cursor(None);
+        }
+    }
+
     /// Returns the active machine panel target, if open.
     #[must_use]
     pub const fn machine_panel(&self) -> Option<MachinePanelState> {

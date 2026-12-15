@@ -236,17 +236,21 @@ struct InterfaceState {
     pause_menu_visible: bool,
     chat_open: bool,
     script_editor_open: bool,
+    machine_panel_open: bool,
+    inventory_open: bool,
     death_screen_open: bool,
 }
 
 impl InterfaceState {
-    /// Outside a session, behind the pause menu, on the death screen, or with a text surface open,
-    /// the interface owns input. Otherwise the player does.
+    /// Outside a session, behind the pause menu, on the death screen, or with a modal/text
+    /// surface open, the interface owns input. Otherwise the player does.
     const fn owns_input(self) -> bool {
         !self.in_session
             || self.pause_menu_visible
             || self.chat_open
             || self.script_editor_open
+            || self.machine_panel_open
+            || self.inventory_open
             || self.death_screen_open
     }
 
@@ -606,7 +610,14 @@ impl ClientRuntime {
 
     const fn in_game_inputs_locked(&self) -> bool {
         self.pause_menu_visible
-            || matches!(&self.app.screen, AppScreen::InGame(session) if session.is_dead())
+            || self.hud_overlay.show_inventory
+            || matches!(
+                &self.app.screen,
+                AppScreen::InGame(session)
+                    if session.is_dead()
+                        || session.machine_panel().is_some()
+                        || session.script_editor().is_some()
+            )
     }
 
     /// Whether the interface, rather than the game, should receive input.
@@ -621,6 +632,8 @@ impl ClientRuntime {
                 pause_menu_visible: self.pause_menu_visible,
                 chat_open: session.chat().is_open(),
                 script_editor_open: session.script_editor().is_some(),
+                machine_panel_open: session.machine_panel().is_some(),
+                inventory_open: self.hud_overlay.show_inventory,
                 death_screen_open: session.is_dead(),
             },
             _ => InterfaceState {
@@ -628,6 +641,8 @@ impl ClientRuntime {
                 pause_menu_visible: self.pause_menu_visible,
                 chat_open: false,
                 script_editor_open: false,
+                machine_panel_open: false,
+                inventory_open: false,
                 death_screen_open: false,
             },
         }
@@ -1319,11 +1334,33 @@ impl ClientRuntime {
     }
 
     fn handle_in_game_overlay_key(&mut self, key: &Key) -> bool {
-        if !matches!(self.app.screen, AppScreen::InGame(_)) {
+        let AppScreen::InGame(session) = &mut self.app.screen else {
             return false;
-        }
+        };
+        let chat_or_editor_open = session.chat().is_open() || session.script_editor().is_some();
         let controls = &self.app.settings.controls;
-        let handled = if controls
+        let handled = if self.hud_overlay.show_inventory
+            && matches!(key, Key::Named(NamedKey::Escape))
+        {
+            self.hud_overlay.show_inventory = false;
+            session.inventory_close_cleanup();
+            true
+        } else if session.machine_panel().is_some() && matches!(key, Key::Named(NamedKey::Escape)) {
+            session.close_machine_panel();
+            true
+        } else if !chat_or_editor_open
+            && !self.pause_menu_visible
+            && !session.is_dead()
+            && controls
+                .binding(BindingAction::ToggleInventory)
+                .matches_key(key)
+        {
+            self.hud_overlay.toggle_inventory();
+            if !self.hud_overlay.show_inventory {
+                session.inventory_close_cleanup();
+            }
+            true
+        } else if controls
             .binding(BindingAction::ToggleDebugOverlay)
             .matches_key(key)
         {
@@ -2347,6 +2384,8 @@ mod tests {
             pause_menu_visible: false,
             chat_open: false,
             script_editor_open: false,
+            machine_panel_open: false,
+            inventory_open: false,
             death_screen_open: false,
         };
         assert!(!playing.owns_input());
@@ -2367,6 +2406,8 @@ mod tests {
             pause_menu_visible: false,
             chat_open: false,
             script_editor_open: false,
+            machine_panel_open: false,
+            inventory_open: false,
             death_screen_open: false,
         };
         for (name, state) in [
@@ -2388,6 +2429,20 @@ mod tests {
                 "script editor",
                 InterfaceState {
                     script_editor_open: true,
+                    ..playing
+                },
+            ),
+            (
+                "machine panel",
+                InterfaceState {
+                    machine_panel_open: true,
+                    ..playing
+                },
+            ),
+            (
+                "inventory",
+                InterfaceState {
+                    inventory_open: true,
                     ..playing
                 },
             ),

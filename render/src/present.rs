@@ -1447,6 +1447,7 @@ pub struct ComputePresenter {
     history_valid: bool,
     temporal_upscaling_enabled: bool,
     sharpen_strength: f32,
+    sampling_budget_scale: f32,
     pending_history_reset: bool,
     graph_texture_allocations: u64,
     sun_dir: [f32; 3],
@@ -1803,6 +1804,7 @@ impl ComputePresenter {
             history_valid: false,
             temporal_upscaling_enabled: true,
             sharpen_strength: sharpen_for_scale(render_scale),
+            sampling_budget_scale: 1.0,
             pending_history_reset: false,
             graph_texture_allocations: 1,
             sun_dir: [0.45, 0.80, 0.35],
@@ -1834,6 +1836,36 @@ impl ComputePresenter {
         }
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn effective_shadow_taps(&self) -> u32 {
+        ((self.quality.shadow_taps as f32 * self.sampling_budget_scale).round() as u32)
+            .clamp(1, self.quality.shadow_taps.max(1))
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn effective_denoise_passes(&self) -> u32 {
+        ((self.quality.denoise_passes as f32 * self.sampling_budget_scale).round() as u32)
+            .clamp(1, MAX_DENOISE_PASSES)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn effective_cloud_steps(&self) -> u32 {
+        ((self.quality.cloud_steps as f32 * self.sampling_budget_scale).round() as u32)
+            .clamp(16, self.quality.cloud_steps.max(16))
+    }
+
     fn build_params(&self) -> Params {
         let jitter = self.current_jitter(self.preset);
         let atmo_cfg = self.atmosphere.config();
@@ -1855,8 +1887,8 @@ impl ComputePresenter {
             preset: self.preset,
             frame_index: self.frame_index,
             exposure: self.exposure,
-            shadow_taps: self.quality.shadow_taps,
-            denoise_passes: self.quality.denoise_passes,
+            shadow_taps: self.effective_shadow_taps(),
+            denoise_passes: self.effective_denoise_passes(),
             motion_stride_words: self.graph_textures.motion_bytes_per_row / 4,
             camera_x: self.camera_origin[0],
             camera_y: self.camera_origin[1],
@@ -1889,7 +1921,7 @@ impl ComputePresenter {
             prev_camera_yaw: self.prev_camera_angles[0],
             prev_camera_pitch: self.prev_camera_angles[1],
             prev_camera_fov_degrees: self.prev_camera_fov_degrees,
-            cloud_steps: self.quality.cloud_steps,
+            cloud_steps: self.effective_cloud_steps(),
             water_material_id: self.water_material_id,
             wind_x,
             wind_z,
@@ -2124,6 +2156,7 @@ impl ComputePresenter {
             controller.update_from_gpu_or_cpu_ms(gpu_ms, cpu_fallback_ms, self.frame_index);
         self.set_render_scale(device, queue, control.render_scale);
         self.sharpen_strength = control.sharpen_strength;
+        self.sampling_budget_scale = control.sampling_budget_scale.clamp(0.5, 1.0);
         if control.reset_history {
             self.reset_temporal_history();
         }
@@ -2232,6 +2265,10 @@ impl ComputePresenter {
     #[must_use]
     pub const fn atmosphere_config(&self) -> PlanetAtmosphereConfig {
         self.atmosphere.config()
+    }
+
+    pub(crate) const fn atmosphere_system(&self) -> &AtmosphereSystem {
+        &self.atmosphere
     }
 
     /// Set the deterministic seed for the 1024x1024x6 starfield cubemap.
@@ -3482,7 +3519,7 @@ impl ComputePresenter {
             &self.denoise_temporal_params,
         );
 
-        let denoise_passes = self.quality.denoise_passes.clamp(1, MAX_DENOISE_PASSES);
+        let denoise_passes = self.effective_denoise_passes();
         let gi_spatial_bgs = (0..denoise_passes)
             .map(|pass| {
                 let (source, destination) = if pass == 0 {
@@ -3950,7 +3987,13 @@ impl ComputePresenter {
             &shadow_bg,
             extents.full,
         );
-        if self.light_table.emissive_count() > 0 {
+        #[expect(clippy::cast_precision_loss)]
+        let cam_world_m = [
+            self.camera_origin[0] as f32 + self.camera_offset[0],
+            self.camera_origin[1] as f32 + self.camera_offset[1],
+            self.camera_origin[2] as f32 + self.camera_offset[2],
+        ];
+        if self.light_table.has_emissives_within(cam_world_m, 96.0) {
             dispatch_step(
                 encoder,
                 "restir_di_temporal",

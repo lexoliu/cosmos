@@ -109,6 +109,9 @@ pub struct DynamicBodyTransform {
     pub position_m: [f64; 3],
     /// Unit quaternion `[x, y, z, w]` rotating body-local vectors into world space.
     pub rotation: [f32; 4],
+    /// Uniform edge length of each local body voxel in SI metres (`1.0` for standard bodies;
+    /// e.g. `0.10..=0.14` for high-detail multi-voxel creature models).
+    pub voxel_scale: f32,
 }
 
 impl Default for DynamicBodyTransform {
@@ -116,18 +119,35 @@ impl Default for DynamicBodyTransform {
         Self {
             position_m: [0.0, 0.0, 0.0],
             rotation: [0.0, 0.0, 0.0, 1.0],
+            voxel_scale: 1.0,
         }
     }
 }
 
 impl DynamicBodyTransform {
-    /// Construct a transform with a normalized orientation quaternion.
+    /// Construct a transform with a normalized orientation quaternion and unit `1.0 m` voxel scale.
     #[must_use]
     pub fn new(position_m: [f64; 3], rotation: [f32; 4]) -> Self {
         Self {
             position_m,
             rotation: quat_normalize(rotation),
+            voxel_scale: 1.0,
         }
+    }
+
+    /// Returns a copy with a custom uniform local-voxel edge scale in SI metres (`> 0`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `voxel_scale` is non-finite or `<= 0.0`.
+    #[must_use]
+    pub fn with_scale(mut self, voxel_scale: f32) -> Self {
+        assert!(
+            voxel_scale.is_finite() && voxel_scale > 0.0,
+            "dynamic body voxel_scale must be finite and positive, got {voxel_scale}"
+        );
+        self.voxel_scale = voxel_scale;
+        self
     }
 
     /// Construct a pure translation transform with identity rotation.
@@ -136,6 +156,7 @@ impl DynamicBodyTransform {
         Self {
             position_m,
             rotation: [0.0, 0.0, 0.0, 1.0],
+            voxel_scale: 1.0,
         }
     }
 
@@ -145,6 +166,21 @@ impl DynamicBodyTransform {
         Self {
             position_m,
             rotation: quat_from_axis_angle(axis, angle_rad),
+            voxel_scale: 1.0,
+        }
+    }
+
+    #[must_use]
+    fn normalized(self) -> Self {
+        let scale = if self.voxel_scale.is_finite() && self.voxel_scale > 0.0 {
+            self.voxel_scale
+        } else {
+            1.0
+        };
+        Self {
+            position_m: self.position_m,
+            rotation: quat_normalize(self.rotation),
+            voxel_scale: scale,
         }
     }
 }
@@ -662,7 +698,7 @@ impl DynamicBodyScene {
             return Err(DynamicBodyError::TooManyBodies);
         }
 
-        let clean_transform = DynamicBodyTransform::new(transform.position_m, transform.rotation);
+        let clean_transform = transform.normalized();
         let prev_transform = self
             .bodies
             .get(&id)
@@ -908,7 +944,7 @@ impl DynamicBodyScene {
             return Err(DynamicBodyError::UnknownBody { id });
         };
         record.prev_transform = record.transform;
-        record.transform = DynamicBodyTransform::new(transform.position_m, transform.rotation);
+        record.transform = transform.normalized();
         self.descriptors_dirty = true;
         Ok(())
     }
@@ -928,8 +964,8 @@ impl DynamicBodyScene {
         let Some(record) = self.bodies.get_mut(&id) else {
             return Err(DynamicBodyError::UnknownBody { id });
         };
-        record.transform = DynamicBodyTransform::new(current.position_m, current.rotation);
-        record.prev_transform = DynamicBodyTransform::new(previous.position_m, previous.rotation);
+        record.transform = current.normalized();
+        record.prev_transform = previous.normalized();
         self.descriptors_dirty = true;
         Ok(())
     }
@@ -1058,8 +1094,22 @@ fn build_body_gpu(body: &BodyRecord, cam_m: [f64; 3]) -> DynamicBodyGpu {
     let inv_rot = quat_conj(rot);
     let prev_rot = quat_normalize(body.prev_transform.rotation);
 
-    let (wmin, wmax, radius) =
-        rotated_world_aabb(pos_rel, rot, body.local_aabb_min, body.local_aabb_max);
+    let scale = if body.transform.voxel_scale.is_finite() && body.transform.voxel_scale > 0.0 {
+        body.transform.voxel_scale
+    } else {
+        1.0
+    };
+    let scaled_lmin = [
+        body.local_aabb_min[0] * scale,
+        body.local_aabb_min[1] * scale,
+        body.local_aabb_min[2] * scale,
+    ];
+    let scaled_lmax = [
+        body.local_aabb_max[0] * scale,
+        body.local_aabb_max[1] * scale,
+        body.local_aabb_max[2] * scale,
+    ];
+    let (wmin, wmax, radius) = rotated_world_aabb(pos_rel, rot, scaled_lmin, scaled_lmax);
 
     DynamicBodyGpu {
         pos_rel_radius: [pos_rel[0], pos_rel[1], pos_rel[2], radius],
@@ -1073,7 +1123,7 @@ fn build_body_gpu(body: &BodyRecord, cam_m: [f64; 3]) -> DynamicBodyGpu {
             body.local_aabb_min[0],
             body.local_aabb_min[1],
             body.local_aabb_min[2],
-            0.0,
+            scale,
         ],
         local_aabb_max: [
             body.local_aabb_max[0],
@@ -1742,8 +1792,20 @@ impl DynamicBodySceneView<'_> {
             ray_origin_rel[1] - body.pos_rel_radius[1],
             ray_origin_rel[2] - body.pos_rel_radius[2],
         ];
-        let local_origin = quat_rotate(body.inv_rotation, rel);
+        let scale = if body.local_aabb_min[3] > 1e-4 {
+            body.local_aabb_min[3]
+        } else {
+            1.0
+        };
+        let inv_scale = 1.0 / scale;
+        let raw_local_origin = quat_rotate(body.inv_rotation, rel);
+        let local_origin = [
+            raw_local_origin[0] * inv_scale,
+            raw_local_origin[1] * inv_scale,
+            raw_local_origin[2] * inv_scale,
+        ];
         let local_dir = quat_rotate(body.inv_rotation, dir);
+        let best_t_local = best_t * inv_scale;
         let lmin = [
             body.local_aabb_min[0],
             body.local_aabb_min[1],
@@ -1755,8 +1817,8 @@ impl DynamicBodySceneView<'_> {
             body.local_aabb_max[2],
         ];
         let (t_enter, t_exit, entry_normal) =
-            intersect_aabb_cpu(local_origin, local_dir, lmin, lmax, best_t)?;
-        let t_limit = t_exit.min(best_t);
+            intersect_aabb_cpu(local_origin, local_dir, lmin, lmax, best_t_local)?;
+        let t_limit = t_exit.min(best_t_local);
         if t_enter >= t_limit {
             return None;
         }
@@ -1831,7 +1893,7 @@ impl DynamicBodySceneView<'_> {
                     local_voxel: voxel,
                     local_normal: normal,
                     world_normal,
-                    distance: t,
+                    distance: t * scale,
                     material: sample.material,
                 });
             }

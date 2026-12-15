@@ -199,13 +199,18 @@ struct InterfaceState {
     pause_menu_visible: bool,
     chat_open: bool,
     script_editor_open: bool,
+    death_screen_open: bool,
 }
 
 impl InterfaceState {
-    /// Outside a session, behind the pause menu, or with a text surface open,
+    /// Outside a session, behind the pause menu, on the death screen, or with a text surface open,
     /// the interface owns input. Otherwise the player does.
     const fn owns_input(self) -> bool {
-        !self.in_session || self.pause_menu_visible || self.chat_open || self.script_editor_open
+        !self.in_session
+            || self.pause_menu_visible
+            || self.chat_open
+            || self.script_editor_open
+            || self.death_screen_open
     }
 
     /// Whether egui should be shown this event at all.
@@ -511,6 +516,7 @@ impl ClientRuntime {
 
     const fn in_game_inputs_locked(&self) -> bool {
         self.pause_menu_visible
+            || matches!(&self.app.screen, AppScreen::InGame(session) if session.is_dead())
     }
 
     /// Whether the interface, rather than the game, should receive input.
@@ -525,12 +531,14 @@ impl ClientRuntime {
                 pause_menu_visible: self.pause_menu_visible,
                 chat_open: session.chat().is_open(),
                 script_editor_open: session.script_editor().is_some(),
+                death_screen_open: session.is_dead(),
             },
             _ => InterfaceState {
                 in_session: false,
                 pause_menu_visible: self.pause_menu_visible,
                 chat_open: false,
                 script_editor_open: false,
+                death_screen_open: false,
             },
         }
     }
@@ -1355,6 +1363,16 @@ impl ClientRuntime {
             self.player_body = None;
             return;
         };
+        session.advance_death_animation(frame_seconds);
+        if let Some(spawn_pos) = session.take_respawn_position() {
+            let body = PlayerBody::spawn_on_surface(session.world().voxels(), spawn_pos);
+            let (voxel, eye) = body.eye();
+            self.player_body = Some(body);
+            let mut cam = CameraState::from_spawn(voxel);
+            cam.set_eye_offset(eye.x, eye.y, eye.z);
+            self.camera = Some(cam);
+            return;
+        }
         if session.is_remote() {
             // Remote positions are server-authoritative and still travel
             // through the prediction path, one voxel per input.
@@ -1364,6 +1382,23 @@ impl ClientRuntime {
         let body = self.player_body.get_or_insert_with(|| {
             PlayerBody::spawn_on_surface(session.world().voxels(), session.player_position())
         });
+
+        if let Some(death) = session.death_state() {
+            let (voxel, eye) = body.eye();
+            let t = (death.elapsed_seconds / 1.15).clamp(0.0, 1.0);
+            let ease_out = 1.0 - (1.0 - t).powi(3);
+            let collapsed_y = ease_out.mul_add(0.32 - eye.y, eye.y);
+            let camera = self
+                .camera
+                .get_or_insert_with(|| CameraState::from_spawn(voxel));
+            camera.set_position(voxel);
+            camera.set_eye_offset(eye.x, collapsed_y, eye.z);
+            camera.pitch_radians = (frame_seconds * 0.42)
+                .mul_add(1.0 - t, camera.pitch_radians)
+                .clamp(-1.45, 0.55);
+            camera.yaw_radians = (frame_seconds * 0.25).mul_add(1.0 - t, camera.yaw_radians);
+            return;
+        }
 
         let yaw = self.camera.map_or(0.0, |camera| camera.yaw_radians);
         let intent = if inputs_locked || session.chat().is_open() {
@@ -1404,12 +1439,29 @@ impl ClientRuntime {
         let target_ms = self
             .frame_interval()
             .map_or(1000.0 / 60.0, |interval| interval.as_secs_f32() * 1000.0);
+        #[expect(clippy::cast_possible_truncation)]
+        let scale_factor = self
+            .window
+            .as_ref()
+            .map_or(1.0_f32, |window| window.scale_factor() as f32);
         let controller = match &mut self.dynamic_resolution {
             Some(controller) => {
                 controller.retarget(target_ms, ceiling);
                 controller
             }
-            slot => slot.insert(DynamicResolutionController::new(target_ms, ceiling)),
+            slot => {
+                // On HiDPI / Retina displays (scale_factor >= 1.5), start internal
+                // ray-tracing near 1x logical density and let TAAU reconstruct native
+                // sharpness while DRS scales back up whenever GPU headroom permits.
+                let initial = if scale_factor >= 1.5 {
+                    RenderScale::clamp((1.0 / scale_factor).min(ceiling.get()))
+                } else {
+                    ceiling
+                };
+                slot.insert(DynamicResolutionController::with_initial_scale(
+                    target_ms, ceiling, initial,
+                ))
+            }
         };
         if self.last_frame_seconds > 0.0 {
             let cpu_ms = self.last_frame_seconds * 1000.0;
@@ -1510,9 +1562,14 @@ impl ClientRuntime {
         self.poll_gamepad(event_loop);
 
         self.poll_remote_session();
-        self.ensure_local_engine_running();
         self.poll_local_engine_host_upgrade();
-        self.drain_local_engine_snapshots();
+        if self
+            .engine_mode
+            .as_ref()
+            .is_some_and(|mode| matches!(mode, ServerMode::Host { .. }))
+        {
+            self.drain_local_engine_snapshots();
+        }
 
         if matches!(
             self.app.screen,
@@ -1679,6 +1736,28 @@ impl ClientRuntime {
         } else {
             gpu.presenter.set_target_voxel(None);
         }
+        self.sync_creatures_and_scene_arena(in_game, frame_dt);
+        preset
+    }
+
+    fn sync_creatures_and_scene_arena(&mut self, in_game: bool, frame_dt: f32) {
+        let Some(gpu) = &mut self.gpu else {
+            return;
+        };
+        if let AppScreen::InGame(session) = &self.app.screen {
+            let creature_snapshots = session.creature_render_snapshots();
+            self.render_bridge.sync_creatures(
+                &creature_snapshots,
+                session.world().voxels(),
+                &mut gpu.presenter,
+                &gpu.device,
+                &gpu.queue,
+                frame_dt,
+            );
+        } else {
+            self.render_bridge
+                .clear_creatures(&mut gpu.presenter, &gpu.device, &gpu.queue);
+        }
         // The scene buffer is megabytes; re-sending it every frame was pure
         // bus traffic. The bridge stamps a generation on each change and
         // streams only dirty chunk ranges into the persistent GPU scene arena.
@@ -1697,7 +1776,6 @@ impl ClientRuntime {
             }
             self.uploaded_scene_generation = wanted_generation;
         }
-        preset
     }
 
     fn planet_atmosphere_config(planet: &cosmos_planet::PlanetDef) -> PlanetAtmosphereConfig {
@@ -2153,6 +2231,7 @@ mod tests {
             pause_menu_visible: false,
             chat_open: false,
             script_editor_open: false,
+            death_screen_open: false,
         };
         assert!(!playing.owns_input());
         assert!(
@@ -2172,6 +2251,7 @@ mod tests {
             pause_menu_visible: false,
             chat_open: false,
             script_editor_open: false,
+            death_screen_open: false,
         };
         for (name, state) in [
             (
@@ -2192,6 +2272,13 @@ mod tests {
                 "script editor",
                 InterfaceState {
                     script_editor_open: true,
+                    ..playing
+                },
+            ),
+            (
+                "death screen",
+                InterfaceState {
+                    death_screen_open: true,
                     ..playing
                 },
             ),

@@ -224,11 +224,13 @@ impl PlanetDef {
         GRAVITATIONAL_CONSTANT * self.mass_kg / (r * r)
     }
 
-    /// Unit spin axis tilted from `+Y` by `axial_tilt_rad` in the XY plane.
+    /// Unit geographic spin axis oriented along `+Z` and tilted toward `+Y` by `axial_tilt_rad`
+    /// in the YZ plane, so `±Z` are the polar caps and the `+Y` spawn hemisphere sits at
+    /// temperate mid-latitude rather than directly on a pole.
     #[must_use]
     pub fn spin_axis(&self) -> [f64; 3] {
         let tilt = f64::from(self.axial_tilt_rad);
-        [tilt.sin(), tilt.cos(), 0.0]
+        [0.0, tilt.sin(), tilt.cos()]
     }
 
     /// Outer radius of the planet's atmosphere (or surface if airless), in metres.

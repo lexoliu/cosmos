@@ -188,6 +188,32 @@ impl DynamicResolutionController {
         }
     }
 
+    /// Construct a DRS controller targeting `target_frame_ms` with upper bound `ceiling`
+    /// and an explicit starting scale clamped into `MIN..=ceiling`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `target_frame_ms` is non-positive or non-finite.
+    #[must_use]
+    pub fn with_initial_scale(
+        target_frame_ms: f32,
+        ceiling: RenderScale,
+        initial: RenderScale,
+    ) -> Self {
+        assert!(
+            target_frame_ms > 0.0 && target_frame_ms.is_finite(),
+            "target frame time must be positive, got {target_frame_ms}"
+        );
+        Self {
+            target_frame_ms,
+            ceiling,
+            current: RenderScale::clamp(initial.get().min(ceiling.get())),
+            ema_frame_ms: target_frame_ms,
+            sampling_budget_scale: 1.0,
+            last_timing_source: TimingSource::CpuFallback,
+        }
+    }
+
     /// Current active internal render scale.
     #[must_use]
     pub const fn render_scale(self) -> RenderScale {
@@ -242,7 +268,9 @@ impl DynamicResolutionController {
             frame_ms.mul_add(Self::SMOOTHING, self.ema_frame_ms * (1.0 - Self::SMOOTHING));
         let error = self.ema_frame_ms - self.target_frame_ms;
         let next = if error > Self::SLOWER_THAN_TARGET_MS {
-            self.current.get() - Self::ADJUST_STEP
+            let overload_ratio = (error / self.target_frame_ms).clamp(0.0, 2.0);
+            let down_step = overload_ratio.mul_add(0.04, Self::ADJUST_STEP).min(0.08);
+            self.current.get() - down_step
         } else if error < -Self::FASTER_THAN_TARGET_MS {
             self.current.get() + Self::ADJUST_STEP
         } else {

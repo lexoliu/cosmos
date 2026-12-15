@@ -19,7 +19,8 @@ use cosmos_core::recipe::{RecipeId, RecipeRegistry};
 use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_core::voxel::MaterialId;
 use cosmos_engine::player_sim::{
-    CORE_TEMP_NORM_K, EquipmentLoadout, PlayerStats, SurvivalEnvironment,
+    CORE_TEMP_NORM_K, CORE_TEMP_SAFE_MAX_K, CORE_TEMP_SAFE_MIN_K, EquipmentLoadout, EquippedPiece,
+    PlayerStats, SuitEquipStats, SurvivalEnvironment, SurvivalTickOutcome,
 };
 use cosmos_engine::{AuthoritativeSimulation, ServerModeKind, SimulationConfig, TICK_DT_SECONDS};
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
@@ -164,6 +165,47 @@ impl SurvivalMeter {
     pub const fn value(self) -> u16 {
         self.0
     }
+}
+
+/// Physiological cause of player death in survival mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeathCause {
+    /// Core body temperature dropped into lethal hypothermia.
+    Hypothermia,
+    /// Core body temperature rose into lethal hyperthermia.
+    Hyperthermia,
+    /// Oxygen reserve reached zero.
+    Suffocation,
+    /// Caloric reserve reached zero.
+    Starvation,
+    /// Equivalent ionizing radiation dose reached toxic/lethal levels.
+    Radiation,
+    /// Physical trauma or other fatal injury.
+    Injury,
+}
+
+/// Active player death transition state driving collapse animation and respawn UI.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeathState {
+    /// Primary cause of death.
+    pub cause: DeathCause,
+    /// Seconds elapsed since entering the death sequence.
+    pub elapsed_seconds: f32,
+    /// Cumulative number of deaths in this session.
+    pub death_count: u32,
+}
+
+/// Lightweight snapshot of an active creature for GPU dynamic-body rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatureRenderSnapshot {
+    /// Stable creature actor identifier.
+    pub id: ActorId,
+    /// Species identifier matching `assets/creatures.toml`.
+    pub species_name: String,
+    /// Current authoritative world voxel coordinate.
+    pub position: WorldPos,
+    /// Current horizontal facing direction.
+    pub facing: Direction,
 }
 
 /// Player survival state across all five physiological axes.
@@ -372,6 +414,9 @@ pub struct InGameSession {
     stats: SurvivalStats,
     player_stats: PlayerStats,
     equipment: EquipmentLoadout,
+    death_state: Option<DeathState>,
+    death_count: u32,
+    respawn_fade_seconds: f32,
     pending_respawn: Option<WorldPos>,
     scent_trail: VecDeque<WorldPos>,
     machine_panel: Option<MachinePanelState>,
@@ -667,6 +712,7 @@ impl InGameSession {
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
         let simulation =
             AuthoritativeSimulation::new(&materials).expect("init authoritative simulation");
+        let equipment = Self::starter_equipment_loadout(&items);
         let mut session = Self {
             world,
             simulation,
@@ -718,7 +764,10 @@ impl InGameSession {
             server_mode: ServerModeKind::Singleplayer,
             stats: Self::initial_stats(game_mode),
             player_stats: PlayerStats::default(),
-            equipment: EquipmentLoadout::default(),
+            equipment,
+            death_state: None,
+            death_count: 0,
+            respawn_fade_seconds: 0.0,
             pending_respawn: None,
             scent_trail: VecDeque::new(),
             machine_panel: None,
@@ -753,6 +802,47 @@ impl InGameSession {
                 body_temperature: SurvivalMeter::new(DEFAULT_SURVIVAL_VALUE),
                 radiation: SurvivalMeter::new(0),
             },
+        }
+    }
+
+    #[must_use]
+    fn starter_equipment_loadout(items: &ItemRegistry) -> EquipmentLoadout {
+        let suit = items.get_by_name("explorer_suit").map(|(id, _)| {
+            EquippedPiece::new(
+                ItemStack {
+                    item: id,
+                    count: 1,
+                    durability: Some(250),
+                },
+                SuitEquipStats {
+                    armor: 2.0,
+                    insulation_k: 10.0,
+                    radiation_shielding: 0.05,
+                    ..SuitEquipStats::default()
+                },
+                250,
+            )
+        });
+        let boots = items.get_by_name("explorer_boots").map(|(id, _)| {
+            EquippedPiece::new(
+                ItemStack {
+                    item: id,
+                    count: 1,
+                    durability: Some(250),
+                },
+                SuitEquipStats {
+                    armor: 1.0,
+                    insulation_k: 4.0,
+                    fall_mitigation: 0.1,
+                    ..SuitEquipStats::default()
+                },
+                250,
+            )
+        });
+        EquipmentLoadout {
+            suit,
+            boots,
+            ..EquipmentLoadout::default()
         }
     }
 
@@ -1914,6 +2004,75 @@ impl InGameSession {
     #[must_use]
     pub const fn radiation_sieverts(&self) -> f32 {
         self.player_stats.radiation_dose_sv
+    }
+
+    /// Returns active death animation/overlay state when the player is awaiting respawn.
+    #[must_use]
+    pub const fn death_state(&self) -> Option<DeathState> {
+        self.death_state
+    }
+
+    /// Returns `true` while the player is in the death/respawn state.
+    #[must_use]
+    pub const fn is_dead(&self) -> bool {
+        self.death_state.is_some()
+    }
+
+    /// Returns normalized post-respawn wake-up fade intensity in `[0.0, 1.0]`.
+    #[must_use]
+    pub fn respawn_fade_progress(&self) -> f32 {
+        const RESPAWN_FADE_DURATION_S: f32 = 0.85;
+        (self.respawn_fade_seconds / RESPAWN_FADE_DURATION_S).clamp(0.0, 1.0)
+    }
+
+    /// Advances smooth frame-rate death collapse and post-respawn wake-up fade timers.
+    pub fn advance_death_animation(&mut self, dt_seconds: f32) {
+        if !dt_seconds.is_finite() || dt_seconds <= 0.0 {
+            return;
+        }
+        if let Some(death) = &mut self.death_state {
+            death.elapsed_seconds = (death.elapsed_seconds + dt_seconds).min(60.0);
+        }
+        if self.respawn_fade_seconds > 0.0 {
+            self.respawn_fade_seconds = (self.respawn_fade_seconds - dt_seconds).max(0.0);
+        }
+    }
+
+    /// Completes player respawn after death, restoring nominal SI stats, starter clothing,
+    /// and queueing a physics/camera teleport back to the planet spawn point.
+    pub fn respawn_after_death(&mut self) -> bool {
+        if self.death_state.is_none() {
+            return false;
+        }
+        self.death_state = None;
+        self.respawn_fade_seconds = 0.85;
+        self.player_stats = PlayerStats::default();
+        self.equipment = Self::starter_equipment_loadout(&self.items);
+        self.player.body = PlayerActorState::new(self.player_position()).body;
+        if let Some(spawn) = self.active_planet.spawn_point {
+            let pose = self.player.pose();
+            self.player.set_pose(ActorPose {
+                position: spawn,
+                ..pose
+            });
+            self.pending_respawn = Some(spawn);
+        }
+        self.sync_survival_meters();
+        true
+    }
+
+    /// Returns snapshots of all active creatures for GPU dynamic-body rendering.
+    #[must_use]
+    pub fn creature_render_snapshots(&self) -> Vec<CreatureRenderSnapshot> {
+        self.creatures
+            .iter()
+            .map(|(&id, creature)| CreatureRenderSnapshot {
+                id,
+                species_name: creature.species_name.clone(),
+                position: creature.actor.pose().position,
+                facing: creature.actor.pose().facing,
+            })
+            .collect()
     }
 
     /// Consumes a pending respawn target produced when survival health reaches zero.
@@ -4307,10 +4466,21 @@ impl InGameSession {
     }
 
     fn bootstrap_creatures(&mut self) {
-        let species = self.planet_species();
+        // Populate a small natural group of visible wildlife around the starting area
+        // so fauna are immediately observable when exploring.
+        const TARGET_STARTING_CREATURES: usize = 5;
+        let mut species: Vec<String> = self.planet_species().into_iter().collect();
+        species.sort_unstable();
         let anchor = self.ecology_anchor(self.player_position());
-        for species_name in species {
-            let _ = self.ensure_species_presence(&species_name, anchor);
+        for species_name in &species {
+            let _ = self.ensure_species_presence(species_name, anchor);
+        }
+        for species_name in &species {
+            if self.creatures.len() >= TARGET_STARTING_CREATURES {
+                break;
+            }
+            let needed = TARGET_STARTING_CREATURES - self.creatures.len();
+            let _ = self.spawn_species_near_anchor(species_name, anchor, needed.min(3));
         }
     }
 
@@ -4805,9 +4975,41 @@ impl InGameSession {
         };
     }
 
+    fn classify_death_cause(&self, outcome: SurvivalTickOutcome) -> DeathCause {
+        if outcome.thermal_damage > 0.0
+            && outcome.thermal_damage >= outcome.suffocation_damage
+            && outcome.thermal_damage >= outcome.radiation_damage
+            && outcome.thermal_damage >= outcome.starvation_damage
+        {
+            if self.player_stats.body_temperature_k < CORE_TEMP_SAFE_MIN_K {
+                DeathCause::Hypothermia
+            } else if self.player_stats.body_temperature_k > CORE_TEMP_SAFE_MAX_K {
+                DeathCause::Hyperthermia
+            } else {
+                DeathCause::Injury
+            }
+        } else if outcome.suffocation_damage > 0.0
+            && outcome.suffocation_damage >= outcome.radiation_damage
+            && outcome.suffocation_damage >= outcome.starvation_damage
+        {
+            DeathCause::Suffocation
+        } else if outcome.radiation_damage > 0.0
+            && outcome.radiation_damage >= outcome.starvation_damage
+        {
+            DeathCause::Radiation
+        } else if outcome.starvation_damage > 0.0 {
+            DeathCause::Starvation
+        } else {
+            DeathCause::Injury
+        }
+    }
+
     fn tick_survival(&mut self) -> bool {
         if self.game_mode != GameMode::Survival {
             return false;
+        }
+        if self.death_state.is_some() {
+            return true;
         }
         let before = self.player_stats;
         let torso_ratio = f32::from(self.player.body.torso.health.min(100)) / 100.0;
@@ -4817,19 +5019,16 @@ impl InGameSession {
             .player_stats
             .step(&env, &self.equipment, false, TICK_DT_SECONDS);
         if outcome.dead {
-            self.player_stats = PlayerStats::default();
-            self.player.body = PlayerActorState::new(self.player_position()).body;
-            if let Some(spawn) = self.active_planet.spawn_point {
-                let pose = self.player.pose();
-                self.player.set_pose(ActorPose {
-                    position: spawn,
-                    ..pose
-                });
-                self.pending_respawn = Some(spawn);
-            }
+            self.death_count = self.death_count.saturating_add(1);
+            let cause = self.classify_death_cause(outcome);
+            self.death_state = Some(DeathState {
+                cause,
+                elapsed_seconds: 0.0,
+                death_count: self.death_count,
+            });
         }
         self.sync_survival_meters();
-        self.player_stats != before
+        self.player_stats != before || self.death_state.is_some()
     }
 
     fn approximate_temperature(&mut self, pos: WorldPos) -> f32 {
@@ -9731,5 +9930,77 @@ mod tests {
         }
         assert!((session.body_temperature_kelvin() - super::CORE_TEMP_NORM_K).abs() < 1e-3);
         assert!((session.player_stats().health - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn start_spawn_is_temperate_with_starter_clothing_and_multiple_creatures() {
+        let (_, mut session) = survival_session();
+        let ambient_k = session.environment_temperature_kelvin();
+        assert!(
+            (278.0..=308.0).contains(&ambient_k),
+            "starter planet spawn must be temperate, not polar, got {ambient_k} K"
+        );
+        assert!(
+            session.equipment.total_insulation_k() >= 10.0,
+            "new survival player must wear starter thermal clothing"
+        );
+        assert!(
+            session.creature_render_snapshots().len() >= 3,
+            "starting area must populate visible wildlife creatures, got {}",
+            session.creature_render_snapshots().len()
+        );
+        // Standing at spawn for 20 seconds (400 ticks) must never cause hypothermia.
+        for _ in 0..400 {
+            session.tick_world();
+        }
+        assert!(
+            session.body_temperature_kelvin() >= 309.5,
+            "player at temperate starter spawn must stay warm, got {} K",
+            session.body_temperature_kelvin()
+        );
+        assert!(!session.is_dead());
+    }
+
+    #[test]
+    fn hypothermia_death_enters_animated_death_state_and_respawns_cleanly() {
+        let (_, mut session) = survival_session();
+        let pos = session.player_position();
+        let head = WorldPos {
+            x: pos.x,
+            y: pos.y + 1,
+            z: pos.z,
+        };
+        let air_id = session.materials.id_of("air").expect("air material");
+        // Extreme cryo exposure (120 K) until health reaches zero.
+        let cryo_air = cosmos_core::voxel::Voxel::new(0, air_id, 255, 120.0, 101_325.0);
+        for _ in 0..800 {
+            if session.is_dead() {
+                break;
+            }
+            let _ = session.world_mut().set_voxel_lazy(pos, cryo_air);
+            let _ = session.world_mut().set_voxel_lazy(head, cryo_air);
+            session.tick_world();
+        }
+        let death = session
+            .death_state()
+            .expect("extreme hypothermia must enter DeathState instead of instant teleport");
+        assert_eq!(death.cause, super::DeathCause::Hypothermia);
+        assert_eq!(death.death_count, 1);
+
+        session.advance_death_animation(0.75);
+        assert!(
+            session
+                .death_state()
+                .expect("still awaiting respawn")
+                .elapsed_seconds
+                >= 0.74
+        );
+
+        assert!(session.respawn_after_death());
+        assert!(!session.is_dead());
+        assert!(session.respawn_fade_progress() > 0.9);
+        assert!((session.body_temperature_kelvin() - super::CORE_TEMP_NORM_K).abs() < 1e-3);
+        assert!((session.player_stats().health - 100.0).abs() < 1e-3);
+        assert!(session.take_respawn_position().is_some());
     }
 }

@@ -118,9 +118,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let is_foliage = material_is_porous_foliage(material);
     // Porous 12.5 cm leaf micro-voxels disable tangential origin jitter so rays
     // are never pushed sideways into neighbouring leaf clusters, and converge
-    // cleanly in 4 STBN-rotated solar-disc taps with TAAU accumulation while
-    // solid surfaces (ground, walls, trunks, bodies) retain full `shadow_taps`.
-    let effective_taps = select(taps, min(taps, 4u), is_foliage);
+    // cleanly in 4 STBN-rotated solar-disc taps with TAAU accumulation. Beyond
+    // 48 m a solar penumbra is sub-pixel, so 1 STBN-rotated tap temporally
+    // accumulated by TAAU matches multi-tap softness at a fraction of the cost.
+    var effective_taps = select(taps, min(taps, 4u), is_foliage);
+    if (pos_depth.w > 48.0) {
+        effective_taps = 1u;
+    } else if (pos_depth.w > 24.0) {
+        effective_taps = min(effective_taps, 4u);
+    }
     let effective_count = f32(effective_taps);
     let pixel_radius = select(
         0.5 * pos_depth.w * radians(params.camera_fov_degrees) / f32(params.width),

@@ -51,15 +51,15 @@ name = "frost_pine"
 trunk_material = 6
 leaf_material = 24
 min_spacing = 7
-biomes = ["tundra", "boreal_forest", "snow_forest", "ice_desert", "taiga", "glacier"]
+biomes = ["boreal_forest", "snow_forest", "taiga"]
 lsystem = { axiom = "FA", iterations = 4, segment_length = 2, branch_angle = 0.24435, trunk_radius = 2, randomness = 0.07, rules = [
   { symbol = "A", expansion = "F[+A][-A]FA" },
 ] }
 canopy_algorithm = { attraction_points = 64, influence_radius = 4.0, kill_distance = 1.0, leaf_radius = 2 }
 growth_stages = [
-  { duration_ticks = 320, trunk_height = 3, canopy_radius = 1, lsystem_iterations = 1, min_light = 0.35, min_temperature = 240, water_per_tick = 0.03 },
-  { duration_ticks = 680, trunk_height = 7, canopy_radius = 2, lsystem_iterations = 2, min_light = 0.35, min_temperature = 240, water_per_tick = 0.04 },
-  { duration_ticks = 1200, trunk_height = 13, canopy_radius = 4, lsystem_iterations = 4, min_light = 0.35, min_temperature = 240, water_per_tick = 0.05 },
+  { duration_ticks = 320, trunk_height = 3, canopy_radius = 1, lsystem_iterations = 1, min_light = 0.35, min_temperature = 255, water_per_tick = 0.03 },
+  { duration_ticks = 680, trunk_height = 7, canopy_radius = 2, lsystem_iterations = 2, min_light = 0.35, min_temperature = 255, water_per_tick = 0.04 },
+  { duration_ticks = 1200, trunk_height = 13, canopy_radius = 4, lsystem_iterations = 4, min_light = 0.35, min_temperature = 255, water_per_tick = 0.05 },
 ]
 
 [[species]]

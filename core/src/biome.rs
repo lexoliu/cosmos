@@ -120,11 +120,13 @@ impl BiomeRegistry {
                 "biome {} precipitation must be within 0..=1",
                 biome.name
             );
-            assert!(
-                !biome.tree_species.is_empty(),
-                "biome {} must define at least one tree species",
-                biome.name
-            );
+            if biome.vegetation_density > 0.0 {
+                assert!(
+                    !biome.tree_species.is_empty(),
+                    "biome {} with positive vegetation_density must define at least one tree species",
+                    biome.name
+                );
+            }
             assert!(
                 !biome.creature_species.is_empty(),
                 "biome {} must define at least one creature species",

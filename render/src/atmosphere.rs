@@ -1288,6 +1288,13 @@ impl AtmosphereSystem {
         self.froxel_index = curr_idx;
     }
 
+    /// Returns `true` when the transmittance and multi-scattering LUTs have not
+    /// yet been computed for the current [`PlanetAtmosphereConfig`].
+    #[must_use]
+    pub const fn is_lut_dirty(&self) -> bool {
+        self.lut_dirty
+    }
+
     /// GPU uniform buffer storing [`AtmosphereGpu`] for the active frame.
     #[must_use]
     pub const fn params_buffer(&self) -> &wgpu::Buffer {

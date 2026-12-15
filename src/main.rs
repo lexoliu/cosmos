@@ -1,6 +1,7 @@
 //! Cosmos voxel sandbox client binary.
 
 mod app;
+mod creature_render;
 mod import;
 mod render_bridge;
 mod runtime;

@@ -606,6 +606,19 @@ struct ReferenceParams {
     _pad1: u32,
 }
 
+/// Borrowed Bruneton/Hillaire atmospheric LUTs bound to [`ReferenceRenderer`].
+#[derive(Debug, Clone, Copy)]
+pub struct ReferenceAtmosphereBuffers<'a> {
+    /// Active [`crate::AtmosphereGpu`] uniform buffer (`@binding(5)`).
+    pub params_buffer: &'a wgpu::Buffer,
+    /// Precomputed 256×64 transmittance LUT view (`@binding(6)`).
+    pub transmittance_view: &'a wgpu::TextureView,
+    /// Precomputed 32×32 multi-scattering LUT view (`@binding(7)`).
+    pub multiscatter_view: &'a wgpu::TextureView,
+    /// Clamped bilinear sampler for the LUTs (`@binding(8)`).
+    pub linear_sampler: &'a wgpu::Sampler,
+}
+
 /// Borrowed GPU scene storage buffers traced by [`ReferenceRenderer::render_buffers`].
 #[derive(Debug, Clone, Copy)]
 pub struct ReferenceSceneBuffers<'a> {
@@ -615,11 +628,13 @@ pub struct ReferenceSceneBuffers<'a> {
     pub material_palette: &'a wgpu::Buffer,
     /// Optional distant [`PlanetImpostorGpu`] storage buffer (`@binding(4)`).
     pub planet_impostors: Option<&'a wgpu::Buffer>,
-    /// Optional dynamic `VoxelBody` descriptor buffer (`@binding(11)`).
+    /// Optional Bruneton/Hillaire atmosphere LUTs (`@binding(5..=8)`).
+    pub atmosphere: Option<ReferenceAtmosphereBuffers<'a>>,
+    /// Optional dynamic `VoxelBody` descriptor buffer (`@binding(16)`).
     pub dynamic_bodies: Option<&'a wgpu::Buffer>,
-    /// Optional dynamic `VoxelBody` flat BVH buffer (`@binding(12)`).
+    /// Optional dynamic `VoxelBody` flat BVH buffer (`@binding(17)`).
     pub dynamic_bvh_nodes: Option<&'a wgpu::Buffer>,
-    /// Optional dynamic `VoxelBody` S64 payload buffer (`@binding(13)`).
+    /// Optional dynamic `VoxelBody` S64 payload buffer (`@binding(18)`).
     pub dynamic_s64_words: Option<&'a wgpu::Buffer>,
 }
 
@@ -644,6 +659,9 @@ pub struct ReferenceRenderer {
     params_buffer: wgpu::Buffer,
     ref_params_buffer: wgpu::Buffer,
     empty_impostors: wgpu::Buffer,
+    empty_atmo_params: wgpu::Buffer,
+    empty_lut_view: wgpu::TextureView,
+    empty_lut_sampler: wgpu::Sampler,
     empty_dynamic_bodies: wgpu::Buffer,
     empty_dynamic_bvh: wgpu::Buffer,
     empty_dynamic_s64: wgpu::Buffer,
@@ -686,6 +704,38 @@ fn readback_accum_buffer(
     LinearHdrImage::new(width, height, pixels)
 }
 
+fn create_empty_atmosphere_fallbacks(
+    device: &wgpu::Device,
+) -> (wgpu::Buffer, wgpu::TextureView, wgpu::Sampler) {
+    let empty_atmo_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("reference empty atmosphere params"),
+        contents: bytemuck::bytes_of(&crate::atmosphere::AtmosphereGpu::zeroed()),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let empty_lut_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("reference empty atmosphere lut"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let empty_lut_view = empty_lut_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let empty_lut_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("reference empty atmosphere sampler"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    (empty_atmo_params, empty_lut_view, empty_lut_sampler)
+}
+
 impl ReferenceRenderer {
     /// Compile the `REFERENCE_MODE` compute path-tracing pipeline on `device`.
     #[must_use]
@@ -704,6 +754,10 @@ impl ReferenceRenderer {
                 uniform_entry(2),
                 storage_entry(3, false),
                 storage_entry(4, true),
+                uniform_entry(5),
+                tex_2d_filterable_entry(6),
+                tex_2d_filterable_entry(7),
+                filtering_sampler_entry(8),
                 storage_entry(15, true),
                 storage_entry(16, true),
                 storage_entry(17, true),
@@ -748,6 +802,8 @@ impl ReferenceRenderer {
             contents: bytemuck::bytes_of(&PlanetImpostorGpu::empty()),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let (empty_atmo_params, empty_lut_view, empty_lut_sampler) =
+            create_empty_atmosphere_fallbacks(device);
         let empty_dynamic_bodies = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("reference empty dynamic bodies"),
             contents: bytemuck::bytes_of(&DynamicBodyGpu::empty()),
@@ -770,6 +826,9 @@ impl ReferenceRenderer {
             params_buffer,
             ref_params_buffer,
             empty_impostors,
+            empty_atmo_params,
+            empty_lut_view,
+            empty_lut_sampler,
             empty_dynamic_bodies,
             empty_dynamic_bvh,
             empty_dynamic_s64,
@@ -822,6 +881,22 @@ impl ReferenceRenderer {
         });
 
         let impostors_buf = buffers.planet_impostors.unwrap_or(&self.empty_impostors);
+        let (atmo_params_buf, trans_view, ms_view, atmo_sampler) = buffers.atmosphere.map_or(
+            (
+                &self.empty_atmo_params,
+                &self.empty_lut_view,
+                &self.empty_lut_view,
+                &self.empty_lut_sampler,
+            ),
+            |atmo| {
+                (
+                    atmo.params_buffer,
+                    atmo.transmittance_view,
+                    atmo.multiscatter_view,
+                    atmo.linear_sampler,
+                )
+            },
+        );
         let dyn_bodies_buf = buffers.dynamic_bodies.unwrap_or(&self.empty_dynamic_bodies);
         let dyn_bvh_buf = buffers.dynamic_bvh_nodes.unwrap_or(&self.empty_dynamic_bvh);
         let dyn_s64_buf = buffers.dynamic_s64_words.unwrap_or(&self.empty_dynamic_s64);
@@ -848,6 +923,22 @@ impl ReferenceRenderer {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: impostors_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: atmo_params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(trans_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(ms_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::Sampler(atmo_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 15,
@@ -918,6 +1009,13 @@ impl ReferenceRenderer {
         presenter: &ComputePresenter,
         config: &ReferenceConfig,
     ) -> LinearHdrImage {
+        let atmo = presenter.atmosphere_system();
+        let atmosphere = (!atmo.is_lut_dirty()).then(|| ReferenceAtmosphereBuffers {
+            params_buffer: atmo.params_buffer(),
+            transmittance_view: atmo.transmittance_view(),
+            multiscatter_view: atmo.multiscatter_view(),
+            linear_sampler: atmo.linear_clamp_sampler(),
+        });
         self.render_buffers(
             device,
             queue,
@@ -927,6 +1025,7 @@ impl ReferenceRenderer {
                 scene_buffer: presenter.scene_storage_buffer(),
                 material_palette: presenter.material_palette_buffer(),
                 planet_impostors: Some(presenter.planet_impostors_buffer()),
+                atmosphere,
                 dynamic_bodies: Some(presenter.dynamic_bodies().bodies_buffer()),
                 dynamic_bvh_nodes: Some(presenter.dynamic_bodies().bvh_buffer()),
                 dynamic_s64_words: Some(presenter.dynamic_bodies().s64_buffer()),
@@ -988,6 +1087,7 @@ impl ReferenceRenderer {
                 scene_buffer: &scene_buf,
                 material_palette: &palette_buf,
                 planet_impostors: impostors_buf.as_ref(),
+                atmosphere: None,
                 dynamic_bodies: None,
                 dynamic_bvh_nodes: None,
                 dynamic_s64_words: None,
@@ -1145,6 +1245,28 @@ const fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEn
             has_dynamic_offset: false,
             min_binding_size: None,
         },
+        count: None,
+    }
+}
+
+const fn tex_2d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+const fn filtering_sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         count: None,
     }
 }

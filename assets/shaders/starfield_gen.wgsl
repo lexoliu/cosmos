@@ -107,14 +107,14 @@ fn eval_star_layer(
             );
             let star_pos = (vec2<f32>(f32(c.x), f32(c.y)) + offset) * cell_size;
             let dist = length(px - star_pos);
-            let radius = mix(0.65, 1.45, u32_to_unit(pcg_hash(h2)));
-            if (dist > radius * 2.5) {
+            let mag = pow(u32_to_unit(pcg_hash(h1 ^ 0x1B873593u)), 4.2);
+            let radius = mix(0.48, 1.30, sqrt(mag));
+            if (dist > radius * 2.4) {
                 continue;
             }
-            let mag = pow(u32_to_unit(pcg_hash(h1 ^ 0x1B873593u)), 3.2);
             let temp = u32_to_unit(pcg_hash(h2 ^ 0x85EBCA6Bu));
-            let core = exp(-(dist * dist) / max(radius * radius * 0.45, 0.08));
-            accum += star_blackbody(temp) * (0.25 + peak_radiance * mag) * core;
+            let core = exp(-(dist * dist) / max(radius * radius * 0.38, 0.06));
+            accum += star_blackbody(temp) * (0.015 + peak_radiance * mag) * core;
         }
     }
     return accum;
@@ -159,27 +159,35 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v = ((f32(gid.y) + 0.5) / f32(size)) * 2.0 - 1.0;
     let dir = cube_face_dir(face, u, v);
 
-    // Tilted galactic plane normal for the Milky Way band.
+    // Tilted galactic plane normal for the Milky Way band (warm golden galactic
+    // core transitioning into cool blue-violet outer arms with dark dust rift).
     let galactic_normal = normalize(vec3<f32>(0.42, 0.78, -0.46));
+    let galactic_core_dir = normalize(vec3<f32>(-0.52, 0.48, 0.70));
     let lat = abs(dot(dir, galactic_normal));
-    let band_profile = exp(-(lat * lat) / 0.045);
+    let band_profile = exp(-(lat * lat) / 0.042);
+    let core_weight = pow(max(dot(dir, galactic_core_dir), 0.0), 3.0);
     let n0 = value_noise_3d(dir * 4.5);
     let n1 = value_noise_3d(dir * 11.0 + vec3<f32>(3.1, 1.7, 5.3));
-    let dust_rift = smoothstep(0.32, 0.68, value_noise_3d(dir * 7.0 + vec3<f32>(9.2, 4.4, 2.1)));
-    let milky_way = vec3<f32>(0.022, 0.028, 0.044)
+    let n2 = value_noise_3d(dir * 24.0 + vec3<f32>(7.3, 13.1, 4.7));
+    let dust_rift = smoothstep(0.30, 0.68, value_noise_3d(dir * 7.2 + vec3<f32>(9.2, 4.4, 2.1)));
+    let mw_tint = mix(vec3<f32>(0.028, 0.036, 0.058), vec3<f32>(0.056, 0.048, 0.038), core_weight);
+    let milky_way = mw_tint
         * band_profile
-        * (0.45 + 0.55 * n0)
-        * (0.65 + 0.35 * n1)
-        * (1.0 - 0.55 * dust_rift * exp(-(lat * lat) / 0.008));
+        * (0.42 + 0.58 * n0)
+        * (0.62 + 0.28 * n1 + 0.10 * n2)
+        * (1.0 - 0.68 * dust_rift * exp(-(lat * lat) / 0.0085));
 
     let px = vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5);
-    // Layer 0: ~5,000 prominent catalogue stars across all 6 faces (cell 24 -> ~10922 cells, 46% prob -> ~5020 stars).
-    let bright_stars = eval_star_layer(face, px, 24.0, 0.46, 7.5, 0x13579BDFu);
-    // Layer 1: faint background stars denser along the Milky Way.
-    let faint_prob = 0.14 + 0.30 * band_profile;
-    let faint_stars = eval_star_layer(face, px, 10.0, faint_prob, 1.25, 0x2468ACE0u);
+    // Layer 0: prominent 1st-3rd magnitude navigation & constellation stars.
+    let bright_stars = eval_star_layer(face, px, 26.0, 0.44, 12.0, 0x13579BDFu);
+    // Layer 1: crisp medium 4th-magnitude stars denser along the galactic plane.
+    let mid_prob = 0.18 + 0.28 * band_profile;
+    let mid_stars = eval_star_layer(face, px, 14.0, mid_prob, 2.2, 0x369CF258u);
+    // Layer 2: delicate faint Milky Way background star dust.
+    let faint_prob = 0.10 + 0.36 * band_profile;
+    let faint_stars = eval_star_layer(face, px, 8.0, faint_prob, 0.45, 0x2468ACE0u);
 
-    let color = max(milky_way + bright_stars + faint_stars, vec3<f32>(0.0));
+    let color = max(milky_way + bright_stars + mid_stars + faint_stars, vec3<f32>(0.0));
     let idx = face * size * size + gid.y * size + gid.x;
     cube_texels[idx] = pack_r11g11b10f(color);
 }

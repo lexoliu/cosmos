@@ -264,6 +264,30 @@ impl ItemRegistry {
         Ok(Self::new(parsed.item))
     }
 
+    /// Returns the number of registered item definitions.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Returns `true` if no items are registered.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Iterates over all `(ItemId, &ItemDef)` pairs in registry order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the registry length exceeds `u16::MAX`, which [`Self::new`] already rejects.
+    pub fn iter(&self) -> impl Iterator<Item = (ItemId, &ItemDef)> {
+        self.items
+            .iter()
+            .enumerate()
+            .map(|(index, def)| (u16::try_from(index).expect("item id fits in u16"), def))
+    }
+
     /// Returns the item definition for `id`, or `None` if out of bounds.
     #[must_use]
     pub fn get(&self, id: ItemId) -> Option<&ItemDef> {
@@ -567,6 +591,140 @@ impl Inventory {
         stack.durability = Some(remaining);
         Some(remaining)
     }
+
+    /// Replaces the stack in `slot_index` directly (used by Creative catalog actions).
+    pub fn set_slot(&mut self, slot_index: usize, stack: Option<ItemStack>) {
+        if let Some(slot) = self.slots.get_mut(slot_index) {
+            slot.stack = stack;
+        }
+    }
+
+    /// Handles a primary (left) click on `slot_index`: picks up, merges, or swaps with `cursor`.
+    pub fn click_slot(&mut self, items: &ItemRegistry, slot_index: usize) {
+        let Some(slot) = self.slots.get_mut(slot_index) else {
+            return;
+        };
+        match (self.cursor, slot.stack) {
+            (None, None) => {}
+            (None, Some(existing)) => {
+                self.cursor = Some(existing);
+                slot.stack = None;
+            }
+            (Some(held), None) => {
+                slot.stack = Some(held);
+                self.cursor = None;
+            }
+            (Some(mut held), Some(mut existing)) => {
+                if held.item == existing.item && held.durability == existing.durability {
+                    let max_stack = items[held.item].max_stack;
+                    let free = max_stack.saturating_sub(existing.count);
+                    if free > 0 {
+                        let moved = free.min(held.count);
+                        existing.count += moved;
+                        held.count -= moved;
+                        slot.stack = Some(existing);
+                        self.cursor = (held.count > 0).then_some(held);
+                        return;
+                    }
+                }
+                slot.stack = Some(held);
+                self.cursor = Some(existing);
+            }
+        }
+    }
+
+    /// Handles a secondary (right) click on `slot_index`: splits stack in half or places one unit.
+    pub fn right_click_slot(&mut self, items: &ItemRegistry, slot_index: usize) {
+        let Some(slot) = self.slots.get_mut(slot_index) else {
+            return;
+        };
+        match (self.cursor, slot.stack) {
+            (None, Some(mut existing)) => {
+                let take = existing.count.div_ceil(2);
+                let leave = existing.count - take;
+                self.cursor = Some(ItemStack {
+                    item: existing.item,
+                    count: take,
+                    durability: existing.durability,
+                });
+                if leave == 0 {
+                    slot.stack = None;
+                } else {
+                    existing.count = leave;
+                    slot.stack = Some(existing);
+                }
+            }
+            (Some(mut held), None) => {
+                slot.stack = Some(ItemStack {
+                    item: held.item,
+                    count: 1,
+                    durability: held.durability,
+                });
+                held.count -= 1;
+                self.cursor = (held.count > 0).then_some(held);
+            }
+            (Some(mut held), Some(mut existing)) => {
+                let max_stack = items[held.item].max_stack;
+                if held.item == existing.item
+                    && held.durability == existing.durability
+                    && existing.count < max_stack
+                {
+                    existing.count += 1;
+                    held.count -= 1;
+                    slot.stack = Some(existing);
+                    self.cursor = (held.count > 0).then_some(held);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Quick-moves the stack in `slot_index` between the hotbar (`0..HOTBAR_SIZE`)
+    /// and the main backpack (`HOTBAR_SIZE..len`).
+    pub fn quick_move_slot(&mut self, items: &ItemRegistry, slot_index: usize) {
+        let Some(mut moving) = self.slots.get_mut(slot_index).and_then(|s| s.stack.take()) else {
+            return;
+        };
+        let target_range = if slot_index < HOTBAR_SIZE {
+            HOTBAR_SIZE..self.slots.len()
+        } else {
+            0..HOTBAR_SIZE.min(self.slots.len())
+        };
+        let max_stack = items[moving.item].max_stack;
+
+        // Pass 1: merge into matching stacks in the target section.
+        for idx in target_range.clone() {
+            let Some(existing) = self.slots[idx].stack.as_mut() else {
+                continue;
+            };
+            if existing.item == moving.item && existing.durability == moving.durability {
+                let free = max_stack.saturating_sub(existing.count);
+                let moved = free.min(moving.count);
+                existing.count += moved;
+                moving.count -= moved;
+                if moving.count == 0 {
+                    return;
+                }
+            }
+        }
+        // Pass 2: place into empty slots in the target section.
+        for idx in target_range {
+            if self.slots[idx].stack.is_none() {
+                self.slots[idx].stack = Some(moving);
+                return;
+            }
+        }
+        // Target section full: put any remainder back in the original slot.
+        self.slots[slot_index].stack = Some(moving);
+    }
+
+    /// Returns any stack held on `cursor` back into inventory slots (called when closing the UI).
+    pub fn return_cursor_to_inventory(&mut self, items: &ItemRegistry) {
+        if let Some(held) = self.cursor.take() {
+            let leftover = self.insert_stack(items, held);
+            self.cursor = leftover;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -620,6 +778,25 @@ mod tests {
         );
         assert_eq!(inventory.count_item(wood_id), 40);
         assert_eq!(inventory.count_material(&items, wood_material), 40);
+
+        // Left-click picks up stack onto cursor; right-click places 1 into empty backpack slot.
+        inventory.click_slot(&items, 0);
+        assert_eq!(inventory.slots()[0].stack, None);
+        assert_eq!(inventory.cursor().map(|s| s.count), Some(40));
+
+        inventory.right_click_slot(&items, 9);
+        assert_eq!(inventory.slots()[9].stack.map(|s| s.count), Some(1));
+        assert_eq!(inventory.cursor().map(|s| s.count), Some(39));
+
+        // Closing inventory returns cursor stack safely without losing items.
+        inventory.return_cursor_to_inventory(&items);
+        assert_eq!(inventory.cursor(), None);
+        assert_eq!(inventory.count_item(wood_id), 40);
+
+        // Quick-move shifts a stack from hotbar slot 0 into the backpack.
+        inventory.quick_move_slot(&items, 0);
+        assert_eq!(inventory.slots()[0].stack, None);
+        assert_eq!(inventory.count_item(wood_id), 40);
     }
 
     #[test]

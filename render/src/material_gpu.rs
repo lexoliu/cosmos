@@ -32,11 +32,32 @@ pub const MATERIAL_FLAG_GRASS_TURF: f32 = 3.0;
 /// Optical flag marking wind-sculpted snow materials (`material.snow`).
 pub const MATERIAL_FLAG_SNOW_DRIFT: f32 = 4.0;
 
-/// Optical flag marking granular soils and sands (`material.sand`, `dirt`, `gravel`, `clay`, `farmland`).
+/// Optical flag marking granular soils (`material.dirt`, `clay`, `farmland`, `ash`).
 pub const MATERIAL_FLAG_GRANULAR_SOIL: f32 = 5.0;
 
 /// Optical flag marking molten lava with animated basalt crust and glowing cracks (`material.lava`).
 pub const MATERIAL_FLAG_MOLTEN_LAVA: f32 = 6.0;
+
+/// Optical flag marking wind-rippled silica sand (`material.sand`).
+pub const MATERIAL_FLAG_SAND_RIPPLE: f32 = 7.0;
+
+/// Optical flag marking packed rounded cobbles and gravel aggregate (`material.gravel`).
+pub const MATERIAL_FLAG_GRAVEL_COBBLE: f32 = 8.0;
+
+/// Optical flag marking mineral ore veins embedded in fractured host rock (`material.iron_ore`, `copper_ore`).
+pub const MATERIAL_FLAG_ORE_VEIN: f32 = 9.0;
+
+/// Optical flag marking glacial fractured ice and architectural glass (`material.ice`, `glass`).
+pub const MATERIAL_FLAG_CRYSTAL_ICE: f32 = 10.0;
+
+/// Optical flag marking brushed, machined, and panelled industrial metals (`material.iron`, `copper`, `steel`, `pump`, `processor_block`, `service_robot`).
+pub const MATERIAL_FLAG_ENGINEERED_METAL: f32 = 11.0;
+
+/// Optical flag marking biological organic tissues and carapaces (`material.flesh`, `bone`, `chitin`, `scale`, `bioluminescent_fungi`).
+pub const MATERIAL_FLAG_ORGANIC_BIO: f32 = 12.0;
+
+/// Optical flag marking refractory masonry brickwork (`material.furnace`).
+pub const MATERIAL_FLAG_MASONRY_BRICK: f32 = 13.0;
 
 /// One palette entry carrying every field of [`OpticalProps`].
 ///
@@ -134,12 +155,41 @@ pub fn build_material_palette(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
             "material.snow" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_SNOW_DRIFT;
             }
-            "material.sand" | "material.dirt" | "material.gravel" | "material.clay"
-            | "material.farmland" => {
+            "material.dirt" | "material.clay" | "material.farmland" | "material.ash" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_GRANULAR_SOIL;
             }
             "material.lava" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_MOLTEN_LAVA;
+            }
+            "material.sand" => {
+                gpu.subsurface_color_pad[3] = MATERIAL_FLAG_SAND_RIPPLE;
+            }
+            "material.gravel" => {
+                gpu.subsurface_color_pad[3] = MATERIAL_FLAG_GRAVEL_COBBLE;
+            }
+            "material.iron_ore" | "material.copper_ore" => {
+                gpu.subsurface_color_pad[3] = MATERIAL_FLAG_ORE_VEIN;
+            }
+            "material.ice" | "material.glass" => {
+                gpu.subsurface_color_pad[3] = MATERIAL_FLAG_CRYSTAL_ICE;
+            }
+            "material.iron"
+            | "material.copper"
+            | "material.steel"
+            | "material.pump"
+            | "material.processor_block"
+            | "material.service_robot" => {
+                gpu.subsurface_color_pad[3] = MATERIAL_FLAG_ENGINEERED_METAL;
+            }
+            "material.flesh"
+            | "material.bone"
+            | "material.chitin"
+            | "material.scale"
+            | "material.bioluminescent_fungi" => {
+                gpu.subsurface_color_pad[3] = MATERIAL_FLAG_ORGANIC_BIO;
+            }
+            "material.furnace" => {
+                gpu.subsurface_color_pad[3] = MATERIAL_FLAG_MASONRY_BRICK;
             }
             _ if def.phase_at_293k == Phase::Solid
                 && def.optical.opacity > 0.0
@@ -242,10 +292,10 @@ mod tests {
                 ],
                 "{name}: absorption/subsurface mismatch"
             );
-            let expected_flag = if name == "wood" {
-                super::MATERIAL_FLAG_WOOD_BARK
-            } else {
-                0.0
+            let expected_flag = match name {
+                "wood" => super::MATERIAL_FLAG_WOOD_BARK,
+                "iron" => super::MATERIAL_FLAG_ENGINEERED_METAL,
+                _ => 0.0,
             };
             assert_eq!(
                 entry.subsurface_color_pad,
@@ -274,11 +324,17 @@ mod tests {
             palette[usize::from(leaves_id)].subsurface_color_pad[3],
             super::MATERIAL_FLAG_POROUS_FOLIAGE
         );
-        // Smooth translucent media (ice, glass) stay continuous slabs.
+        // Smooth translucent media (ice, glass) use crystal-ice surface class (never porous foliage).
         let ice_id = registry.id_of("ice").expect("ice exists");
         let glass_id = registry.id_of("glass").expect("glass exists");
-        assert_eq!(palette[usize::from(ice_id)].subsurface_color_pad[3], 0.0);
-        assert_eq!(palette[usize::from(glass_id)].subsurface_color_pad[3], 0.0);
+        assert_eq!(
+            palette[usize::from(ice_id)].subsurface_color_pad[3],
+            super::MATERIAL_FLAG_CRYSTAL_ICE
+        );
+        assert_eq!(
+            palette[usize::from(glass_id)].subsurface_color_pad[3],
+            super::MATERIAL_FLAG_CRYSTAL_ICE
+        );
     }
 
     #[test]

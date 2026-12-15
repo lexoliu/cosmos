@@ -12,12 +12,17 @@ pub struct VisibleToast {
     pub alpha: u8,
 }
 
-pub fn draw_toasts(ctx: &egui::Context, visible_toasts: &[VisibleToast]) {
+pub fn draw_toasts(
+    ctx: &egui::Context,
+    visible_toasts: &[VisibleToast],
+    fps_overlay_visible: bool,
+) {
     if visible_toasts.is_empty() {
         return;
     }
+    let top_offset = if fps_overlay_visible { 50.0 } else { 16.0 };
     egui::Area::new("toast_area".into())
-        .anchor(Align2::RIGHT_TOP, [-16.0, 16.0])
+        .anchor(Align2::RIGHT_TOP, [-16.0, top_offset])
         .show(ctx, |ui| {
             for toast in visible_toasts {
                 draw_toast(ui, toast);

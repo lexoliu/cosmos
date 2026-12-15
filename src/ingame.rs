@@ -3557,9 +3557,75 @@ impl InGameSession {
         prev: cosmos_core::voxel::Voxel,
         next: cosmos_core::voxel::Voxel,
     ) {
-        self.simulation
-            .active_chunks
-            .on_voxel_modified(pos, prev, next, &self.materials);
+        use cosmos_core::material::Phase;
+        use cosmos_simulate::SimKind;
+
+        let (coord, local) = pos.to_chunk_and_local();
+        let is_liquid_id = |id: MaterialId| {
+            self.materials
+                .get(id)
+                .is_some_and(|def| matches!(def.phase_at_293k, Phase::Liquid))
+        };
+        let is_granular_id =
+            |id: MaterialId| self.materials.get(id).is_some_and(|def| def.granular);
+
+        let mut wake_fluid = is_liquid_id(prev.fluid_type)
+            || is_liquid_id(next.fluid_type)
+            || is_liquid_id(prev.material)
+            || is_liquid_id(next.material);
+        let mut wake_granular = is_granular_id(prev.material) || is_granular_id(next.material);
+
+        // Removing a solid block can unseal an adjacent liquid body or undermine granular sand/gravel.
+        if prev.material != 0 && next.material == 0 {
+            for dir in Direction::all() {
+                let (dx, dy, dz) = dir.offset();
+                let n_pos = WorldPos {
+                    x: pos.x + i64::from(dx),
+                    y: pos.y + i64::from(dy),
+                    z: pos.z + i64::from(dz),
+                };
+                let neighbor = self.world.voxels().get_voxel(n_pos);
+                if (neighbor.fluid_level > 0 && is_liquid_id(neighbor.fluid_type))
+                    || is_liquid_id(neighbor.material)
+                {
+                    wake_fluid = true;
+                }
+                if is_granular_id(neighbor.material) {
+                    wake_granular = true;
+                }
+            }
+        }
+
+        if wake_fluid {
+            self.simulation
+                .active_chunks
+                .activate_with_boundary_neighbors(SimKind::Fluid, coord, local);
+        }
+        if wake_granular {
+            self.simulation
+                .active_chunks
+                .activate_with_boundary_neighbors(SimKind::Granular, coord, local);
+        }
+
+        let is_hot_or_phase_active = |voxel: cosmos_core::voxel::Voxel| {
+            let has_matter = voxel.material != 0 || voxel.fluid_level > 0;
+            let temp = voxel.temperature_kelvin();
+            (has_matter && temp > 0.0 && (temp > 340.0 || temp < 260.0))
+                || [voxel.material, voxel.fluid_type].into_iter().any(|id| {
+                    matches!(
+                        self.materials.name_of(id),
+                        Some("lava" | "fire" | "furnace")
+                    )
+                })
+        };
+        if is_hot_or_phase_active(prev) || is_hot_or_phase_active(next) {
+            self.simulation
+                .active_chunks
+                .activate_with_boundary_neighbors(SimKind::Thermal, coord, local);
+            self.simulation
+                .active_chunks
+                .activate_with_boundary_neighbors(SimKind::Chemistry, coord, local);
+        }
     }
 
     fn build_target_positions(&self, origin: WorldPos, facing: Direction) -> Vec<WorldPos> {
@@ -10150,6 +10216,114 @@ mod tests {
             side_after.fluid_type, water_id,
             "placed water must spread horizontally across the floor"
         );
+    }
+
+    #[test]
+    fn breaking_wood_activates_zero_sim_chunks_and_settled_water_sleeps() {
+        let (_, mut session) = survival_session();
+        let wood_id = session.materials.id_of("wood").expect("wood material");
+        let stone_id = session.materials.id_of("stone").expect("stone material");
+        let water_id = session.materials.id_of("water").expect("water material");
+        let air_id = session.materials.id_of("air").expect("air material");
+
+        let origin = session.player_position();
+        let base_y = origin.y + 4;
+        // Build a flat stone test basin in open temperate air.
+        for dz in -3..=3 {
+            for dx in -3..=3 {
+                let floor_pos = WorldPos {
+                    x: origin.x + dx,
+                    y: base_y,
+                    z: origin.z + dz,
+                };
+                let _ = session
+                    .world_mut()
+                    .set_voxel_lazy(floor_pos, cosmos_core::voxel::Voxel::solid(stone_id));
+                let is_rim = dx.abs() == 3 || dz.abs() == 3;
+                for dy in 1..=3 {
+                    let pos = WorldPos {
+                        x: origin.x + dx,
+                        y: base_y + dy,
+                        z: origin.z + dz,
+                    };
+                    let voxel = if is_rim && dy == 1 {
+                        cosmos_core::voxel::Voxel::solid(stone_id)
+                    } else {
+                        cosmos_core::voxel::Voxel::new(0, air_id, 128, 293.15, 101_325.0)
+                    };
+                    let _ = session.world_mut().set_voxel_lazy(pos, voxel);
+                }
+            }
+        }
+
+        // 1. Place and break a room-temperature wood block: must activate 0 sim chunks.
+        let wood_pos = WorldPos {
+            x: origin.x,
+            y: base_y + 1,
+            z: origin.z,
+        };
+        let _ = session
+            .world_mut()
+            .set_voxel_lazy(wood_pos, cosmos_core::voxel::Voxel::solid(wood_id));
+        assert!(session.remove_world_actor_or_voxel(wood_pos).is_some());
+        let total_active: usize = cosmos_simulate::SimKind::iter()
+            .map(|kind| session.simulation.active_chunks.len(kind))
+            .sum();
+        assert_eq!(
+            total_active, 0,
+            "breaking temperate wood in open air must not wake any simulation chunk"
+        );
+
+        // 2. Place water inside the basin: wakes Fluid only, flows, and goes back to sleep.
+        let drop_pos = WorldPos {
+            x: origin.x,
+            y: base_y + 2,
+            z: origin.z,
+        };
+        assert!(session.place_materials(&[(drop_pos, water_id)]));
+        assert!(
+            session
+                .simulation
+                .active_chunks
+                .len(cosmos_simulate::SimKind::Fluid)
+                >= 1
+        );
+        assert_eq!(
+            session
+                .simulation
+                .active_chunks
+                .len(cosmos_simulate::SimKind::Thermal),
+            0,
+            "ambient-temperature water placement must not wake Thermal simulation"
+        );
+
+        for _ in 0..160 {
+            session.tick_world();
+        }
+        let remaining_fluid_chunks: Vec<_> = session
+            .simulation
+            .active_chunks
+            .sorted_morton(cosmos_simulate::SimKind::Fluid);
+        if !remaining_fluid_chunks.is_empty() {
+            let fluid_cfg = cosmos_simulate::FluidStepConfig {
+                gravity: cosmos_engine::AuthoritativeSimulation::planetary_gravity_field(
+                    &session.active_planet,
+                    &session.sim_config,
+                ),
+                world_seed: session.active_planet.seed,
+                ..session.sim_config.fluid
+            };
+            let (probe_stats, probe_wakes) = cosmos_simulate::step_fluid_with_wakes(
+                session.world.voxels_mut(),
+                &remaining_fluid_chunks,
+                &session.materials,
+                fluid_cfg,
+                999,
+            );
+            panic!(
+                "settled water basin must sleep its active fluid chunks: remaining={remaining_fluid_chunks:?}, probe_stats={probe_stats:?}, probe_wakes={probe_wakes:?}"
+            );
+        }
     }
 
     #[test]

@@ -215,12 +215,36 @@ impl VoxelWorld {
             .or_insert_with(|| pool.acquire_chunk(chunk_coord));
         let prev = chunk.set(local_pos, voxel);
 
-        let mask = self
-            .render_dirty
+        if prev.material != voxel.material
+            || prev.fluid_type != voxel.fluid_type
+            || (prev.fluid_level > 0) != (voxel.fluid_level > 0)
+        {
+            let mask = self
+                .render_dirty
+                .entry(chunk_coord)
+                .or_insert(L1_DIRTY_EMPTY);
+            l1_set_dirty(mask, local_pos);
+        }
+        if prev != voxel {
+            self.storage_dirty.insert(chunk_coord);
+        }
+        prev
+    }
+
+    /// Write a voxel update for non-visual physical state (such as gas pressure
+    /// or gas density equalization) that changes persistence state without
+    /// altering solid/liquid rendering.
+    pub fn set_voxel_non_visual(&mut self, pos: WorldPos, voxel: Voxel) -> Voxel {
+        let (chunk_coord, local_pos) = pos.to_chunk_and_local();
+        let pool = &mut self.pool;
+        let chunk = self
+            .chunks
             .entry(chunk_coord)
-            .or_insert(L1_DIRTY_EMPTY);
-        l1_set_dirty(mask, local_pos);
-        self.storage_dirty.insert(chunk_coord);
+            .or_insert_with(|| pool.acquire_chunk(chunk_coord));
+        let prev = chunk.set(local_pos, voxel);
+        if prev != voxel {
+            self.storage_dirty.insert(chunk_coord);
+        }
         prev
     }
 

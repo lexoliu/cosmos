@@ -49,6 +49,10 @@ struct DenoiseParams {
 @group(0) @binding(8) var prev_pos_depth_in: texture_2d<f32>;
 /// Previous frame G-buffer `normal_material` (`rgba32uint`).
 @group(0) @binding(9) var prev_normal_material_in: texture_2d<u32>;
+/// Packed half-resolution `(normal.xyz, depth)` G-buffer (8 B/texel vs 32 B full-res).
+@group(0) @binding(10) var half_nd_in: texture_2d<f32>;
+/// Previous frame's packed half-resolution `(normal.xyz, depth)` (8 B/texel).
+@group(0) @binding(11) var prev_half_nd_in: texture_2d<f32>;
 
 //!include "common/camera.wgsl"
 
@@ -134,14 +138,12 @@ fn run_temporal(coord: vec2<i32>, half_size: vec2<i32>, full_limit: vec2<i32>) {
     );
     for (var k = 0u; k < 4u; k += 1u) {
         let tap = clamp(coord + cross_offsets[k], vec2<i32>(0, 0), half_limit);
-        let tap_full = full_res_coord(tap, full_limit);
-        let tap_pd = textureLoad(pos_depth_in, tap_full, 0);
-        if (tap_pd.w <= 0.0) {
+        let tap_nd = textureLoad(half_nd_in, tap, 0);
+        if (tap_nd.w <= 0.0) {
             continue;
         }
-        let tap_n = safe_decode_normal(textureLoad(normal_material_in, tap_full, 0).xyz);
-        let depth_rel = abs(tap_pd.w - centre_pd.w) / max(centre_pd.w, 0.25);
-        if (dot(centre_n, tap_n) > 0.9 && depth_rel < 0.08) {
+        let depth_rel = abs(tap_nd.w - centre_pd.w) / max(centre_pd.w, 0.25);
+        if (dot(centre_n, tap_nd.xyz) > 0.9 && depth_rel < 0.08) {
             let c = textureLoad(signal_in, tap, 0).rgb;
             m1 += c;
             m2 += c * c;
@@ -181,14 +183,12 @@ fn run_temporal(coord: vec2<i32>, half_size: vec2<i32>, full_limit: vec2<i32>) {
         if (any(tap < vec2<i32>(0, 0)) || any(tap > prev_half_limit)) {
             continue;
         }
-        let tap_full = full_res_coord(tap, prev_full_limit);
-        let prev_pd = textureLoad(prev_pos_depth_in, tap_full, 0);
-        if (prev_pd.w <= 0.0) {
+        let prev_nd = textureLoad(prev_half_nd_in, tap, 0);
+        if (prev_nd.w <= 0.0) {
             continue;
         }
-        let prev_n = safe_decode_normal(textureLoad(prev_normal_material_in, tap_full, 0).xyz);
-        let n_dot = dot(centre_n, prev_n);
-        let depth_diff = abs(prev_pd.w - expected_prev_depth) / max(expected_prev_depth, 0.5);
+        let n_dot = dot(centre_n, prev_nd.xyz);
+        let depth_diff = abs(prev_nd.w - expected_prev_depth) / max(expected_prev_depth, 0.5);
         if (n_dot > 0.9 && depth_diff < 0.12) {
             let h = textureLoad(history_in, tap, 0);
             let w = weights[i];
@@ -227,13 +227,12 @@ fn run_temporal(coord: vec2<i32>, half_size: vec2<i32>, full_limit: vec2<i32>) {
     textureStore(signal_out, coord, vec4<f32>(accumulated, next_len));
 }
 
-fn run_atrous(coord: vec2<i32>, half_size: vec2<i32>, full_limit: vec2<i32>) {
-    let centre_full = full_res_coord(coord, full_limit);
-    let centre_pos_depth = textureLoad(pos_depth_in, centre_full, 0);
+fn run_atrous(coord: vec2<i32>, half_size: vec2<i32>) {
+    let centre_nd = textureLoad(half_nd_in, coord, 0);
 
     // Sky has no indirect bounce to filter, and its G-buffer entries carry no
     // usable normal or depth to compare against.
-    if (centre_pos_depth.w <= 0.0) {
+    if (centre_nd.w <= 0.0) {
         textureStore(signal_out, coord, textureLoad(signal_in, coord, 0));
         return;
     }
@@ -241,8 +240,8 @@ fn run_atrous(coord: vec2<i32>, half_size: vec2<i32>, full_limit: vec2<i32>) {
     let centre_signal = textureLoad(signal_in, coord, 0).rgb;
     let half_limit = half_size - vec2<i32>(1, 1);
     // Fast skip for all-zero matte regions (e.g. reflection buffer on rough
-    // surfaces): avoids loading 16-byte G-buffer neighbours when there is no
-    // radiance to filter.
+    // surfaces): avoids loading G-buffer neighbours when there is no radiance
+    // to filter.
     if (all(centre_signal <= vec3<f32>(1e-5))) {
         let s_l = textureLoad(signal_in, clamp(coord + vec2<i32>(-denoise.stride, 0), vec2<i32>(0), half_limit), 0).rgb;
         let s_r = textureLoad(signal_in, clamp(coord + vec2<i32>(denoise.stride, 0), vec2<i32>(0), half_limit), 0).rgb;
@@ -254,13 +253,13 @@ fn run_atrous(coord: vec2<i32>, half_size: vec2<i32>, full_limit: vec2<i32>) {
         }
     }
 
-    let centre_normal = safe_decode_normal(textureLoad(normal_material_in, centre_full, 0).xyz);
-    let centre_depth = centre_pos_depth.w;
+    let centre_normal = centre_nd.xyz;
+    let centre_depth = centre_nd.w;
     let inv_depth_scale = 1.0 / (DEPTH_TOLERANCE * centre_depth + 1e-3);
 
-    // 3x3 separable SVGF à-trous wavelet kernel [0.25, 0.5, 0.25]:
-    // 9 taps per pass instead of 25 (~2.8x less G-buffer bandwidth) while
-    // preserving crisp voxel normal/depth edges across multi-stride iterations.
+    // 3x3 separable SVGF à-trous wavelet kernel [0.25, 0.5, 0.25] reading the
+    // 8-byte cache-contiguous half-res normal/depth buffer (4x less G-buffer
+    // bandwidth than full-res loads). Wide strides (>= 4) use a 5-tap cross.
     const K3 = array<f32, 3>(0.25, 0.5, 0.25);
     var sum = centre_signal * 0.25;
     var weight_sum = 0.25;
@@ -270,9 +269,7 @@ fn run_atrous(coord: vec2<i32>, half_size: vec2<i32>, full_limit: vec2<i32>) {
             if (dx == 0 && dy == 0) {
                 continue;
             }
-            // Wide strides (>= 8 half-res px) skip diagonal corners (5-tap cross)
-            // to cut cache-thrashing long-stride G-buffer reads in half.
-            if (denoise.stride >= 8 && dx != 0 && dy != 0) {
+            if (denoise.stride >= 4 && dx != 0 && dy != 0) {
                 continue;
             }
             let tap = clamp(
@@ -280,19 +277,15 @@ fn run_atrous(coord: vec2<i32>, half_size: vec2<i32>, full_limit: vec2<i32>) {
                 vec2<i32>(0, 0),
                 half_limit,
             );
-            let tap_full = full_res_coord(tap, full_limit);
-            let tap_pos_depth = textureLoad(pos_depth_in, tap_full, 0);
-            if (tap_pos_depth.w <= 0.0) {
+            let tap_nd = textureLoad(half_nd_in, tap, 0);
+            if (tap_nd.w <= 0.0) {
                 continue;
             }
-            let depth_err = abs(tap_pos_depth.w - centre_depth) * inv_depth_scale;
+            let depth_err = abs(tap_nd.w - centre_depth) * inv_depth_scale;
             if (depth_err > 5.0) {
                 continue;
             }
-
-            let tap_normal =
-                safe_decode_normal(textureLoad(normal_material_in, tap_full, 0).xyz);
-            let n_dot = max(dot(centre_normal, tap_normal), 0.0);
+            let n_dot = max(dot(centre_normal, tap_nd.xyz), 0.0);
             if (n_dot < 0.75) {
                 continue;
             }
@@ -310,7 +303,7 @@ fn run_atrous(coord: vec2<i32>, half_size: vec2<i32>, full_limit: vec2<i32>) {
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let half_u = half_render_size(params.width, params.height);
     if (gid.x >= half_u.x || gid.y >= half_u.y) {
         return;
@@ -318,10 +311,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let half_size = vec2<i32>(i32(half_u.x), i32(half_u.y));
     let full_limit = vec2<i32>(max(i32(params.width) - 1, 0), max(i32(params.height) - 1, 0));
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    run_temporal(coord, half_size, full_limit);
+}
 
-    if (denoise.mode == 0u) {
-        run_temporal(coord, half_size, full_limit);
-    } else {
-        run_atrous(coord, half_size, full_limit);
+@compute @workgroup_size(8, 8, 1)
+fn main_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let half_u = half_render_size(params.width, params.height);
+    if (gid.x >= half_u.x || gid.y >= half_u.y) {
+        return;
     }
+    let half_size = vec2<i32>(i32(half_u.x), i32(half_u.y));
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    run_atrous(coord, half_size);
 }

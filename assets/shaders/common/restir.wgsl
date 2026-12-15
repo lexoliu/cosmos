@@ -333,6 +333,53 @@ fn restir_eval_emissive_irradiance(
     return light.radiance_half_extent.rgb * geom.solid_angle * n_dot_l;
 }
 
+/// Static-only S64 emissive visibility ray for secondary GI bounces (omits
+/// dynamic-body BVH traversal to minimize VGPR register pressure in `gi.wgsl`).
+fn restir_trace_light_visibility_static(
+    surf_pos: vec3<f32>,
+    geom_n: vec3<f32>,
+    light: EmissiveLight,
+    jitter_uv: vec2<f32>,
+) -> bool {
+    let geom = restir_emissive_geometry(surf_pos, geom_n, light);
+    if (!geom.valid) {
+        return false;
+    }
+    let half_ext = light.radiance_half_extent.w;
+    let abs_n = abs(geom.face_normal);
+    var t1 = vec3<f32>(1.0, 0.0, 0.0);
+    var t2 = vec3<f32>(0.0, 1.0, 0.0);
+    if (abs_n.y >= abs_n.x && abs_n.y >= abs_n.z) {
+        t1 = vec3<f32>(1.0, 0.0, 0.0);
+        t2 = vec3<f32>(0.0, 0.0, 1.0);
+    } else if (abs_n.x >= abs_n.z) {
+        t1 = vec3<f32>(0.0, 0.0, 1.0);
+        t2 = vec3<f32>(0.0, 1.0, 0.0);
+    }
+
+    let face_offset = (t1 * (jitter_uv.x - 0.5) + t2 * (jitter_uv.y - 0.5)) * (half_ext * 1.3);
+    let aim_pos = geom.face_center + face_offset - geom.face_normal * 0.025;
+    let eps = max(2e-3, length(surf_pos - camera_origin()) * 2e-5);
+    let origin = surf_pos + geom_n * eps;
+    let to_aim = aim_pos - origin;
+    let dist = length(to_aim);
+    if (dist <= 1e-4) {
+        return true;
+    }
+    let dir = to_aim / dist;
+    if (dot(geom_n, dir) <= 0.0) {
+        return false;
+    }
+
+    let hit = trace_static_scene_vis(origin, dir, dist + 0.05);
+    if (!hit.hit) {
+        return true;
+    }
+    let hit_center = vec3<f32>(hit.voxel) + vec3<f32>(0.5);
+    let delta = abs(hit_center - light.pos_power.xyz);
+    return all(delta <= vec3<f32>(half_ext + 0.01));
+}
+
 /// Trace a single S64 visibility ray from `surf_pos` (nudged along `geom_n`)
 /// toward an STBN-jittered point inside `light`'s exposed face.
 fn restir_trace_light_visibility(
@@ -373,7 +420,7 @@ fn restir_trace_light_visibility(
         return false;
     }
 
-    let hit = trace_scene(origin, dir, dist + 0.05);
+    let hit = trace_scene_solid(origin, dir, dist + 0.05);
     if (!hit.hit) {
         return true;
     }

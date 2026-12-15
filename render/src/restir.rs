@@ -897,7 +897,7 @@ impl GpuLightTable {
         if max_flux <= 1e-6 {
             return false;
         }
-        let reach = (max_flux / 0.002).sqrt().min(max_distance_m) + 48.0;
+        let reach = (max_flux / 0.005).sqrt().min(max_distance_m) + 12.0;
         let mut dist_sq = 0.0_f32;
         for axis in 0..3 {
             let clamped = camera_world_m[axis].clamp(

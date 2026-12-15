@@ -64,13 +64,14 @@ fn histogram_main(
     }
     workgroupBarrier();
 
-    if (gid.x < params.width && gid.y < params.height) {
-        let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    let px = gid.xy * 2u;
+    if (px.x < params.width && px.y < params.height) {
+        let coord = vec2<i32>(i32(px.x), i32(px.y));
         let lum = luminance(textureLoad(hdr_in, coord, 0).rgb);
         let bin = lum_to_bin(lum);
         // Gentle center-weighted metering (1 at corners -> 3 in center) so
         // glancing toward bright sky does not crush foreground terrain.
-        let norm = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(f32(params.width), f32(params.height)) - vec2<f32>(0.5);
+        let norm = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(f32(params.width), f32(params.height)) - vec2<f32>(0.5);
         let center_w = 1u + u32(clamp((1.0 - dot(norm, norm) * 3.0) * 2.5, 0.0, 2.0));
         atomicAdd(&local_hist[bin], center_w);
     }

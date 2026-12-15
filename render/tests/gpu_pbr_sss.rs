@@ -567,7 +567,7 @@ fn sss_ice_backlit_transmission_proportional_to_thickness_and_absorption() {
     presenter.set_sun_direction(0.0, 0.35, -0.94);
 
     let (w, h, sss) = presenter.render_and_readback_sss(&gpu.device, &gpu.queue);
-    assert_eq!((w, h), (vp_w, vp_h));
+    assert_eq!((w, h), (vp_w.div_ceil(2), vp_h.div_ceil(2)));
 
     let thin_ice = mean_rgb_region(&sss, w, (w * 17) / 64, (w * 27) / 64, h / 3, (h * 2) / 3);
     let thick_ice = mean_rgb_region(&sss, w, (w * 37) / 64, (w * 47) / 64, h / 3, (h * 2) / 3);

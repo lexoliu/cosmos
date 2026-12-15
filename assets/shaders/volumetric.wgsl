@@ -25,7 +25,8 @@ const HG_G: f32 = 0.78;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let out_size = half_render_size(params.width, params.height);
+    let half_size = half_render_size(params.width, params.height);
+    let out_size = vec2<u32>(max(half_size.x / 2u, 1u), max(half_size.y / 2u, 1u));
     if (gid.x >= out_size.x || gid.y >= out_size.y) {
         return;
     }
@@ -38,7 +39,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let full_coord = vec2<i32>(coord.x * 2 + 1, coord.y * 2 + 1);
+    let full_coord = vec2<i32>(coord.x * 4 + 2, coord.y * 4 + 2);
     let max_xy = vec2<i32>(max(i32(params.width) - 1, 0), max(i32(params.height) - 1, 0));
     let read = clamp(full_coord, vec2<i32>(0, 0), max_xy);
 
@@ -87,9 +88,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sun_trans = textureSampleLevel(transmittance_lut, linear_sampler, t_uv, 0.0).rgb;
     let shaft_tint = atmo.solar_irradiance_alt.rgb * sun_trans * 0.12;
 
-    // Adaptive step budget: 14 STBN-jittered steps toward the solar aureole,
-    // scaling down smoothly to 6 steps off-axis where phase intensity is low.
-    let steps = u32(clamp(round(6.0 + phase * 8.0), 6.0, 14.0));
+    // Adaptive step budget: 10 STBN-jittered steps toward the solar aureole,
+    // scaling down smoothly to 5 steps off-axis where phase intensity is low.
+    let steps = u32(clamp(round(5.0 + phase * 6.0), 5.0, 10.0));
     let jitter = stbn_scalar(gid.xy, params.frame_index, 3u);
     let dt = march_distance / f32(steps);
     var accum = vec3<f32>(0.0);
@@ -99,8 +100,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         t += dt;
         let p = origin + view * t;
         // Sample points are in open air, so no surface offset is needed.
-        // Half-resolution shafts use analytic canopy extinction to stay fast.
-        let sun_vis = trace_shadow_transmittance_coarse(p, sun, SHADOW_DISTANCE);
+        // Quarter-resolution shafts use porosity-calibrated volumetric canopy extinction.
+        let sun_vis = trace_shadow_transmittance_volumetric(p, sun, SHADOW_DISTANCE);
         if (any(sun_vis > vec3<f32>(0.0))) {
             accum += shaft_tint * sun_vis * phase * exp(-t * 0.018) * dt;
         }

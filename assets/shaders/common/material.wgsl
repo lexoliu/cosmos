@@ -74,8 +74,13 @@ fn material_subsurface_color_of(id: u32) -> vec3<f32> {
 }
 
 /// Integer surface-class selector packed into `subsurface_color_pad.w`:
-/// 0 = default rock/stone/metal, 1 = porous foliage, 2 = wood bark,
-/// 3 = grass turf, 4 = snow drift, 5 = granular sand/soil, 6 = molten lava.
+/// 0 = fractured rock/stone/coal, 1 = porous foliage, 2 = wood bark,
+/// 3 = grass turf + overhanging topsoil, 4 = wind-sculpted snow,
+/// 5 = crumbly soil/dirt/clay/farmland/ash, 6 = molten lava,
+/// 7 = wind-rippled silica sand, 8 = packed gravel cobbles,
+/// 9 = mineral ore veins in rock, 10 = glacial ice & glass,
+/// 11 = brushed/panelled industrial metal, 12 = organic biological tissue,
+/// 13 = refractory masonry brick.
 fn material_surface_class(id: u32) -> u32 {
     return u32(max(round(material_of(id).subsurface_color_pad.w), 0.0));
 }

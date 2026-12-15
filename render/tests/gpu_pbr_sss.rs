@@ -27,12 +27,13 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
-use cosmos_core::material::OpticalProps;
+use cosmos_core::material::{MaterialRegistry, OpticalProps};
 use cosmos_render::shader::{resolved_source_for, sources};
 use cosmos_render::{
     ComputePresenter, ComputeShaderKind, KULLA_CONTY_LUT_SIZE, KullaContyLut, KullaContyLutData,
-    MATERIAL_FLAG_POROUS_FOLIAGE, MATERIAL_FLAG_WOOD_BARK, MaterialGpu, QualityTier, RenderScale,
-    S64, S64Builder, request_device_with_optional_features,
+    MATERIAL_FLAG_GRANULAR_SOIL, MATERIAL_FLAG_GRASS_TURF, MATERIAL_FLAG_POROUS_FOLIAGE,
+    MATERIAL_FLAG_WOOD_BARK, MaterialGpu, QualityTier, RenderScale, S64, S64Builder,
+    build_material_palette, encode_rgb8_png, request_device_with_optional_features,
 };
 
 struct ThreadWaker(thread::Thread);
@@ -1237,4 +1238,239 @@ fn selection_outline_is_depth_occluded_and_preserves_face_interior() {
         changed_frac > 0.005 && changed_frac < 0.08,
         "selection outline must form a thin visible perimeter hairline (changed_frac={changed_frac:.4}, changed={changed_pixels})"
     );
+}
+
+/// Verifies that upgraded granular soil (`MATERIAL_FLAG_GRANULAR_SOIL`) and
+/// grass turf (`MATERIAL_FLAG_GRASS_TURF`) render crisp high-frequency clod and
+/// pebble micro-detail as well as a sharp overhanging green-to-loam side skirt
+/// instead of a smooth low-resolution gradient.
+#[test]
+fn photoreal_dirt_and_grass_exhibit_crisp_micro_detail_and_sharp_turf_skirt() {
+    let gpu = shared_test_gpu();
+    let mut builder = S64Builder::new();
+
+    let mut dirt = opaque_material([0.34, 0.23, 0.14], 0.98, 0.0, 0.0, 1.48);
+    dirt.subsurface_color_pad[3] = MATERIAL_FLAG_GRANULAR_SOIL;
+    let mut grass = opaque_material([0.18, 0.42, 0.14], 0.92, 0.0, 0.0, 1.45);
+    grass.subsurface_color_pad[3] = MATERIAL_FLAG_GRASS_TURF;
+    let palette = vec![MaterialGpu::empty(), dirt, grass];
+
+    // Left half of wall: dirt (1); right half: grass (2) at y=16 (showing side skirt).
+    let chunk = build_chunk_s64(&mut builder, |voxels| {
+        for y in 12..17u8 {
+            for x in 10..22u8 {
+                let mat = if x < 16 {
+                    1
+                } else if y == 16 {
+                    2
+                } else {
+                    1
+                };
+                voxels[LocalPos::new(x, y, 12).to_index()] = mat;
+            }
+        }
+    });
+
+    let dim = if gpu.is_cpu_adapter { 96 } else { 192 };
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, dim, dim);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &palette);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &chunk)
+        .expect("insert dirt/grass chunk");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+    presenter.set_camera_origin(15, 16, 14);
+    presenter.set_camera_offset(0.95, 0.5, 0.35);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_sun_direction(0.65, 0.52, 0.55);
+
+    let (w, h, hdr) = presenter.render_and_readback_hdr_shaded(&gpu.device, &gpu.queue);
+    // 1. Sample dirt face interior (left-of-centre voxel at x=15, y=16):
+    //    must show crisp sub-voxel clod/grit contrast (not a flat smooth gradient).
+    let mut dirt_lum = Vec::new();
+    for y in (h * 6 / 16)..(h * 11 / 16) {
+        for x in (w * 3 / 16)..(w * 7 / 16) {
+            let px = hdr[(y * w + x) as usize];
+            dirt_lum.push(luminance([px[0], px[1], px[2]]));
+        }
+    }
+    let dirt_mean = dirt_lum.iter().sum::<f32>() / dirt_lum.len() as f32;
+    let dirt_var = dirt_lum
+        .iter()
+        .map(|v| (v - dirt_mean) * (v - dirt_mean))
+        .sum::<f32>()
+        / dirt_lum.len() as f32;
+    let dirt_rel = dirt_var.sqrt() / dirt_mean.max(1e-4);
+    assert!(
+        dirt_rel > 0.08,
+        "dirt procedural texture must exhibit crisp sub-voxel clod and grit contrast (mean={dirt_mean:.4}, rel={dirt_rel:.4})"
+    );
+
+    // 2. Sample grass side face (right-of-centre voxel at x=16, y=16):
+    //    upper overhang band must be green-dominant (g > r), lower soil band brown-dominant (r > g).
+    let gx0 = w * 9 / 16;
+    let gx1 = w * 13 / 16;
+    let mut top_r = 0.0f32;
+    let mut top_g = 0.0f32;
+    let mut bot_r = 0.0f32;
+    let mut bot_g = 0.0f32;
+    let mut top_n = 0u32;
+    let mut bot_n = 0u32;
+    // Scan the top non-sky pixels of the grass column for the overhanging turf skirt.
+    for x in gx0..gx1 {
+        if let Some(top_y) = (0..h).find(|&y| {
+            let px = hdr[(y * w + x) as usize];
+            px[0] + px[1] + px[2] > 1e-3
+        }) {
+            for dy in 1..6u32 {
+                let y = (top_y + dy).min(h - 1);
+                let px = hdr[(y * w + x) as usize];
+                top_r += px[0];
+                top_g += px[1];
+                top_n += 1;
+            }
+            for dy in 24..44u32 {
+                let y = (top_y + dy).min(h - 1);
+                let px = hdr[(y * w + x) as usize];
+                bot_r += px[0];
+                bot_g += px[1];
+                bot_n += 1;
+            }
+        }
+    }
+    assert!(
+        top_g / (top_n.max(1) as f32) > top_r / (top_n.max(1) as f32) * 1.15,
+        "grass side face top overhang must be distinctly green (r={}, g={})",
+        top_r / (top_n.max(1) as f32),
+        top_g / (top_n.max(1) as f32)
+    );
+    assert!(
+        bot_r / (bot_n.max(1) as f32) > bot_g / (bot_n.max(1) as f32) * 1.15,
+        "grass side face lower soil must be warm earthy brown (r={}, g={})",
+        bot_r / (bot_n.max(1) as f32),
+        bot_g / (bot_n.max(1) as f32)
+    );
+}
+
+/// Renders a high-resolution visual showcase of every major solid material in
+/// `assets/materials.toml` when `COSMOS_TEXTURE_GALLERY_DIR` is set.
+#[test]
+#[ignore = "manual visual gallery render"]
+fn dump_all_block_textures_gallery() {
+    let out_dir =
+        std::env::var("COSMOS_TEXTURE_GALLERY_DIR").expect("set COSMOS_TEXTURE_GALLERY_DIR");
+    std::fs::create_dir_all(&out_dir).expect("create gallery output dir");
+
+    let registry = MaterialRegistry::from_toml_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/materials.toml"
+    )))
+    .expect("parse bundled materials");
+    let palette = build_material_palette(&registry);
+    let mat = |name: &str| registry.id_of(name).expect("material exists");
+
+    let gpu = shared_test_gpu();
+    let mut builder = S64Builder::new();
+
+    // 1. Natural terrain terrace close-up (grass + dirt + stone + gravel + sand + wood + leaves).
+    let terrain_chunk = build_chunk_s64(&mut builder, |voxels| {
+        for z in 4..26u8 {
+            for x in 4..26u8 {
+                for y in 4..8u8 {
+                    let m = if y == 7 {
+                        if x < 12 {
+                            mat("grass")
+                        } else if x < 16 {
+                            mat("dirt")
+                        } else if x < 20 {
+                            mat("gravel")
+                        } else {
+                            mat("sand")
+                        }
+                    } else if y == 6 {
+                        mat("dirt")
+                    } else {
+                        mat("stone")
+                    };
+                    voxels[LocalPos::new(x, y, z).to_index()] = m;
+                }
+            }
+        }
+        // Raised grass-on-dirt terrace ledge to inspect side overhang up close.
+        for z in 11..17u8 {
+            for x in 10..16u8 {
+                voxels[LocalPos::new(x, 8, z).to_index()] = mat("dirt");
+                voxels[LocalPos::new(x, 9, z).to_index()] = mat("grass");
+            }
+        }
+        // Tree trunk + leaves canopy on the terrace.
+        for y in 10..15u8 {
+            voxels[LocalPos::new(14, y, 13).to_index()] = mat("wood");
+        }
+        for dy in 13..16u8 {
+            for dz in 12..15u8 {
+                for dx in 13..16u8 {
+                    if !(dx == 14 && dz == 13 && dy < 15) {
+                        voxels[LocalPos::new(dx, dy, dz).to_index()] = mat("leaves");
+                    }
+                }
+            }
+        }
+        // Outcrop of all showcase materials on an unobstructed front row at z=6.
+        let showcase = [
+            "grass",
+            "dirt",
+            "gravel",
+            "sand",
+            "stone",
+            "iron_ore",
+            "copper_ore",
+            "coal",
+            "furnace",
+            "iron",
+            "copper",
+            "ice",
+            "snow",
+            "lava",
+        ];
+        for (i, name) in showcase.iter().enumerate() {
+            let x = 6 + (i as u8);
+            voxels[LocalPos::new(x, 8, 6).to_index()] = mat(name);
+            voxels[LocalPos::new(x, 9, 6).to_index()] = mat(name);
+        }
+    });
+
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Bgra8UnormSrgb, 1280, 720);
+    presenter.set_quality(QualityTier::HIGH, &gpu.queue);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &palette);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &terrain_chunk)
+        .expect("insert gallery chunk");
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+    presenter.set_sun_direction(0.58, 0.62, 0.52);
+
+    // Shot 1: Close-up grass overhang, dirt clods, grass top blades, wood trunk, leaves.
+    presenter.set_camera_origin(13, 10, 19);
+    presenter.set_camera_offset(0.4, 0.55, 0.6);
+    presenter.set_camera_angles(-0.18, -0.32);
+    presenter.set_camera_fov_degrees(62.0);
+    presenter.reset_temporal_history();
+    presenter.reset_exposure_state(&gpu.queue, 1.0);
+    let shot1 = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
+    let png1 = encode_rgb8_png(shot1.width, shot1.height, &shot1.rgb);
+    std::fs::write(format!("{out_dir}/gallery_terrain_closeup.png"), png1).expect("write shot 1");
+
+    // Shot 2: Unobstructed close-up of all 14 materials at z=6 (viewed from z=10.5 looking -Z).
+    presenter.set_camera_origin(13, 9, 10);
+    presenter.set_camera_offset(0.0, 0.8, 0.8);
+    presenter.set_camera_angles(0.0, -0.14);
+    presenter.set_camera_fov_degrees(78.0);
+    presenter.reset_temporal_history();
+    presenter.reset_exposure_state(&gpu.queue, 1.0);
+    let shot2 = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
+    let png2 = encode_rgb8_png(shot2.width, shot2.height, &shot2.rgb);
+    std::fs::write(format!("{out_dir}/gallery_all_materials.png"), png2).expect("write shot 2");
 }

@@ -19,6 +19,8 @@
 @group(0) @binding(6) var reflect_in: texture_2d<f32>;
 @group(0) @binding(7) var hdr_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(8) var sss_in: texture_2d<f32>;
+@group(0) @binding(9) var half_nd_in: texture_2d<f32>;
+@group(0) @binding(10) var surface_albedo_rough_in: texture_2d<f32>;
 
 //!include "common/camera.wgsl"
 //!include "common/material.wgsl"
@@ -99,18 +101,24 @@ fn safe_decode_normal(encoded: vec3<u32>) -> vec3<f32> {
     return select(vec3<f32>(0.0, 1.0, 0.0), n / len, len > 1e-4);
 }
 
-/// Edge-aware bilateral 4-tap upsample of a half-resolution lighting buffer
-/// within the active DRS sub-viewport. Prevents indirect radiance from bleeding
-/// across normal or depth discontinuities.
-fn upsample_half_bilateral(
-    tex: texture_2d<f32>,
+struct HalfLighting {
+    gi: vec3<f32>,
+    reflect: vec3<f32>,
+    sss: vec3<f32>,
+}
+
+/// Unified edge-aware 4-tap bilateral upsample of GI, specular reflection, and
+/// subsurface scattering using the packed 8 B/texel `half_nd_in` buffer once
+/// instead of loading 384 B of full-res G-buffer texels three separate times.
+fn upsample_half_lighting(
     coord: vec2<i32>,
     centre_depth: f32,
     centre_normal: vec3<f32>,
-) -> vec3<f32> {
+    need_reflect: bool,
+    need_sss: bool,
+) -> HalfLighting {
     let size = half_render_size(params.width, params.height);
     let half_limit = vec2<i32>(max(i32(size.x) - 1, 0), max(i32(size.y) - 1, 0));
-    let full_limit = vec2<i32>(max(i32(params.width) - 1, 0), max(i32(params.height) - 1, 0));
     let lo = vec2<i32>(min(coord.x / 2, half_limit.x), min(coord.y / 2, half_limit.y));
     let hi = vec2<i32>(min(lo.x + 1, half_limit.x), min(lo.y + 1, half_limit.y));
 
@@ -121,32 +129,43 @@ fn upsample_half_bilateral(
         hi,
     );
 
-    var accum = vec3<f32>(0.0);
+    var gi_acc = vec3<f32>(0.0);
+    var refl_acc = vec3<f32>(0.0);
+    var sss_acc = vec3<f32>(0.0);
     var weight_sum = 0.0;
+    let inv_depth = 1.0 / max(centre_depth, 0.25);
+
     for (var i = 0u; i < 4u; i += 1u) {
         let half_tap = taps[i];
-        let full_tap = clamp(half_tap * 2 + vec2<i32>(1, 1), vec2<i32>(0, 0), full_limit);
-        let tap_pd = textureLoad(pos_depth_in, full_tap, 0);
-        if (tap_pd.w <= 0.0) {
+        let tap_nd = textureLoad(half_nd_in, half_tap, 0);
+        if (tap_nd.w <= 0.0) {
             continue;
         }
-        let tap_nm = textureLoad(normal_material_in, full_tap, 0);
-        if (is_liquid_water(unpack_gbuffer_material(tap_nm.w))) {
-            continue;
-        }
-        let tap_n = safe_decode_normal(tap_nm.xyz);
-        let n_dot = max(dot(centre_normal, tap_n), 0.0);
-        let depth_rel = abs(tap_pd.w - centre_depth) / max(centre_depth, 0.25);
-        let w = pow(n_dot, 8.0) * exp(-depth_rel * 12.0);
+        let n_dot = max(dot(centre_normal, tap_nd.xyz), 0.0);
+        let n2 = n_dot * n_dot;
+        let n4 = n2 * n2;
+        let depth_rel = abs(tap_nd.w - centre_depth) * inv_depth;
+        let w = (n4 * n4) * exp(-depth_rel * 12.0);
         if (w > 1e-4) {
-            accum += textureLoad(tex, half_tap, 0).rgb * w;
+            gi_acc += textureLoad(gi_in, half_tap, 0).rgb * w;
+            if (need_reflect) {
+                refl_acc += textureLoad(reflect_in, half_tap, 0).rgb * w;
+            }
+            if (need_sss) {
+                sss_acc += textureLoad(sss_in, half_tap, 0).rgb * w;
+            }
             weight_sum += w;
         }
     }
     if (weight_sum > 1e-4) {
-        return accum / weight_sum;
+        let inv_w = 1.0 / weight_sum;
+        return HalfLighting(gi_acc * inv_w, refl_acc * inv_w, sss_acc * inv_w);
     }
-    return textureLoad(tex, lo, 0).rgb;
+    return HalfLighting(
+        textureLoad(gi_in, lo, 0).rgb,
+        select(vec3<f32>(0.0), textureLoad(reflect_in, lo, 0).rgb, need_reflect),
+        select(vec3<f32>(0.0), textureLoad(sss_in, lo, 0).rgb, need_sss),
+    );
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -182,7 +201,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let metallic = material_metallic_of(material);
     var albedo: vec3<f32>;
     var roughness: f32;
-    if (is_dynamic) {
+    let cached_ar = textureLoad(surface_albedo_rough_in, coord, 0);
+    if (cached_ar.a > 0.0) {
+        albedo = cached_ar.rgb * 2.0;
+        roughness = cached_ar.a;
+    } else if (is_dynamic) {
         let body = dynamic_bodies[body_slot - 1u];
         let local_hit = quat_rotate(body.inv_rotation, pos_depth.xyz - body.pos_rel_radius.xyz);
         let local_n = normalize(quat_rotate(body.inv_rotation, geometric));
@@ -221,20 +244,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // porous foliage already resolves 3D micro-voxel self-shadowing, and
     // dynamic bodies / distant L1/L0 macro-voxels shade cleanly without it.
     var ao = 1.0;
-    if (!is_dynamic && pos_depth.w <= 256.0 && !material_is_porous_foliage(material)) {
-        ao = voxel_ao(voxel_pos, surface_world, geometric);
+    if (!is_dynamic && pos_depth.w <= 24.0 && !material_is_porous_foliage(material)) {
+        let ao_fade = 1.0 - smoothstep(18.0, 24.0, pos_depth.w);
+        ao = mix(1.0, voxel_ao(voxel_pos, surface_world, geometric), ao_fade);
     }
+
+    // Unified half-resolution bilateral upsample for GI, specular reflections,
+    // and subsurface scattering (reads 8 B/texel `half_nd_in` once per tap).
+    let need_reflect = metallic > 0.0 || roughness < 0.5;
+    let need_sss = material_subsurface_of(material) > 0.01;
+    let half_lit = upsample_half_lighting(coord, pos_depth.w, geometric, need_reflect, need_sss);
 
     // Half-resolution ReSTIR GI (denoised) — zero fake unoccluded sky ambient so
     // sealed underground caves with zero emitters remain genuinely dark.
-    let gi_irradiance = upsample_half_bilateral(gi_in, coord, pos_depth.w, geometric);
+    let gi_irradiance = half_lit.gi;
     let gi = diffuse_albedo * gi_irradiance * ao;
 
     // GGX VNDF + Kulla-Conty specular reflections (already Fresnel-weighted,
     // energy-compensated, and gated to `metallic > 0 || roughness < 0.5` inside
     // `reflect.wgsl`), modulated only by Lagarde specular corner AO.
     let spec_ao = clamp(pow(n_dot_v + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
-    let reflection = upsample_half_bilateral(reflect_in, coord, pos_depth.w, geometric) * spec_ao;
+    let reflection = half_lit.reflect * spec_ao;
 
     // Subtle GI-gated grazing dielectric Fresnel sheen so sunlit grass, bark,
     // and stone edges catch natural rim scatter while sealed caves stay dark.
@@ -247,8 +277,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         * gi_irradiance
         * spec_ao;
 
-    // Additive subsurface scattering (`sss.wgsl`, zero when `subsurface == 0`).
-    let sss = textureLoad(sss_in, coord, 0).rgb;
+    // Half-resolution subsurface scattering (`sss.wgsl`, bilaterally upsampled).
+    let sss = half_lit.sss;
 
     let emission = albedo * material_emission_of(material);
 

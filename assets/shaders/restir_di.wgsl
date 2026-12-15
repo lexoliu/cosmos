@@ -29,6 +29,12 @@
 @group(0) @binding(9) var<storage, read> reservoirs_in: array<DiReservoir>;
 @group(0) @binding(10) var<storage, read_write> reservoirs_out: array<DiReservoir>;
 @group(0) @binding(11) var di_out: texture_storage_2d<rgba16float, write>;
+/// Per-32x32-tile active emissive mask (`r32uint` 2D texture, keeping storage
+/// buffer count at the WebGPU/wgpu default limit of 8) stamped by `main_temporal`
+/// (3x3 dilated for `DI_SPATIAL_RADIUS_PX = 16`) and read by `main_spatial`.
+@group(0) @binding(12) var di_active_tiles_out: texture_storage_2d<r32uint, write>;
+@group(0) @binding(19) var surface_albedo_rough_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(20) var di_active_tiles_in: texture_2d<u32>;
 
 //!include "common/camera.wgsl"
 //!include "common/material.wgsl"
@@ -46,6 +52,7 @@ const DI_MAX_SHARED_CANDIDATES: u32 = 16u;
 /// per-pixel target PDF evaluation, selection, visibility, and unbiasedness.
 var<workgroup> wg_di_lights: array<EmissiveLight, 16>;
 var<workgroup> wg_di_indices: array<u32, 16>;
+var<workgroup> wg_any_emissive: atomic<u32>;
 
 struct SurfaceSample {
     valid: bool,
@@ -53,6 +60,7 @@ struct SurfaceSample {
     geom_n: vec3<f32>,
     shade_n: vec3<f32>,
     v: vec3<f32>,
+    raw_albedo: vec3<f32>,
     diffuse_albedo: vec3<f32>,
     roughness: f32,
     f0: vec3<f32>,
@@ -72,6 +80,7 @@ fn load_surface_fast(coord: vec2<i32>) -> SurfaceSample {
             vec3<f32>(0.0, 1.0, 0.0),
             vec3<f32>(0.0, 0.0, 1.0),
             vec3<f32>(0.0),
+            vec3<f32>(0.0),
             1.0,
             vec3<f32>(0.04),
             0.0,
@@ -86,6 +95,7 @@ fn load_surface_fast(coord: vec2<i32>) -> SurfaceSample {
             vec3<f32>(0.0, 1.0, 0.0),
             vec3<f32>(0.0, 1.0, 0.0),
             vec3<f32>(0.0, 0.0, 1.0),
+            vec3<f32>(0.0),
             vec3<f32>(0.0),
             1.0,
             vec3<f32>(0.04),
@@ -106,6 +116,7 @@ fn load_surface_fast(coord: vec2<i32>) -> SurfaceSample {
         geom_n,
         geom_n,
         v,
+        albedo,
         albedo * (1.0 - metallic),
         roughness,
         f0,
@@ -123,6 +134,7 @@ fn load_surface(coord: vec2<i32>) -> SurfaceSample {
             vec3<f32>(0.0, 1.0, 0.0),
             vec3<f32>(0.0, 0.0, 1.0),
             vec3<f32>(0.0),
+            vec3<f32>(0.0),
             1.0,
             vec3<f32>(0.04),
             0.0,
@@ -137,6 +149,7 @@ fn load_surface(coord: vec2<i32>) -> SurfaceSample {
             vec3<f32>(0.0, 1.0, 0.0),
             vec3<f32>(0.0, 1.0, 0.0),
             vec3<f32>(0.0, 0.0, 1.0),
+            vec3<f32>(0.0),
             vec3<f32>(0.0),
             1.0,
             vec3<f32>(0.04),
@@ -178,6 +191,7 @@ fn load_surface(coord: vec2<i32>) -> SurfaceSample {
         geom_n,
         shade_n,
         v,
+        proc_albedo,
         diffuse_albedo,
         roughness,
         f0,
@@ -231,16 +245,16 @@ fn reservoir_index(coord: vec2<i32>) -> u32 {
     return u32(coord.y) * restir.reservoir_stride + u32(coord.x);
 }
 
-fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) {
+fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) -> bool {
     let out_idx = reservoir_index(coord);
     if (light_table.emissive_count == 0u || light_table.total_emissive_power <= 0.0) {
         reservoirs_out[out_idx] = restir_empty_di_reservoir();
-        return;
+        return false;
     }
     let s = load_surface_fast(coord);
     if (!s.valid || !restir_emissives_in_hemisphere(s.surf_pos, s.geom_n)) {
         reservoirs_out[out_idx] = restir_empty_di_reservoir();
-        return;
+        return false;
     }
 
     let rnd0 = stbn_sample4(gid, params.frame_index, 4u);
@@ -248,7 +262,8 @@ fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) {
 
     // 1. Initial power-weighted RIS over the workgroup-shared Walker Alias tile
     //    (each pixel evaluates its own exact target PDF and selects independently).
-    let cand_count = min(max(restir.initial_candidates, 1u), DI_MAX_SHARED_CANDIDATES);
+    let raw_cand = min(max(restir.initial_candidates, 1u), DI_MAX_SHARED_CANDIDATES);
+    let cand_count = select(raw_cand, min(raw_cand, 4u), params.history_valid != 0u);
     var w_sum = 0.0;
     var chosen_idx = RESTIR_INVALID_LIGHT;
     var chosen_pdf = 0.0;
@@ -280,20 +295,37 @@ fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) {
         curr.light_index = chosen_idx;
         curr.target_pdf = chosen_pdf;
         // Skip visibility rays toward negligible far-away emitters (e.g. deep
-        // underground cave fungi 60+ m below sunlit terrain) whose unoccluded
-        // contribution is below perceptual threshold.
-        if (est_contrib >= 5e-4) {
+        // underground cave fungi 40+ m below sunlit terrain) whose unoccluded
+        // contribution is below perceptual threshold. Dark/shadowed surfaces
+        // keep the exact 5e-4 threshold so caves and dark chambers stay exact.
+        var vis_thresh = 5e-4;
+        if (light_table.directional_count > 0u
+            && dot(s.geom_n, light_table.sun_dir_radius.xyz) > 0.05
+            && any(textureLoad(shadow_in, coord, 0).rgb > vec3<f32>(0.05)))
+        {
+            vis_thresh = 5e-3;
+        }
+        if (est_contrib >= vis_thresh) {
             curr.weight = est_contrib / chosen_pdf;
-            // 2. Initial visibility test removes occluded candidates before temporal/spatial reuse.
+            // 2. Initial static visibility test removes occluded candidates before
+            //    temporal/spatial reuse (dynamic body occlusion is verified in
+            //    `main_spatial`'s final visibility ray).
             let light = light_table.lights[chosen_idx];
-            if (!restir_trace_light_visibility(s.surf_pos, s.geom_n, light, rnd0.zw)) {
+            if (!restir_trace_light_visibility_static(s.surf_pos, s.geom_n, light, rnd0.zw)) {
                 curr.weight = 0.0;
             }
         }
     }
 
     // 3. Motion-vector temporal reuse with depth/normal disocclusion rejection & M-clamp.
-    if (params.history_valid != 0u && restir.light_table_changed == 0u) {
+    //    Skip 40 B of motion + previous-reservoir fetches when both current and
+    //    the previous frame's 32x32 tile had zero active emissive lighting.
+    let tile_coord = vec2<i32>(i32(gid.x >> 5u), i32(gid.y >> 5u));
+    let prev_tile_active = textureLoad(di_active_tiles_in, tile_coord, 0).x != 0u;
+    if (params.history_valid != 0u
+        && restir.light_table_changed == 0u
+        && (curr.weight > 0.0 || prev_tile_active))
+    {
         let curr_uv = (vec2<f32>(coord) + vec2<f32>(0.5, 0.5))
             / vec2<f32>(f32(params.width), f32(params.height));
         let motion = textureLoad(motion_in, coord, 0).xy;
@@ -361,7 +393,7 @@ fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) {
                             }
                         }
                         reservoirs_out[out_idx] = out_r;
-                        return;
+                        return out_r.weight > 0.0;
                     }
                 }
             }
@@ -369,44 +401,82 @@ fn run_initial_temporal(gid: vec2<u32>, coord: vec2<i32>) {
     }
 
     reservoirs_out[out_idx] = curr;
+    return curr.weight > 0.0;
 }
 
 fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
     let out_idx = reservoir_index(coord);
-    let s = load_surface(coord);
-    if (!s.valid) {
-        reservoirs_out[out_idx] = restir_empty_di_reservoir();
+    let pd = textureLoad(pos_depth_in, coord, 0);
+    if (pd.w <= 0.0) {
         textureStore(di_out, coord, vec4<f32>(0.0));
+        textureStore(surface_albedo_rough_out, coord, vec4<f32>(0.0));
         return;
+    }
+    let nm = textureLoad(normal_material_in, coord, 0);
+    let material = unpack_gbuffer_material(nm.w);
+    if (material == params.water_material_id && material_opacity_of(material) < 0.95) {
+        textureStore(di_out, coord, vec4<f32>(0.0));
+        textureStore(surface_albedo_rough_out, coord, vec4<f32>(0.0));
+        return;
+    }
+
+    let geom_n = restir_safe_normal(nm.xyz);
+    let surf_pos = camera_origin() + pd.xyz;
+    let tile_coord = vec2<i32>(i32(gid.x >> 5u), i32(gid.y >> 5u));
+    let has_emissives =
+        textureLoad(di_active_tiles_in, tile_coord, 0).x != 0u
+            && restir_emissives_in_hemisphere(surf_pos, geom_n);
+    var lit = vec3<f32>(0.0);
+    var has_sun = false;
+    if (light_table.directional_count > 0u) {
+        let l_sun = light_table.sun_dir_radius.xyz;
+        // Perturbed procedural normals can deviate slightly from `geom_n`, so keep
+        // a small grazing margin before skipping completely shadowed faces.
+        if (dot(geom_n, l_sun) > -0.15) {
+            lit = textureLoad(shadow_in, coord, 0).rgb;
+            has_sun = any(lit > vec3<f32>(0.0));
+        }
+    }
+    if (!has_sun && !has_emissives) {
+        textureStore(di_out, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(surface_albedo_rough_out, coord, vec4<f32>(0.0));
+        return;
+    }
+
+    let s = load_surface(coord);
+    if (material_emission_of(material) == 0.0) {
+        textureStore(
+            surface_albedo_rough_out,
+            coord,
+            vec4<f32>(clamp(s.raw_albedo * 0.5, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(s.roughness, 0.02, 1.0)),
+        );
+    } else {
+        textureStore(surface_albedo_rough_out, coord, vec4<f32>(0.0));
     }
 
     // 1. Directional sun/celestial direct illumination from unified light table
     //    modulated by the soft solar disc visibility mask (`shadow.wgsl`).
     var sun_direct = vec3<f32>(0.0);
-    if (light_table.directional_count > 0u) {
+    if (has_sun) {
         let l_sun = light_table.sun_dir_radius.xyz;
         let n_dot_l = max(dot(s.shade_n, l_sun), 0.0);
         if (n_dot_l > 0.0) {
-            let lit = textureLoad(shadow_in, coord, 0).rgb;
-            if (any(lit > vec3<f32>(0.0))) {
-                let brdf = restir_brdf(
-                    s.shade_n,
-                    s.v,
-                    l_sun,
-                    s.diffuse_albedo,
-                    s.roughness,
-                    s.f0,
-                );
-                sun_direct = brdf * light_table.sun_radiance_power.rgb * n_dot_l * lit;
-            }
+            let brdf = restir_brdf(
+                s.shade_n,
+                s.v,
+                l_sun,
+                s.diffuse_albedo,
+                s.roughness,
+                s.f0,
+            );
+            sun_direct = brdf * light_table.sun_radiance_power.rgb * n_dot_l * lit;
         }
     }
 
     // 2. Spatial neighbour resampling over emissive voxel reservoirs using O(K)
     //    unbiased Pairwise MIS + normal/depth edge rejection + final S64 shadow ray.
     var emissive_direct = vec3<f32>(0.0);
-    if (!restir_emissives_in_hemisphere(s.surf_pos, s.geom_n)) {
-        reservoirs_out[out_idx] = restir_empty_di_reservoir();
+    if (!has_emissives) {
         textureStore(di_out, coord, vec4<f32>(sun_direct, 1.0));
         return;
     }
@@ -437,7 +507,7 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
             continue;
         }
         let r_q = reservoirs_in[reservoir_index(q_coord)];
-        if (r_q.m == 0u) {
+        if (r_q.m == 0u || (r_q.weight <= 0.0 && r_c.weight <= 0.0)) {
             continue;
         }
         let s_q = load_surface_fast(q_coord);
@@ -534,35 +604,63 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn main(
+fn main_temporal(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_index) local_idx: u32,
 ) {
     // Uniform control flow: populate the shared RIS candidate tile once per
     // 8x8 workgroup before any thread exits for viewport bounds.
-    if (restir.mode == 0u) {
-        let cand_count = min(max(restir.initial_candidates, 1u), DI_MAX_SHARED_CANDIDATES);
-        if (local_idx < cand_count
-            && light_table.emissive_count > 0u
-            && light_table.total_emissive_power > 0.0)
-        {
-            let tile_u = stbn_scalar(wid.xy, params.frame_index, 4u);
-            let u_light = fract((f32(local_idx) + tile_u) / f32(cand_count));
-            let sampled = restir_sample_alias_entry(u_light);
-            wg_di_indices[local_idx] = sampled.index;
-            wg_di_lights[local_idx] = sampled.light;
-        }
-        workgroupBarrier();
+    if (local_idx == 0u) {
+        atomicStore(&wg_any_emissive, 0u);
     }
+    let raw_cand = min(max(restir.initial_candidates, 1u), DI_MAX_SHARED_CANDIDATES);
+    let cand_count = select(raw_cand, min(raw_cand, 4u), params.history_valid != 0u);
+    if (local_idx < cand_count
+        && light_table.emissive_count > 0u
+        && light_table.total_emissive_power > 0.0)
+    {
+        let tile_u = stbn_scalar(wid.xy, params.frame_index, 4u);
+        let u_light = fract((f32(local_idx) + tile_u) / f32(cand_count));
+        let sampled = restir_sample_alias_entry(u_light);
+        wg_di_indices[local_idx] = sampled.index;
+        wg_di_lights[local_idx] = sampled.light;
+    }
+    workgroupBarrier();
 
+    if (gid.x < params.width && gid.y < params.height) {
+        let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+        if (run_initial_temporal(gid.xy, coord)) {
+            atomicStore(&wg_any_emissive, 1u);
+        }
+    }
+    workgroupBarrier();
+    if (local_idx == 0u && atomicLoad(&wg_any_emissive) != 0u) {
+        let tiles_x = i32((params.width + 31u) >> 5u);
+        let tiles_y = i32((params.height + 31u) >> 5u);
+        let tx = i32(wid.x >> 2u);
+        let ty = i32(wid.y >> 2u);
+        for (var dy = -1; dy <= 1; dy += 1) {
+            let ny = ty + dy;
+            if (ny < 0 || ny >= tiles_y) {
+                continue;
+            }
+            for (var dx = -1; dx <= 1; dx += 1) {
+                let nx = tx + dx;
+                if (nx < 0 || nx >= tiles_x) {
+                    continue;
+                }
+                textureStore(di_active_tiles_out, vec2<i32>(nx, ny), vec4<u32>(1u, 0u, 0u, 0u));
+            }
+        }
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.width || gid.y >= params.height) {
         return;
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    if (restir.mode == 0u) {
-        run_initial_temporal(gid.xy, coord);
-    } else {
-        run_spatial_and_resolve(gid.xy, coord);
-    }
+    run_spatial_and_resolve(gid.xy, coord);
 }

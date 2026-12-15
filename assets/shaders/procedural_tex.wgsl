@@ -454,12 +454,12 @@ fn evaluate_procedural_surface_ex(
         let fine_mod = 1.0 + (leaf_vein - 0.5) * 0.22 * fine_fade;
         let leaf_albedo = base_albedo * mix(vec3<f32>(1.0), shade_tint, 0.65 + 0.35 * detail_fade) * fine_mod;
         var leaf_n = geom_n;
-        if (compute_normal && detail_fade > 1e-3) {
+        if (compute_normal && fine_fade > 1e-3) {
             leaf_n = procedural_normal_3d(
                 p_sway,
                 geom_n,
                 material,
-                0.032 * detail_fade,
+                0.032 * fine_fade,
                 fine_fade,
                 0.0,
             );
@@ -496,12 +496,12 @@ fn evaluate_procedural_surface_ex(
             final_albedo = mix(loam, top_albedo * 0.92, turf_mask);
         }
         var turf_n = geom_n;
-        if (compute_normal && detail_fade > 1e-3) {
+        if (compute_normal && fine_fade > 1e-3) {
             turf_n = procedural_normal_3d(
                 world_pos,
                 geom_n,
                 material,
-                0.028 * detail_fade,
+                0.028 * fine_fade,
                 fine_fade,
                 0.0,
             );

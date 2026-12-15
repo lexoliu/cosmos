@@ -94,12 +94,15 @@ fn measure_inward_thickness(
     return ThicknessResult(max_dist, false, origin + inward * max_dist);
 }
 
-/// Evaluate subsurface scattering radiance at a surface hit point.
-fn evaluate_sss(
+/// Evaluate subsurface scattering radiance at a surface hit point, optionally
+/// reusing a precomputed front-face solar visibility mask (`shadow.wgsl`).
+fn evaluate_sss_with_sun_vis(
     surface_world: vec3<f32>,
     geom_n: vec3<f32>,
     v: vec3<f32>,
     material: u32,
+    has_front_vis: bool,
+    known_front_vis: vec3<f32>,
 ) -> vec3<f32> {
     let subsurface = material_subsurface_of(material);
     if (subsurface <= 1e-4) {
@@ -119,11 +122,14 @@ fn evaluate_sss(
         if (front_wrap <= 1e-4) {
             return vec3<f32>(0.0);
         }
-        let front_sun_vis = trace_shadow_transmittance_coarse(
-            surface_world + geom_n * 0.005,
-            l,
-            32.0,
-        );
+        var front_sun_vis = known_front_vis;
+        if (!has_front_vis) {
+            front_sun_vis = trace_shadow_transmittance_coarse(
+                surface_world + geom_n * 0.005,
+                l,
+                32.0,
+            );
+        }
         let sun_irradiance = SSS_SUN_RADIANCE * sun_strength() * SSS_INV_PI;
         return max(
             sss_color * subsurface * exp(-1.5) * front_sun_vis * (front_wrap * 0.35) * sun_irradiance,
@@ -150,7 +156,11 @@ fn evaluate_sss(
     let front_wrap = max(wrap_diffuse(geom_n, l, subsurface) - n_dot_l, 0.0);
     var front_sun_vis = vec3<f32>(0.0);
     if (front_wrap > 1e-4) {
-        front_sun_vis = trace_shadow_transmittance_coarse(surface_world + geom_n * 0.005, l, 32.0);
+        if (has_front_vis && dot(geom_n, l) > 0.0) {
+            front_sun_vis = known_front_vis;
+        } else {
+            front_sun_vis = trace_shadow_transmittance_coarse(surface_world + geom_n * 0.005, l, 32.0);
+        }
     }
 
     // Backlit transmission when the inward `-N` ray exited into open air on the
@@ -186,4 +196,14 @@ fn evaluate_sss(
     }
 
     return max(sss_direct + sss_ambient, vec3<f32>(0.0));
+}
+
+/// Evaluate subsurface scattering radiance at a surface hit point (path-tracer entry).
+fn evaluate_sss(
+    surface_world: vec3<f32>,
+    geom_n: vec3<f32>,
+    v: vec3<f32>,
+    material: u32,
+) -> vec3<f32> {
+    return evaluate_sss_with_sun_vis(surface_world, geom_n, v, material, false, vec3<f32>(0.0));
 }

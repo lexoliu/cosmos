@@ -1046,23 +1046,39 @@ impl AtmosphereSystem {
     }
 
     /// Encode one-shot starfield & cloud-noise generation, on-demand Bruneton
-    /// transmittance + multi-scattering LUT precomputation, and the per-frame
-    /// 160x90x64 temporal froxel aerial-perspective update.
+    /// transmittance + multi-scattering LUT precomputation, and the temporal
+    /// 160x90x64 froxel aerial-perspective update.
     pub fn encode_prepare(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         overlay_params: &wgpu::Buffer,
     ) {
+        self.encode_prepare_cadenced(device, encoder, overlay_params, true);
+    }
+
+    /// Like [`Self::encode_prepare`], updating the 160x90x64 aerial-perspective
+    /// froxel volume when `update_froxels` is true or LUTs were regenerated
+    /// (Spec 05 reduced-frequency froxel cadence).
+    pub fn encode_prepare_cadenced(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        overlay_params: &wgpu::Buffer,
+        update_froxels: bool,
+    ) {
         if !self.static_generated {
             self.encode_static_generators(device, encoder);
             self.static_generated = true;
         }
+        let lut_rebuilt = self.lut_dirty;
         if self.lut_dirty {
             self.encode_lut_precompute(device, encoder, overlay_params);
             self.lut_dirty = false;
         }
-        self.encode_froxel_update(device, encoder, overlay_params);
+        if update_froxels || lut_rebuilt {
+            self.encode_froxel_update(device, encoder, overlay_params);
+        }
     }
 
     fn encode_static_generators(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {

@@ -444,6 +444,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
                 sun_sample_dir,
                 SECONDARY_MAX_DISTANCE,
                 bounce == 0u,
+                bounce > 0u,
             );
             if (any(sun_vis > vec3<f32>(0.0))) {
                 let brdf = cook_torrance_brdf(n, v, sun_sample_dir, albedo, roughness, metallic, f0);

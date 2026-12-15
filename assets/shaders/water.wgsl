@@ -353,22 +353,30 @@ fn trace_water_above_surface(
     return max(direct + amb + emission, vec3<f32>(0.0));
 }
 
+var<workgroup> wg_cam_underwater: u32;
+
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) local_idx: u32,
+) {
+    let origin = camera_origin();
+    if (local_idx == 0u) {
+        let cam_voxel = vec3<i32>(floor(origin));
+        let cam_mat = sample_scene(cam_voxel).material;
+        wg_cam_underwater = select(0u, 1u, is_liquid_water(cam_mat));
+    }
+    workgroupBarrier();
+
     if (gid.x >= params.width || gid.y >= params.height) {
         return;
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let origin = camera_origin();
-    let uv = jittered_screen_uv(gid.xy);
-    let view = view_ray(uv);
-
-    // Detect whether the camera itself is submerged inside liquid water.
-    let cam_voxel = vec3<i32>(floor(origin));
-    let cam_mat = sample_scene(cam_voxel).material;
-    let camera_underwater = is_liquid_water(cam_mat);
+    let camera_underwater = wg_cam_underwater != 0u;
 
     if (camera_underwater) {
+        let uv = jittered_screen_uv(gid.xy);
+        let view = view_ray(uv);
         let r_hat = radial_up_at(origin);
         let hit = trace_water_medium(origin, view, MAX_WATER_TRACE_DIST);
         let sun = sun_dir();
@@ -462,16 +470,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    // Above-water pixel: check if G-buffer hit liquid water.
-    let pos_depth = textureLoad(pos_depth_in, coord, 0);
+    // Above-water pixel: check material id first to skip 16 B `pos_depth_in`
+    // loads and view-ray reconstruction on all dry-land and sky pixels.
     let normal_material = textureLoad(normal_material_in, coord, 0);
     let material = unpack_gbuffer_material(normal_material.w);
-
-    if (pos_depth.w <= 0.0 || !is_liquid_water(material)) {
+    if (!is_liquid_water(material)) {
         let passthrough = textureLoad(hdr_in, coord, 0);
         textureStore(hdr_out, coord, passthrough);
         return;
     }
+
+    let pos_depth = textureLoad(pos_depth_in, coord, 0);
+    if (pos_depth.w <= 0.0) {
+        let passthrough = textureLoad(hdr_in, coord, 0);
+        textureStore(hdr_out, coord, passthrough);
+        return;
+    }
+
+    let uv = jittered_screen_uv(gid.xy);
+    let view = view_ray(uv);
 
     let entry_pos = origin + view * pos_depth.w;
     let r_hat = radial_up_at(entry_pos);

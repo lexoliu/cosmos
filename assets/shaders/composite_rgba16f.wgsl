@@ -49,10 +49,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         half_px / vec2<f32>(textureDimensions(bloom_in, 0)),
         0.0,
     ).rgb;
+    let quarter_size = vec2<f32>(
+        f32(max(max(params.width / 2u, 1u) / 2u, 1u)),
+        f32(max(max(params.height / 2u, 1u) / 2u, 1u)),
+    );
+    let quarter_px = clamp(
+        (vec2<f32>(gid.xy) + vec2<f32>(0.5, 0.5)) / vec2<f32>(f32(params.width), f32(params.height))
+            * quarter_size,
+        vec2<f32>(0.5, 0.5),
+        max(quarter_size - vec2<f32>(0.5, 0.5), vec2<f32>(0.5, 0.5)),
+    );
     let vol = textureSampleLevel(
         vol_in,
         linear_sampler,
-        half_px / vec2<f32>(textureDimensions(vol_in, 0)),
+        quarter_px / vec2<f32>(textureDimensions(vol_in, 0)),
         0.0,
     ).rgb;
     let combined = hdr + bloom * BLOOM_INTENSITY + vol;

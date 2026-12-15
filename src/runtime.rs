@@ -1855,6 +1855,12 @@ impl ClientRuntime {
         let sun_dir = crate::world_time::sun_direction(world_tick);
         gpu.presenter
             .set_sun_direction(sun_dir[0], sun_dir[1], sun_dir[2]);
+        let (cam_origin, cam_offset) = self.camera.map_or(([0, 0, 0], [0.5, 1.62, 0.5]), |c| {
+            ([c.position.x, c.position.y, c.position.z], c.eye_offset)
+        });
+        let moon = crate::world_time::moon_impostor(world_tick, cam_origin, cam_offset);
+        gpu.presenter
+            .upload_planet_impostors(&gpu.device, &gpu.queue, &[moon]);
         if let AppScreen::InGame(session) = &self.app.screen {
             gpu.presenter
                 .set_atmosphere(Self::planet_atmosphere_config(session.active_planet()));

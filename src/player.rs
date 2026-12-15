@@ -27,7 +27,14 @@ const EYE_HEIGHT: f32 = 1.62;
 
 const GRAVITY: f32 = -24.0;
 const WALK_SPEED: f32 = 4.8;
+const SPRINT_SPEED: f32 = 6.8;
 const JUMP_SPEED: f32 = 8.4;
+/// Creative flight speeds and response (SI m/s and m/s²).
+const FLY_SPEED: f32 = 10.8;
+const FLY_SPRINT_SPEED: f32 = 18.0;
+const FLY_VERTICAL_SPEED: f32 = 8.4;
+const FLY_VERTICAL_SPRINT_SPEED: f32 = 13.5;
+const FLY_ACCEL: f32 = 28.0;
 /// Terminal fall speed, so a long drop cannot tunnel through a floor between
 /// two frames.
 const MAX_FALL_SPEED: f32 = 48.0;
@@ -56,18 +63,22 @@ pub struct MoveIntent {
     pub forward: f32,
     /// Right/left across the camera's heading, in `[-1, 1]`.
     pub right: f32,
-    /// Whether the jump control is held.
+    /// Whether the jump / ascend control is held.
     pub jump: bool,
+    /// Whether the crouch / descend control is held.
+    pub crouch: bool,
+    /// Whether the sprint / fast-flight control is held.
+    pub sprint: bool,
     /// Camera heading in radians, matching `CameraState::yaw_radians`.
     pub yaw: f32,
 }
 
 impl MoveIntent {
-    /// Requested horizontal velocity in world space.
+    /// Requested horizontal velocity in world space at `speed` metres per second.
     ///
     /// Yaw is used in full rather than rounded to an axis, which is the whole
     /// point: the player walks where the camera looks.
-    fn desired_velocity(self) -> Vec3 {
+    fn desired_velocity(self, speed: f32) -> Vec3 {
         let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
         // Matches `forward_dir` in common/camera.wgsl with pitch removed.
         let forward = Vec3::new(sin_yaw, 0.0, -cos_yaw);
@@ -78,7 +89,7 @@ impl MoveIntent {
             return Vec3::ZERO;
         }
         // Normalise so moving diagonally is not faster than moving straight.
-        requested / length * WALK_SPEED * length.min(1.0)
+        requested / length * speed * length.min(1.0)
     }
 }
 
@@ -91,6 +102,8 @@ pub struct PlayerBody {
     offset: Vec3,
     velocity: Vec3,
     on_ground: bool,
+    /// Whether Creative-mode free flight is currently engaged.
+    flying: bool,
 }
 
 impl PlayerBody {
@@ -102,6 +115,7 @@ impl PlayerBody {
             offset: Vec3::new(0.5, 0.0, 0.5),
             velocity: Vec3::ZERO,
             on_ground: false,
+            flying: false,
         }
     }
 
@@ -145,6 +159,28 @@ impl PlayerBody {
         )
     }
 
+    /// Whether Creative free flight is currently active.
+    #[must_use]
+    pub const fn is_flying(self) -> bool {
+        self.flying
+    }
+
+    /// Enables or disables Creative free flight.
+    pub const fn set_flying(&mut self, flying: bool) {
+        self.flying = flying;
+        if flying {
+            self.on_ground = false;
+            self.velocity.y = self.velocity.y.max(0.0);
+        }
+    }
+
+    /// Toggles Creative free flight and returns the updated state.
+    pub const fn toggle_flying(&mut self) -> bool {
+        let next = !self.flying;
+        self.set_flying(next);
+        next
+    }
+
     /// Advance by `dt` seconds.
     ///
     /// # Panics
@@ -169,7 +205,51 @@ impl PlayerBody {
 
     fn integrate(&mut self, world: &VoxelWorld, intent: MoveIntent, dt: f32) {
         self.resolve_penetration(world);
-        let desired = intent.desired_velocity();
+        if self.flying {
+            let horiz_speed = if intent.sprint {
+                FLY_SPRINT_SPEED
+            } else {
+                FLY_SPEED
+            };
+            let vert_speed = if intent.sprint {
+                FLY_VERTICAL_SPRINT_SPEED
+            } else {
+                FLY_VERTICAL_SPEED
+            };
+            let desired_horiz = intent.desired_velocity(horiz_speed);
+            let vertical_input =
+                f32::from(u8::from(intent.jump)) - f32::from(u8::from(intent.crouch));
+            let desired = Vec3::new(
+                desired_horiz.x,
+                vertical_input * vert_speed,
+                desired_horiz.z,
+            );
+            let blend = (FLY_ACCEL * dt).min(1.0);
+            self.velocity += (desired - self.velocity) * blend;
+
+            self.move_axis(world, Vec3::X, self.velocity.x * dt);
+            let vertical = self.velocity.y * dt;
+            let hit_vertical = self.move_axis(world, Vec3::Y, vertical);
+            if hit_vertical {
+                if vertical < 0.0 {
+                    // Touching down while descending exits flight cleanly.
+                    self.flying = false;
+                    self.on_ground = true;
+                }
+                self.velocity.y = 0.0;
+            } else {
+                self.on_ground = false;
+            }
+            self.move_axis(world, Vec3::Z, self.velocity.z * dt);
+            return;
+        }
+
+        let ground_speed = if intent.sprint {
+            SPRINT_SPEED
+        } else {
+            WALK_SPEED
+        };
+        let desired = intent.desired_velocity(ground_speed);
         let accel = if self.on_ground {
             GROUND_ACCEL
         } else {
@@ -541,5 +621,60 @@ mod tests {
             "body tunnelled to y = {}",
             body.voxel().y
         );
+    }
+
+    #[test]
+    fn creative_flight_hovers_without_gravity_and_ascends_with_jump() {
+        let world = world_with_floor();
+        let mut body = PlayerBody::spawn_at(WorldPos { x: 0, y: 8, z: 0 });
+        assert!(body.toggle_flying());
+        assert!(body.is_flying());
+
+        // Hovering in mid-air must not drop under gravity.
+        for _ in 0..60 {
+            body.step(&world, idle(0.0), 1.0 / 60.0);
+        }
+        assert!(body.is_flying());
+        assert_eq!(body.voxel().y, 8, "hovering body drifted vertically");
+
+        // Holding jump ascends smoothly.
+        for _ in 0..30 {
+            body.step(
+                &world,
+                MoveIntent {
+                    jump: true,
+                    ..MoveIntent::default()
+                },
+                1.0 / 60.0,
+            );
+        }
+        assert!(
+            body.voxel().y >= 11,
+            "ascending in flight did not gain altitude, y = {}",
+            body.voxel().y
+        );
+    }
+
+    #[test]
+    fn descending_into_floor_while_flying_lands_and_exits_flight() {
+        let world = world_with_floor();
+        let mut body = PlayerBody::spawn_at(WorldPos { x: 0, y: 3, z: 0 });
+        body.set_flying(true);
+        for _ in 0..90 {
+            body.step(
+                &world,
+                MoveIntent {
+                    crouch: true,
+                    ..MoveIntent::default()
+                },
+                1.0 / 60.0,
+            );
+        }
+        assert!(
+            !body.is_flying(),
+            "touching the ground while descending must exit flight"
+        );
+        assert!(body.on_ground);
+        assert_eq!(body.voxel().y, 0);
     }
 }

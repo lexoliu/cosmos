@@ -628,6 +628,8 @@ pub enum BindingAction {
     ToggleInventory,
     /// Toggle F3 debug overlay.
     ToggleDebugOverlay,
+    /// Toggle lightweight F6 FPS counter overlay.
+    ToggleFpsOverlay,
     /// Toggle minimal HUD.
     ToggleMinimalHud,
     /// Toggle achievement tree panel.
@@ -645,7 +647,7 @@ pub enum BindingAction {
 impl BindingAction {
     /// All rebindable keyboard/mouse actions in settings display order.
     #[must_use]
-    pub const fn all() -> [Self; 18] {
+    pub const fn all() -> [Self; 19] {
         [
             Self::MoveForward,
             Self::MoveBackward,
@@ -661,6 +663,7 @@ impl BindingAction {
             Self::ToggleBuildTools,
             Self::ToggleInventory,
             Self::ToggleDebugOverlay,
+            Self::ToggleFpsOverlay,
             Self::ToggleMinimalHud,
             Self::ToggleAchievements,
             Self::TogglePlayers,
@@ -684,6 +687,7 @@ impl BindingAction {
             Self::ToggleBuildTools => "settings.toggle_build_tools",
             Self::ToggleInventory => "settings.toggle_inventory",
             Self::ToggleDebugOverlay => "settings.toggle_debug_overlay",
+            Self::ToggleFpsOverlay => "settings.toggle_fps_overlay",
             Self::ToggleMinimalHud => "settings.toggle_minimal_hud",
             Self::ToggleAchievements => "settings.toggle_achievements",
             Self::TogglePlayers => "settings.toggle_players",
@@ -994,6 +998,9 @@ fn default_inventory() -> InputBinding {
 const fn default_debug_overlay() -> InputBinding {
     InputBinding::named(NamedBindingKey::F3)
 }
+const fn default_fps_overlay() -> InputBinding {
+    InputBinding::named(NamedBindingKey::F6)
+}
 const fn default_minimal_hud() -> InputBinding {
     InputBinding::named(NamedBindingKey::F1)
 }
@@ -1046,6 +1053,9 @@ pub struct InputBindings {
     /// Toggle debug overlay.
     #[serde(default = "default_debug_overlay")]
     pub toggle_debug_overlay: InputBinding,
+    /// Toggle lightweight FPS counter overlay.
+    #[serde(default = "default_fps_overlay")]
+    pub toggle_fps_overlay: InputBinding,
     /// Toggle minimal HUD.
     #[serde(default = "default_minimal_hud")]
     pub toggle_minimal_hud: InputBinding,
@@ -1081,6 +1091,7 @@ impl Default for InputBindings {
             toggle_build_tools: default_build_tools(),
             toggle_inventory: default_inventory(),
             toggle_debug_overlay: default_debug_overlay(),
+            toggle_fps_overlay: default_fps_overlay(),
             toggle_minimal_hud: default_minimal_hud(),
             toggle_achievements: default_achievements(),
             toggle_players: default_players(),
@@ -1108,6 +1119,7 @@ impl InputBindings {
             BindingAction::ToggleBuildTools => self.toggle_build_tools,
             BindingAction::ToggleInventory => self.toggle_inventory,
             BindingAction::ToggleDebugOverlay => self.toggle_debug_overlay,
+            BindingAction::ToggleFpsOverlay => self.toggle_fps_overlay,
             BindingAction::ToggleMinimalHud => self.toggle_minimal_hud,
             BindingAction::ToggleAchievements => self.toggle_achievements,
             BindingAction::TogglePlayers => self.toggle_players,
@@ -1133,6 +1145,7 @@ impl InputBindings {
             BindingAction::ToggleBuildTools => self.toggle_build_tools = binding,
             BindingAction::ToggleInventory => self.toggle_inventory = binding,
             BindingAction::ToggleDebugOverlay => self.toggle_debug_overlay = binding,
+            BindingAction::ToggleFpsOverlay => self.toggle_fps_overlay = binding,
             BindingAction::ToggleMinimalHud => self.toggle_minimal_hud = binding,
             BindingAction::ToggleAchievements => self.toggle_achievements = binding,
             BindingAction::TogglePlayers => self.toggle_players = binding,
@@ -1463,6 +1476,10 @@ mod tests {
         assert_eq!(
             bindings.binding(BindingAction::MoveForward).key_char(),
             Some('w')
+        );
+        assert_eq!(
+            bindings.binding(BindingAction::ToggleFpsOverlay),
+            InputBinding::named(NamedBindingKey::F6)
         );
     }
 

@@ -7,6 +7,7 @@ pub mod crosshair;
 pub mod death;
 pub mod debug;
 pub mod hint;
+pub mod inventory;
 pub mod machine;
 pub mod pause_menu;
 pub mod quickbar;
@@ -46,6 +47,10 @@ pub struct HudOverlayState {
     pub show_players: bool,
     /// Show achievement progression tree (F4).
     pub show_achievements: bool,
+    /// Show player inventory / Creative catalog modal (E).
+    pub show_inventory: bool,
+    /// Show compact top-right FPS counter badge (F6).
+    pub show_fps_overlay: bool,
 }
 
 impl HudOverlayState {
@@ -67,6 +72,16 @@ impl HudOverlayState {
     /// Toggles achievement tree panel.
     pub const fn toggle_achievements(&mut self) {
         self.show_achievements = !self.show_achievements;
+    }
+
+    /// Toggles player inventory / Creative catalog modal.
+    pub const fn toggle_inventory(&mut self) {
+        self.show_inventory = !self.show_inventory;
+    }
+
+    /// Toggles compact FPS counter badge.
+    pub const fn toggle_fps_overlay(&mut self) {
+        self.show_fps_overlay = !self.show_fps_overlay;
     }
 }
 
@@ -181,7 +196,7 @@ fn draw_hud_primary_layers(
         );
     }
 
-    if !hud_ctx.pause_menu_visible && !session.is_dead() {
+    if !hud_ctx.pause_menu_visible && !hud_ctx.hud_overlay.show_inventory && !session.is_dead() {
         crosshair::draw_crosshair(ctx, hud_ctx.crosshair_style);
     }
 
@@ -237,6 +252,9 @@ fn draw_hud_secondary_panels(
     }
     if !minimal && let Some(debug_overlay) = &panels.debug_overlay {
         debug::draw_debug_overlay(ctx, debug_overlay);
+    }
+    if hud_ctx.hud_overlay.show_fps_overlay {
+        debug::draw_fps_overlay(ctx, hud_ctx.smoothed_fps);
     }
     if let Some(machine_panel) = &panels.machine_panel {
         machine::draw_machine_panel(ctx, session, machine_panel);
@@ -297,6 +315,14 @@ pub fn show_in_game(
     draw_hud_primary_layers(ctx, session, &hud, &hud_ctx, &layout);
     draw_hud_secondary_panels(ctx, session, &hud, &hud_ctx, &layout, &panels);
 
+    if hud_ctx.hud_overlay.show_inventory
+        && !hud_ctx.pause_menu_visible
+        && !session.is_dead()
+        && inventory::draw_inventory_modal(ctx, session, localizer)
+    {
+        hud_ctx.hud_overlay.show_inventory = false;
+        session.inventory_close_cleanup();
+    }
     let pause_action = if hud_ctx.pause_menu_visible && !session.is_dead() {
         pause_menu::draw_pause_menu(
             ctx,
@@ -335,6 +361,7 @@ mod tests {
         assert!(!overlay.show_build_tools);
         assert!(!overlay.show_players);
         assert!(!overlay.show_achievements);
+        assert!(!overlay.show_fps_overlay);
     }
 
     #[test]
@@ -344,10 +371,12 @@ mod tests {
         overlay.toggle_build_tools();
         overlay.toggle_players();
         overlay.toggle_achievements();
+        overlay.toggle_fps_overlay();
         assert!(overlay.minimal_hud);
         assert!(overlay.show_build_tools);
         assert!(overlay.show_players);
         assert!(overlay.show_achievements);
+        assert!(overlay.show_fps_overlay);
     }
 }
 
@@ -508,5 +537,77 @@ mod layout_tests {
         hud.radiation_value = 0;
         hud.body_silhouette.left_leg.health_value = 70;
         assert!(super::survival::ContextualStatusFlags::from_hud(&hud).show_injuries);
+    }
+
+    #[test]
+    fn creative_mode_hud_hides_survival_vitals_and_hints_while_keeping_hotbar() {
+        let mut session = session_for_hud();
+        session.set_game_mode(GameMode::Creative);
+        let hud = hud_view_model(&mut session);
+
+        assert!(!hud.show_survival_vitals());
+        assert!(hud.next_hint.is_none());
+        assert_eq!(super::survival::survival_strip_height(&hud), 0.0);
+        assert!(!super::survival::ContextualStatusFlags::from_hud(&hud).any_active());
+
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let _ = ctx.run(input(), |ctx| {
+                super::survival::draw_survival_cluster(ctx, &hud, 0, -20.0);
+                super::bottom_cluster::draw_bottom_cluster(ctx, &mut session, &hud, -20.0);
+                super::debug::draw_fps_overlay(ctx, 61.9);
+            });
+        }
+        assert!(
+            ctx.memory(|m| m.area_rect(egui::Id::new("survival_cluster")))
+                .is_none(),
+            "Creative mode must not lay out the survival vitals strip"
+        );
+        assert!(
+            ctx.memory(|m| m.area_rect(egui::Id::new("hud_bottom_cluster")))
+                .is_some(),
+            "Creative mode must keep the quickbar visible"
+        );
+        let fps_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_fps_overlay")))
+            .expect("FPS overlay badge must be laid out when enabled");
+        assert!(
+            fps_rect.right() > 1100.0 && fps_rect.top() < 60.0,
+            "FPS badge should anchor in the top-right corner, got {fps_rect:?}"
+        );
+    }
+
+    #[test]
+    fn inventory_modal_lays_out_in_survival_and_creative_modes() {
+        let localizer = Localizer::load(Language::English);
+        for mode in [GameMode::Survival, GameMode::Creative] {
+            let mut session = session_for_hud();
+            session.set_game_mode(mode);
+            let ctx = egui::Context::default();
+            let input = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                let _ = ctx.run(input(), |ctx| {
+                    let _ = super::inventory::draw_inventory_modal(ctx, &mut session, &localizer);
+                });
+            }
+            assert!(
+                ctx.memory(|m| m.area_rect(egui::Id::new("hud_inventory_modal")))
+                    .is_some(),
+                "inventory modal failed to lay out in {mode:?} mode"
+            );
+        }
     }
 }

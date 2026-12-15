@@ -1033,6 +1033,8 @@ pub struct BuildToolViewModel {
 /// Full survival HUD view model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SurvivalHudViewModel {
+    /// Active session game mode (Creative hides survival vitals and hazards).
+    pub game_mode: GameMode,
     /// Top compass strip.
     pub compass: CompassViewModel,
     /// Body part health silhouette.
@@ -1851,6 +1853,13 @@ impl BuildToolViewModel {
 }
 
 impl SurvivalHudViewModel {
+    /// Returns whether survival vitals (health, hunger, oxygen, temperature, radiation)
+    /// should be rendered on the HUD. Creative mode hides all survival meters.
+    #[must_use]
+    pub const fn show_survival_vitals(&self) -> bool {
+        !matches!(self.game_mode, GameMode::Creative)
+    }
+
     /// Builds the complete HUD view model from live session state.
     #[must_use]
     pub fn from_session(
@@ -1919,6 +1928,7 @@ impl SurvivalHudViewModel {
         let oxygen_val = oxygen.value();
 
         Self {
+            game_mode: session.game_mode(),
             compass: CompassViewModel::from_session(session, camera, localizer),
             body_silhouette: BodySilhouetteViewModel::from_parts(
                 session.player_body_parts(),
@@ -2280,7 +2290,7 @@ fn next_hint_for_session(
     localizer: &Localizer,
     gameplay: GameplaySettings,
 ) -> Option<String> {
-    if !gameplay.hints_enabled {
+    if !gameplay.hints_enabled || session.game_mode() == GameMode::Creative {
         return None;
     }
     match session.next_hint()?.as_str() {

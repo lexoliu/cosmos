@@ -39,6 +39,14 @@ impl ContextualStatusFlags {
     /// Evaluates which smart contextual indicators should be visible for `hud`.
     #[must_use]
     pub fn from_hud(hud: &SurvivalHudViewModel) -> Self {
+        if !hud.show_survival_vitals() {
+            return Self {
+                show_oxygen: false,
+                show_temperature: false,
+                show_radiation: false,
+                show_injuries: false,
+            };
+        }
         let body = &hud.body_silhouette;
         let show_injuries = [
             &body.head,
@@ -72,6 +80,9 @@ impl ContextualStatusFlags {
 /// selected-item label cleanly above it.
 #[must_use]
 pub fn survival_strip_height(hud: &SurvivalHudViewModel) -> f32 {
+    if !hud.show_survival_vitals() {
+        return 0.0;
+    }
     if ContextualStatusFlags::from_hud(hud).any_active() {
         PRIMARY_ROW_HEIGHT + ROW_GAP + CONTEXTUAL_ROW_HEIGHT
     } else {
@@ -87,23 +98,25 @@ pub fn draw_survival_cluster(
     frame_index: u32,
     quickbar_bottom_offset: f32,
 ) {
-    let strip_width = bottom_cluster::quickbar_cluster_width(hud.quickbar.len());
-    let strip_bottom_offset =
-        quickbar_bottom_offset - bottom_cluster::quickbar_cluster_height() - HOTBAR_CLEARANCE;
-    let flags = ContextualStatusFlags::from_hud(hud);
+    if hud.show_survival_vitals() {
+        let strip_width = bottom_cluster::quickbar_cluster_width(hud.quickbar.len());
+        let strip_bottom_offset =
+            quickbar_bottom_offset - bottom_cluster::quickbar_cluster_height() - HOTBAR_CLEARANCE;
+        let flags = ContextualStatusFlags::from_hud(hud);
 
-    egui::Area::new("survival_cluster".into())
-        .anchor(Align2::CENTER_BOTTOM, [0.0, strip_bottom_offset])
-        .show(ctx, |ui| {
-            ui.set_min_width(strip_width);
-            ui.set_max_width(strip_width);
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, ROW_GAP);
+        egui::Area::new("survival_cluster".into())
+            .anchor(Align2::CENTER_BOTTOM, [0.0, strip_bottom_offset])
+            .show(ctx, |ui| {
+                ui.set_min_width(strip_width);
+                ui.set_max_width(strip_width);
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, ROW_GAP);
 
-            if flags.any_active() {
-                draw_contextual_row(ui, hud, flags, frame_index, strip_width);
-            }
-            draw_primary_row(ui, hud, frame_index, strip_width);
-        });
+                if flags.any_active() {
+                    draw_contextual_row(ui, hud, flags, frame_index, strip_width);
+                }
+                draw_primary_row(ui, hud, frame_index, strip_width);
+            });
+    }
 
     if let Some(coordinates) = &hud.coordinates {
         egui::Area::new("hud_coordinates_pill".into())

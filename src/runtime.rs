@@ -68,6 +68,32 @@ const WORLD_TICK_INTERVAL: Duration =
 /// instead of running hundreds of ticks and stalling again.
 const MAX_WORLD_TICK_CATCH_UP: Duration = Duration::from_millis(250);
 
+/// Maximum elapsed time between two Jump presses to toggle Creative flight.
+const DOUBLE_TAP_FLIGHT_WINDOW: Duration = Duration::from_millis(300);
+
+/// Detects double-taps on a single digital input (such as Space for Creative flight).
+#[derive(Debug, Clone, Copy, Default)]
+struct DoubleTapDetector {
+    last_press: Option<Instant>,
+}
+
+impl DoubleTapDetector {
+    fn record_press(&mut self, now: Instant) -> bool {
+        if let Some(previous) = self.last_press
+            && now.saturating_duration_since(previous) <= DOUBLE_TAP_FLIGHT_WINDOW
+        {
+            self.last_press = None;
+            return true;
+        }
+        self.last_press = Some(now);
+        false
+    }
+
+    const fn reset(&mut self) {
+        self.last_press = None;
+    }
+}
+
 /// Default window size, in logical pixels.
 const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
 const DEFAULT_WINDOW_HEIGHT: f64 = 720.0;
@@ -99,6 +125,7 @@ pub struct ClientRuntime {
     /// position is the server's.
     player_body: Option<PlayerBody>,
     held_movement: HeldMovement,
+    jump_double_tap: DoubleTapDetector,
     cursor_grabbed: bool,
     /// Wall time the previous frame took, for integrating the player body.
     last_frame_seconds: f32,
@@ -133,6 +160,8 @@ struct HeldMovement {
     left: bool,
     right: bool,
     jump: bool,
+    crouch: bool,
+    sprint: bool,
 }
 
 impl HeldMovement {
@@ -143,6 +172,8 @@ impl HeldMovement {
             MovementSlot::Left => &mut self.left,
             MovementSlot::Right => &mut self.right,
             MovementSlot::Jump => &mut self.jump,
+            MovementSlot::Crouch => &mut self.crouch,
+            MovementSlot::Sprint => &mut self.sprint,
         }
     }
 
@@ -151,6 +182,8 @@ impl HeldMovement {
             forward: f32::from(u8::from(self.forward)) - f32::from(u8::from(self.backward)),
             right: f32::from(u8::from(self.right)) - f32::from(u8::from(self.left)),
             jump: self.jump,
+            crouch: self.crouch,
+            sprint: self.sprint,
             yaw,
         }
     }
@@ -163,12 +196,16 @@ enum MovementSlot {
     Left,
     Right,
     Jump,
+    Crouch,
+    Sprint,
 }
 
 /// Which movement slot a key drives, if any.
 fn movement_slot(bindings: &InputBindings, key: &Key) -> Option<MovementSlot> {
     [
         (BindingAction::Jump, MovementSlot::Jump),
+        (BindingAction::Crouch, MovementSlot::Crouch),
+        (BindingAction::Sprint, MovementSlot::Sprint),
         (BindingAction::MoveForward, MovementSlot::Forward),
         (BindingAction::MoveBackward, MovementSlot::Backward),
         (BindingAction::MoveLeft, MovementSlot::Left),
@@ -199,17 +236,21 @@ struct InterfaceState {
     pause_menu_visible: bool,
     chat_open: bool,
     script_editor_open: bool,
+    machine_panel_open: bool,
+    inventory_open: bool,
     death_screen_open: bool,
 }
 
 impl InterfaceState {
-    /// Outside a session, behind the pause menu, on the death screen, or with a text surface open,
-    /// the interface owns input. Otherwise the player does.
+    /// Outside a session, behind the pause menu, on the death screen, or with a modal/text
+    /// surface open, the interface owns input. Otherwise the player does.
     const fn owns_input(self) -> bool {
         !self.in_session
             || self.pause_menu_visible
             || self.chat_open
             || self.script_editor_open
+            || self.machine_panel_open
+            || self.inventory_open
             || self.death_screen_open
     }
 
@@ -270,6 +311,7 @@ impl ClientRuntime {
             world_tick_clock: None,
             player_body: None,
             held_movement: HeldMovement::default(),
+            jump_double_tap: DoubleTapDetector::default(),
             cursor_grabbed: false,
             last_frame_seconds: 0.0,
             render_time_s: 0.0,
@@ -321,13 +363,65 @@ impl ClientRuntime {
                 }
                 EventType::ButtonPressed(button, _) => {
                     if let Some(binding) = Self::map_gamepad_button(button) {
+                        self.handle_gamepad_movement_button(binding, true);
                         self.handle_gamepad_button_pressed(event_loop, binding);
+                    }
+                }
+                EventType::ButtonReleased(button, _) => {
+                    if let Some(binding) = Self::map_gamepad_button(button) {
+                        self.handle_gamepad_movement_button(binding, false);
                     }
                 }
                 _ => {}
             }
         }
         self.apply_gamepad_axes();
+    }
+
+    fn handle_gamepad_movement_button(&mut self, binding: GamepadButtonBinding, pressed: bool) {
+        let interface_owns_input = self.interface_owns_input();
+        let gamepad = &self.app.settings.gamepad;
+        let slot = if gamepad.binding(GamepadBindingAction::Jump) == binding {
+            Some(MovementSlot::Jump)
+        } else if gamepad.binding(GamepadBindingAction::Crouch) == binding {
+            Some(MovementSlot::Crouch)
+        } else if gamepad.binding(GamepadBindingAction::Sprint) == binding {
+            Some(MovementSlot::Sprint)
+        } else {
+            None
+        };
+        if let Some(slot) = slot {
+            *self.held_movement.slot(slot) = pressed && !interface_owns_input;
+            if slot == MovementSlot::Jump
+                && pressed
+                && !interface_owns_input
+                && self.is_local_creative_session()
+                && self.jump_double_tap.record_press(Instant::now())
+            {
+                self.toggle_creative_flight();
+            }
+        }
+    }
+
+    const fn is_local_creative_session(&self) -> bool {
+        matches!(
+            &self.app.screen,
+            AppScreen::InGame(session)
+                if matches!(session.game_mode(), GameMode::Creative) && !session.is_remote()
+        )
+    }
+
+    fn toggle_creative_flight(&mut self) {
+        let AppScreen::InGame(session) = &self.app.screen else {
+            return;
+        };
+        if session.game_mode() != GameMode::Creative || session.is_remote() {
+            return;
+        }
+        let body = self.player_body.get_or_insert_with(|| {
+            PlayerBody::spawn_on_surface(session.world().voxels(), session.player_position())
+        });
+        body.toggle_flying();
     }
 
     fn handle_gamepad_button_pressed(
@@ -516,7 +610,14 @@ impl ClientRuntime {
 
     const fn in_game_inputs_locked(&self) -> bool {
         self.pause_menu_visible
-            || matches!(&self.app.screen, AppScreen::InGame(session) if session.is_dead())
+            || self.hud_overlay.show_inventory
+            || matches!(
+                &self.app.screen,
+                AppScreen::InGame(session)
+                    if session.is_dead()
+                        || session.machine_panel().is_some()
+                        || session.script_editor().is_some()
+            )
     }
 
     /// Whether the interface, rather than the game, should receive input.
@@ -531,6 +632,8 @@ impl ClientRuntime {
                 pause_menu_visible: self.pause_menu_visible,
                 chat_open: session.chat().is_open(),
                 script_editor_open: session.script_editor().is_some(),
+                machine_panel_open: session.machine_panel().is_some(),
+                inventory_open: self.hud_overlay.show_inventory,
                 death_screen_open: session.is_dead(),
             },
             _ => InterfaceState {
@@ -538,6 +641,8 @@ impl ClientRuntime {
                 pause_menu_visible: self.pause_menu_visible,
                 chat_open: false,
                 script_editor_open: false,
+                machine_panel_open: false,
+                inventory_open: false,
                 death_screen_open: false,
             },
         }
@@ -1229,15 +1334,43 @@ impl ClientRuntime {
     }
 
     fn handle_in_game_overlay_key(&mut self, key: &Key) -> bool {
-        if !matches!(self.app.screen, AppScreen::InGame(_)) {
+        let AppScreen::InGame(session) = &mut self.app.screen else {
             return false;
-        }
+        };
+        let chat_or_editor_open = session.chat().is_open() || session.script_editor().is_some();
         let controls = &self.app.settings.controls;
-        let handled = if controls
+        let handled = if self.hud_overlay.show_inventory
+            && matches!(key, Key::Named(NamedKey::Escape))
+        {
+            self.hud_overlay.show_inventory = false;
+            session.inventory_close_cleanup();
+            true
+        } else if session.machine_panel().is_some() && matches!(key, Key::Named(NamedKey::Escape)) {
+            session.close_machine_panel();
+            true
+        } else if !chat_or_editor_open
+            && !self.pause_menu_visible
+            && !session.is_dead()
+            && controls
+                .binding(BindingAction::ToggleInventory)
+                .matches_key(key)
+        {
+            self.hud_overlay.toggle_inventory();
+            if !self.hud_overlay.show_inventory {
+                session.inventory_close_cleanup();
+            }
+            true
+        } else if controls
             .binding(BindingAction::ToggleDebugOverlay)
             .matches_key(key)
         {
             self.debug_overlay_visible = !self.debug_overlay_visible;
+            true
+        } else if controls
+            .binding(BindingAction::ToggleFpsOverlay)
+            .matches_key(key)
+        {
+            self.hud_overlay.toggle_fps_overlay();
             true
         } else if controls
             .binding(BindingAction::ToggleMinimalHud)
@@ -1342,6 +1475,7 @@ impl ClientRuntime {
         } else {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
             self.held_movement = HeldMovement::default();
+            self.jump_double_tap.reset();
         }
         window.set_cursor_visible(!want_grab);
         self.cursor_grabbed = want_grab;
@@ -1382,6 +1516,9 @@ impl ClientRuntime {
         let body = self.player_body.get_or_insert_with(|| {
             PlayerBody::spawn_on_surface(session.world().voxels(), session.player_position())
         });
+        if session.game_mode() != GameMode::Creative && body.is_flying() {
+            body.set_flying(false);
+        }
 
         if let Some(death) = session.death_state() {
             let (voxel, eye) = body.eye();
@@ -2098,6 +2235,7 @@ impl ApplicationHandler for ClientRuntime {
                 // Keys released while the window is not focused never arrive,
                 // so the player would keep walking after alt-tabbing back.
                 self.held_movement = HeldMovement::default();
+                self.jump_double_tap.reset();
             }
             WindowEvent::MouseWheel { delta, .. } if !egui_response => {
                 self.handle_mouse_wheel(delta);
@@ -2111,6 +2249,17 @@ impl ApplicationHandler for ClientRuntime {
                 if let Some(slot) = movement_slot(&self.app.settings.controls, &event.logical_key) {
                     let pressed = event.state == ElementState::Pressed;
                     *self.held_movement.slot(slot) = pressed && !interface_owns_input;
+                    // Fresh double-tap on Jump toggles free flight in Creative mode;
+                    // ignore OS key-repeat events so holding Space never toggles flight.
+                    if slot == MovementSlot::Jump
+                        && pressed
+                        && !event.repeat
+                        && !interface_owns_input
+                        && self.is_local_creative_session()
+                        && self.jump_double_tap.record_press(Instant::now())
+                    {
+                        self.toggle_creative_flight();
+                    }
                 }
                 // Escape and the panel toggles still have to reach the game
                 // while the interface has the keyboard, or there would be no
@@ -2217,8 +2366,12 @@ impl ClientRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeldMovement, InterfaceState, MovementSlot, fps_cap_interval, movement_slot};
+    use super::{
+        DOUBLE_TAP_FLIGHT_WINDOW, DoubleTapDetector, HeldMovement, InterfaceState, MovementSlot,
+        fps_cap_interval, movement_slot,
+    };
     use crate::settings::InputBindings;
+    use std::time::Instant;
     use winit::keyboard::{Key, NamedKey};
 
     /// Playing: the game gets everything. This is the case both faults broke
@@ -2231,6 +2384,8 @@ mod tests {
             pause_menu_visible: false,
             chat_open: false,
             script_editor_open: false,
+            machine_panel_open: false,
+            inventory_open: false,
             death_screen_open: false,
         };
         assert!(!playing.owns_input());
@@ -2251,6 +2406,8 @@ mod tests {
             pause_menu_visible: false,
             chat_open: false,
             script_editor_open: false,
+            machine_panel_open: false,
+            inventory_open: false,
             death_screen_open: false,
         };
         for (name, state) in [
@@ -2272,6 +2429,20 @@ mod tests {
                 "script editor",
                 InterfaceState {
                     script_editor_open: true,
+                    ..playing
+                },
+            ),
+            (
+                "machine panel",
+                InterfaceState {
+                    machine_panel_open: true,
+                    ..playing
+                },
+            ),
+            (
+                "inventory",
+                InterfaceState {
+                    inventory_open: true,
                     ..playing
                 },
             ),
@@ -2321,10 +2492,32 @@ mod tests {
             Some(MovementSlot::Jump)
         );
         assert_eq!(
+            movement_slot(&bindings, &Key::Named(NamedKey::Control)),
+            Some(MovementSlot::Crouch)
+        );
+        assert_eq!(
+            movement_slot(&bindings, &Key::Named(NamedKey::Shift)),
+            Some(MovementSlot::Sprint)
+        );
+        assert_eq!(
             movement_slot(&bindings, &Key::Named(NamedKey::Escape)),
             None,
             "escape must stay available to the pause menu"
         );
+    }
+
+    #[test]
+    fn double_tap_detector_triggers_within_window_and_resets_after_toggle() {
+        let mut detector = DoubleTapDetector::default();
+        let t0 = Instant::now();
+        assert!(!detector.record_press(t0));
+        assert!(detector.record_press(t0 + Duration::from_millis(180)));
+        // Third tap right after a trigger must start a new pair rather than re-toggling.
+        assert!(!detector.record_press(t0 + Duration::from_millis(260)));
+        // A press outside the double-tap window must not trigger.
+        assert!(!detector.record_press(
+            t0 + Duration::from_millis(260) + DOUBLE_TAP_FLIGHT_WINDOW + Duration::from_millis(50)
+        ));
     }
 
     #[test]

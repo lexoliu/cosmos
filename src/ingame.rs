@@ -36,7 +36,8 @@ use cosmos_net::{
 };
 use cosmos_planet::{
     GameWorld, PlanetDef, PlanetRegistry, extract_stack, gather_event_for_material, insert_stack,
-    place_voxel_for_player, remove_voxel_for_player, starter_inventory, starter_quickbar,
+    place_voxel_for_player, remove_voxel_for_player, remove_voxel_or_liquid_for_player,
+    starter_inventory, starter_quickbar,
 };
 use cosmos_script::{
     CellOffset, ContainerItemSample, CreatureSensorSample, GlobalScriptBudget,
@@ -874,6 +875,11 @@ impl InGameSession {
     pub fn set_game_mode(&mut self, game_mode: GameMode) {
         self.game_mode = game_mode;
         self.stats = Self::initial_stats(game_mode);
+        if game_mode == GameMode::Creative {
+            self.death_state = None;
+            self.player_stats = PlayerStats::default();
+            self.player.body = PlayerActorState::new(self.player_position()).body;
+        }
     }
 
     /// Returns the material registry used by this session.
@@ -978,6 +984,54 @@ impl InGameSession {
     #[must_use]
     pub const fn inventory(&self) -> &Inventory {
         &self.inventory
+    }
+
+    /// Handles a left click on inventory slot `slot_index` (pick up, merge, or swap with cursor).
+    pub fn inventory_click_slot(&mut self, slot_index: usize) {
+        self.inventory.click_slot(&self.items, slot_index);
+    }
+
+    /// Handles a right click on inventory slot `slot_index` (split stack or place a single unit).
+    pub fn inventory_right_click_slot(&mut self, slot_index: usize) {
+        self.inventory.right_click_slot(&self.items, slot_index);
+    }
+
+    /// Quick-moves the stack in `slot_index` between hotbar and backpack slots.
+    pub fn inventory_quick_move_slot(&mut self, slot_index: usize) {
+        self.inventory.quick_move_slot(&self.items, slot_index);
+    }
+
+    /// Returns any held cursor stack back into the inventory when closing the inventory UI.
+    pub fn inventory_close_cleanup(&mut self) {
+        self.inventory.return_cursor_to_inventory(&self.items);
+    }
+
+    /// In Creative mode, takes a full stack of `item` onto the cursor (or inserts directly
+    /// into inventory/hotbar when `quick_insert` is true).
+    pub fn inventory_creative_take(&mut self, item: cosmos_core::item::ItemId, quick_insert: bool) {
+        if self.game_mode != GameMode::Creative {
+            return;
+        }
+        let Some(def) = self.items.get(item) else {
+            return;
+        };
+        let stack = ItemStack {
+            item,
+            count: def.max_stack,
+            durability: def.default_durability(),
+        };
+        if quick_insert {
+            let _ = self.inventory.insert_stack(&self.items, stack);
+        } else {
+            self.inventory.set_cursor(Some(stack));
+        }
+    }
+
+    /// In Creative mode, clears any item stack currently held on the cursor.
+    pub fn inventory_creative_clear_cursor(&mut self) {
+        if self.game_mode == GameMode::Creative {
+            self.inventory.set_cursor(None);
+        }
     }
 
     /// Returns the active machine panel target, if open.
@@ -2313,7 +2367,14 @@ impl InGameSession {
             if !self.can_break_placed_voxel(pos) {
                 continue;
             }
-            let current_material = self.world.get_voxel_lazy(pos).material;
+            let current_voxel = self.world.get_voxel_lazy(pos);
+            let current_material = if current_voxel.material != 0 {
+                current_voxel.material
+            } else if current_voxel.fluid_level > 0 {
+                current_voxel.fluid_type
+            } else {
+                0
+            };
             if let Some(props) = self.materials.get(current_material)
                 && matches!(
                     props.phase_at_293k,
@@ -2517,6 +2578,23 @@ impl InGameSession {
         }
         let voxel = if material == 0 {
             cosmos_core::voxel::Voxel::VACUUM
+        } else if self.materials.get(material).is_some_and(|def| {
+            matches!(
+                def.phase_at_293k,
+                cosmos_core::material::Phase::Liquid
+                    | cosmos_core::material::Phase::Gas
+                    | cosmos_core::material::Phase::Plasma
+            )
+        }) {
+            cosmos_core::voxel::Voxel::new(
+                0,
+                material,
+                u8::MAX,
+                previous
+                    .temperature_kelvin()
+                    .max(cosmos_core::voxel::DEFAULT_TEMPERATURE_KELVIN),
+                previous.pressure_pascal(),
+            )
         } else {
             cosmos_core::voxel::Voxel::new(
                 material,
@@ -2529,6 +2607,7 @@ impl InGameSession {
             )
         };
         let _ = self.world.set_voxel_lazy(pos, voxel);
+        self.wake_voxel_simulation(pos, previous, voxel);
         if material == processor_material {
             self.ensure_processor_block(pos);
         } else if self.machines.get_by_material(material).is_some() {
@@ -3130,6 +3209,9 @@ impl InGameSession {
     }
 
     fn spend_selected_tool_durability(&mut self, amount: u32) {
+        if self.game_mode == GameMode::Creative {
+            return;
+        }
         let Some(stack) = self.selected_item() else {
             return;
         };
@@ -3456,14 +3538,28 @@ impl InGameSession {
             self.placed_voxels.remove(&robot.pose().position);
             return Some(robot.material);
         }
-        let removed = remove_voxel_for_player(&mut self.world, pos);
+        let previous = self.world.get_voxel_lazy(pos);
+        let removed = remove_voxel_or_liquid_for_player(&mut self.world, &self.materials, pos);
         if removed == Some(self.processor_material()) {
             self.remove_processor_block(pos);
         }
         if removed.is_some() {
             self.placed_voxels.remove(&pos);
+            let updated = self.world.get_voxel_lazy(pos);
+            self.wake_voxel_simulation(pos, previous, updated);
         }
         removed
+    }
+
+    fn wake_voxel_simulation(
+        &mut self,
+        pos: WorldPos,
+        prev: cosmos_core::voxel::Voxel,
+        next: cosmos_core::voxel::Voxel,
+    ) {
+        self.simulation
+            .active_chunks
+            .on_voxel_modified(pos, prev, next, &self.materials);
     }
 
     fn build_target_positions(&self, origin: WorldPos, facing: Direction) -> Vec<WorldPos> {
@@ -3524,7 +3620,13 @@ impl InGameSession {
         if pos == direct_hit && self.creature_id_at(pos).is_some() {
             return true;
         }
-        (self.robot_id_at(pos).is_some() || self.world.voxels().get_voxel(pos).material != 0)
+        let voxel = self.world.voxels().get_voxel(pos);
+        let has_liquid = voxel.material == 0
+            && voxel.fluid_level > 0
+            && self.materials.get(voxel.fluid_type).is_some_and(|def| {
+                matches!(def.phase_at_293k, cosmos_core::material::Phase::Liquid)
+            });
+        (self.robot_id_at(pos).is_some() || voxel.material != 0 || has_liquid)
             && self.can_break_placed_voxel(pos)
     }
 
@@ -3578,25 +3680,27 @@ impl InGameSession {
         if placements.is_empty() {
             return false;
         }
-        let mut requirements = FxHashMap::<MaterialId, u16>::default();
-        for &(_, material) in placements {
-            let count = requirements.entry(material).or_insert(0);
-            *count = count
-                .checked_add(1)
-                .expect("build material requirement overflowed u16");
-        }
-        if requirements
-            .iter()
-            .any(|(&material, &count)| self.available_count(material) < count)
-        {
-            return false;
-        }
-        for (&material, &count) in &requirements {
-            let extracted = extract_stack(&mut self.inventory, &self.items, material, count);
-            assert_eq!(
-                extracted, count,
-                "inventory extraction must match validated build placement count"
-            );
+        if self.game_mode != GameMode::Creative {
+            let mut requirements = FxHashMap::<MaterialId, u16>::default();
+            for &(_, material) in placements {
+                let count = requirements.entry(material).or_insert(0);
+                *count = count
+                    .checked_add(1)
+                    .expect("build material requirement overflowed u16");
+            }
+            if requirements
+                .iter()
+                .any(|(&material, &count)| self.available_count(material) < count)
+            {
+                return false;
+            }
+            for (&material, &count) in &requirements {
+                let extracted = extract_stack(&mut self.inventory, &self.items, material, count);
+                assert_eq!(
+                    extracted, count,
+                    "inventory extraction must match validated build placement count"
+                );
+            }
         }
         let mut built_any = false;
         let mut built_shelter = false;
@@ -3619,7 +3723,10 @@ impl InGameSession {
             }
             return (placed, false);
         }
+        let previous = self.world.get_voxel_lazy(pos);
         let built_shelter = place_voxel_for_player(&mut self.world, &self.materials, pos, material);
+        let placed = self.world.get_voxel_lazy(pos);
+        self.wake_voxel_simulation(pos, previous, placed);
         self.placed_voxels.insert(pos);
         if material == self.processor_material() {
             let state = self.default_processor_state(pos, material);
@@ -9930,6 +10037,119 @@ mod tests {
         }
         assert!((session.body_temperature_kelvin() - super::CORE_TEMP_NORM_K).abs() < 1e-3);
         assert!((session.player_stats().health - 100.0).abs() < 1e-3);
+
+        // Placing blocks in Creative mode must not consume inventory stacks.
+        let selected_before = session
+            .selected_item()
+            .expect("creative starter quickbar has selected block");
+        let place_pos = WorldPos {
+            x: pos.x + 1,
+            y: pos.y + 1,
+            z: pos.z,
+        };
+        let _ = session.world_mut().set_voxel_lazy(
+            place_pos,
+            cosmos_core::voxel::Voxel::new(0, air_id, 255, 293.15, 101_325.0),
+        );
+        assert!(session.place_materials(&[(place_pos, session.selected_material())]));
+        assert_eq!(
+            session.selected_item().map(|s| s.count),
+            Some(selected_before.count),
+            "Creative placement must not decrement inventory count"
+        );
+    }
+
+    #[test]
+    fn placed_water_flows_downward_and_spreads_laterally_in_atmosphere() {
+        let reg = registry();
+        let active_planet = reg.get_by_name("start").expect("start planet").clone();
+        let mut game_world = world(&reg);
+        game_world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
+        let mut session = InGameSession::new(
+            game_world,
+            active_planet,
+            GameMode::Creative,
+            items(),
+            materials(),
+            machines(),
+            recipes(),
+            achievements(),
+        );
+        let water_id = session.materials.id_of("water").expect("water material");
+        let stone_id = session.materials.id_of("stone").expect("stone material");
+        let air_id = session.materials.id_of("air").expect("air material");
+
+        let origin = session.player_position();
+        let base_y = origin.y + 4;
+        // Build a flat stone platform with ambient air above so water has space to fall & spread.
+        for dz in -3..=3 {
+            for dx in -3..=3 {
+                let floor_pos = WorldPos {
+                    x: origin.x + dx,
+                    y: base_y,
+                    z: origin.z + dz,
+                };
+                let _ = session
+                    .world_mut()
+                    .set_voxel_lazy(floor_pos, cosmos_core::voxel::Voxel::solid(stone_id));
+                for dy in 1..=5 {
+                    let air_pos = WorldPos {
+                        x: origin.x + dx,
+                        y: base_y + dy,
+                        z: origin.z + dz,
+                    };
+                    let _ = session.world_mut().set_voxel_lazy(
+                        air_pos,
+                        cosmos_core::voxel::Voxel::new(0, air_id, u8::MAX, 293.15, 101_325.0),
+                    );
+                }
+            }
+        }
+
+        // Place a 2-voxel water column above the platform using the player placement path.
+        let top = WorldPos {
+            x: origin.x,
+            y: base_y + 3,
+            z: origin.z,
+        };
+        let mid = WorldPos {
+            x: origin.x,
+            y: base_y + 2,
+            z: origin.z,
+        };
+        assert!(session.place_materials(&[(mid, water_id), (top, water_id)]));
+        let placed_top = session.world().voxels().get_voxel(top);
+        assert_eq!(placed_top.material, 0, "water must not be stored as solid");
+        assert_eq!(placed_top.fluid_type, water_id);
+        assert_eq!(placed_top.fluid_level, u8::MAX);
+
+        for _ in 0..80 {
+            session.tick_world();
+        }
+
+        let top_after = session.world().voxels().get_voxel(top);
+        let mid_after = session.world().voxels().get_voxel(mid);
+        let floor_center = WorldPos {
+            x: origin.x,
+            y: base_y + 1,
+            z: origin.z,
+        };
+        let floor_neighbor = WorldPos {
+            x: origin.x + 1,
+            y: base_y + 1,
+            z: origin.z,
+        };
+        let center_after = session.world().voxels().get_voxel(floor_center);
+        let side_after = session.world().voxels().get_voxel(floor_neighbor);
+        assert_ne!(
+            top_after.fluid_type, water_id,
+            "placed water column must flow down out of mid-air (top={top_after:?}, mid={mid_after:?}, center={center_after:?}, side={side_after:?}, origin={origin:?})"
+        );
+        assert_eq!(center_after.fluid_type, water_id);
+        assert_eq!(
+            side_after.fluid_type, water_id,
+            "placed water must spread horizontally across the floor"
+        );
     }
 
     #[test]

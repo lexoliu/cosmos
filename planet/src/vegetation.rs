@@ -1532,7 +1532,7 @@ mod tests {
             "/../assets/vegetation.toml"
         ))
         .replace(
-            r#"biomes = ["tundra", "boreal_forest", "snow_forest", "ice_desert", "taiga", "glacier"]"#,
+            r#"biomes = ["boreal_forest", "snow_forest", "taiga"]"#,
             r#"biomes = ["frozen_forest"]"#,
         );
         let err = VegetationRegistry::from_toml_str_validated(&broken, &biomes, &materials)

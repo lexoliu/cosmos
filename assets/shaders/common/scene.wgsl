@@ -573,17 +573,20 @@ fn trace_single_dynamic_body(
     dir: vec3<f32>,
     best_t: f32,
 ) -> RayHit {
+    let scale = select(1.0, body.local_aabb_min.w, body.local_aabb_min.w > 1e-4);
+    let inv_scale = 1.0 / scale;
     let rel = ray_origin_rel - body.pos_rel_radius.xyz;
-    let local_origin = quat_rotate(body.inv_rotation, rel);
+    let local_origin = quat_rotate(body.inv_rotation, rel) * inv_scale;
     let local_dir = quat_rotate(body.inv_rotation, dir);
+    let best_t_local = best_t * inv_scale;
     let lmin = body.local_aabb_min.xyz;
     let lmax = body.local_aabb_max.xyz;
-    let aabb = intersect_aabb(local_origin, local_dir, lmin, lmax, best_t);
+    let aabb = intersect_aabb(local_origin, local_dir, lmin, lmax, best_t_local);
     if (!aabb.hit) {
         return scene_ray_miss();
     }
 
-    let t_limit = min(aabb.t_exit, best_t);
+    let t_limit = min(aabb.t_exit, best_t_local);
     var t = aabb.t_enter;
     if (t >= t_limit) {
         return scene_ray_miss();
@@ -627,7 +630,7 @@ fn trace_single_dynamic_body(
                 voxel,
                 hit_local_normal,
                 world_normal,
-                t,
+                t * scale,
                 sample.material,
                 body_index,
             );

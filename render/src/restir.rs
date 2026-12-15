@@ -885,6 +885,30 @@ impl GpuLightTable {
     pub fn packed_lights(&self) -> &[EmissiveLightGpu] {
         &self.packed_lights
     }
+
+    /// Returns `true` if at least one emissive light exists whose bounding box
+    /// lies within `max_distance_m` of `camera_world_m`.
+    #[must_use]
+    pub fn has_emissives_within(&self, camera_world_m: [f32; 3], max_distance_m: f32) -> bool {
+        if self.packed_lights.is_empty() {
+            return false;
+        }
+        let max_flux = self.emissive_aabb_min_max_flux[3];
+        if max_flux <= 1e-6 {
+            return false;
+        }
+        let reach = (max_flux / 0.002).sqrt().min(max_distance_m) + 48.0;
+        let mut dist_sq = 0.0_f32;
+        for axis in 0..3 {
+            let clamped = camera_world_m[axis].clamp(
+                self.emissive_aabb_min_max_flux[axis],
+                self.emissive_aabb_max_pad[axis],
+            );
+            let d = camera_world_m[axis] - clamped;
+            dist_sq = d.mul_add(d, dist_sq);
+        }
+        dist_sq <= reach * reach
+    }
 }
 
 #[cfg(test)]

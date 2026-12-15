@@ -4,6 +4,7 @@ pub mod build_tools;
 pub mod chat;
 pub mod compass;
 pub mod crosshair;
+pub mod death;
 pub mod debug;
 pub mod hint;
 pub mod machine;
@@ -180,7 +181,7 @@ fn draw_hud_primary_layers(
         );
     }
 
-    if !hud_ctx.pause_menu_visible {
+    if !hud_ctx.pause_menu_visible && !session.is_dead() {
         crosshair::draw_crosshair(ctx, hud_ctx.crosshair_style);
     }
 
@@ -296,7 +297,7 @@ pub fn show_in_game(
     draw_hud_primary_layers(ctx, session, &hud, &hud_ctx, &layout);
     draw_hud_secondary_panels(ctx, session, &hud, &hud_ctx, &layout, &panels);
 
-    let pause_action = if hud_ctx.pause_menu_visible {
+    let pause_action = if hud_ctx.pause_menu_visible && !session.is_dead() {
         pause_menu::draw_pause_menu(
             ctx,
             localizer,
@@ -306,6 +307,15 @@ pub fn show_in_game(
     } else {
         PauseMenuAction::None
     };
+
+    if death::draw_death_overlay(
+        ctx,
+        session.death_state(),
+        session.respawn_fade_progress(),
+        localizer,
+    ) {
+        let _ = session.respawn_after_death();
+    }
 
     if hud_ctx.frame_index.is_multiple_of(600) {
         ctx.request_repaint();

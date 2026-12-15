@@ -244,3 +244,18 @@ name = "bioluminescent_fungi_block"
 kind = { Block = { material = 36 } }
 max_stack = 64
 material = 36
+
+[[item]]
+name = "explorer_suit"
+kind = { Equipment = { slot = "Chest", stats = { armor = 2.0, radiation_resistance = 0.05, oxygen_bonus = 0, inventory_bonus_slots = 0 } } }
+max_stack = 1
+
+[[item]]
+name = "explorer_boots"
+kind = { Equipment = { slot = "Feet", stats = { armor = 1.0, radiation_resistance = 0.0, oxygen_bonus = 0, inventory_bonus_slots = 0 } } }
+max_stack = 1
+
+[[item]]
+name = "thermal_parka"
+kind = { Equipment = { slot = "Chest", stats = { armor = 4.0, radiation_resistance = 0.1, oxygen_bonus = 0, inventory_bonus_slots = 0 } } }
+max_stack = 1

@@ -86,8 +86,8 @@ precipitation = 0.9
 name = "tundra"
 surface_material = 17
 subsurface_material = 3
-vegetation_density = 0.06
-tree_species = ["frost_pine"]
+vegetation_density = 0.0
+tree_species = []
 creature_species = ["ice_bear"]
 ore_weights = [
   { material = 9, weight = 0.8 },
@@ -128,8 +128,8 @@ precipitation = 0.54
 name = "ice_desert"
 surface_material = 17
 subsurface_material = 16
-vegetation_density = 0.02
-tree_species = ["frost_pine"]
+vegetation_density = 0.0
+tree_species = []
 creature_species = ["ice_bear"]
 ore_weights = [
   { material = 9, weight = 0.75 },
@@ -157,7 +157,7 @@ name = "glacier"
 surface_material = 16
 subsurface_material = 16
 vegetation_density = 0.0
-tree_species = ["frost_pine"]
+tree_species = []
 creature_species = ["ice_bear"]
 ore_weights = [
   { material = 9, weight = 0.6 },

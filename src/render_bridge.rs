@@ -8,10 +8,11 @@ use cosmos_render::{
     ArenaFlushStats, ChunkRebuildInput, ComputePresenter, InteractionProbe, PartialRebuildStats,
     S64, S64Lod, SceneArena, rebuild_chunks_parallel,
 };
-use cosmos_voxel::{ChunkData, VoxelWorld};
-use rustc_hash::FxHashMap;
+use cosmos_voxel::{ChunkData, L1_DIRTY_ALL, VoxelWorld};
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::ingame::{InteractionProbeResult, InteractionTarget};
+use crate::creature_render::CreatureDynamicRenderer;
+use crate::ingame::{CreatureRenderSnapshot, InteractionProbeResult, InteractionTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingGpuOp {
@@ -28,6 +29,9 @@ pub struct RenderBridge {
     generation: u64,
     last_rebuild_stats: PartialRebuildStats,
     liquid_materials: Vec<bool>,
+    hidden_creature_positions: FxHashSet<WorldPos>,
+    hidden_creature_indices: FxHashMap<ChunkCoord, Vec<usize>>,
+    creatures: CreatureDynamicRenderer,
 }
 
 fn build_liquid_material_table() -> Vec<bool> {
@@ -63,35 +67,41 @@ impl RenderMaterialBuf<'_> {
 }
 
 /// Merge open liquid fluid cells (`material == 0`, `fluid_level > 0`, liquid phase)
-/// into the rendered S64 material array while keeping gases transparent (`0`).
-/// Returns a zero-copy borrow when the chunk contains no visible liquid fluid.
+/// into the rendered S64 material array while keeping gases transparent (`0`) and
+/// masking any static `1x1x1` creature occupancy markers replaced by dynamic bodies.
+/// Returns a zero-copy borrow when the chunk contains neither visible fluid nor masked markers.
 fn effective_render_materials<'a>(
     chunk: &'a ChunkData,
     liquid_materials: &[bool],
+    hidden_indices: Option<&[usize]>,
 ) -> RenderMaterialBuf<'a> {
-    let Some(ext) = chunk.ext.as_deref() else {
+    let has_hidden = hidden_indices.is_some_and(|indices| !indices.is_empty());
+    let first_visible_fluid = chunk.ext.as_deref().and_then(|ext| {
+        (0..CHUNK_VOLUME).find(|&i| {
+            ext.fluid_level[i] > 0
+                && chunk.material[i] == 0
+                && is_liquid_material(liquid_materials, ext.fluid_type[i])
+        })
+    });
+    if first_visible_fluid.is_none() && !has_hidden {
         return RenderMaterialBuf::Borrowed(&chunk.material);
-    };
-    let mut first_visible = None;
-    for i in 0..CHUNK_VOLUME {
-        if ext.fluid_level[i] > 0
-            && chunk.material[i] == 0
-            && is_liquid_material(liquid_materials, ext.fluid_type[i])
-        {
-            first_visible = Some(i);
-            break;
+    }
+    let mut merged = chunk.material.clone();
+    if let (Some(start_idx), Some(ext)) = (first_visible_fluid, chunk.ext.as_deref()) {
+        for i in start_idx..CHUNK_VOLUME {
+            if ext.fluid_level[i] > 0
+                && merged[i] == 0
+                && is_liquid_material(liquid_materials, ext.fluid_type[i])
+            {
+                merged[i] = ext.fluid_type[i];
+            }
         }
     }
-    let Some(start_idx) = first_visible else {
-        return RenderMaterialBuf::Borrowed(&chunk.material);
-    };
-    let mut merged = chunk.material.clone();
-    for i in start_idx..CHUNK_VOLUME {
-        if ext.fluid_level[i] > 0
-            && merged[i] == 0
-            && is_liquid_material(liquid_materials, ext.fluid_type[i])
-        {
-            merged[i] = ext.fluid_type[i];
+    if let Some(indices) = hidden_indices {
+        for &idx in indices {
+            if idx < CHUNK_VOLUME {
+                merged[idx] = 0;
+            }
         }
     }
     RenderMaterialBuf::Owned(merged)
@@ -126,6 +136,9 @@ impl RenderBridge {
             generation: 0,
             last_rebuild_stats: PartialRebuildStats::default(),
             liquid_materials: build_liquid_material_table(),
+            hidden_creature_positions: FxHashSet::default(),
+            hidden_creature_indices: FxHashMap::default(),
+            creatures: CreatureDynamicRenderer::new(),
         }
     }
 
@@ -149,7 +162,11 @@ impl RenderBridge {
                     prepared.push((
                         coord,
                         dirty_mask,
-                        effective_render_materials(chunk, &self.liquid_materials),
+                        effective_render_materials(
+                            chunk,
+                            &self.liquid_materials,
+                            self.hidden_creature_indices.get(&coord).map(Vec::as_slice),
+                        ),
                     ));
                 }
                 // Dirtied and then gone: the chunk unloaded, so it must leave
@@ -220,7 +237,13 @@ impl RenderBridge {
                 (
                     entry.coord,
                     entry.l1_dirty_mask,
-                    effective_render_materials(&entry.data, &self.liquid_materials),
+                    effective_render_materials(
+                        &entry.data,
+                        &self.liquid_materials,
+                        self.hidden_creature_indices
+                            .get(&entry.coord)
+                            .map(Vec::as_slice),
+                    ),
                 )
             })
             .collect();
@@ -307,6 +330,91 @@ impl RenderBridge {
             self.presenter_synced = true;
         }
         presenter.flush_scene_arena(device, queue)
+    }
+
+    /// Synchronizes live creature snapshots into sculpted multi-voxel GPU dynamic bodies
+    /// while hiding their legacy `1x1x1` static occupancy markers from the terrain S64.
+    pub fn sync_creatures(
+        &mut self,
+        snapshots: &[CreatureRenderSnapshot],
+        world: &VoxelWorld,
+        presenter: &mut ComputePresenter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dt_seconds: f32,
+    ) {
+        let mut next_positions: FxHashSet<WorldPos> = FxHashSet::default();
+        for snap in snapshots {
+            next_positions.insert(snap.position);
+        }
+
+        if next_positions != self.hidden_creature_positions {
+            let mut affected_chunks: FxHashSet<ChunkCoord> = FxHashSet::default();
+            for pos in self
+                .hidden_creature_positions
+                .symmetric_difference(&next_positions)
+            {
+                affected_chunks.insert(pos.to_chunk_and_local().0);
+            }
+            self.hidden_creature_positions = next_positions;
+            self.hidden_creature_indices.clear();
+            for &pos in &self.hidden_creature_positions {
+                let (coord, local) = pos.to_chunk_and_local();
+                self.hidden_creature_indices
+                    .entry(coord)
+                    .or_default()
+                    .push(local.to_index());
+            }
+            let mut prepared: Vec<(ChunkCoord, RenderMaterialBuf<'_>)> = Vec::new();
+            for coord in affected_chunks {
+                if let Some(chunk) = world.get_chunk(coord) {
+                    prepared.push((
+                        coord,
+                        effective_render_materials(
+                            chunk,
+                            &self.liquid_materials,
+                            self.hidden_creature_indices.get(&coord).map(Vec::as_slice),
+                        ),
+                    ));
+                }
+            }
+            if !prepared.is_empty() {
+                let inputs: Vec<ChunkRebuildInput<'_>> = prepared
+                    .iter()
+                    .map(|(coord, material)| ChunkRebuildInput {
+                        coord: *coord,
+                        existing: self.resident.get(coord),
+                        material: material.as_array(),
+                        dirty_mask: L1_DIRTY_ALL,
+                        target_lod: S64Lod::L2,
+                    })
+                    .collect();
+                for result in rebuild_chunks_parallel(&inputs) {
+                    self.arena
+                        .upsert_chunk(result.coord, &result.s64)
+                        .expect("scene arena exceeded GPU voxel budget");
+                    self.resident.insert(result.coord, result.s64);
+                    self.pending_gpu_ops
+                        .insert(result.coord, PendingGpuOp::Upsert);
+                }
+                self.generation += 1;
+            }
+        }
+
+        self.creatures
+            .sync_to_presenter(snapshots, dt_seconds, presenter, device, queue);
+    }
+
+    /// Removes all creature dynamic bodies and clears marker masks when exiting a session.
+    pub fn clear_creatures(
+        &mut self,
+        presenter: &mut ComputePresenter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        self.hidden_creature_positions.clear();
+        self.hidden_creature_indices.clear();
+        self.creatures.clear(presenter, device, queue);
     }
 
     /// Mark the presenter's GPU scene arena out of sync (e.g. after clearing it

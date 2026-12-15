@@ -84,9 +84,10 @@ pub use probe::{InteractionProbe, ProbeReadback};
 pub use quality::{DynamicResolutionController, QualityTier, RenderScale};
 pub use reference::{
     DEFAULT_REFERENCE_MAX_BOUNCES, DEFAULT_REFERENCE_SPP, DEFAULT_WARMUP_FRAMES, LinearHdrImage,
-    LinearHdrMetrics, LinearHdrTolerance, ReferenceCamera, ReferenceConfig, ReferenceRenderer,
-    ReferenceSceneBuffers, ReferenceSceneData, SnapshotTest, SnapshotVerdict, agx_tonemap_rgb,
-    compare_linear_hdr, encode_diff_heatmap_png, encode_rgb8_png, luminance,
+    LinearHdrMetrics, LinearHdrTolerance, ReferenceAtmosphereBuffers, ReferenceCamera,
+    ReferenceConfig, ReferenceRenderer, ReferenceSceneBuffers, ReferenceSceneData, SnapshotTest,
+    SnapshotVerdict, agx_tonemap_rgb, compare_linear_hdr, encode_diff_heatmap_png, encode_rgb8_png,
+    luminance,
 };
 pub use restir::{
     DEFAULT_DI_INITIAL_CANDIDATES, DEFAULT_DI_MAX_TEMPORAL_M, DEFAULT_GI_MAX_TEMPORAL_M,

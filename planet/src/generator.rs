@@ -1411,7 +1411,7 @@ fn evaluate_tree_cell_candidate<'a>(
     }
 
     let sample = biome_sampler.sample_3d(planet, planet_biomes, r_hat, d_solid, surface_radius);
-    if sample.biome.vegetation_density <= 0.0 {
+    if sample.biome.vegetation_density <= 0.0 || sample.biome.tree_species.is_empty() {
         return None;
     }
 
@@ -1437,6 +1437,15 @@ fn evaluate_tree_cell_candidate<'a>(
     }
 
     let species = select_species_3d(sample.biome, vegetation, planet.seed, world_pos);
+    let min_temp_k = species
+        .growth_stages
+        .first()
+        .map_or(255.0, |stage| f32::from(stage.min_temperature));
+    // Enforce the ecological polar/alpine treeline: no trees grow below the species's
+    // physiological minimum temperature.
+    if sample.temperature_k < min_temp_k {
+        return None;
+    }
     let priority = terrain_hash_u64(planet.seed ^ SALT_TREE_PRIO, cx, cy, cz);
 
     Some(CandidateTreeAnchor {
@@ -2732,7 +2741,7 @@ mod tests {
     fn equatorial_insolation_exceeds_polar_insolation() {
         let registry = planets();
         let mut planet = registry.get_by_name("start").expect("start planet").clone();
-        // Use zero tilt so +/-Y are exact poles and +/-X, +/-Z are exact equator,
+        // Use zero tilt so +/-Z are exact poles and +/-X, +/-Y are exact equator,
         // and sample high enough to eliminate noise bias by averaging multiple angles.
         planet.axial_tilt_rad = 0.0;
         let biomes = biomes();
@@ -2745,7 +2754,7 @@ mod tests {
         let sample_r = planet.radius as f64 + 300.0;
 
         let mut pole_sum = 0.0_f32;
-        for dir in [[0.0, 1.0, 0.0], [0.0, -1.0, 0.0]] {
+        for dir in [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
             let p = world_along(&planet, dir, sample_r);
             let (c, l) = p.to_chunk_and_local();
             let v = generate_chunk(&planet, &biomes, &vegetation, &pois, c).get(l);
@@ -2757,8 +2766,8 @@ mod tests {
         for dir in [
             [1.0, 0.0, 0.0],
             [-1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
         ] {
             let p = world_along(&planet, dir, sample_r);
             let (c, l) = p.to_chunk_and_local();
@@ -2771,6 +2780,28 @@ mod tests {
             eq_avg > pole_avg + 20.0,
             "equator ({eq_avg:.2} K) should be substantially warmer than poles ({pole_avg:.2} K)"
         );
+    }
+
+    #[test]
+    fn polar_ice_caps_above_treeline_generate_no_trees() {
+        let registry = planets();
+        let planet = registry.get_by_name("start").expect("start planet");
+        let biomes = biomes();
+        let vegetation = vegetation();
+        let spin = planet.spin_axis();
+        #[expect(clippy::cast_precision_loss)]
+        let r = planet.radius as f64;
+        for sign in [1.0_f64, -1.0_f64] {
+            let pole_dir = [spin[0] * sign, spin[1] * sign, spin[2] * sign];
+            let p = world_along(planet, pole_dir, r);
+            let (chunk, _) = p.to_chunk_and_local();
+            let anchors = super::sample_tree_anchors_for_chunk(planet, &biomes, &vegetation, chunk);
+            assert!(
+                anchors.is_empty(),
+                "polar cap at {chunk:?} must not generate trees above the treeline, found {}",
+                anchors.len()
+            );
+        }
     }
 
     #[test]

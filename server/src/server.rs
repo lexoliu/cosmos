@@ -3021,7 +3021,7 @@ impl Server {
                 movement: MovementProfile {
                     speed: def.stats.speed,
                     can_translate: true,
-                    can_step_over_solids: true,
+                    can_step_over_solids: false,
                 },
                 sensors: SensorProfile {
                     sight_range: def.senses.sight_range,

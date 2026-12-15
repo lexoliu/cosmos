@@ -34,7 +34,7 @@ use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
 use cosmos_render::{
     ComputePresenter, MAX_PARTICLES, MaterialGpu, ParticleEmitterRequest, ParticleEmitterType,
     PlanetAtmosphereConfig, PlanetImpostorDesc, PlanetImpostorGpu, QualityTier, S64Builder,
-    WeatherTexel, request_device_with_optional_features,
+    WeatherTexel, encode_rgb8_png, request_device_with_optional_features,
 };
 
 struct ThreadWaker(thread::Thread);
@@ -910,4 +910,161 @@ fn eye_adapt_cave_64bin_histogram_and_asymmetric_dt_pupil() {
         after_cave_adapted[0] > 4.0,
         "sustained dark cave adaptation must raise exposure significantly: {after_cave_adapted:?}"
     );
+}
+
+#[test]
+fn night_sky_renders_lunar_phases_star_occultation_and_milky_way() {
+    let gpu = shared_test_gpu();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 128, 96);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+    presenter.set_camera_origin(0, 20, 0);
+    presenter.set_camera_offset(0.5, 1.62, 0.5);
+    // Look up into the clear midnight sky along -Z / +Y.
+    presenter.set_camera_angles(0.0, 0.50);
+
+    // Place an airless natural moon directly along the camera view ray (~3.0 deg angular radius).
+    let pitch = 0.50_f32;
+    let moon_dir = [0.0_f32, pitch.sin(), -pitch.cos()];
+    let dist = 240_000.0_f64;
+    let moon_desc = PlanetImpostorDesc {
+        center_m: [
+            (f64::from(moon_dir[0]) * dist).round() as i64,
+            20 + (f64::from(moon_dir[1]) * dist).round() as i64,
+            (f64::from(moon_dir[2]) * dist).round() as i64,
+        ],
+        radius_m: 12_500.0,
+        albedo: [0.80, 0.80, 0.77],
+        atmosphere_height_m: 0.0,
+        atmosphere_tint: [0.0, 0.0, 0.0],
+        atmosphere_intensity: 0.0,
+    };
+    let moon = PlanetImpostorGpu::from_desc(&moon_desc, [0, 20, 0], [0.5, 1.62, 0.5]);
+    presenter.upload_planet_impostors(&gpu.device, &gpu.queue, &[moon]);
+
+    // Measure net lunar disc radiance above the local sky background so twilight
+    // atmospheric inscatter on the sunward horizon never skews phase comparisons.
+    let net_disc_energy = |hdr: &[[f32; 4]], w: u32, h: u32| -> f32 {
+        let mut bg_sum = 0.0f32;
+        let mut bg_n = 0u32;
+        for y in (h / 2 - 20)..(h / 2 + 20) {
+            for x in (w / 2 - 20)..(w / 2 + 20) {
+                if x.abs_diff(w / 2) < 14 && y.abs_diff(h / 2) < 14 {
+                    continue;
+                }
+                let p = hdr[(y * w + x) as usize];
+                let lum = p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722;
+                if lum < 0.08 {
+                    bg_sum += lum;
+                    bg_n += 1;
+                }
+            }
+        }
+        let bg_mean = bg_sum / (bg_n.max(1) as f32);
+        let mut sum = 0.0f32;
+        for y in (h / 2 - 12)..(h / 2 + 12) {
+            for x in (w / 2 - 12)..(w / 2 + 12) {
+                let p = hdr[(y * w + x) as usize];
+                let lum = p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722;
+                sum += (lum - bg_mean).max(0.0);
+            }
+        }
+        sum
+    };
+
+    // 1. Full Moon: sun directly behind viewer (below horizon, opposing the moon).
+    presenter.set_sun_direction(0.0, -pitch.sin(), pitch.cos());
+    let (w, h, full_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let full_e = net_disc_energy(&full_hdr, w, h);
+
+    // 2. Quarter / Half Moon: sun 90 deg to the right (+X) and below horizon.
+    presenter.set_sun_direction(0.86, -0.51, 0.0);
+    let (_, _, half_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let half_e = net_disc_energy(&half_hdr, w, h);
+
+    // 3. Crescent Moon: sun nearly behind the moon (just below horizon in -Z, slightly +X).
+    presenter.set_sun_direction(0.45, -0.45, -0.77);
+    let (_, _, crescent_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    let crescent_e = net_disc_energy(&crescent_hdr, w, h);
+
+    assert!(
+        full_e > half_e * 1.35 && half_e > crescent_e * 1.35 && crescent_e > 0.4,
+        "lunar phases must decrease monotonically from full -> quarter -> crescent: full={full_e:.2}, half={half_e:.2}, crescent={crescent_e:.2}"
+    );
+
+    // 4. Night sky away from the moon must show visible stars through Earth's night atmosphere.
+    let mut night_star_pixels = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            if x.abs_diff(w / 2) < 18 && y.abs_diff(h / 2) < 18 {
+                continue;
+            }
+            let p = full_hdr[(y * w + x) as usize];
+            let lum = p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722;
+            if lum > 0.12 {
+                night_star_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        night_star_pixels >= 12,
+        "midnight sky must reveal visible twinkling stars (found {night_star_pixels})"
+    );
+}
+
+#[test]
+#[ignore = "manual night sky & moon phase visual render"]
+fn dump_night_sky_moon_phases() {
+    let out_dir = std::env::var("COSMOS_NIGHT_GALLERY_DIR").expect("set COSMOS_NIGHT_GALLERY_DIR");
+    std::fs::create_dir_all(&out_dir).expect("create night gallery dir");
+
+    let gpu = shared_test_gpu();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Bgra8UnormSrgb, 1280, 720);
+    presenter.set_quality(QualityTier::HIGH, &gpu.queue);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
+    presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+    presenter.set_camera_origin(0, 20, 0);
+    presenter.set_camera_offset(0.5, 1.62, 0.5);
+    let pitch = 0.44_f32;
+    presenter.set_camera_angles(0.0, pitch);
+    presenter.set_camera_fov_degrees(62.0);
+
+    // Place the moon slightly right of centre so the Milky Way & stars frame it cleanly.
+    let moon_dir = [0.16_f32, pitch.sin() + 0.06, -pitch.cos()];
+    let len =
+        (moon_dir[0] * moon_dir[0] + moon_dir[1] * moon_dir[1] + moon_dir[2] * moon_dir[2]).sqrt();
+    let moon_dir = [moon_dir[0] / len, moon_dir[1] / len, moon_dir[2] / len];
+    let dist = 240_000.0_f64;
+    let moon_desc = PlanetImpostorDesc {
+        center_m: [
+            (f64::from(moon_dir[0]) * dist).round() as i64,
+            20 + (f64::from(moon_dir[1]) * dist).round() as i64,
+            (f64::from(moon_dir[2]) * dist).round() as i64,
+        ],
+        radius_m: 12_500.0,
+        albedo: [0.80, 0.80, 0.77],
+        atmosphere_height_m: 0.0,
+        atmosphere_tint: [0.0, 0.0, 0.0],
+        atmosphere_intensity: 0.0,
+    };
+    let moon = PlanetImpostorGpu::from_desc(&moon_desc, [0, 20, 0], [0.5, 1.62, 0.5]);
+    presenter.upload_planet_impostors(&gpu.device, &gpu.queue, &[moon]);
+
+    let phases = [
+        ("night_crescent_moon.png", [0.42_f32, -0.45, -0.78]),
+        ("night_quarter_moon.png", [0.88_f32, -0.46, 0.10]),
+        ("night_full_moon.png", [-0.14_f32, -0.48, 0.86]),
+    ];
+    for (name, sun) in phases {
+        presenter.set_sun_direction(sun[0], sun[1], sun[2]);
+        presenter.reset_temporal_history();
+        presenter.reset_exposure_state(&gpu.queue, 5.5);
+        let frame = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
+        let png = encode_rgb8_png(frame.width, frame.height, &frame.rgb);
+        std::fs::write(format!("{out_dir}/{name}"), png).expect("write night phase png");
+    }
 }

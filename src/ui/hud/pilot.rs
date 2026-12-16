@@ -395,10 +395,12 @@ mod tests {
             telemetry: PilotHudTelemetry {
                 surface_speed_m_s: 185.0,
                 orbital_speed_m_s: 340.0,
+                vertical_speed_m_s: 14.2,
                 terrain_altitude_m: 14_250.0,
                 sea_level_altitude_m: 14_300.0,
                 fuel_remaining_kg: 780.0,
                 fuel_capacity_kg: 1000.0,
+                fuel_fraction: 0.78,
                 fuel_percent: 78.0,
                 horizon: ArtificialHorizon::default(),
                 throttle_fraction: 0.80,
@@ -412,8 +414,10 @@ mod tests {
                 atmosphere_density_kg_m3: 0.0,
                 active_soi_body_id: Some(1),
                 orbital,
+                target_planet_distance_m: Some(42_500.0),
             },
             speed_text: "340 m/s".to_owned(),
+            vertical_speed_text: "+14 m/s".to_owned(),
             altitude_text: "14250 m".to_owned(),
             fuel_text: "78%".to_owned(),
             throttle_bar_fraction: 0.80,
@@ -424,6 +428,7 @@ mod tests {
             gear_label: "Gear: UP".to_owned(),
             hover_label: "Hover: OFF".to_owned(),
             orbital_readout: None,
+            target_distance_text: Some("42.5 km".to_owned()),
         }
     }
 

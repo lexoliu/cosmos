@@ -15,10 +15,11 @@ use cosmos_core::material::{MaterialRegistry, Phase};
 use cosmos_core::poi::PoiRegistry;
 use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
-use cosmos_core::voxel::Voxel;
+use cosmos_core::signal::SignalBehavior;
+use cosmos_core::voxel::{MaterialId, Voxel};
 use cosmos_industry::{
-    ChunkAgriData, LogisticsState, MachineRegistry, MachineState, MechanicalState,
-    SignalNetworkState,
+    ChunkAgriData, GeneratorKind, LogisticsState, MachineRegistry, MachineState, MechanicalState,
+    PowerConsumer, PowerGridState, SignalNetworkState,
 };
 use cosmos_net::{PlayerId, SubscribeRegion, VoxelChange};
 use cosmos_physics::{BodyRegistry, GravityField as PhysicsGravityField, VoxelBody};
@@ -41,6 +42,11 @@ use crate::checksum::{PlayerDigestInput, WorldDigest, WorldDigestInputs, compute
 use crate::config::{EngineConfig, SimulationStages, TICK_DT_SECONDS};
 use crate::error::EngineError;
 use crate::fauna::{FaunaManager, FaunaPlayerTarget, PlanetaryFrame, ScentEnvironment};
+use crate::power_net::{
+    DEFAULT_SOLAR_TIME_OFFSET_TICKS, PowerGridSnapshot, PowerMaterialBindings,
+    attach_voxel_to_power_grid, effective_machine_demand_watts, scan_chunk_into_power_grid,
+    step_authoritative_machines,
+};
 use crate::protocol::{
     AcousticMediumKind, AudioCue, AudioListenerSnapshot, AudioSnapshot, AudioSourceSnapshot,
     BodyTransformSnapshot, CameraSnapshot, ChunkSnapshotEntry, ClientBroadcast, EngineCommand,
@@ -116,6 +122,10 @@ pub struct EngineWorld {
     signals: SignalNetworkState,
     agriculture: FxHashMap<ChunkCoord, ChunkAgriData>,
     machines_state: FxHashMap<WorldPos, MachineState>,
+    machine_work_accums: FxHashMap<WorldPos, f32>,
+    machine_materials: FxHashMap<WorldPos, MaterialId>,
+    power_bindings: PowerMaterialBindings,
+    solar_time_offset_ticks: u64,
     mechanical_state: FxHashMap<WorldPos, MechanicalState>,
     logistics_state: FxHashMap<WorldPos, LogisticsState>,
     script_runtime: ScriptRuntime,
@@ -195,6 +205,10 @@ impl EngineWorld {
             signals: SignalNetworkState::default(),
             agriculture: FxHashMap::default(),
             machines_state: FxHashMap::default(),
+            machine_work_accums: FxHashMap::default(),
+            machine_materials: FxHashMap::default(),
+            power_bindings: PowerMaterialBindings::new(),
+            solar_time_offset_ticks: DEFAULT_SOLAR_TIME_OFFSET_TICKS,
             mechanical_state: FxHashMap::default(),
             logistics_state: FxHashMap::default(),
             script_runtime,
@@ -287,6 +301,40 @@ impl EngineWorld {
     #[must_use]
     pub const fn machines_state(&self) -> &FxHashMap<WorldPos, MachineState> {
         &self.machines_state
+    }
+
+    /// Returns read-only access to the authoritative electrical [`PowerGridState`].
+    #[must_use]
+    pub const fn power_grid(&self) -> &PowerGridState {
+        &self.sim.power_grid
+    }
+
+    /// Returns read-only access to the config-driven [`PowerMaterialBindings`] table.
+    #[must_use]
+    pub const fn power_bindings(&self) -> &PowerMaterialBindings {
+        &self.power_bindings
+    }
+
+    /// Returns mutable access to the config-driven [`PowerMaterialBindings`] table.
+    pub const fn power_bindings_mut(&mut self) -> &mut PowerMaterialBindings {
+        &mut self.power_bindings
+    }
+
+    /// Builds an immutable deterministic [`PowerGridSnapshot`] of the current electrical grid.
+    #[must_use]
+    pub fn power_grid_snapshot(&self) -> PowerGridSnapshot {
+        PowerGridSnapshot::from_grid(&self.sim.power_grid)
+    }
+
+    /// Returns the deterministic solar clock offset in ticks added to `self.tick`.
+    #[must_use]
+    pub const fn solar_time_offset_ticks(&self) -> u64 {
+        self.solar_time_offset_ticks
+    }
+
+    /// Updates the deterministic solar clock offset in ticks used for planetary sun elevation.
+    pub const fn set_solar_time_offset_ticks(&mut self, offset_ticks: u64) {
+        self.solar_time_offset_ticks = offset_ticks;
     }
 
     /// Returns read-only access to the authoritative mechanical block states.
@@ -399,6 +447,7 @@ impl EngineWorld {
             players: &players,
             weather: &self.sim.weather,
             signals: &self.signals,
+            power: &self.sim.power_grid,
             agriculture: &self.agriculture,
         })
     }
@@ -484,6 +533,7 @@ impl EngineWorld {
         let body_snapshots = self.snapshot_bodies();
         let player_snapshots = self.snapshot_players();
         let weather_snapshot = self.snapshot_weather();
+        let power_snapshot = self.power_grid_snapshot();
         let resident_chunks = self.snapshot_resident_chunks();
         let unloaded_arc: Arc<[ChunkCoord]> = unloaded_chunks.as_slice().into();
 
@@ -518,6 +568,7 @@ impl EngineWorld {
             bodies: body_snapshots,
             players: player_snapshots,
             weather: weather_snapshot,
+            power: power_snapshot,
             camera: self.camera,
             summary,
         };
@@ -555,7 +606,10 @@ impl EngineWorld {
                 EngineCommand::QueryChecksum { .. }
                 | EngineCommand::QueryStats { .. }
                 | EngineCommand::QueryVoxel { .. }
-                | EngineCommand::QueryBody { .. } => {
+                | EngineCommand::QueryBody { .. }
+                | EngineCommand::QueryPowerGrid { .. }
+                | EngineCommand::QueryPowerNetworkAt { .. }
+                | EngineCommand::QueryMachine { .. } => {
                     meta.deferred_queries.push(command);
                 }
                 EngineCommand::StepOnce { reply } => {
@@ -650,6 +704,16 @@ impl EngineWorld {
                 let snapshot = self.sim.bodies.get(body_id).map(body_to_snapshot);
                 let _ = reply.send(snapshot);
             }
+            EngineCommand::QueryPowerGrid { reply } => {
+                let _ = reply.send(self.power_grid_snapshot());
+            }
+            EngineCommand::QueryPowerNetworkAt { pos, reply } => {
+                let snapshot = self.power_grid_snapshot();
+                let _ = reply.send(snapshot.network_at(pos).cloned());
+            }
+            EngineCommand::QueryMachine { pos, reply } => {
+                let _ = reply.send(self.machines_state.get(&pos).cloned());
+            }
             _ => {}
         }
     }
@@ -672,6 +736,15 @@ impl EngineWorld {
         );
         for chunk in generated {
             let coord = chunk.coord();
+            if scan_chunk_into_power_grid(
+                &chunk,
+                &self.power_bindings,
+                &self.materials,
+                &self.machines,
+                &mut self.sim.power_grid,
+            ) {
+                self.sim.active_chunks.activate(SimKind::Signal, coord);
+            }
             let arc = Arc::new(chunk.clone());
             self.voxels.insert_chunk(chunk);
             self.cow_chunks.insert(coord, arc);
@@ -710,6 +783,18 @@ impl EngineWorld {
             | EngineCommand::RemoveScript { .. } => {
                 self.apply_script_command(command, events);
             }
+            EngineCommand::BindPowerMaterial { .. }
+            | EngineCommand::RegisterPowerGenerator { .. }
+            | EngineCommand::SetPowerGeneratorEnabled { .. }
+            | EngineCommand::FuelPowerGenerator { .. }
+            | EngineCommand::RegisterPowerConsumer { .. }
+            | EngineCommand::RemovePowerNode { .. }
+            | EngineCommand::SetSolarTimeOffset { .. } => {
+                self.apply_power_command(&command, events);
+            }
+            EngineCommand::RegisterMachine { .. } | EngineCommand::RemoveMachine { .. } => {
+                self.apply_machine_command(command);
+            }
             EngineCommand::LoadChunk { coord } => self.explicit_load_queue.push(coord),
             EngineCommand::EvictChunk { coord } => self.explicit_evict_queue.push(coord),
             EngineCommand::ActivateSim { kind, coord } => {
@@ -743,6 +828,9 @@ impl EngineWorld {
             | EngineCommand::QueryStats { .. }
             | EngineCommand::QueryVoxel { .. }
             | EngineCommand::QueryBody { .. }
+            | EngineCommand::QueryPowerGrid { .. }
+            | EngineCommand::QueryPowerNetworkAt { .. }
+            | EngineCommand::QueryMachine { .. }
             | EngineCommand::StepOnce { .. }
             | EngineCommand::Shutdown => {}
         }
@@ -989,6 +1077,127 @@ impl EngineWorld {
         }
     }
 
+    fn apply_power_command(&mut self, command: &EngineCommand, events: &mut Vec<EngineEvent>) {
+        match *command {
+            EngineCommand::BindPowerMaterial { material, role } => {
+                if let Some(role) = role {
+                    self.power_bindings.bind(material, role);
+                } else {
+                    let _ = self.power_bindings.unbind(material);
+                }
+            }
+            EngineCommand::RegisterPowerGenerator { pos, state } => {
+                self.sim.power_grid.generators.insert(pos, state);
+                let (chunk_coord, _) = pos.to_chunk_and_local();
+                self.sim
+                    .active_chunks
+                    .activate(SimKind::Signal, chunk_coord);
+            }
+            EngineCommand::SetPowerGeneratorEnabled { pos, enabled } => {
+                if let Some(gen_state) = self.sim.power_grid.generators.get_mut(&pos) {
+                    gen_state.enabled = enabled;
+                } else {
+                    events.push(EngineEvent::CommandRejected {
+                        player_id: None,
+                        reason: "no registered generator at target position".to_owned(),
+                    });
+                }
+            }
+            EngineCommand::FuelPowerGenerator { pos, energy_joules } => {
+                if !energy_joules.is_finite() || energy_joules <= 0.0 {
+                    events.push(EngineEvent::CommandRejected {
+                        player_id: None,
+                        reason: "fuel energy must be finite and positive".to_owned(),
+                    });
+                    return;
+                }
+                let Some(gen_state) = self.sim.power_grid.generators.get_mut(&pos) else {
+                    events.push(EngineEvent::CommandRejected {
+                        player_id: None,
+                        reason: "no registered generator at target position".to_owned(),
+                    });
+                    return;
+                };
+                if matches!(gen_state.kind, GeneratorKind::Solar { .. }) {
+                    events.push(EngineEvent::CommandRejected {
+                        player_id: None,
+                        reason: "solar generators do not accept fuel".to_owned(),
+                    });
+                    return;
+                }
+                gen_state.insert_fuel(energy_joules);
+            }
+            EngineCommand::RegisterPowerConsumer { pos, consumer } => {
+                self.sim.power_grid.consumers.insert(pos, consumer);
+                let (chunk_coord, _) = pos.to_chunk_and_local();
+                self.sim
+                    .active_chunks
+                    .activate(SimKind::Signal, chunk_coord);
+            }
+            EngineCommand::RemovePowerNode { pos } => {
+                let _ = self.sim.power_grid.remove_node(pos);
+                let (chunk_coord, _) = pos.to_chunk_and_local();
+                self.sim
+                    .active_chunks
+                    .activate(SimKind::Signal, chunk_coord);
+            }
+            EngineCommand::SetSolarTimeOffset { offset_ticks } => {
+                self.solar_time_offset_ticks = offset_ticks;
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_machine_command(&mut self, command: EngineCommand) {
+        match command {
+            EngineCommand::RegisterMachine {
+                pos,
+                machine_material,
+                state,
+                demand_watts,
+            } => {
+                let effective_demand = demand_watts.map_or_else(
+                    || {
+                        effective_machine_demand_watts(
+                            &state,
+                            machine_material,
+                            &self.machines,
+                            &self.recipes,
+                        )
+                    },
+                    |w| if w.is_finite() { w.max(0.0) } else { 0.0 },
+                );
+                self.machines_state.insert(pos, state);
+                self.machine_materials.insert(pos, machine_material);
+                self.machine_work_accums.insert(pos, 0.0);
+                if effective_demand > 0.0 {
+                    self.sim.power_grid.consumers.insert(
+                        pos,
+                        PowerConsumer {
+                            demand_watts: effective_demand,
+                            active: true,
+                        },
+                    );
+                    let (chunk_coord, _) = pos.to_chunk_and_local();
+                    self.sim
+                        .active_chunks
+                        .activate(SimKind::Signal, chunk_coord);
+                } else {
+                    self.sim.power_grid.consumers.remove(&pos);
+                    self.sim.power_grid.consumer_satisfaction.remove(&pos);
+                }
+            }
+            EngineCommand::RemoveMachine { pos } => {
+                self.machines_state.remove(&pos);
+                self.machine_materials.remove(&pos);
+                self.machine_work_accums.remove(&pos);
+                self.sim.power_grid.consumers.remove(&pos);
+                self.sim.power_grid.consumer_satisfaction.remove(&pos);
+            }
+            _ => {}
+        }
+    }
+
     fn within_player_reach(&self, player_id: PlayerId, target: WorldPos) -> bool {
         let Some(player) = self.players.get(&player_id) else {
             return false;
@@ -1008,6 +1217,7 @@ impl EngineWorld {
         dirty_masks: &mut FxHashMap<ChunkCoord, L1DirtyMask>,
     ) {
         let (chunk_coord, local_pos) = pos.to_chunk_and_local();
+        let prev_material = self.voxels.get_voxel(pos).material;
         let _ = self.voxels.set_voxel(pos, voxel);
         let mask = dirty_masks.entry(chunk_coord).or_insert(L1_DIRTY_EMPTY);
         l1_set_dirty(mask, local_pos);
@@ -1022,6 +1232,32 @@ impl EngineWorld {
             pos,
             material: voxel.material,
         });
+
+        // Synchronize power-grid / machine attachment whenever a voxel's material changes.
+        if prev_material != voxel.material {
+            let was_builtin_wire = self
+                .materials
+                .get(prev_material)
+                .is_some_and(|def| matches!(def.signal, SignalBehavior::Wire { .. }));
+            let was_power_node = self.sim.power_grid.remove_node(pos);
+            self.machines_state.remove(&pos);
+            self.machine_work_accums.remove(&pos);
+            self.machine_materials.remove(&pos);
+
+            let attached = attach_voxel_to_power_grid(
+                pos,
+                voxel.material,
+                &self.power_bindings,
+                &self.materials,
+                &self.machines,
+                &mut self.sim.power_grid,
+            );
+            if was_builtin_wire || was_power_node || attached {
+                self.sim
+                    .active_chunks
+                    .activate(SimKind::Signal, chunk_coord);
+            }
+        }
 
         // Wake relevant local simulation subsystems around mutated voxel.
         self.sim.activate_mutated_chunk(chunk_coord);
@@ -1174,6 +1410,15 @@ impl EngineWorld {
         let count = generated.len();
         for chunk in generated {
             let coord = chunk.coord();
+            if scan_chunk_into_power_grid(
+                &chunk,
+                &self.power_bindings,
+                &self.materials,
+                &self.machines,
+                &mut self.sim.power_grid,
+            ) {
+                self.sim.active_chunks.activate(SimKind::Signal, coord);
+            }
             self.voxels.insert_chunk(chunk);
             dirty_masks.insert(coord, L1_DIRTY_ALL);
         }
@@ -1244,6 +1489,12 @@ impl EngineWorld {
         } else {
             self.voxels.recycle_chunk(removed);
         }
+        self.machines_state
+            .retain(|pos, _| pos.to_chunk_and_local().0 != coord);
+        self.machine_work_accums
+            .retain(|pos, _| pos.to_chunk_and_local().0 != coord);
+        self.machine_materials
+            .retain(|pos, _| pos.to_chunk_and_local().0 != coord);
         self.sim.evict_chunk(coord);
         true
     }
@@ -1270,6 +1521,24 @@ impl EngineWorld {
     }
 
     fn step_industry(&mut self, dirty_masks: &mut FxHashMap<ChunkCoord, L1DirtyMask>) {
+        let solar_tick = self.tick.wrapping_add(self.solar_time_offset_ticks);
+        let _ = self.sim.step_power_grid(
+            &self.voxels,
+            &self.materials,
+            &self.active_planet,
+            solar_tick,
+            TICK_DT_SECONDS,
+        );
+        step_authoritative_machines(
+            &mut self.machines_state,
+            &mut self.machine_work_accums,
+            &self.machine_materials,
+            &self.sim.power_grid,
+            &self.machines,
+            &self.recipes,
+            &self.items,
+        );
+
         let agri_coords = sorted_active(&self.sim.active_chunks, SimKind::Agriculture);
         let _ = AuthoritativeSimulation::step_agriculture_chunks(
             &mut self.voxels,

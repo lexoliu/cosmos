@@ -35,5 +35,7 @@ pub mod save;
 pub mod scripting;
 /// Persisted client settings, keybindings, and settings UI state.
 pub mod settings;
+/// Dynamic GPU renderer bridge for mobile voxel ships.
+pub mod ship_render;
 pub mod streaming;
 pub mod world_time;

@@ -1,15 +1,19 @@
 //! Voxel ship boarding, control seats, thruster/RCS wrenches, dynamic fuel mass,
 //! wing-voxel aerodynamics with stall, and 6-DoF atmosphere-to-orbit flight control.
 
+use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use glam::{DMat3, DQuat, DVec3};
+use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 
 use cosmos_core::coord::WorldPos;
 use cosmos_core::material::MaterialRegistry;
+use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_voxel::VoxelWorld;
 
-use crate::body::{FACE_NORMALS, SurfaceVoxel, VoxelBody};
+use crate::body::{FACE_NORMALS, FACE_OFFSETS, SurfaceVoxel, VoxelBody};
 use crate::gravity::{DEFAULT_DRAG_COEFFICIENT, GravityField, MediumSample, MediumSampler};
 use crate::mass::{
     MassProperties, VOXEL_VOLUME_M3, point_mass_inertia, symmetrize, voxel_self_inertia,
@@ -27,6 +31,24 @@ pub const DEFAULT_SEA_LEVEL_DENSITY_KG_M3: f64 = 1.225;
 
 /// Minimum dynamic pressure (`Pa`) below which wing lift stalls smoothly to zero.
 pub const DEFAULT_MIN_DYNAMIC_PRESSURE_PA: f64 = 2.0;
+
+/// Default upper bound on connected voxels included when assembling a world ship.
+pub const DEFAULT_MAX_SHIP_VOXELS: usize = 4096;
+
+/// Default propellant mass capacity per assembled [`FuelTank`] voxel (`kg`).
+pub const DEFAULT_FUEL_CAPACITY_PER_TANK_KG: f64 = 10_000.0;
+
+/// Default specific impulse `I_sp` of assembled main thrusters (`s`).
+pub const DEFAULT_ASSEMBLED_THRUSTER_ISP_S: f64 = 450.0;
+
+/// Minimum surface thrust-to-weight ratio (at 1g) guaranteed for assembled fueled ships.
+pub const DEFAULT_ASSEMBLED_MIN_TWR: f64 = 2.5;
+
+/// Minimum base thrust magnitude per assembled main thruster voxel (`N`).
+pub const DEFAULT_ASSEMBLED_BASE_THRUST_N: f64 = 150_000.0;
+
+/// Default lifting planform area per assembled [`WingVoxel`] (`m²`).
+pub const DEFAULT_ASSEMBLED_WING_AREA_M2: f64 = 4.0;
 
 /// Active player input focus switched upon boarding or exiting a control seat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -77,6 +99,21 @@ pub enum FlightError {
         /// Actual [`VoxelBody::id`] passed by the caller.
         actual: u64,
     },
+    /// No control seat voxel exists at the requested assembly origin.
+    #[error("no control seat material at world voxel {0:?}")]
+    NoControlSeat(WorldPos),
+    /// Assembly did not find any ship voxels to detach.
+    #[error("ship assembly contains no voxels")]
+    EmptyShip,
+    /// Connected ship component exceeded the configured maximum voxel count.
+    #[error("connected ship exceeds maximum size of {max_voxels} voxels")]
+    ShipTooLarge {
+        /// Configured upper bound on connected ship voxels.
+        max_voxels: usize,
+    },
+    /// Landed ship did not satisfy velocity, clearance, or ground-support criteria for anchoring.
+    #[error("ship cannot be re-anchored to the static voxel world in its current state")]
+    NotAnchorable,
 }
 
 /// A pilot control seat placed on a [`VoxelBody`] at a body-local voxel coordinate.
@@ -358,6 +395,12 @@ impl PlanetaryAtmosphere {
                 velocity_m_s: self.wind_velocity_m_s,
             }
         }
+    }
+}
+
+impl MediumSampler for PlanetaryAtmosphere {
+    fn sample_medium(&self, world_pos: DVec3) -> MediumSample {
+        self.sample_at_world_pos(world_pos)
     }
 }
 
@@ -1862,4 +1905,1101 @@ fn compute_buoyancy_from_occupied(
     }
 
     (total_force, total_torque)
+}
+
+/// Functional role of a placed voxel block during world-to-ship assembly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShipBlockRole {
+    /// Pilot [`ControlSeat`] voxel serving as boarding and assembly origin.
+    ControlSeat,
+    /// Propulsion [`ThrusterBlock`] engine voxel.
+    Thruster,
+    /// Propellant [`FuelTank`] voxel.
+    FuelTank,
+    /// Aerodynamic lifting [`WingVoxel`] block.
+    Wing,
+    /// Structural hull voxel (non-terrain man-made building material).
+    Hull,
+}
+
+/// Classifies a voxel [`MaterialId`] into a ship component role, or `None` for air,
+/// fluids, and natural planetary terrain that must terminate flood-fill traversal.
+pub trait ShipBlockClassifier {
+    /// Returns the functional [`ShipBlockRole`] for `material`, or `None` if non-ship.
+    fn classify(&self, material: MaterialId) -> Option<ShipBlockRole>;
+}
+
+/// Material-ID configuration mapping placed world voxels to ship component roles.
+///
+/// Asset material IDs are supplied by callers (e.g. from `assets/materials.toml`)
+/// rather than hardcoded in `cosmos-physics`, keeping physics decoupled from content IDs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShipMaterialConfig {
+    /// Material IDs recognized as pilot [`ControlSeat`] blocks.
+    pub control_seat_materials: Vec<MaterialId>,
+    /// Material IDs recognized as main propulsion [`ThrusterBlock`]s.
+    pub thruster_materials: Vec<MaterialId>,
+    /// Material IDs recognized as [`FuelTank`] blocks.
+    pub fuel_tank_materials: Vec<MaterialId>,
+    /// Material IDs recognized as aerodynamic [`WingVoxel`] blocks.
+    pub wing_materials: Vec<MaterialId>,
+    /// Material IDs recognized as structural hull blocks (never natural terrain).
+    pub hull_materials: Vec<MaterialId>,
+    /// Maximum connected voxel count allowed in a single assembled ship.
+    pub max_voxels: usize,
+    /// Propellant storage capacity per fuel tank voxel in kilograms (`kg`).
+    pub fuel_capacity_per_tank_kg: f64,
+    /// Initial propellant fill fraction in `[0.0, 1.0]` on assembly.
+    pub initial_fuel_fraction: f64,
+    /// Specific impulse `I_sp` of assembled main thrusters in seconds (`s`).
+    pub thruster_isp_s: f64,
+    /// Minimum target surface thrust-to-weight ratio (at 1g) for assembled fueled ships.
+    pub min_surface_twr: f64,
+    /// Minimum thrust per main thruster voxel in newtons (`N`).
+    pub base_thrust_per_thruster_n: f64,
+    /// Effective aerodynamic lifting area per wing voxel in square metres (`m²`).
+    pub wing_area_per_voxel_m2: f64,
+    /// Whether to equip balanced symmetric RCS nozzles around the hull for 6-DoF control.
+    pub auto_equip_rcs: bool,
+}
+
+impl ShipMaterialConfig {
+    /// Creates a configuration from single material IDs for each ship role.
+    ///
+    /// Pass `0` for any optional role (such as `wing`) to leave that role empty.
+    #[must_use]
+    pub fn new(
+        control_seat: MaterialId,
+        thruster: MaterialId,
+        fuel_tank: MaterialId,
+        wing: MaterialId,
+        hull: MaterialId,
+    ) -> Self {
+        let non_zero = |id: MaterialId| if id == 0 { Vec::new() } else { vec![id] };
+        Self {
+            control_seat_materials: non_zero(control_seat),
+            thruster_materials: non_zero(thruster),
+            fuel_tank_materials: non_zero(fuel_tank),
+            wing_materials: non_zero(wing),
+            hull_materials: non_zero(hull),
+            max_voxels: DEFAULT_MAX_SHIP_VOXELS,
+            fuel_capacity_per_tank_kg: DEFAULT_FUEL_CAPACITY_PER_TANK_KG,
+            initial_fuel_fraction: 1.0,
+            thruster_isp_s: DEFAULT_ASSEMBLED_THRUSTER_ISP_S,
+            min_surface_twr: DEFAULT_ASSEMBLED_MIN_TWR,
+            base_thrust_per_thruster_n: DEFAULT_ASSEMBLED_BASE_THRUST_N,
+            wing_area_per_voxel_m2: DEFAULT_ASSEMBLED_WING_AREA_M2,
+            auto_equip_rcs: true,
+        }
+    }
+
+    /// Appends additional structural hull material IDs (ignoring `0`).
+    #[must_use]
+    pub fn with_hull_materials(mut self, extra: impl IntoIterator<Item = MaterialId>) -> Self {
+        for id in extra {
+            if id != 0 && !self.hull_materials.contains(&id) {
+                self.hull_materials.push(id);
+            }
+        }
+        self
+    }
+
+    /// Appends additional thruster material IDs (ignoring `0`).
+    #[must_use]
+    pub fn with_thruster_materials(mut self, extra: impl IntoIterator<Item = MaterialId>) -> Self {
+        for id in extra {
+            if id != 0 && !self.thruster_materials.contains(&id) {
+                self.thruster_materials.push(id);
+            }
+        }
+        self
+    }
+
+    /// Appends additional fuel tank material IDs (ignoring `0`).
+    #[must_use]
+    pub fn with_fuel_tank_materials(mut self, extra: impl IntoIterator<Item = MaterialId>) -> Self {
+        for id in extra {
+            if id != 0 && !self.fuel_tank_materials.contains(&id) {
+                self.fuel_tank_materials.push(id);
+            }
+        }
+        self
+    }
+
+    /// Appends additional wing material IDs (ignoring `0`).
+    #[must_use]
+    pub fn with_wing_materials(mut self, extra: impl IntoIterator<Item = MaterialId>) -> Self {
+        for id in extra {
+            if id != 0 && !self.wing_materials.contains(&id) {
+                self.wing_materials.push(id);
+            }
+        }
+        self
+    }
+
+    /// Sets the maximum connected voxel count allowed during assembly.
+    #[must_use]
+    pub const fn with_max_voxels(mut self, max_voxels: usize) -> Self {
+        self.max_voxels = max_voxels;
+        self
+    }
+
+    /// Sets the propellant capacity per fuel tank voxel in kilograms (`kg`).
+    #[must_use]
+    pub const fn with_fuel_capacity_per_tank_kg(mut self, capacity_kg: f64) -> Self {
+        self.fuel_capacity_per_tank_kg = capacity_kg.max(0.0);
+        self
+    }
+
+    /// Sets the initial fuel fill fraction in `[0.0, 1.0]` when assembling fuel tanks.
+    #[must_use]
+    pub const fn with_initial_fuel_fraction(mut self, fraction: f64) -> Self {
+        self.initial_fuel_fraction = fraction.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Sets the minimum surface thrust-to-weight ratio guaranteed at 1g.
+    #[must_use]
+    pub const fn with_min_surface_twr(mut self, min_twr: f64) -> Self {
+        self.min_surface_twr = min_twr.max(0.0);
+        self
+    }
+}
+
+impl ShipBlockClassifier for ShipMaterialConfig {
+    fn classify(&self, material: MaterialId) -> Option<ShipBlockRole> {
+        if material == 0 {
+            return None;
+        }
+        if self.control_seat_materials.contains(&material) {
+            Some(ShipBlockRole::ControlSeat)
+        } else if self.thruster_materials.contains(&material) {
+            Some(ShipBlockRole::Thruster)
+        } else if self.fuel_tank_materials.contains(&material) {
+            Some(ShipBlockRole::FuelTank)
+        } else if self.wing_materials.contains(&material) {
+            Some(ShipBlockRole::Wing)
+        } else if self.hull_materials.contains(&material) {
+            Some(ShipBlockRole::Hull)
+        } else {
+            None
+        }
+    }
+}
+
+/// Collects the 6-connected ship voxel component rooted at `seat_world_pos` using a bounded
+/// deterministic breadth-first search.
+///
+/// Stops immediately at any voxel whose material is classified as `None` (air, fluids, or
+/// natural planetary terrain such as stone, dirt, grass, sand, or wood) so assembly can never
+/// detach planetary terrain.
+///
+/// # Errors
+///
+/// Returns [`FlightError::NoControlSeat`] if `seat_world_pos` does not contain a control seat,
+/// or [`FlightError::ShipTooLarge`] if the connected ship exceeds `max_voxels`.
+pub fn collect_connected_ship_voxels<F>(
+    seat_world_pos: WorldPos,
+    max_voxels: usize,
+    classifier: &dyn ShipBlockClassifier,
+    mut get_material: F,
+) -> Result<Vec<(WorldPos, MaterialId)>, FlightError>
+where
+    F: FnMut(WorldPos) -> Option<MaterialId>,
+{
+    let Some(seat_mat) = get_material(seat_world_pos) else {
+        return Err(FlightError::NoControlSeat(seat_world_pos));
+    };
+    if classifier.classify(seat_mat) != Some(ShipBlockRole::ControlSeat) {
+        return Err(FlightError::NoControlSeat(seat_world_pos));
+    }
+
+    let limit = max_voxels.max(1);
+    let mut visited = FxHashSet::default();
+    let mut queue = VecDeque::new();
+    let mut collected = Vec::new();
+
+    visited.insert(seat_world_pos);
+    queue.push_back((seat_world_pos, seat_mat));
+
+    while let Some((wp, mat)) = queue.pop_front() {
+        if collected.len() >= limit {
+            return Err(FlightError::ShipTooLarge { max_voxels: limit });
+        }
+        collected.push((wp, mat));
+
+        for &(dx, dy, dz) in &FACE_OFFSETS {
+            let next = WorldPos {
+                x: wp.x + dx,
+                y: wp.y + dy,
+                z: wp.z + dz,
+            };
+            if !visited.insert(next) {
+                continue;
+            }
+            if let Some(next_mat) = get_material(next)
+                && classifier.classify(next_mat).is_some()
+            {
+                queue.push_back((next, next_mat));
+            }
+        }
+    }
+
+    collected.sort_by_key(|(wp, _)| world_morton_key(*wp));
+    Ok(collected)
+}
+
+/// Assembles a live [`VoxelBody`] and [`ShipAssembly`] from a set of placed world voxels
+/// rooted at `seat_world_pos`.
+///
+/// Runs a bounded connected-component BFS from `seat_world_pos` using `config` so only
+/// connected ship materials are included (ignoring natural terrain and disconnected voxels),
+/// auto-detects control seats, fuel tanks, wings, and main thrusters, orients thrust along
+/// the natural thruster-to-seat axis (e.g. `+Y` for vertical rockets, `-Z` for spaceplanes),
+/// and scales main thrust to reliably exceed `config.min_surface_twr` (default `2.5 > 2.0`)
+/// on Terra when fueled.
+///
+/// # Errors
+///
+/// Returns [`FlightError`] if `seat_world_pos` is not a control seat, the connected ship
+/// exceeds `config.max_voxels`, or no voxels are present.
+#[allow(clippy::cast_precision_loss)]
+pub fn assemble_ship_from_voxels(
+    seat_world_pos: WorldPos,
+    voxels: &[(WorldPos, MaterialId)],
+    config: &ShipMaterialConfig,
+    materials: &MaterialRegistry,
+    body_id: u64,
+) -> Result<(VoxelBody, ShipAssembly), FlightError> {
+    let mut grid: FxHashMap<WorldPos, MaterialId> = FxHashMap::default();
+    for &(wp, mat) in voxels {
+        if mat != 0 {
+            grid.insert(wp, mat);
+        }
+    }
+
+    let connected =
+        collect_connected_ship_voxels(seat_world_pos, config.max_voxels, config, |wp| {
+            grid.get(&wp).copied()
+        })?;
+    if connected.is_empty() {
+        return Err(FlightError::EmptyShip);
+    }
+
+    let mut body = VoxelBody::new(body_id);
+    body.position = DVec3::new(
+        seat_world_pos.x as f64,
+        seat_world_pos.y as f64,
+        seat_world_pos.z as f64,
+    );
+    body.rotation = DQuat::IDENTITY;
+
+    let mut seat_locals = Vec::new();
+    let mut thruster_locals = Vec::new();
+    let mut tank_locals = Vec::new();
+    let mut wing_locals = Vec::new();
+    let mut centroid_sum = DVec3::ZERO;
+
+    for &(world_wp, mat) in &connected {
+        let local_wp = WorldPos {
+            x: world_wp.x - seat_world_pos.x,
+            y: world_wp.y - seat_world_pos.y,
+            z: world_wp.z - seat_world_pos.z,
+        };
+        body.set_voxel_material(local_wp, mat);
+        centroid_sum += voxel_center_dvec3(local_wp);
+
+        match config.classify(mat) {
+            Some(ShipBlockRole::ControlSeat) => seat_locals.push(local_wp),
+            Some(ShipBlockRole::Thruster) => thruster_locals.push(local_wp),
+            Some(ShipBlockRole::FuelTank) => tank_locals.push(local_wp),
+            Some(ShipBlockRole::Wing) => wing_locals.push(local_wp),
+            Some(ShipBlockRole::Hull) | None => {}
+        }
+    }
+
+    let centroid = centroid_sum / connected.len() as f64;
+    let (forward_local, up_local) = infer_ship_axes(&thruster_locals, centroid);
+
+    let mut ship = ShipAssembly::with_axes(body_id, forward_local, up_local)?;
+    for local_wp in seat_locals {
+        ship.add_seat(ControlSeat::new(local_wp, forward_local, up_local)?);
+    }
+
+    let initial_fuel = config.fuel_capacity_per_tank_kg * config.initial_fuel_fraction;
+    for local_wp in tank_locals {
+        ship.add_fuel_tank(FuelTank::new(
+            local_wp,
+            config.fuel_capacity_per_tank_kg,
+            initial_fuel,
+        ));
+    }
+
+    for local_wp in wing_locals {
+        ship.add_wing(WingVoxel::new(
+            local_wp,
+            forward_local,
+            up_local,
+            config.wing_area_per_voxel_m2,
+        )?);
+    }
+
+    // Synchronize wet mass (dry hull + initial propellant) to scale thruster authority for 1g liftoff.
+    let wet_props = ship.sync_mass_properties(&mut body, materials)?;
+    let wet_weight_n = wet_props.mass * STANDARD_GRAVITY_M_S2;
+
+    if !thruster_locals.is_empty() {
+        let count = thruster_locals.len() as f64;
+        let required_per_thruster = (wet_weight_n * config.min_surface_twr) / count;
+        let thrust_n = config.base_thrust_per_thruster_n.max(required_per_thruster);
+        for local_wp in thruster_locals {
+            ship.add_thruster(ThrusterBlock::new(
+                local_wp,
+                forward_local,
+                thrust_n,
+                config.thruster_isp_s,
+                ThrusterKind::Main,
+            )?);
+        }
+    }
+
+    if config.auto_equip_rcs {
+        equip_balanced_rcs_and_reaction_wheel(&mut ship, &body);
+    }
+
+    ship.sync_mass_properties(&mut body, materials)?;
+    Ok((body, ship))
+}
+
+/// Assembles a live [`VoxelBody`] and [`ShipAssembly`] directly from a [`VoxelWorld`],
+/// returning `(body, ship, detached_world_voxels)` so the caller can clear those voxels
+/// from the static world upon liftoff.
+///
+/// # Errors
+///
+/// Returns [`FlightError`] if `seat_world_pos` is not a control seat or the connected ship
+/// exceeds `config.max_voxels`.
+pub fn assemble_ship_from_world(
+    world: &VoxelWorld,
+    seat_world_pos: WorldPos,
+    config: &ShipMaterialConfig,
+    materials: &MaterialRegistry,
+    body_id: u64,
+) -> Result<(VoxelBody, ShipAssembly, Vec<WorldPos>), FlightError> {
+    let connected =
+        collect_connected_ship_voxels(seat_world_pos, config.max_voxels, config, |wp| {
+            let mat = world.get_voxel(wp).material;
+            (mat != 0).then_some(mat)
+        })?;
+    let source_positions = connected.iter().map(|&(wp, _)| wp).collect();
+    let (body, ship) =
+        assemble_ship_from_voxels(seat_world_pos, &connected, config, materials, body_id)?;
+    Ok((body, ship, source_positions))
+}
+
+/// Velocity and ground-support thresholds required before re-anchoring a landed ship
+/// back into the static [`VoxelWorld`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnchorCriteria {
+    /// Maximum allowed linear speed in `m/s` (default `2.0 m/s`).
+    pub max_linear_speed_m_s: f64,
+    /// Maximum allowed angular speed in `rad/s` (default `0.35 rad/s`).
+    pub max_angular_speed_rad_s: f64,
+    /// When `true`, at least one snapped ship voxel must be 6-adjacent to solid world terrain.
+    pub require_adjacent_support: bool,
+}
+
+impl Default for AnchorCriteria {
+    fn default() -> Self {
+        Self {
+            max_linear_speed_m_s: 2.0,
+            max_angular_speed_rad_s: 0.35,
+            require_adjacent_support: true,
+        }
+    }
+}
+
+/// Projects all occupied voxels of `body` into snapped integer world voxel coordinates
+/// in deterministic Morton order.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn disassemble_ship_to_world_voxels(body: &VoxelBody) -> Vec<(WorldPos, MaterialId)> {
+    let mut occupied = FxHashMap::default();
+    for local_wp in body.occupied_voxels_morton() {
+        let mat = body.get_voxel_material(local_wp);
+        if mat == 0 {
+            continue;
+        }
+        let world_center = body.local_to_world(voxel_center_dvec3(local_wp));
+        let snapped = WorldPos {
+            x: world_center.x.floor() as i64,
+            y: world_center.y.floor() as i64,
+            z: world_center.z.floor() as i64,
+        };
+        occupied.entry(snapped).or_insert(mat);
+    }
+    let mut result: Vec<(WorldPos, MaterialId)> = occupied.into_iter().collect();
+    result.sort_by_key(|(wp, _)| world_morton_key(*wp));
+    result
+}
+
+/// Checks whether a landed [`VoxelBody`] satisfies speed, non-overlap, and optional
+/// ground-support criteria to be re-anchored into `world`.
+#[must_use]
+pub fn can_anchor_to_world(body: &VoxelBody, world: &VoxelWorld, criteria: AnchorCriteria) -> bool {
+    if body.velocity.length() > criteria.max_linear_speed_m_s
+        || body.angular_velocity.length() > criteria.max_angular_speed_rad_s
+    {
+        return false;
+    }
+    let snapped = disassemble_ship_to_world_voxels(body);
+    if snapped.is_empty() {
+        return false;
+    }
+    let mut has_support = !criteria.require_adjacent_support;
+    for &(wp, _) in &snapped {
+        if world.get_voxel(wp).material != 0 {
+            return false;
+        }
+        if !has_support {
+            for &(dx, dy, dz) in &FACE_OFFSETS {
+                let neighbor = WorldPos {
+                    x: wp.x + dx,
+                    y: wp.y + dy,
+                    z: wp.z + dz,
+                };
+                if world.get_voxel(neighbor).material != 0 {
+                    has_support = true;
+                    break;
+                }
+            }
+        }
+    }
+    has_support
+}
+
+/// Re-anchors a landed [`VoxelBody`] back into static [`VoxelWorld`] voxels when it
+/// satisfies `criteria`, returning the placed `(WorldPos, MaterialId)` pairs.
+///
+/// # Errors
+///
+/// Returns [`FlightError::NotAnchorable`] if `can_anchor_to_world` evaluates to `false`.
+pub fn anchor_ship_to_world(
+    body: &VoxelBody,
+    world: &mut VoxelWorld,
+    criteria: AnchorCriteria,
+) -> Result<Vec<(WorldPos, MaterialId)>, FlightError> {
+    if !can_anchor_to_world(body, world, criteria) {
+        return Err(FlightError::NotAnchorable);
+    }
+    let placed = disassemble_ship_to_world_voxels(body);
+    for &(wp, mat) in &placed {
+        world.set_voxel(wp, Voxel::solid(mat));
+    }
+    Ok(placed)
+}
+
+/// Infers canonical `(forward, up)` ship-local axes from thruster positions relative to the
+/// seat/hull centroid, snapping to the dominant cardinal axis so vertical rockets thrust
+/// straight up (`+Y`) and horizontal craft thrust along their nose axis (e.g. `-Z`).
+#[allow(clippy::cast_precision_loss)]
+fn infer_ship_axes(thruster_locals: &[WorldPos], centroid: DVec3) -> (DVec3, DVec3) {
+    let forward = if thruster_locals.is_empty() {
+        DVec3::Y
+    } else {
+        let mean_thruster = thruster_locals
+            .iter()
+            .fold(DVec3::ZERO, |acc, &wp| acc + voxel_center_dvec3(wp))
+            / thruster_locals.len() as f64;
+        // Seat sits at local `(0, 0, 0)` -> center `(0.5, 0.5, 0.5)`.
+        let seat_center = DVec3::splat(0.5);
+        let delta = seat_center - mean_thruster;
+        let dir = if delta.length_squared() > 0.0625 {
+            delta
+        } else {
+            centroid - mean_thruster
+        };
+        if dir.length_squared() <= 0.0625 {
+            DVec3::Y
+        } else {
+            snap_to_cardinal_axis(dir)
+        }
+    };
+
+    let up = if forward.y.abs() < 0.9 {
+        DVec3::Y
+    } else {
+        DVec3::Z
+    };
+    (forward, up)
+}
+
+fn snap_to_cardinal_axis(v: DVec3) -> DVec3 {
+    let ax = v.x.abs();
+    let ay = v.y.abs();
+    let az = v.z.abs();
+    if ay >= ax && ay >= az {
+        if v.y >= 0.0 { DVec3::Y } else { DVec3::NEG_Y }
+    } else if az >= ax {
+        if v.z >= 0.0 { DVec3::Z } else { DVec3::NEG_Z }
+    } else if v.x >= 0.0 {
+        DVec3::X
+    } else {
+        DVec3::NEG_X
+    }
+}
+
+/// Equips balanced symmetric RCS thrusters and proportional SAS reaction-wheel torque
+/// around `body.center_of_mass` so any assembled voxel ship has crisp 6-DoF attitude and
+/// translation authority in atmosphere and deep space.
+fn equip_balanced_rcs_and_reaction_wheel(ship: &mut ShipAssembly, body: &VoxelBody) {
+    let mass = body.mass.max(100.0);
+    // Scale RCS nozzles to yield ~1.0 rad/s² attitude authority without excessive propellant burn.
+    let rcs_thrust_n = (mass * 0.25).max(1_500.0);
+    let isp = 400.0;
+    let forward = ship.forward_axis_local;
+    let up = ship.up_axis_local;
+    let right = ship.right_axis_local();
+
+    let (min_b, max_b) = body
+        .local_bounds()
+        .unwrap_or((DVec3::splat(-1.0), DVec3::splat(1.0)));
+    let span = (max_b - min_b).max(DVec3::splat(2.0));
+    let arm_fwd = (span.dot(forward.abs()) * 0.5).max(1.5);
+    let arm_right = (span.dot(right.abs()) * 0.5).max(1.5);
+    let com = body.center_of_mass;
+
+    let mut push_rcs = |local_pos: DVec3, dir: DVec3| {
+        #[allow(clippy::cast_possible_truncation)]
+        let wp = WorldPos {
+            x: local_pos.x.floor() as i64,
+            y: local_pos.y.floor() as i64,
+            z: local_pos.z.floor() as i64,
+        };
+        if let Ok(mut block) = ThrusterBlock::new(wp, dir, rcs_thrust_n, isp, ThrusterKind::Rcs) {
+            block.local_position = local_pos;
+            ship.thrusters.push(block);
+        }
+    };
+
+    // Nose and tail quads for pitch, yaw, and heave/strafe translation.
+    let nose = com + forward * arm_fwd;
+    let tail = com - forward * arm_fwd;
+    for dir in [up, -up, right, -right] {
+        push_rcs(nose, dir);
+        push_rcs(tail, dir);
+    }
+    // Port and starboard quads for roll and forward/retrograde translation.
+    let port = com - right * arm_right;
+    let stbd = com + right * arm_right;
+    for dir in [up, -up, forward, -forward] {
+        push_rcs(port, dir);
+        push_rcs(stbd, dir);
+    }
+
+    ship.thrusters
+        .sort_by_key(|t| world_morton_key(t.local_voxel));
+
+    // Proportional SAS reaction-wheel torque for smooth pitch/yaw/roll stabilization.
+    let max_inertia = body
+        .inertia_tensor
+        .x_axis
+        .x
+        .max(body.inertia_tensor.y_axis.y)
+        .max(body.inertia_tensor.z_axis.z)
+        .max(100.0);
+    ship.reaction_wheel_torque_nm = max_inertia * 2.0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gravity::GravitySource;
+    use crate::pilot_hud::PilotHudViewModel;
+
+    fn load_materials() -> MaterialRegistry {
+        MaterialRegistry::from_toml_str(include_str!("../../assets/materials.toml"))
+            .expect("load assets/materials.toml")
+    }
+
+    fn test_ship_config() -> ShipMaterialConfig {
+        // Use existing non-terrain metal/alloy material IDs from assets/materials.toml
+        // (4=iron, 8=copper, 9=aluminum, 10=steel, 12=titanium) without touching natural
+        // terrain (2=stone, 3=dirt, 5=water, 6=grass, 7=sand).
+        ShipMaterialConfig::new(12, 8, 9, 10, 4)
+            .with_fuel_capacity_per_tank_kg(12_000.0)
+            .with_min_surface_twr(2.5)
+    }
+
+    #[test]
+    fn world_voxel_assembly_stops_at_natural_terrain_and_guarantees_terra_twr() {
+        let materials = load_materials();
+        let config = test_ship_config();
+        let mut world = VoxelWorld::new();
+
+        // Natural Terra ground pad at y = 5000 (stone=2, dirt=3, grass=6).
+        for x in -4..=4 {
+            for z in -4..=4 {
+                world.set_voxel(WorldPos { x, y: 4999, z }, Voxel::solid(2));
+                world.set_voxel(WorldPos { x, y: 5000, z }, Voxel::solid(6));
+            }
+        }
+
+        // Build a small vertical rocket resting directly on the grass pad:
+        // thruster (8) at y=5001, fuel tank (9) at y=5002, hull (4) + wings (10) at y=5002, seat (12) at y=5003.
+        let thruster_wp = WorldPos {
+            x: 0,
+            y: 5001,
+            z: 0,
+        };
+        let tank_wp = WorldPos {
+            x: 0,
+            y: 5002,
+            z: 0,
+        };
+        let wing_l = WorldPos {
+            x: -1,
+            y: 5002,
+            z: 0,
+        };
+        let wing_r = WorldPos {
+            x: 1,
+            y: 5002,
+            z: 0,
+        };
+        let seat_wp = WorldPos {
+            x: 0,
+            y: 5003,
+            z: 0,
+        };
+        world.set_voxel(thruster_wp, Voxel::solid(8));
+        world.set_voxel(tank_wp, Voxel::solid(9));
+        world.set_voxel(wing_l, Voxel::solid(10));
+        world.set_voxel(wing_r, Voxel::solid(10));
+        world.set_voxel(seat_wp, Voxel::solid(12));
+
+        let (body, ship, detached) =
+            assemble_ship_from_world(&world, seat_wp, &config, &materials, 101)
+                .expect("assemble ship from world");
+
+        assert_eq!(
+            detached.len(),
+            5,
+            "BFS must detach only the 5 ship voxels and stop at natural terrain"
+        );
+        assert_eq!(ship.seats.len(), 1);
+        assert_eq!(ship.fuel_tanks.len(), 1);
+        assert_eq!(ship.wings.len(), 2);
+        let main_thrusters: Vec<&ThrusterBlock> = ship
+            .thrusters
+            .iter()
+            .filter(|t| t.kind == ThrusterKind::Main)
+            .collect();
+        assert_eq!(main_thrusters.len(), 1);
+        assert!(
+            (ship.forward_axis_local - DVec3::Y).length() < 1e-6,
+            "vertical rocket must auto-orient thrust upward (+Y), got {:?}",
+            ship.forward_axis_local
+        );
+
+        let total_main_thrust_n: f64 = main_thrusters.iter().map(|t| t.max_thrust_n).sum();
+        let terra_weight_n = body.mass * STANDARD_GRAVITY_M_S2;
+        let twr = total_main_thrust_n / terra_weight_n;
+        assert!(
+            twr >= 2.0,
+            "assembled fueled rocket must achieve TWR > 2.0 on Terra, got {twr:.2}"
+        );
+
+        // Exceeding max_voxels must fail cleanly with ShipTooLarge.
+        let tiny_cfg = config.with_max_voxels(3);
+        let err = assemble_ship_from_world(&world, seat_wp, &tiny_cfg, &materials, 102)
+            .expect_err("ship exceeding max_voxels must fail");
+        assert_eq!(err, FlightError::ShipTooLarge { max_voxels: 3 });
+
+        // Clear the detached voxels and verify landing re-anchor roundtrip.
+        for wp in &detached {
+            world.set_voxel(*wp, Voxel::VACUUM);
+        }
+        assert!(
+            can_anchor_to_world(&body, &world, AnchorCriteria::default()),
+            "stationary ship resting directly on terrain pad must be anchorable"
+        );
+
+        // Moving too fast must block anchoring.
+        let mut fast_body = body.clone();
+        fast_body.velocity = DVec3::new(0.0, -5.0, 0.0);
+        assert!(!can_anchor_to_world(
+            &fast_body,
+            &world,
+            AnchorCriteria::default()
+        ));
+
+        // Anchoring writes all 5 voxels back into the world cleanly.
+        let reanchored = anchor_ship_to_world(&body, &mut world, AnchorCriteria::default())
+            .expect("anchor landed ship");
+        assert_eq!(reanchored.len(), 5);
+        assert_eq!(world.get_voxel(seat_wp).material, 12);
+        assert_eq!(world.get_voxel(thruster_wp).material, 8);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn assembled_voxel_rocket_launches_from_terra_to_space_and_touches_down_on_desert() {
+        let materials = load_materials();
+        let config = test_ship_config();
+
+        // Build a compact symmetric radial rocket on Terra's +X surface (r = 5000 m),
+        // pointing radially outward along +X directly toward Desert at (60000, 0, 0).
+        let seat_wp = WorldPos {
+            x: 5006,
+            y: 0,
+            z: 0,
+        };
+        let ship_voxels = vec![
+            (
+                WorldPos {
+                    x: 5003,
+                    y: 0,
+                    z: 0,
+                },
+                8,
+            ), // Main thruster (aft, -X)
+            (
+                WorldPos {
+                    x: 5004,
+                    y: 0,
+                    z: 0,
+                },
+                9,
+            ), // Fuel tank 1
+            (
+                WorldPos {
+                    x: 5005,
+                    y: 0,
+                    z: 0,
+                },
+                9,
+            ), // Fuel tank 2
+            (
+                WorldPos {
+                    x: 5005,
+                    y: 1,
+                    z: 0,
+                },
+                4,
+            ), // Dorsal hull
+            (
+                WorldPos {
+                    x: 5005,
+                    y: -1,
+                    z: 0,
+                },
+                4,
+            ), // Ventral hull
+            (
+                WorldPos {
+                    x: 5005,
+                    y: 0,
+                    z: 1,
+                },
+                10,
+            ), // Starboard wing
+            (
+                WorldPos {
+                    x: 5005,
+                    y: 0,
+                    z: -1,
+                },
+                10,
+            ), // Port wing
+            (seat_wp, 12), // Control seat (nose, +X)
+        ];
+
+        let (mut body, mut ship) =
+            assemble_ship_from_voxels(seat_wp, &ship_voxels, &config, &materials, 77)
+                .expect("assemble Terra-to-Desert rocket");
+        assert!(
+            (ship.forward_axis_local - DVec3::X).length() < 1e-6,
+            "rocket built along +X must auto-orient main thrust along +X, got {:?}",
+            ship.forward_axis_local
+        );
+
+        let (boarding, _) = ship
+            .board_seat(
+                &body,
+                1,
+                WorldPos { x: 0, y: 0, z: 0 },
+                BoardingState::OnFoot,
+            )
+            .expect("board pilot seat");
+
+        // Exact assets/planets.toml parameters for Terra (`start`) and Desert (`desert`).
+        let terra = GravitySource {
+            id: 1,
+            center: DVec3::ZERO,
+            velocity: DVec3::ZERO,
+            mass_kg: 3.6745e18,
+            surface_radius_m: 5_000.0,
+            soi_radius_m: 30_000.0,
+            parent_id: None,
+        };
+        let desert = GravitySource {
+            id: 2,
+            center: DVec3::new(60_000.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            mass_kg: 1.995e18,
+            surface_radius_m: 4_300.0,
+            soi_radius_m: 30_000.0,
+            parent_id: None,
+        };
+        let mut gravity = GravityField::new();
+        gravity.insert(terra);
+        gravity.insert(desert);
+
+        let terra_atmo = PlanetaryAtmosphere::earth_like(1, terra.center, 5_000.0, 8_000.0);
+        let desert_atmo = PlanetaryAtmosphere {
+            planet_id: 2,
+            center: desert.center,
+            surface_radius_m: 4_300.0,
+            atmosphere_height_m: 6_900.0,
+            scale_height_m: 1_050.0,
+            surface_pressure_pa: 68_000.0,
+            surface_temperature_k: 318.0,
+            lapse_rate_k_per_m: 0.0065,
+            molar_mass_kg_mol: 0.028_964_7,
+            wind_velocity_m_s: DVec3::ZERO,
+        };
+        let mut atmospheres = AtmosphereField::new();
+        atmospheres.insert(terra_atmo);
+        atmospheres.insert(desert_atmo);
+
+        // Verify initial PilotHudViewModel::from_ship_and_planet telemetry on Terra pad.
+        let pad_hud = PilotHudViewModel::from_ship_and_planet(
+            &boarding,
+            &body,
+            &ship,
+            &terra,
+            Some(&terra_atmo),
+            Some(&desert),
+        );
+        assert!(pad_hud.visible);
+        assert!(pad_hud.telemetry.terrain_altitude_m < 10.0);
+        assert!(pad_hud.telemetry.atmosphere_density_kg_m3 > 1.0);
+        assert!((pad_hud.telemetry.fuel_fraction - 1.0).abs() < 1e-6);
+        let initial_target_dist = pad_hud
+            .telemetry
+            .target_planet_distance_m
+            .expect("target planet distance must be populated");
+        assert!(initial_target_dist > 50_000.0);
+
+        let dt = 0.05_f64;
+
+        // Phase 1: Full-throttle launch through Terra's 8000 m atmosphere into space.
+        let mut reached_space = false;
+        for _ in 0..2_000 {
+            let terra_alt = body.world_center_of_mass().x - terra.surface_radius_m;
+            let throttle = if terra_alt < 8_500.0 || body.velocity.x < 420.0 {
+                1.0
+            } else {
+                0.0
+            };
+            let input = FlightControlInput {
+                throttle_override: Some(throttle),
+                ..FlightControlInput::default()
+            };
+            let report = ship
+                .step_flight(
+                    &mut body,
+                    &materials,
+                    &gravity,
+                    Some(&atmospheres),
+                    &input,
+                    dt,
+                )
+                .expect("step ascent");
+            if terra_alt > 8_050.0 && report.flight_regime == FlightRegime::Space {
+                reached_space = true;
+                if body.velocity.x >= 420.0 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            reached_space,
+            "rocket never cleared Terra's 8000 m atmosphere into space (pos={:?}, vel={:?})",
+            body.world_center_of_mass(),
+            body.velocity
+        );
+        assert!(
+            ship.total_fuel_kg() > 0.0,
+            "rocket ran out of fuel on ascent"
+        );
+
+        // Phase 2: In space, slew 180 degrees retrograde using real RCS/SAS proportional-derivative
+        // yaw steering so main engine faces forward along +X (braking along -X) for Desert descent.
+        let mut flipped_retrograde = false;
+        for _ in 0..1_200 {
+            let rot = body.rotation.normalize();
+            let ship_fwd_world = rot * ship.forward_axis_local;
+            let ship_up_world = rot * ship.up_axis_local;
+            let align = ship_fwd_world.dot(DVec3::NEG_X);
+            // Signed yaw error around ship_up_world toward DVec3::NEG_X.
+            let cross = ship_fwd_world.cross(DVec3::NEG_X);
+            let sin_err = cross.dot(ship_up_world);
+            let angle_err = if align < -0.999 && sin_err.abs() < 1e-6 {
+                std::f64::consts::PI
+            } else {
+                sin_err.atan2(align)
+            };
+            let yaw_rate = body.angular_velocity.dot(ship_up_world);
+            let input = if align > 0.995 && body.angular_velocity.length() < 0.15 {
+                FlightControlInput {
+                    throttle_override: Some(0.0),
+                    kill_rotation: true,
+                    ..FlightControlInput::default()
+                }
+            } else {
+                // PD rate controller: target angular velocity proportional to remaining angle.
+                let desired_rate = (angle_err * 0.8).clamp(-0.6, 0.6);
+                let yaw_cmd = ((desired_rate - yaw_rate) * 2.5).clamp(-1.0, 1.0);
+                FlightControlInput {
+                    throttle_override: Some(0.0),
+                    yaw: yaw_cmd,
+                    ..FlightControlInput::default()
+                }
+            };
+            ship.step_flight(
+                &mut body,
+                &materials,
+                &gravity,
+                Some(&atmospheres),
+                &input,
+                dt,
+            )
+            .expect("step retrograde flip");
+            if align > 0.995 && body.angular_velocity.length() < 0.02 {
+                flipped_retrograde = true;
+                break;
+            }
+        }
+        assert!(
+            flipped_retrograde,
+            "RCS/SAS failed to align ship retrograde in space (fwd={:?}, omega={:?})",
+            body.rotation.normalize() * ship.forward_axis_local,
+            body.angular_velocity
+        );
+
+        // Snap residual sub-degree alignment jitter off before long interplanetary coast.
+        body.angular_velocity = DVec3::ZERO;
+        body.rotation = DQuat::from_rotation_arc(ship.forward_axis_local, DVec3::NEG_X);
+
+        // Phase 3: Coast to Desert and execute powered retrograde descent to touchdown!
+        let mut touched_down = false;
+        let mut touchdown_speed = f64::INFINITY;
+        let max_main_thrust_n: f64 = ship
+            .thrusters
+            .iter()
+            .filter(|t| t.kind == ThrusterKind::Main)
+            .map(|t| t.max_thrust_n)
+            .sum();
+
+        for _ in 0..8_000 {
+            let pos = body.world_center_of_mass();
+            let to_desert = desert.center - pos;
+            let desert_alt = to_desert.length() - desert.surface_radius_m;
+            let radial_up = (-to_desert).normalize_or_zero();
+            if desert_alt < 12_000.0 && radial_up.length_squared() > 0.5 {
+                // Surface-retrograde landing guidance: burn strictly retrograde while fast to
+                // cancel both horizontal and vertical velocity with zero wing angle-of-attack,
+                // then align radially outward for final vertical touchdown.
+                let desired_fwd = if body.velocity.length() > 3.0 && desert_alt > 60.0 {
+                    -body.velocity.normalize()
+                } else {
+                    radial_up
+                };
+                body.rotation = DQuat::from_rotation_arc(ship.forward_axis_local, desired_fwd);
+                body.angular_velocity = DVec3::ZERO;
+            }
+            let closing_speed = body.velocity.dot(to_desert.normalize_or_zero());
+
+            let a_thrust = max_main_thrust_n / body.mass.max(1.0);
+            let g_local = desert.acceleration_at(pos).length();
+            let a_net = (a_thrust - g_local).max(1.0);
+            let target_closing = (2.0 * a_net * 0.35 * (desert_alt - 25.0).max(0.0))
+                .sqrt()
+                .max(1.2);
+
+            let throttle = if desert_alt < 12_000.0
+                && (desert_alt < 1_000.0 || closing_speed > target_closing * 0.85)
+            {
+                let hover_throttle = g_local / a_thrust.max(1.0);
+                let err = closing_speed - target_closing;
+                (hover_throttle + err / 3.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            let input = FlightControlInput {
+                throttle_override: Some(throttle),
+                kill_rotation: true,
+                kill_relative_velocity: desert_alt < 8_000.0,
+                ..FlightControlInput::default()
+            };
+            ship.step_flight(
+                &mut body,
+                &materials,
+                &gravity,
+                Some(&atmospheres),
+                &input,
+                dt,
+            )
+            .expect("step interplanetary descent");
+
+            let new_alt =
+                (desert.center - body.world_center_of_mass()).length() - desert.surface_radius_m;
+            if new_alt <= 6.0 {
+                touched_down = true;
+                touchdown_speed = body.velocity.length();
+                body.velocity = DVec3::ZERO;
+                body.angular_velocity = DVec3::ZERO;
+                break;
+            }
+        }
+
+        assert!(
+            touched_down,
+            "rocket failed to reach Desert surface (pos={:?}, vel={:?}, fuel={:.1} kg)",
+            body.world_center_of_mass(),
+            body.velocity,
+            ship.total_fuel_kg()
+        );
+        assert!(
+            touchdown_speed < 4.0,
+            "Desert touchdown speed was too hard: {touchdown_speed:.2} m/s (pos={:?}, vel={:?})",
+            body.world_center_of_mass(),
+            body.velocity
+        );
+        assert!(
+            ship.total_fuel_kg() > 0.0,
+            "rocket ran out of propellant before Desert touchdown"
+        );
+
+        let landing_hud = PilotHudViewModel::from_ship_and_planet(
+            &boarding,
+            &body,
+            &ship,
+            &desert,
+            Some(&desert_atmo),
+            Some(&terra),
+        );
+        assert!(landing_hud.telemetry.terrain_altitude_m <= 6.0);
+        assert!(landing_hud.telemetry.atmosphere_density_kg_m3 > 0.4);
+        assert!(
+            landing_hud
+                .telemetry
+                .target_planet_distance_m
+                .expect("distance back to Terra")
+                > 50_000.0
+        );
+    }
 }

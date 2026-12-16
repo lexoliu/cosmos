@@ -6,7 +6,8 @@ use glam::DVec3;
 
 use crate::body::VoxelBody;
 use crate::flight::{
-    BoardingState, FlightRegime, ShipAssembly, clamp_pitch, classify_flight_regime, wrap_angle_tau,
+    BoardingState, FlightRegime, PlanetaryAtmosphere, ShipAssembly, clamp_pitch,
+    classify_flight_regime, wrap_angle_tau,
 };
 use crate::gravity::{GravityField, GravitySource, MediumSampler};
 use crate::orbit::KeplerOrbit;
@@ -184,6 +185,8 @@ pub struct PilotHudTelemetry {
     pub surface_speed_m_s: f64,
     /// Speed relative to the active SOI body's center (`m/s`).
     pub orbital_speed_m_s: f64,
+    /// Radial vertical velocity relative to the dominant planet (`m/s`, positive ascending).
+    pub vertical_speed_m_s: f64,
     /// Radial altitude above local planetary terrain (`m`).
     pub terrain_altitude_m: f64,
     /// Radial altitude above planetary sea level (`m`).
@@ -192,6 +195,8 @@ pub struct PilotHudTelemetry {
     pub fuel_remaining_kg: f64,
     /// Total propellant capacity across all fuel tanks (`kg`).
     pub fuel_capacity_kg: f64,
+    /// Normalized remaining fuel fraction in `[0.0, 1.0]`.
+    pub fuel_fraction: f64,
     /// Fuel tank percentage in `[0.0, 100.0]`.
     pub fuel_percent: f64,
     /// Radial artificial horizon relative to the dominant planet center.
@@ -218,6 +223,8 @@ pub struct PilotHudTelemetry {
     pub active_soi_body_id: Option<u64>,
     /// Live osculating Keplerian orbital elements around the active SOI body.
     pub orbital: Option<PilotOrbitalElements>,
+    /// Optional surface-to-ship distance to a selected navigation target planet (`m`).
+    pub target_planet_distance_m: Option<f64>,
 }
 
 impl PilotHudTelemetry {
@@ -238,6 +245,7 @@ impl PilotHudTelemetry {
         let (
             surface_speed_m_s,
             orbital_speed_m_s,
+            vertical_speed_m_s,
             terrain_altitude_m,
             sea_level_altitude_m,
             horizon,
@@ -249,6 +257,7 @@ impl PilotHudTelemetry {
                 (
                     speed,
                     speed,
+                    0.0,
                     0.0,
                     0.0,
                     ArtificialHorizon::from_radial(body, ship, DVec3::ZERO),
@@ -264,6 +273,8 @@ impl PilotHudTelemetry {
                 let orb_speed = rel_vel.length();
 
                 let radial_dist = rel_pos.length();
+                let radial_up = rel_pos.try_normalize().unwrap_or(DVec3::Y);
+                let vert_speed = rel_vel.dot(radial_up);
                 let terrain_r = surface_ctx
                     .local_terrain_radius_m
                     .unwrap_or(source.surface_radius_m);
@@ -277,6 +288,7 @@ impl PilotHudTelemetry {
                 (
                     surf_speed,
                     orb_speed,
+                    vert_speed,
                     radial_dist - terrain_r,
                     radial_dist - sea_r,
                     horizon,
@@ -288,16 +300,19 @@ impl PilotHudTelemetry {
 
         let fuel_remaining_kg = ship.total_fuel_kg();
         let fuel_capacity_kg = ship.total_fuel_capacity_kg();
-        let fuel_percent = ship.fuel_fraction() * 100.0;
+        let fuel_fraction = ship.fuel_fraction();
+        let fuel_percent = fuel_fraction * 100.0;
         let throttle_fraction = ship.throttle.clamp(0.0, 1.0);
 
         Self {
             surface_speed_m_s,
             orbital_speed_m_s,
+            vertical_speed_m_s,
             terrain_altitude_m,
             sea_level_altitude_m,
             fuel_remaining_kg,
             fuel_capacity_kg,
+            fuel_fraction,
             fuel_percent,
             horizon,
             throttle_fraction,
@@ -311,6 +326,7 @@ impl PilotHudTelemetry {
             atmosphere_density_kg_m3: rho,
             active_soi_body_id,
             orbital,
+            target_planet_distance_m: None,
         }
     }
 }
@@ -339,6 +355,8 @@ pub struct PilotHudViewModel {
     pub telemetry: PilotHudTelemetry,
     /// Formatted primary speed string (`m/s`).
     pub speed_text: String,
+    /// Formatted radial vertical speed string (`"+12 m/s"` / `"-4 m/s"`).
+    pub vertical_speed_text: String,
     /// Formatted altitude string (`m`).
     pub altitude_text: String,
     /// Formatted fuel tank percentage string (`"78%"`).
@@ -359,9 +377,43 @@ pub struct PilotHudViewModel {
     pub hover_label: String,
     /// Orbital elements readout (shown in space / transition regimes).
     pub orbital_readout: Option<PilotOrbitalReadout>,
+    /// Optional formatted distance to a target navigation planet (`"54.2 km"` / `"850 m"`).
+    pub target_distance_text: Option<String>,
 }
 
 impl PilotHudViewModel {
+    /// Convenience builder computing altitude AGL, orbital velocity, vertical speed,
+    /// fuel fraction, atmospheric density, and optional target-planet surface distance
+    /// directly from the dominant planet and optional destination planet.
+    #[must_use]
+    pub fn from_ship_and_planet(
+        boarding: &BoardingState,
+        body: &VoxelBody,
+        ship: &ShipAssembly,
+        dominant_planet: &GravitySource,
+        atmosphere: Option<&PlanetaryAtmosphere>,
+        target_planet: Option<&GravitySource>,
+    ) -> Self {
+        let mut gravity = GravityField::new();
+        gravity.insert(*dominant_planet);
+        let medium: Option<&dyn MediumSampler> = atmosphere.map(|atm| atm as &dyn MediumSampler);
+        let mut vm = Self::from_ship_state(
+            boarding,
+            body,
+            ship,
+            &gravity,
+            medium,
+            PilotSurfaceContext::default(),
+        );
+        if let Some(target) = target_planet {
+            let world_com = body.world_center_of_mass();
+            let dist_m = ((target.center - world_com).length() - target.surface_radius_m).max(0.0);
+            vm.telemetry.target_planet_distance_m = Some(dist_m);
+            vm.target_distance_text = Some(format_distance_m(dist_m));
+        }
+        vm
+    }
+
     /// Builds a [`PilotHudViewModel`] from current boarding state, body, ship, gravity, and medium.
     #[must_use]
     pub fn from_ship_state(
@@ -380,6 +432,7 @@ impl PilotHudViewModel {
             FlightRegime::Transition | FlightRegime::Space => telemetry.orbital_speed_m_s,
         };
         let speed_text = format!("{display_speed:.0} m/s");
+        let vertical_speed_text = format!("{:+.0} m/s", telemetry.vertical_speed_m_s);
         let altitude_text = format!("{:.0} m", telemetry.terrain_altitude_m);
         let fuel_text = format!("{:.0}%", telemetry.fuel_percent);
 
@@ -427,6 +480,7 @@ impl PilotHudViewModel {
             visible,
             telemetry,
             speed_text,
+            vertical_speed_text,
             altitude_text,
             fuel_text,
             throttle_bar_fraction,
@@ -437,6 +491,15 @@ impl PilotHudViewModel {
             gear_label,
             hover_label,
             orbital_readout,
+            target_distance_text: None,
         }
+    }
+}
+
+fn format_distance_m(distance_m: f64) -> String {
+    if distance_m >= 1_000.0 {
+        format!("{:.1} km", distance_m / 1_000.0)
+    } else {
+        format!("{distance_m:.0} m")
     }
 }

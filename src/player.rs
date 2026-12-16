@@ -1,4 +1,4 @@
-//! Continuous player body.
+//! Continuous player body with radial planetary gravity and 6-DoF space EVA.
 //!
 //! Movement used to be a single voxel per key press, snapped to one of four
 //! compass directions: `CameraState::direction` rounded yaw to the nearest
@@ -8,7 +8,9 @@
 //! solid". That is the single biggest reason the game does not feel playable.
 //!
 //! This body integrates velocity every frame, walks in the direction the camera
-//! is actually pointing, falls, jumps, and slides along walls.
+//! is actually pointing along the local planetary tangent plane, falls toward
+//! the dominant gravitational body, jumps radially outward, slides along walls,
+//! and switches smoothly to 6-DoF EVA jetpack thrust above a planet's atmosphere.
 //!
 //! The position is split into an integer voxel and a fraction in `[0, 1)`
 //! rather than kept as one float triple. On a planet kilometres across an f32
@@ -16,25 +18,42 @@
 //! the renderer already works in camera-relative space for the same reason.
 
 use cosmos_core::coord::WorldPos;
+use cosmos_physics::GRAVITATIONAL_CONSTANT;
+use cosmos_planet::PlanetDef;
 use cosmos_voxel::VoxelWorld;
-use glam::Vec3;
+use glam::{DVec3, Quat, Vec3};
 
 /// Player collision box, in voxels (= metres).
 const HALF_WIDTH: f32 = 0.3;
 const HEIGHT: f32 = 1.8;
-/// Eye offset above the feet.
+/// Eye offset above the feet along local radial up.
 const EYE_HEIGHT: f32 = 1.62;
 
-const GRAVITY: f32 = -24.0;
+/// Standard planetary surface gravity (`m/s²`), matching Terra (`G * M / R² = 9.81 m/s²`).
+const GRAVITY: f32 = -9.81;
+/// Maximum radial planetary gravitational acceleration (`m/s²`) to clamp near-center singularities.
+const MAX_PLANETARY_GRAVITY: f64 = 100.0;
+/// Altitude above an airless body's surface (`m`) where microgravity EVA auto-engages.
+const AIRLESS_EVA_ALTITUDE_M: f64 = 64.0;
+/// Microgravity acceleration threshold (`m/s²`) below which EVA auto-engages on airless bodies.
+const MICROGRAVITY_ACCEL_THRESHOLD_M_S2: f64 = 0.05;
+
 const WALK_SPEED: f32 = 4.8;
 const SPRINT_SPEED: f32 = 6.8;
-const JUMP_SPEED: f32 = 8.4;
+/// Physical surface jump speed (`m/s`), yielding ~1.83 m jump height at 1g (`9.81 m/s²`).
+const JUMP_SPEED: f32 = 6.0;
 /// Creative flight speeds and response (SI m/s and m/s²).
 const FLY_SPEED: f32 = 10.8;
 const FLY_SPRINT_SPEED: f32 = 18.0;
 const FLY_VERTICAL_SPEED: f32 = 8.4;
 const FLY_VERTICAL_SPRINT_SPEED: f32 = 13.5;
 const FLY_ACCEL: f32 = 28.0;
+/// Space EVA 6-DoF jetpack thrust, top speed, and inertial damping (SI units).
+const EVA_THRUST_ACCEL: f32 = 14.0;
+const EVA_SPRINT_THRUST_ACCEL: f32 = 24.0;
+const EVA_MAX_SPEED: f32 = 16.0;
+const EVA_SPRINT_MAX_SPEED: f32 = 32.0;
+const EVA_INERTIAL_DAMPING: f32 = 1.2;
 /// Terminal fall speed, so a long drop cannot tunnel through a floor between
 /// two frames.
 const MAX_FALL_SPEED: f32 = 48.0;
@@ -42,9 +61,13 @@ const MAX_FALL_SPEED: f32 = 48.0;
 /// grip; air does not, which is what makes a jump keep its momentum.
 const GROUND_ACCEL: f32 = 38.0;
 const AIR_ACCEL: f32 = 6.0;
-/// Largest step a single integration may take, in voxels. A frame longer than
-/// this is split, so a stall cannot move the body through a wall.
-const MAX_SUBSTEP: f32 = 0.25;
+/// Maximum per-frame elapsed time integrated in one [`PlayerBody::step`] call (seconds).
+/// Prevents a slow chunk-rebuild frame (e.g. after digging a block underfoot) from
+/// teleporting the body downward in a single jump.
+const MAX_FRAME_DT: f32 = 1.0 / 20.0;
+/// Maximum integration substep duration in seconds (`120 Hz`), keeping contact
+/// resolution and falling acceleration smooth across variable frame rates.
+const MAX_SUBSTEP_DT: f32 = 1.0 / 120.0;
 /// How far the body may be lifted in one frame to escape terrain it is inside.
 /// Generous enough to clear a chunk that streamed in around it.
 const MAX_DEPENETRATION_LIFT: u32 = 48;
@@ -55,6 +78,208 @@ const MAX_SPAWN_LIFT: u32 = 64;
 /// Twelve halvings of a step no larger than `MAX_SUBSTEP` resolve contact to
 /// well under a tenth of a millimetre.
 const CONTACT_BISECTION_STEPS: u32 = 12;
+
+/// Gravitational environment governing a [`PlayerBody`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GravityContext {
+    /// Uniform constant gravity vector (used by flat-world tests and legacy callers).
+    Uniform {
+        /// Constant gravitational acceleration vector in SI `m/s²`.
+        acceleration: Vec3,
+    },
+    /// Spherical radial Newtonian gravity from a dominant planet or moon.
+    Radial {
+        /// Planet center in shared `i64` world metres.
+        center: DVec3,
+        /// Planet mass in kilograms (`kg`).
+        mass_kg: f64,
+        /// Mean solid surface radius in metres (`m`).
+        surface_radius_m: f64,
+        /// Top of sensible atmosphere above `surface_radius_m` in metres (`0.0` if airless).
+        atmosphere_height_m: f64,
+    },
+    /// Deep-space microgravity with zero gravitational pull and 6-DoF EVA active.
+    ZeroG,
+}
+
+impl Default for GravityContext {
+    fn default() -> Self {
+        Self::flat_world()
+    }
+}
+
+impl GravityContext {
+    /// Standard 1g flat-world gravity along `-Y` (`-9.81 m/s²`).
+    #[must_use]
+    pub const fn flat_world() -> Self {
+        Self::Uniform {
+            acceleration: Vec3::new(0.0, GRAVITY, 0.0),
+        }
+    }
+
+    /// Deep-space zero-gravity context where 6-DoF EVA jetpack mode is active.
+    #[must_use]
+    pub const fn zero_g() -> Self {
+        Self::ZeroG
+    }
+
+    /// Uniform constant gravity vector in SI `m/s²`.
+    #[must_use]
+    pub const fn uniform(acceleration: Vec3) -> Self {
+        Self::Uniform { acceleration }
+    }
+
+    /// Radial spherical gravity context from explicit planetary parameters in SI units.
+    #[must_use]
+    pub const fn spherical(
+        center: DVec3,
+        mass_kg: f64,
+        surface_radius_m: f64,
+        atmosphere_height_m: f64,
+    ) -> Self {
+        Self::Radial {
+            center,
+            mass_kg,
+            surface_radius_m,
+            atmosphere_height_m,
+        }
+    }
+
+    /// Constructs a radial gravity context directly from a [`PlanetDef`].
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn from_planet(planet: &PlanetDef) -> Self {
+        let atmosphere_height_m = if planet.has_atmosphere {
+            planet.atmosphere_height.max(0) as f64
+        } else {
+            0.0
+        };
+        Self::Radial {
+            center: DVec3::new(
+                planet.center.x as f64,
+                planet.center.y as f64,
+                planet.center.z as f64,
+            ),
+            mass_kg: planet.mass_kg,
+            surface_radius_m: planet.radius.max(1) as f64,
+            atmosphere_height_m,
+        }
+    }
+
+    /// Selects the dominant gravitational body from `planets` at `world_pos` and returns
+    /// its radial [`GravityContext`], or [`Self::ZeroG`] when `planets` is empty.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn from_planets(planets: &[PlanetDef], world_pos: DVec3) -> Self {
+        let Some(dominant) = planets.iter().max_by(|a, b| {
+            let ca = DVec3::new(a.center.x as f64, a.center.y as f64, a.center.z as f64);
+            let cb = DVec3::new(b.center.x as f64, b.center.y as f64, b.center.z as f64);
+            let ga =
+                GRAVITATIONAL_CONSTANT * a.mass_kg / (world_pos - ca).length_squared().max(1.0);
+            let gb =
+                GRAVITATIONAL_CONSTANT * b.mass_kg / (world_pos - cb).length_squared().max(1.0);
+            ga.total_cmp(&gb)
+        }) else {
+            return Self::ZeroG;
+        };
+        Self::from_planet(dominant)
+    }
+
+    /// Unit radial-outward ("local up") vector at `world_pos`.
+    #[must_use]
+    pub fn local_up(&self, world_pos: DVec3) -> Vec3 {
+        match *self {
+            Self::Uniform { acceleration } => {
+                let len_sq = acceleration.length_squared();
+                if len_sq > f32::EPSILON {
+                    -acceleration / len_sq.sqrt()
+                } else {
+                    Vec3::Y
+                }
+            }
+            Self::Radial { center, .. } => {
+                let radial = world_pos - center;
+                if radial.length_squared() > 1e-12 {
+                    radial.normalize().as_vec3()
+                } else {
+                    Vec3::Y
+                }
+            }
+            Self::ZeroG => Vec3::Y,
+        }
+    }
+
+    /// Gravitational acceleration vector in SI `m/s²` at `world_pos`.
+    ///
+    /// For [`Self::Radial`], follows Newton's inverse-square law `-G · M / r² · r̂`,
+    /// yielding ~`9.81 m/s²` on Terra (`r = 5000 m, M = 3.6745e18 kg`) and falling
+    /// off smoothly with altitude.
+    #[must_use]
+    pub fn acceleration_at(&self, world_pos: DVec3) -> DVec3 {
+        match *self {
+            Self::Uniform { acceleration } => acceleration.as_dvec3(),
+            Self::Radial {
+                center, mass_kg, ..
+            } => {
+                if mass_kg <= 0.0 {
+                    return DVec3::ZERO;
+                }
+                let offset = world_pos - center;
+                let dist_sq = offset.length_squared();
+                if dist_sq < 1.0 {
+                    return DVec3::ZERO;
+                }
+                let dist = dist_sq.sqrt();
+                let mag = (GRAVITATIONAL_CONSTANT * mass_kg / dist_sq).min(MAX_PLANETARY_GRAVITY);
+                -(offset / dist) * mag
+            }
+            Self::ZeroG => DVec3::ZERO,
+        }
+    }
+
+    /// Scalar gravitational acceleration magnitude in SI `m/s²` at `world_pos`.
+    #[must_use]
+    pub fn gravity_magnitude_at(&self, world_pos: DVec3) -> f64 {
+        self.acceleration_at(world_pos).length()
+    }
+
+    /// Altitude above mean planetary surface in metres (`None` for uniform / zero-g contexts).
+    #[must_use]
+    pub fn altitude_m(&self, world_pos: DVec3) -> Option<f64> {
+        match *self {
+            Self::Radial {
+                center,
+                surface_radius_m,
+                ..
+            } => Some((world_pos - center).length() - surface_radius_m),
+            Self::Uniform { .. } | Self::ZeroG => None,
+        }
+    }
+
+    /// Returns whether `world_pos` is in microgravity / space above the planet's atmosphere,
+    /// engaging 6-DoF EVA jetpack controls.
+    #[must_use]
+    pub fn is_microgravity(&self, world_pos: DVec3) -> bool {
+        match *self {
+            Self::Uniform { .. } => false,
+            Self::ZeroG => true,
+            Self::Radial {
+                center,
+                surface_radius_m,
+                atmosphere_height_m,
+                ..
+            } => {
+                let altitude = (world_pos - center).length() - surface_radius_m;
+                if atmosphere_height_m > 0.0 {
+                    altitude > atmosphere_height_m
+                } else {
+                    altitude > AIRLESS_EVA_ALTITUDE_M
+                        || self.gravity_magnitude_at(world_pos) < MICROGRAVITY_ACCEL_THRESHOLD_M_S2
+                }
+            }
+        }
+    }
+}
 
 /// What the player is asking the body to do this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -74,15 +299,13 @@ pub struct MoveIntent {
 }
 
 impl MoveIntent {
-    /// Requested horizontal velocity in world space at `speed` metres per second.
+    /// Requested horizontal velocity in the tangent plane perpendicular to `local_up`,
+    /// at `speed` metres per second.
     ///
     /// Yaw is used in full rather than rounded to an axis, which is the whole
     /// point: the player walks where the camera looks.
-    fn desired_velocity(self, speed: f32) -> Vec3 {
-        let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
-        // Matches `forward_dir` in common/camera.wgsl with pitch removed.
-        let forward = Vec3::new(sin_yaw, 0.0, -cos_yaw);
-        let right = Vec3::new(cos_yaw, 0.0, sin_yaw);
+    fn desired_tangent_velocity(self, speed: f32, local_up: Vec3) -> Vec3 {
+        let (forward, right) = tangent_basis(self.yaw, local_up);
         let requested = forward * self.forward + right * self.right;
         let length = requested.length();
         if length <= f32::EPSILON {
@@ -93,17 +316,50 @@ impl MoveIntent {
     }
 }
 
+/// Rotation mapping canonical `+Y` up onto `local_up`, handling the antiparallel `-Y` pole cleanly.
+fn rotation_from_y_to(local_up: Vec3) -> Quat {
+    let u = local_up.normalize_or_zero();
+    if u.length_squared() < 0.5 || u.dot(Vec3::Y) > 0.999_999 {
+        return Quat::IDENTITY;
+    }
+    if u.dot(Vec3::Y) < -0.999_999 {
+        return Quat::from_rotation_x(std::f32::consts::PI);
+    }
+    Quat::from_rotation_arc(Vec3::Y, u)
+}
+
+/// Computes `(forward, right)` unit vectors in the local tangent plane orthogonal to `local_up`.
+fn tangent_basis(yaw: f32, local_up: Vec3) -> (Vec3, Vec3) {
+    let (sin_yaw, cos_yaw) = yaw.sin_cos();
+    // Matches `forward_dir` in common/camera.wgsl with pitch removed when `local_up == +Y`.
+    let base_forward = Vec3::new(sin_yaw, 0.0, -cos_yaw);
+    let base_right = Vec3::new(cos_yaw, 0.0, sin_yaw);
+    let q = rotation_from_y_to(local_up);
+    if q == Quat::IDENTITY {
+        (base_forward, base_right)
+    } else {
+        (q * base_forward, q * base_right)
+    }
+}
+
 /// A player as a moving box in the voxel world.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PlayerBody {
     /// Voxel the feet are in. The fractional part lives in `offset`.
     voxel: WorldPos,
     /// Feet position within `voxel`, each component in `[0, 1)`.
     offset: Vec3,
     velocity: Vec3,
+    /// Current local radial-outward unit vector (`+Y` in flat-world / north pole).
+    local_up: Vec3,
     on_ground: bool,
     /// Whether Creative-mode free flight is currently engaged.
     flying: bool,
+    /// Explicit manual 6-DoF EVA jetpack toggle.
+    eva_mode: bool,
+    /// Whether the body was in microgravity/space on the most recent step.
+    in_microgravity: bool,
 }
 
 impl PlayerBody {
@@ -114,12 +370,15 @@ impl PlayerBody {
             voxel: spawn,
             offset: Vec3::new(0.5, 0.0, 0.5),
             velocity: Vec3::ZERO,
+            local_up: Vec3::Y,
             on_ground: false,
             flying: false,
+            eva_mode: false,
+            in_microgravity: false,
         }
     }
 
-    /// Stand a body at `spawn`, lifting it clear if that point is inside
+    /// Stand a body at `spawn`, lifting it clear along `+Y` if that point is inside
     /// terrain.
     ///
     /// A planet's declared spawn point sits at a fixed altitude while the
@@ -129,12 +388,36 @@ impl PlayerBody {
     /// again. Anything left above the ground simply falls.
     #[must_use]
     pub fn spawn_on_surface(world: &VoxelWorld, spawn: WorldPos) -> Self {
+        Self::spawn_on_surface_with_gravity(world, spawn, &GravityContext::flat_world())
+    }
+
+    /// Stand a body at `spawn`, orienting it along the dominant planet's radial `local_up`
+    /// and lifting it radially outward if that point is inside terrain.
+    #[must_use]
+    pub fn spawn_on_surface_with_gravity(
+        world: &VoxelWorld,
+        spawn: WorldPos,
+        gravity: &GravityContext,
+    ) -> Self {
         let mut body = Self::spawn_at(spawn);
+        let initial_pos = body.world_position_dvec3();
+        let up = gravity.local_up(initial_pos);
+        body.local_up = up;
+        body.in_microgravity = gravity.is_microgravity(initial_pos);
+        // Center feet cleanly along axes perpendicular to `local_up`.
+        if (up - Vec3::Y).length_squared() > 1e-6 {
+            let feet_offset = Vec3::splat(0.5) - up * 0.5;
+            let (v, o) = normalise(spawn, feet_offset);
+            body.voxel = v;
+            body.offset = o;
+        }
         for _ in 0..MAX_SPAWN_LIFT {
-            if !intersects_solid(world, body.voxel, body.offset) {
+            if !intersects_solid_oriented(world, body.voxel, body.offset, body.local_up) {
                 return body;
             }
-            body.voxel.y += 1;
+            let (v, o) = normalise(body.voxel, body.offset + body.local_up);
+            body.voxel = v;
+            body.offset = o;
         }
         // Nothing clear within the search range: leave the body at the top of
         // it rather than embedded at the bottom, so the player can still move.
@@ -149,14 +432,45 @@ impl PlayerBody {
         self.voxel
     }
 
+    /// Continuous world-space feet position in SI metres (`f64` precision).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn world_position_dvec3(self) -> DVec3 {
+        DVec3::new(
+            self.voxel.x as f64 + f64::from(self.offset.x),
+            self.voxel.y as f64 + f64::from(self.offset.y),
+            self.voxel.z as f64 + f64::from(self.offset.z),
+        )
+    }
+
+    /// Current linear velocity in world SI `m/s`.
+    #[must_use]
+    pub const fn velocity(self) -> Vec3 {
+        self.velocity
+    }
+
+    /// Overrides the body's world-space linear velocity (`m/s`), e.g. when unboarding a moving ship.
+    pub const fn set_velocity(&mut self, velocity: Vec3) {
+        self.velocity = velocity;
+    }
+
+    /// Current unit radial-outward ("local up") vector.
+    #[must_use]
+    pub const fn local_up(self) -> Vec3 {
+        self.local_up
+    }
+
+    /// Whether the body is currently resting on solid ground along `-local_up`.
+    #[must_use]
+    pub const fn is_on_ground(self) -> bool {
+        self.on_ground
+    }
+
     /// Eye position, split the way the renderer wants it: an integer voxel and
-    /// a sub-voxel offset.
+    /// a sub-voxel offset along [`Self::local_up`].
     #[must_use]
     pub fn eye(self) -> (WorldPos, Vec3) {
-        (
-            self.voxel,
-            Vec3::new(self.offset.x, self.offset.y + EYE_HEIGHT, self.offset.z),
-        )
+        (self.voxel, self.offset + self.local_up * EYE_HEIGHT)
     }
 
     /// Whether Creative free flight is currently active.
@@ -166,45 +480,130 @@ impl PlayerBody {
     }
 
     /// Enables or disables Creative free flight.
-    pub const fn set_flying(&mut self, flying: bool) {
+    pub fn set_flying(&mut self, flying: bool) {
         self.flying = flying;
         if flying {
             self.on_ground = false;
-            self.velocity.y = self.velocity.y.max(0.0);
+            let v_up = self.velocity.dot(self.local_up);
+            if v_up < 0.0 {
+                self.velocity -= self.local_up * v_up;
+            }
         }
     }
 
     /// Toggles Creative free flight and returns the updated state.
-    pub const fn toggle_flying(&mut self) -> bool {
+    pub fn toggle_flying(&mut self) -> bool {
         let next = !self.flying;
         self.set_flying(next);
         next
     }
 
-    /// Advance by `dt` seconds.
+    /// Whether 6-DoF space EVA jetpack mode is currently active (either manually enabled
+    /// or automatically engaged above a planet's atmosphere / in zero-g).
+    #[must_use]
+    pub const fn is_eva_mode(self) -> bool {
+        self.eva_mode || self.in_microgravity
+    }
+
+    /// Manually enables or disables 6-DoF EVA jetpack mode.
+    pub const fn set_eva_mode(&mut self, enabled: bool) {
+        self.eva_mode = enabled;
+        if enabled {
+            self.on_ground = false;
+        }
+    }
+
+    /// Toggles manual 6-DoF EVA jetpack mode and returns the updated manual flag.
+    pub const fn toggle_eva_mode(&mut self) -> bool {
+        let next = !self.eva_mode;
+        self.set_eva_mode(next);
+        next
+    }
+
+    /// Advance by `dt` seconds under the default flat-world gravity context.
     ///
     /// # Panics
     ///
     /// If `dt` is negative or not finite. A bad timestep would move the body
     /// an arbitrary distance, which is worth stopping at rather than absorbing.
     pub fn step(&mut self, world: &VoxelWorld, intent: MoveIntent, dt: f32) {
+        self.step_with_gravity_and_pitch(world, intent, 0.0, &GravityContext::flat_world(), dt);
+    }
+
+    /// Advance by `dt` seconds under an explicit [`GravityContext`] (radial planetary
+    /// gravity or space microgravity).
+    ///
+    /// # Panics
+    ///
+    /// If `dt` is negative or not finite.
+    pub fn step_with_gravity(
+        &mut self,
+        world: &VoxelWorld,
+        intent: MoveIntent,
+        gravity: &GravityContext,
+        dt: f32,
+    ) {
+        self.step_with_gravity_and_pitch(world, intent, 0.0, gravity, dt);
+    }
+
+    /// Advance by `dt` seconds under `gravity` with full 3D camera `pitch` (radians)
+    /// applied to forward/up EVA jetpack thrust in microgravity.
+    ///
+    /// # Panics
+    ///
+    /// If `dt` is negative or not finite.
+    pub fn step_with_gravity_and_pitch(
+        &mut self,
+        world: &VoxelWorld,
+        intent: MoveIntent,
+        pitch: f32,
+        gravity: &GravityContext,
+        dt: f32,
+    ) {
         assert!(dt >= 0.0 && dt.is_finite(), "timestep must be finite: {dt}");
         if dt == 0.0 {
             return;
         }
-        // Long frames are split so the body can never cross a wall in one
-        // integration, which is the classic way a player ends up inside terrain.
-        let steps = (dt / MAX_SUBSTEP).ceil().max(1.0);
-        let sub_dt = dt / steps;
+        // Clamp frame spikes (e.g. chunk rebuild stalls after digging a block)
+        // so the body never teleports downward, then substep at >= 120 Hz.
+        let clamped_dt = dt.min(MAX_FRAME_DT);
+        let steps = (clamped_dt / MAX_SUBSTEP_DT).ceil().max(1.0);
+        let sub_dt = clamped_dt / steps;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let step_count = steps as u32;
         for _ in 0..step_count {
-            self.integrate(world, intent, sub_dt);
+            self.integrate(world, intent, pitch, gravity, sub_dt);
         }
     }
 
-    fn integrate(&mut self, world: &VoxelWorld, intent: MoveIntent, dt: f32) {
-        self.resolve_penetration(world);
+    fn integrate(
+        &mut self,
+        world: &VoxelWorld,
+        intent: MoveIntent,
+        pitch: f32,
+        gravity: &GravityContext,
+        dt: f32,
+    ) {
+        let world_pos = self.world_position_dvec3();
+        let up = gravity.local_up(world_pos);
+        self.local_up = up;
+        self.in_microgravity = gravity.is_microgravity(world_pos);
+
+        self.resolve_penetration(world, up);
+
+        let frame_rot = rotation_from_y_to(up);
+        let axis_x = if frame_rot == Quat::IDENTITY {
+            Vec3::X
+        } else {
+            frame_rot * Vec3::X
+        };
+        let axis_y = up;
+        let axis_z = if frame_rot == Quat::IDENTITY {
+            Vec3::Z
+        } else {
+            frame_rot * Vec3::Z
+        };
+
         if self.flying {
             let horiz_speed = if intent.sprint {
                 FLY_SPRINT_SPEED
@@ -216,31 +615,19 @@ impl PlayerBody {
             } else {
                 FLY_VERTICAL_SPEED
             };
-            let desired_horiz = intent.desired_velocity(horiz_speed);
+            let desired_horiz = intent.desired_tangent_velocity(horiz_speed, up);
             let vertical_input =
                 f32::from(u8::from(intent.jump)) - f32::from(u8::from(intent.crouch));
-            let desired = Vec3::new(
-                desired_horiz.x,
-                vertical_input * vert_speed,
-                desired_horiz.z,
-            );
+            let desired = desired_horiz + up * (vertical_input * vert_speed);
             let blend = (FLY_ACCEL * dt).min(1.0);
             self.velocity += (desired - self.velocity) * blend;
 
-            self.move_axis(world, Vec3::X, self.velocity.x * dt);
-            let vertical = self.velocity.y * dt;
-            let hit_vertical = self.move_axis(world, Vec3::Y, vertical);
-            if hit_vertical {
-                if vertical < 0.0 {
-                    // Touching down while descending exits flight cleanly.
-                    self.flying = false;
-                    self.on_ground = true;
-                }
-                self.velocity.y = 0.0;
-            } else {
-                self.on_ground = false;
-            }
-            self.move_axis(world, Vec3::Z, self.velocity.z * dt);
+            self.move_along_frame(world, axis_x, axis_y, axis_z, dt, true);
+            return;
+        }
+
+        if self.is_eva_mode() {
+            self.integrate_eva(world, intent, pitch, axis_x, axis_y, axis_z, dt);
             return;
         }
 
@@ -249,38 +636,129 @@ impl PlayerBody {
         } else {
             WALK_SPEED
         };
-        let desired = intent.desired_velocity(ground_speed);
+        let desired_tangent = intent.desired_tangent_velocity(ground_speed, up);
         let accel = if self.on_ground {
             GROUND_ACCEL
         } else {
             AIR_ACCEL
         };
         let blend = (accel * dt).min(1.0);
-        self.velocity.x = (desired.x - self.velocity.x).mul_add(blend, self.velocity.x);
-        self.velocity.z = (desired.z - self.velocity.z).mul_add(blend, self.velocity.z);
+
+        let mut v_up = self.velocity.dot(up);
+        let v_tangent = self.velocity - up * v_up;
+        let next_tangent = v_tangent + (desired_tangent - v_tangent) * blend;
 
         if intent.jump && self.on_ground {
-            self.velocity.y = JUMP_SPEED;
+            v_up = JUMP_SPEED;
             self.on_ground = false;
         }
 
-        self.velocity.y = GRAVITY.mul_add(dt, self.velocity.y).max(-MAX_FALL_SPEED);
+        #[allow(clippy::cast_possible_truncation)]
+        let g_mag = gravity.gravity_magnitude_at(world_pos) as f32;
+        v_up = (-g_mag).mul_add(dt, v_up).max(-MAX_FALL_SPEED);
+        self.velocity = next_tangent + up * v_up;
 
-        // Axis at a time, so a body that cannot move along one axis still
-        // slides along the others instead of stopping dead against a wall.
-        self.move_axis(world, Vec3::X, self.velocity.x * dt);
-        let vertical = self.velocity.y * dt;
-        let hit_vertical = self.move_axis(world, Vec3::Y, vertical);
-        if hit_vertical {
-            self.on_ground = vertical < 0.0;
-            self.velocity.y = 0.0;
-        } else if vertical < 0.0 {
-            self.on_ground = false;
-        }
-        self.move_axis(world, Vec3::Z, self.velocity.z * dt);
+        self.move_along_frame(world, axis_x, axis_y, axis_z, dt, false);
     }
 
-    /// Lift the body out of any terrain it is already inside.
+    /// Integrates 6-DoF space EVA jetpack thrust along the 3D camera basis with gentle
+    /// inertial damping so a player in orbit or deep space can maneuver freely.
+    #[allow(clippy::too_many_arguments)]
+    fn integrate_eva(
+        &mut self,
+        world: &VoxelWorld,
+        intent: MoveIntent,
+        pitch: f32,
+        axis_x: Vec3,
+        axis_y: Vec3,
+        axis_z: Vec3,
+        dt: f32,
+    ) {
+        self.on_ground = false;
+        let (h_fwd, h_right) = tangent_basis(intent.yaw, axis_y);
+        let (sin_p, cos_p) = pitch.sin_cos();
+        let cam_forward = (h_fwd * cos_p + axis_y * sin_p).normalize_or_zero();
+        let cam_up = (axis_y * cos_p - h_fwd * sin_p).normalize_or_zero();
+        let vertical_input = f32::from(u8::from(intent.jump)) - f32::from(u8::from(intent.crouch));
+
+        let raw_thrust =
+            cam_forward * intent.forward + h_right * intent.right + cam_up * vertical_input;
+        let thrust_len = raw_thrust.length();
+        let (accel, max_speed) = if intent.sprint {
+            (EVA_SPRINT_THRUST_ACCEL, EVA_SPRINT_MAX_SPEED)
+        } else {
+            (EVA_THRUST_ACCEL, EVA_MAX_SPEED)
+        };
+
+        if thrust_len > f32::EPSILON {
+            let thrust_dir = raw_thrust / thrust_len;
+            let throttle = thrust_len.min(1.0);
+            self.velocity += thrust_dir * (accel * throttle * dt);
+            // Gently damp velocity perpendicular to the commanded thrust axis so lateral drift settles.
+            let parallel = thrust_dir * self.velocity.dot(thrust_dir);
+            let perp = self.velocity - parallel;
+            let perp_damp = (-EVA_INERTIAL_DAMPING * 0.5 * dt).exp();
+            self.velocity = parallel + perp * perp_damp;
+        } else {
+            // Gentle inertial damping brings the suit to a smooth halt when coasting.
+            let damp = (-EVA_INERTIAL_DAMPING * dt).exp();
+            self.velocity *= damp;
+            if self.velocity.length_squared() < 1e-6 {
+                self.velocity = Vec3::ZERO;
+            }
+        }
+
+        let speed = self.velocity.length();
+        if speed > max_speed {
+            self.velocity = (self.velocity / speed) * max_speed;
+        }
+
+        // Slide cleanly along all three local axes against spacecraft hulls or asteroids.
+        for axis in [axis_x, axis_y, axis_z] {
+            let v_axis = self.velocity.dot(axis);
+            if self.move_axis(world, axis, v_axis * dt, axis_y) {
+                self.velocity -= axis * v_axis;
+            }
+        }
+    }
+
+    /// Moves the body one orthonormal local axis at a time (`tangent_x`, `local_up`, `tangent_z`)
+    /// so wall sliding and radial ground contact work identically on every planetary hemisphere.
+    fn move_along_frame(
+        &mut self,
+        world: &VoxelWorld,
+        axis_x: Vec3,
+        axis_y: Vec3,
+        axis_z: Vec3,
+        dt: f32,
+        exit_flight_on_touchdown: bool,
+    ) {
+        let vx = self.velocity.dot(axis_x);
+        self.move_axis(world, axis_x, vx * dt, axis_y);
+
+        let vy = self.velocity.dot(axis_y);
+        let vertical = vy * dt;
+        let hit_vertical = self.move_axis(world, axis_y, vertical, axis_y);
+        if hit_vertical {
+            if vertical < 0.0 {
+                if exit_flight_on_touchdown {
+                    // Touching down while descending exits flight cleanly.
+                    self.flying = false;
+                }
+                self.on_ground = true;
+            } else if !exit_flight_on_touchdown {
+                self.on_ground = false;
+            }
+            self.velocity -= axis_y * vy;
+        } else if exit_flight_on_touchdown || vertical < 0.0 {
+            self.on_ground = false;
+        }
+
+        let vz = self.velocity.dot(axis_z);
+        self.move_axis(world, axis_z, vz * dt, axis_y);
+    }
+
+    /// Lift the body out of any terrain it is already inside along `local_up`.
     ///
     /// Every axis of movement is resolved by bisecting between "here" and
     /// "there", which assumes "here" is clear. A body that starts a frame
@@ -291,16 +769,21 @@ impl PlayerBody {
     /// underneath it, a chunk it was standing in is edited, or it spawns before
     /// the ground below has loaded and lands inside what arrives. Lifting is
     /// the only recovery, and it has to happen before anything else each frame.
-    fn resolve_penetration(&mut self, world: &VoxelWorld) {
-        if !intersects_solid(world, self.voxel, self.offset) {
+    fn resolve_penetration(&mut self, world: &VoxelWorld, local_up: Vec3) {
+        if !intersects_solid_oriented(world, self.voxel, self.offset, local_up) {
             return;
         }
         for _ in 0..MAX_DEPENETRATION_LIFT {
-            self.voxel.y += 1;
-            if !intersects_solid(world, self.voxel, self.offset) {
+            let (v, o) = normalise(self.voxel, self.offset + local_up);
+            self.voxel = v;
+            self.offset = o;
+            if !intersects_solid_oriented(world, self.voxel, self.offset, local_up) {
                 // Whatever downward speed it had was accumulated inside solid
                 // matter and is not worth carrying out.
-                self.velocity.y = self.velocity.y.max(0.0);
+                let v_up = self.velocity.dot(local_up);
+                if v_up < 0.0 {
+                    self.velocity -= local_up * v_up;
+                }
                 self.on_ground = true;
                 return;
             }
@@ -309,12 +792,12 @@ impl PlayerBody {
 
     /// Move along one axis, stopping against the first solid voxel. Returns
     /// whether the move was blocked.
-    fn move_axis(&mut self, world: &VoxelWorld, axis: Vec3, distance: f32) -> bool {
+    fn move_axis(&mut self, world: &VoxelWorld, axis: Vec3, distance: f32, local_up: Vec3) -> bool {
         if distance == 0.0 {
             return false;
         }
         let (moved_voxel, moved_offset) = normalise(self.voxel, self.offset + axis * distance);
-        if !intersects_solid(world, moved_voxel, moved_offset) {
+        if !intersects_solid_oriented(world, moved_voxel, moved_offset, local_up) {
             self.voxel = moved_voxel;
             self.offset = moved_offset;
             return false;
@@ -333,7 +816,7 @@ impl PlayerBody {
         for _ in 0..CONTACT_BISECTION_STEPS {
             let candidate = f32::midpoint(clear, blocked);
             let (voxel, offset) = normalise(self.voxel, self.offset + axis * candidate);
-            if intersects_solid(world, voxel, offset) {
+            if intersects_solid_oriented(world, voxel, offset, local_up) {
                 blocked = candidate;
             } else {
                 clear = candidate;
@@ -354,20 +837,87 @@ const fn floor_to_voxel_index(value: f32) -> i64 {
     }
 }
 
-/// Re-split a position so every offset component is back in `[0, 1)`.
-fn normalise(voxel: WorldPos, offset: Vec3) -> (WorldPos, Vec3) {
-    let carry = Vec3::new(offset.x.floor(), offset.y.floor(), offset.z.floor());
-    (
-        WorldPos {
-            x: voxel.x + floor_to_voxel_index(carry.x),
-            y: voxel.y + floor_to_voxel_index(carry.y),
-            z: voxel.z + floor_to_voxel_index(carry.z),
-        },
-        offset - carry,
-    )
+/// Re-split one coordinate component so the fractional remainder is strictly in `[0, 1)`.
+fn normalise_component(voxel: i64, offset: f32) -> (i64, f32) {
+    let carry = offset.floor();
+    let rem = offset - carry;
+    if rem >= 1.0 {
+        // Tiny negative offsets (e.g. `-1e-8_f32`) round `offset - (-1.0)` up to `1.0_f32`.
+        (voxel + floor_to_voxel_index(carry) + 1, 0.0)
+    } else {
+        (voxel + floor_to_voxel_index(carry), rem.max(0.0))
+    }
 }
 
-/// Does the collision box centred on this position overlap any solid voxel?
+/// Re-split a position so every offset component is strictly back in `[0, 1)`.
+fn normalise(voxel: WorldPos, offset: Vec3) -> (WorldPos, Vec3) {
+    let (x, ox) = normalise_component(voxel.x, offset.x);
+    let (y, oy) = normalise_component(voxel.y, offset.y);
+    let (z, oz) = normalise_component(voxel.z, offset.z);
+    (WorldPos { x, y, z }, Vec3::new(ox, oy, oz))
+}
+
+/// Does the collision volume oriented along `local_up` overlap any solid voxel?
+fn intersects_solid_oriented(
+    world: &VoxelWorld,
+    voxel: WorldPos,
+    offset: Vec3,
+    local_up: Vec3,
+) -> bool {
+    let u = local_up.normalize_or_zero();
+    if u.length_squared() < 0.5 || (u - Vec3::Y).length_squared() < 1e-10 {
+        return intersects_solid(world, voxel, offset);
+    }
+
+    let p0 = offset;
+    let p1 = offset + u * HEIGHT;
+    // Perpendicular radial extent of a disk of radius HALF_WIDTH around axis `u`.
+    let perp = Vec3::new(
+        HALF_WIDTH * u.x.mul_add(-u.x, 1.0).max(0.0).sqrt(),
+        HALF_WIDTH * u.y.mul_add(-u.y, 1.0).max(0.0).sqrt(),
+        HALF_WIDTH * u.z.mul_add(-u.z, 1.0).max(0.0).sqrt(),
+    );
+    let min = p0.min(p1) - perp;
+    let max = p0.max(p1) + perp;
+
+    for vy in floor_to_voxel_index(min.y)..=floor_to_voxel_index(max.y - 1e-4) {
+        for vz in floor_to_voxel_index(min.z)..=floor_to_voxel_index(max.z - 1e-4) {
+            for vx in floor_to_voxel_index(min.x)..=floor_to_voxel_index(max.x - 1e-4) {
+                // Trim diagonal AABB corners strictly below the feet or above the head along `u`.
+                #[allow(clippy::cast_precision_loss)]
+                let bmin = Vec3::new(vx as f32, vy as f32, vz as f32) - p0;
+                let bmax = bmin + Vec3::ONE;
+                let min_corner = Vec3::new(
+                    if u.x >= 0.0 { bmin.x } else { bmax.x },
+                    if u.y >= 0.0 { bmin.y } else { bmax.y },
+                    if u.z >= 0.0 { bmin.z } else { bmax.z },
+                );
+                let max_corner = Vec3::new(
+                    if u.x >= 0.0 { bmax.x } else { bmin.x },
+                    if u.y >= 0.0 { bmax.y } else { bmin.y },
+                    if u.z >= 0.0 { bmax.z } else { bmin.z },
+                );
+                let proj_min = min_corner.dot(u);
+                let proj_max = max_corner.dot(u);
+                if proj_max <= 0.0 || proj_min >= HEIGHT - 1e-4 {
+                    continue;
+                }
+
+                let probe = WorldPos {
+                    x: voxel.x + vx,
+                    y: voxel.y + vy,
+                    z: voxel.z + vz,
+                };
+                if world.get_voxel(probe).material != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Does the upright `+Y` collision box centred on this position overlap any solid voxel?
 fn intersects_solid(world: &VoxelWorld, voxel: WorldPos, offset: Vec3) -> bool {
     let min = Vec3::new(offset.x - HALF_WIDTH, offset.y, offset.z - HALF_WIDTH);
     let max = Vec3::new(
@@ -676,5 +1226,256 @@ mod tests {
         );
         assert!(body.on_ground);
         assert_eq!(body.voxel().y, 0);
+    }
+
+    #[test]
+    fn terra_radial_gravity_matches_si_surface_and_inverse_square_falloff() {
+        use super::GravityContext;
+        use glam::DVec3;
+
+        let terra = GravityContext::spherical(DVec3::ZERO, 3.6745e18, 5000.0, 8000.0);
+        let g_surface = terra.gravity_magnitude_at(DVec3::new(0.0, 5000.0, 0.0));
+        assert!(
+            (g_surface - 9.81).abs() < 0.01,
+            "Terra surface gravity must be ~9.81 m/s², got {g_surface}"
+        );
+
+        let g_double_r = terra.gravity_magnitude_at(DVec3::new(10000.0, 0.0, 0.0));
+        assert!(
+            g_surface.mul_add(-0.25, g_double_r).abs() < 1e-4,
+            "inverse-square falloff at 2R must be g/4, got {g_double_r}"
+        );
+
+        assert!(!terra.is_microgravity(DVec3::new(0.0, 5000.0, 0.0)));
+        assert!(!terra.is_microgravity(DVec3::new(0.0, 12999.0, 0.0)));
+        assert!(terra.is_microgravity(DVec3::new(0.0, 13001.0, 0.0)));
+    }
+
+    #[test]
+    fn radial_gravity_pulls_toward_planet_center_on_equator_and_allows_walking_and_jumping() {
+        use super::GravityContext;
+        use glam::{DVec3, Vec3};
+
+        // Build a vertical wall of ground at x = 4999 on the +X equator of Terra (center at 0,0,0).
+        let mut world = VoxelWorld::new();
+        for y in -12..=12 {
+            for z in -12..=12 {
+                solid_at(&mut world, 4999, y, z);
+            }
+        }
+        let terra = GravityContext::spherical(DVec3::ZERO, 3.6745e18, 5000.0, 8000.0);
+        let mut body = PlayerBody::spawn_on_surface_with_gravity(
+            &world,
+            WorldPos {
+                x: 5003,
+                y: 0,
+                z: 0,
+            },
+            &terra,
+        );
+
+        // Fall radially inward (-X) onto the x = 4999 equator surface.
+        for _ in 0..180 {
+            body.step_with_gravity(&world, idle(0.0), &terra, 1.0 / 60.0);
+        }
+        assert!(body.is_on_ground(), "body never landed on +X equator");
+        assert_eq!(
+            body.voxel().x,
+            5000,
+            "feet should rest on x=5000 above x=4999 equator ground"
+        );
+        assert!(
+            (body.local_up() - Vec3::X).length() < 1e-3,
+            "local_up on +X equator should be +X, got {:?}",
+            body.local_up()
+        );
+
+        // Jump radially outward (+X) and land back on the equator.
+        body.step_with_gravity(
+            &world,
+            MoveIntent {
+                jump: true,
+                ..MoveIntent::default()
+            },
+            &terra,
+            1.0 / 60.0,
+        );
+        assert!(!body.is_on_ground(), "radial jump did not leave equator");
+        let mut peak_x = body.voxel().x;
+        for _ in 0..120 {
+            body.step_with_gravity(&world, idle(0.0), &terra, 1.0 / 60.0);
+            peak_x = peak_x.max(body.voxel().x);
+        }
+        assert!(
+            peak_x >= 5001,
+            "radial jump did not clear a voxel, peak_x = {peak_x}"
+        );
+        assert!(body.is_on_ground(), "body did not land back on equator");
+        assert_eq!(body.voxel().x, 5000);
+
+        // Walk tangentially along the equator surface without falling off or sinking.
+        let before = body.voxel();
+        for _ in 0..60 {
+            body.step_with_gravity(
+                &world,
+                MoveIntent {
+                    forward: 1.0,
+                    ..MoveIntent::default()
+                },
+                &terra,
+                1.0 / 60.0,
+            );
+        }
+        assert_eq!(body.voxel().x, 5000, "equator walk drifted radially");
+        assert!(
+            body.voxel().y != before.y || body.voxel().z != before.z,
+            "body failed to walk tangentially along equator"
+        );
+    }
+
+    #[test]
+    fn microgravity_above_atmosphere_engages_eva_6dof_jetpack_with_damping() {
+        use super::GravityContext;
+        use glam::DVec3;
+
+        let world = VoxelWorld::new();
+        let terra = GravityContext::spherical(DVec3::ZERO, 3.6745e18, 5000.0, 8000.0);
+        // 9000 m AGL (r = 14000 m > 5000 + 8000 = 13000 m): above Terra's atmosphere.
+        let start = WorldPos {
+            x: 0,
+            y: 14_000,
+            z: 0,
+        };
+        let mut body = PlayerBody::spawn_at(start);
+
+        // Thrust forward, right, and up simultaneously in 6-DoF EVA mode.
+        for _ in 0..60 {
+            body.step_with_gravity(
+                &world,
+                MoveIntent {
+                    forward: 1.0,
+                    right: 1.0,
+                    jump: true,
+                    ..MoveIntent::default()
+                },
+                &terra,
+                1.0 / 60.0,
+            );
+        }
+        assert!(
+            body.is_eva_mode(),
+            "EVA mode must engage automatically above planet atmosphere"
+        );
+        let moved = body.voxel();
+        assert!(moved.z < start.z, "EVA forward thrust failed: {moved:?}");
+        assert!(moved.x > start.x, "EVA right thrust failed: {moved:?}");
+        assert!(moved.y > start.y, "EVA up thrust failed: {moved:?}");
+
+        let speed_after_burn = body.velocity().length();
+        assert!(
+            speed_after_burn > 3.0,
+            "EVA thrust did not accelerate body: {speed_after_burn}"
+        );
+
+        // Coast with no input: gentle inertial damping must bring velocity smoothly down.
+        for _ in 0..240 {
+            body.step_with_gravity(&world, idle(0.0), &terra, 1.0 / 60.0);
+        }
+        let speed_after_coast = body.velocity().length();
+        assert!(
+            speed_after_coast < speed_after_burn * 0.1,
+            "EVA inertial damping did not settle velocity: before={speed_after_burn}, after={speed_after_coast}"
+        );
+
+        // Thrust down with crouch to confirm full 6-DoF control.
+        let y_before_down = body.voxel().y;
+        for _ in 0..60 {
+            body.step_with_gravity(
+                &world,
+                MoveIntent {
+                    crouch: true,
+                    ..MoveIntent::default()
+                },
+                &terra,
+                1.0 / 60.0,
+            );
+        }
+        assert!(
+            body.voxel().y < y_before_down,
+            "EVA crouch/down thrust failed"
+        );
+    }
+
+    #[test]
+    fn digging_floor_underfoot_falls_smoothly_without_single_frame_teleport() {
+        let mut world = world_with_floor();
+        // Secondary catch floor 1 m below (at y = -2).
+        for z in -4..=4 {
+            for x in -4..=4 {
+                solid_at(&mut world, x, -2, z);
+            }
+        }
+        let mut body = PlayerBody::spawn_at(ORIGIN);
+        for _ in 0..30 {
+            body.step(&world, idle(0.0), 1.0 / 60.0);
+        }
+        assert!(body.is_on_ground());
+        assert_eq!(body.voxel().y, 0);
+
+        // Dig out the block directly underneath the standing player.
+        world.set_voxel(WorldPos { x: 0, y: -1, z: 0 }, Voxel::VACUUM);
+
+        // Even if the first frame stalls to 0.25 s (e.g. chunk rebuild), clamping +
+        // 120 Hz substepping must NEVER teleport >= 0.5 m in one frame.
+        let y_start = body.world_position_dvec3().y;
+        body.step(&world, idle(0.0), 0.25);
+        let first_frame_drop = y_start - body.world_position_dvec3().y;
+        assert!(
+            first_frame_drop > 0.0 && first_frame_drop < 0.05,
+            "first frame after digging floor must fall smoothly, dropped {first_frame_drop} m"
+        );
+        assert!(
+            !body.is_on_ground(),
+            "body must still be smoothly airborne after first frame"
+        );
+
+        // Now verify full 1.0 m drop timing from rest at 60 Hz (~0.45 s under 9.81 m/s²).
+        let mut smooth_body = PlayerBody::spawn_at(ORIGIN);
+        for _ in 0..10 {
+            smooth_body.step(&world, idle(0.0), 1.0 / 60.0);
+        }
+        // Reset cleanly onto y = 0 with floor removed.
+        let mut drop_body = PlayerBody::spawn_at(ORIGIN);
+        let mut elapsed = 0.0_f32;
+        let mut prev_y = drop_body.world_position_dvec3().y;
+        let mut intermediate_samples = 0u32;
+        while !drop_body.is_on_ground() && elapsed < 2.0 {
+            drop_body.step(&world, idle(0.0), 1.0 / 60.0);
+            elapsed += 1.0 / 60.0;
+            let y = drop_body.world_position_dvec3().y;
+            assert!(
+                y <= prev_y + 1e-6,
+                "falling body must descend monotonically: prev={prev_y}, y={y}"
+            );
+            assert!(
+                prev_y - y < 0.15,
+                "single 60 Hz frame must never jump vertically by {} m",
+                prev_y - y
+            );
+            if y < -0.1 && y > -0.9 {
+                intermediate_samples += 1;
+            }
+            prev_y = y;
+        }
+        assert!(drop_body.is_on_ground(), "body never landed on lower floor");
+        assert_eq!(drop_body.voxel().y, -1);
+        assert!(
+            (0.40..=0.52).contains(&elapsed),
+            "1.0 m fall at 9.81 m/s² should take ~0.45 s, took {elapsed:.3} s"
+        );
+        assert!(
+            intermediate_samples >= 10,
+            "1.0 m fall should span many intermediate frames, got {intermediate_samples}"
+        );
     }
 }

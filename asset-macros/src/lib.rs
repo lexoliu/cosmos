@@ -973,8 +973,21 @@ fn expand_item_kind(kind: &ItemKind) -> proc_macro2::TokenStream {
 fn expand_recipe_slots(slots: &[RecipeSlot]) -> proc_macro2::TokenStream {
     let entries = slots.iter().map(|slot| {
         let material = slot.material;
+        let item = slot.item.as_deref().map_or_else(
+            || quote!(None),
+            |name| {
+                let lit = syn::LitStr::new(name, Span::call_site());
+                quote!(Some(#lit))
+            },
+        );
         let count = slot.count;
-        quote! { cosmos_core::recipe::RecipeSlot { material: #material, count: #count } }
+        quote! {
+            cosmos_core::recipe::StaticRecipeSlot {
+                material: #material,
+                item: #item,
+                count: #count,
+            }
+        }
     });
     quote! { &[#(#entries),*] }
 }

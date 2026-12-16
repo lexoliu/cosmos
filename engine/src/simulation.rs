@@ -8,7 +8,9 @@ use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::crop::CropRegistry;
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::reaction::ReactionRegistry;
-use cosmos_industry::{AgricultureConfig, ChunkAgriData, step_agriculture};
+use cosmos_industry::{
+    AgricultureConfig, ChunkAgriData, PowerGridState, PowerStepStats, step_agriculture,
+};
 use cosmos_physics::{
     BodyRegistry, CollisionMaterial, GravityField as PhysicsGravityField, GravitySource,
     VoxelWorldMedium,
@@ -29,6 +31,7 @@ use crate::config::{
     DEFAULT_SURFACE_GRAVITY_MPS2, PHYSICS_SUBSTEP_DT_SECONDS, PHYSICS_SUBSTEPS, SimulationConfig,
 };
 use crate::error::EngineError;
+use crate::power_net::{local_solar_sky_light, sun_direction_for_planet};
 
 /// Summary counters produced by one authoritative physics + voxel simulation step.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +66,8 @@ pub struct AuthoritativeSimulation {
     pub weather: WeatherState,
     /// Compiled pairwise chemical reactions (`assets/reactions.toml`).
     pub reactions: ReactionRegistry,
+    /// Authoritative Union-Find electrical power grid state (`cosmos-industry`).
+    pub power_grid: PowerGridState,
 }
 
 impl AuthoritativeSimulation {
@@ -85,6 +90,7 @@ impl AuthoritativeSimulation {
             burning_state: BurningState::new(),
             weather: WeatherState::new(),
             reactions,
+            power_grid: PowerGridState::default(),
         })
     }
 
@@ -106,6 +112,7 @@ impl AuthoritativeSimulation {
         self.thermal_state.evict_chunk(coord);
         self.burning_state.evict_chunk(coord);
         self.weather.evict_chunk(coord);
+        self.power_grid.evict_chunk(coord);
         for kind in [
             SimKind::Thermal,
             SimKind::Fluid,
@@ -424,6 +431,52 @@ impl AuthoritativeSimulation {
         }
 
         updates
+    }
+
+    /// Evaluates the authoritative Union-Find electrical power grid deterministically for one tick.
+    ///
+    /// Discovers connected networks across all active `SimKind::Signal` chunks plus every chunk
+    /// containing a registered generator, consumer, or explicit wire; evaluates solar panels using
+    /// radial local sun elevation and sky transmittance; burns fuel proportionally to load; and
+    /// rebalances brownout satisfaction ratios.
+    pub fn step_power_grid(
+        &mut self,
+        voxels: &VoxelWorld,
+        materials: &MaterialRegistry,
+        planet: &PlanetDef,
+        solar_tick: u64,
+        dt_seconds: f32,
+    ) -> PowerStepStats {
+        let mut active = sorted_active(&self.active_chunks, SimKind::Signal);
+        if active.is_empty() && !self.power_grid.has_nodes() {
+            self.power_grid.networks.clear();
+            self.power_grid.node_networks.clear();
+            self.power_grid.consumer_satisfaction.clear();
+            self.power_grid.wire_emissions.clear();
+            return PowerStepStats::default();
+        }
+        for &pos in self
+            .power_grid
+            .generators
+            .keys()
+            .chain(self.power_grid.consumers.keys())
+            .chain(self.power_grid.extra_wires.iter())
+        {
+            active.push(pos.to_chunk_and_local().0);
+        }
+        active.sort_unstable_by_key(|c| (c.x, c.y, c.z));
+        active.dedup();
+
+        let sun_dir = sun_direction_for_planet(solar_tick, planet);
+        let planet_center = planet.center;
+        self.power_grid.step_with_solar_fn(
+            voxels,
+            &active,
+            materials,
+            Some(planet_center),
+            dt_seconds,
+            |pos| local_solar_sky_light(pos, planet_center, sun_dir),
+        )
     }
 
     /// Executes the shared deterministic agriculture growth pass over `active_coords`

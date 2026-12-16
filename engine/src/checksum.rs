@@ -6,7 +6,7 @@ use std::hash::BuildHasher;
 
 use bitcode::{Decode, Encode};
 use cosmos_core::coord::{ChunkCoord, WorldPos};
-use cosmos_industry::{ChunkAgriData, SignalNetworkState};
+use cosmos_industry::{ChunkAgriData, GeneratorKind, PowerGridState, SignalNetworkState};
 use cosmos_net::PlayerId;
 use cosmos_physics::BodyRegistry;
 use cosmos_simulate::WeatherState;
@@ -85,6 +85,8 @@ pub struct WorldDigestInputs<'a, S> {
     pub weather: &'a WeatherState,
     /// Authoritative signal network state.
     pub signals: &'a SignalNetworkState,
+    /// Authoritative electrical power grid state.
+    pub power: &'a PowerGridState,
     /// Authoritative per-chunk agriculture overlays.
     pub agriculture: &'a HashMap<ChunkCoord, ChunkAgriData, S>,
 }
@@ -182,9 +184,81 @@ pub fn compute_world_digest<S: BuildHasher>(inputs: &WorldDigestInputs<'_, S>) -
     // 6. Agriculture overlays sorted by ChunkCoord and LocalPos index.
     hash_agriculture(&mut hasher, agriculture);
 
+    // 7. Authoritative electrical power grid sorted canonically by WorldPos and network id.
+    hash_power_grid(&mut hasher, inputs.power);
+
     WorldDigest {
         tick,
         hash: *hasher.finalize().as_bytes(),
+    }
+}
+
+fn hash_power_grid(hasher: &mut blake3::Hasher, power: &PowerGridState) {
+    let mut gen_positions: Vec<WorldPos> = power.generators.keys().copied().collect();
+    gen_positions.sort_unstable_by_key(|p| (p.x, p.y, p.z));
+    hasher.update(&(gen_positions.len() as u64).to_le_bytes());
+    for pos in gen_positions {
+        hash_world_pos(hasher, pos);
+        if let Some(gen_state) = power.generators.get(&pos) {
+            hasher.update(&[u8::from(gen_state.enabled)]);
+            hash_f32(hasher, gen_state.last_output_watts);
+            match gen_state.kind {
+                GeneratorKind::Fuel {
+                    max_output_watts,
+                    fuel_energy_joules,
+                    burn_rate_watts,
+                    efficiency,
+                } => {
+                    hasher.update(&[0]);
+                    hash_f32(hasher, max_output_watts);
+                    hash_f32(hasher, fuel_energy_joules);
+                    hash_f32(hasher, burn_rate_watts);
+                    hash_f32(hasher, efficiency);
+                }
+                GeneratorKind::Solar { peak_output_watts } => {
+                    hasher.update(&[1]);
+                    hash_f32(hasher, peak_output_watts);
+                }
+                GeneratorKind::Nuclear {
+                    max_output_watts,
+                    fuel_energy_joules,
+                    throttle,
+                } => {
+                    hasher.update(&[2]);
+                    hash_f32(hasher, max_output_watts);
+                    hash_f32(hasher, fuel_energy_joules);
+                    hash_f32(hasher, throttle);
+                }
+            }
+        }
+    }
+
+    let mut con_positions: Vec<WorldPos> = power.consumers.keys().copied().collect();
+    con_positions.sort_unstable_by_key(|p| (p.x, p.y, p.z));
+    hasher.update(&(con_positions.len() as u64).to_le_bytes());
+    for pos in con_positions {
+        hash_world_pos(hasher, pos);
+        if let Some(consumer) = power.consumers.get(&pos) {
+            hash_f32(hasher, consumer.demand_watts);
+            hasher.update(&[u8::from(consumer.active)]);
+        }
+    }
+
+    let mut extra_wires: Vec<WorldPos> = power.extra_wires.iter().copied().collect();
+    extra_wires.sort_unstable_by_key(|p| (p.x, p.y, p.z));
+    hasher.update(&(extra_wires.len() as u64).to_le_bytes());
+    for pos in extra_wires {
+        hash_world_pos(hasher, pos);
+    }
+
+    let mut networks: Vec<&cosmos_industry::PowerNetwork> = power.networks.iter().collect();
+    networks.sort_unstable_by_key(|n| n.id);
+    hasher.update(&(networks.len() as u64).to_le_bytes());
+    for net in networks {
+        hasher.update(&net.id.to_le_bytes());
+        hash_f32(hasher, net.total_supply);
+        hash_f32(hasher, net.total_demand);
+        hash_f32(hasher, net.satisfaction);
     }
 }
 

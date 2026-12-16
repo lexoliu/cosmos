@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use cosmos_core::coord::WorldPos;
 use cosmos_core::voxel::Voxel;
+use cosmos_industry::MachineState;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
@@ -17,7 +18,7 @@ use crate::config::{EngineConfig, TickPacing};
 use crate::error::EngineError;
 use crate::protocol::{
     AudioSnapshot, BodyTransformSnapshot, ClientBroadcast, EngineCommand, EngineEvent, EngineStats,
-    PersistenceBatch, RenderSnapshot, TickSummary,
+    PersistenceBatch, PowerGridSnapshot, PowerNetworkSnapshot, RenderSnapshot, TickSummary,
 };
 use crate::world_state::{EngineWorld, TickOutputs};
 
@@ -192,6 +193,51 @@ impl EngineHandle {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.send(EngineCommand::QueryBody {
             body_id,
+            reply: reply_tx,
+        })?;
+        reply_rx.recv().map_err(|_| EngineError::QueryCancelled)
+    }
+
+    /// Queries the latest immutable [`PowerGridSnapshot`] from the authoritative game thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::ChannelClosed`] or [`EngineError::QueryCancelled`] if the game
+    /// thread is not running.
+    pub fn query_power_grid(&self) -> Result<PowerGridSnapshot, EngineError> {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        self.send(EngineCommand::QueryPowerGrid { reply: reply_tx })?;
+        reply_rx.recv().map_err(|_| EngineError::QueryCancelled)
+    }
+
+    /// Queries the connected [`PowerNetworkSnapshot`] containing `pos`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::ChannelClosed`] or [`EngineError::QueryCancelled`] if the game
+    /// thread is not running.
+    pub fn query_power_network_at(
+        &self,
+        pos: WorldPos,
+    ) -> Result<Option<PowerNetworkSnapshot>, EngineError> {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        self.send(EngineCommand::QueryPowerNetworkAt {
+            pos,
+            reply: reply_tx,
+        })?;
+        reply_rx.recv().map_err(|_| EngineError::QueryCancelled)
+    }
+
+    /// Queries a clone of the authoritative [`MachineState`] at `pos`, if registered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::ChannelClosed`] or [`EngineError::QueryCancelled`] if the game
+    /// thread is not running.
+    pub fn query_machine(&self, pos: WorldPos) -> Result<Option<MachineState>, EngineError> {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        self.send(EngineCommand::QueryMachine {
+            pos,
             reply: reply_tx,
         })?;
         reply_rx.recv().map_err(|_| EngineError::QueryCancelled)
@@ -403,7 +449,10 @@ fn run_manual_loop(
             EngineCommand::QueryChecksum { .. }
             | EngineCommand::QueryStats { .. }
             | EngineCommand::QueryVoxel { .. }
-            | EngineCommand::QueryBody { .. } => {
+            | EngineCommand::QueryBody { .. }
+            | EngineCommand::QueryPowerGrid { .. }
+            | EngineCommand::QueryPowerNetworkAt { .. }
+            | EngineCommand::QueryMachine { .. } => {
                 world.answer_query(cmd);
             }
             EngineCommand::StepOnce { .. } => {
@@ -454,7 +503,10 @@ fn run_fixed_rate_loop(
                     EngineCommand::QueryChecksum { .. }
                     | EngineCommand::QueryStats { .. }
                     | EngineCommand::QueryVoxel { .. }
-                    | EngineCommand::QueryBody { .. } => {
+                    | EngineCommand::QueryBody { .. }
+                    | EngineCommand::QueryPowerGrid { .. }
+                    | EngineCommand::QueryPowerNetworkAt { .. }
+                    | EngineCommand::QueryMachine { .. } => {
                         world.answer_query(cmd);
                     }
                     EngineCommand::Shutdown => {

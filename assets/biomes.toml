@@ -22,6 +22,7 @@ creature_species = ["boar"]
 ore_weights = [
   { material = 9, weight = 1.1 },
   { material = 2, weight = 0.5 },
+  { material = 26, weight = 0.35 },
 ]
 base_temperature = 303.0
 precipitation = 0.28
@@ -36,6 +37,7 @@ creature_species = ["boar", "wolf"]
 ore_weights = [
   { material = 9, weight = 0.9 },
   { material = 27, weight = 0.4 },
+  { material = 26, weight = 0.35 },
 ]
 base_temperature = 301.0
 precipitation = 0.96
@@ -50,6 +52,8 @@ creature_species = ["boar"]
 ore_weights = [
   { material = 9, weight = 1.0 },
   { material = 2, weight = 0.6 },
+  { material = 26, weight = 0.55 },
+  { material = 27, weight = 0.45 },
 ]
 base_temperature = 292.0
 precipitation = 0.24
@@ -64,6 +68,7 @@ creature_species = ["wolf", "boar"]
 ore_weights = [
   { material = 9, weight = 1.0 },
   { material = 27, weight = 0.5 },
+  { material = 26, weight = 0.55 },
 ]
 base_temperature = 293.0
 precipitation = 0.58
@@ -106,6 +111,7 @@ creature_species = ["wolf", "ice_bear"]
 ore_weights = [
   { material = 9, weight = 0.9 },
   { material = 2, weight = 0.8 },
+  { material = 26, weight = 0.45 },
 ]
 base_temperature = 270.0
 precipitation = 0.44

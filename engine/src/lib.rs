@@ -22,6 +22,7 @@ pub mod fauna;
 pub mod mode;
 pub mod persistence;
 pub mod player_sim;
+pub mod power_net;
 pub mod protocol;
 pub mod runtime;
 pub mod simulation;
@@ -43,11 +44,16 @@ pub use persistence::{
     PersistenceWorkerStats, decode_chunk_rle_lz4, decode_chunk_rle_zstd, encode_chunk_rle_lz4,
     encode_chunk_rle_zstd, run_persistence_worker,
 };
+pub use power_net::{
+    DEFAULT_SOLAR_TIME_OFFSET_TICKS, PowerBlockRole, PowerGeneratorSnapshot, PowerGridSnapshot,
+    PowerGridSummary, PowerMaterialBindings, PowerNetworkSnapshot, local_radial_up,
+    local_solar_sky_light, sun_direction_for_planet,
+};
 pub use protocol::{
     AcousticMediumKind, AudioCue, AudioListenerSnapshot, AudioSnapshot, AudioSourceSnapshot,
     BodyTransformSnapshot, CameraSnapshot, ChunkSnapshotEntry, ClientBroadcast, EngineCommand,
     EngineEvent, EngineStats, EngineWalEvent, PersistenceBatch, PlayerSnapshot, RenderSnapshot,
-    TickSummary, TimeSyncPayload, WeatherSnapshot,
+    TickSummary, TimeSyncPayload, WeatherSnapshot, WorldSnapshot,
 };
 pub use runtime::{EngineConsumers, EngineHandle, EngineRuntime};
 pub use simulation::{AuthoritativeSimulation, SimulationStepReport};

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use bitcode::{Decode, Encode};
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_industry::{GeneratorState, MachineState, PowerConsumer};
 use cosmos_net::{PlayerId, SubscribeRegion, VoxelChange};
 use cosmos_physics::VoxelBody;
 use cosmos_script::{ComputeChip, ProcessorId, ScriptModule, ScriptSource};
@@ -17,6 +18,10 @@ use glam::{DQuat, DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::checksum::WorldDigest;
+pub use crate::power_net::{
+    PowerBlockRole, PowerGeneratorSnapshot, PowerGridSnapshot, PowerGridSummary,
+    PowerMaterialBindings, PowerNetworkSnapshot,
+};
 
 /// Inbound commands accepted by the authoritative `cosmos-engine` game thread over a bounded
 /// channel.
@@ -137,6 +142,68 @@ pub enum EngineCommand {
         /// Chunk coordinate to activate.
         coord: ChunkCoord,
     },
+    /// Binds or clears a config-driven electrical role for `material` on future placements/loads.
+    BindPowerMaterial {
+        /// Target voxel material identifier.
+        material: MaterialId,
+        /// Electrical role to bind (`None` clears any explicit override).
+        role: Option<PowerBlockRole>,
+    },
+    /// Registers or replaces an authoritative electrical generator at `pos`.
+    RegisterPowerGenerator {
+        /// World voxel position of the generator.
+        pos: WorldPos,
+        /// Generator archetype, enabled flag, and starting fuel energy.
+        state: GeneratorState,
+    },
+    /// Enables or disables a registered electrical generator at `pos`.
+    SetPowerGeneratorEnabled {
+        /// World voxel position of the generator.
+        pos: WorldPos,
+        /// `true` to enable power generation, `false` to switch off.
+        enabled: bool,
+    },
+    /// Inserts chemical or nuclear fuel energy (in SI joules) into a registered generator at `pos`.
+    FuelPowerGenerator {
+        /// World voxel position of the generator.
+        pos: WorldPos,
+        /// Positive fuel energy to insert in SI joules (`J`).
+        energy_joules: f32,
+    },
+    /// Registers or updates an electrical consumer block at `pos`.
+    RegisterPowerConsumer {
+        /// World voxel position of the consumer.
+        pos: WorldPos,
+        /// Electrical draw descriptor (`demand_watts`, `active`).
+        consumer: PowerConsumer,
+    },
+    /// Detaches any generator, consumer, or explicit wire registered at `pos`.
+    RemovePowerNode {
+        /// World voxel position to detach from the power grid.
+        pos: WorldPos,
+    },
+    /// Registers or updates an authoritative recipe machine at `pos` and binds its electrical
+    /// load (if `demand_watts` or machine/recipe demand is positive) into the power grid.
+    RegisterMachine {
+        /// World voxel position of the machine.
+        pos: WorldPos,
+        /// Backing machine material identifier for `MachineRegistry` lookup.
+        machine_material: MaterialId,
+        /// Authoritative machine state (recipe, buffers, temperature, progress).
+        state: MachineState,
+        /// Optional explicit electrical load override in SI watts (`W`).
+        demand_watts: Option<f32>,
+    },
+    /// Removes an authoritative recipe machine at `pos`.
+    RemoveMachine {
+        /// World voxel position of the machine to remove.
+        pos: WorldPos,
+    },
+    /// Sets the deterministic solar clock offset in ticks used for planetary sun elevation.
+    SetSolarTimeOffset {
+        /// Offset added to `EngineWorld::tick` when computing solar elevation.
+        offset_ticks: u64,
+    },
     /// Installs or updates a processor script at `pos`.
     InstallScript {
         /// Processor block world coordinate.
@@ -215,6 +282,25 @@ pub enum EngineCommand {
         body_id: u64,
         /// One-shot reply sender.
         reply: flume::Sender<Option<BodyTransformSnapshot>>,
+    },
+    /// Queries the latest immutable [`PowerGridSnapshot`] without locking world memory.
+    QueryPowerGrid {
+        /// One-shot reply sender.
+        reply: flume::Sender<PowerGridSnapshot>,
+    },
+    /// Queries the connected [`PowerNetworkSnapshot`] containing `pos`, if any.
+    QueryPowerNetworkAt {
+        /// World voxel position of a generator, consumer, or conductive wire.
+        pos: WorldPos,
+        /// One-shot reply sender.
+        reply: flume::Sender<Option<PowerNetworkSnapshot>>,
+    },
+    /// Queries a clone of the authoritative [`MachineState`] at `pos`, if registered.
+    QueryMachine {
+        /// World voxel position of the machine.
+        pos: WorldPos,
+        /// One-shot reply sender.
+        reply: flume::Sender<Option<MachineState>>,
     },
     /// Advances exactly one 20 Hz authoritative tick (primary driver in `TickPacing::Manual`).
     StepOnce {
@@ -365,11 +451,17 @@ pub struct RenderSnapshot {
     pub players: Arc<[PlayerSnapshot]>,
     /// Authoritative weather snapshot.
     pub weather: WeatherSnapshot,
+    /// Authoritative electrical power grid snapshot.
+    pub power: PowerGridSnapshot,
     /// Active local camera pose.
     pub camera: CameraSnapshot,
     /// Per-tick execution metrics.
     pub summary: TickSummary,
 }
+
+/// Alias for [`RenderSnapshot`] representing the complete immutable per-tick world snapshot
+/// published by the authoritative `cosmos-engine` thread.
+pub type WorldSnapshot = RenderSnapshot;
 
 /// Medium classification at the audio listener's voxel position derived from local pressure
 /// and fluid state (spec 06).

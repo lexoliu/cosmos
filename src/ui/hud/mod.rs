@@ -3,6 +3,7 @@ pub mod bottom_cluster;
 pub mod build_tools;
 pub mod chat;
 pub mod compass;
+pub mod crafting;
 pub mod crosshair;
 pub mod death;
 pub mod debug;
@@ -10,6 +11,8 @@ pub mod hint;
 pub mod inventory;
 pub mod machine;
 pub mod pause_menu;
+pub mod pilot;
+pub mod power_overlay;
 pub mod quickbar;
 pub mod remote_overlay;
 pub mod roster;
@@ -32,7 +35,18 @@ use crate::interaction::{
 use crate::loading::LoadingPhase;
 use crate::settings::CrosshairStyle;
 
+#[allow(unused_imports)]
+pub use crafting::{
+    CRAFTING_CATEGORIES, CraftingAction, CraftingEntryView, CraftingPanelState,
+    draw_crafting_modal, draw_crafting_panel, filter_crafting_entries,
+};
 pub use pause_menu::PauseMenuAction;
+#[allow(unused_imports)]
+pub use pilot::{PILOT_CONTROL_LEGEND, PilotNavContext, draw_pilot_hud};
+#[allow(unused_imports)]
+pub use power_overlay::{
+    PowerBadgeStatus, PowerBadgeSummary, classify_power_badge, draw_power_badge,
+};
 pub use toasts::VisibleToast;
 
 /// Visibility toggles for non-essential HUD sub-panels.

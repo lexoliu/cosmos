@@ -259,3 +259,127 @@ max_stack = 1
 name = "thermal_parka"
 kind = { Equipment = { slot = "Chest", stats = { armor = 4.0, radiation_resistance = 0.1, oxygen_bonus = 0, inventory_bonus_slots = 0 } } }
 max_stack = 1
+
+[[item]]
+name = "space_suit"
+kind = { Equipment = { slot = "Chest", stats = { armor = 6.0, radiation_resistance = 0.75, oxygen_bonus = 600, inventory_bonus_slots = 0 } } }
+max_stack = 1
+
+[[item]]
+name = "rocket_fuel_cell"
+kind = { Fuel = { energy_per_unit = 4800.0 } }
+max_stack = 16
+
+[[item]]
+name = "workbench_block"
+kind = { Block = { material = 38 } }
+max_stack = 16
+material = 38
+
+[[item]]
+name = "stone_mill_block"
+kind = { Block = { material = 39 } }
+max_stack = 16
+material = 39
+
+[[item]]
+name = "casting_table_block"
+kind = { Block = { material = 40 } }
+max_stack = 16
+material = 40
+
+[[item]]
+name = "steam_engine_block"
+kind = { Block = { material = 41 } }
+max_stack = 8
+material = 41
+
+[[item]]
+name = "crusher_block"
+kind = { Block = { material = 42 } }
+max_stack = 8
+material = 42
+
+[[item]]
+name = "press_block"
+kind = { Block = { material = 43 } }
+max_stack = 8
+material = 43
+
+[[item]]
+name = "assembler_block"
+kind = { Block = { material = 44 } }
+max_stack = 8
+material = 44
+
+[[item]]
+name = "printer_3d_block"
+kind = { Block = { material = 45 } }
+max_stack = 8
+material = 45
+
+[[item]]
+name = "generator_block"
+kind = { Block = { material = 46 } }
+max_stack = 8
+material = 46
+
+[[item]]
+name = "wire_block"
+kind = { Block = { material = 47 } }
+max_stack = 64
+material = 47
+
+[[item]]
+name = "solar_panel_block"
+kind = { Block = { material = 48 } }
+max_stack = 16
+material = 48
+
+[[item]]
+name = "control_seat_block"
+kind = { Block = { material = 49 } }
+max_stack = 4
+material = 49
+
+[[item]]
+name = "thruster_block"
+kind = { Block = { material = 50 } }
+max_stack = 8
+material = 50
+
+[[item]]
+name = "fuel_tank_block"
+kind = { Block = { material = 51 } }
+max_stack = 8
+material = 51
+
+[[item]]
+name = "wing_block"
+kind = { Block = { material = 52 } }
+max_stack = 16
+material = 52
+
+[[item]]
+name = "hull_block"
+kind = { Block = { material = 53 } }
+max_stack = 64
+material = 53
+
+[[item]]
+name = "campfire_block"
+kind = { Block = { material = 54 } }
+max_stack = 16
+material = 54
+
+[[item]]
+name = "bed_block"
+kind = { Block = { material = 55 } }
+max_stack = 8
+material = 55
+
+[[item]]
+name = "chemical_reactor_block"
+kind = { Block = { material = 56 } }
+max_stack = 8
+material = 56

@@ -208,17 +208,27 @@ impl MachineState {
                 self.progress = 0;
                 self.consume_inputs(recipe, items);
                 for output in &recipe.outputs {
-                    let item = items
-                        .item_for_material(output.material)
-                        .unwrap_or_else(|| panic!("missing item for material {}", output.material));
-                    self.push_output(
-                        ItemStack {
-                            item,
-                            count: output.count,
-                            durability: items[item].default_durability(),
-                        },
-                        items[item].max_stack,
-                    );
+                    let item = output.resolve_item_id(items).unwrap_or_else(|| {
+                        panic!(
+                            "missing item for recipe {} output (material={}, item={:?})",
+                            recipe.name, output.material, output.item
+                        )
+                    });
+                    let max_stack = items[item].max_stack;
+                    let durability = items[item].default_durability();
+                    let mut remaining = output.count;
+                    while remaining > 0 {
+                        let chunk = remaining.min(max_stack);
+                        self.push_output(
+                            ItemStack {
+                                item,
+                                count: chunk,
+                                durability,
+                            },
+                            max_stack,
+                        );
+                        remaining -= chunk;
+                    }
                 }
                 result.consumed_inputs = true;
                 result.produced_outputs = true;
@@ -261,7 +271,7 @@ impl MachineState {
             let total = self
                 .input_buffer
                 .iter()
-                .filter(|stack| items.material_of(stack.item) == Some(slot.material))
+                .filter(|stack| slot.matches_item(stack.item, items))
                 .map(|stack| u32::from(stack.count))
                 .sum::<u32>();
             total >= u32::from(slot.count)
@@ -273,26 +283,31 @@ impl MachineState {
     pub fn can_fit_outputs(&self, recipe: &RecipeDef, items: &ItemRegistry) -> bool {
         let mut simulated = self.output_buffer.clone();
         for output in &recipe.outputs {
-            let Some(item) = items.item_for_material(output.material) else {
+            let Some(item) = output.resolve_item_id(items) else {
                 return false;
             };
             let max_stack = items[item].max_stack;
             let durability = items[item].default_durability();
-            if let Some(existing) = simulated.iter_mut().find(|stack| {
-                stack.item == item
-                    && stack.durability == durability
-                    && stack.count.saturating_add(output.count) <= max_stack
-            }) {
-                existing.count += output.count;
-            } else {
-                if simulated.len() >= MAX_OUTPUT_SLOTS {
-                    return false;
+            let mut remaining = output.count;
+            while remaining > 0 {
+                let chunk = remaining.min(max_stack);
+                if let Some(existing) = simulated.iter_mut().find(|stack| {
+                    stack.item == item
+                        && stack.durability == durability
+                        && stack.count.saturating_add(chunk) <= max_stack
+                }) {
+                    existing.count += chunk;
+                } else {
+                    if simulated.len() >= MAX_OUTPUT_SLOTS {
+                        return false;
+                    }
+                    simulated.push(ItemStack {
+                        item,
+                        count: chunk,
+                        durability,
+                    });
                 }
-                simulated.push(ItemStack {
-                    item,
-                    count: output.count,
-                    durability,
-                });
+                remaining -= chunk;
             }
         }
         true
@@ -303,7 +318,7 @@ impl MachineState {
             let mut remaining = slot.count;
             let mut idx = 0;
             while idx < self.input_buffer.len() && remaining > 0 {
-                if items.material_of(self.input_buffer[idx].item) == Some(slot.material) {
+                if slot.matches_item(self.input_buffer[idx].item, items) {
                     let take = self.input_buffer[idx].count.min(remaining);
                     self.input_buffer[idx].count -= take;
                     remaining -= take;
@@ -397,14 +412,8 @@ mod tests {
             RecipeDef {
                 name: "smelt_iron".into(),
                 machine_material: 1,
-                inputs: vec![RecipeSlot {
-                    material: 2,
-                    count: 1,
-                }],
-                outputs: vec![RecipeSlot {
-                    material: 3,
-                    count: 1,
-                }],
+                inputs: vec![RecipeSlot::from_material(2, 1)],
+                outputs: vec![RecipeSlot::from_material(3, 1)],
                 duration_ticks: 2,
                 energy_per_tick: 0.0,
                 min_temperature: Some(500),
@@ -412,16 +421,22 @@ mod tests {
             RecipeDef {
                 name: "crush_ore".into(),
                 machine_material: 3,
-                inputs: vec![RecipeSlot {
-                    material: 2,
-                    count: 1,
-                }],
-                outputs: vec![RecipeSlot {
-                    material: 3,
-                    count: 1,
-                }],
+                inputs: vec![RecipeSlot::from_material(2, 1)],
+                outputs: vec![RecipeSlot::from_material(3, 1)],
                 duration_ticks: 4,
                 energy_per_tick: 5.0,
+                min_temperature: None,
+            },
+            RecipeDef {
+                name: "assemble_chip".into(),
+                machine_material: 44,
+                inputs: vec![
+                    RecipeSlot::from_material(2, 2),
+                    RecipeSlot::from_item("stone_logic_chip", 1),
+                ],
+                outputs: vec![RecipeSlot::from_item("silicon_control_chip", 1)],
+                duration_ticks: 2,
+                energy_per_tick: 4.0,
                 min_temperature: None,
             },
         ])
@@ -543,5 +558,43 @@ mod tests {
         let result = machine.tick(&recipes, &items);
         assert!(result.blocked);
         assert_eq!(machine.progress, 1);
+    }
+
+    #[test]
+    fn machine_crafts_non_block_item_slots() {
+        let recipes = recipes();
+        let items = items();
+        let (stone_chip_id, _) = items
+            .get_by_name("stone_logic_chip")
+            .expect("stone_logic_chip");
+        let (silicon_chip_id, _) = items
+            .get_by_name("silicon_control_chip")
+            .expect("silicon_control_chip");
+        let mut machine = MachineState {
+            recipe: Some(2),
+            progress: 1,
+            input_buffer: smallvec![
+                ItemStack {
+                    item: items.item_for_material(2).expect("stone item"),
+                    count: 2,
+                    durability: None,
+                },
+                ItemStack {
+                    item: stone_chip_id,
+                    count: 1,
+                    durability: None,
+                },
+            ],
+            output_buffer: smallvec![],
+            powered: true,
+            temperature: 293,
+        };
+        let result = machine.tick(&recipes, &items);
+        assert!(result.consumed_inputs);
+        assert!(result.produced_outputs);
+        assert!(machine.input_buffer.is_empty());
+        assert_eq!(machine.output_buffer.len(), 1);
+        assert_eq!(machine.output_buffer[0].item, silicon_chip_id);
+        assert_eq!(machine.output_buffer[0].count, 1);
     }
 }

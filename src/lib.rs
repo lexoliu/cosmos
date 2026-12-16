@@ -6,6 +6,8 @@ pub mod actors;
 pub mod blueprint;
 /// First-person camera state and orientation helpers.
 pub mod camera;
+/// Continuous SI-gravity falling granular block physics and dynamic-body rendering.
+pub mod falling_blocks;
 /// Playable singleplayer and multiplayer game modes.
 pub mod game_mode;
 /// Runtime localization loader and template interpolation.

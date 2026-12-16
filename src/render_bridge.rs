@@ -11,6 +11,8 @@ use cosmos_render::{
 use cosmos_voxel::{ChunkData, L1_DIRTY_ALL, VoxelWorld};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use cosmos::falling_blocks::{FallingBlockRenderer, FallingBlockSnapshot};
+
 use crate::creature_render::CreatureDynamicRenderer;
 use crate::ingame::{CreatureRenderSnapshot, InteractionProbeResult, InteractionTarget};
 
@@ -32,6 +34,8 @@ pub struct RenderBridge {
     hidden_creature_positions: FxHashSet<WorldPos>,
     hidden_creature_indices: FxHashMap<ChunkCoord, Vec<usize>>,
     creatures: CreatureDynamicRenderer,
+    #[allow(dead_code, reason = "called by Wave 2 runtime integration")]
+    falling_blocks: FallingBlockRenderer,
 }
 
 fn build_liquid_material_table() -> Vec<bool> {
@@ -139,6 +143,7 @@ impl RenderBridge {
             hidden_creature_positions: FxHashSet::default(),
             hidden_creature_indices: FxHashMap::default(),
             creatures: CreatureDynamicRenderer::new(),
+            falling_blocks: FallingBlockRenderer::new(),
         }
     }
 
@@ -415,6 +420,31 @@ impl RenderBridge {
         self.hidden_creature_positions.clear();
         self.hidden_creature_indices.clear();
         self.creatures.clear(presenter, device, queue);
+    }
+
+    /// Synchronizes airborne falling granular blocks into `1x1x1` GPU dynamic bodies
+    /// at their continuous SI world positions.
+    #[allow(dead_code, reason = "called by Wave 2 runtime integration")]
+    pub fn sync_falling_blocks(
+        &mut self,
+        presenter: &mut ComputePresenter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entities: &[FallingBlockSnapshot],
+    ) {
+        self.falling_blocks
+            .sync_to_presenter(entities, presenter, device, queue);
+    }
+
+    /// Removes all falling-block dynamic bodies when exiting an active session.
+    #[allow(dead_code, reason = "called by Wave 2 runtime integration")]
+    pub fn clear_falling_blocks(
+        &mut self,
+        presenter: &mut ComputePresenter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        self.falling_blocks.clear(presenter, device, queue);
     }
 
     /// Mark the presenter's GPU scene arena out of sync (e.g. after clearing it

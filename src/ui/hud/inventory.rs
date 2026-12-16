@@ -1,10 +1,12 @@
 use cosmos_core::item::{HOTBAR_SIZE, ItemId, ItemKind, ItemStack};
+use cosmos_core::recipe::HAND_CRAFT_MACHINE_MATERIAL;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Vec2};
 
 use crate::game_mode::GameMode;
 use crate::i18n::Localizer;
 use crate::ingame::InGameSession;
 use crate::ui::frames::compact_panel_frame;
+use crate::ui::hud::crafting::{CraftingAction, CraftingPanelState, draw_crafting_panel};
 use crate::ui::hud::quickbar::{self, SlotTileVisual};
 
 const COLUMNS: usize = HOTBAR_SIZE;
@@ -75,8 +77,13 @@ pub fn draw_inventory_modal(
                 .show(ui, |ui| {
                     let grid_width =
                         COLUMNS_F32.mul_add(quickbar::SLOT_WIDTH, (COLUMNS_F32 - 1.0) * SLOT_GAP);
-                    ui.set_min_width(grid_width);
-                    ui.set_max_width(grid_width + 16.0);
+                    if is_creative {
+                        ui.set_min_width(grid_width);
+                        ui.set_max_width(grid_width + 16.0);
+                    } else {
+                        ui.set_min_width(grid_width + 332.0);
+                        ui.set_max_width(grid_width + 380.0);
+                    }
 
                     if draw_inventory_header(ui, session, localizer, is_creative) {
                         close_requested = true;
@@ -88,9 +95,36 @@ pub fn draw_inventory_modal(
                         ui.add_space(8.0);
                         ui.separator();
                         ui.add_space(6.0);
+                        draw_backpack_and_hotbar(ui, session, localizer, shift_held);
+                    } else {
+                        ui.horizontal_top(|ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(grid_width, 320.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    draw_backpack_and_hotbar(ui, session, localizer, shift_held);
+                                },
+                            );
+                            ui.add_space(10.0);
+                            egui::Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(12, 18, 28, 130))
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(150, 190, 224, 48),
+                                ))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(324.0, 320.0),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            draw_hand_crafting_pane(ui, session, localizer);
+                                        },
+                                    );
+                                });
+                        });
                     }
-
-                    draw_backpack_and_hotbar(ui, session, localizer, shift_held);
 
                     ui.add_space(8.0);
                     ui.label(
@@ -194,6 +228,30 @@ fn draw_backpack_and_hotbar(
             );
         }
     });
+}
+
+fn draw_hand_crafting_pane(ui: &mut egui::Ui, session: &mut InGameSession, localizer: &Localizer) {
+    ui.label(
+        RichText::new(
+            localizer
+                .get_optional("hud.hand_crafting")
+                .unwrap_or("Hand Crafting"),
+        )
+        .font(FontId::proportional(12.5))
+        .strong()
+        .color(Color32::from_rgb(214, 232, 248)),
+    );
+    ui.add_space(4.0);
+    let state_id = egui::Id::new("inventory_hand_crafting_state");
+    let mut state = ui.ctx().data_mut(|data| {
+        data.get_temp::<CraftingPanelState>(state_id)
+            .unwrap_or_default()
+    });
+    let entries = super::build_crafting_entries(session, HAND_CRAFT_MACHINE_MATERIAL, localizer);
+    if let Some(CraftingAction::Craft(recipe_id)) = draw_crafting_panel(ui, &entries, &mut state) {
+        let _ = session.craft_recipe(recipe_id);
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(state_id, state));
 }
 
 fn draw_creative_catalog(

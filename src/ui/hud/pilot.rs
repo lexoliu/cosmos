@@ -122,67 +122,95 @@ fn draw_left_propulsion_gauge(ctx: &egui::Context, vm: &PilotHudViewModel) {
             compact_panel_frame()
                 .inner_margin(Margin::symmetric(10, 10))
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+                    ui.set_width(96.0);
+                    ui.set_max_width(104.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                     ui.horizontal(|ui| {
                         // Compact vertical throttle bar (0-100%).
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("THR")
-                                    .font(FontId::monospace(10.0))
-                                    .color(Color32::from_rgb(168, 194, 220)),
-                            );
-                            let throttle_color = if throttle > 0.90 {
-                                Color32::from_rgb(255, 146, 82)
-                            } else if throttle > 0.65 {
-                                Color32::from_rgb(250, 206, 98)
-                            } else {
-                                Color32::from_rgb(96, 196, 248)
-                            };
-                            draw_vertical_gauge(
-                                ui,
-                                Vec2::new(12.0, 108.0),
-                                throttle,
-                                throttle_color,
-                            );
-                            ui.label(
-                                RichText::new(&vm.throttle_text)
-                                    .font(FontId::monospace(11.0))
-                                    .strong()
-                                    .color(Color32::from_rgb(232, 242, 252)),
-                            );
-                        });
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(44.0, 144.0),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("THR")
+                                            .font(FontId::monospace(10.0))
+                                            .color(Color32::from_rgb(168, 194, 220)),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                                let throttle_color = if throttle > 0.90 {
+                                    Color32::from_rgb(255, 146, 82)
+                                } else if throttle > 0.65 {
+                                    Color32::from_rgb(250, 206, 98)
+                                } else {
+                                    Color32::from_rgb(96, 196, 248)
+                                };
+                                draw_vertical_gauge(
+                                    ui,
+                                    Vec2::new(12.0, 104.0),
+                                    throttle,
+                                    throttle_color,
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&vm.throttle_text)
+                                            .font(FontId::monospace(11.0))
+                                            .strong()
+                                            .color(Color32::from_rgb(232, 242, 252)),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            },
+                        );
 
                         // Compact vertical fuel bar (%).
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("FUEL")
-                                    .font(FontId::monospace(10.0))
-                                    .color(Color32::from_rgb(168, 194, 220)),
-                            );
-                            let fuel_color = if fuel_fraction < 0.15 {
-                                Color32::from_rgb(248, 104, 104)
-                            } else if fuel_fraction < 0.35 {
-                                Color32::from_rgb(250, 196, 86)
-                            } else {
-                                Color32::from_rgb(104, 226, 152)
-                            };
-                            draw_vertical_gauge(
-                                ui,
-                                Vec2::new(12.0, 108.0),
-                                fuel_fraction,
-                                fuel_color,
-                            );
-                            ui.label(
-                                RichText::new(&vm.fuel_text)
-                                    .font(FontId::monospace(11.0))
-                                    .strong()
-                                    .color(fuel_color),
-                            );
-                        });
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(44.0, 144.0),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("FUEL")
+                                            .font(FontId::monospace(10.0))
+                                            .color(Color32::from_rgb(168, 194, 220)),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                                let fuel_color = if fuel_fraction < 0.15 {
+                                    Color32::from_rgb(248, 104, 104)
+                                } else if fuel_fraction < 0.35 {
+                                    Color32::from_rgb(250, 196, 86)
+                                } else {
+                                    Color32::from_rgb(104, 226, 152)
+                                };
+                                draw_vertical_gauge(
+                                    ui,
+                                    Vec2::new(12.0, 104.0),
+                                    fuel_fraction,
+                                    fuel_color,
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&vm.fuel_text)
+                                            .font(FontId::monospace(11.0))
+                                            .strong()
+                                            .color(fuel_color),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            },
+                        );
                     });
 
                     ui.add_space(2.0);
-                    draw_hud_chip(ui, &vm.sas_label, vm.telemetry.sas_enabled);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(96.0, 22.0),
+                        egui::Layout::top_down(egui::Align::Center),
+                        |ui| {
+                            draw_hud_chip(ui, &vm.sas_label, vm.telemetry.sas_enabled);
+                        },
+                    );
                 });
         });
 }
@@ -213,7 +241,8 @@ fn draw_right_kinematics_panel(
             compact_panel_frame()
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
-                    ui.set_min_width(134.0);
+                    ui.set_width(142.0);
+                    ui.set_max_width(152.0);
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
 
                     draw_telemetry_row(ui, "SPD", &vm.speed_text, Color32::from_rgb(236, 244, 252));
@@ -266,21 +295,31 @@ fn draw_bottom_control_legend(ctx: &egui::Context) {
 }
 
 fn draw_telemetry_row(ui: &mut egui::Ui, label: &str, value: &str, value_color: Color32) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(label)
-                .font(FontId::monospace(10.5))
-                .color(Color32::from_rgb(156, 182, 208)),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(value)
-                    .font(FontId::monospace(12.0))
-                    .strong()
-                    .color(value_color),
+    ui.allocate_ui_with_layout(
+        Vec2::new(142.0, 18.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(label)
+                        .font(FontId::monospace(10.5))
+                        .color(Color32::from_rgb(156, 182, 208)),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
             );
-        });
-    });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(value)
+                            .font(FontId::monospace(12.0))
+                            .strong()
+                            .color(value_color),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            });
+        },
+    );
 }
 
 fn draw_vertical_gauge(ui: &mut egui::Ui, size: Vec2, fraction: f32, fill_color: Color32) {
@@ -461,5 +500,73 @@ mod tests {
             draw_pilot_hud(ctx, &vm, nav, InputFocus::PlayerMovement);
             draw_pilot_hud(ctx, &vm, nav, InputFocus::FlightControl);
         });
+    }
+
+    #[test]
+    fn pilot_hud_panels_stay_compact_and_non_overlapping_in_1280x720() {
+        let vm = sample_vm(true, FlightRegime::Atmospheric, false);
+        let nav = PilotNavContext {
+            planet_name: Some("Terra"),
+            target_planet: Some(("Desert", 52.4)),
+            vertical_speed_m_s: Some(12.5),
+            orbital_velocity_ratio: None,
+        };
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let _ = ctx.run(input(), |ctx| {
+                draw_pilot_hud(ctx, &vm, nav, InputFocus::FlightControl);
+            });
+        }
+        let top = ctx
+            .memory(|m| m.area_rect(egui::Id::new("pilot_hud_top_telemetry")))
+            .expect("top telemetry strip laid out");
+        let left = ctx
+            .memory(|m| m.area_rect(egui::Id::new("pilot_hud_left_propulsion")))
+            .expect("left propulsion panel laid out");
+        let right = ctx
+            .memory(|m| m.area_rect(egui::Id::new("pilot_hud_right_kinematics")))
+            .expect("right kinematics panel laid out");
+        let bottom = ctx
+            .memory(|m| m.area_rect(egui::Id::new("pilot_hud_control_legend")))
+            .expect("bottom control legend laid out");
+
+        for (name, rect) in [
+            ("top", top),
+            ("left", left),
+            ("right", right),
+            ("bottom", bottom),
+        ] {
+            assert!(
+                rect.min.x >= 0.0
+                    && rect.min.y >= 0.0
+                    && rect.max.x <= 1280.0
+                    && rect.max.y <= 720.0,
+                "{name} pilot HUD area must stay inside 1280x720, got {rect:?}"
+            );
+        }
+        assert!(
+            left.width() <= 140.0 && left.height() <= 240.0,
+            "left propulsion card must remain compact at left edge, got {left:?}"
+        );
+        assert!(
+            right.width() <= 200.0 && right.height() <= 180.0,
+            "right kinematics card must remain compact at right edge, got {right:?}"
+        );
+        assert!(
+            !left.intersects(right)
+                && !left.intersects(top)
+                && !left.intersects(bottom)
+                && !right.intersects(top)
+                && !right.intersects(bottom)
+                && !top.intersects(bottom),
+            "pilot HUD areas must not overlap: top={top:?} left={left:?} right={right:?} bottom={bottom:?}"
+        );
     }
 }

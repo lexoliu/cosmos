@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 use crate::app::{AppScreen, CosmosApp};
@@ -16,7 +16,7 @@ use crate::game_mode::GameMode;
 use crate::interaction::AchievementToastViewModel;
 use crate::loading::LoadingPhase;
 use crate::network_session::{RemoteEvent, RemoteSessionController};
-use crate::player::{MoveIntent, PlayerBody};
+use crate::player::{GravityContext, MoveIntent, PlayerBody};
 use crate::render_bridge::RenderBridge;
 use crate::save;
 use crate::settings::{
@@ -27,14 +27,19 @@ use crate::streaming::ChunkStreamer;
 use crate::ui::fade::{TOAST_VISIBLE_DURATION, toast_alpha};
 use crate::ui::fonts::configure_egui_fonts;
 use crate::ui::{HudOverlayState, PauseMenuAction, VisibleToast, draw_screen_ui};
+use cosmos::ship_render::ShipRenderBridge;
+use cosmos_core::coord::WorldPos;
+use cosmos_engine::player_sim::MineOutcome;
 use cosmos_engine::{
     EngineCommand, EngineConfig, EngineConsumers, EngineRuntime, ServerMode, SimulationStages,
     TickPacing,
 };
+use cosmos_physics::{FlightControlInput, InputFocus};
 use cosmos_render::{
     AtmosphereComposition, DynamicResolutionController, GpuContext, PlanetAtmosphereConfig,
-    RenderScale, build_material_palette,
+    PlanetImpostorDesc, PlanetImpostorGpu, RenderScale, build_material_palette,
 };
+use glam::DVec3;
 
 struct ActiveToast {
     toast: AchievementToastViewModel,
@@ -109,6 +114,7 @@ pub struct ClientRuntime {
     gpu: Option<GpuContext>,
     egui: Option<EguiRuntime>,
     render_bridge: RenderBridge,
+    ship_render_bridge: ShipRenderBridge,
     engine_mode: Option<ServerMode>,
     engine_consumers: Option<EngineConsumers>,
     remote_session: Option<RemoteSessionController>,
@@ -125,6 +131,8 @@ pub struct ClientRuntime {
     /// position is the server's.
     player_body: Option<PlayerBody>,
     held_movement: HeldMovement,
+    held_flight: HeldFlightInput,
+    primary_mouse_held: bool,
     jump_double_tap: DoubleTapDetector,
     cursor_grabbed: bool,
     /// Wall time the previous frame took, for integrating the player body.
@@ -215,6 +223,147 @@ fn movement_slot(bindings: &InputBindings, key: &Key) -> Option<MovementSlot> {
     .find_map(|(action, slot)| bindings.binding(action).matches_key(key).then_some(slot))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(clippy::struct_excessive_bools)]
+struct HeldFlightInput {
+    pitch_up: bool,
+    pitch_down: bool,
+    yaw_left: bool,
+    yaw_right: bool,
+    roll_left: bool,
+    roll_right: bool,
+    throttle_up: bool,
+    throttle_down: bool,
+    boost: bool,
+    pending_toggle_sas: bool,
+}
+
+impl HeldFlightInput {
+    fn update_key(
+        &mut self,
+        logical_key: &Key,
+        physical_key: PhysicalKey,
+        pressed: bool,
+        repeat: bool,
+    ) -> bool {
+        if let PhysicalKey::Code(code) = physical_key {
+            match code {
+                KeyCode::KeyW => {
+                    self.pitch_up = pressed;
+                    return true;
+                }
+                KeyCode::KeyS => {
+                    self.pitch_down = pressed;
+                    return true;
+                }
+                KeyCode::KeyA => {
+                    self.yaw_left = pressed;
+                    return true;
+                }
+                KeyCode::KeyD => {
+                    self.yaw_right = pressed;
+                    return true;
+                }
+                KeyCode::KeyQ => {
+                    self.roll_left = pressed;
+                    return true;
+                }
+                KeyCode::KeyE => {
+                    self.roll_right = pressed;
+                    return true;
+                }
+                KeyCode::KeyT => {
+                    if pressed && !repeat {
+                        self.pending_toggle_sas = true;
+                    }
+                    return true;
+                }
+                KeyCode::ShiftLeft | KeyCode::ShiftRight => {
+                    self.throttle_up = pressed;
+                    return true;
+                }
+                KeyCode::ControlLeft | KeyCode::ControlRight => {
+                    self.throttle_down = pressed;
+                    return true;
+                }
+                KeyCode::Space => {
+                    self.boost = pressed;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        match logical_key {
+            Key::Character(text) if text.eq_ignore_ascii_case("w") => {
+                self.pitch_up = pressed;
+                true
+            }
+            Key::Character(text) if text.eq_ignore_ascii_case("s") => {
+                self.pitch_down = pressed;
+                true
+            }
+            Key::Character(text) if text.eq_ignore_ascii_case("a") => {
+                self.yaw_left = pressed;
+                true
+            }
+            Key::Character(text) if text.eq_ignore_ascii_case("d") => {
+                self.yaw_right = pressed;
+                true
+            }
+            Key::Character(text) if text.eq_ignore_ascii_case("q") => {
+                self.roll_left = pressed;
+                true
+            }
+            Key::Character(text) if text.eq_ignore_ascii_case("e") => {
+                self.roll_right = pressed;
+                true
+            }
+            Key::Character(text) if text.eq_ignore_ascii_case("t") => {
+                if pressed && !repeat {
+                    self.pending_toggle_sas = true;
+                }
+                true
+            }
+            Key::Named(NamedKey::Shift) => {
+                self.throttle_up = pressed;
+                true
+            }
+            Key::Named(NamedKey::Control) => {
+                self.throttle_down = pressed;
+                true
+            }
+            Key::Named(NamedKey::Space) => {
+                self.boost = pressed;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn take_control_input(&mut self) -> FlightControlInput {
+        let toggle_sas = std::mem::take(&mut self.pending_toggle_sas);
+        let pitch = f64::from(u8::from(self.pitch_up)) - f64::from(u8::from(self.pitch_down));
+        let yaw = f64::from(u8::from(self.yaw_right)) - f64::from(u8::from(self.yaw_left));
+        let roll = f64::from(u8::from(self.roll_right)) - f64::from(u8::from(self.roll_left));
+        let mut throttle_delta = (f64::from(u8::from(self.throttle_up))
+            - f64::from(u8::from(self.throttle_down)))
+            * 0.65;
+        if self.boost && !self.throttle_down {
+            throttle_delta = throttle_delta.max(0.85);
+        }
+        FlightControlInput {
+            pitch,
+            yaw,
+            roll,
+            heave: if self.boost { 1.0 } else { 0.0 },
+            throttle_delta,
+            boost: self.boost,
+            toggle_sas,
+            ..FlightControlInput::default()
+        }
+    }
+}
+
 /// What the interface is doing that would justify taking input from the game.
 ///
 /// This decision used to be egui's: every window event went to
@@ -228,7 +377,7 @@ fn movement_slot(bindings: &InputBindings, key: &Key) -> Option<MovementSlot> {
 /// click, which is why breaking and placing blocks did nothing.
 ///
 /// The game's own state is the honest answer, and it is a pure function of
-/// four flags, so it can be tested without a window or a GPU.
+/// flags, so it can be tested without a window or a GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 struct InterfaceState {
@@ -237,6 +386,7 @@ struct InterfaceState {
     chat_open: bool,
     script_editor_open: bool,
     machine_panel_open: bool,
+    crafting_station_open: bool,
     inventory_open: bool,
     death_screen_open: bool,
 }
@@ -250,6 +400,7 @@ impl InterfaceState {
             || self.chat_open
             || self.script_editor_open
             || self.machine_panel_open
+            || self.crafting_station_open
             || self.inventory_open
             || self.death_screen_open
     }
@@ -300,6 +451,7 @@ impl ClientRuntime {
             gpu: None,
             egui: None,
             render_bridge: RenderBridge::new(),
+            ship_render_bridge: ShipRenderBridge::new(),
             engine_mode: None,
             engine_consumers: None,
             remote_session: None,
@@ -311,6 +463,8 @@ impl ClientRuntime {
             world_tick_clock: None,
             player_body: None,
             held_movement: HeldMovement::default(),
+            held_flight: HeldFlightInput::default(),
+            primary_mouse_held: false,
             jump_double_tap: DoubleTapDetector::default(),
             cursor_grabbed: false,
             last_frame_seconds: 0.0,
@@ -616,6 +770,7 @@ impl ClientRuntime {
                 AppScreen::InGame(session)
                     if session.is_dead()
                         || session.machine_panel().is_some()
+                        || session.crafting_station().is_some()
                         || session.script_editor().is_some()
             )
     }
@@ -633,6 +788,7 @@ impl ClientRuntime {
                 chat_open: session.chat().is_open(),
                 script_editor_open: session.script_editor().is_some(),
                 machine_panel_open: session.machine_panel().is_some(),
+                crafting_station_open: session.crafting_station().is_some(),
                 inventory_open: self.hud_overlay.show_inventory,
                 death_screen_open: session.is_dead(),
             },
@@ -642,6 +798,7 @@ impl ClientRuntime {
                 chat_open: false,
                 script_editor_open: false,
                 machine_panel_open: false,
+                crafting_station_open: false,
                 inventory_open: false,
                 death_screen_open: false,
             },
@@ -960,12 +1117,15 @@ impl ClientRuntime {
     fn reset_scene_upload(&mut self) {
         self.shutdown_local_engine();
         self.render_bridge = RenderBridge::new();
+        self.ship_render_bridge = ShipRenderBridge::new();
         self.camera = None;
         self.save_thumbnail = None;
         self.scene_uploaded = false;
         self.uploaded_scene_generation = None;
         self.player_body = None;
         self.held_movement = HeldMovement::default();
+        self.held_flight = HeldFlightInput::default();
+        self.primary_mouse_held = false;
         self.chunk_streamer = None;
         self.pause_menu_visible = false;
     }
@@ -1287,7 +1447,18 @@ impl ClientRuntime {
             },
             AppScreen::Loading(_) | AppScreen::RemoteLoading(_) => InputAction::None,
             AppScreen::InGame(session) => {
-                self.resolve_in_game_key_action(session.chat().is_open(), key)
+                let chat_open = session.chat().is_open();
+                let piloting = session.input_focus() == InputFocus::FlightControl;
+                let modal_open = self.in_game_inputs_locked()
+                    || self.hud_overlay.show_build_tools
+                    || self.hud_overlay.show_achievements;
+                resolve_in_game_key_action_with_controls(
+                    &self.app.settings.controls,
+                    chat_open,
+                    modal_open,
+                    piloting,
+                    key,
+                )
             }
             AppScreen::Settings(_) => {
                 if matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape)) {
@@ -1333,11 +1504,13 @@ impl ClientRuntime {
         pending_binding.is_some()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_in_game_overlay_key(&mut self, key: &Key) -> bool {
         let AppScreen::InGame(session) = &mut self.app.screen else {
             return false;
         };
         let chat_or_editor_open = session.chat().is_open() || session.script_editor().is_some();
+        let piloting = session.input_focus() == InputFocus::FlightControl;
         let controls = &self.app.settings.controls;
         let handled = if self.hud_overlay.show_inventory
             && matches!(key, Key::Named(NamedKey::Escape))
@@ -1345,10 +1518,56 @@ impl ClientRuntime {
             self.hud_overlay.show_inventory = false;
             session.inventory_close_cleanup();
             true
+        } else if session.crafting_station().is_some()
+            && matches!(key, Key::Named(NamedKey::Escape))
+        {
+            session.close_crafting_station();
+            true
         } else if session.machine_panel().is_some() && matches!(key, Key::Named(NamedKey::Escape)) {
             session.close_machine_panel();
             true
-        } else if !chat_or_editor_open
+        } else if self.hud_overlay.show_build_tools && matches!(key, Key::Named(NamedKey::Escape)) {
+            self.hud_overlay.show_build_tools = false;
+            true
+        } else if self.hud_overlay.show_achievements && matches!(key, Key::Named(NamedKey::Escape))
+        {
+            self.hud_overlay.show_achievements = false;
+            true
+        } else if piloting
+            && !chat_or_editor_open
+            && !self.pause_menu_visible
+            && !self.hud_overlay.show_inventory
+            && session.crafting_station().is_none()
+            && session.machine_panel().is_none()
+            && !session.is_dead()
+            && matches!(key, Key::Character(text) if text.eq_ignore_ascii_case("f"))
+        {
+            if let Some((exit_pos, exit_vel)) = session.unboard_ship(true) {
+                #[allow(clippy::cast_possible_truncation)]
+                let exit_voxel = WorldPos {
+                    x: exit_pos.x.floor() as i64,
+                    y: exit_pos.y.floor() as i64,
+                    z: exit_pos.z.floor() as i64,
+                };
+                let planets = self
+                    .chunk_streamer
+                    .as_ref()
+                    .map_or_else(|| session.all_planets(), |s| s.planets().to_vec());
+                let gravity = GravityContext::from_planets(&planets, exit_pos);
+                let mut body = PlayerBody::spawn_on_surface_with_gravity(
+                    session.world().voxels(),
+                    exit_voxel,
+                    &gravity,
+                );
+                body.set_velocity(exit_vel.as_vec3());
+                self.player_body = Some(body);
+                self.held_flight = HeldFlightInput::default();
+                self.render_bridge
+                    .sync_world(session.world_mut().voxels_mut());
+            }
+            true
+        } else if !piloting
+            && !chat_or_editor_open
             && !self.pause_menu_visible
             && !session.is_dead()
             && controls
@@ -1360,39 +1579,45 @@ impl ClientRuntime {
                 session.inventory_close_cleanup();
             }
             true
-        } else if controls
-            .binding(BindingAction::ToggleDebugOverlay)
-            .matches_key(key)
+        } else if !chat_or_editor_open
+            && controls
+                .binding(BindingAction::ToggleDebugOverlay)
+                .matches_key(key)
         {
             self.debug_overlay_visible = !self.debug_overlay_visible;
             true
-        } else if controls
-            .binding(BindingAction::ToggleFpsOverlay)
-            .matches_key(key)
+        } else if !chat_or_editor_open
+            && controls
+                .binding(BindingAction::ToggleFpsOverlay)
+                .matches_key(key)
         {
             self.hud_overlay.toggle_fps_overlay();
             true
-        } else if controls
-            .binding(BindingAction::ToggleMinimalHud)
-            .matches_key(key)
+        } else if !chat_or_editor_open
+            && controls
+                .binding(BindingAction::ToggleMinimalHud)
+                .matches_key(key)
         {
             self.hud_overlay.toggle_minimal_hud();
             true
-        } else if controls
-            .binding(BindingAction::ToggleBuildTools)
-            .matches_key(key)
+        } else if !chat_or_editor_open
+            && controls
+                .binding(BindingAction::ToggleBuildTools)
+                .matches_key(key)
         {
             self.hud_overlay.toggle_build_tools();
             true
-        } else if controls
-            .binding(BindingAction::ToggleAchievements)
-            .matches_key(key)
+        } else if !chat_or_editor_open
+            && controls
+                .binding(BindingAction::ToggleAchievements)
+                .matches_key(key)
         {
             self.hud_overlay.toggle_achievements();
             true
-        } else if controls
-            .binding(BindingAction::TogglePlayers)
-            .matches_key(key)
+        } else if !chat_or_editor_open
+            && controls
+                .binding(BindingAction::TogglePlayers)
+                .matches_key(key)
         {
             self.hud_overlay.toggle_players();
             true
@@ -1403,49 +1628,6 @@ impl ClientRuntime {
             window.request_redraw();
         }
         handled
-    }
-
-    fn resolve_in_game_key_action(&self, chat_open: bool, key: &Key) -> InputAction {
-        let controls = &self.app.settings.controls;
-        if matches!(key, Key::Named(NamedKey::Escape)) && chat_open {
-            return InputAction::Activate;
-        }
-        if controls.binding(BindingAction::PauseMenu).matches_key(key) {
-            return InputAction::TogglePauseMenu;
-        }
-        if chat_open {
-            return InputAction::None;
-        }
-        if controls.binding(BindingAction::OpenChat).matches_key(key) {
-            return InputAction::OpenChat;
-        }
-        if controls
-            .binding(BindingAction::ToggleScriptEditor)
-            .matches_key(key)
-        {
-            return InputAction::ToggleScriptEditor;
-        }
-        for (binding_action, camera_move) in [
-            (BindingAction::MoveForward, CameraMove::Forward),
-            (BindingAction::MoveBackward, CameraMove::Backward),
-            (BindingAction::MoveLeft, CameraMove::Left),
-            (BindingAction::MoveRight, CameraMove::Right),
-        ] {
-            if controls.binding(binding_action).matches_key(key) {
-                return InputAction::Move(camera_move);
-            }
-        }
-        if let Key::Character(text) = key
-            && text.len() == 1
-            && let Some(slot) = text
-                .as_bytes()
-                .first()
-                .and_then(|byte| byte.checked_sub(b'1'))
-                .filter(|&slot| slot < 9)
-        {
-            return InputAction::SelectQuickbar(usize::from(slot));
-        }
-        InputAction::None
     }
 
     /// Hold the pointer inside the window while the player is looking around.
@@ -1475,6 +1657,8 @@ impl ClientRuntime {
         } else {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
             self.held_movement = HeldMovement::default();
+            self.held_flight = HeldFlightInput::default();
+            self.primary_mouse_held = false;
             self.jump_double_tap.reset();
         }
         window.set_cursor_visible(!want_grab);
@@ -1487,6 +1671,7 @@ impl ClientRuntime {
     }
 
     /// Integrate the player body and let gameplay follow it.
+    #[allow(clippy::too_many_lines)]
     fn advance_player_body(&mut self, frame_seconds: f32) {
         // Read before taking the mutable borrow of the screen below.
         let inputs_locked = self.in_game_inputs_locked();
@@ -1513,8 +1698,50 @@ impl ClientRuntime {
             self.player_body = None;
             return;
         }
+        if session.input_focus() == InputFocus::FlightControl {
+            let flight_input = if inputs_locked || session.chat().is_open() {
+                FlightControlInput::default()
+            } else {
+                self.held_flight.take_control_input()
+            };
+            if let Some(attachment) =
+                session.step_active_ships(&flight_input, f64::from(frame_seconds))
+            {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                let seat_voxel = WorldPos {
+                    x: attachment.world_position.x.floor() as i64,
+                    y: attachment.world_position.y.floor() as i64,
+                    z: attachment.world_position.z.floor() as i64,
+                };
+                #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                let seat_offset = [
+                    (attachment.world_position.x - seat_voxel.x as f64) as f32,
+                    (attachment.world_position.y - seat_voxel.y as f64) as f32 + 0.65,
+                    (attachment.world_position.z - seat_voxel.z as f64) as f32,
+                ];
+                let camera = self
+                    .camera
+                    .get_or_insert_with(|| CameraState::from_spawn(seat_voxel));
+                camera.set_position(seat_voxel);
+                camera.set_eye_offset(seat_offset[0], seat_offset[1], seat_offset[2]);
+                self.player_body = Some(PlayerBody::spawn_at(seat_voxel));
+            }
+            return;
+        }
+
+        // Advance any unboarded live ships passively under gravity/aerodynamics.
+        let _ = session.step_active_ships(&FlightControlInput::default(), f64::from(frame_seconds));
+
+        let planets = self
+            .chunk_streamer
+            .as_ref()
+            .map_or_else(|| session.all_planets(), |s| s.planets().to_vec());
         let body = self.player_body.get_or_insert_with(|| {
-            PlayerBody::spawn_on_surface(session.world().voxels(), session.player_position())
+            let spawn = session.player_position();
+            #[allow(clippy::cast_precision_loss)]
+            let spawn_d = DVec3::new(spawn.x as f64, spawn.y as f64, spawn.z as f64);
+            let gravity = GravityContext::from_planets(&planets, spawn_d);
+            PlayerBody::spawn_on_surface_with_gravity(session.world().voxels(), spawn, &gravity)
         });
         if session.game_mode() != GameMode::Creative && body.is_flying() {
             body.set_flying(false);
@@ -1537,7 +1764,9 @@ impl ClientRuntime {
             return;
         }
 
-        let yaw = self.camera.map_or(0.0, |camera| camera.yaw_radians);
+        let (yaw, pitch) = self.camera.map_or((0.0, 0.0), |camera| {
+            (camera.yaw_radians, camera.pitch_radians)
+        });
         let intent = if inputs_locked || session.chat().is_open() {
             MoveIntent {
                 yaw,
@@ -1546,8 +1775,17 @@ impl ClientRuntime {
         } else {
             self.held_movement.intent(yaw)
         };
-        body.step(session.world().voxels(), intent, frame_seconds);
+        let gravity = GravityContext::from_planets(&planets, body.world_position_dvec3());
+        body.step_with_gravity_and_pitch(
+            session.world().voxels(),
+            intent,
+            pitch,
+            &gravity,
+            frame_seconds,
+        );
+        let world_pos = body.world_position_dvec3();
         session.set_player_voxel(body.voxel());
+        session.update_space_progression(world_pos);
 
         let (voxel, eye) = body.eye();
         let camera = self
@@ -1629,9 +1867,10 @@ impl ClientRuntime {
         let streamer = match &mut self.chunk_streamer {
             Some(streamer) => streamer,
             slot => {
+                let all_planets = session.all_planets();
                 let world = session.world();
-                slot.insert(ChunkStreamer::new(
-                    session.active_planet().clone(),
+                slot.insert(ChunkStreamer::new_solar_system(
+                    all_planets,
                     world.biomes().clone(),
                     world.vegetation().clone(),
                     world.pois().clone(),
@@ -1726,6 +1965,7 @@ impl ClientRuntime {
             .clamp(0.0, MAX_WORLD_TICK_CATCH_UP.as_secs_f32());
         self.sync_cursor_grab();
         self.advance_player_body(frame_seconds);
+        self.advance_mining_and_falling_blocks(frame_seconds);
         self.stream_chunks_around_player();
         self.advance_world_simulation(frame_started_at);
         if let Some(thumbnail_ctx) = self
@@ -1858,9 +2098,14 @@ impl ClientRuntime {
         let (cam_origin, cam_offset) = self.camera.map_or(([0, 0, 0], [0.5, 1.62, 0.5]), |c| {
             ([c.position.x, c.position.y, c.position.z], c.eye_offset)
         });
-        let moon = crate::world_time::moon_impostor(world_tick, cam_origin, cam_offset);
+        let impostors = Self::build_planet_impostors(
+            self.chunk_streamer.as_ref(),
+            world_tick,
+            cam_origin,
+            cam_offset,
+        );
         gpu.presenter
-            .upload_planet_impostors(&gpu.device, &gpu.queue, &[moon]);
+            .upload_planet_impostors(&gpu.device, &gpu.queue, &impostors);
         if let AppScreen::InGame(session) = &self.app.screen {
             gpu.presenter
                 .set_atmosphere(Self::planet_atmosphere_config(session.active_planet()));
@@ -1883,6 +2128,80 @@ impl ClientRuntime {
         preset
     }
 
+    fn build_planet_impostors(
+        chunk_streamer: Option<&ChunkStreamer>,
+        world_tick: u64,
+        cam_origin: [i64; 3],
+        cam_offset: [f32; 3],
+    ) -> Vec<PlanetImpostorGpu> {
+        let mut impostors = vec![crate::world_time::moon_impostor(
+            world_tick, cam_origin, cam_offset,
+        )];
+        if let Some(streamer) = chunk_streamer {
+            #[allow(clippy::cast_precision_loss)]
+            let viewer_pos = DVec3::new(
+                cam_origin[0] as f64 + f64::from(cam_offset[0]),
+                cam_origin[1] as f64 + f64::from(cam_offset[1]),
+                cam_origin[2] as f64 + f64::from(cam_offset[2]),
+            );
+            for imp in streamer.distant_planet_impostors(viewer_pos) {
+                #[allow(clippy::cast_possible_truncation)]
+                let desc = PlanetImpostorDesc {
+                    center_m: [
+                        imp.center_world.x.round() as i64,
+                        imp.center_world.y.round() as i64,
+                        imp.center_world.z.round() as i64,
+                    ],
+                    radius_m: imp.radius_m as f32,
+                    albedo: imp.surface_color,
+                    atmosphere_height_m: if imp.has_atmosphere {
+                        (imp.atmosphere_radius_m - imp.radius_m).max(0.0) as f32
+                    } else {
+                        0.0
+                    },
+                    atmosphere_tint: imp.atmosphere_color,
+                    atmosphere_intensity: if imp.has_atmosphere { 1.0 } else { 0.0 },
+                };
+                impostors.push(PlanetImpostorGpu::from_desc(&desc, cam_origin, cam_offset));
+            }
+        }
+        impostors
+    }
+
+    fn advance_mining_and_falling_blocks(&mut self, frame_seconds: f32) {
+        if self.is_local_singleplayer_paused() {
+            return;
+        }
+        let inputs_locked = self.interface_owns_input();
+        let AppScreen::InGame(session) = &mut self.app.screen else {
+            self.primary_mouse_held = false;
+            return;
+        };
+        if session.is_remote() {
+            return;
+        }
+        if self.primary_mouse_held
+            && !inputs_locked
+            && session.input_focus() == InputFocus::PlayerMovement
+            && session.game_mode() == GameMode::Survival
+        {
+            if matches!(
+                session.step_mining_target(frame_seconds),
+                MineOutcome::Harvested { .. }
+            ) {
+                self.render_bridge
+                    .sync_world(session.world_mut().voxels_mut());
+            }
+        } else if inputs_locked {
+            session.reset_mining();
+        }
+        let falling_stats = session.step_falling_blocks(frame_seconds);
+        if falling_stats.landed_count > 0 {
+            self.render_bridge
+                .sync_world(session.world_mut().voxels_mut());
+        }
+    }
+
     fn sync_creatures_and_scene_arena(&mut self, in_game: bool, frame_dt: f32) {
         let Some(gpu) = &mut self.gpu else {
             return;
@@ -1897,9 +2216,27 @@ impl ClientRuntime {
                 &gpu.queue,
                 frame_dt,
             );
+            let falling_snapshots = session.falling_block_snapshots();
+            self.render_bridge.sync_falling_blocks(
+                &mut gpu.presenter,
+                &gpu.device,
+                &gpu.queue,
+                &falling_snapshots,
+            );
+            let ship_bodies = session.live_ship_bodies();
+            self.ship_render_bridge.sync_ships(
+                &mut gpu.presenter,
+                &gpu.device,
+                &gpu.queue,
+                &ship_bodies,
+            );
         } else {
             self.render_bridge
                 .clear_creatures(&mut gpu.presenter, &gpu.device, &gpu.queue);
+            self.render_bridge
+                .clear_falling_blocks(&mut gpu.presenter, &gpu.device, &gpu.queue);
+            self.ship_render_bridge
+                .clear(&mut gpu.presenter, &gpu.device, &gpu.queue);
         }
         // The scene buffer is megabytes; re-sending it every frame was pure
         // bus traffic. The bridge stamps a generation on each change and
@@ -2043,6 +2380,54 @@ const fn apply_start_menu_action(menu: &mut crate::menu::StartMenuState, action:
         InputAction::MenuModePrev => menu.cycle_mode_prev(),
         _ => {}
     }
+}
+
+fn resolve_in_game_key_action_with_controls(
+    controls: &InputBindings,
+    chat_open: bool,
+    modal_open: bool,
+    piloting: bool,
+    key: &Key,
+) -> InputAction {
+    if matches!(key, Key::Named(NamedKey::Escape)) && chat_open {
+        return InputAction::Activate;
+    }
+    if controls.binding(BindingAction::PauseMenu).matches_key(key) {
+        return InputAction::TogglePauseMenu;
+    }
+    if chat_open || modal_open || piloting {
+        return InputAction::None;
+    }
+    if controls.binding(BindingAction::OpenChat).matches_key(key) {
+        return InputAction::OpenChat;
+    }
+    if controls
+        .binding(BindingAction::ToggleScriptEditor)
+        .matches_key(key)
+    {
+        return InputAction::ToggleScriptEditor;
+    }
+    for (binding_action, camera_move) in [
+        (BindingAction::MoveForward, CameraMove::Forward),
+        (BindingAction::MoveBackward, CameraMove::Backward),
+        (BindingAction::MoveLeft, CameraMove::Left),
+        (BindingAction::MoveRight, CameraMove::Right),
+    ] {
+        if controls.binding(binding_action).matches_key(key) {
+            return InputAction::Move(camera_move);
+        }
+    }
+    if let Key::Character(text) = key
+        && text.len() == 1
+        && let Some(slot) = text
+            .as_bytes()
+            .first()
+            .and_then(|byte| byte.checked_sub(b'1'))
+            .filter(|&slot| slot < 9)
+    {
+        return InputAction::SelectQuickbar(usize::from(slot));
+    }
+    InputAction::None
 }
 
 fn submit_egui_primitives(
@@ -2241,6 +2626,8 @@ impl ApplicationHandler for ClientRuntime {
                 // Keys released while the window is not focused never arrive,
                 // so the player would keep walking after alt-tabbing back.
                 self.held_movement = HeldMovement::default();
+                self.held_flight = HeldFlightInput::default();
+                self.primary_mouse_held = false;
                 self.jump_double_tap.reset();
             }
             WindowEvent::MouseWheel { delta, .. } if !egui_response => {
@@ -2252,15 +2639,28 @@ impl ApplicationHandler for ClientRuntime {
                 // when egui consumed the event, or a key held while a panel
                 // opens would stay stuck down.
                 let interface_owns_input = self.interface_owns_input();
+                let pressed = event.state == ElementState::Pressed;
+                let piloting = matches!(
+                    &self.app.screen,
+                    AppScreen::InGame(session) if session.input_focus() == InputFocus::FlightControl
+                );
+                if piloting || !pressed {
+                    let _ = self.held_flight.update_key(
+                        &event.logical_key,
+                        event.physical_key,
+                        pressed && !interface_owns_input && piloting,
+                        event.repeat,
+                    );
+                }
                 if let Some(slot) = movement_slot(&self.app.settings.controls, &event.logical_key) {
-                    let pressed = event.state == ElementState::Pressed;
-                    *self.held_movement.slot(slot) = pressed && !interface_owns_input;
+                    *self.held_movement.slot(slot) = pressed && !interface_owns_input && !piloting;
                     // Fresh double-tap on Jump toggles free flight in Creative mode;
                     // ignore OS key-repeat events so holding Space never toggles flight.
                     if slot == MovementSlot::Jump
                         && pressed
                         && !event.repeat
                         && !interface_owns_input
+                        && !piloting
                         && self.is_local_creative_session()
                         && self.jump_double_tap.record_press(Instant::now())
                     {
@@ -2275,13 +2675,25 @@ impl ApplicationHandler for ClientRuntime {
                     self.handle_pressed_key(event_loop, &event.logical_key);
                 }
             }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button,
-                ..
-            } => {
-                self.handle_mouse_press(button, egui_response);
-            }
+            WindowEvent::MouseInput { state, button, .. } => match state {
+                ElementState::Pressed => {
+                    self.handle_mouse_press(button, egui_response);
+                }
+                ElementState::Released => {
+                    if self
+                        .app
+                        .settings
+                        .controls
+                        .binding(BindingAction::PrimaryAction)
+                        .matches_mouse(button)
+                    {
+                        self.primary_mouse_held = false;
+                        if let AppScreen::InGame(session) = &mut self.app.screen {
+                            session.reset_mining();
+                        }
+                    }
+                }
+            },
             WindowEvent::RedrawRequested => {
                 self.render_frame(event_loop);
                 self.schedule_next_redraw(event_loop);
@@ -2358,9 +2770,24 @@ impl ClientRuntime {
                 return;
             }
             if primary {
-                let _ = session.break_target();
-                self.render_bridge
-                    .sync_world(session.world_mut().voxels_mut());
+                if !session.is_remote()
+                    && session.game_mode() == GameMode::Survival
+                    && session.input_focus() == InputFocus::PlayerMovement
+                {
+                    self.primary_mouse_held = true;
+                    let step_dt = self.last_frame_seconds.clamp(1.0 / 60.0, 0.05);
+                    if matches!(
+                        session.step_mining_target(step_dt),
+                        MineOutcome::Harvested { .. }
+                    ) {
+                        self.render_bridge
+                            .sync_world(session.world_mut().voxels_mut());
+                    }
+                } else {
+                    let _ = session.break_target();
+                    self.render_bridge
+                        .sync_world(session.world_mut().voxels_mut());
+                }
             } else if secondary {
                 let _ = session.interact_target();
                 self.render_bridge
@@ -2373,12 +2800,13 @@ impl ClientRuntime {
 #[cfg(test)]
 mod tests {
     use super::{
-        DOUBLE_TAP_FLIGHT_WINDOW, DoubleTapDetector, HeldMovement, InterfaceState, MovementSlot,
-        fps_cap_interval, movement_slot,
+        DOUBLE_TAP_FLIGHT_WINDOW, DoubleTapDetector, HeldFlightInput, HeldMovement, InputAction,
+        InterfaceState, MovementSlot, fps_cap_interval, movement_slot,
+        resolve_in_game_key_action_with_controls,
     };
     use crate::settings::InputBindings;
     use std::time::Instant;
-    use winit::keyboard::{Key, NamedKey};
+    use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
     /// Playing: the game gets everything. This is the case both faults broke
     /// -- egui claimed the keyboard from a focused widget and the pointer from
@@ -2391,6 +2819,7 @@ mod tests {
             chat_open: false,
             script_editor_open: false,
             machine_panel_open: false,
+            crafting_station_open: false,
             inventory_open: false,
             death_screen_open: false,
         };
@@ -2413,6 +2842,7 @@ mod tests {
             chat_open: false,
             script_editor_open: false,
             machine_panel_open: false,
+            crafting_station_open: false,
             inventory_open: false,
             death_screen_open: false,
         };
@@ -2442,6 +2872,13 @@ mod tests {
                 "machine panel",
                 InterfaceState {
                     machine_panel_open: true,
+                    ..playing
+                },
+            ),
+            (
+                "crafting station",
+                InterfaceState {
+                    crafting_station_open: true,
                     ..playing
                 },
             ),
@@ -2564,5 +3001,76 @@ mod tests {
             fps_cap_interval(Some(120)),
             Some(Duration::from_secs_f64(1.0 / 120.0))
         );
+    }
+
+    #[test]
+    fn chat_and_gameplay_hotkeys_suppressed_when_modal_open_or_piloting() {
+        let controls = InputBindings::default();
+        let chat_key = Key::Character("t".into());
+        let move_key = Key::Character("w".into());
+        let slot_key = Key::Character("1".into());
+        let esc_key = Key::Named(NamedKey::Escape);
+
+        // Normal play opens chat on T.
+        assert_eq!(
+            resolve_in_game_key_action_with_controls(&controls, false, false, false, &chat_key),
+            InputAction::OpenChat
+        );
+        // Any open modal suppresses chat, movement, and quickbar hotkeys.
+        for key in [&chat_key, &move_key, &slot_key] {
+            assert_eq!(
+                resolve_in_game_key_action_with_controls(&controls, false, true, false, key),
+                InputAction::None,
+                "modal open must suppress {key:?}"
+            );
+        }
+        // Piloting suppresses chat (T toggles SAS) and movement/quickbar hotkeys, while Escape still pauses.
+        assert_eq!(
+            resolve_in_game_key_action_with_controls(&controls, false, false, true, &chat_key),
+            InputAction::None
+        );
+        assert_eq!(
+            resolve_in_game_key_action_with_controls(&controls, false, false, true, &esc_key),
+            InputAction::TogglePauseMenu
+        );
+    }
+
+    #[test]
+    fn held_flight_input_handles_physical_and_logical_shift_ctrl_space() {
+        let mut flight = HeldFlightInput::default();
+        assert!(flight.update_key(
+            &Key::Unidentified(winit::keyboard::NativeKey::Unidentified),
+            PhysicalKey::Code(KeyCode::ShiftLeft),
+            true,
+            false,
+        ));
+        let shift_cmd = flight.take_control_input();
+        assert!(shift_cmd.throttle_delta > 0.5);
+
+        assert!(flight.update_key(
+            &Key::Named(NamedKey::Shift),
+            PhysicalKey::Code(KeyCode::ShiftLeft),
+            false,
+            false,
+        ));
+        assert!(flight.update_key(
+            &Key::Named(NamedKey::Space),
+            PhysicalKey::Code(KeyCode::Space),
+            true,
+            false,
+        ));
+        let space_cmd = flight.take_control_input();
+        assert!(space_cmd.boost);
+        assert!(space_cmd.heave > 0.5);
+        assert!(space_cmd.throttle_delta > 0.5);
+
+        assert!(flight.update_key(
+            &Key::Named(NamedKey::Control),
+            PhysicalKey::Code(KeyCode::ControlLeft),
+            true,
+            false,
+        ));
+        let ctrl_cmd = flight.take_control_input();
+        assert!(ctrl_cmd.throttle_delta < 0.0);
     }
 }

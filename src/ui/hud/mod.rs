@@ -25,10 +25,15 @@ pub mod world_overlays;
 
 use std::time::Duration;
 
+use cosmos_core::recipe::HAND_CRAFT_MACHINE_MATERIAL;
+use cosmos_core::voxel::MaterialId;
+use cosmos_physics::InputFocus;
+
 use crate::app::{AppScreen, CosmosApp};
 use crate::camera::CameraState;
 use crate::i18n::Localizer;
 use crate::identity::FriendList;
+use crate::ingame::InGameSession;
 use crate::interaction::{
     AchievementMenuViewModel, DebugOverlayViewModel, MachinePanelViewModel, SurvivalHudViewModel,
 };
@@ -189,6 +194,7 @@ fn draw_hud_primary_layers(
     layout: &HudLayout,
 ) {
     let minimal = hud_ctx.hud_overlay.minimal_hud;
+    let piloting = session.input_focus() == InputFocus::FlightControl;
     if !minimal {
         world_overlays::draw_world_overlays(
             ctx,
@@ -202,7 +208,7 @@ fn draw_hud_primary_layers(
             hud_ctx.frame_index,
             hud.next_hint.is_some(),
         );
-        if !hud_ctx.hud_overlay.show_inventory {
+        if !hud_ctx.hud_overlay.show_inventory && !piloting {
             survival::draw_survival_cluster(
                 ctx,
                 hud,
@@ -212,16 +218,42 @@ fn draw_hud_primary_layers(
         }
     }
 
-    if !hud_ctx.pause_menu_visible && !hud_ctx.hud_overlay.show_inventory && !session.is_dead() {
+    if !hud_ctx.pause_menu_visible
+        && !hud_ctx.hud_overlay.show_inventory
+        && session.crafting_station().is_none()
+        && !session.is_dead()
+        && !piloting
+    {
         crosshair::draw_crosshair(ctx, hud_ctx.crosshair_style);
     }
 
     if !minimal {
-        target::draw_target_diagnostics(ctx, hud);
-        compass::draw_compass_strip(ctx, hud, layout.compass_max_width);
-        hint::draw_hint(ctx, hud);
-        if !hud_ctx.hud_overlay.show_inventory {
-            bottom_cluster::draw_bottom_cluster(ctx, session, hud, layout.quickbar_bottom_offset);
+        if piloting {
+            if let Some(bundle) = session.pilot_hud_bundle() {
+                let target_ref = bundle
+                    .target_planet
+                    .as_ref()
+                    .map(|(name, dist_km)| (name.as_str(), *dist_km));
+                let nav = PilotNavContext {
+                    planet_name: Some(bundle.planet_name.as_str()),
+                    target_planet: target_ref,
+                    vertical_speed_m_s: Some(bundle.vertical_speed_m_s),
+                    orbital_velocity_ratio: bundle.orbital_velocity_ratio,
+                };
+                pilot::draw_pilot_hud(ctx, &bundle.view_model, nav, InputFocus::FlightControl);
+            }
+        } else {
+            target::draw_target_diagnostics(ctx, hud);
+            compass::draw_compass_strip(ctx, hud, layout.compass_max_width);
+            hint::draw_hint(ctx, hud);
+            if !hud_ctx.hud_overlay.show_inventory {
+                bottom_cluster::draw_bottom_cluster(
+                    ctx,
+                    session,
+                    hud,
+                    layout.quickbar_bottom_offset,
+                );
+            }
         }
     }
 }
@@ -345,6 +377,36 @@ pub fn show_in_game(
         hud_ctx.hud_overlay.show_inventory = false;
         session.inventory_close_cleanup();
     }
+    if let Some(station) = session.crafting_station()
+        && !hud_ctx.pause_menu_visible
+        && !session.is_dead()
+    {
+        let station_name = session
+            .materials()
+            .name_of(station.station_material)
+            .unwrap_or("workbench");
+        let title = localizer
+            .get_optional(&format!("machine.{station_name}"))
+            .or_else(|| localizer.get_optional(&format!("material.{station_name}")))
+            .unwrap_or(station_name)
+            .to_owned();
+        let state_id = egui::Id::new(("crafting_modal_state", station.station_material));
+        let mut state = ctx.data_mut(|data| {
+            data.get_temp::<CraftingPanelState>(state_id)
+                .unwrap_or_default()
+        });
+        let entries = build_crafting_entries(session, station.station_material, localizer);
+        let mut open = true;
+        if let Some(CraftingAction::Craft(recipe_id)) =
+            crafting::draw_crafting_modal(ctx, &title, &entries, &mut state, &mut open)
+        {
+            let _ = session.craft_recipe(recipe_id);
+        }
+        ctx.data_mut(|data| data.insert_temp(state_id, state));
+        if !open {
+            session.close_crafting_station();
+        }
+    }
     let pause_action = if hud_ctx.pause_menu_visible && !session.is_dead() {
         pause_menu::draw_pause_menu(
             ctx,
@@ -370,6 +432,69 @@ pub fn show_in_game(
     }
 
     InGameHudOutcome { pause_action }
+}
+
+pub(super) fn build_crafting_entries(
+    session: &InGameSession,
+    station_material: MaterialId,
+    localizer: &Localizer,
+) -> Vec<CraftingEntryView> {
+    session
+        .crafting_recipe_snapshots(station_material)
+        .into_iter()
+        .map(|snap| {
+            let display_name = localizer
+                .get_optional(&format!("recipe.{}", snap.name))
+                .or_else(|| localizer.get_optional(&format!("item.{}", snap.output_key)))
+                .or_else(|| localizer.get_optional(&format!("material.{}", snap.output_key)))
+                .unwrap_or(&snap.name)
+                .to_owned();
+            let output_name = localizer
+                .get_optional(&format!("item.{}", snap.output_key))
+                .or_else(|| localizer.get_optional(&format!("material.{}", snap.output_key)))
+                .unwrap_or(&snap.output_key)
+                .to_owned();
+            let inputs = snap
+                .inputs
+                .into_iter()
+                .map(|(key, have, need)| {
+                    let label = localizer
+                        .get_optional(&format!("item.{key}"))
+                        .or_else(|| localizer.get_optional(&format!("material.{key}")))
+                        .unwrap_or(&key)
+                        .to_owned();
+                    (label, have, need)
+                })
+                .collect();
+            let station_label = if snap.station_material == HAND_CRAFT_MACHINE_MATERIAL {
+                "Hand".to_owned()
+            } else {
+                let raw = session
+                    .materials()
+                    .name_of(snap.station_material)
+                    .unwrap_or("station");
+                let base = localizer
+                    .get_optional(&format!("machine.{raw}"))
+                    .or_else(|| localizer.get_optional(&format!("material.{raw}")))
+                    .unwrap_or(raw);
+                if snap.station_powered {
+                    base.to_owned()
+                } else {
+                    format!("{base} (No Power)")
+                }
+            };
+            CraftingEntryView {
+                recipe_id: snap.recipe_id,
+                display_name,
+                category: snap.category.to_owned(),
+                inputs,
+                output_name,
+                output_count: snap.output_count,
+                craftable: snap.craftable,
+                station_label,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -625,10 +750,17 @@ mod layout_tests {
                     let _ = super::inventory::draw_inventory_modal(ctx, &mut session, &localizer);
                 });
             }
+            let rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("hud_inventory_modal")))
+                .unwrap_or_else(|| panic!("inventory modal failed to lay out in {mode:?} mode"));
             assert!(
-                ctx.memory(|m| m.area_rect(egui::Id::new("hud_inventory_modal")))
-                    .is_some(),
-                "inventory modal failed to lay out in {mode:?} mode"
+                rect.min.x >= 0.0
+                    && rect.max.x <= 1280.0
+                    && rect.min.y >= 0.0
+                    && rect.max.y <= 720.0
+                    && rect.width() <= 1100.0
+                    && rect.height() <= 640.0,
+                "inventory modal must fit cleanly inside 1280x720 viewport in {mode:?} mode, got {rect:?}"
             );
         }
     }

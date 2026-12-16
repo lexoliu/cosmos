@@ -29,24 +29,28 @@ pub fn draw_machine_panel(
                 ));
             });
             ui.horizontal(|ui| {
-                ui.label(format!(
-                    "{}: {}%",
-                    machine_panel.power_label, machine_panel.power_percent
-                ));
+                crate::ui::hud::power_overlay::draw_power_badge(
+                    ui,
+                    machine_panel.grid_supply_watts,
+                    machine_panel.grid_demand_watts,
+                    machine_panel.grid_satisfaction,
+                );
                 ui.separator();
                 ui.label(format!(
                     "{}: {}K",
                     machine_panel.temperature_label, machine_panel.temperature_kelvin
                 ));
             });
-            egui::ComboBox::from_label(&machine_panel.recipe_label)
-                .selected_text(&machine_panel.selected_recipe_name)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut next_recipe, None, &machine_panel.no_recipe_label);
-                    for recipe in &machine_panel.recipes {
-                        ui.selectable_value(&mut next_recipe, Some(recipe.id), &recipe.name);
-                    }
-                });
+            if !machine_panel.recipes.is_empty() {
+                egui::ComboBox::from_label(&machine_panel.recipe_label)
+                    .selected_text(&machine_panel.selected_recipe_name)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut next_recipe, None, &machine_panel.no_recipe_label);
+                        for recipe in &machine_panel.recipes {
+                            ui.selectable_value(&mut next_recipe, Some(recipe.id), &recipe.name);
+                        }
+                    });
+            }
             ui.separator();
             ui.label(RichText::new(&machine_panel.input_label).strong());
             if machine_panel.input_buffer.is_empty() {

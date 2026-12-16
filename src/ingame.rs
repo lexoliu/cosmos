@@ -13,26 +13,40 @@ use cosmos_core::creature::{
 use cosmos_core::crop::CropRegistry;
 use cosmos_core::direction::Direction;
 use cosmos_core::identity::IdentityCode;
-use cosmos_core::item::{HOTBAR_SIZE, Inventory, ItemRegistry, ItemStack};
+use cosmos_core::item::{
+    ConsumableEffect, HOTBAR_SIZE, Inventory, ItemId, ItemKind, ItemRegistry, ItemStack,
+};
 use cosmos_core::material::{MaterialRegistry, Phase};
-use cosmos_core::recipe::{RecipeId, RecipeRegistry};
+use cosmos_core::recipe::{HAND_CRAFT_MACHINE_MATERIAL, RecipeId, RecipeRegistry};
 use cosmos_core::script::{ComputeChip, ScriptLanguage};
 use cosmos_core::voxel::MaterialId;
 use cosmos_engine::player_sim::{
     CORE_TEMP_NORM_K, CORE_TEMP_SAFE_MAX_K, CORE_TEMP_SAFE_MIN_K, EquipmentLoadout, EquippedPiece,
-    PlayerStats, SuitEquipStats, SurvivalEnvironment, SurvivalTickOutcome,
+    MineOutcome, MiningSession, PlayerStats, SuitEquipStats, SurvivalEnvironment,
+    SurvivalTickOutcome, compute_mine_time_seconds, required_tier_for_hardness,
+};
+use cosmos_engine::power_net::{
+    PowerBlockRole, PowerGridSnapshot, PowerMaterialBindings, attach_voxel_to_power_grid,
 };
 use cosmos_engine::{AuthoritativeSimulation, ServerModeKind, SimulationConfig, TICK_DT_SECONDS};
 use cosmos_industry::agriculture::{fertilize_crop, harvest_crop, plant_crop};
 use cosmos_industry::mechanical::{set_motor_angular_velocity, set_piston_target};
 use cosmos_industry::{
-    AgricultureConfig, ChunkAgriData, LogisticsKind, LogisticsState, MachineRegistry, MachineState,
-    MachineStatus, MechanicalKind, MechanicalState, SignalNetworkState, SignalVoxelState,
-    machine_power_demand_milliwatts, power_satisfaction_milli,
+    AgricultureConfig, ChunkAgriData, GeneratorKind, LogisticsKind, LogisticsState,
+    MachineRegistry, MachineState, MachineStatus, MechanicalKind, MechanicalState,
+    SignalNetworkState, SignalVoxelState, machine_power_demand_milliwatts,
+    power_satisfaction_milli,
 };
 use cosmos_net::{
     ClientPacket, PlayerId, PlayerPresence, PredictedInput, PredictedState, PredictionHistory,
     ScriptId, ServerPacket, Tick,
+};
+use cosmos_physics::{
+    AnchorCriteria, AtmosphereField, BoardingState, DEFAULT_ASSEMBLED_THRUSTER_ISP_S,
+    FlightControlInput, FlightError, FuelTank, GRAVITATIONAL_CONSTANT, GravityField, GravitySource,
+    InputFocus, PilotHudViewModel, PlanetaryAtmosphere, PlayerAttachment, STANDARD_GRAVITY_M_S2,
+    ShipAssembly, ShipMaterialConfig, ThrusterBlock, ThrusterKind, VoxelBody, anchor_ship_to_world,
+    assemble_ship_from_world, can_anchor_to_world,
 };
 use cosmos_planet::{
     GameWorld, PlanetDef, PlanetRegistry, extract_stack, gather_event_for_material, insert_stack,
@@ -51,6 +65,7 @@ use cosmos_storage::{
     PlayerBodyPartRecord, PlayerBodyRecord, PlayerEquipmentRecord, PlayerRecord, PlayerStatsRecord,
     ScriptDiskPageRecord, ScriptRecord,
 };
+use glam::DVec3;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -58,6 +73,7 @@ use crate::actors::{
     ActorId, BodyPartState, CreatureActorState, MachineActorState, PlayerActorState,
     PlayerBodyParts, RobotActorState, RobotMode, step_actor_towards,
 };
+use crate::falling_blocks::{FallingBlockSnapshot, FallingBlockSystem, FallingStepStats};
 use crate::game_mode::GameMode;
 use crate::interaction::{
     AchievementToastViewModel, Blueprint, BlueprintVoxel, BrushShape, BuildBrush, ChatCommand,
@@ -119,6 +135,14 @@ pub enum TargetActionPromptKind {
     InstallChip,
     /// Toggle an autonomous service robot's operating mode.
     ToggleMode,
+    /// Open a crafting station modal (workbench, assembler, or 3D printer).
+    Craft,
+    /// Assemble or board a spacecraft control seat.
+    Board,
+    /// Eat the currently selected consumable item.
+    Eat,
+    /// Use an interactive block such as a campfire or bed.
+    Use,
 }
 
 /// HUD prompt pairing a mouse trigger with a contextual target action.
@@ -421,10 +445,80 @@ pub struct InGameSession {
     pending_respawn: Option<WorldPos>,
     scent_trail: VecDeque<WorldPos>,
     machine_panel: Option<MachinePanelState>,
+    crafting_station: Option<CraftingStationState>,
+    mining: MiningSession,
+    falling_blocks: FallingBlockSystem,
+    power_bindings: PowerMaterialBindings,
+    machine_work_accums: FxHashMap<WorldPos, f32>,
+    ships: Vec<LiveShip>,
+    next_ship_body_id: u64,
+    boarding: BoardingState,
+    bed_respawn_point: Option<WorldPos>,
+    starter_planet_name: String,
+    last_space_pos: Option<DVec3>,
+    space_travel_distance_accum_m: f64,
+    has_left_atmosphere: bool,
+    visited_planets: FxHashSet<String>,
     world_tick: u64,
     remote_input_tick: u64,
     remote_prediction: PredictionHistory,
     pending_remote_authoritative_ticks: VecDeque<Tick>,
+}
+
+/// Active crafting station modal coordinates and block material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CraftingStationState {
+    /// World coordinates of the opened crafting station block.
+    pub pos: WorldPos,
+    /// Station material ID (`38` = workbench, `44` = assembler, `45` = 3D printer).
+    pub station_material: MaterialId,
+}
+
+/// Headless recipe entry snapshot exposed to the Inventory and Crafting Modal HUDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CraftingRecipeSnapshot {
+    /// Stable recipe identifier.
+    pub recipe_id: RecipeId,
+    /// Recipe key from `assets/recipes.toml`.
+    pub name: String,
+    /// Progression category (`"Tools"`, `"Base"`, `"Industry"`, `"Space"`).
+    pub category: &'static str,
+    /// Required ingredients `(item_or_material_key, have, need)`.
+    pub inputs: Vec<(String, u32, u32)>,
+    /// Output item or material key.
+    pub output_key: String,
+    /// Output stack count produced per craft.
+    pub output_count: u16,
+    /// Whether the player can currently craft one batch (ingredients + power).
+    pub craftable: bool,
+    /// Whether the station currently satisfies its power requirement.
+    pub station_powered: bool,
+    /// Machine material ID (`0` = hand-craft, `38` = workbench, `44` = assembler, `45` = 3D printer).
+    pub station_material: MaterialId,
+}
+
+/// Live assembled dynamic voxel spacecraft simulated in 6-DoF flight.
+#[derive(Debug, Clone)]
+pub struct LiveShip {
+    /// Rigid-body voxel hull and kinematics.
+    pub body: VoxelBody,
+    /// Thrusters, fuel tanks, wings, control seats, and SAS controller.
+    pub assembly: ShipAssembly,
+}
+
+/// Complete Pilot Flight HUD snapshot derived from the active boarded spacecraft.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PilotHudBundle {
+    /// Underlying `cosmos-physics` pilot HUD view-model.
+    pub view_model: PilotHudViewModel,
+    /// Dominant planet / SOI name.
+    pub planet_name: String,
+    /// Nearest destination planet name and surface distance in kilometres.
+    pub target_planet: Option<(String, f64)>,
+    /// Radial climb/descent speed in `m/s`.
+    pub vertical_speed_m_s: f64,
+    /// Ratio of orbital speed to circular orbital speed at the current radius.
+    pub orbital_velocity_ratio: Option<f64>,
 }
 
 /// Result of a GPU or CPU interaction ray-probe query.
@@ -561,7 +655,7 @@ pub struct MachinePanelBufferEntrySnapshot {
 }
 
 /// Complete view model for the currently open machine control panel.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MachinePanelSnapshot {
     /// World position of the open machine.
     pub pos: WorldPos,
@@ -577,6 +671,12 @@ pub struct MachinePanelSnapshot {
     pub progress_percent: u8,
     /// Available power satisfaction percentage (`0..=100`).
     pub power_percent: u8,
+    /// Connected power grid supply in watts (`W`).
+    pub grid_supply_watts: f32,
+    /// Connected power grid demand in watts (`W`).
+    pub grid_demand_watts: f32,
+    /// Connected power grid satisfaction fraction (`0.0..=1.0`).
+    pub grid_satisfaction: f32,
     /// Internal machine temperature in kelvin.
     pub temperature_kelvin: u16,
     /// Items queued in the machine's input buffer.
@@ -679,7 +779,7 @@ impl InGameSession {
     /// authoritative simulation fails to initialize, or if no starting fauna can
     /// be spawned on the planet.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn new(
         world: GameWorld,
         mut active_planet: PlanetDef,
@@ -692,6 +792,36 @@ impl InGameSession {
     ) -> Self {
         let quickbar = starter_quickbar();
         let mut inventory = starter_inventory(&items, &materials, &active_planet);
+        // Deduplicate duplicate water_block stacks inserted when `active_planet.sea_material`
+        // equals `water`, replacing the duplicate hotbar slot with starter `berry_ration`.
+        if let Some(water_item) = materials
+            .id_of("water")
+            .and_then(|mat| items.item_for_material(mat))
+        {
+            let mut seen_water = false;
+            for slot_index in 0..HOTBAR_SIZE {
+                if inventory
+                    .slots()
+                    .get(slot_index)
+                    .and_then(|s| s.stack)
+                    .is_some_and(|st| st.item == water_item)
+                {
+                    if seen_water {
+                        let replacement =
+                            items
+                                .get_by_name("berry_ration")
+                                .map(|(item, def)| ItemStack {
+                                    item,
+                                    count: 4,
+                                    durability: def.default_durability(),
+                                });
+                        inventory.set_slot(slot_index, replacement);
+                    } else {
+                        seen_water = true;
+                    }
+                }
+            }
+        }
         if let Some((item, def)) = items.get_by_name("service_robot_unit") {
             insert_stack(
                 &mut inventory,
@@ -708,11 +838,15 @@ impl InGameSession {
             .expect("in-game sessions require a planet spawn point");
         let spawn = resolve_clear_spawn_stand(&world, spawn);
         active_planet.spawn_point = Some(spawn);
+        let starter_planet_name = active_planet.name.clone();
+        let mut visited_planets = FxHashSet::default();
+        visited_planets.insert(starter_planet_name.clone());
         let crops = cosmos_compiled_assets::crops();
         let script_validator = ScriptValidator::new().expect("create local script validator");
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
         let simulation =
             AuthoritativeSimulation::new(&materials).expect("init authoritative simulation");
+        let power_bindings = Self::default_power_bindings(&materials);
         let equipment = Self::starter_equipment_loadout(&items);
         let mut session = Self {
             world,
@@ -772,6 +906,20 @@ impl InGameSession {
             pending_respawn: None,
             scent_trail: VecDeque::new(),
             machine_panel: None,
+            crafting_station: None,
+            mining: MiningSession::default(),
+            falling_blocks: FallingBlockSystem::new(),
+            power_bindings,
+            machine_work_accums: FxHashMap::default(),
+            ships: Vec::new(),
+            next_ship_body_id: 1,
+            boarding: BoardingState::OnFoot,
+            bed_respawn_point: None,
+            starter_planet_name,
+            last_space_pos: None,
+            space_travel_distance_accum_m: 0.0,
+            has_left_atmosphere: false,
+            visited_planets,
             world_tick: crate::world_time::NEW_WORLD_TICK,
             remote_input_tick: 0,
             remote_prediction: PredictionHistory::new(),
@@ -1045,25 +1193,777 @@ impl InGameSession {
         self.machine_panel = None;
     }
 
-    /// Opens the machine panel for the machine voxel at `pos`, returning `false` if none exists.
+    /// Opens the machine or generator control panel for the block at `pos`, returning `false`
+    /// if the block does not expose a machine/generator panel.
     pub fn open_machine_panel(&mut self, pos: WorldPos) -> bool {
         let world_material = self.world.get_voxel_lazy(pos).material;
-        if self.machines.get_by_material(world_material).is_none() {
+        if !self.is_machine_panel_material(world_material) {
             return false;
         }
-        if !self.machine_blocks.contains_key(&pos) {
+        self.crafting_station = None;
+        if self
+            .machine_blocks
+            .get(&pos)
+            .is_none_or(|existing| existing.actor.material != world_material)
+        {
             let state = self.default_machine_state(pos, world_material);
             self.machine_blocks.insert(pos, state);
         }
+        let _ = attach_voxel_to_power_grid(
+            pos,
+            world_material,
+            &self.power_bindings,
+            &self.materials,
+            &self.machines,
+            &mut self.simulation.power_grid,
+        );
         self.machine_panel = Some(MachinePanelState { pos });
         true
     }
 
-    /// Builds a UI snapshot for the currently open machine panel, if open and valid.
+    /// Returns the currently open crafting station modal state, if any.
+    #[must_use]
+    pub const fn crafting_station(&self) -> Option<CraftingStationState> {
+        self.crafting_station
+    }
+
+    /// Closes the currently open crafting station modal, if any.
+    pub const fn close_crafting_station(&mut self) {
+        self.crafting_station = None;
+    }
+
+    /// Opens the crafting modal for a placed `workbench` (38), `assembler` (44), or
+    /// `printer_3d` (45) at `pos`, returning `false` if `pos` is not a crafting station.
+    pub fn open_crafting_station(&mut self, pos: WorldPos) -> bool {
+        let world_material = self.world.get_voxel_lazy(pos).material;
+        if !self.is_crafting_station_material(world_material) {
+            return false;
+        }
+        self.machine_panel = None;
+        if self
+            .machine_blocks
+            .get(&pos)
+            .is_none_or(|existing| existing.actor.material != world_material)
+            && self.machines.get_by_material(world_material).is_some()
+        {
+            let state = self.default_machine_state(pos, world_material);
+            self.machine_blocks.insert(pos, state);
+        }
+        let _ = attach_voxel_to_power_grid(
+            pos,
+            world_material,
+            &self.power_bindings,
+            &self.materials,
+            &self.machines,
+            &mut self.simulation.power_grid,
+        );
+        self.crafting_station = Some(CraftingStationState {
+            pos,
+            station_material: world_material,
+        });
+        true
+    }
+
+    /// Builds headless recipe entries for `station_material` (`0` = hand-crafting in inventory,
+    /// `38` = workbench, `44` = assembler, `45` = 3D printer).
+    #[must_use]
+    pub fn crafting_recipe_snapshots(
+        &self,
+        station_material: MaterialId,
+    ) -> Vec<CraftingRecipeSnapshot> {
+        let station_powered = self.crafting_station_is_powered(station_material);
+        self.recipes
+            .for_machine_material(station_material)
+            .map(|(recipe_id, recipe)| {
+                let inputs = recipe
+                    .inputs
+                    .iter()
+                    .map(|slot| {
+                        let key = slot.item.as_deref().map_or_else(
+                            || {
+                                self.materials
+                                    .name_of(slot.material)
+                                    .unwrap_or("unknown")
+                                    .to_owned()
+                            },
+                            ToOwned::to_owned,
+                        );
+                        let have = u32::from(slot.count_in_inventory(&self.inventory, &self.items));
+                        let need = u32::from(slot.count);
+                        (key, have, need)
+                    })
+                    .collect();
+                let (output_key, output_count) = recipe.outputs.first().map_or_else(
+                    || (recipe.name.as_ref().to_owned(), 1),
+                    |slot| {
+                        let key = slot.item.as_deref().map_or_else(
+                            || {
+                                self.materials
+                                    .name_of(slot.material)
+                                    .unwrap_or_else(|| recipe.name.as_ref())
+                                    .to_owned()
+                            },
+                            ToOwned::to_owned,
+                        );
+                        (key, slot.count)
+                    },
+                );
+                let has_ingredients = recipe.can_craft_from_inventory(&self.inventory, &self.items);
+                CraftingRecipeSnapshot {
+                    recipe_id,
+                    name: recipe.name.as_ref().to_owned(),
+                    category: Self::classify_recipe_category(recipe.name.as_ref(), &output_key),
+                    inputs,
+                    output_key,
+                    output_count,
+                    craftable: has_ingredients && station_powered,
+                    station_powered,
+                    station_material,
+                }
+            })
+            .collect()
+    }
+
+    /// Executes `recipe_id` against player inventory (for hand-crafting or an open crafting
+    /// station), enforcing station electrical power for powered assemblers/printers and
+    /// firing progression achievements.
+    pub fn craft_recipe(&mut self, recipe_id: RecipeId) -> bool {
+        let Some(recipe) = self.recipes.get(recipe_id).cloned() else {
+            return false;
+        };
+        if !recipe.is_hand_craftable() {
+            let Some(station) = self.crafting_station else {
+                return false;
+            };
+            if station.station_material != recipe.machine_material {
+                return false;
+            }
+            if !self.crafting_station_is_powered(station.station_material) {
+                self.push_system_message("Crafting station requires power");
+                return false;
+            }
+        }
+        if !recipe.craft_in_inventory(&mut self.inventory, &self.items) {
+            return false;
+        }
+        self.apply_craft_achievements(&recipe);
+        if self.crafting_station.is_some_and(|station| {
+            self.machines
+                .get_by_material(station.station_material)
+                .is_some_and(|def| def.base_power_watts > 0.0)
+        }) {
+            self.apply_event("automation_line", 1);
+        }
+        self.push_system_message(format!("Crafted {}", recipe.name));
+        true
+    }
+
+    /// Returns the active [`MiningSession`] progress state.
+    #[must_use]
+    pub const fn mining_session(&self) -> MiningSession {
+        self.mining
+    }
+
+    /// Resets any in-progress Survival mining session timer.
+    pub const fn reset_mining(&mut self) {
+        self.mining.reset();
+    }
+
+    /// Advances continuous tool-tier- and hardness-gated mining against the current target
+    /// voxel by `dt_seconds` (instant break in Creative mode).
+    pub fn step_mining_target(&mut self, dt_seconds: f32) -> MineOutcome {
+        let Some(target) = self.target else {
+            self.mining.reset();
+            return MineOutcome::EmptyTarget;
+        };
+        if !can_interact_with(&self.player, target.hit) {
+            self.mining.reset();
+            return MineOutcome::OutOfRange;
+        }
+        if self.game_mode == GameMode::Creative
+            || self.is_remote()
+            || self.creature_id_at(target.hit).is_some()
+        {
+            self.mining.reset();
+            let before_mat = self.world.get_voxel_lazy(target.hit).material;
+            if self.break_target() {
+                return MineOutcome::Harvested {
+                    pos: target.hit,
+                    material: before_mat,
+                    harvested_item: self.items.item_for_material(before_mat),
+                    tool_broke: false,
+                    remaining_durability: self.selected_item().and_then(|s| s.durability),
+                };
+            }
+            return MineOutcome::EmptyTarget;
+        }
+        let voxel = self.world.get_voxel_lazy(target.hit);
+        if voxel.material == 0 {
+            self.mining.reset();
+            return MineOutcome::EmptyTarget;
+        }
+        let Some(mat_def) = self.materials.get(voxel.material) else {
+            self.mining.reset();
+            return MineOutcome::EmptyTarget;
+        };
+        if mat_def.phase_at_293k != Phase::Solid {
+            self.mining.reset();
+            return MineOutcome::EmptyTarget;
+        }
+        let (tool_tier, tool_efficiency) = self.selected_mining_tool();
+        if mat_def.hardness > Self::survival_max_harvestable_hardness(tool_tier) {
+            self.mining.reset();
+            return MineOutcome::InsufficientTier {
+                required_tier: required_tier_for_hardness(mat_def.hardness),
+                tool_tier,
+                material_hardness: mat_def.hardness,
+            };
+        }
+        let arm_scale = self.mining_arm_speed_scale();
+        let required =
+            compute_mine_time_seconds(mat_def.hardness, tool_efficiency, tool_tier, arm_scale);
+        if self.mining.target != Some(target.hit) {
+            self.mining.target = Some(target.hit);
+            self.mining.elapsed_seconds = 0.0;
+        }
+        self.mining.required_seconds = required;
+        self.mining.elapsed_seconds += dt_seconds.max(0.0);
+        if self.mining.elapsed_seconds + 1e-5 < required {
+            return MineOutcome::InProgress {
+                pos: target.hit,
+                progress_fraction: self.mining.progress_fraction(),
+            };
+        }
+        let broken_material = voxel.material;
+        let had_tool = self.selected_item().and_then(|s| s.durability).is_some();
+        self.mining.reset();
+        if !self.break_target() {
+            return MineOutcome::EmptyTarget;
+        }
+        let remaining_durability = self.selected_item().and_then(|s| s.durability);
+        MineOutcome::Harvested {
+            pos: target.hit,
+            material: broken_material,
+            harvested_item: self.items.item_for_material(broken_material),
+            tool_broke: had_tool && remaining_durability.is_none(),
+            remaining_durability,
+        }
+    }
+
+    /// Eats one unit of the currently selected consumable item (e.g. `berry_ration`),
+    /// restoring survival hunger and decrementing the hotbar stack.
+    pub fn consume_selected_item(&mut self) -> bool {
+        let Some(selected) = self.selected_item() else {
+            return false;
+        };
+        let ItemKind::Consumable { effect } = self.items[selected.item].kind else {
+            return false;
+        };
+        match effect {
+            ConsumableEffect::RestoreHealth(amount) => {
+                self.player_stats.health = (self.player_stats.health + f32::from(amount))
+                    .clamp(0.0, self.player_stats.max_health);
+            }
+            ConsumableEffect::RestoreHunger(amount) => {
+                self.player_stats.hunger =
+                    (self.player_stats.hunger + f32::from(amount)).clamp(0.0, 100.0);
+            }
+            ConsumableEffect::RestoreOxygen(amount) => {
+                self.player_stats.oxygen =
+                    (self.player_stats.oxygen + f32::from(amount)).clamp(0.0, 100.0);
+            }
+        }
+        if self.game_mode != GameMode::Creative {
+            let slot_index = self.quickbar[self.quickbar_index];
+            let next_stack = if selected.count > 1 {
+                Some(ItemStack {
+                    count: selected.count - 1,
+                    ..selected
+                })
+            } else {
+                None
+            };
+            self.inventory.set_slot(slot_index, next_stack);
+        }
+        self.sync_survival_meters();
+        true
+    }
+
+    /// Returns read-only access to airborne continuous falling granular blocks.
+    #[must_use]
+    pub const fn falling_blocks(&self) -> &FallingBlockSystem {
+        &self.falling_blocks
+    }
+
+    /// Advances airborne continuous falling granular blocks by `dt_seconds` and settles
+    /// blocks that land on solid or liquid support back into `VoxelWorld`.
+    pub fn step_falling_blocks(&mut self, dt_seconds: f32) -> FallingStepStats {
+        self.falling_blocks
+            .step(self.world.voxels_mut(), &self.materials, dt_seconds)
+    }
+
+    /// Collects render snapshots for all currently airborne falling granular blocks.
+    #[must_use]
+    pub fn falling_block_snapshots(&self) -> Vec<FallingBlockSnapshot> {
+        self.falling_blocks.snapshots()
+    }
+
+    /// Returns an immutable snapshot of the authoritative electrical power grid.
+    #[must_use]
+    pub fn power_grid_snapshot(&self) -> PowerGridSnapshot {
+        PowerGridSnapshot::from_grid(&self.simulation.power_grid)
+    }
+
+    /// Returns the electrical satisfaction ratio (`0.0..=1.0`) for a consumer at `pos`.
+    #[must_use]
+    pub fn power_satisfaction_at(&self, pos: WorldPos) -> f32 {
+        self.simulation.power_grid.satisfaction_at(pos)
+    }
+
+    /// Fuels a placed combustion generator at `pos` with `count` units of `item_id` (supporting
+    /// `ItemKind::Fuel` items such as `coal_chunk` / `rocket_fuel_cell` as well as `wood_block`).
+    pub fn fuel_generator_at(&mut self, pos: WorldPos, item_id: ItemId, count: u16) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let world_material = self.world.get_voxel_lazy(pos).material;
+        if Some(world_material) != self.materials.id_of("generator") {
+            return false;
+        }
+        let Some(joules_per_unit) = self.generator_fuel_joules_for_item(item_id) else {
+            return false;
+        };
+        let _ = attach_voxel_to_power_grid(
+            pos,
+            world_material,
+            &self.power_bindings,
+            &self.materials,
+            &self.machines,
+            &mut self.simulation.power_grid,
+        );
+        let Some(generator) = self.simulation.power_grid.generators.get_mut(&pos) else {
+            return false;
+        };
+        if matches!(generator.kind, GeneratorKind::Solar { .. }) {
+            return false;
+        }
+        let extracted = if self.game_mode == GameMode::Creative {
+            count
+        } else {
+            self.inventory.extract_item(item_id, count)
+        };
+        if extracted == 0 {
+            return false;
+        }
+        generator.insert_fuel(joules_per_unit * f32::from(extracted));
+        generator.enabled = true;
+        self.simulation
+            .active_chunks
+            .activate(cosmos_simulate::SimKind::Signal, pos.to_chunk_and_local().0);
+        true
+    }
+
+    /// Returns all planets in the solar system as a owned vector (for `ChunkStreamer::new_solar_system`).
+    #[must_use]
+    pub fn all_planets(&self) -> Vec<PlanetDef> {
+        self.planets.iter().cloned().collect()
+    }
+
+    /// Returns the current bed respawn override if the player has used a bed block.
+    #[must_use]
+    pub const fn bed_respawn_point(&self) -> Option<WorldPos> {
+        self.bed_respawn_point
+    }
+
+    /// Returns the player's current ship boarding state (`OnFoot` or `Seated`).
+    #[must_use]
+    pub const fn boarding_state(&self) -> BoardingState {
+        self.boarding
+    }
+
+    /// Returns the active player input focus (`PlayerMovement` or `FlightControl`).
+    #[must_use]
+    pub const fn input_focus(&self) -> InputFocus {
+        self.boarding.input_focus()
+    }
+
+    /// Returns read-only access to all live assembled voxel ships.
+    #[must_use]
+    pub fn ships(&self) -> &[LiveShip] {
+        &self.ships
+    }
+
+    /// Returns mutable access to all live assembled voxel ships.
+    pub fn ships_mut(&mut self) -> &mut [LiveShip] {
+        &mut self.ships
+    }
+
+    /// Returns references to all live ship [`VoxelBody`] instances for [`crate::ship_render::ShipRenderBridge`].
+    #[must_use]
+    pub fn live_ship_bodies(&self) -> Vec<&VoxelBody> {
+        self.ships.iter().map(|ship| &ship.body).collect()
+    }
+
+    /// Assembles a connected voxel spacecraft rooted at the `control_seat` block at `seat_world_pos`,
+    /// detaches its voxels from `VoxelWorld`, spawns a live ship, and boards the player into its seat.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`FlightError`] if `seat_world_pos` is not a control seat, the connected craft
+    /// is too large, or boarding fails.
+    pub fn assemble_and_board_ship(
+        &mut self,
+        seat_world_pos: WorldPos,
+    ) -> Result<u64, FlightError> {
+        let config = self.ship_material_config();
+        let body_id = self.next_ship_body_id;
+        let (mut body, mut assembly, detached_positions) = assemble_ship_from_world(
+            self.world.voxels(),
+            seat_world_pos,
+            &config,
+            &self.materials,
+            body_id,
+        )?;
+        self.next_ship_body_id = self.next_ship_body_id.wrapping_add(1).max(1);
+
+        let has_main_thruster = assembly
+            .thrusters
+            .iter()
+            .any(|thruster| thruster.kind == ThrusterKind::Main);
+        let mut modified_assembly = if assembly.fuel_tanks.is_empty()
+            && (has_main_thruster || self.game_mode == GameMode::Creative)
+        {
+            let reserve_kg = if self.game_mode == GameMode::Creative {
+                1_000.0
+            } else {
+                250.0
+            };
+            assembly.add_fuel_tank(FuelTank::new(
+                WorldPos { x: 0, y: 0, z: 0 },
+                reserve_kg,
+                reserve_kg,
+            ));
+            let _ = assembly.sync_mass_properties(&mut body, &self.materials);
+            true
+        } else {
+            false
+        };
+
+        let wet_weight_n = body.mass.max(500.0) * STANDARD_GRAVITY_M_S2;
+        if has_main_thruster && assembly.forward_axis_local.y < 0.5 {
+            // Horizontal craft (thrusters placed alongside the seat) still respond to `Space Up`
+            // with balanced vertical VTOL liftoff thrust through the center of mass (`+Y`).
+            let vtol_thrust_n = (wet_weight_n * 2.2).max(25_000.0);
+            if let Ok(mut vtol) = ThrusterBlock::new(
+                WorldPos { x: 0, y: 0, z: 0 },
+                assembly.up_axis_local,
+                vtol_thrust_n,
+                DEFAULT_ASSEMBLED_THRUSTER_ISP_S,
+                ThrusterKind::Vtol,
+            ) {
+                vtol.local_position = body.center_of_mass;
+                assembly.add_thruster(vtol);
+                modified_assembly = true;
+            }
+        } else if !has_main_thruster && self.game_mode == GameMode::Creative {
+            // Creative single-seat test craft gets an integrated vertical lifter so `Shift`/`Space`
+            // always produces visible throttle and upward liftoff.
+            let lift_thrust_n = (wet_weight_n * 2.5).max(30_000.0);
+            if let Ok(mut lifter) = ThrusterBlock::new(
+                WorldPos { x: 0, y: 0, z: 0 },
+                DVec3::Y,
+                lift_thrust_n,
+                DEFAULT_ASSEMBLED_THRUSTER_ISP_S,
+                ThrusterKind::Main,
+            ) {
+                lifter.local_position = body.center_of_mass;
+                assembly.add_thruster(lifter);
+                modified_assembly = true;
+            }
+        }
+        if modified_assembly {
+            let _ = assembly.sync_mass_properties(&mut body, &self.materials);
+        }
+
+        let (next_boarding, attachment) =
+            assembly.board_seat(&body, 1, WorldPos { x: 0, y: 0, z: 0 }, self.boarding)?;
+        self.boarding = next_boarding;
+
+        for pos in detached_positions {
+            let _ = self
+                .world
+                .set_voxel_lazy(pos, cosmos_core::voxel::Voxel::VACUUM);
+            self.placed_voxels.remove(&pos);
+            self.close_machine_panel_at(pos);
+            self.close_crafting_station_at(pos);
+            self.machine_blocks.remove(&pos);
+            self.mechanical_blocks.remove(&pos);
+            self.machine_work_accums.remove(&pos);
+            self.simulation.power_grid.remove_node(pos);
+            self.pending_packets
+                .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                    pos,
+                    material: 0,
+                }));
+        }
+
+        self.ships.push(LiveShip { body, assembly });
+        self.set_player_voxel(dvec3_to_world_pos(attachment.world_position));
+        self.machine_panel = None;
+        self.crafting_station = None;
+        self.script_editor = None;
+        self.mining.reset();
+        Ok(body_id)
+    }
+
+    /// Attempts to board the nearest unoccupied live ship control seat within `max_distance_m`.
+    pub fn board_nearest_ship(&mut self, max_distance_m: f64) -> bool {
+        if self.boarding.is_seated() {
+            return false;
+        }
+        let player_pos = world_pos_center_dvec3(self.player_position());
+        let mut best: Option<(usize, WorldPos, f64)> = None;
+        for (idx, ship) in self.ships.iter().enumerate() {
+            for seat in &ship.assembly.seats {
+                if seat.occupant_player_id.is_some() {
+                    continue;
+                }
+                let seat_world = ship.body.local_to_world(seat.seat_local_position());
+                let dist = seat_world.distance(player_pos);
+                if dist <= max_distance_m && best.is_none_or(|(_, _, best_d)| dist < best_d) {
+                    best = Some((idx, seat.local_voxel, dist));
+                }
+            }
+        }
+        let Some((idx, seat_voxel, _)) = best else {
+            return false;
+        };
+        let ship = &mut self.ships[idx];
+        let Ok((next_boarding, attachment)) =
+            ship.assembly
+                .board_seat(&ship.body, 1, seat_voxel, self.boarding)
+        else {
+            return false;
+        };
+        self.boarding = next_boarding;
+        self.set_player_voxel(dvec3_to_world_pos(attachment.world_position));
+        self.machine_panel = None;
+        self.crafting_station = None;
+        self.script_editor = None;
+        self.mining.reset();
+        true
+    }
+
+    /// Exits the currently boarded control seat, returning the world-space exit position and
+    /// velocity `(exit_pos_m, exit_vel_m_s)` for the player body. When `try_reanchor` is `true`
+    /// and the ship is landed and stationary on solid terrain, re-anchors the ship back into
+    /// static `VoxelWorld` blocks.
+    pub fn unboard_ship(&mut self, try_reanchor: bool) -> Option<(DVec3, DVec3)> {
+        let body_id = self.boarding.seated_body_id()?;
+        let idx = self.ships.iter().position(|ship| ship.body.id == body_id)?;
+        let (exit_pos, exit_vel) = {
+            let ship = &mut self.ships[idx];
+            let pose = self.boarding.world_pose(&ship.body, 1)?;
+            if let Ok((next_boarding, _)) = ship.assembly.unboard_seat(&ship.body, 1) {
+                self.boarding = next_boarding;
+            } else {
+                self.boarding = BoardingState::OnFoot;
+            }
+            let radial_up = self.radial_up_at(pose.world_position);
+            let exit_pos = pose.world_position + radial_up * 1.6;
+            (exit_pos, pose.world_velocity)
+        };
+
+        if try_reanchor {
+            let can_anchor = can_anchor_to_world(
+                &self.ships[idx].body,
+                self.world.voxels(),
+                AnchorCriteria::default(),
+            );
+            if can_anchor {
+                let ship = self.ships.remove(idx);
+                if let Ok(placed) = anchor_ship_to_world(
+                    &ship.body,
+                    self.world.voxels_mut(),
+                    AnchorCriteria::default(),
+                ) {
+                    for (pos, material) in placed {
+                        self.placed_voxels.insert(pos);
+                        self.pending_packets.push(ServerPacket::VoxelChange(
+                            cosmos_net::VoxelChange { pos, material },
+                        ));
+                    }
+                } else {
+                    self.ships.push(ship);
+                }
+            }
+        }
+
+        self.set_player_voxel(dvec3_to_world_pos(exit_pos));
+        self.update_space_progression(exit_pos);
+        Some((exit_pos, exit_vel))
+    }
+
+    /// Steps 6-DoF flight dynamics for all live ships using radial solar-system gravity and
+    /// planetary atmospheres, returning the updated [`PlayerAttachment`] if seated.
+    pub fn step_active_ships(
+        &mut self,
+        pilot_input: &FlightControlInput,
+        dt_seconds: f64,
+    ) -> Option<PlayerAttachment> {
+        if self.ships.is_empty() || !dt_seconds.is_finite() || dt_seconds <= 0.0 {
+            return None;
+        }
+        let (gravity, atmosphere) = self.build_solar_system_gravity_and_atmosphere();
+        let clamped_dt = dt_seconds.clamp(0.0, 0.05);
+        let substeps = if clamped_dt > 0.025 { 2usize } else { 1usize };
+        #[allow(clippy::cast_precision_loss)]
+        let sub_dt = clamped_dt / substeps as f64;
+        let seated_id = self.boarding.seated_body_id();
+        let default_input = FlightControlInput::default();
+
+        for _ in 0..substeps {
+            for ship in &mut self.ships {
+                let input = if seated_id == Some(ship.body.id) {
+                    pilot_input
+                } else {
+                    &default_input
+                };
+                let _ = ship.assembly.step_flight(
+                    &mut ship.body,
+                    &self.materials,
+                    &gravity,
+                    Some(&atmosphere),
+                    input,
+                    sub_dt,
+                );
+                if self.game_mode == GameMode::Creative {
+                    for tank in &mut ship.assembly.fuel_tanks {
+                        tank.propellant_kg = tank.capacity_kg;
+                    }
+                }
+                Self::resolve_ship_terrain_contact(&mut ship.body, self.world.voxels(), &gravity);
+            }
+        }
+
+        let seated_body_id = seated_id?;
+        let ship = self.ships.iter().find(|s| s.body.id == seated_body_id)?;
+        let attachment = self.boarding.world_pose(&ship.body, 1)?;
+        self.set_player_voxel(dvec3_to_world_pos(attachment.world_position));
+        self.update_space_progression(attachment.world_position);
+        Some(attachment)
+    }
+
+    /// Builds the complete [`PilotHudBundle`] when the player is seated in a ship control seat.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn pilot_hud_bundle(&self) -> Option<PilotHudBundle> {
+        let body_id = self.boarding.seated_body_id()?;
+        let ship = self.ships.iter().find(|s| s.body.id == body_id)?;
+        let world_com = ship.body.world_center_of_mass();
+        let (gravity, atmosphere) = self.build_solar_system_gravity_and_atmosphere();
+        let dominant_source = gravity.dominant_source(world_com)?;
+        let dominant_planet = self.planet_by_gravity_id(dominant_source.id)?;
+        let dominant_atmo = atmosphere.get(dominant_source.id);
+
+        // Pick nearest non-dominant planet as navigation target.
+        let mut target_pair: Option<(&PlanetDef, GravitySource, f64)> = None;
+        for (idx, planet) in self.planets.iter().enumerate() {
+            let pid = (idx as u64) + 1;
+            if pid == dominant_source.id {
+                continue;
+            }
+            let center = world_pos_to_dvec3(planet.center);
+            let radius = planet.radius.max(1) as f64;
+            let dist_m = ((center - world_com).length() - radius).max(0.0);
+            if target_pair.is_none_or(|(_, _, best_d)| dist_m < best_d) {
+                target_pair = Some((
+                    planet,
+                    GravitySource::new(pid, center, planet.mass_kg, radius),
+                    dist_m,
+                ));
+            }
+        }
+
+        let target_source = target_pair.as_ref().map(|(_, src, _)| src);
+        let view_model = PilotHudViewModel::from_ship_and_planet(
+            &self.boarding,
+            &ship.body,
+            &ship.assembly,
+            dominant_source,
+            dominant_atmo,
+            target_source,
+        );
+        let radial_dist = (world_com - dominant_source.center).length().max(1.0);
+        let circular_v = (GRAVITATIONAL_CONSTANT * dominant_source.mass_kg / radial_dist).sqrt();
+        let orbital_velocity_ratio = (circular_v > 1e-3
+            && view_model.telemetry.terrain_altitude_m > 100.0)
+            .then_some(view_model.telemetry.orbital_speed_m_s / circular_v);
+
+        Some(PilotHudBundle {
+            vertical_speed_m_s: view_model.telemetry.vertical_speed_m_s,
+            view_model,
+            planet_name: dominant_planet.name.clone(),
+            target_planet: target_pair.map(|(p, _, dist_m)| (p.name.clone(), dist_m / 1_000.0)),
+            orbital_velocity_ratio,
+        })
+    }
+
+    /// Evaluates solar-system planetary SOI, atmospheric escape, space travel distance, and
+    /// second-planet landing progression for `world_pos`.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn update_space_progression(&mut self, world_pos: DVec3) {
+        let Some(dominant) = self.dominant_planet_at(world_pos).cloned() else {
+            return;
+        };
+        if self.active_planet.name != dominant.name {
+            self.active_planet = dominant.clone();
+        }
+        let center = world_pos_to_dvec3(dominant.center);
+        let altitude = (world_pos - center).length() - dominant.radius as f64;
+        let in_space = if dominant.has_atmosphere {
+            altitude > dominant.atmosphere_height as f64
+        } else {
+            altitude > f64::from(dominant.noise_params.amplitude) + 64.0
+        };
+        if in_space {
+            if !self.has_left_atmosphere {
+                self.has_left_atmosphere = true;
+                self.apply_event("leave_atmosphere", 1);
+            }
+            if let Some(prev) = self.last_space_pos {
+                let delta = (world_pos - prev).length();
+                if delta.is_finite() && delta > 0.0 {
+                    self.space_travel_distance_accum_m += delta;
+                    let whole_m = self.space_travel_distance_accum_m.floor() as u64;
+                    if whole_m > 0 {
+                        self.space_travel_distance_accum_m -= whole_m as f64;
+                        self.apply_event("travel_in_space", whole_m);
+                    }
+                }
+            }
+            self.last_space_pos = Some(world_pos);
+        } else {
+            self.last_space_pos = None;
+            let on_surface = altitude <= f64::from(dominant.noise_params.amplitude) + 128.0;
+            if on_surface && dominant.name != self.starter_planet_name {
+                self.apply_event("land_on_second_planet", 1);
+                if self.visited_planets.insert(dominant.name) {
+                    self.apply_event("visit_planet", 1);
+                }
+            }
+        }
+    }
+
+    /// Builds a UI snapshot for the currently open machine or generator panel, if open and valid.
     ///
     /// # Panics
     ///
-    /// Panics if the open machine's material is missing from the machine or material registries.
+    /// Panics if the open machine's material is missing from the material registry.
     #[must_use]
     pub fn machine_panel_snapshot(&mut self) -> Option<MachinePanelSnapshot> {
         let panel = self.machine_panel?;
@@ -1075,18 +1975,16 @@ impl InGameSession {
             .machine_blocks
             .get(&panel.pos)
             .expect("open machine panel must point to a stored machine");
-        let machine_def = self
-            .machines
-            .get_by_material(machine.actor.material)
-            .expect("open machine panel must point to a known machine material");
+        let material = machine.actor.material;
+        let machine_def = self.machines.get_by_material(material);
         let machine_name = self
             .materials
-            .name_of(machine.actor.material)
-            .unwrap_or_else(|| panic!("missing machine material name {}", machine.actor.material))
+            .name_of(material)
+            .unwrap_or_else(|| panic!("missing machine material name {material}"))
             .to_owned();
         let recipes = self
             .recipes
-            .for_machine_material(machine.actor.material)
+            .for_machine_material(material)
             .map(|(id, recipe)| MachinePanelRecipeSnapshot {
                 id,
                 name: recipe.name.as_ref().to_owned(),
@@ -1104,6 +2002,31 @@ impl InGameSession {
             .iter()
             .map(|stack| self.machine_panel_buffer_entry(*stack))
             .collect();
+        let (grid_supply_watts, grid_demand_watts, grid_satisfaction) =
+            self.power_badge_metrics_at(panel.pos, material);
+        let is_fuel_generator = Some(material) == self.materials.id_of("generator");
+        let is_solar_panel = Some(material) == self.materials.id_of("solar_panel");
+        let power_percent = if is_fuel_generator
+            || is_solar_panel
+            || machine_def.is_some_and(|def| def.base_power_watts > 0.0)
+        {
+            round_clamped_u8(grid_satisfaction * 100.0, 100)
+        } else {
+            u8::try_from(power_satisfaction_milli(machine.state.powered) / 10)
+                .expect("power percentage fits in u8")
+        };
+        let can_insert_selected = self.selected_item().is_some_and(|selected| {
+            if is_fuel_generator {
+                self.generator_fuel_joules_for_item(selected.item).is_some()
+            } else if is_solar_panel {
+                false
+            } else {
+                matches!(self.items[selected.item].kind, ItemKind::Fuel { .. })
+                    || machine_def.is_some_and(|def| {
+                        machine.state.input_buffer.len() < usize::from(def.max_input_slots)
+                    })
+            }
+        });
         Some(MachinePanelSnapshot {
             pos: panel.pos,
             machine_name,
@@ -1114,18 +2037,15 @@ impl InGameSession {
                 machine.state.progress_fraction(&self.recipes) * 100.0,
                 100,
             ),
-            power_percent: u8::try_from(power_satisfaction_milli(machine.state.powered) / 10)
-                .expect("power percentage fits in u8"),
+            power_percent,
+            grid_supply_watts,
+            grid_demand_watts,
+            grid_satisfaction,
             temperature_kelvin: machine.state.temperature,
             input_buffer,
             output_buffer,
             selected_item_name: self.selected_item_name().to_owned(),
-            can_insert_selected: self.selected_item().is_some_and(|selected| {
-                matches!(
-                    self.items[selected.item].kind,
-                    cosmos_core::item::ItemKind::Fuel { .. }
-                ) || machine.state.input_buffer.len() < usize::from(machine_def.max_input_slots)
-            }),
+            can_insert_selected,
             can_extract_output: !machine.state.output_buffer.is_empty(),
         })
     }
@@ -1837,6 +2757,12 @@ impl InGameSession {
         &self.planets
     }
 
+    /// Returns the compiled recipe registry for this session.
+    #[must_use]
+    pub const fn recipes(&self) -> &RecipeRegistry {
+        &self.recipes
+    }
+
     /// Updates the session's active interaction target from a ray-probe result.
     pub fn apply_probe(&mut self, probe: InteractionProbeResult) {
         self.target = probe.hit.and_then(|mut target| {
@@ -2103,7 +3029,7 @@ impl InGameSession {
         self.player_stats = PlayerStats::default();
         self.equipment = Self::starter_equipment_loadout(&self.items);
         self.player.body = PlayerActorState::new(self.player_position()).body;
-        if let Some(spawn) = self.active_planet.spawn_point {
+        if let Some(spawn) = self.bed_respawn_point.or(self.active_planet.spawn_point) {
             let pose = self.player.pose();
             self.player.set_pose(ActorPose {
                 position: spawn,
@@ -2335,6 +3261,7 @@ impl InGameSession {
     }
 
     /// Breaks or harvests the currently targeted voxel(s), spending tool durability.
+    #[allow(clippy::too_many_lines)]
     pub fn break_target(&mut self) -> bool {
         let Some(target) = self.target else {
             return false;
@@ -2387,8 +3314,20 @@ impl InGameSession {
                 continue;
             };
             self.close_machine_panel_at(pos);
+            self.close_crafting_station_at(pos);
             self.machine_blocks.remove(&pos);
             self.mechanical_blocks.remove(&pos);
+            self.machine_work_accums.remove(&pos);
+            self.simulation.power_grid.remove_node(pos);
+            // Immediately detach unsupported granular columns above `pos` into smooth
+            // 60+ FPS continuous SI-gravity falling dynamic bodies.
+            let gravity_m_s2 = self.local_gravity_magnitude_at(world_pos_center_dvec3(pos));
+            let _ = self.falling_blocks.spawn_column_above(
+                self.world.voxels_mut(),
+                &self.materials,
+                pos,
+                gravity_m_s2,
+            );
             if let Some(item) = self.items.item_for_material(material) {
                 let _leftover = self.inventory.insert_stack(
                     &self.items,
@@ -2454,13 +3393,17 @@ impl InGameSession {
         self.place_materials(&placements)
     }
 
-    /// Interacts with the targeted robot, processor, machine, or falls back to placement.
+    /// Interacts with the targeted robot, processor, control seat, crafting station, machine,
+    /// generator, campfire, bed, consumable, or falls back to placement.
     pub fn interact_target(&mut self) -> bool {
         let Some(target) = self.target else {
-            return false;
+            if self.consume_selected_item() {
+                return true;
+            }
+            return self.board_nearest_ship(6.0);
         };
         if !can_interact_with(&self.player, target.hit) {
-            return false;
+            return self.consume_selected_item();
         }
         if self.is_remote() {
             if target.material == self.processor_material() {
@@ -2469,8 +3412,14 @@ impl InGameSession {
                 }
                 return self.open_processor_editor(target.hit);
             }
-            if self.machines.get_by_material(target.material).is_some() {
+            if self.is_crafting_station_material(target.material) {
+                return self.open_crafting_station(target.hit);
+            }
+            if self.is_machine_panel_material(target.material) {
                 return self.open_machine_panel(target.hit);
+            }
+            if self.consume_selected_item() {
+                return true;
             }
             return self.place_selected();
         }
@@ -2483,10 +3432,28 @@ impl InGameSession {
             }
             return self.open_processor_editor(target.hit);
         }
-        if self.machines.get_by_material(target.material).is_some() {
+        if Some(target.material) == self.materials.id_of("control_seat") {
+            return self.assemble_and_board_ship(target.hit).is_ok();
+        }
+        if self.is_crafting_station_material(target.material) {
+            return self.open_crafting_station(target.hit);
+        }
+        if self.is_machine_panel_material(target.material) {
             return self.open_machine_panel(target.hit);
         }
-        self.place_selected()
+        if Some(target.material) == self.materials.id_of("campfire") {
+            return self.ignite_campfire(target.hit);
+        }
+        if Some(target.material) == self.materials.id_of("bed_block") {
+            return self.use_bed(target.hit);
+        }
+        if self.consume_selected_item() {
+            return true;
+        }
+        if self.place_selected() {
+            return true;
+        }
+        self.board_nearest_ship(6.0)
     }
 
     /// Advances the authoritative world simulation by one tick, returning whether state changed.
@@ -2510,39 +3477,121 @@ impl InGameSession {
             self.world_tick,
             None,
         );
+        let _power_stats = self.simulation.step_power_grid(
+            self.world.voxels(),
+            &self.materials,
+            &self.active_planet,
+            self.world_tick,
+            TICK_DT_SECONDS,
+        );
         self.maintain_creature_population();
         let creature_changed = self.tick_creatures();
         self.tick_robots();
         self.tick_scripts();
         self.tick_agriculture();
         let survival_changed = self.tick_survival();
-        let iron_material = self.materials.id_of("iron");
-        let positions = self.machine_blocks.keys().copied().collect::<Vec<_>>();
-        let mut smelted_iron = 0u64;
-        for pos in positions {
-            let Some(machine) = self.machine_blocks.get_mut(&pos) else {
-                continue;
-            };
-            let result = machine.state.tick(&self.recipes, &self.items);
-            if result.produced_outputs
-                && iron_material.is_some()
-                && machine
-                    .state
-                    .output_buffer
-                    .iter()
-                    .any(|stack| self.items.material_of(stack.item) == iron_material)
-            {
-                smelted_iron += 1;
-            }
-        }
-        if smelted_iron > 0 {
-            self.apply_event("smelt_ingot", smelted_iron);
-        }
+        self.tick_machines_and_power();
         bodies_stepped > 0
             || sim_updates > 0
             || creature_changed
             || survival_changed
             || !self.pending_packets.is_empty()
+    }
+
+    fn tick_machines_and_power(&mut self) {
+        let furnace_material = self.materials.id_of("furnace");
+        let iron_material = self.materials.id_of("iron");
+        let copper_material = self.materials.id_of("copper");
+        let steel_material = self.materials.id_of("steel");
+        let generator_material = self.materials.id_of("generator");
+        let solar_panel_material = self.materials.id_of("solar_panel");
+        let processor_material = self.processor_material();
+
+        let mut positions = self.machine_blocks.keys().copied().collect::<Vec<_>>();
+        positions.sort_unstable_by_key(|p| (p.x, p.y, p.z));
+        let mut smelted_ingots = 0u64;
+        let mut automated_cycles = 0u64;
+
+        for pos in positions {
+            let Some(machine) = self.machine_blocks.get_mut(&pos) else {
+                continue;
+            };
+            let mat = machine.actor.material;
+            if Some(mat) == generator_material || Some(mat) == solar_panel_material {
+                let output_w = self
+                    .simulation
+                    .power_grid
+                    .generators
+                    .get(&pos)
+                    .map_or(0.0, |g| g.last_output_watts);
+                machine.state.powered = output_w > 0.0;
+                continue;
+            }
+
+            let base_power_watts = self
+                .machines
+                .get_by_material(mat)
+                .map_or(0.0, |def| def.base_power_watts.max(0.0));
+            let recipe_watts = machine
+                .state
+                .recipe
+                .and_then(|id| self.recipes.get(id))
+                .map_or(0.0, |r| r.energy_per_tick.max(0.0) * 20.0);
+            let needs_power = base_power_watts > 0.0 || recipe_watts > 0.0;
+
+            if needs_power {
+                let satisfaction = self
+                    .simulation
+                    .power_grid
+                    .satisfaction_at(pos)
+                    .clamp(0.0, 1.0);
+                machine.state.powered = satisfaction > 0.0;
+                if mat == processor_material
+                    && let Some(proc_block) = self.processor_blocks.get_mut(&pos)
+                {
+                    proc_block.machine.state.powered = machine.state.powered;
+                }
+                if satisfaction <= 0.0 {
+                    continue;
+                }
+                let accum = self.machine_work_accums.entry(pos).or_insert(0.0);
+                let result = if machine
+                    .state
+                    .recipe
+                    .and_then(|id| self.recipes.get(id))
+                    .is_some_and(|r| r.energy_per_tick > 0.0)
+                {
+                    machine
+                        .state
+                        .tick_throttled(&self.recipes, &self.items, satisfaction, accum)
+                } else {
+                    machine.state.tick(&self.recipes, &self.items)
+                };
+                if result.produced_outputs {
+                    automated_cycles += 1;
+                }
+            } else {
+                machine.state.powered = true;
+                let result = machine.state.tick(&self.recipes, &self.items);
+                if result.produced_outputs && Some(mat) == furnace_material {
+                    let has_ingot = machine.state.output_buffer.iter().any(|stack| {
+                        let out_mat = self.items.material_of(stack.item);
+                        out_mat == iron_material
+                            || out_mat == copper_material
+                            || out_mat == steel_material
+                    });
+                    if has_ingot {
+                        smelted_ingots += 1;
+                    }
+                }
+            }
+        }
+        if smelted_ingots > 0 {
+            self.apply_event("smelt_ingot", smelted_ingots);
+        }
+        if automated_cycles > 0 {
+            self.apply_event("automation_line", automated_cycles);
+        }
     }
 
     /// Returns a snapshot of currently queued achievement toast notifications.
@@ -2563,9 +3612,12 @@ impl InGameSession {
 
     fn clear_remote_block_state(&mut self, pos: WorldPos) {
         self.close_machine_panel_at(pos);
+        self.close_crafting_station_at(pos);
         self.machine_blocks.remove(&pos);
         self.mechanical_blocks.remove(&pos);
         self.logistics_blocks.remove(&pos);
+        self.machine_work_accums.remove(&pos);
+        self.simulation.power_grid.remove_node(pos);
     }
 
     fn apply_remote_voxel_change(&mut self, pos: WorldPos, material: MaterialId) {
@@ -3374,7 +4426,12 @@ impl InGameSession {
         self.pending_client_packets.clear();
         self.player_roster.clear();
         self.machine_panel = None;
+        self.crafting_station = None;
         self.script_editor = None;
+        self.mining.reset();
+        self.falling_blocks.clear();
+        self.ships.clear();
+        self.boarding = BoardingState::OnFoot;
         self.target = None;
         // A remote session's clock belongs to the server. Carrying the local
         // start-of-day tick a fresh singleplayer world begins at into the
@@ -3393,10 +4450,20 @@ impl InGameSession {
 
     fn insert_selected_into_machine(&mut self, pos: WorldPos) -> bool {
         let world_material = self.world_mut().get_voxel_lazy(pos).material;
+        if Some(world_material) == self.materials.id_of("generator") {
+            let Some(selected) = self.selected_item() else {
+                return false;
+            };
+            return self.fuel_generator_at(pos, selected.item, 1);
+        }
         if self.machines.get_by_material(world_material).is_none() {
             return false;
         }
-        if !self.machine_blocks.contains_key(&pos) {
+        if self
+            .machine_blocks
+            .get(&pos)
+            .is_none_or(|existing| existing.actor.material != world_material)
+        {
             let state = self.default_machine_state(pos, world_material);
             self.machine_blocks.insert(pos, state);
         }
@@ -3405,19 +4472,43 @@ impl InGameSession {
         };
         let item_def = &self.items[selected.item];
         if let cosmos_core::item::ItemKind::Fuel { energy_per_unit } = item_def.kind {
-            if self.inventory.extract_item(selected.item, 1) == 0 {
-                return false;
+            let needs_as_recipe_input = self.machine_blocks.get(&pos).is_some_and(|machine| {
+                let Some(recipe_id) = machine.state.recipe else {
+                    return false;
+                };
+                let Some(recipe) = self.recipes.get(recipe_id) else {
+                    return false;
+                };
+                let already_hot = recipe
+                    .min_temperature
+                    .is_none_or(|min_t| machine.state.temperature >= min_t);
+                let recipe_uses_item = recipe
+                    .inputs
+                    .iter()
+                    .any(|slot| slot.matches_item(selected.item, &self.items));
+                let has_slot_space =
+                    self.machines
+                        .get_by_material(world_material)
+                        .is_some_and(|def| {
+                            machine.state.input_buffer.len() < usize::from(def.max_input_slots)
+                        });
+                already_hot && recipe_uses_item && has_slot_space
+            });
+            if !needs_as_recipe_input {
+                if self.inventory.extract_item(selected.item, 1) == 0 {
+                    return false;
+                }
+                let machine = self
+                    .machine_blocks
+                    .get_mut(&pos)
+                    .expect("machine state must exist");
+                machine.state.temperature = machine
+                    .state
+                    .temperature
+                    .saturating_add(round_clamped_u16(energy_per_unit, 1, 2000));
+                machine.state.powered = true;
+                return true;
             }
-            let machine = self
-                .machine_blocks
-                .get_mut(&pos)
-                .expect("machine state must exist");
-            machine.state.temperature = machine
-                .state
-                .temperature
-                .saturating_add(round_clamped_u16(energy_per_unit, 1, 2000));
-            machine.state.powered = true;
-            return true;
         }
         let machine = self
             .machine_blocks
@@ -3706,7 +4797,10 @@ impl InGameSession {
                     return (self.selected_chip().is_none())
                         .then_some(TargetActionPromptKind::Program);
                 }
-                if self.machines.get_by_material(target.material).is_some() {
+                if self.is_crafting_station_material(target.material) {
+                    return Some(TargetActionPromptKind::Craft);
+                }
+                if self.is_machine_panel_material(target.material) {
                     return Some(TargetActionPromptKind::Open);
                 }
             }
@@ -3721,10 +4815,27 @@ impl InGameSession {
                         TargetActionPromptKind::Program
                     });
                 }
-                if self.machines.get_by_material(target.material).is_some() {
+                if Some(target.material) == self.materials.id_of("control_seat") {
+                    return Some(TargetActionPromptKind::Board);
+                }
+                if self.is_crafting_station_material(target.material) {
+                    return Some(TargetActionPromptKind::Craft);
+                }
+                if self.is_machine_panel_material(target.material) {
                     return Some(TargetActionPromptKind::Open);
                 }
+                if Some(target.material) == self.materials.id_of("campfire")
+                    || Some(target.material) == self.materials.id_of("bed_block")
+                {
+                    return Some(TargetActionPromptKind::Use);
+                }
             }
+        }
+        if self
+            .selected_item()
+            .is_some_and(|stack| matches!(self.items[stack.item].kind, ItemKind::Consumable { .. }))
+        {
+            return Some(TargetActionPromptKind::Eat);
         }
         self.has_place_target(target)
             .then_some(TargetActionPromptKind::Place)
@@ -3800,9 +4911,43 @@ impl InGameSession {
             self.processor_radios.insert(pos, FxHashMap::default());
             self.processor_disks.insert(pos, FxHashMap::default());
             self.processor_blocks.insert(pos, state);
-        } else if self.machines.get_by_material(material).is_some() {
+        } else if self.machines.get_by_material(material).is_some()
+            || self.is_machine_panel_material(material)
+        {
             let state = self.default_machine_state(pos, material);
             self.machine_blocks.entry(pos).or_insert(state);
+        }
+        if attach_voxel_to_power_grid(
+            pos,
+            material,
+            &self.power_bindings,
+            &self.materials,
+            &self.machines,
+            &mut self.simulation.power_grid,
+        ) {
+            self.simulation
+                .active_chunks
+                .activate(cosmos_simulate::SimKind::Signal, pos.to_chunk_and_local().0);
+        }
+        if Some(material) == self.materials.id_of("steam_engine") {
+            self.apply_event("build_steam_engine", 1);
+        }
+        if Some(material) == self.materials.id_of("campfire") {
+            let _ = self.ignite_campfire(pos);
+        }
+        if self.materials.get(material).is_some_and(|def| def.granular) {
+            let below = WorldPos {
+                x: pos.x,
+                y: pos.y.saturating_sub(1),
+                z: pos.z,
+            };
+            let gravity_m_s2 = self.local_gravity_magnitude_at(world_pos_center_dvec3(pos));
+            let _ = self.falling_blocks.spawn_column_above(
+                self.world.voxels_mut(),
+                &self.materials,
+                below,
+                gravity_m_s2,
+            );
         }
         self.pending_packets
             .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
@@ -3883,6 +5028,382 @@ impl InGameSession {
     fn close_machine_panel_at(&mut self, pos: WorldPos) {
         if self.machine_panel.is_some_and(|panel| panel.pos == pos) {
             self.machine_panel = None;
+        }
+    }
+
+    fn close_crafting_station_at(&mut self, pos: WorldPos) {
+        if self
+            .crafting_station
+            .is_some_and(|station| station.pos == pos)
+        {
+            self.crafting_station = None;
+        }
+    }
+
+    fn default_power_bindings(materials: &MaterialRegistry) -> PowerMaterialBindings {
+        let mut bindings = PowerMaterialBindings::new();
+        if let Some(gen_mat) = materials.id_of("generator") {
+            bindings.bind(
+                gen_mat,
+                PowerBlockRole::Generator {
+                    kind: GeneratorKind::Fuel {
+                        max_output_watts: 400.0,
+                        fuel_energy_joules: 0.0,
+                        burn_rate_watts: 500.0,
+                        efficiency: 0.8,
+                    },
+                    enabled: true,
+                },
+            );
+        }
+        if let Some(wire_mat) = materials.id_of("wire_block") {
+            bindings.bind(wire_mat, PowerBlockRole::Wire);
+        }
+        if let Some(solar_mat) = materials.id_of("solar_panel") {
+            bindings.bind(
+                solar_mat,
+                PowerBlockRole::Generator {
+                    kind: GeneratorKind::Solar {
+                        peak_output_watts: 250.0,
+                    },
+                    enabled: true,
+                },
+            );
+        }
+        bindings
+    }
+
+    fn is_crafting_station_material(&self, material: MaterialId) -> bool {
+        material != 0
+            && (Some(material) == self.materials.id_of("workbench")
+                || Some(material) == self.materials.id_of("assembler")
+                || Some(material) == self.materials.id_of("printer_3d"))
+    }
+
+    fn is_machine_panel_material(&self, material: MaterialId) -> bool {
+        if material == 0 || material == self.processor_material() {
+            return false;
+        }
+        self.machines.get_by_material(material).is_some()
+            || Some(material) == self.materials.id_of("generator")
+            || Some(material) == self.materials.id_of("solar_panel")
+    }
+
+    fn crafting_station_is_powered(&self, station_material: MaterialId) -> bool {
+        if station_material == HAND_CRAFT_MACHINE_MATERIAL || self.game_mode == GameMode::Creative {
+            return true;
+        }
+        let needs_power = self
+            .machines
+            .get_by_material(station_material)
+            .is_some_and(|def| def.base_power_watts > 0.0);
+        if !needs_power {
+            return true;
+        }
+        let Some(station) = self.crafting_station else {
+            return false;
+        };
+        if station.station_material != station_material {
+            return false;
+        }
+        self.simulation.power_grid.satisfaction_at(station.pos) > 0.0
+    }
+
+    fn classify_recipe_category(recipe_name: &str, output_key: &str) -> &'static str {
+        if recipe_name.contains("pickaxe")
+            || recipe_name.contains("suit")
+            || recipe_name.contains("parka")
+            || recipe_name.contains("ration")
+            || recipe_name.contains("probe")
+        {
+            if recipe_name.contains("space_suit") {
+                "Space"
+            } else {
+                "Tools"
+            }
+        } else if recipe_name.contains("thruster")
+            || recipe_name.contains("control_seat")
+            || recipe_name.contains("fuel_tank")
+            || recipe_name.contains("wing")
+            || recipe_name.contains("hull")
+            || recipe_name.contains("rocket_fuel")
+            || output_key.contains("thruster")
+            || output_key.contains("control_seat")
+        {
+            "Space"
+        } else if recipe_name.contains("workbench")
+            || recipe_name.contains("campfire")
+            || recipe_name.contains("furnace")
+            || recipe_name.contains("bed")
+        {
+            "Base"
+        } else {
+            "Industry"
+        }
+    }
+
+    fn apply_craft_achievements(&mut self, recipe: &cosmos_core::recipe::RecipeDef) {
+        let name = recipe.name.as_ref();
+        let produces_item = |target: &str| {
+            recipe
+                .outputs
+                .iter()
+                .any(|slot| slot.item.as_deref() == Some(target))
+        };
+        let produces_steam_engine = self.materials.id_of("steam_engine").is_some_and(|mat| {
+            recipe
+                .outputs
+                .iter()
+                .any(|slot| slot.material == mat && slot.item.is_none())
+        });
+        if name == "craft_stone_pickaxe" || produces_item("stone_pickaxe") {
+            self.apply_event("craft_stone_tool", 1);
+        }
+        if name == "craft_iron_pickaxe" || produces_item("iron_pickaxe") {
+            self.apply_event("craft_iron_tool", 1);
+        }
+        if name == "craft_steam_engine" || produces_steam_engine {
+            self.apply_event("build_steam_engine", 1);
+        }
+    }
+
+    fn selected_mining_tool(&self) -> (u8, f32) {
+        self.selected_item()
+            .and_then(|stack| self.items.get(stack.item))
+            .map_or((0u8, 1.0_f32), |def| match def.kind {
+                ItemKind::Tool {
+                    tier, efficiency, ..
+                } => (tier, efficiency),
+                _ => (0, 1.0),
+            })
+    }
+
+    const fn survival_max_harvestable_hardness(tool_tier: u8) -> f32 {
+        match tool_tier {
+            // Bare hands can mine wood, dirt, sand, leaves, and stone cleanly;
+            // harder metals/alloys such as steel (6.5) require a stone or iron pickaxe.
+            0 => 6.0,
+            1 => 7.5,
+            2 => 9.0,
+            3 => 10.0,
+            _ => f32::INFINITY,
+        }
+    }
+
+    fn mining_arm_speed_scale(&self) -> f32 {
+        let left = f32::from(self.player.body.left_arm.health.min(100)) / 100.0;
+        let right = f32::from(self.player.body.right_arm.health.min(100)) / 100.0;
+        f32::midpoint(left, right).max(0.25)
+    }
+
+    fn generator_fuel_joules_for_item(&self, item_id: ItemId) -> Option<f32> {
+        let def = self.items.get(item_id)?;
+        match def.kind {
+            ItemKind::Fuel { energy_per_unit } if energy_per_unit > 0.0 => {
+                // `energy_per_unit` in items.toml is scaled in kJ (720 -> 720 kJ per coal chunk).
+                Some(energy_per_unit * 1_000.0)
+            }
+            ItemKind::Block { material } if Some(material) == self.materials.id_of("wood") => {
+                Some(180_000.0)
+            }
+            _ => None,
+        }
+    }
+
+    fn power_badge_metrics_at(&self, pos: WorldPos, material: MaterialId) -> (f32, f32, f32) {
+        let grid = &self.simulation.power_grid;
+        if let Some(net_id) = grid.network_id_at(pos)
+            && let Some(net) = grid.networks.iter().find(|n| n.id == net_id)
+        {
+            return (net.total_supply, net.total_demand, net.satisfaction);
+        }
+        if let Some(gen_state) = grid.generators.get(&pos) {
+            let supply = gen_state.last_output_watts;
+            let sat = if supply > 0.0 { 1.0 } else { 0.0 };
+            return (supply, 0.0, sat);
+        }
+        let demand = grid.consumers.get(&pos).map_or_else(
+            || {
+                self.machines
+                    .get_by_material(material)
+                    .map_or(0.0, |def| def.base_power_watts.max(0.0))
+            },
+            |c| c.demand_watts.max(0.0),
+        );
+        let sat = grid.satisfaction_at(pos).clamp(0.0, 1.0);
+        (demand * sat, demand, sat)
+    }
+
+    fn ignite_campfire(&mut self, pos: WorldPos) -> bool {
+        let current = self.world.get_voxel_lazy(pos);
+        if Some(current.material) != self.materials.id_of("campfire") {
+            return false;
+        }
+        let heated = current.with_temperature_kelvin(900.0);
+        let _ = self.world.set_voxel_lazy(pos, heated);
+        self.wake_voxel_simulation(pos, current, heated);
+        self.apply_event("light_campfire", 1);
+        self.push_system_message("Campfire lit (900 K)");
+        true
+    }
+
+    fn use_bed(&mut self, pos: WorldPos) -> bool {
+        if Some(self.world.get_voxel_lazy(pos).material) != self.materials.id_of("bed_block") {
+            return false;
+        }
+        let respawn = WorldPos {
+            x: pos.x,
+            y: pos.y.saturating_add(1),
+            z: pos.z,
+        };
+        self.bed_respawn_point = Some(respawn);
+        self.active_planet.spawn_point = Some(respawn);
+        self.push_system_message(format!(
+            "Respawn point set ({}, {}, {})",
+            respawn.x, respawn.y, respawn.z
+        ));
+        true
+    }
+
+    fn ship_material_config(&self) -> ShipMaterialConfig {
+        let mat_or_zero = |name: &str| self.materials.id_of(name).unwrap_or(0);
+        let extra_hull = [
+            "steel",
+            "iron",
+            "glass",
+            "copper",
+            "processor_block",
+            "generator",
+            "wire_block",
+            "solar_panel",
+        ]
+        .into_iter()
+        .filter_map(|name| self.materials.id_of(name));
+        ShipMaterialConfig::new(
+            mat_or_zero("control_seat"),
+            mat_or_zero("thruster_block"),
+            mat_or_zero("fuel_tank"),
+            mat_or_zero("wing_block"),
+            mat_or_zero("hull_block"),
+        )
+        .with_hull_materials(extra_hull)
+        .with_initial_fuel_fraction(1.0)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn build_solar_system_gravity_and_atmosphere(&self) -> (GravityField, AtmosphereField) {
+        let mut gravity = GravityField::new();
+        let mut atmosphere = AtmosphereField::new();
+        for (idx, planet) in self.planets.iter().enumerate() {
+            let pid = (idx as u64) + 1;
+            let center = world_pos_to_dvec3(planet.center);
+            let radius = planet.radius.max(1) as f64;
+            gravity.insert(GravitySource::new(pid, center, planet.mass_kg, radius));
+            if planet.has_atmosphere && planet.atmosphere_height > 0 {
+                let mut atm = PlanetaryAtmosphere::earth_like(
+                    pid,
+                    center,
+                    radius,
+                    planet.atmosphere_height as f64,
+                );
+                if planet.scale_height_m.is_finite() && planet.scale_height_m > 0.0 {
+                    atm.scale_height_m = f64::from(planet.scale_height_m);
+                }
+                if planet.surface_pressure_pa.is_finite() && planet.surface_pressure_pa > 0.0 {
+                    atm.surface_pressure_pa = f64::from(planet.surface_pressure_pa);
+                }
+                if planet.surface_temperature_k.is_finite() && planet.surface_temperature_k > 0.0 {
+                    atm.surface_temperature_k = f64::from(planet.surface_temperature_k);
+                }
+                atmosphere.insert(atm);
+            }
+        }
+        (gravity, atmosphere)
+    }
+
+    fn planet_by_gravity_id(&self, id: u64) -> Option<&PlanetDef> {
+        let index = usize::try_from(id.checked_sub(1)?).ok()?;
+        self.planets.get(index)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn dominant_planet_at(&self, world_pos: DVec3) -> Option<&PlanetDef> {
+        self.planets.iter().max_by(|a, b| {
+            let ca = world_pos_to_dvec3(a.center);
+            let cb = world_pos_to_dvec3(b.center);
+            let ga =
+                GRAVITATIONAL_CONSTANT * a.mass_kg / (world_pos - ca).length_squared().max(1.0);
+            let gb =
+                GRAVITATIONAL_CONSTANT * b.mass_kg / (world_pos - cb).length_squared().max(1.0);
+            ga.total_cmp(&gb)
+        })
+    }
+
+    fn local_gravity_magnitude_at(&self, world_pos: DVec3) -> f64 {
+        let Some(planet) = self.dominant_planet_at(world_pos) else {
+            return self.active_planet.surface_gravity_m_s2().max(0.0);
+        };
+        let dist_sq = (world_pos - world_pos_to_dvec3(planet.center))
+            .length_squared()
+            .max(1.0);
+        (GRAVITATIONAL_CONSTANT * planet.mass_kg / dist_sq).clamp(0.0, 100.0)
+    }
+
+    fn radial_up_at(&self, world_pos: DVec3) -> DVec3 {
+        let Some(planet) = self.dominant_planet_at(world_pos) else {
+            return DVec3::Y;
+        };
+        (world_pos - world_pos_to_dvec3(planet.center))
+            .try_normalize()
+            .unwrap_or(DVec3::Y)
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    fn resolve_ship_terrain_contact(
+        body: &mut VoxelBody,
+        world: &cosmos_voxel::VoxelWorld,
+        gravity: &GravityField,
+    ) {
+        let world_com = body.world_center_of_mass();
+        let Some(source) = gravity.dominant_source(world_com) else {
+            return;
+        };
+        let radial_up = (world_com - source.center)
+            .try_normalize()
+            .unwrap_or(DVec3::Y);
+        let mut max_penetration = 0.0_f64;
+        let mut resting_on_ground = false;
+        for local_wp in body.occupied_voxels_morton() {
+            let center_w = body.local_to_world(DVec3::new(
+                local_wp.x as f64 + 0.5,
+                local_wp.y as f64 + 0.5,
+                local_wp.z as f64 + 0.5,
+            ));
+            let sample_pos = dvec3_to_world_pos(center_w);
+            if world.get_voxel(sample_pos).material != 0 {
+                max_penetration = max_penetration.max(0.5);
+                continue;
+            }
+            let below_pos = dvec3_to_world_pos(center_w - radial_up * 0.55);
+            if world.get_voxel(below_pos).material != 0 {
+                resting_on_ground = true;
+            }
+        }
+        if max_penetration > 0.0 {
+            body.position += radial_up * max_penetration;
+            let v_radial = body.velocity.dot(radial_up);
+            if v_radial < 0.0 {
+                body.velocity -= radial_up * v_radial;
+                body.velocity *= 0.85;
+                body.angular_velocity *= 0.75;
+            }
+        } else if resting_on_ground {
+            let v_radial = body.velocity.dot(radial_up);
+            if v_radial < 0.0 {
+                body.velocity -= radial_up * v_radial;
+                body.velocity *= 0.92;
+                body.angular_velocity *= 0.85;
+            }
         }
     }
 
@@ -6146,6 +7667,25 @@ fn damage_body_part(body: &mut PlayerBodyParts, selector: usize) -> &mut BodyPar
         4 => &mut body.left_leg,
         5 => &mut body.right_leg,
         unexpected => panic!("body part selector out of range: {unexpected}"),
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+const fn world_pos_to_dvec3(pos: WorldPos) -> DVec3 {
+    DVec3::new(pos.x as f64, pos.y as f64, pos.z as f64)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn world_pos_center_dvec3(pos: WorldPos) -> DVec3 {
+    DVec3::new(pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+const fn dvec3_to_world_pos(pos: DVec3) -> WorldPos {
+    WorldPos {
+        x: pos.x.floor() as i64,
+        y: pos.y.floor() as i64,
+        z: pos.z.floor() as i64,
     }
 }
 
@@ -9524,13 +11064,18 @@ mod tests {
             pos: target,
             material: 12,
         }));
-        assert_eq!(session.world().voxels().get_voxel(target).material, 12);
+        let gas_voxel = session.world().voxels().get_voxel(target);
+        assert_eq!(gas_voxel.material, 0);
+        assert_eq!(gas_voxel.fluid_type, 12);
+        assert_eq!(gas_voxel.fluid_level, u8::MAX);
 
         session.apply_server_packet(&ServerPacket::VoxelChange(cosmos_net::VoxelChange {
             pos: target,
             material: 0,
         }));
-        assert_eq!(session.world().voxels().get_voxel(target).material, 0);
+        let cleared = session.world().voxels().get_voxel(target);
+        assert_eq!(cleared.material, 0);
+        assert_eq!(cleared.fluid_level, 0);
     }
 
     #[test]
@@ -10396,5 +11941,131 @@ mod tests {
         assert!((session.body_temperature_kelvin() - super::CORE_TEMP_NORM_K).abs() < 1e-3);
         assert!((session.player_stats().health - 100.0).abs() < 1e-3);
         assert!(session.take_respawn_position().is_some());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn four_block_ships_assemble_fueled_and_lift_off_under_throttle_and_boost() {
+        for horizontal in [false, true] {
+            let (_, mut session) = survival_session();
+            let base = session.player_position();
+            let pad = WorldPos {
+                x: base.x + 4,
+                y: base.y + 4,
+                z: base.z + 4,
+            };
+            // Clear a generous 5x5x8 air pocket above the pad so terrain never blocks assembly.
+            for dx in -2..=2 {
+                for dy in 0..=8 {
+                    for dz in -2..=2 {
+                        let _ = session.world_mut().set_voxel_lazy(
+                            WorldPos {
+                                x: pad.x + dx,
+                                y: pad.y + dy,
+                                z: pad.z + dz,
+                            },
+                            cosmos_core::voxel::Voxel::VACUUM,
+                        );
+                    }
+                }
+            }
+            let seat_mat = session.materials.id_of("control_seat").expect("seat");
+            let thruster_mat = session.materials.id_of("thruster_block").expect("thruster");
+            let tank_mat = session.materials.id_of("fuel_tank").expect("fuel_tank");
+            let hull_mat = session.materials.id_of("hull_block").expect("hull");
+
+            let seat_pos = if horizontal {
+                // Horizontal 4-block ship: Hull -> Fuel Tank -> Thruster -> Control Seat.
+                let _ = session.world_mut().set_voxel_lazy(
+                    WorldPos {
+                        x: pad.x - 1,
+                        y: pad.y,
+                        z: pad.z,
+                    },
+                    cosmos_core::voxel::Voxel::solid(hull_mat),
+                );
+                let _ = session
+                    .world_mut()
+                    .set_voxel_lazy(pad, cosmos_core::voxel::Voxel::solid(tank_mat));
+                let _ = session.world_mut().set_voxel_lazy(
+                    WorldPos {
+                        x: pad.x + 1,
+                        y: pad.y,
+                        z: pad.z,
+                    },
+                    cosmos_core::voxel::Voxel::solid(thruster_mat),
+                );
+                let seat = WorldPos {
+                    x: pad.x + 2,
+                    y: pad.y,
+                    z: pad.z,
+                };
+                let _ = session
+                    .world_mut()
+                    .set_voxel_lazy(seat, cosmos_core::voxel::Voxel::solid(seat_mat));
+                seat
+            } else {
+                // Vertical 4-block rocket: Thruster -> Fuel Tank -> Hull -> Control Seat.
+                let _ = session
+                    .world_mut()
+                    .set_voxel_lazy(pad, cosmos_core::voxel::Voxel::solid(thruster_mat));
+                let _ = session.world_mut().set_voxel_lazy(
+                    WorldPos {
+                        x: pad.x,
+                        y: pad.y + 1,
+                        z: pad.z,
+                    },
+                    cosmos_core::voxel::Voxel::solid(tank_mat),
+                );
+                let _ = session.world_mut().set_voxel_lazy(
+                    WorldPos {
+                        x: pad.x,
+                        y: pad.y + 2,
+                        z: pad.z,
+                    },
+                    cosmos_core::voxel::Voxel::solid(hull_mat),
+                );
+                let seat = WorldPos {
+                    x: pad.x,
+                    y: pad.y + 3,
+                    z: pad.z,
+                };
+                let _ = session
+                    .world_mut()
+                    .set_voxel_lazy(seat, cosmos_core::voxel::Voxel::solid(seat_mat));
+                seat
+            };
+
+            session
+                .assemble_and_board_ship(seat_pos)
+                .expect("4-block ship must assemble and board cleanly");
+            let initial_hud = session.pilot_hud_bundle().expect("pilot HUD active");
+            assert!(
+                initial_hud.view_model.telemetry.fuel_percent > 99.0,
+                "assembled 4-block ship (horizontal={horizontal}) must start fully fueled, got {}%",
+                initial_hud.view_model.telemetry.fuel_percent
+            );
+
+            let liftoff_input = cosmos_physics::FlightControlInput {
+                heave: 1.0,
+                throttle_delta: 0.85,
+                boost: true,
+                ..cosmos_physics::FlightControlInput::default()
+            };
+            for _ in 0..45 {
+                let _ = session.step_active_ships(&liftoff_input, 1.0 / 30.0);
+            }
+            let liftoff_hud = session.pilot_hud_bundle().expect("pilot HUD active");
+            assert!(
+                liftoff_hud.view_model.telemetry.throttle_percent > 50.0,
+                "holding Shift/Space (horizontal={horizontal}) must visibly ramp throttle, got {}%",
+                liftoff_hud.view_model.telemetry.throttle_percent
+            );
+            assert!(
+                liftoff_hud.vertical_speed_m_s > 2.0,
+                "holding Shift/Space (horizontal={horizontal}) must produce positive upward liftoff, got {} m/s",
+                liftoff_hud.vertical_speed_m_s
+            );
+        }
     }
 }

@@ -884,7 +884,7 @@ pub struct MachineBufferEntryViewModel {
 }
 
 /// Interactive machine GUI view model.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MachinePanelViewModel {
     /// Panel title with coordinates.
     pub title: String,
@@ -910,6 +910,12 @@ pub struct MachinePanelViewModel {
     pub power_label: String,
     /// Power satisfaction percentage.
     pub power_percent: u8,
+    /// Connected power grid supply in SI watts (`W`).
+    pub grid_supply_watts: f32,
+    /// Connected power grid demand in SI watts (`W`).
+    pub grid_demand_watts: f32,
+    /// Connected power grid satisfaction fraction (`0.0..=1.0`).
+    pub grid_satisfaction: f32,
     /// Temperature field label.
     pub temperature_label: String,
     /// Machine temperature in kelvins.
@@ -1239,6 +1245,14 @@ fn prompt_kind_label(kind: TargetActionPromptKind, localizer: &Localizer) -> &st
         TargetActionPromptKind::Program => localizer.get("hud.action_program"),
         TargetActionPromptKind::InstallChip => localizer.get("hud.action_install_chip"),
         TargetActionPromptKind::ToggleMode => localizer.get("hud.action_toggle_mode"),
+        TargetActionPromptKind::Craft => localizer
+            .get_optional("hud.action_craft")
+            .unwrap_or("Craft"),
+        TargetActionPromptKind::Board => localizer
+            .get_optional("hud.action_board")
+            .unwrap_or("Board"),
+        TargetActionPromptKind::Eat => localizer.get_optional("hud.action_eat").unwrap_or("Eat"),
+        TargetActionPromptKind::Use => localizer.get_optional("hud.action_use").unwrap_or("Use"),
     }
 }
 
@@ -1563,6 +1577,9 @@ impl MachinePanelViewModel {
             recipes,
             progress_percent,
             power_percent,
+            grid_supply_watts,
+            grid_demand_watts,
+            grid_satisfaction,
             temperature_kelvin,
             input_buffer,
             output_buffer,
@@ -1609,6 +1626,9 @@ impl MachinePanelViewModel {
             progress_percent,
             power_label: localizer.get("hud.machine_power").to_owned(),
             power_percent,
+            grid_supply_watts,
+            grid_demand_watts,
+            grid_satisfaction,
             temperature_label: localizer.get("hud.machine_temperature").to_owned(),
             temperature_kelvin,
             input_label: localizer.get("hud.machine_input").to_owned(),

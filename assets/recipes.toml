@@ -1,3 +1,5 @@
+# --- Furnace smelting (machine_material = 7) ---
+
 [[recipe]]
 name = "iron_ingot"
 machine_material = 7
@@ -6,6 +8,44 @@ outputs = [{ material = 4, count = 1 }]
 duration_ticks = 200
 energy_per_tick = 0.0
 min_temperature = 900
+
+[[recipe]]
+name = "copper_smelt"
+machine_material = 7
+inputs = [{ material = 27, count = 1 }]
+outputs = [{ material = 28, count = 1 }]
+duration_ticks = 160
+energy_per_tick = 0.0
+min_temperature = 850
+
+[[recipe]]
+name = "glass_smelt"
+machine_material = 7
+inputs = [{ material = 20, count = 1 }]
+outputs = [{ material = 25, count = 1 }]
+duration_ticks = 140
+energy_per_tick = 0.0
+min_temperature = 950
+
+[[recipe]]
+name = "charcoal_smelt"
+machine_material = 7
+inputs = [{ material = 6, count = 2 }]
+outputs = [{ material = 26, count = 1 }]
+duration_ticks = 120
+energy_per_tick = 0.0
+min_temperature = 700
+
+[[recipe]]
+name = "steel_smelt"
+machine_material = 7
+inputs = [{ material = 4, count = 1 }, { material = 26, count = 1 }]
+outputs = [{ material = 29, count = 1 }]
+duration_ticks = 240
+energy_per_tick = 0.0
+min_temperature = 1200
+
+# --- Industrial machine processing ---
 
 [[recipe]]
 name = "steam_water"
@@ -18,7 +58,7 @@ min_temperature = 373
 
 [[recipe]]
 name = "stone_mill_gravel"
-machine_material = 28
+machine_material = 39
 inputs = [{ material = 2, count = 1 }]
 outputs = [{ material = 21, count = 1 }]
 duration_ticks = 80
@@ -26,7 +66,7 @@ energy_per_tick = 0.0
 
 [[recipe]]
 name = "stone_mill_ore_powder"
-machine_material = 28
+machine_material = 39
 inputs = [{ material = 9, count = 1 }]
 outputs = [{ material = 9, count = 1 }]
 duration_ticks = 100
@@ -34,7 +74,7 @@ energy_per_tick = 0.0
 
 [[recipe]]
 name = "casting_iron_plate"
-machine_material = 28
+machine_material = 40
 inputs = [{ material = 4, count = 2 }]
 outputs = [{ material = 4, count = 1 }]
 duration_ticks = 120
@@ -43,7 +83,7 @@ min_temperature = 800
 
 [[recipe]]
 name = "steam_boiler_cycle"
-machine_material = 29
+machine_material = 41
 inputs = [{ material = 26, count = 1 }, { material = 5, count = 1 }]
 outputs = [{ material = 15, count = 1 }]
 duration_ticks = 100
@@ -52,7 +92,7 @@ min_temperature = 373
 
 [[recipe]]
 name = "crusher_double_ore"
-machine_material = 29
+machine_material = 42
 inputs = [{ material = 9, count = 1 }]
 outputs = [{ material = 9, count = 2 }]
 duration_ticks = 60
@@ -60,7 +100,7 @@ energy_per_tick = 2.0
 
 [[recipe]]
 name = "press_copper_sheet"
-machine_material = 29
+machine_material = 43
 inputs = [{ material = 28, count = 1 }]
 outputs = [{ material = 28, count = 1 }]
 duration_ticks = 50
@@ -68,24 +108,278 @@ energy_per_tick = 1.75
 
 [[recipe]]
 name = "chemical_steel_synthesis"
-machine_material = 25
+machine_material = 56
 inputs = [{ material = 4, count = 1 }, { material = 26, count = 1 }]
 outputs = [{ material = 29, count = 1 }]
 duration_ticks = 120
 energy_per_tick = 4.0
 min_temperature = 1200
 
+# --- Hand crafting (machine_material = 0) ---
+
+[[recipe]]
+name = "craft_workbench"
+machine_material = 0
+inputs = [{ material = 6, count = 4 }]
+outputs = [{ material = 38, count = 1 }]
+duration_ticks = 20
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_stone_pickaxe"
+machine_material = 0
+inputs = [{ material = 6, count = 2 }, { material = 2, count = 3 }]
+outputs = [{ item = "stone_pickaxe", count = 1 }]
+duration_ticks = 20
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_campfire"
+machine_material = 0
+inputs = [{ material = 6, count = 4 }, { material = 2, count = 2 }]
+outputs = [{ material = 54, count = 1 }]
+duration_ticks = 20
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_furnace"
+machine_material = 0
+inputs = [{ material = 2, count = 8 }]
+outputs = [{ material = 7, count = 1 }]
+duration_ticks = 20
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_bed"
+machine_material = 0
+inputs = [{ material = 6, count = 6 }, { material = 24, count = 4 }]
+outputs = [{ material = 55, count = 1 }]
+duration_ticks = 20
+energy_per_tick = 0.0
+
+# --- Workbench crafting (machine_material = 38) ---
+
+[[recipe]]
+name = "craft_iron_pickaxe"
+machine_material = 38
+inputs = [{ material = 6, count = 2 }, { material = 4, count = 3 }]
+outputs = [{ item = "iron_pickaxe", count = 1 }]
+duration_ticks = 40
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_pump"
+machine_material = 38
+inputs = [{ material = 4, count = 4 }, { material = 28, count = 2 }]
+outputs = [{ material = 8, count = 1 }]
+duration_ticks = 40
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_stone_mill"
+machine_material = 38
+inputs = [{ material = 2, count = 6 }, { material = 6, count = 2 }]
+outputs = [{ material = 39, count = 1 }]
+duration_ticks = 40
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_casting_table"
+machine_material = 38
+inputs = [{ material = 2, count = 4 }, { material = 4, count = 4 }]
+outputs = [{ material = 40, count = 1 }]
+duration_ticks = 40
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_steam_engine"
+machine_material = 38
+inputs = [{ material = 4, count = 6 }, { material = 28, count = 2 }, { material = 7, count = 1 }]
+outputs = [{ material = 41, count = 1 }]
+duration_ticks = 60
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_crusher"
+machine_material = 38
+inputs = [{ material = 29, count = 4 }, { material = 4, count = 4 }, { material = 28, count = 2 }]
+outputs = [{ material = 42, count = 1 }]
+duration_ticks = 60
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_press"
+machine_material = 38
+inputs = [{ material = 29, count = 4 }, { material = 4, count = 4 }]
+outputs = [{ material = 43, count = 1 }]
+duration_ticks = 60
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_generator"
+machine_material = 38
+inputs = [{ material = 4, count = 4 }, { material = 28, count = 4 }]
+outputs = [{ material = 46, count = 1 }]
+duration_ticks = 60
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_wire_block"
+machine_material = 38
+inputs = [{ material = 28, count = 2 }]
+outputs = [{ material = 47, count = 4 }]
+duration_ticks = 30
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_solar_panel"
+machine_material = 38
+inputs = [{ material = 28, count = 2 }, { material = 25, count = 4 }]
+outputs = [{ material = 48, count = 1 }]
+duration_ticks = 60
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_stone_logic_chip"
+machine_material = 38
+inputs = [{ material = 2, count = 2 }, { material = 28, count = 1 }]
+outputs = [{ item = "stone_logic_chip", count = 1 }]
+duration_ticks = 40
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_assembler"
+machine_material = 38
+inputs = [{ material = 4, count = 6 }, { material = 28, count = 4 }, { item = "stone_logic_chip", count = 1 }]
+outputs = [{ material = 44, count = 1 }]
+duration_ticks = 80
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_printer_3d"
+machine_material = 38
+inputs = [{ material = 29, count = 6 }, { material = 28, count = 4 }, { item = "silicon_control_chip", count = 1 }]
+outputs = [{ material = 45, count = 1 }]
+duration_ticks = 80
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_chemical_reactor"
+machine_material = 38
+inputs = [{ material = 29, count = 4 }, { material = 25, count = 4 }, { material = 28, count = 2 }]
+outputs = [{ material = 56, count = 1 }]
+duration_ticks = 80
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_space_suit"
+machine_material = 38
+inputs = [{ material = 29, count = 4 }, { material = 25, count = 2 }, { material = 28, count = 2 }]
+outputs = [{ item = "space_suit", count = 1 }]
+duration_ticks = 80
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_explorer_suit"
+machine_material = 38
+inputs = [{ material = 24, count = 6 }, { material = 4, count = 2 }]
+outputs = [{ item = "explorer_suit", count = 1 }]
+duration_ticks = 40
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_thermal_parka"
+machine_material = 38
+inputs = [{ material = 24, count = 8 }, { material = 26, count = 2 }, { material = 4, count = 2 }]
+outputs = [{ item = "thermal_parka", count = 1 }]
+duration_ticks = 40
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_berry_ration"
+machine_material = 38
+inputs = [{ material = 24, count = 4 }]
+outputs = [{ item = "berry_ration", count = 2 }]
+duration_ticks = 30
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_signal_probe"
+machine_material = 38
+inputs = [{ material = 28, count = 2 }, { item = "stone_logic_chip", count = 1 }]
+outputs = [{ item = "signal_probe", count = 1 }]
+duration_ticks = 40
+energy_per_tick = 0.0
+
+[[recipe]]
+name = "craft_rocket_fuel_cell"
+machine_material = 38
+inputs = [{ material = 26, count = 4 }, { material = 4, count = 1 }]
+outputs = [{ item = "rocket_fuel_cell", count = 2 }]
+duration_ticks = 50
+energy_per_tick = 0.0
+
+# --- Assembler (machine_material = 44) & 3D Printer (machine_material = 45) ---
+
+[[recipe]]
+name = "assemble_silicon_control_chip"
+machine_material = 44
+inputs = [{ material = 25, count = 2 }, { material = 28, count = 2 }]
+outputs = [{ item = "silicon_control_chip", count = 1 }]
+duration_ticks = 120
+energy_per_tick = 4.0
+
 [[recipe]]
 name = "assemble_processor"
-machine_material = 11
-inputs = [{ material = 28, count = 2 }, { material = 25, count = 1 }]
+machine_material = 44
+inputs = [{ material = 28, count = 2 }, { material = 25, count = 1 }, { item = "silicon_control_chip", count = 1 }]
 outputs = [{ material = 11, count = 1 }]
 duration_ticks = 180
 energy_per_tick = 6.0
 
 [[recipe]]
+name = "assemble_hull_block"
+machine_material = 44
+inputs = [{ material = 29, count = 2 }]
+outputs = [{ material = 53, count = 4 }]
+duration_ticks = 80
+energy_per_tick = 3.0
+
+[[recipe]]
+name = "assemble_wing_block"
+machine_material = 44
+inputs = [{ material = 29, count = 2 }, { material = 28, count = 1 }]
+outputs = [{ material = 52, count = 2 }]
+duration_ticks = 100
+energy_per_tick = 3.5
+
+[[recipe]]
+name = "assemble_fuel_tank"
+machine_material = 44
+inputs = [{ material = 29, count = 4 }, { material = 28, count = 2 }]
+outputs = [{ material = 51, count = 1 }]
+duration_ticks = 140
+energy_per_tick = 4.5
+
+[[recipe]]
+name = "print_thruster_block"
+machine_material = 45
+inputs = [{ material = 29, count = 6 }, { material = 28, count = 4 }, { item = "silicon_control_chip", count = 1 }]
+outputs = [{ material = 50, count = 1 }]
+duration_ticks = 200
+energy_per_tick = 8.0
+
+[[recipe]]
+name = "print_control_seat"
+machine_material = 45
+inputs = [{ material = 29, count = 4 }, { material = 25, count = 2 }, { item = "silicon_control_chip", count = 2 }]
+outputs = [{ material = 49, count = 1 }]
+duration_ticks = 200
+energy_per_tick = 8.0
+
+[[recipe]]
 name = "print_robot_chassis"
-machine_material = 11
+machine_material = 45
 inputs = [{ material = 29, count = 2 }, { material = 11, count = 1 }]
 outputs = [{ material = 10, count = 1 }]
 duration_ticks = 240

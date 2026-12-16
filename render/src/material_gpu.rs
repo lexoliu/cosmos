@@ -146,7 +146,7 @@ pub fn build_material_palette(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
         };
         let mut gpu = MaterialGpu::from_optical(&def.optical);
         match def.display_name_key.as_ref() {
-            "material.wood" => {
+            "material.wood" | "material.workbench" | "material.bed_block" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_WOOD_BARK;
             }
             "material.grass" => {
@@ -158,7 +158,7 @@ pub fn build_material_palette(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
             "material.dirt" | "material.clay" | "material.farmland" | "material.ash" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_GRANULAR_SOIL;
             }
-            "material.lava" => {
+            "material.lava" | "material.campfire" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_MOLTEN_LAVA;
             }
             "material.sand" => {
@@ -170,7 +170,7 @@ pub fn build_material_palette(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
             "material.iron_ore" | "material.copper_ore" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_ORE_VEIN;
             }
-            "material.ice" | "material.glass" => {
+            "material.ice" | "material.glass" | "material.solar_panel" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_CRYSTAL_ICE;
             }
             "material.iron"
@@ -178,7 +178,21 @@ pub fn build_material_palette(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
             | "material.steel"
             | "material.pump"
             | "material.processor_block"
-            | "material.service_robot" => {
+            | "material.service_robot"
+            | "material.casting_table"
+            | "material.steam_engine"
+            | "material.crusher"
+            | "material.press"
+            | "material.assembler"
+            | "material.printer_3d"
+            | "material.generator"
+            | "material.wire_block"
+            | "material.control_seat"
+            | "material.thruster_block"
+            | "material.fuel_tank"
+            | "material.wing_block"
+            | "material.hull_block"
+            | "material.chemical_reactor" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_ENGINEERED_METAL;
             }
             "material.flesh"
@@ -188,7 +202,7 @@ pub fn build_material_palette(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
             | "material.bioluminescent_fungi" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_ORGANIC_BIO;
             }
-            "material.furnace" => {
+            "material.furnace" | "material.stone_mill" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_MASONRY_BRICK;
             }
             _ if def.phase_at_293k == Phase::Solid
@@ -370,5 +384,41 @@ mod tests {
             palette[stone].albedo_roughness,
             palette[dirt].albedo_roughness
         );
+    }
+
+    #[test]
+    fn progression_and_ship_materials_map_to_expected_procedural_classes() {
+        let registry = bundled();
+        let palette = build_material_palette(&registry);
+        for (name, expected_flag) in [
+            ("workbench", super::MATERIAL_FLAG_WOOD_BARK),
+            ("bed_block", super::MATERIAL_FLAG_WOOD_BARK),
+            ("stone_mill", super::MATERIAL_FLAG_MASONRY_BRICK),
+            ("campfire", super::MATERIAL_FLAG_MOLTEN_LAVA),
+            ("solar_panel", super::MATERIAL_FLAG_CRYSTAL_ICE),
+            ("casting_table", super::MATERIAL_FLAG_ENGINEERED_METAL),
+            ("steam_engine", super::MATERIAL_FLAG_ENGINEERED_METAL),
+            ("crusher", super::MATERIAL_FLAG_ENGINEERED_METAL),
+            ("press", super::MATERIAL_FLAG_ENGINEERED_METAL),
+            ("assembler", super::MATERIAL_FLAG_ENGINEERED_METAL),
+            ("printer_3d", super::MATERIAL_FLAG_ENGINEERED_METAL),
+            ("generator", super::MATERIAL_FLAG_ENGINEERED_METAL),
+            ("wire_block", super::MATERIAL_FLAG_ENGINEERED_METAL),
+            ("control_seat", super::MATERIAL_FLAG_ENGINEERED_METAL),
+            ("thruster_block", super::MATERIAL_FLAG_ENGINEERED_METAL),
+            ("fuel_tank", super::MATERIAL_FLAG_ENGINEERED_METAL),
+            ("wing_block", super::MATERIAL_FLAG_ENGINEERED_METAL),
+            ("hull_block", super::MATERIAL_FLAG_ENGINEERED_METAL),
+            ("chemical_reactor", super::MATERIAL_FLAG_ENGINEERED_METAL),
+        ] {
+            let id = registry
+                .id_of(name)
+                .unwrap_or_else(|| panic!("missing material {name}"));
+            assert_eq!(
+                palette[usize::from(id)].subsurface_color_pad[3],
+                expected_flag,
+                "unexpected procedural class for {name}"
+            );
+        }
     }
 }

@@ -77,14 +77,8 @@ fn core_registries_and_signal_types_exist() {
     let recipes = RecipeRegistry::new(vec![RecipeDef {
         name: "iron".into(),
         machine_material: 1,
-        inputs: vec![RecipeSlot {
-            material: 2,
-            count: 1,
-        }],
-        outputs: vec![RecipeSlot {
-            material: 3,
-            count: 1,
-        }],
+        inputs: vec![RecipeSlot::from_material(2, 1)],
+        outputs: vec![RecipeSlot::from_material(3, 1)],
         duration_ticks: 20,
         energy_per_tick: 5.0,
         min_temperature: Some(1000),

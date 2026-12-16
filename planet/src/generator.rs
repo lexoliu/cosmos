@@ -48,6 +48,11 @@ const SALT_CAVE_MUSHROOM: u64 = 0xF061_B100_0003_0003;
 const SALT_CAVE_STALAGMITE: u64 = 0x57A1_A601_0004_0004;
 const SALT_CAVE_STALACTITE: u64 = 0x57A1_AC02_0005_0005;
 const SALT_CAVE_SPELEOTHEM_LEN: u64 = 0x57A1_1E03_0006_0006;
+const SALT_SHALLOW_ORE_VEIN: u64 = 0x0AE0_5EA1_0007_0007;
+/// Minimum depth below the terrain surface (in metres/voxels) where shallow ore veins appear.
+const SHALLOW_ORE_MIN_DEPTH: i64 = 6;
+/// Fraction of 2×2×2 subsurface cells below [`SHALLOW_ORE_MIN_DEPTH`] populated with biome ore veins.
+const SHALLOW_ORE_VEIN_CHANCE: f32 = 0.045;
 const SALT_TREE_JX: u64 = 0x72EE_0001_A531_ACE0;
 const SALT_TREE_JY: u64 = 0x72EE_0002_B00C_F00D;
 const SALT_TREE_JZ: u64 = 0x72EE_0003_C1D0_5EED;
@@ -226,7 +231,12 @@ fn fill_chunk_terrain_and_atmosphere(
                 let material = if distance < core_radius {
                     planet.core_material
                 } else if distance < subsurface_radius {
-                    sample.biome.subsurface_material
+                    select_subsurface_material(
+                        planet.seed,
+                        sample.biome,
+                        world,
+                        depth_below_surface,
+                    )
                 } else {
                     sample.biome.surface_material
                 };
@@ -2220,6 +2230,31 @@ fn neighbor_local(local: LocalPos, dx: i8, dy: i8, dz: i8) -> Option<LocalPos> {
     Some(LocalPos::new(x, y, z))
 }
 
+fn select_subsurface_material(
+    seed: u64,
+    biome: &BiomeDef,
+    world: WorldPos,
+    depth_below_surface: i64,
+) -> u16 {
+    if depth_below_surface >= SHALLOW_ORE_MIN_DEPTH && !biome.ore_weights.is_empty() {
+        let vein_cell = WorldPos {
+            x: world.x >> 1,
+            y: world.y >> 1,
+            z: world.z >> 1,
+        };
+        if terrain_hash(
+            seed ^ SALT_SHALLOW_ORE_VEIN,
+            vein_cell.x,
+            vein_cell.y,
+            vein_cell.z,
+        ) < SHALLOW_ORE_VEIN_CHANCE
+        {
+            return select_ore_material(biome, seed ^ SALT_SHALLOW_ORE_VEIN, vein_cell);
+        }
+    }
+    biome.subsurface_material
+}
+
 fn select_ore_material(biome: &BiomeDef, seed: u64, world: WorldPos) -> u16 {
     let total_weight = biome
         .ore_weights
@@ -3024,6 +3059,72 @@ mod tests {
             }
         }
         pool_size
+    }
+
+    #[test]
+    fn temperate_and_grassland_underground_generates_coal_iron_and_copper_veins() {
+        let registry = planets();
+        let planet = registry.get_by_name("start").expect("start planet");
+        let biomes = biomes();
+        let vegetation = vegetation();
+        let pois = pois();
+        let terrain_noise = TerrainNoise::new(planet.seed, planet.noise_params);
+        let biome_sampler = super::BiomeSampler::new(planet);
+        let planet_biomes = super::PlanetBiomes::new(planet, &biomes);
+
+        // Verify biome definitions include coal (26) in temperate/grassland biomes.
+        for biome_name in ["grassland", "temperate_forest"] {
+            let (_, biome) = biomes
+                .iter()
+                .find(|(_, b)| b.name == biome_name)
+                .unwrap_or_else(|| panic!("missing biome {biome_name}"));
+            assert!(
+                biome.ore_weights.iter().any(|w| w.material == 26),
+                "biome {biome_name} must include coal (material 26) in ore_weights"
+            );
+        }
+
+        // Scan shallow underground chunks in temperate/grassland regions on starter planet.
+        let mut coal_count = 0usize;
+        let mut iron_count = 0usize;
+        let mut copper_count = 0usize;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "starter planet radius fits in f64"
+        )]
+        let r = planet.radius as f64;
+        for dir in mid_latitude_directions() {
+            let surf_r = surface_radius_from_unit(planet, &terrain_noise, dir);
+            let sample = biome_sampler.sample_3d(planet, &planet_biomes, dir, surf_r, surf_r);
+            if sample.biome.name != "grassland" && sample.biome.name != "temperate_forest" {
+                continue;
+            }
+            for depth in [12.0_f64, 28.0_f64, 44.0_f64] {
+                let target = world_along(planet, dir, (r - depth).max(1.0));
+                let (coord, _) = target.to_chunk_and_local();
+                let chunk = generate_chunk(planet, &biomes, &vegetation, &pois, coord);
+                for idx in 0..CHUNK_VOLUME {
+                    match chunk.get(LocalPos::from_index(idx)).material {
+                        26 => coal_count += 1,
+                        9 => iron_count += 1,
+                        27 => copper_count += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(
+            coal_count > 0,
+            "expected shallow underground coal veins (material 26) in temperate/grassland biomes"
+        );
+        assert!(
+            iron_count > 0,
+            "expected shallow underground iron ore veins (material 9) in temperate/grassland biomes"
+        );
+        assert!(
+            copper_count > 0,
+            "expected shallow underground copper ore veins (material 27) in temperate/grassland biomes"
+        );
     }
 
     #[test]

@@ -624,14 +624,8 @@ fn end_to_end_signal_gate_power_logistics_machine_and_greenhouse() {
     let recipes = RecipeRegistry::new(vec![RecipeDef {
         name: "electric_smelt".into(),
         machine_material: 4,
-        inputs: vec![RecipeSlot {
-            material: 9,
-            count: 1,
-        }],
-        outputs: vec![RecipeSlot {
-            material: 4,
-            count: 1,
-        }],
+        inputs: vec![RecipeSlot::from_material(9, 1)],
+        outputs: vec![RecipeSlot::from_material(4, 1)],
         duration_ticks: 4,
         energy_per_tick: 5.0,
         min_temperature: None,

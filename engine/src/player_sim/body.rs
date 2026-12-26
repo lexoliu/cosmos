@@ -284,6 +284,7 @@ pub struct PlayerBody {
     movement: MovementState,
     /// Remaining EVA backpack jetpack fuel.
     jetpack_fuel: f32,
+    jump_held: bool,
 }
 
 impl PlayerBody {
@@ -312,6 +313,7 @@ impl PlayerBody {
                 ..MovementState::default()
             },
             jetpack_fuel: 0.0,
+            jump_held: false,
         }
     }
 
@@ -504,6 +506,8 @@ impl PlayerBody {
         dt: f64,
     ) -> BodyStepOutcome {
         let mut outcome = BodyStepOutcome::default();
+        let jump_pressed = input.jump && !self.jump_held;
+        self.jump_held = input.jump;
 
         // 1. Sample radial gravity and parallel-transport local basis without gimbal lock.
         let field = gravity.and_then(|src| src.radial_field(self.voxel, self.offset));
@@ -675,7 +679,7 @@ impl PlayerBody {
             v_radial *= drag;
             v_tangent *= drag;
         } else {
-            if input.jump && self.movement.grounded && modifiers.can_jump {
+            if jump_pressed && self.movement.grounded && modifiers.can_jump {
                 let jump_scale = f64::from(modifiers.jump_multiplier.clamp(0.0, 1.0));
                 if jump_scale > 0.0 {
                     v_radial = BASE_JUMP_SPEED_MPS * jump_scale;

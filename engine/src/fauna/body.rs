@@ -300,13 +300,13 @@ impl CreatureBody {
 
     /// Returns the number of currently intact voxels attached to this creature.
     #[must_use]
-    pub fn voxel_count(&self) -> usize {
+    pub const fn voxel_count(&self) -> usize {
         self.voxels.len()
     }
 
     /// Returns the original voxel count when instantiated from its `.vox` template.
     #[must_use]
-    pub fn initial_voxel_count(&self) -> usize {
+    pub const fn initial_voxel_count(&self) -> usize {
         self.template_voxels.len()
     }
 

@@ -643,11 +643,8 @@ pub fn perform_melee_strike(
         }
         if let Some(target) = targets.iter().find(|t| t.contains_point(sample)) {
             let hit_part = route_directional_hit(sample, target.feet_pos, target.up, target.right);
-            let tool_broke = if uses_durability {
-                inventory.spend_hotbar_durability(hotbar_index, 1) == Some(0)
-            } else {
-                false
-            };
+            let tool_broke =
+                uses_durability && inventory.spend_hotbar_durability(hotbar_index, 1) == Some(0);
             return Some(MeleeHit {
                 target_id: target.id,
                 hit_point: sample,

@@ -71,6 +71,7 @@ const CARDINAL_OFFSETS: [(i8, i8, i8); 6] = [
 
 struct TerrainNoise {
     height: FastNoiseLite,
+    relief: FastNoiseLite,
     warp: FastNoiseLite,
     core: FastNoiseLite,
 }
@@ -91,7 +92,14 @@ impl TerrainNoise {
         core.set_noise_type(Some(NoiseType::OpenSimplex2));
         core.set_frequency(Some(0.004));
 
-        Self { height, warp, core }
+        // A relief province spans roughly eight local terrain wavelengths.
+        let relief = build_biome_noise(seed.wrapping_add(83), params.frequency / 8.0);
+        Self {
+            height,
+            relief,
+            warp,
+            core,
+        }
     }
 }
 
@@ -275,6 +283,118 @@ pub(crate) fn surface_radius_for_unit(planet: &PlanetDef, r_hat: [f64; 3]) -> f6
     surface_radius_from_unit(planet, &terrain_noise, r_hat)
 }
 
+impl PlanetDef {
+    /// Nearest outward voxel step, using the terrain generator's axis tie break.
+    #[must_use]
+    pub fn radial_up_step(&self, pos: WorldPos) -> [i64; 3] {
+        let (x, y, z) = radial_cardinal_up(radial_distance_and_unit(self, pos).1);
+        [i64::from(x), i64::from(y), i64::from(z)]
+    }
+
+    /// Apply two tangent offsets and an outward displacement in voxel metres.
+    #[must_use]
+    pub fn habitat_offset(&self, pos: WorldPos, east: i64, height: i64, north: i64) -> WorldPos {
+        let [x, y, z] = self.radial_up_step(pos);
+        let [dx, dy, dz] = if x != 0 {
+            [height * x, east, north]
+        } else if y != 0 {
+            [east, height * y, north]
+        } else {
+            [east, north, height * z]
+        };
+        WorldPos {
+            x: pos.x + dx,
+            y: pos.y + dy,
+            z: pos.z + dz,
+        }
+    }
+
+    /// Height above the sea or nominal radius of a dry planet, rounded to metres.
+    #[must_use]
+    pub fn altitude_m(&self, pos: WorldPos) -> i64 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "planet-relative voxel distance fits i64"
+        )]
+        let radius = radial_distance_and_unit(self, pos).0.round() as i64;
+        radius - self.sea_level.unwrap_or(self.radius)
+    }
+
+    /// Probe a habitat near a group anchor, returning candidates in surface-first order.
+    #[must_use]
+    pub fn habitat_column(
+        &self,
+        biomes: &BiomeRegistry,
+        def: &cosmos_core::creature::CreatureDef,
+        anchor: WorldPos,
+        bits: u64,
+        first: bool,
+    ) -> Option<[WorldPos; 6]> {
+        let radius = if first {
+            8 + i64::from(bits.to_le_bytes()[0] % 17)
+        } else {
+            2 + i64::from(bits.to_le_bytes()[0] % 4)
+        };
+        let side = (bits >> 8).cast_signed().rem_euclid(radius * 2 + 1) - radius;
+        let (a, b) = match bits >> 62 {
+            0 => (radius, side),
+            1 => (-radius, side),
+            2 => (side, radius),
+            _ => (side, -radius),
+        };
+        let probe = self.habitat_offset(anchor, a, 0, b);
+        let habitat = surface_habitat(self, biomes, probe);
+        let [cold, hot] = def.spawn_conditions.temperature_range;
+        if !habitat.biome.creature_species.contains(&def.name)
+            || !(cold..=hot).contains(&habitat.temperature_k)
+        {
+            return None;
+        }
+        let (distance, radial) = radial_distance_and_unit(self, probe);
+        let projection = radial.into_iter().map(f64::abs).fold(0., f64::max);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "planet-relative terrain displacement fits i64"
+        )]
+        let surface = ((habitat.radius_m - distance) / projection).round() as i64;
+        Some([1, 0, 2, -1, 3, -2].map(|height| self.habitat_offset(probe, 0, surface + height, 0)))
+    }
+}
+
+/// Climate and surface geometry along the radial direction of a world position.
+#[derive(Debug, Clone, Copy)]
+pub struct SurfaceHabitat<'a> {
+    /// Exterior terrain radius in metres, before vegetation and structures.
+    pub radius_m: f64,
+    /// Surface biome selected by the terrain generator.
+    pub biome: &'a BiomeDef,
+    /// Ambient temperature at the surface in kelvin.
+    pub temperature_k: f32,
+}
+
+/// Query the generated habitat without loading a chunk or changing simulation state.
+#[must_use]
+pub fn surface_habitat<'a>(
+    planet: &PlanetDef,
+    biomes: &'a BiomeRegistry,
+    position: WorldPos,
+) -> SurfaceHabitat<'a> {
+    let (_, direction) = radial_distance_and_unit(planet, position);
+    let radius_m = surface_radius_for_unit(planet, direction);
+    let sample = BiomeSampler::new(planet).sample_3d(
+        planet,
+        &PlanetBiomes::new(planet, biomes),
+        direction,
+        radius_m,
+        radius_m,
+    );
+    SurfaceHabitat {
+        radius_m,
+        biome: sample.biome,
+        temperature_k: sample.temperature_k,
+    }
+}
+
 /// Compute local ambient `(temperature_k, pressure_pa)` at any world position
 /// for a given planet, using the exact 3D radial climate model.
 #[must_use]
@@ -440,6 +560,7 @@ struct BiomeSampler {
 #[derive(Debug, Clone, Copy)]
 struct SurfaceSample<'a> {
     biome: &'a BiomeDef,
+    insolation: f32,
     temperature_k: f32,
     pressure_pa: f32,
 }
@@ -469,16 +590,14 @@ impl BiomeSampler {
             clippy::cast_possible_truncation,
             reason = "planetary radius fits in f64 and fastnoise-lite expects f32 unit-sphere samples"
         )]
-        let (r, sx, sy, sz) = {
+        let (sx, sy, sz) = {
             let r = planet.radius as f64;
             (
-                (r),
                 (r_hat[0] * r) as f32,
                 (r_hat[1] * r) as f32,
                 (r_hat[2] * r) as f32,
             )
         };
-        let _ = r;
 
         let temperature_signal = f32::midpoint(self.temperature.get_noise_3d(sx, sy, sz), 1.0);
         #[expect(
@@ -489,9 +608,7 @@ impl BiomeSampler {
         let ocean_influence = planet.sea_level.map_or(0.0, |sea_r| {
             ((sea_r as f64 - surface_radius + 24.0) as f32 / 48.0).clamp(0.0, 1.0)
         });
-        let moisture_signal = f32::midpoint(self.moisture.get_noise_3d(sx, sy, sz), 1.0)
-            .mul_add(0.75, ocean_influence * 0.25)
-            .clamp(0.0, 1.0);
+        let moisture = f32::midpoint(self.moisture.get_noise_3d(sx, sy, sz), 1.0);
 
         let spin_axis = planet.spin_axis();
         let sin_lat = r_hat[0]
@@ -509,12 +626,26 @@ impl BiomeSampler {
         // keeps the planetary average equal to `planet.surface_temperature_k`.
         let insolation_offset_k = (cos_sq_lat - (2.0 / 3.0)) * POLE_EQUATOR_INSOLATION_SPAN_K;
 
-        let surface_temp_k = (temperature_signal - 0.5)
+        // Subsiding air around 30 degrees latitude dries the subtropics.
+        // Coastal evaporation moderates the dry belt.
+        let dry_belt = (cos_sq_lat - 0.75).abs().mul_add(-4.0, 1.0).max(0.0);
+        let moisture_signal = moisture
+            .mul_add(0.85, 0.12f32.mul_add(-dry_belt, 0.25 * ocean_influence))
+            .clamp(0.0, 1.0);
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "terrain height relative to sea level fits in f32 metres"
+        )]
+        let elevation =
+            (surface_radius - planet.sea_level.unwrap_or(planet.radius) as f64).max(0.0) as f32;
+        let lowland = (temperature_signal - 0.5)
             .mul_add(32.0, planet.surface_temperature_k + insolation_offset_k);
+        let surface_temp_k = TROPOSPHERIC_LAPSE_RATE_K_PER_M.mul_add(-elevation, lowland);
 
         let biome = planet_biomes.resolve(surface_temp_k, moisture_signal);
         let blended_surface_temp_k =
-            (biome.base_temperature - planet.surface_temperature_k).mul_add(0.35, surface_temp_k);
+            (biome.base_temperature - surface_temp_k).mul_add(0.35, surface_temp_k);
 
         #[expect(
             clippy::cast_precision_loss,
@@ -535,6 +666,7 @@ impl BiomeSampler {
 
         SurfaceSample {
             biome,
+            insolation: cos_sq_lat.sqrt(),
             temperature_k,
             pressure_pa,
         }
@@ -761,8 +893,15 @@ fn surface_radius_from_unit(
     } else {
         (sx, sy, sz)
     };
-    f64::from(terrain_noise.height.get_noise_3d(wx, wy, wz))
-        .mul_add(f64::from(planet.noise_params.amplitude), r)
+    let detail = terrain_noise.height.get_noise_3d(wx, wy, wz);
+    let province = terrain_noise.relief.get_noise_3d(sx, sy, sz);
+    // Incised valleys and ridges in uplifted terrain, gentler deposition
+    // in basins. Blend continuously to keep coastline and slope transitions.
+    let uplift = province.max(0.0);
+    let ridge = 2.0f32.mul_add(-detail.abs(), 1.0);
+    let plain = detail.mul_add(0.68, province * 0.32);
+    let relief = uplift.mul_add(ridge - plain, plain).clamp(-1.0, 1.0);
+    f64::from(relief).mul_add(f64::from(planet.noise_params.amplitude), r)
 }
 
 fn core_radius_from_unit(planet: &PlanetDef, terrain_noise: &TerrainNoise, r_hat: [f64; 3]) -> f64 {
@@ -1447,13 +1586,15 @@ fn evaluate_tree_cell_candidate<'a>(
     }
 
     let species = select_species_3d(sample.biome, vegetation, planet.seed, world_pos);
-    let min_temp_k = species
+    // For establishment, the seedling needs both warmth and sufficient
+    // annual insolation. A warm local anomaly cannot sustain a polar forest.
+    let seedling = species
         .growth_stages
         .first()
-        .map_or(255.0, |stage| f32::from(stage.min_temperature));
-    // Enforce the ecological polar/alpine treeline: no trees grow below the species's
-    // physiological minimum temperature.
-    if sample.temperature_k < min_temp_k {
+        .expect("validated growth stages");
+    if sample.temperature_k < f32::from(seedling.min_temperature)
+        || sample.insolation < seedling.min_light
+    {
         return None;
     }
     let priority = terrain_hash_u64(planet.seed ^ SALT_TREE_PRIO, cx, cy, cz);
@@ -2496,6 +2637,46 @@ mod tests {
             },
         );
         assert_ne!(a.material, b.material);
+    }
+
+    #[test]
+    fn starter_surface_spans_wet_dry_warm_and_frozen_land() {
+        let registry = planets();
+        let planet = registry.get_by_name("start").expect("starter");
+        let biomes = biomes();
+        let table = super::PlanetBiomes::new(planet, &biomes);
+        let terrain = TerrainNoise::new(planet.seed, planet.noise_params);
+        let climate = super::BiomeSampler::new(planet);
+        let mut land = std::collections::BTreeSet::new();
+        let mut sea = 0;
+        // Fibonacci sphere gives equal-area samples without favouring the poles.
+        for i in 0..8192 {
+            let z = (f64::from(i) + 0.5) / 4096.0 - 1.0;
+            let r = f64::mul_add(z, -z, 1.0).sqrt();
+            let (sin, cos) =
+                (f64::from(i) * std::f64::consts::PI * (3.0 - 5.0_f64.sqrt())).sin_cos();
+            let dir = [r * cos, r * sin, z];
+            let radius = surface_radius_from_unit(planet, &terrain, dir);
+            #[expect(clippy::cast_precision_loss, reason = "starter radius fits exactly")]
+            let water = planet.sea_level.expect("sea") as f64;
+            if radius < water {
+                sea += 1;
+                continue;
+            }
+            let sample = climate.sample_3d(planet, &table, dir, radius, radius);
+            land.insert(sample.biome.name.as_str());
+        }
+        assert!(sea > 0);
+        for biome in [
+            "desert",
+            "grassland",
+            "temperate_forest",
+            "tropical_forest",
+            "tundra",
+            "snow_forest",
+        ] {
+            assert!(land.contains(biome), "missing {biome} in {land:?}");
+        }
     }
 
     #[test]

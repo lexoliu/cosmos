@@ -732,6 +732,34 @@ struct TurtleState {
     moved: bool,
 }
 
+fn growth_stage(species: &VegetationSpeciesDef, roll: u64) -> &TreeGrowthStage {
+    // Sample a stand with continuous recruitment. The final stage persists
+    // for a full growth cycle after reaching maturity.
+    let cycle: u64 = species
+        .growth_stages
+        .iter()
+        .map(|stage| u64::from(stage.duration_ticks))
+        .sum();
+    let mut age = roll % (2 * cycle);
+    species
+        .growth_stages
+        .iter()
+        .find(|stage| {
+            let duration = u64::from(stage.duration_ticks);
+            if age < duration {
+                return true;
+            }
+            age -= duration;
+            false
+        })
+        .unwrap_or_else(|| {
+            species
+                .growth_stages
+                .last()
+                .expect("tree needs growth stages")
+        })
+}
+
 /// Evaluate a deterministic L-system + space-colonization tree skeleton in the
 /// local tangent frame (`+Y = r_hat`, origin `[0, 0, 0]` at `anchor`).
 ///
@@ -744,10 +772,13 @@ pub fn generate_tree_skeleton(
     seed: u64,
     anchor: WorldPos,
 ) -> TreeSkeleton {
-    let mature_stage = species
-        .growth_stages
-        .last()
-        .unwrap_or_else(|| panic!("species {} missing growth stages", species.name));
+    let mut age_rng = DeterministicRng::from_anchor(
+        seed,
+        anchor,
+        &species.name,
+        SALT_CANOPY_RNG ^ SALT_LSYSTEM_RNG,
+    );
+    let stage = growth_stage(species, age_rng.next_u64());
     let mut rng = DeterministicRng::from_anchor(seed, anchor, &species.name, SALT_LSYSTEM_RNG);
 
     let leaf_radius = f32::from(species.canopy_algorithm.leaf_radius);
@@ -755,10 +786,7 @@ pub fn generate_tree_skeleton(
         species.canopy_algorithm.leaf_radius > 0 && species.canopy_algorithm.attraction_points > 0;
     let max_skeleton_reach = (MAX_TREE_EXTENT_M - leaf_radius - 1.5).max(4.0);
 
-    let iterations = species
-        .lsystem
-        .iterations
-        .min(mature_stage.lsystem_iterations);
+    let iterations = species.lsystem.iterations.min(stage.lsystem_iterations);
     let expanded = expand_lsystem(species, iterations);
 
     // Compute the longest continuous 'F' chain so step lengths scale cleanly to
@@ -769,7 +797,9 @@ pub fn generate_tree_skeleton(
         reason = "forward chain length <= MAX_LSYSTEM_LEN (1024), exact in f32"
     )]
     let max_f_chain = max_lsystem_forward_chain(&expanded).max(1) as f32;
-    let target_trunk_h = f32::from(mature_stage.trunk_height.max(2));
+    // Individual variation stays within the species growth envelope.
+    let target_trunk_h =
+        f32::from(stage.trunk_height.max(2)) * age_rng.next_signed().mul_add(0.12, 1.0);
     let base_trunk_h = if has_canopy {
         (target_trunk_h * 0.45).clamp(2.0, max_skeleton_reach * 0.45)
     } else {
@@ -809,7 +839,7 @@ pub fn generate_tree_skeleton(
             DeterministicRng::from_anchor(seed, anchor, &species.name, SALT_CANOPY_RNG);
         let colonized_tips = run_space_colonization(
             species,
-            mature_stage,
+            stage,
             &mut segments,
             &tips,
             base_trunk_h,
@@ -818,7 +848,7 @@ pub fn generate_tree_skeleton(
         );
 
         let effective_leaf_r = leaf_radius
-            .min(f32::from(mature_stage.canopy_radius.max(1)) + 1.0)
+            .min(f32::from(stage.canopy_radius.max(1)))
             .max(1.0);
         let min_cluster_dist_sq = (effective_leaf_r * 0.55).max(1.0).powi(2);
 
@@ -830,7 +860,8 @@ pub fn generate_tree_skeleton(
             }
             leaves.push(LeafCluster {
                 center: tip,
-                radius_m: effective_leaf_r,
+                // Uneven terminal clusters open gaps for shafts of sunlight.
+                radius_m: effective_leaf_r * canopy_rng.next_f32().mul_add(0.35, 0.65),
             });
         }
     }

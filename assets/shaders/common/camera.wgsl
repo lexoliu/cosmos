@@ -100,3 +100,9 @@ fn sun_dir() -> vec3<f32> {
 fn sun_strength() -> f32 {
     return clamp(sun_dir().y * 1.4 + 0.05, 0.0, 1.0);
 }
+
+/// Half a pixel in metres on a plane perpendicular to the camera axis.
+/// The FOV is vertical, matching view_ray at every aspect ratio.
+fn pixel_radius_m(depth: f32) -> f32 {
+    return depth * tan(0.5 * radians(params.camera_fov_degrees)) / f32(params.height);
+}

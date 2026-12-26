@@ -1299,8 +1299,13 @@ fn evaluate_procedural_surface_ex(
     let emission = material_emission_of(material);
     let opacity = material_opacity_of(material);
 
-    let micro_fade = 1.0 - smoothstep(6.0, 18.0, distance);
-    let fine_fade = 1.0 - smoothstep(12.0, 32.0, distance);
+    // Filter details below two samples per period, including at grazing
+    // incidence. The fine and micro layers span about 4 cm and 2 cm.
+    let footprint = 2.0 * pixel_radius_m(distance) / max(abs(dot(geom_n, view_dir)), 0.05);
+    let micro_fade = (1.0 - smoothstep(0.005, 0.01, footprint))
+        * (1.0 - smoothstep(6.0, 18.0, distance));
+    let fine_fade = (1.0 - smoothstep(0.01, 0.02, footprint))
+        * (1.0 - smoothstep(12.0, 32.0, distance));
     let detail_fade = 1.0 - smoothstep(24.0, 64.0, distance);
     let pom_fade = 1.0 - smoothstep(8.0, 22.0, distance);
 

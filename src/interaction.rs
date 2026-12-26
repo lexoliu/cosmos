@@ -1411,10 +1411,9 @@ impl DebugOverlayViewModel {
             entity_count,
         } = session.debug_overlay_snapshot();
         let (chunk, local) = player_position.to_chunk_and_local();
-        let planet_key = format!("planet.{}", session.active_planet().name);
-        let planet_label = localizer
-            .get_optional(&planet_key)
-            .unwrap_or(&session.active_planet().name);
+        let planet_name = &session.active_planet().name;
+        let planet_key = format!("planet.{planet_name}");
+        let planet_label = localizer.get_optional(&planet_key).unwrap_or(planet_name);
         let biome_key = format!("biome.{biome_name}");
         let biome_label = localizer.get_optional(&biome_key).unwrap_or(&biome_name);
         let kilopascals = pressure_pa / 1000.0;

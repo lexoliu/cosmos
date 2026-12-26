@@ -893,13 +893,15 @@ fn dir_to_grid_bin(
     };
     let sin_lat = r.dot(up).clamp(-1.0, 1.0);
     let lat = sin_lat.asin();
-    let lon = r.dot(b2).atan2(r.dot(b1));
+    // Resolve the antimeridian in f64. The fast f32 atan2 approximation
+    // can place an exact half-turn one ULP inside the last longitude bin.
+    let lon = f64::from(r.dot(b2)).atan2(f64::from(r.dot(b1)));
 
     let lat_norm = (lat + FRAC_PI_2) / PI;
-    let lon_norm = (lon + PI) / TAU;
+    let lon_norm = (lon + std::f64::consts::PI) / std::f64::consts::TAU;
     let li =
         ((lat_norm * lat_bins as f32).floor() as isize).clamp(0, (lat_bins - 1) as isize) as usize;
-    let lo = ((lon_norm * lon_bins as f32).floor() as isize).rem_euclid(lon_bins as isize) as usize;
+    let lo = ((lon_norm * lon_bins as f64).floor() as isize).rem_euclid(lon_bins as isize) as usize;
     (li, lo)
 }
 

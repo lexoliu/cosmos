@@ -399,13 +399,13 @@ impl FriendList {
 
     /// Returns the number of saved friends.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.codes.len()
     }
 
     /// Returns `true` when the friend list is empty.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.codes.is_empty()
     }
 

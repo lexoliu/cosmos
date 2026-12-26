@@ -33,7 +33,7 @@ pub enum TimingSource {
 /// Unified per-frame outputs produced by the DRS controller (spec 05).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DrsFrameControl {
-    /// Active internal render scale (`0.5..=1.0`, or supersampled ceiling).
+    /// Active internal render scale bounded by the active upscaler.
     pub render_scale: RenderScale,
     /// Sub-pixel camera jitter in internal render pixels (`[-0.5, 0.5)`).
     pub jitter_offset: [f32; 2],
@@ -42,7 +42,7 @@ pub struct DrsFrameControl {
     /// Requests a temporal history flush (e.g., on discontinuous scale jump).
     pub reset_history: bool,
     /// Sampling budget multiplier (`0.5..=1.0`): remains `1.0` until DRS hits
-    /// `RenderScale::MIN` while still over budget.
+    /// the backend floor while still over budget.
     pub sampling_budget_scale: f32,
     /// Whether the duration came from hardware GPU timestamps or CPU fallback.
     pub timing_source: TimingSource,
@@ -119,18 +119,19 @@ pub fn halton_base(mut index: u32, base: u32) -> f32 {
     r
 }
 
-/// Recommended Halton phase count for `render_scale` (FSR2 / TAAU formula):
-/// 8 phases at native `1.0x`, scaling inversely with pixel area up to 32 phases
-/// at `0.5x` so sub-pixel coverage converges cleanly.
+/// Recommended Halton phase count for `render_scale`.
+///
+/// 8 phases at native `1.0x`, scaling inversely with pixel area up to 72 phases
+/// at one third scale so sub-pixel coverage converges cleanly.
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "result is clamped to 8.0..=32.0 before casting to u32"
+    reason = "result is clamped to 8.0..=72.0 before casting to u32"
 )]
 pub fn jitter_phase_count(render_scale: RenderScale) -> u32 {
-    let scale = render_scale.get().clamp(RenderScale::MIN, 1.0);
-    (8.0 / (scale * scale)).round().clamp(8.0, 32.0) as u32
+    let scale = render_scale.get().clamp(RenderScale::ADAPTIVE_MIN, 1.0);
+    (8.0 / (scale * scale)).round().clamp(8.0, 72.0) as u32
 }
 
 /// Deterministic Halton(2, 3) sub-pixel camera jitter in internal render pixels
@@ -159,6 +160,7 @@ pub fn sharpen_for_scale(render_scale: RenderScale) -> f32 {
 
 struct TimestampSlot {
     readback: wgpu::Buffer,
+    completion: Option<flume::Receiver<()>>,
     pending: Option<flume::Receiver<Result<(), wgpu::BufferAsyncError>>>,
     sequence: u64,
 }
@@ -172,13 +174,14 @@ impl TimestampSlot {
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             }),
+            completion: None,
             pending: None,
             sequence: 0,
         }
     }
 
     const fn is_free(&self) -> bool {
-        self.pending.is_none()
+        self.pending.is_none() && self.completion.is_none()
     }
 }
 
@@ -341,6 +344,58 @@ impl GpuFrameTimer {
         );
     }
 
+    /// Metal end-of-pass samples can still be stale when the final blit
+    /// resolves them. Defer resolution until the sampling submission completes.
+    pub(crate) fn submitted(&mut self, queue: &wgpu::Queue) {
+        if !cfg!(target_os = "macos") {
+            self.start_mapping();
+            return;
+        }
+        if let Some(index) = self.recorded.take() {
+            let (tx, rx) = flume::bounded(1);
+            self.slots.as_mut().expect("reserved timestamp slot")[index].completion = Some(rx);
+            queue.on_submitted_work_done(move || {
+                let _ = tx.send(());
+            });
+        }
+    }
+
+    fn resolve_completed(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        let mut encoder = None;
+        let mut ready = [false; TIMESTAMP_SLOTS];
+        for (index, slot) in self.slots.iter().flatten().enumerate() {
+            if slot
+                .completion
+                .as_ref()
+                .is_some_and(|rx| rx.try_recv().is_ok())
+            {
+                let begin_index = u32::try_from(index).expect("ring slot") * QUERIES_PER_SLOT;
+                self.resolve_and_copy(
+                    encoder.get_or_insert_with(|| {
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
+                    }),
+                    FrameTimestampSpan {
+                        slot: index,
+                        begin_index,
+                        end_index: begin_index + 1,
+                    },
+                );
+                ready[index] = true;
+            }
+        }
+        let Some(encoder) = encoder else {
+            return false;
+        };
+        queue.submit([encoder.finish()]);
+        for (index, slot) in self.slots.iter_mut().flatten().enumerate() {
+            if ready[index] {
+                slot.completion = None;
+                Self::map_slot(slot);
+            }
+        }
+        true
+    }
+
     /// Queue async mapping for the slot recorded in the submission that just
     /// went to `queue.submit(...)`.
     pub fn start_mapping(&mut self) {
@@ -350,14 +405,17 @@ impl GpuFrameTimer {
         let Some(slots) = self.slots.as_mut() else {
             return;
         };
+        Self::map_slot(&mut slots[slot_index]);
+    }
+
+    fn map_slot(slot: &mut TimestampSlot) {
         let (sender, receiver) = flume::bounded(1);
-        slots[slot_index]
-            .readback
+        slot.readback
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = sender.send(result);
             });
-        slots[slot_index].pending = Some(receiver);
+        slot.pending = Some(receiver);
     }
 
     /// Poll completed GPU timestamp slots without blocking and return the
@@ -378,7 +436,7 @@ impl GpuFrameTimer {
         queue: &wgpu::Queue,
         blocking: bool,
     ) -> Option<f32> {
-        let slots = self.slots.as_mut()?;
+        self.slots.as_ref()?;
         let poll_mode = if blocking {
             wgpu::PollType::wait_indefinitely()
         } else {
@@ -388,6 +446,12 @@ impl GpuFrameTimer {
             .poll(poll_mode)
             .expect("polling device for GPU timestamp readback failed");
 
+        if cfg!(target_os = "macos") && self.resolve_completed(device, queue) && blocking {
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("timestamp resolve");
+        }
+        let slots = self.slots.as_mut()?;
         let period_ns = f64::from(queue.get_timestamp_period());
         for slot in slots.iter_mut() {
             let Some(receiver) = &slot.pending else {
@@ -410,7 +474,7 @@ impl GpuFrameTimer {
             {
                 let view = slot.readback.slice(..).get_mapped_range();
                 let ticks: &[u64] = bytemuck::cast_slice(&view);
-                if ticks.len() >= 2 && slot.sequence > self.latest_sequence {
+                if slot.sequence > self.latest_sequence {
                     let delta_ticks = ticks[1].saturating_sub(ticks[0]);
                     #[expect(
                         clippy::cast_precision_loss,
@@ -418,7 +482,7 @@ impl GpuFrameTimer {
                         reason = "single-frame GPU tick deltas are far below 2^52 and milliseconds fit f32"
                     )]
                     let elapsed_ms = ((delta_ticks as f64 * period_ns) / 1_000_000.0) as f32;
-                    if elapsed_ms.is_finite() && elapsed_ms >= 0.0 {
+                    if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
                         self.latest_gpu_ms = Some(elapsed_ms);
                         self.latest_sequence = slot.sequence;
                     }

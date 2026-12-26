@@ -118,7 +118,12 @@ impl PlatformCapabilities {
             } else {
                 RayTracingBackend::S64Compute
             },
-            upscaler: if apple_family {
+            // Only prefer native reconstruction on profiled GPUs. Device
+            // support and the requested dimensions are checked at creation.
+            upscaler: if cfg!(all(target_os = "macos", feature = "metalfx"))
+                && apple_family
+                && info.name == "Apple M2 Max"
+            {
                 UpscalerBackend::MetalFx
             } else {
                 UpscalerBackend::ComputeTAAU

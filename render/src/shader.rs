@@ -25,6 +25,8 @@ macro_rules! shader_source {
 
 /// Embedded WGSL source constants for compute passes and presentation variants.
 pub mod sources {
+    /// Reverse-Z input for the native temporal upscaler.
+    pub const METALFX_DEPTH_WGSL: &str = shader_source!("metalfx_depth.wgsl");
     /// Shared WGSL include modules expanded via `//!include`.
     pub mod common {
         /// Shared `Params`, `InteractionProbe`, and normal encoding helpers.

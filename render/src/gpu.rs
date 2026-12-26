@@ -132,7 +132,7 @@ impl GpuContext {
             .await
             .expect("request_device failed");
 
-        let detected_capabilities = PlatformCapabilities::detect(&adapter, device.features());
+        let mut detected_capabilities = PlatformCapabilities::detect(&adapter, device.features());
 
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
@@ -146,12 +146,14 @@ impl GpuContext {
         };
         surface.configure(&device, &surface_config);
 
-        let presenter = ComputePresenter::new(
+        let presenter = ComputePresenter::with_upscaler(
             &device,
             surface_config.format,
             surface_config.width,
             surface_config.height,
+            detected_capabilities.upscaler,
         );
+        detected_capabilities.upscaler = presenter.upscaler_backend();
 
         Ok(Self {
             instance,
@@ -217,6 +219,7 @@ impl GpuContext {
         self.surface.configure(&self.device, &self.surface_config);
         self.presenter
             .resize(&self.device, &self.queue, width, height);
+        self.capabilities.upscaler = self.presenter.upscaler_backend();
         self.render_ctx = RenderContext {
             surface: SurfaceConfig {
                 width,

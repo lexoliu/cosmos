@@ -458,23 +458,23 @@ The following are **never disabled**:
 - Eye adaptation and HDR pipeline.
 - Bloom.
 
-If hardware cannot sustain the frame budget at minimum internal resolution (50%), the DRS controller reduces sampling counts (cloud steps, volumetric steps, GI candidates) before ever considering feature removal.
+If hardware cannot sustain the frame budget at the active upscaler’s minimum internal resolution, the DRS controller reduces sampling counts (cloud steps, volumetric steps, GI candidates) before ever considering feature removal.
 
 ## Dynamic resolution scaling (DRS)
 
 Console-grade adaptive resolution is the **primary** mechanism for hardware variance, not quality presets:
 
 - Target frame time: 16.67 ms (60 fps).
-- **Zero-allocation fixed texture pool**: all G-buffer, lighting, reservoir, history, and HDR intermediate textures are allocated **once** at full swapchain output resolution (reallocated only when the OS window itself resizes). Changing `RenderScale` (`0.5..=1.0`) adjusts active compute dispatch dimensions and sub-rectangle UV bounds within those fixed textures — **never** destroying or reallocating GPU textures on DRS adjustments.
+- **Zero-allocation fixed texture pool**: all G-buffer, lighting, reservoir, history, and HDR intermediate textures are allocated **once** at full swapchain output resolution (reallocated only when the OS window itself resizes). Changing the active `RenderScale` adjusts active compute dispatch dimensions and sub-rectangle UV bounds within those fixed textures — **never** destroying or reallocating GPU textures on DRS adjustments.
 - **GPU time measurement**: prefer `wgpu::QueryType::Timestamp` (`TIMESTAMP_QUERY` feature negotiated on adapter startup) for true GPU frame timing; fall back to smoothed CPU submission intervals only when hardware timestamps are unsupported.
 - **Unified upscaler/DRS control**: `DynamicResolutionController` outputs not just `RenderScale` but also jitter sequence, history reset, and upscaler sharpen strength, ensuring stable visual quality.
 - **Feedback controller**: GPU time drives smooth control (EMA + PID-like gain limiting), preventing resolution oscillation.
-- On GPU overbudget: progressively lower internal resolution (1.0 → 0.9 → ... → 0.5), simultaneously reduce cloud ray-march steps, volumetric steps, and GI candidate count.
+- On sustained overload, progressively lower internal resolution to 50%. A temporal backend with a larger supported reconstruction range may continue down to its device limit or one third, whichever is higher. Reduce the sampling budget only at this floor. Keep every lighting pass active.
 - On GPU headroom: gradually restore to 1.0.
 
 Combined with temporal upscaling (ComputeTAAU / MetalFX / DLSS) and optional frame interpolation, even low-end hardware maintains a consistent visual experience at reduced resolution rather than a degraded feature set.
 
-**Architecture**: DRS does not scatter across passes. `DynamicResolutionController` (Rust) outputs a single `RenderScale` (0.5..=1.0). All resolution-dependent textures and dispatches read from this single source.
+**Architecture**: DRS does not scatter across passes. `DynamicResolutionController` (Rust) outputs a single `RenderScale` bounded by the active reconstruction backend and the player’s ceiling. All resolution-dependent textures and dispatches read from this single source.
 
 ## Minimum host profile
 
@@ -519,6 +519,8 @@ TemporalUpscaler trait
 ```
 
 All backends consume the same semantic inputs: `hdr_color`, `depth`, `motion`, `normal`, `exposure`, `reactive_mask`, `transparency_mask`, `jitter_offset`.
+
+On macOS the MetalFX temporal scaler consumes the active colour rectangle, reverse-Z depth and unjittered previous-minus-current motion in input pixels. The renderer encodes it on the same Metal queue after the scene command buffer and resets its history on camera cuts and resize. The portable path remains available when the native scaler is unavailable.
 
 Backend selection priority:
 

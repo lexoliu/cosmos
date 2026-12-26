@@ -62,9 +62,15 @@ pub trait TemporalUpscaler: std::fmt::Debug {
     /// Identify which upscaler backend this instance runs.
     fn backend(&self) -> UpscalerBackend;
 
+    /// Smallest input/output dimension ratio the backend can reconstruct.
+    fn minimum_scale(&self) -> f32 {
+        crate::RenderScale::MIN
+    }
+
     /// Resize output-resolution history buffers when the OS window resizes.
-    /// Never called on DRS `RenderScale` changes.
-    fn resize(&mut self, device: &wgpu::Device, output_width: u32, output_height: u32);
+    /// Never called on DRS `RenderScale` changes. Returns false when the
+    /// backend cannot reconstruct the new size and must be replaced.
+    fn resize(&mut self, device: &wgpu::Device, output_width: u32, output_height: u32) -> bool;
 
     /// Invalidate accumulated temporal history (e.g. on camera cut or preset switch).
     fn reset_history(&mut self);
@@ -258,11 +264,11 @@ impl TemporalUpscaler for ComputeTAAU {
         UpscalerBackend::ComputeTAAU
     }
 
-    fn resize(&mut self, device: &wgpu::Device, output_width: u32, output_height: u32) {
+    fn resize(&mut self, device: &wgpu::Device, output_width: u32, output_height: u32) -> bool {
         let output_width = output_width.max(1);
         let output_height = output_height.max(1);
         if self.output_width == output_width && self.output_height == output_height {
-            return;
+            return true;
         }
         self.output_width = output_width;
         self.output_height = output_height;
@@ -272,6 +278,7 @@ impl TemporalUpscaler for ComputeTAAU {
         self.write_index = 0;
         self.has_valid_history = false;
         self.texture_allocations += 1;
+        true
     }
 
     fn reset_history(&mut self) {

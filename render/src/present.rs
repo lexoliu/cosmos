@@ -1,6 +1,10 @@
 //! Compute-only render graph, zero-allocation DRS texture pool, STBN sampling,
 //! temporal-spatial denoising, `ComputeTAAU`, and headless frame readback.
 
+#[cfg(all(target_os = "macos", feature = "metalfx"))]
+#[allow(unsafe_code)]
+mod metalfx;
+
 use std::borrow::Cow;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
@@ -420,7 +424,7 @@ impl ActiveSubExtents {
 
 /// Fixed render-graph texture pool pre-allocated once at maximum dimensions.
 ///
-/// DRS scale adjustments (`0.5..=1.0`) dispatch over active sub-viewports
+/// DRS adjustments up to native resolution dispatch over active sub-viewports
 /// inside these textures without destroying or reallocating any GPU texture.
 #[derive(Debug)]
 struct GraphTextures {
@@ -1602,7 +1606,7 @@ pub struct ComputePresenter {
     particles: ParticleSystem,
     stbn: StbnTexture,
     kulla_conty: KullaContyLut,
-    upscaler: ComputeTAAU,
+    upscaler: Box<dyn TemporalUpscaler>,
     gpu_timer: GpuFrameTimer,
 
     upscale_pipeline: wgpu::ComputePipeline,
@@ -1681,7 +1685,13 @@ const fn align_to(value: u32, alignment: u32) -> u32 {
     reason = "surface extents fit in 24-bit f32 mantissa and render scale is positive"
 )]
 fn scaled_dimension(dimension: u32, render_scale: RenderScale) -> u32 {
-    ((dimension as f32 * render_scale.get()).round() as u32).max(1)
+    let pixels = dimension as f32 * render_scale.get();
+    // Never round below a threefold reconstruction backend’s input limit.
+    if render_scale.get() < RenderScale::MIN {
+        pixels.ceil() as u32
+    } else {
+        (pixels.round() as u32).max(1)
+    }
 }
 
 fn create_output_buffer(
@@ -1737,15 +1747,28 @@ impl ComputePresenter {
     /// Panics if `format` is not one of `Bgra8UnormSrgb`, `Rgba8UnormSrgb`, or
     /// `Rgba16Float`.
     #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "constructs all fixed-pool GPU buffers, pipelines, and presenter state once at startup"
-    )]
     pub fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
+    ) -> Self {
+        Self::with_upscaler(device, format, width, height, UpscalerBackend::ComputeTAAU)
+    }
+
+    /// Prefer the requested temporal backend when available on this device.
+    /// See [`Self::upscaler_backend`] for the effective selection.
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs all fixed-pool GPU buffers, pipelines, and presenter state once at startup"
+    )]
+    pub fn with_upscaler(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        preferred: UpscalerBackend,
     ) -> Self {
         let width = width.max(1);
         let height = height.max(1);
@@ -1782,7 +1805,7 @@ impl ComputePresenter {
         let particles = ParticleSystem::new(device, width, height);
         let stbn = StbnTexture::new(device);
         let kulla_conty = KullaContyLut::new(device);
-        let upscaler = ComputeTAAU::new(device, width, height);
+
         let gpu_timer = GpuFrameTimer::new(device);
 
         let (upscale_shader_label, upscale_shader_src) = match format_kind {
@@ -1827,6 +1850,24 @@ impl ComputePresenter {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let upscaler: Box<dyn TemporalUpscaler> = {
+            let portable =
+                || Box::new(ComputeTAAU::new(device, width, height)) as Box<dyn TemporalUpscaler>;
+            match preferred {
+                #[cfg(all(target_os = "macos", feature = "metalfx"))]
+                UpscalerBackend::MetalFx => metalfx::MetalFx::new(
+                    device,
+                    width,
+                    height,
+                    matches!(format_kind, FormatKind::Rgba16Float),
+                    &overlay_params,
+                )
+                .map_or_else(portable, |native| {
+                    Box::new(native) as Box<dyn TemporalUpscaler>
+                }),
+                _ => portable(),
+            }
+        };
         let denoise_temporal_params =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("graph denoise temporal"),
@@ -2189,10 +2230,19 @@ impl ComputePresenter {
     }
 
     /// Reallocate fixed max-resolution render targets when the OS window
-    /// resizes. Never called by DRS `RenderScale` adjustments within `0.5..=1.0`.
+    /// resizes. Never called by DRS `RenderScale` adjustments within the supported range.
     pub fn resize(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) {
         let width = width.max(1);
         let height = height.max(1);
+        if !self.upscaler.resize(device, width, height) {
+            tracing::warn!(
+                width,
+                height,
+                "Reconstruction size unsupported, switching to ComputeTAAU"
+            );
+            self.upscaler = Box::new(ComputeTAAU::new(device, width, height));
+            self.render_scale = RenderScale::clamp(self.render_scale.get());
+        }
         self.output_width = width;
         self.output_height = height;
         self.render_width = scaled_dimension(width, self.render_scale);
@@ -2206,7 +2256,7 @@ impl ComputePresenter {
         self.graph_textures = GraphTextures::new(device, alloc_w, alloc_h);
         self.particles.resize(device, alloc_w, alloc_h);
         self.graph_texture_allocations += 1;
-        self.upscaler.resize(device, width, height);
+
         self.history_valid = false;
         self.pending_history_reset = true;
         self.prev_render_width = self.render_width;
@@ -2233,7 +2283,7 @@ impl ComputePresenter {
 
     /// Update internal DRS render scale without destroying or reallocating any
     /// GPU textures whenever the new sub-viewport fits inside the pre-allocated
-    /// texture pool (which holds for every DRS scale in `0.5..=1.0`).
+    /// texture pool (which holds for every DRS scale up to native resolution).
     ///
     /// Only when supersampling (`render_scale > 1.0`) exceeds the current
     /// pool capacity does the pool grow once to accommodate the higher bound.
@@ -2251,7 +2301,13 @@ impl ComputePresenter {
         self.render_height = scaled_dimension(self.output_height, render_scale);
         self.sharpen_strength = sharpen_for_scale(render_scale);
 
-        if self.render_width > self.graph_textures.allocated_width
+        // MetalFX requires input textures matching its descriptor. Restore
+        // output-sized targets once when leaving supersampling.
+        let restore_native_size = self.upscaler.backend() == UpscalerBackend::MetalFx
+            && render_scale.get() <= 1.0
+            && self.allocated_extent() != (self.output_width, self.output_height);
+        if restore_native_size
+            || self.render_width > self.graph_textures.allocated_width
             || self.render_height > self.graph_textures.allocated_height
         {
             let alloc_w = self.output_width.max(self.render_width);
@@ -2309,7 +2365,7 @@ impl ComputePresenter {
     }
 
     /// Number of times the graph texture pool was allocated (`1` initially;
-    /// stays constant across all DRS adjustments in `0.5..=1.0`).
+    /// stays constant across all DRS adjustments up to native resolution).
     #[must_use]
     pub const fn graph_texture_allocations(&self) -> u64 {
         self.graph_texture_allocations
@@ -2355,6 +2411,11 @@ impl ComputePresenter {
         controller: &mut DynamicResolutionController,
         cpu_fallback_ms: f32,
     ) -> DrsFrameControl {
+        controller.set_reconstruction_limit(if self.temporal_upscaling_enabled {
+            self.upscaler.minimum_scale()
+        } else {
+            RenderScale::MIN
+        });
         let gpu_ms = self.gpu_timer.poll_gpu_frame_ms(device, queue);
         let control =
             controller.update_from_gpu_or_cpu_ms(gpu_ms, cpu_fallback_ms, self.frame_index);
@@ -3017,7 +3078,8 @@ impl ComputePresenter {
     }
 
     /// Encode all compute graph, temporal upscaling, and surface-packing passes
-    /// into `encoder`.
+    /// into `encoder`. Native `MetalFX` submits the preceding commands on
+    /// `queue` and replaces the encoder. Submit the remaining commands as usual.
     pub fn encode_compute_only(
         &mut self,
         device: &wgpu::Device,
@@ -3102,7 +3164,9 @@ impl ComputePresenter {
             ts_span.and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.end_index)));
         self.encode_upscale(device, encoder, source_view, end_ts);
 
-        if let Some(span) = ts_span {
+        if !cfg!(target_os = "macos")
+            && let Some(span) = ts_span
+        {
             self.gpu_timer.resolve_and_copy(encoder, span);
         }
 
@@ -4847,7 +4911,7 @@ impl ComputePresenter {
 
         queue.submit(Some(encoder.finish()));
         self.probe_readback.start_mapping();
-        self.gpu_timer.start_mapping();
+        self.gpu_timer.submitted(queue);
     }
 }
 
@@ -4900,7 +4964,7 @@ impl ComputePresenter {
         self.encode_compute_only(device, queue, &mut encoder, preset);
         encoder.copy_buffer_to_buffer(&self.out, 0, &readback, 0, out_size);
         queue.submit(Some(encoder.finish()));
-        self.gpu_timer.start_mapping();
+        self.gpu_timer.submitted(queue);
 
         let slice = readback.slice(..);
         let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -4973,7 +5037,7 @@ impl ComputePresenter {
             },
         );
         queue.submit(Some(encoder.finish()));
-        self.gpu_timer.start_mapping();
+        self.gpu_timer.submitted(queue);
 
         let bytes = map_read_buffer_blocking(device, &readback);
         let mut vectors = Vec::with_capacity((w * h) as usize);
@@ -5033,7 +5097,7 @@ impl ComputePresenter {
             },
         );
         queue.submit(Some(encoder.finish()));
-        self.gpu_timer.start_mapping();
+        self.gpu_timer.submitted(queue);
 
         let bytes = map_read_buffer_blocking(device, &readback);
         let mut rgba = Vec::with_capacity((half_w * half_h) as usize);
@@ -5095,7 +5159,7 @@ impl ComputePresenter {
             },
         );
         queue.submit(Some(encoder.finish()));
-        self.gpu_timer.start_mapping();
+        self.gpu_timer.submitted(queue);
 
         let bytes = map_read_buffer_blocking(device, &readback);
         let mut rgba = Vec::with_capacity((width * height) as usize);
@@ -5450,7 +5514,7 @@ impl ComputePresenter {
             self.render_height,
             "graph hdr_b readback",
         );
-        self.gpu_timer.start_mapping();
+        self.gpu_timer.submitted(queue);
         image
     }
 
@@ -5485,7 +5549,7 @@ impl ComputePresenter {
             bh,
             "graph bloom_up0 readback",
         );
-        self.gpu_timer.start_mapping();
+        self.gpu_timer.submitted(queue);
         image
     }
 
@@ -5593,7 +5657,7 @@ impl ComputePresenter {
             &self.graph_textures.hdr_c
         };
         let rgba = readback_rgba16f_texture(device, queue, encoder, final_hdr_tex, w, h);
-        self.gpu_timer.start_mapping();
+        self.gpu_timer.submitted(queue);
         (w, h, rgba)
     }
 
@@ -5618,7 +5682,7 @@ impl ComputePresenter {
             quarter_w,
             quarter_h,
         );
-        self.gpu_timer.start_mapping();
+        self.gpu_timer.submitted(queue);
         (quarter_w, quarter_h, rgba)
     }
 
@@ -5643,7 +5707,7 @@ impl ComputePresenter {
             half_w,
             half_h,
         );
-        self.gpu_timer.start_mapping();
+        self.gpu_timer.submitted(queue);
         (half_w, half_h, rgba)
     }
 

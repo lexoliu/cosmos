@@ -3,7 +3,7 @@
 //! Provides the Sparse 64-Tree (S64) hierarchy, persistent GPU scene arena,
 //! and compute-only HDR/sRGB surface presentation pipeline.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod arena;
 pub mod atmosphere;

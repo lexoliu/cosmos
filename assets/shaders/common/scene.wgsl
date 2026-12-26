@@ -305,7 +305,9 @@ fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample 
     let desc_hi = scene_words[desc_addr + 1u];
     let desc_lo = scene_words[desc_addr];
     if ((desc_hi & SCENE_UNIFORM_LEAF_FLAG_HI) != 0u) {
-        return SceneSample(desc_lo & 0xFFFFu, 1);
+        let mat = desc_lo & 0xFFFFu;
+        // A whole uniform water leaf is one continuous optical medium.
+        return SceneSample(mat, select(1, SCENE_LEAF_AXIS, mat == params.water_material_id));
     }
 
     let payload_start = leaves_start + leaf_count;
@@ -1708,7 +1710,7 @@ fn trace_shadow_transmittance_impl(
                 );
             } else {
                 let t_exit = min(t_axis.x, min(t_axis.y, t_axis.z));
-                let step_m = clamp(min(t_exit, t_limit) - t, 0.02, 4.0);
+                let step_m = max(min(t_exit, t_limit) - t, 0.0);
                 let abs_coeff = material_absorption_of(sample.material);
                 let has_abs = any(abs_coeff > vec3<f32>(1e-5));
                 let base_sigma = select(vec3<f32>(opacity * 0.85), abs_coeff, has_abs);

@@ -22,6 +22,7 @@
 @group(0) @binding(8) var linear_sampler: sampler;
 
 //!include "common/camera.wgsl"
+//!include "common/noise.wgsl"
 //!include "common/sky.wgsl"
 //!include "common/material.wgsl"
 
@@ -65,49 +66,34 @@ fn radial_up_at(world_pos: vec3<f32>) -> vec3<f32> {
     return delta / len;
 }
 
-/// Orthonormal tangent frame `(T, B)` perpendicular to radial up `r_hat`.
-fn radial_tangent_frame(r_hat: vec3<f32>) -> mat2x3<f32> {
-    let ref_axis = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(r_hat.y) > 0.92);
-    let t = normalize(cross(ref_axis, r_hat));
-    let b = normalize(cross(r_hat, t));
-    return mat2x3<f32>(t, b);
-}
-
-/// Four-octave wind-modulated radial Gerstner wave normal on the planetary equipotential.
+/// Sample a planet-fixed wave field. Projecting each position onto its own
+/// tangent plane would make both coordinates zero on an origin-centred sea.
+/// Project only the derivative, so wave crests cross the poles continuously.
 fn radial_gerstner_normal(world_pos: vec3<f32>, r_hat: vec3<f32>) -> vec3<f32> {
-    let frame = radial_tangent_frame(r_hat);
-    let t_axis = frame[0];
-    let b_axis = frame[1];
-    let uv = vec2<f32>(dot(world_pos, t_axis), dot(world_pos, b_axis));
-
-    let wind_vec = atmo.wind_and_flags.xyz;
-    let wind_speed = length(wind_vec);
-    let amp_scale = clamp(0.10 + wind_speed * 0.075, 0.04, 1.35);
-
-    var wind_2d = vec2<f32>(dot(wind_vec, t_axis), dot(wind_vec, b_axis));
-    if (length(wind_2d) < 1e-3) {
-        wind_2d = vec2<f32>(0.8, 0.6);
-    } else {
-        wind_2d = normalize(wind_2d);
-    }
-    let wind_perp = vec2<f32>(-wind_2d.y, wind_2d.x);
-
-    let dirs = array<vec2<f32>, 4>(
-        wind_2d,
-        normalize(wind_2d * 0.82 + wind_perp * 0.57),
-        normalize(wind_2d * 0.65 - wind_perp * 0.76),
-        normalize(-wind_2d * 0.30 + wind_perp * 0.95),
+    let p = (world_pos - camera_origin()) - atmo.planet_center_radius.xyz;
+    let wind = atmo.wind_and_flags.xyz;
+    let speed = length(wind);
+    let tangent_wind = wind - r_hat * dot(wind, r_hat);
+    let amp_scale = clamp(0.10 + length(tangent_wind) * 0.075, 0.04, 1.35);
+    // A persistent swell remains when the wind dies down.
+    let swell = select(vec3<f32>(0.8, 0.0, 0.6), wind / max(speed, 1e-3), speed > 1e-3);
+    let crosswind = basis_around(swell);
+    let dirs = array<vec3<f32>, 4>(
+        swell,
+        normalize(swell * 0.82 + crosswind[0] * 0.57),
+        normalize(swell * 0.65 - crosswind[1] * 0.76),
+        normalize(swell * 0.30 + (crosswind[0] + crosswind[1]) * 0.67),
     );
     let freqs = array<f32, 4>(0.62, 1.15, 2.05, 3.40);
     let amps = array<f32, 4>(0.065, 0.042, 0.024, 0.013);
     let speeds = array<f32, 4>(1.65, 2.10, 2.85, 3.60);
 
-    var grad = vec2<f32>(0.0, 0.0);
+    var grad = vec3<f32>(0.0);
     for (var i = 0u; i < 4u; i += 1u) {
         let d = dirs[i];
         let k = freqs[i];
         let a = amps[i] * amp_scale;
-        let phase = dot(uv, d) * k + params.time_s * speeds[i];
+        let phase = dot(p, d) * k - params.time_s * speeds[i];
         // Analytic Gerstner slope derivative.
         let slope = k * a * cos(phase);
         grad += d * slope;
@@ -119,11 +105,11 @@ fn radial_gerstner_normal(world_pos: vec3<f32>, r_hat: vec3<f32>) -> vec3<f32> {
     if (cap_fade > 1e-3) {
         let c1 = dirs[1];
         let c2 = dirs[3];
-        grad += c1 * (6.6 * 0.0045 * cap_fade * cos(dot(uv, c1) * 6.6 + params.time_s * 4.4));
-        grad += c2 * (11.2 * 0.0028 * cap_fade * cos(dot(uv, c2) * 11.2 - params.time_s * 5.2));
+        grad += c1 * (6.6 * 0.0045 * cap_fade * cos(dot(p, c1) * 6.6 - params.time_s * 4.4));
+        grad += c2 * (11.2 * 0.0028 * cap_fade * cos(dot(p, c2) * 11.2 - params.time_s * 5.2));
     }
 
-    return normalize(r_hat - t_axis * grad.x - b_axis * grad.y);
+    return normalize(r_hat - (grad - r_hat * dot(grad, r_hat)));
 }
 
 /// Exact unpolarized dielectric Fresnel reflectance for `n1 -> n2`.
@@ -150,13 +136,16 @@ fn trace_water_medium(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> Water
     }
 
     let step_sign = vec3<i32>(axis_sign(dir.x), axis_sign(dir.y), axis_sign(dir.z));
+    let base = vec3<i32>(floor(origin));
+    let frac = fract(origin);
+    let active_axis = abs(dir) > vec3<f32>(1e-6);
+    let inv = 1.0 / select(vec3<f32>(1.0), dir, active_axis);
     var t = 0.0;
     var normal = vec3<i32>(0, 1, 0);
     var cache = empty_chunk_cache();
 
     for (var i = 0u; i < MAX_WATER_STEPS; i += 1u) {
-        let probe = origin + dir * (t + 1e-3);
-        let voxel = vec3<i32>(floor(probe));
+        let voxel = base + vec3<i32>(floor(frac + dir * (t + 1e-4)));
         let sample = sample_scene_cached_lod(voxel, &cache, SCENE_LOD_L2);
 
         if (sample.material == 0u) {
@@ -166,21 +155,10 @@ fn trace_water_medium(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> Water
             return WaterTraceHit(1u, voxel, normal, t, sample.material);
         }
 
-        // Advance one voxel along DDA inside water.
-        let cell = voxel;
-        var t_axis = vec3<f32>(1e30, 1e30, 1e30);
-        if (abs(dir.x) > 1e-6) {
-            let bound = select(f32(cell.x), f32(cell.x + 1), dir.x > 0.0);
-            t_axis.x = (bound - origin.x) / dir.x;
-        }
-        if (abs(dir.y) > 1e-6) {
-            let bound = select(f32(cell.y), f32(cell.y + 1), dir.y > 0.0);
-            t_axis.y = (bound - origin.y) / dir.y;
-        }
-        if (abs(dir.z) > 1e-6) {
-            let bound = select(f32(cell.z), f32(cell.z + 1), dir.z > 0.0);
-            t_axis.z = (bound - origin.z) / dir.z;
-        }
+        // Keep fractional distances local, even on a large planet.
+        let cell = voxel & vec3<i32>(~(sample.skip - 1));
+        let bound = select(cell, cell + vec3<i32>(sample.skip), dir > vec3<f32>(0.0));
+        let t_axis = select(vec3<f32>(1e30), (vec3<f32>(bound - base) - frac) * inv, active_axis);
 
         var t_next = 0.0;
         if (t_axis.x <= t_axis.y && t_axis.x <= t_axis.z) {
@@ -209,9 +187,9 @@ fn underwater_caustics(world_pos: vec3<f32>, r_hat: vec3<f32>, sun: vec3<f32>, d
     if (sun_up <= 0.02) {
         return 0.0;
     }
-    let frame = radial_tangent_frame(r_hat);
+    let frame = basis_around(sun);
     // Project along sunlight direction so caustics slant with solar angle.
-    let projected = world_pos - sun * (depth_m / max(sun_up, 0.25));
+    let projected = (world_pos - camera_origin()) - atmo.planet_center_radius.xyz;
     let uv = vec2<f32>(dot(projected, frame[0]), dot(projected, frame[1]));
     let t = params.time_s * 1.4;
     let w1 = sin(uv.x * 2.3 + t) * cos(uv.y * 2.1 - t * 0.8);
@@ -313,7 +291,10 @@ fn shade_submerged(
 
     // Physical shadow + Beer-Lambert water-column transmittance toward the sun so
     // submerged terrain under trees, cliffs, or caves stays properly shadowed.
-    let sun_vis = trace_shadow_transmittance(hit_pos + n * 0.025, sun, 64.0);
+    var sun_vis = vec3<f32>(0.0);
+    if (n_dot_l * daylight > 0.0) {
+        sun_vis = trace_shadow_transmittance(hit_pos + n * 0.025, sun, 64.0);
+    }
     let caustics = underwater_caustics(hit_pos, r_hat, sun, d);
     let direct = (albedo / SKY_PI) * atmo.solar_irradiance_alt.rgb * sun_vis * daylight
         * (n_dot_l * (0.75 + 1.45 * caustics));
@@ -354,27 +335,48 @@ fn trace_water_above_surface(
 }
 
 var<workgroup> wg_cam_underwater: u32;
+var<workgroup> wg_cam_sun_vis: vec3<f32>;
 
-@compute @workgroup_size(8, 8, 1)
+// Each lane group covers one position in all 32 quads of a 16x8 tile.
+// Rotate the first group through the quad so temporal reconstruction sees
+// every secondary ray. Edges, camera cuts and unjittered frames trace fully.
+struct WaterLight {
+    reflected: vec3<f32>,
+    refracted: vec3<f32>,
+    visibility: vec3<f32>,
+    bed_distance: f32,
+    surface: vec3<f32>,
+    face: vec3<u32>,
+}
+var<workgroup> quad_light: array<WaterLight, 32>;
+
+@compute @workgroup_size(16, 8, 1)
 fn main(
-    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(workgroup_id) tile: vec3<u32>,
     @builtin(local_invocation_index) local_idx: u32,
 ) {
     let origin = camera_origin();
     if (local_idx == 0u) {
         let cam_voxel = vec3<i32>(floor(origin));
         let cam_mat = sample_scene(cam_voxel).material;
+        if (is_liquid_water(cam_mat)) {
+            wg_cam_sun_vis = trace_shadow_transmittance(origin, sun_dir(), 64.0);
+        }
         wg_cam_underwater = select(0u, 1u, is_liquid_water(cam_mat));
     }
-    workgroupBarrier();
-
-    if (gid.x >= params.width || gid.y >= params.height) {
-        return;
-    }
-    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let camera_underwater = wg_cam_underwater != 0u;
+    let camera_underwater = workgroupUniformLoad(&wg_cam_underwater) != 0u;
+    let quad = local_idx % 32u;
+    let root = tile.xy * vec2<u32>(16, 8) + vec2<u32>(quad % 8u, quad / 8u) * 2u;
+    let phase = params.frame_index % 4u;
+    let lane = (local_idx / 32u) ^ phase;
+    let gid = root + vec2<u32>(lane & 1u, lane >> 1u);
+    let valid = gid.x < params.width && gid.y < params.height;
+    let coord = vec2<i32>(gid);
 
     if (camera_underwater) {
+        if (!valid) {
+            return;
+        }
         let uv = jittered_screen_uv(gid.xy);
         let view = view_ray(uv);
         let r_hat = radial_up_at(origin);
@@ -383,7 +385,7 @@ fn main(
         let daylight = max(dot(sun, r_hat), 0.0);
         let cos_theta = clamp(dot(view, sun), -1.0, 1.0);
         let hg = henyey_greenstein(cos_theta, 0.72);
-        let cam_sun_vis = trace_shadow_transmittance(origin, sun, 64.0);
+        let cam_sun_vis = wg_cam_sun_vis;
         let cam_vis_luma = dot(cam_sun_vis, vec3<f32>(0.2126, 0.7152, 0.0722));
         let fog_radiance = WATER_SCATTER_TINT * (0.14 + 1.15 * daylight * cam_vis_luma) * (0.65 + 1.8 * hg);
 
@@ -470,41 +472,91 @@ fn main(
         return;
     }
 
-    // Above-water pixel: check material id first to skip 16 B `pos_depth_in`
-    // loads and view-ray reconstruction on all dry-land and sky pixels.
-    let normal_material = textureLoad(normal_material_in, coord, 0);
-    let material = unpack_gbuffer_material(normal_material.w);
-    if (!is_liquid_water(material)) {
-        let passthrough = textureLoad(hdr_in, coord, 0);
-        textureStore(hdr_out, coord, passthrough);
-        return;
-    }
-
-    let pos_depth = textureLoad(pos_depth_in, coord, 0);
-    if (pos_depth.w <= 0.0) {
-        let passthrough = textureLoad(hdr_in, coord, 0);
-        textureStore(hdr_out, coord, passthrough);
-        return;
-    }
-
-    let uv = jittered_screen_uv(gid.xy);
-    let view = view_ray(uv);
-
-    let entry_pos = origin + view * pos_depth.w;
-    let r_hat = radial_up_at(entry_pos);
-    let n_wave = radial_gerstner_normal(entry_pos, r_hat);
-
-    // Ensure wave normal faces the viewer on the air side.
-    let n = select(n_wave, -n_wave, dot(n_wave, -view) < 0.0);
-    let cos_v = max(dot(-view, n), 0.001);
-    let fresnel = fresnel_dielectric_exact(cos_v, IOR_AIR, IOR_WATER);
-
-    // Reflection: trace scene geometry (trees, cliffs) before sky fallback,
-    // plus shadow-gated GGX microfacet solar glint on wave facets.
-    let refl_dir = reflect(view, n);
-    let reflected_col = trace_water_above_surface(entry_pos, refl_dir, n, r_hat);
+    // Keep all invocations alive through the exchange, including partial
+    // tiles at the edge of a dynamically sized viewport.
+    let limit = vec2<u32>(params.width, params.height) - vec2<u32>(1u);
+    let sample_coord = min(gid, limit);
+    let normal_material = textureLoad(normal_material_in, sample_coord, 0);
+    let water = valid && is_liquid_water(unpack_gbuffer_material(normal_material.w));
+    var light: WaterLight;
+    var reuse_light = false;
+    var n = vec3<f32>(0.0);
+    var r_hat = vec3<f32>(0.0);
+    var view = vec3<f32>(0.0);
+    var pos_depth = vec4<f32>(0.0);
     let sun = sun_dir();
-    let surf_sun_vis = trace_shadow_transmittance(entry_pos + n * 0.03, sun, 96.0);
+    if (water) {
+        pos_depth = textureLoad(pos_depth_in, coord, 0);
+        view = view_ray(jittered_screen_uv(gid));
+        let entry_pos = origin + view * pos_depth.w;
+        r_hat = radial_up_at(entry_pos);
+        let face = decode_normal(normal_material.xyz);
+        n = face;
+        if (dot(face, r_hat) > 0.5) {
+            n = radial_gerstner_normal(entry_pos, r_hat);
+        }
+        n = select(n, -n, dot(n, -view) < 0.0);
+        let leader = root + vec2<u32>(phase & 1u, phase >> 1u);
+        if (local_idx >= 32u && params.history_valid != 0u && params.reflection_bounces == 1u
+            && (params.jitter_x != 0.0 || params.jitter_y != 0.0) && all(leader <= limit)) {
+            let other = textureLoad(normal_material_in, leader, 0);
+            let delta = textureLoad(pos_depth_in, leader, 0).xyz - pos_depth.xyz;
+            // Reject separate water levels and grazing rays spanning more
+            // than a quarter voxel, even if the two face normals agree.
+            reuse_light = all(other == normal_material) && abs(dot(delta, face)) < 0.01
+                && dot(delta, delta) < 0.0625;
+        }
+        if (!reuse_light) {
+            light.reflected = trace_water_above_surface(entry_pos, reflect(view, n), n, r_hat);
+            light.visibility = trace_shadow_transmittance(entry_pos + n * 0.03, sun, 96.0);
+            let refr_dir = normalize(refract(view, n, IOR_AIR / IOR_WATER));
+            let refr_origin = entry_pos + refr_dir * 0.06;
+            let hit = trace_water_medium(refr_origin, refr_dir, MAX_WATER_TRACE_DIST);
+            light.refracted = shade_submerged(hit, refr_origin, refr_dir, r_hat, light.visibility);
+            light.bed_distance = select(MAX_WATER_TRACE_DIST, hit.distance, hit.kind == 1u);
+            if (local_idx < 32u) {
+                light.surface = pos_depth.xyz;
+                light.face = normal_material.xyz;
+                quad_light[quad] = light;
+            }
+        }
+    }
+    workgroupBarrier();
+    if (!valid) {
+        return;
+    }
+    if (!water) {
+        textureStore(hdr_out, coord, textureLoad(hdr_in, coord, 0));
+        return;
+    }
+    if (reuse_light) {
+        light = quad_light[quad];
+        // Interpolate between neighbouring ray samples on the same plane.
+        // Never filter across a shoreline, a step, or a workgroup boundary.
+        let direction = vec2<i32>(gid) - vec2<i32>(root + vec2<u32>(phase & 1u, phase >> 1u));
+        let q = vec2<i32>(i32(quad % 8u), i32(quad / 8u));
+        var count = 1.0;
+        for (var i = 1; i < 4; i++) {
+            let delta_q = direction * vec2<i32>(i & 1, i >> 1);
+            let tap = q + delta_q;
+            if ((i == 3 && any(direction == vec2<i32>(0))) || all(delta_q == vec2<i32>(0)) || any(tap < vec2<i32>(0)) || any(tap >= vec2<i32>(8, 4))) {
+                continue;
+            }
+            let other = quad_light[tap.y * 8 + tap.x];
+            let delta = other.surface - pos_depth.xyz;
+            if (all(other.face == normal_material.xyz) && dot(delta, delta) < 0.0625) {
+                light.reflected += other.reflected;
+                light.refracted += other.refracted;
+                light.visibility += other.visibility;
+                count += 1.0;
+            }
+        }
+        light.reflected /= count;
+        light.refracted /= count;
+        light.visibility /= count;
+    }
+    let fresnel = fresnel_dielectric_exact(max(dot(-view, n), 0.001), IOR_AIR, IOR_WATER);
+    let surf_sun_vis = light.visibility;
     let half_vec = normalize(sun - view);
     let n_dot_h = max(dot(n, half_vec), 0.0);
     let n_dot_l = max(dot(n, sun), 0.0);
@@ -518,20 +570,14 @@ fn main(
         * n_dot_l
         * max(dot(sun, r_hat), 0.0);
 
-    // Secondary Snell refraction ray from water entry into submerged S64 geometry.
-    let refr_dir = normalize(refract(view, n, IOR_AIR / IOR_WATER));
-    let refr_origin = entry_pos + refr_dir * 0.06;
-    let refr_hit = trace_water_medium(refr_origin, refr_dir, MAX_WATER_TRACE_DIST);
-    let refracted_col = shade_submerged(refr_hit, refr_origin, refr_dir, r_hat, surf_sun_vis);
-
-    var water_col = mix(refracted_col, reflected_col, fresnel) + sun_glint * (0.20 + 0.80 * fresnel);
+    var water_col = mix(light.refracted, light.reflected, fresnel) + sun_glint * (0.20 + 0.80 * fresnel);
 
     // Subtle organic shoreline contact foam where shallow water meets solid terrain.
-    if (refr_hit.kind == 1u && refr_hit.distance < 0.55) {
-        let frame = radial_tangent_frame(r_hat);
-        let foam_uv = vec2<f32>(dot(entry_pos, frame[0]), dot(entry_pos, frame[1]));
+    if (light.bed_distance < 0.55) {
+        let shore_pos = pos_depth.xyz - atmo.planet_center_radius.xyz;
+        let foam_uv = shore_pos.xz + shore_pos.y * vec2<f32>(0.6, 0.8);
         let foam_wave = 0.5 + 0.5 * sin(foam_uv.x * 5.2 + params.time_s * 1.9 + sin(foam_uv.y * 4.1 - params.time_s * 1.4));
-        let shore = smoothstep(0.55, 0.04, refr_hit.distance) * smoothstep(0.32, 0.82, foam_wave);
+        let shore = (1.0 - smoothstep(0.04, 0.55, light.bed_distance)) * smoothstep(0.32, 0.82, foam_wave);
         let foam_lit = (atmo.solar_irradiance_alt.rgb * surf_sun_vis * max(dot(sun, r_hat), 0.0) * 0.22
             + water_sky_sample(r_hat, r_hat) * 0.35);
         water_col = mix(water_col, foam_lit, shore * 0.58);

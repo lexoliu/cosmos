@@ -119,15 +119,11 @@ fn upsample_half_lighting(
 ) -> HalfLighting {
     let size = half_render_size(params.width, params.height);
     let half_limit = vec2<i32>(max(i32(size.x) - 1, 0), max(i32(size.y) - 1, 0));
-    let lo = vec2<i32>(min(coord.x / 2, half_limit.x), min(coord.y / 2, half_limit.y));
-    let hi = vec2<i32>(min(lo.x + 1, half_limit.x), min(lo.y + 1, half_limit.y));
-
-    let taps = array<vec2<i32>, 4>(
-        lo,
-        vec2<i32>(hi.x, lo.y),
-        vec2<i32>(lo.x, hi.y),
-        hi,
-    );
+    // The half-resolution passes sample full coordinates 2*h + 1.
+    // Odd pixels coincide with a sample, even pixels lie halfway between.
+    let lo = clamp((coord - vec2<i32>(1)) / 2, vec2<i32>(0), half_limit);
+    let hi = min(coord / 2, half_limit);
+    let span = hi - lo + vec2<i32>(1);
 
     var gi_acc = vec3<f32>(0.0);
     var refl_acc = vec3<f32>(0.0);
@@ -135,8 +131,8 @@ fn upsample_half_lighting(
     var weight_sum = 0.0;
     let inv_depth = 1.0 / max(centre_depth, 0.25);
 
-    for (var i = 0u; i < 4u; i += 1u) {
-        let half_tap = taps[i];
+    for (var i = 0; i < span.x * span.y; i += 1) {
+        let half_tap = lo + vec2<i32>(i % span.x, i / span.x);
         let tap_nd = textureLoad(half_nd_in, half_tap, 0);
         if (tap_nd.w <= 0.0) {
             continue;
@@ -161,11 +157,8 @@ fn upsample_half_lighting(
         let inv_w = 1.0 / weight_sum;
         return HalfLighting(gi_acc * inv_w, refl_acc * inv_w, sss_acc * inv_w);
     }
-    return HalfLighting(
-        textureLoad(gi_in, lo, 0).rgb,
-        select(vec3<f32>(0.0), textureLoad(reflect_in, lo, 0).rgb, need_reflect),
-        select(vec3<f32>(0.0), textureLoad(sss_in, lo, 0).rgb, need_sss),
-    );
+    // No compatible neighbour on this surface. Do not leak light through it.
+    return HalfLighting(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -251,7 +244,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Unified half-resolution bilateral upsample for GI, specular reflections,
     // and subsurface scattering (reads 8 B/texel `half_nd_in` once per tap).
-    let need_reflect = metallic > 0.0 || roughness < 0.5;
+    let need_reflect = metallic > 0.0 || material_roughness_of(material) < 0.5;
     let need_sss = material_subsurface_of(material) > 0.01;
     let half_lit = upsample_half_lighting(coord, pos_depth.w, geometric, need_reflect, need_sss);
 

@@ -760,7 +760,7 @@ fn collect_lateral_liquid_equalizations(
                 }
 
                 let r_self = radial_altitude_m(pos, config.gravity);
-                let phi_self = hydrostatic_potential_m(pos, voxel.fluid_level, config.gravity);
+                let phi_self = (f64::from(level) / 255.0).mul_add(VOXEL_LENGTH_M, r_self);
                 let mut targets: Vec<(WorldPos, f64, usize)> = Vec::new();
                 let mut sum_phi_neighbors = 0.0f64;
                 let mut total_free_cap = 0usize;
@@ -791,7 +791,7 @@ fn collect_lateral_liquid_equalizations(
                     } else {
                         0
                     };
-                    let phi_n = hydrostatic_potential_m(n_pos, n_level, config.gravity);
+                    let phi_n = (f64::from(n_level) / 255.0).mul_add(VOXEL_LENGTH_M, r_n);
                     let delta_phi = phi_self - phi_n;
                     if delta_phi <= 1e-6 {
                         continue;
@@ -986,12 +986,58 @@ fn apply_density_swaps(
     applied
 }
 
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::too_many_lines
-)]
+/// Fill the lowest available volume quanta first. Each cell contributes 255
+/// successive slots, spaced 1/255 m apart. A common integer head includes
+/// all slots below it, even when some cells have drained or reached capacity.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn settle_surface(component: &[(WorldPos, f64, u8)]) -> Vec<(WorldPos, u8)> {
+    let total: usize = component
+        .iter()
+        .map(|&(_, _, level)| usize::from(level))
+        .sum();
+    let bottom = component.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+    let beds: Vec<_> = component
+        .iter()
+        .map(|c| (c.1 - bottom) * f64::from(u8::MAX) / VOXEL_LENGTH_M)
+        .collect();
+    // Rust's saturating float-to-u8 conversion implements the cell bounds.
+    let level = |head: u16, bed: f64| (f64::from(head) - bed.ceil()) as u8;
+    let mut low = 0;
+    // The shell spans at most one metre of bed elevation plus one metre of water.
+    let mut high = 2 * u16::from(u8::MAX) + 1;
+    while high - low > 1 {
+        let mid = u16::midpoint(low, high);
+        let filled: usize = beds.iter().map(|&bed| usize::from(level(mid, bed))).sum();
+        if filled <= total {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let mut remaining = total;
+    let mut candidates = Vec::new();
+    let mut cells = Vec::with_capacity(component.len());
+    for (index, (&(pos, _, _), bed)) in component.iter().zip(beds).enumerate() {
+        let fill = level(low, bed);
+        remaining -= usize::from(fill);
+        cells.push((pos, fill));
+        if level(high, bed) > fill {
+            candidates.push((bed + f64::from(fill), index));
+        }
+    }
+    if remaining > 0 {
+        // The next head adds strictly more than the remainder. Break ties
+        // by deterministic BFS order, independent of worker completion time.
+        let (lowest, _, _) = candidates.select_nth_unstable_by(remaining, |a, b| {
+            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+        });
+        for &mut (_, index) in lowest {
+            cells[index].1 += 1;
+        }
+    }
+    cells
+}
+
 fn collect_equipotential_sets(
     world: &VoxelWorld,
     sorted_coords: &[ChunkCoord],
@@ -1009,12 +1055,14 @@ fn collect_equipotential_sets(
         let Some(chunk) = world.get_chunk(coord) else {
             continue;
         };
-        for index in 0..CHUNK_VOLUME {
-            let local = LocalPos::from_index(index);
-            let start = coord.to_world_pos(local);
-            if visited.contains(&start) {
+        let Some(ext) = chunk.ext.as_deref() else {
+            continue;
+        };
+        for (index, &level) in ext.fluid_level.iter().enumerate() {
+            if level == 0 {
                 continue;
             }
+            let local = LocalPos::from_index(index);
             let start_voxel = chunk.get(local);
             let Some(species) = voxel_fluid_species(start_voxel, materials) else {
                 continue;
@@ -1023,10 +1071,13 @@ fn collect_equipotential_sets(
                 continue;
             }
 
+            let start = coord.to_world_pos(local);
+            if !visited.insert(start) {
+                continue;
+            }
             let r_start = radial_altitude_m(start, gravity);
             let mut queue = VecDeque::new();
             queue.push_back(start);
-            visited.insert(start);
             let mut component: Vec<(WorldPos, f64, u8)> = Vec::new();
 
             while let Some(pos) = queue.pop_front() {
@@ -1036,10 +1087,10 @@ fn collect_equipotential_sets(
                 }
                 let r_pos = radial_altitude_m(pos, gravity);
                 component.push((pos, r_pos, voxel.fluid_level));
-                if component.len() >= MAX_EQUIPOTENTIAL_CELLS {
-                    break;
-                }
                 for dir in Direction::all() {
+                    if component.len() + queue.len() >= MAX_EQUIPOTENTIAL_CELLS {
+                        break;
+                    }
                     let n_pos = neighbor_pos(pos, dir);
                     if visited.contains(&n_pos) {
                         continue;
@@ -1062,85 +1113,14 @@ fn collect_equipotential_sets(
                 continue;
             }
 
-            // Sort component deterministically by Morton code.
-            component.sort_unstable_by_key(|(p, _, _)| world_pos_morton_code(*p));
-
-            let n = component.len();
-            let total_levels: usize = component.iter().map(|(_, _, lvl)| usize::from(*lvl)).sum();
-            let phi_avg: f64 = component
-                .iter()
-                .map(|(_, r, lvl)| (f64::from(*lvl) / 255.0).mul_add(VOXEL_LENGTH_M, *r))
-                .sum::<f64>()
-                / (n as f64);
-
-            let mut ideals = Vec::with_capacity(n);
-            let mut assigned = Vec::with_capacity(n);
-            let mut sum_assigned = 0usize;
-
-            for &(_, r, _) in &component {
-                let ideal = ((phi_avg - r) * 255.0).clamp(0.0, 255.0);
-                let base = ideal.floor() as u8;
-                ideals.push(ideal);
-                assigned.push(base);
-                sum_assigned += usize::from(base);
-            }
-
-            // Conserve exact integer total_levels while honouring radial equipotential.
-            if sum_assigned < total_levels {
-                let mut rem = total_levels - sum_assigned;
-                let mut order: Vec<usize> = (0..n).collect();
-                order.sort_by(|&a, &b| {
-                    let fa = ideals[a] - f64::from(assigned[a]);
-                    let fb = ideals[b] - f64::from(assigned[b]);
-                    fb.total_cmp(&fa).then_with(|| a.cmp(&b))
-                });
-                while rem > 0 {
-                    let mut progressed = false;
-                    for &idx in &order {
-                        if assigned[idx] < u8::MAX {
-                            assigned[idx] += 1;
-                            rem -= 1;
-                            progressed = true;
-                            if rem == 0 {
-                                break;
-                            }
-                        }
-                    }
-                    if !progressed {
-                        break;
-                    }
-                }
-            } else if sum_assigned > total_levels {
-                let mut excess = sum_assigned - total_levels;
-                let mut order: Vec<usize> = (0..n).collect();
-                order.sort_by(|&a, &b| {
-                    let fa = ideals[a] - f64::from(assigned[a]);
-                    let fb = ideals[b] - f64::from(assigned[b]);
-                    fa.total_cmp(&fb).then_with(|| a.cmp(&b))
-                });
-                while excess > 0 {
-                    let mut progressed = false;
-                    for &idx in &order {
-                        if assigned[idx] > 0 {
-                            assigned[idx] -= 1;
-                            excess -= 1;
-                            progressed = true;
-                            if excess == 0 {
-                                break;
-                            }
-                        }
-                    }
-                    if !progressed {
-                        break;
-                    }
-                }
-            }
-
-            let cells: Vec<(WorldPos, u8)> = component
-                .into_iter()
-                .zip(assigned)
-                .map(|((pos, _, _), lvl)| (pos, lvl))
-                .collect();
+            let cells = if component.iter().all(|c| c.2 == u8::MAX) {
+                component
+                    .into_iter()
+                    .map(|(pos, _, level)| (pos, level))
+                    .collect()
+            } else {
+                settle_surface(&component)
+            };
             sets.push(FluidLevelSet { species, cells });
         }
     }
@@ -1639,6 +1619,41 @@ mod tests {
             u32::from(u8::MAX) * 2,
             "liquid flow through air must conserve total water mass"
         );
+    }
+
+    #[test]
+    fn sloping_shore_conserves_volume_at_dry_and_saturated_bounds() {
+        let beds = [0.0, 0.2, 0.4, 0.6, 0.8];
+        for fill in [1, 40, 128, 230, 254] {
+            let component: Vec<_> = beds
+                .iter()
+                .enumerate()
+                .map(|(x, &r)| {
+                    (
+                        WorldPos {
+                            x: i64::try_from(x).unwrap(),
+                            y: 0,
+                            z: 0,
+                        },
+                        r,
+                        fill,
+                    )
+                })
+                .collect();
+            let cells = super::settle_surface(&component);
+            let volume: usize = cells.iter().map(|c| usize::from(c.1)).sum();
+            assert_eq!(volume, beds.len() * usize::from(fill));
+            for (i, &(_, a)) in cells.iter().enumerate() {
+                for (j, &(_, b)) in cells.iter().enumerate() {
+                    if a > 0 && b < u8::MAX {
+                        assert!(
+                            f64::mul_add(beds[i], 255.0, f64::from(a))
+                                <= f64::mul_add(beds[j], 255.0, f64::from(b)) + 1.000_001
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

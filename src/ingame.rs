@@ -87,6 +87,8 @@ use crate::scripting::{
 pub const QUICKBAR_SIZE: usize = HOTBAR_SIZE;
 /// Default starting and maximum value for survival meters.
 pub const DEFAULT_SURVIVAL_VALUE: u16 = 100;
+const FAUNA_TICK_RATE: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(cosmos_engine::TICK_RATE_HZ).expect("positive simulation rate");
 const MAX_BUILD_BRUSH_DIMENSION: u8 = 8;
 const MAX_BLUEPRINT_DIMENSION: u16 = {
     assert!(CHUNK_SIZE <= u16::MAX as usize);
@@ -6932,6 +6934,7 @@ impl InGameSession {
                     id,
                     creature.home,
                     self.world_tick,
+                    FAUNA_TICK_RATE,
                     radius,
                 );
                 self.move_creature_actor(id, target)
@@ -7235,7 +7238,7 @@ impl InGameSession {
                 .creatures()
                 .get_by_name(&snapshot.species_name)
                 .expect("registered creature");
-            if !cosmos_engine::fauna::movement_due(def, id, self.world_tick) {
+            if !cosmos_engine::fauna::movement_due(def, id, self.world_tick, FAUNA_TICK_RATE) {
                 continue;
             }
             let def = def.clone();
@@ -7775,14 +7778,17 @@ mod tests {
         let planet = planets.get_by_name("start").expect("starter");
         let animals = creatures();
         let wolf = animals.get_by_name("wolf").expect("wolf");
-        // 6.5 m/s over two seconds at 20 Hz, independent of actor phase.
-        for id in 1..=8 {
-            assert_eq!(
-                (1..=40)
-                    .filter(|&tick| movement_due(wolf, id, tick))
-                    .count(),
-                13
-            );
+        // 6.5 m/s over two seconds, independent of actor phase or tick rate.
+        for hz in [20, 40] {
+            let rate = std::num::NonZeroU32::new(hz).unwrap();
+            for id in 1..=8 {
+                assert_eq!(
+                    (1..=2 * u64::from(hz))
+                        .filter(|&tick| movement_due(wolf, id, tick, rate))
+                        .count(),
+                    13
+                );
+            }
         }
         for axis in 0..3 {
             for sign in [-1, 1] {

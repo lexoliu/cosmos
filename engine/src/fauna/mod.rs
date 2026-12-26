@@ -1000,15 +1000,18 @@ pub fn chunk_spawn_rng_u64(world_seed: u64, coord: ChunkCoord, tick: u64, salt: 
 
 /// Schedule one-metre steps at species speed, staggering actors over the tick.
 #[must_use]
-pub fn movement_due(def: &CreatureDef, id: u64, tick: u64) -> bool {
-    // Millimetres per tick retain fractional speeds without accumulating drift.
+pub fn movement_due(def: &CreatureDef, id: u64, tick: u64, rate: std::num::NonZeroU32) -> bool {
+    // Millimetres per second retain fractional speeds without accumulating drift.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "positive species speeds in millimetres per tick"
+        reason = "positive species speeds in millimetres per second"
     )]
-    let stride = (def.stats.speed * crate::TICK_DT_SECONDS * 1000.0).round() as u64;
-    (tick.wrapping_add(id) % 1000) * stride % 1000 < stride
+    let speed = (def.stats.speed * 1000.0).round() as u64;
+    let period = u64::from(rate.get()) * 1000;
+    // Actor IDs and simulation ticks both start at one.
+    let phase = tick.wrapping_sub(1).wrapping_add(id.wrapping_sub(1)) % period;
+    phase * speed % period < speed
 }
 
 /// Neighbouring steps in order of progress toward a target, in the local gravity frame.
@@ -1074,9 +1077,10 @@ pub fn wander_target(
     id: u64,
     home: WorldPos,
     tick: u64,
+    rate: std::num::NonZeroU32,
     radius: f32,
 ) -> WorldPos {
-    let epoch = tick / (u64::from(crate::TICK_RATE_HZ) * 4);
+    let epoch = tick / (u64::from(rate.get()) * 4);
     let bits = chunk_spawn_rng_u64(
         planet.seed ^ id,
         home.to_chunk_and_local().0,

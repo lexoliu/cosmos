@@ -3859,7 +3859,12 @@ impl Server {
                 .creatures()
                 .get_by_name(&creature.species_name)
                 .expect("registered creature");
-            if !cosmos_engine::fauna::movement_due(def, creature.id, self.tick.0) {
+            if !cosmos_engine::fauna::movement_due(
+                def,
+                creature.id,
+                self.tick.0,
+                self.config.tick_rate_hz,
+            ) {
                 continue;
             }
             let def = def.clone();
@@ -3889,6 +3894,7 @@ impl Server {
                             creature.id,
                             creature.home,
                             self.tick.0,
+                            self.config.tick_rate_hz,
                             def.senses.sight_range,
                         )
                     },

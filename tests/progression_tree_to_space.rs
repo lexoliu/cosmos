@@ -465,7 +465,13 @@ fn full_progression_tree_to_space_and_second_planet() {
 
     // Place workbench -> right-click opens crafting modal -> craft iron_pickaxe (`iron_age`),
     // steam_engine (`industrial_revolution`), generator, wire, solar_panel, assembler, space_suit.
-    let wb_pos = offset(origin, 0, 0, 2);
+    // Leave nearby animals and their inventory drops out of the crafting fixture.
+    let animals = session.creature_render_snapshots();
+    let wb_pos = [(0, 2), (0, 1), (1, -1), (-1, -1)]
+        .into_iter()
+        .map(|(x, z)| offset(origin, x, 0, z))
+        .find(|pos| animals.iter().all(|animal| animal.position != *pos))
+        .expect("unoccupied workbench site");
     place_solid_voxel(&mut session, wb_pos, "workbench");
     probe_at(&mut session, wb_pos);
     assert!(session.interact_target());
@@ -575,6 +581,11 @@ fn full_progression_tree_to_space_and_second_planet() {
 
     // Craft 3D printer at workbench, place adjacent to wire, print thruster & control seat.
     session.teleport_player_to(origin);
+    assert_eq!(
+        session.world_mut().get_voxel_lazy(wb_pos).material,
+        session.materials().id_of("workbench").unwrap(),
+        "workbench must survive machinery ticks at {wb_pos:?}"
+    );
     probe_at(&mut session, wb_pos);
     assert!(session.interact_target());
     let r_printer = recipe_id(&session, "craft_printer_3d");

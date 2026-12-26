@@ -997,3 +997,102 @@ pub fn chunk_spawn_rng_u64(world_seed: u64, coord: ChunkCoord, tick: u64, salt: 
     let b = digest.as_bytes();
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
+
+/// Schedule one-metre steps at species speed, staggering actors over the tick.
+#[must_use]
+pub fn movement_due(def: &CreatureDef, id: u64, tick: u64) -> bool {
+    // Millimetres per tick retain fractional speeds without accumulating drift.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "positive species speeds in millimetres per tick"
+    )]
+    let stride = (def.stats.speed * crate::TICK_DT_SECONDS * 1000.0).round() as u64;
+    (tick.wrapping_add(id) % 1000) * stride % 1000 < stride
+}
+
+/// Neighbouring steps in order of progress toward a target, in the local gravity frame.
+pub fn step_candidates(
+    planet: &cosmos_planet::PlanetDef,
+    def: &CreatureDef,
+    origin: WorldPos,
+    target: WorldPos,
+) -> impl Iterator<Item = WorldPos> + use<> {
+    let distance = |pos: WorldPos| squared_dist_i64(target, pos);
+    let mut candidates = Vec::with_capacity(12);
+    let grounded = matches!(
+        def.locomotion,
+        LocomotionType::Walking { .. } | LocomotionType::Climbing { .. }
+    );
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        for height in -1..=1 {
+            if grounded || height == 0 {
+                candidates.push(planet.habitat_offset(origin, dx, height, dz));
+            }
+        }
+    }
+    if !grounded {
+        for height in [-1, 1] {
+            candidates.push(planet.habitat_offset(origin, 0, height, 0));
+        }
+    }
+    let current = distance(origin);
+    candidates.retain(|&pos| distance(pos) < current);
+    candidates.sort_unstable_by_key(|&pos| (distance(pos), pos.x, pos.y, pos.z));
+    candidates.into_iter()
+}
+
+/// Face the tangent component of a ground step, including on steep slopes.
+///
+/// # Panics
+///
+/// Panics if the two positions are identical.
+#[must_use]
+pub fn step_facing(
+    planet: &cosmos_planet::PlanetDef,
+    origin: WorldPos,
+    next: WorldPos,
+) -> Direction {
+    let up = planet.radial_up_step(origin);
+    let delta = [next.x - origin.x, next.y - origin.y, next.z - origin.z];
+    let axis = (0..3)
+        .find(|&i| delta[i] != 0 && up[i] == 0)
+        .or_else(|| (0..3).find(|&i| delta[i] != 0))
+        .expect("step moves one voxel");
+    [
+        [Direction::NegX, Direction::PosX],
+        [Direction::NegY, Direction::PosY],
+        [Direction::NegZ, Direction::PosZ],
+    ][axis][usize::from(delta[axis] > 0)]
+}
+
+/// Hold a seeded local waypoint for four seconds so an animal can complete a stride.
+#[must_use]
+pub fn wander_target(
+    planet: &cosmos_planet::PlanetDef,
+    def: &CreatureDef,
+    id: u64,
+    home: WorldPos,
+    tick: u64,
+    radius: f32,
+) -> WorldPos {
+    let epoch = tick / (u64::from(crate::TICK_RATE_HZ) * 4);
+    let bits = chunk_spawn_rng_u64(
+        planet.seed ^ id,
+        home.to_chunk_and_local().0,
+        epoch,
+        &def.name,
+    );
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "local roaming radius rounded to voxel metres"
+    )]
+    let stride = radius.round().max(2.0) as i64;
+    let span = 2 * stride + 1;
+    planet.habitat_offset(
+        home,
+        bits.cast_signed().rem_euclid(span) - stride,
+        0,
+        bits.rotate_left(32).cast_signed().rem_euclid(span) - stride,
+    )
+}

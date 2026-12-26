@@ -9,7 +9,8 @@ use cosmos_core::crop::CropRegistry;
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::reaction::ReactionRegistry;
 use cosmos_industry::{
-    AgricultureConfig, ChunkAgriData, PowerGridState, PowerStepStats, step_agriculture,
+    AgricultureConfig, AgricultureContext, ChunkAgriData, PowerGridState, PowerStepStats,
+    step_agriculture_with_context,
 };
 use cosmos_physics::{
     BodyRegistry, CollisionMaterial, GravityField as PhysicsGravityField, GravitySource,
@@ -482,6 +483,10 @@ impl AuthoritativeSimulation {
     /// Executes the shared deterministic agriculture growth pass over `active_coords`
     /// (sorted canonically by `(x, y, z)`).
     #[allow(clippy::implicit_hasher)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared simulation inputs plus planet-relative lighting"
+    )]
     pub fn step_agriculture_chunks(
         voxels: &mut VoxelWorld,
         agriculture: &mut FxHashMap<ChunkCoord, ChunkAgriData>,
@@ -489,6 +494,7 @@ impl AuthoritativeSimulation {
         crops: &CropRegistry,
         materials: &MaterialRegistry,
         config: AgricultureConfig,
+        planet_center: WorldPos,
         mut dirty_masks: Option<&mut FxHashMap<ChunkCoord, L1DirtyMask>>,
     ) -> usize {
         if active_coords.is_empty() {
@@ -497,7 +503,18 @@ impl AuthoritativeSimulation {
         let mut sorted = active_coords.to_vec();
         sorted.sort_unstable_by_key(|c| (c.x, c.y, c.z));
         sorted.dedup();
-        let stats = step_agriculture(voxels, agriculture, &sorted, crops, materials, config);
+        let stats = step_agriculture_with_context(
+            voxels,
+            agriculture,
+            &sorted,
+            crops,
+            materials,
+            AgricultureContext {
+                planet_center: Some(planet_center),
+                lamp_emissions: None,
+            },
+            config,
+        );
         if stats.stage_advances > 0 {
             mark_dirty_all(&mut dirty_masks, &sorted);
         }

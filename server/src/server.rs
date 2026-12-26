@@ -2891,60 +2891,27 @@ impl Server {
             .active_planet
             .spawn_point
             .expect("active planet spawn point missing");
-        let anchor = self.ground_anchor(spawn);
-        let mut species = Vec::new();
-        for biome_name in &self.active_planet.biome_table {
-            let biome = self
-                .world
-                .biomes()
-                .get_by_name(biome_name)
-                .unwrap_or_else(|| panic!("active planet references missing biome {biome_name}"));
-            for creature in &biome.creature_species {
-                if !species.contains(creature) {
-                    species.push(creature.clone());
-                }
-            }
-        }
-        for species_name in species {
-            let def = self.creature_def(&species_name);
-            if !spawn_allows_planet_type_runtime(
-                &def.spawn_conditions,
-                self.active_planet.planet_kind.tag(),
-            ) {
-                continue;
-            }
-            if let Some(pos) = self.find_spawn_position(&def, anchor) {
+        for name in self.local_species(spawn) {
+            let def = self.creature_def(&name);
+            if let Some(pos) = self.find_spawn_position(&def, spawn) {
                 let _ = self.spawn_creature(&def, pos);
             }
         }
     }
 
-    /// The first free voxel above the ground in `column`.
-    ///
-    /// A planet's declared spawn point is a fixed altitude while the terrain
-    /// under it rides the noise, so the two can be tens of voxels apart. The
-    /// creature search that uses this anchor only looks a voxel or two up and
-    /// down, so anchoring it to the spawn point meant fauna simply failed to
-    /// spawn whenever the surface was not almost exactly there.
-    fn ground_anchor(&mut self, column: WorldPos) -> WorldPos {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "planet noise amplitude is bounded finite terrain height in metres"
-        )]
-        let reach = self.active_planet.noise_params.amplitude.ceil() as i64 + 8;
-        for offset in (-reach..=reach).rev() {
-            let probe = WorldPos {
-                y: column.y + offset,
-                ..column
-            };
-            if self.world.get_voxel_lazy(probe).material != 0 {
-                return WorldPos {
-                    y: probe.y + 1,
-                    ..column
-                };
-            }
-        }
-        column
+    fn local_species(&self, anchor: WorldPos) -> Vec<String> {
+        cosmos_planet::generator::surface_habitat(&self.active_planet, self.world.biomes(), anchor)
+            .biome
+            .creature_species
+            .iter()
+            .filter(|name| {
+                spawn_allows_planet_type_runtime(
+                    &self.creature_def(name).spawn_conditions,
+                    self.active_planet.planet_kind.tag(),
+                )
+            })
+            .cloned()
+            .collect()
     }
 
     fn creature_def(&self, species_name: &str) -> CreatureDef {
@@ -2956,49 +2923,73 @@ impl Server {
     }
 
     fn find_spawn_position(&mut self, def: &CreatureDef, anchor: WorldPos) -> Option<WorldPos> {
-        for radius in 2_i64..=8 {
-            for dz in -radius..=radius {
-                for dx in -radius..=radius {
-                    for dy in -1_i64..=2 {
-                        let pos = WorldPos {
-                            x: anchor.x + dx,
-                            y: anchor.y + dy,
-                            z: anchor.z + dz,
-                        };
-                        let voxel = self.world.get_voxel_lazy(pos);
-                        let below = self.world.get_voxel_lazy(WorldPos {
-                            x: pos.x,
-                            y: pos.y - 1,
-                            z: pos.z,
-                        });
-                        let head = self.world.get_voxel_lazy(WorldPos {
-                            x: pos.x,
-                            y: pos.y + 1,
-                            z: pos.z,
-                        });
-                        let fits = match def.locomotion {
-                            cosmos_core::creature::LocomotionType::Walking { .. }
-                            | cosmos_core::creature::LocomotionType::Climbing { .. } => {
-                                voxel.material == 0 && head.material == 0 && below.material != 0
-                            }
-                            cosmos_core::creature::LocomotionType::Flying { .. } => {
-                                voxel.material == 0 && below.material == 0
-                            }
-                            cosmos_core::creature::LocomotionType::Burrowing { .. } => {
-                                voxel.material != 0
-                            }
-                            cosmos_core::creature::LocomotionType::Aquatic { .. } => {
-                                voxel.material == self.active_planet.sea_material
-                            }
-                        };
-                        if fits {
-                            return Some(pos);
-                        }
-                    }
+        let roll = cosmos_engine::fauna::chunk_spawn_rng_u64(
+            self.active_planet.seed,
+            anchor.to_chunk_and_local().0,
+            self.tick.0,
+            &def.name,
+        );
+        let [low, high] = def.spawn_conditions.altitude_range;
+        let [cold, hot] = def.spawn_conditions.temperature_range;
+        for attempt in 0..32 {
+            let Some(column) = self.active_planet.habitat_column(
+                self.world.biomes(),
+                def,
+                anchor,
+                roll.rotate_left(attempt * 2),
+                true,
+            ) else {
+                continue;
+            };
+            for pos in column {
+                if !(low..=high).contains(&self.active_planet.altitude_m(pos))
+                    || !self.can_stand_at(def, pos)
+                {
+                    continue;
+                }
+                let habitat = cosmos_planet::generator::surface_habitat(
+                    &self.active_planet,
+                    self.world.biomes(),
+                    pos,
+                );
+                if habitat.biome.creature_species.contains(&def.name)
+                    && (cold..=hot).contains(&habitat.temperature_k)
+                {
+                    return Some(pos);
                 }
             }
         }
         None
+    }
+
+    fn can_stand_at(&mut self, def: &CreatureDef, pos: WorldPos) -> bool {
+        use cosmos_core::creature::LocomotionType;
+        let support = self.active_planet.habitat_offset(pos, 0, -1, 0);
+        let head = self.active_planet.habitat_offset(pos, 0, 1, 0);
+        let cell = self.world.get_voxel_lazy(pos);
+        if cell.material != 0
+            || self.players.iter().any(|player| {
+                player.connected && (player.position == pos || player.position == support)
+            })
+        {
+            return false;
+        }
+        let submerged = cell.fluid_level > 0 && cell.fluid_type == self.active_planet.sea_material;
+        match def.locomotion {
+            LocomotionType::Aquatic { .. } => submerged,
+            LocomotionType::Flying { .. } => !submerged,
+            LocomotionType::Walking { .. }
+            | LocomotionType::Climbing { .. }
+            | LocomotionType::Burrowing { .. } => {
+                !submerged
+                    && self.world.get_voxel_lazy(head).material == 0
+                    && self.world.get_voxel_lazy(support).material != 0
+                    && !self
+                        .creatures
+                        .iter()
+                        .any(|other| other.pose.position == support)
+            }
+        }
     }
 
     fn spawn_creature(&mut self, def: &CreatureDef, pos: WorldPos) -> ServerCreatureState {
@@ -3809,6 +3800,7 @@ impl Server {
             &self.crops,
             &self.materials,
             AgricultureConfig::default(),
+            self.active_planet.center,
             None,
         );
     }
@@ -3829,19 +3821,7 @@ impl Server {
                 },
                 |player| player.position,
             );
-        let mut species = Vec::new();
-        for biome_name in &self.active_planet.biome_table {
-            let biome = self
-                .world
-                .biomes()
-                .get_by_name(biome_name)
-                .unwrap_or_else(|| panic!("active planet references missing biome {biome_name}"));
-            for creature in &biome.creature_species {
-                if !species.contains(creature) {
-                    species.push(creature.clone());
-                }
-            }
-        }
+        let species = self.local_species(anchor);
         let mut outgoing = Vec::new();
         for species_name in species {
             if self
@@ -3852,12 +3832,6 @@ impl Server {
                 continue;
             }
             let def = self.creature_def(&species_name);
-            if !spawn_allows_planet_type_runtime(
-                &def.spawn_conditions,
-                self.active_planet.planet_kind.tag(),
-            ) {
-                continue;
-            }
             if let Some(pos) = self.find_spawn_position(&def, anchor) {
                 let creature = self.spawn_creature(&def, pos);
                 outgoing.push(
@@ -3879,32 +3853,70 @@ impl Server {
     fn tick_creatures(&mut self) -> Vec<RoutedPacket<ServerPacket>> {
         let mut outgoing = Vec::new();
         for index in 0..self.creatures.len() {
-            let mut creature = self.creatures[index].clone();
+            let creature = &self.creatures[index];
+            let def = self
+                .world
+                .creatures()
+                .get_by_name(&creature.species_name)
+                .expect("registered creature");
+            if !cosmos_engine::fauna::movement_due(def, creature.id, self.tick.0) {
+                continue;
+            }
+            let def = def.clone();
+            let mut creature = creature.clone();
             let origin = creature.pose.position;
-            let target = self
+            let nearest = self
                 .players
                 .iter()
                 .filter(|player| player.connected)
-                .min_by_key(|player| {
-                    (player.position.x - origin.x).abs()
-                        + (player.position.y - origin.y).abs()
-                        + (player.position.z - origin.z).abs()
+                .map(|player| player.position)
+                .min_by_key(|p| {
+                    (p.x - origin.x).pow(2) + (p.y - origin.y).pow(2) + (p.z - origin.z).pow(2)
+                });
+            let target = nearest
+                .filter(|p| {
+                    #[expect(clippy::cast_precision_loss, reason = "local sight range in metres")]
+                    let distance_sq = ((p.x - origin.x).pow(2)
+                        + (p.y - origin.y).pow(2)
+                        + (p.z - origin.z).pow(2)) as f32;
+                    distance_sq <= def.senses.sight_range.powi(2)
                 })
-                .map_or(creature.home, |player| player.position);
-            let mut moved = None;
-            for direction in candidate_directions(origin, target) {
-                match try_move_actor(&mut creature, &self.world, direction) {
-                    MoveOutcome::Moved(next) => {
-                        moved = Some(next);
-                        break;
-                    }
-                    MoveOutcome::Blocked(_) => {}
-                    MoveOutcome::Immobile => break,
-                }
-            }
-            let Some(next) = moved else {
+                .map_or_else(
+                    || {
+                        cosmos_engine::fauna::wander_target(
+                            &self.active_planet,
+                            &def,
+                            creature.id,
+                            creature.home,
+                            self.tick.0,
+                            def.senses.sight_range,
+                        )
+                    },
+                    |player| {
+                        if matches!(
+                            def.behavior.as_str(),
+                            "passive_herbivore" | "aggressive_herbivore"
+                        ) && creature.health >= 0.3 * def.stats.max_health
+                        {
+                            WorldPos {
+                                x: origin.x + (origin.x - player.x),
+                                y: origin.y + (origin.y - player.y),
+                                z: origin.z + (origin.z - player.z),
+                            }
+                        } else {
+                            player
+                        }
+                    },
+                );
+            let Some(next) =
+                cosmos_engine::fauna::step_candidates(&self.active_planet, &def, origin, target)
+                    .find(|&pos| self.can_stand_at(&def, pos))
+            else {
                 continue;
             };
+            creature.pose.position = next;
+            creature.pose.facing =
+                cosmos_engine::fauna::step_facing(&self.active_planet, origin, next);
             let _ = self.world.set_voxel_lazy(origin, Voxel::VACUUM);
             let _ = self
                 .world
@@ -4146,42 +4158,6 @@ const fn coord_hash(coord: ChunkCoord) -> u64 {
     (coord.x as u64).wrapping_mul(0x9E37_79B1)
         ^ (coord.y as u64).wrapping_mul(0x85EB_CA77)
         ^ (coord.z as u64).wrapping_mul(0xC2B2_AE3D)
-}
-
-fn candidate_directions(origin: WorldPos, target: WorldPos) -> Vec<Direction> {
-    let dx = target.x - origin.x;
-    let dy = target.y - origin.y;
-    let dz = target.z - origin.z;
-    let mut directions = vec![
-        if dx >= 0 {
-            Direction::PosX
-        } else {
-            Direction::NegX
-        },
-        if dy >= 0 {
-            Direction::PosY
-        } else {
-            Direction::NegY
-        },
-        if dz >= 0 {
-            Direction::PosZ
-        } else {
-            Direction::NegZ
-        },
-    ];
-    directions.sort_by_key(|direction| {
-        let (step_x, step_y, step_z) = direction.offset();
-        let candidate = WorldPos {
-            x: origin.x + i64::from(step_x),
-            y: origin.y + i64::from(step_y),
-            z: origin.z + i64::from(step_z),
-        };
-        (target.x - candidate.x).abs()
-            + (target.y - candidate.y).abs()
-            + (target.z - candidate.z).abs()
-    });
-    directions.dedup();
-    directions
 }
 
 fn verify_auth_request(

@@ -353,6 +353,7 @@ pub struct PlayerBody {
     velocity: Vec3,
     /// Current local radial-outward unit vector (`+Y` in flat-world / north pole).
     local_up: Vec3,
+    jump_held: bool,
     on_ground: bool,
     /// Whether Creative-mode free flight is currently engaged.
     flying: bool,
@@ -371,6 +372,7 @@ impl PlayerBody {
             offset: Vec3::new(0.5, 0.0, 0.5),
             velocity: Vec3::ZERO,
             local_up: Vec3::Y,
+            jump_held: false,
             on_ground: false,
             flying: false,
             eva_mode: false,
@@ -584,6 +586,8 @@ impl PlayerBody {
         gravity: &GravityContext,
         dt: f32,
     ) {
+        let jump_pressed = intent.jump && !self.jump_held;
+        self.jump_held = intent.jump;
         let world_pos = self.world_position_dvec3();
         let up = gravity.local_up(world_pos);
         self.local_up = up;
@@ -648,7 +652,7 @@ impl PlayerBody {
         let v_tangent = self.velocity - up * v_up;
         let next_tangent = v_tangent + (desired_tangent - v_tangent) * blend;
 
-        if intent.jump && self.on_ground {
+        if jump_pressed && self.on_ground {
             v_up = JUMP_SPEED;
             self.on_ground = false;
         }
@@ -1130,6 +1134,34 @@ mod tests {
             "body should still have slid along the wall, z = {}",
             body.voxel().z
         );
+    }
+
+    #[test]
+    fn held_jump_lands_once_and_rearms_on_release() {
+        let world = world_with_floor();
+        for hz in [30.0, 60.0, 144.0] {
+            let mut body = PlayerBody::spawn_at(ORIGIN);
+            let dt = 1.0 / hz;
+            let held = MoveIntent {
+                jump: true,
+                ..idle(0.0)
+            };
+            body.step(&world, idle(0.0), dt);
+            body.step(&world, held, dt);
+            assert!(!body.on_ground);
+            let mut landed = false;
+            for _ in 0..480 {
+                body.step(&world, held, dt);
+                if landed {
+                    assert!(body.on_ground);
+                }
+                landed |= body.on_ground;
+            }
+            assert!(landed);
+            body.step(&world, idle(0.0), dt);
+            body.step(&world, held, dt);
+            assert!(!body.on_ground);
+        }
     }
 
     #[test]

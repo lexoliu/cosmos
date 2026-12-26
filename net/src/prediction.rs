@@ -152,6 +152,8 @@ pub struct PlayerBodyState {
     pub pitch: f32,
     /// Whether the body is supported by solid ground along `-radial_up`.
     pub grounded: bool,
+    /// Jump button state retained across prediction, rollback and replay.
+    pub jump_held: bool,
     /// Leg mobility multiplier (`1.0` both intact, `0.5` one destroyed, `0.0` both destroyed).
     pub leg_health_factor: f32,
 }
@@ -167,6 +169,7 @@ impl PlayerBodyState {
             yaw: 0.0,
             pitch: 0.0,
             grounded: true,
+            jump_held: false,
             leg_health_factor: 1.0,
         }
     }
@@ -309,7 +312,7 @@ pub fn step_player_body(
         tangent_vel *= (-params.ground_friction * dt).exp();
         tangent_vel = accelerate_tangent(tangent_vel, wish_vel, params.ground_accel_mps2 * dt);
         let leg_scale = f64::from(prev.leg_health_factor.clamp(0.0, 1.0));
-        if input.jump && leg_scale > 0.0 {
+        if input.jump && !prev.jump_held && leg_scale > 0.0 {
             radial_speed = params.jump_speed_mps * leg_scale;
         }
     } else {
@@ -340,6 +343,7 @@ pub fn step_player_body(
             prev.pitch
         },
         grounded,
+        jump_held: input.jump,
         leg_health_factor: prev.leg_health_factor,
     }
 }
@@ -835,5 +839,27 @@ mod tests {
         assert!(jumped.velocity.x > 5.0);
         assert!(jumped.velocity.y.abs() < 1e-9);
         assert!(jumped.position.x > 1000.0);
+        let mut state = jumped;
+        for tick in 2..180 {
+            let input = PlayerBodyInput {
+                jump: true,
+                ..PlayerBodyInput::idle(Tick(tick))
+            };
+            state = step_player_body(&state, &input, &params, &collider);
+            if tick > 100 {
+                assert!(state.grounded);
+            }
+        }
+        state = step_player_body(
+            &state,
+            &PlayerBodyInput::idle(Tick(180)),
+            &params,
+            &collider,
+        );
+        let press = PlayerBodyInput {
+            jump: true,
+            ..PlayerBodyInput::idle(Tick(181))
+        };
+        assert!(!step_player_body(&state, &press, &params, &collider).grounded);
     }
 }

@@ -411,6 +411,53 @@ fn clouds_cumulus_weather_map_and_multi_scattering() {
 }
 
 #[test]
+fn windy_water_keeps_its_phase_when_the_planet_moves_to_the_origin() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 96, 64);
+    presenter.upload_material_palette(d, q, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_sun_direction(0.0, 0.8, 0.6);
+    presenter.set_camera_angles(0.0, -0.85);
+    presenter.set_time_s(1.25);
+    let mut tank = [0u16; CHUNK_VOLUME];
+    for (index, material) in tank.iter_mut().enumerate() {
+        *material = match LocalPos::from_index(index).y {
+            0..=5 => 1,
+            6..=8 => 5,
+            _ => 0,
+        };
+    }
+    let chunk = S64Builder::new().build_for_chunk_material(&tank);
+    let mut surface = |y: i32| {
+        let altitude = y * 32;
+        presenter.set_atmosphere(PlanetAtmosphereConfig {
+            // 156 chunks put sea level eight metres above the chunk base.
+            planet_center_m: [0, i64::from(altitude) - 4992, 0],
+            wind_velocity_m_s: [14.0, 0.0, 6.0],
+            ..PlanetAtmosphereConfig::earth_like()
+        });
+        presenter.set_camera_origin(16, altitude + 14, -10);
+        presenter
+            .upsert_chunk_s64(ChunkCoord { x: 0, y, z: -1 }, &chunk)
+            .unwrap();
+        presenter.flush_scene_arena(d, q);
+        presenter.reset_temporal_history();
+        presenter.render_and_readback_hdr_buffer(d, q).2
+    };
+    let displaced = surface(0);
+    let centred = surface(156);
+    let error: f32 = displaced
+        .iter()
+        .zip(&centred)
+        .map(|(a, b)| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs())
+        .sum();
+    // Allow half-float quantisation and sub-millimetre differences in ray hits.
+    let mean = error / (3 * centred.len()) as f32;
+    assert!(mean < 0.002, "translated water RGB error {mean}");
+}
+
+#[test]
 fn water_flat_waves_fresnel_depth_refraction_and_tir() {
     let gpu = shared_test_gpu();
     let mut presenter =

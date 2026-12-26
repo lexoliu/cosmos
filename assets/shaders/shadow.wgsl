@@ -134,7 +134,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let effective_count = f32(effective_taps);
     let pixel_radius = select(
-        0.5 * pos_depth.w * radians(params.camera_fov_degrees) / f32(params.width),
+        pixel_radius_m(dot(pos_depth.xyz, forward_dir())),
         0.0,
         is_foliage,
     );
@@ -257,7 +257,7 @@ fn main_1tap(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (dot(tap_dir, normal) > 0.0) {
         var origin = world_pos + normal * normal_bias;
         if (!material_is_porous_foliage(material)) {
-            let pixel_radius = 0.5 * pos_depth.w * radians(params.camera_fov_degrees) / f32(params.width);
+            let pixel_radius = pixel_radius_m(dot(pos_depth.xyz, forward_dir()));
             let surface_basis = basis_around(normal);
             let across_pixel = disc_sample(jitter.x, 1.0, jitter.y) * pixel_radius;
             origin += surface_basis[0] * across_pixel.x + surface_basis[1] * across_pixel.y;

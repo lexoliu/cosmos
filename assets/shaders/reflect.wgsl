@@ -141,8 +141,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let roughness = material_roughness_of(surface_material);
     let metallic = material_metallic_of(surface_material);
 
-    // Spec 05 trigger: skip tracing completely on matte dielectrics.
-    if (!(metallic > 0.0 || roughness < 0.5)) {
+    // The water pass traces its own wave-normal reflection.
+    if ((surface_material == params.water_material_id && material_opacity_of(surface_material) < 0.95)
+        || !(metallic > 0.0 || roughness < 0.5)) {
         textureStore(reflect_out, coord, vec4<f32>(0.0));
         return;
     }

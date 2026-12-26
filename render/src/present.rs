@@ -4581,7 +4581,8 @@ impl ComputePresenter {
             "water",
             &self.graph_pipelines.water,
             &water_bg,
-            extents.full,
+            // Each 16x8 water workgroup covers two adjacent 8x8 tiles.
+            (extents.full.0.div_ceil(2), extents.full.1),
         );
         dispatch_step(
             encoder,

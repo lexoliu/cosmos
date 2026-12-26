@@ -4,13 +4,16 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeErr
 
 use crate::drs::{DrsFrameControl, TimingSource, halton_jitter, sharpen_for_scale};
 
-/// Validated internal render resolution multiplier in `[0.5, 2.0]`.
+/// Internal resolution multiplier. Settings start at 50%, adaptive scaling can go lower.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderScale(f32);
 
 impl RenderScale {
-    /// Minimum supported DRS internal resolution factor (50%).
+    /// Minimum user-selected scale and default temporal reconstruction limit.
     pub const MIN: f32 = 0.5;
+    /// Lowest adaptive scale for backends supporting threefold reconstruction.
+    pub const ADAPTIVE_MIN: f32 = 1.0 / 3.0;
+
     /// Maximum supported supersampling factor (200%).
     ///
     /// Above 1.0 the graph renders more pixels than the window has and the
@@ -150,6 +153,7 @@ pub struct DynamicResolutionController {
     target_frame_ms: f32,
     ceiling: RenderScale,
     current: RenderScale,
+    floor: f32,
     ema_frame_ms: f32,
     sampling_budget_scale: f32,
     last_timing_source: TimingSource,
@@ -182,6 +186,7 @@ impl DynamicResolutionController {
             target_frame_ms,
             ceiling,
             current: ceiling,
+            floor: RenderScale::MIN,
             ema_frame_ms: target_frame_ms,
             sampling_budget_scale: 1.0,
             last_timing_source: TimingSource::CpuFallback,
@@ -208,10 +213,15 @@ impl DynamicResolutionController {
             target_frame_ms,
             ceiling,
             current: RenderScale::clamp(initial.get().min(ceiling.get())),
+            floor: RenderScale::MIN,
             ema_frame_ms: target_frame_ms,
             sampling_budget_scale: 1.0,
             last_timing_source: TimingSource::CpuFallback,
         }
+    }
+
+    pub(crate) const fn set_reconstruction_limit(&mut self, minimum: f32) {
+        self.floor = minimum.clamp(RenderScale::ADAPTIVE_MIN, RenderScale::MIN);
     }
 
     /// Current active internal render scale.
@@ -251,7 +261,7 @@ impl DynamicResolutionController {
         );
         self.target_frame_ms = target_frame_ms;
         self.ceiling = ceiling;
-        self.current = RenderScale::clamp(self.current.get().min(ceiling.get()));
+        self.current = RenderScale(self.current.get().clamp(self.floor, ceiling.get()));
     }
 
     /// Feed a new measured frame duration in milliseconds into the controller.
@@ -272,18 +282,25 @@ impl DynamicResolutionController {
             let down_step = overload_ratio.mul_add(0.04, Self::ADJUST_STEP).min(0.08);
             self.current.get() - down_step
         } else if error < -Self::FASTER_THAN_TARGET_MS {
-            self.current.get() + Self::ADJUST_STEP
+            // GPU timestamps arrive several frames after the scale change.
+            // Recover more slowly than we shed load to avoid overshooting.
+            f32::mul_add(Self::ADJUST_STEP, 0.25, self.current.get())
         } else {
             self.current.get()
         };
-        self.current = RenderScale::clamp(next.min(self.ceiling.get()));
+        let next = next.clamp(self.floor, self.ceiling.get());
+        if self.current.get() > RenderScale::MIN && next < RenderScale::MIN {
+            // First settle at the ordinary floor before using extended DRS.
+            self.current = RenderScale(RenderScale::MIN);
+            self.ema_frame_ms = self.target_frame_ms;
+        } else {
+            self.current = RenderScale(next);
+        }
 
         // Spec 05: if hardware remains over budget even at the minimum internal
-        // resolution (0.5), smoothly reduce sampling counts before ever
+        // resolution, smoothly reduce sampling counts before ever
         // considering feature removal.
-        if self.current.get() <= RenderScale::MIN + f32::EPSILON
-            && error > Self::SLOWER_THAN_TARGET_MS
-        {
+        if self.current.get() <= self.floor + f32::EPSILON && error > Self::SLOWER_THAN_TARGET_MS {
             self.sampling_budget_scale = (self.sampling_budget_scale - 0.05).max(0.5);
         } else if error < -Self::FASTER_THAN_TARGET_MS {
             self.sampling_budget_scale = (self.sampling_budget_scale + 0.05).min(1.0);
@@ -302,11 +319,20 @@ impl DynamicResolutionController {
     ) -> DrsFrameControl {
         let prev_scale = self.current.get();
         let (timing_source, measured_ms) = match gpu_frame_ms {
-            Some(ms) if ms.is_finite() && ms >= 0.0 => (TimingSource::GpuTimestamp, ms),
+            Some(ms) if ms.is_finite() && ms > 0.0 => (TimingSource::GpuTimestamp, ms),
             _ => (TimingSource::CpuFallback, cpu_frame_ms),
         };
         self.last_timing_source = timing_source;
-        self.update_from_frame_time(measured_ms);
+        // On the profiled MetalFX path the scene query excludes command
+        // encoding, atmosphere preparation and presentation. Reserve a quarter
+        // of the frame (about 4 ms at 60 Hz) for those costs and pacing.
+        let reserve =
+            if timing_source == TimingSource::GpuTimestamp && self.floor < RenderScale::MIN {
+                self.target_frame_ms * 0.25
+            } else {
+                0.0
+            };
+        self.update_from_frame_time(measured_ms + reserve);
         let reset_history = (self.current.get() - prev_scale).abs() > 0.25;
         DrsFrameControl {
             render_scale: self.current,
@@ -380,6 +406,21 @@ mod tests {
 
     /// The point of the controller: it must actually reach the floor under
     /// sustained load rather than creeping.
+    #[test]
+    fn extended_range_only_engages_under_load_and_recovers() {
+        let ceiling = RenderScale::full();
+        let mut drs =
+            DynamicResolutionController::with_initial_scale(16.0, ceiling, RenderScale::new(0.5));
+        drs.set_reconstruction_limit(RenderScale::ADAPTIVE_MIN);
+        run(&mut drs, 16.0, 20);
+        assert_eq!(drs.render_scale(), RenderScale::new(0.5));
+        run(&mut drs, 30.0, 60);
+        drs.retarget(16.0, ceiling);
+        assert_eq!(drs.render_scale().get(), RenderScale::ADAPTIVE_MIN);
+        run(&mut drs, 5.0, 160);
+        assert_eq!(drs.render_scale(), ceiling);
+    }
+
     #[test]
     fn sustained_overload_settles_at_the_floor() {
         let mut controller = DynamicResolutionController::new(16.6, RenderScale::full());

@@ -15,6 +15,7 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 /// [`ComputeShaderKind::ALL`] so this list cannot drift out of step with the
 /// pipeline inventory the way a second hand-maintained copy did.
 const PRESENT_SHADERS: &[(&str, &str)] = &[
+    ("metalfx_depth.wgsl", sources::METALFX_DEPTH_WGSL),
     ("composite_rgba16f.wgsl", sources::COMPOSITE_RGBA16F_WGSL),
     ("present_bgra8.wgsl", sources::PRESENT_BGRA8_WGSL),
     ("present_rgba16f.wgsl", sources::PRESENT_RGBA16F_WGSL),

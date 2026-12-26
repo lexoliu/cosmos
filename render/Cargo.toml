@@ -5,6 +5,15 @@ edition = "2024"
 license.workspace = true
 publish = false
 
+[features]
+metalfx = ["dep:foreign-types", "dep:objc2", "dep:objc2-metal", "dep:objc2-metal-fx"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+foreign-types = { workspace = true, optional = true }
+objc2 = { workspace = true, optional = true }
+objc2-metal = { workspace = true, optional = true }
+objc2-metal-fx = { workspace = true, optional = true }
+
 [dependencies]
 thiserror.workspace = true
 tracing.workspace = true

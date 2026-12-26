@@ -30,6 +30,10 @@ resolver = "3"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+foreign-types = { version = "0.5.0", default-features = false }
+objc2 = { version = "0.6.4", default-features = false, features = ["std"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["MTLDevice", "MTLCommandBuffer", "MTLTexture", "MTLPixelFormat"] }
+objc2-metal-fx = { version = "0.3.2", default-features = false, features = ["MTLFXTemporalScaler"] }
 wgpu = "27"
 winit = "0.30"
 naga = "27"
@@ -89,7 +93,7 @@ cosmos-core = { path = "core" }
 cosmos-voxel = { path = "voxel" }
 cosmos-simulate = { path = "simulate" }
 cosmos-physics = { path = "physics" }
-cosmos-render = { path = "render" }
+cosmos-render = { path = "render", features = ["metalfx"] }
 cosmos-net = { path = "net" }
 cosmos-script = { path = "script" }
 cosmos-planet = { path = "planet" }

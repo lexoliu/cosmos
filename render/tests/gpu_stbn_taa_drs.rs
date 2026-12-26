@@ -561,3 +561,61 @@ fn compute_taau_converges_drs_and_prevents_disocclusion_ghosting() {
         "ComputeTAAU accumulation and disocclusion must allocate zero textures"
     );
 }
+
+#[cfg(all(target_os = "macos", feature = "metalfx"))]
+#[test]
+fn metalfx_reconstructs_current_surface_across_scale_resize_and_camera_cut() {
+    let gpu = create_test_gpu_without_timestamps();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut presenter = ComputePresenter::with_upscaler(
+        d,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        384,
+        216,
+        UpscalerBackend::MetalFx,
+    );
+    if presenter.upscaler_backend() == UpscalerBackend::ComputeTAAU {
+        assert!(
+            !objc2::available!(macos = 14.0)
+                || PlatformCapabilities::detect(&gpu.adapter, d.features()).upscaler
+                    != UpscalerBackend::MetalFx,
+            "expected MetalFX on a supported Apple GPU"
+        );
+        return;
+    }
+    presenter.upload_material_palette(d, q, &test_palette());
+    presenter.set_camera_origin(16, 16, 4);
+    presenter.set_sun_direction(0.0, 0.5, 0.86);
+    let mut builder = S64Builder::new();
+    let mut controller = DynamicResolutionController::new(16.67, RenderScale::full());
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    for material in [1, 2, 1] {
+        let wall = builder.build_for_chunk_material(&solid_chunk(material));
+        presenter
+            .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &wall)
+            .unwrap();
+        presenter.flush_scene_arena(d, q);
+        presenter.reset_temporal_history();
+        let allocations = presenter.total_texture_allocations();
+        for i in 0..20 {
+            presenter.set_frame_index(i);
+            presenter.update_drs(d, q, &mut controller, 40.0);
+            let frame = presenter.render_to_rgb(d, q, 1);
+            let rgb = rgb_at(&frame, frame.width / 2, frame.height / 2);
+            assert!(
+                rgb[usize::from(material - 1)] > rgb[usize::from(2 - material)],
+                "wrong wall {material} on frame {i}: {rgb:?}"
+            );
+            assert_eq!(presenter.total_texture_allocations(), allocations);
+        }
+        assert!(controller.render_scale().get() <= 0.5);
+        if material == 1 {
+            presenter.resize(d, q, 481, 271);
+            presenter.set_render_scale(d, q, RenderScale::new(1.5));
+            presenter.set_render_scale(d, q, controller.render_scale());
+            let (w, h) = presenter.render_extent();
+            assert!(w * 3 >= 481 && h * 3 >= 271);
+        }
+    }
+}

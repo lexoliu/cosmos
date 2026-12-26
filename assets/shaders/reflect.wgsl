@@ -21,6 +21,7 @@
 @group(0) @binding(3) var normal_material_in: texture_2d<u32>;
 @group(0) @binding(4) var reflect_out: texture_storage_2d<rgba16float, write>;
 
+@group(0) @binding(5) var surface_in: texture_2d<u32>;
 //!include "common/camera.wgsl"
 //!include "common/sky.wgsl"
 //!include "common/material.wgsl"
@@ -29,17 +30,16 @@
 //!include "common/kulla_conty.wgsl"
 //!include "common/importance_sample.wgsl"
 //!include "common/stbn.wgsl"
-//!include "procedural_tex.wgsl"
 
 const REFL_MAX_DISTANCE: f32 = 96.0;
 const REFL_BOUNCE2_MAX_DISTANCE: f32 = 48.0;
-const REFL_SUN_RADIANCE: vec3<f32> = vec3<f32>(10.8, 9.8, 8.2);
+
 
 /// Evaluate direct + ambient + emissive diffuse radiance leaving a reflected
 /// hit surface (for bounce 1 or bounce 2).
 fn shade_reflection_hit_diffuse(hit: RayHit, hit_world: vec3<f32>) -> vec3<f32> {
     let hit_n = normalize(vec3<f32>(hit.normal));
-    let albedo = material_albedo_of(hit.material);
+    let albedo = bounce_color(hit.material, hit_world);
     let metallic = material_metallic_of(hit.material);
     let emission = material_emission_of(hit.material);
 
@@ -50,15 +50,16 @@ fn shade_reflection_hit_diffuse(hit: RayHit, hit_world: vec3<f32>) -> vec3<f32> 
         sun_vis = trace_shadow_transmittance(hit_world + hit_n * 0.005, l, 48.0);
     }
 
-    let diffuse_albedo = albedo * (1.0 - metallic);
-    let direct = (diffuse_albedo * BRDF_INV_PI) * REFL_SUN_RADIANCE * sun_strength() * n_dot_l * sun_vis;
+    let diffuse_albedo = albedo * (1.0 - metallic) * (1.0 - fresnel_avg(surface_f0(hit.material, albedo)));
+    let direct = (diffuse_albedo * BRDF_INV_PI) * SUN_RADIANCE * sun_strength() * n_dot_l * sun_vis;
 
     // Gate ambient sky fill on local outward sky visibility so reflective
     // surfaces inside sealed underground caves never leak outdoor daylight.
     let sky_vis = trace_shadow_transmittance_coarse(hit_world + hit_n * 0.02, hit_n, 16.0);
     let sky_amb = sky_radiance_indirect(hit_n);
-    let ground_amb = sky_radiance_indirect(vec3<f32>(hit_n.x, -abs(hit_n.y) - 0.2, hit_n.z)) * 0.35;
-    let hemi = mix(ground_amb, sky_amb, clamp(0.5 + 0.5 * hit_n.y, 0.0, 1.0));
+    let elevation = dot(hit_n, params.local_up);
+    let ground_amb = sky_radiance_indirect(-params.local_up);
+    let hemi = mix(ground_amb, sky_amb, 0.5 + 0.5 * elevation);
     let ambient = diffuse_albedo * hemi * sky_vis * 0.35;
 
     let emissive = albedo * emission;
@@ -88,7 +89,7 @@ fn trace_reflection_radiance(
         if (hit_metal > 0.0 || hit_rough < 0.5) {
             let hit_n = normalize(vec3<f32>(hit.normal));
             let hit_v = -dir;
-            let hit_f0 = material_f0(hit.material);
+            let hit_f0 = surface_f0(hit.material, bounce_color(hit.material, hit_world));
             let u2 = stbn_vec2(pixel, params.frame_index, 3u);
             let s2 = sample_ggx_vndf(hit_n, hit_v, hit_rough, u2);
             let n2_dot_v2 = max(dot(hit_n, hit_v), 1e-4);
@@ -137,7 +138,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let normal_material = textureLoad(normal_material_in, read, 0);
     let surface_material = unpack_gbuffer_material(normal_material.w);
-    let body_slot = unpack_gbuffer_body_slot(normal_material.w);
     let roughness = material_roughness_of(surface_material);
     let metallic = material_metallic_of(surface_material);
 
@@ -153,37 +153,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v = -ray_dir;
     let surface_world = camera_origin() + pos_depth.xyz;
 
-    // Match shading pass procedural normal perturbation so reflections stay
-    // aligned with micro-surface geometry (body-local for dynamic VoxelBodies).
-    var proc_n = geom_n;
-    var eff_roughness = roughness;
-    if (body_slot != 0u) {
-        let body = dynamic_bodies[body_slot - 1u];
-        let local_hit = quat_rotate(body.inv_rotation, pos_depth.xyz - body.pos_rel_radius.xyz);
-        let local_n = normalize(quat_rotate(body.inv_rotation, geom_n));
-        let local_v = normalize(quat_rotate(body.inv_rotation, v));
-        let proc = evaluate_procedural_surface(
-            surface_material,
-            local_hit,
-            local_n,
-            local_v,
-            pos_depth.w,
-        );
-        proc_n = normalize(quat_rotate(body.rotation, proc.normal));
-        eff_roughness = proc.roughness;
-    } else {
-        let proc = evaluate_procedural_surface(
-            surface_material,
-            surface_world,
-            geom_n,
-            v,
-            pos_depth.w,
-        );
-        proc_n = proc.normal;
-        eff_roughness = proc.roughness;
-    }
-    let n = select(geom_n, proc_n, dot(proc_n, v) > 0.05);
-    let f0 = material_f0(surface_material);
+    let surface = unpack_surface(textureLoad(surface_in, read, 0).xy);
+    let n = surface.normal;
+    let eff_roughness = surface.roughness;
+    let f0 = surface_f0(surface_material, surface.color);
 
     // STBN-driven GGX VNDF importance sampling.
     let u = stbn_vec2(gid.xy, params.frame_index, 2u);

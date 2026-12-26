@@ -72,6 +72,8 @@ struct Params {
     target_voxel_y: i32,
     target_voxel_z: i32,
     target_voxel_active: u32,
+    local_up: vec3<f32>,
+    wind_y: f32,
 }
 
 /// Dynamic `VoxelBody` motion region for body-relative motion vector emission.

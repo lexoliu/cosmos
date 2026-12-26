@@ -43,17 +43,6 @@ struct FaceFrame {
     slice: f32,
 }
 
-/// Bit-mixed 3D integer lattice hash in `[0, 1)`. Avoids `sin()` precision
-/// banding kilometres from the world origin.
-fn proc_hash3_i32(cell: vec3<i32>) -> f32 {
-    var h = (u32(cell.x) * 0x9E3779B1u)
-        ^ (u32(cell.y) * 0x85EBCA77u)
-        ^ (u32(cell.z) * 0xC2B2AE3Du);
-    h = (h ^ (h >> 16u)) * 0x45D9F3Bu;
-    h = h ^ (h >> 16u);
-    return f32(h & 0x00FFFFFFu) / 16777216.0;
-}
-
 /// Bit-mixed 2D integer lattice hash in `[0, 1)`.
 fn proc_hash2_1(cell: vec2<i32>) -> f32 {
     var h = (u32(cell.x) * 0x9E3779B1u) ^ (u32(cell.y) * 0x85EBCA77u);
@@ -74,32 +63,6 @@ fn proc_hash2_2(cell: vec2<i32>) -> vec2<f32> {
         f32(h1 & 0x00FFFFFFu) / 16777216.0,
         f32(h2 & 0x00FFFFFFu) / 16777216.0,
     );
-}
-
-/// C^2-continuous 3D value noise in `[0, 1]` using quintic Hermite interpolation.
-fn value_noise_3d(p: vec3<f32>) -> f32 {
-    let i = vec3<i32>(floor(p));
-    let f = fract(p);
-    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-
-    let n000 = proc_hash3_i32(i + vec3<i32>(0, 0, 0));
-    let n100 = proc_hash3_i32(i + vec3<i32>(1, 0, 0));
-    let n010 = proc_hash3_i32(i + vec3<i32>(0, 1, 0));
-    let n110 = proc_hash3_i32(i + vec3<i32>(1, 1, 0));
-    let n001 = proc_hash3_i32(i + vec3<i32>(0, 0, 1));
-    let n101 = proc_hash3_i32(i + vec3<i32>(1, 0, 1));
-    let n011 = proc_hash3_i32(i + vec3<i32>(0, 1, 1));
-    let n111 = proc_hash3_i32(i + vec3<i32>(1, 1, 1));
-
-    let nx00 = mix(n000, n100, u.x);
-    let nx10 = mix(n010, n110, u.x);
-    let nx01 = mix(n001, n101, u.x);
-    let nx11 = mix(n011, n111, u.x);
-
-    let nxy0 = mix(nx00, nx10, u.y);
-    let nxy1 = mix(nx01, nx11, u.y);
-
-    return mix(nxy0, nxy1, u.z);
 }
 
 /// Three-octave 3D fractal Brownian motion in `[0, 1]`.
@@ -505,7 +468,7 @@ fn evaluate_wood_bark_surface(
     let pom_fade = 1.0 - smoothstep(8.0, 22.0, distance);
 
     // Cut end-grain face (+Y / -Y): concentric growth rings + radial medullary rays.
-    if (abs(geom_n.y) >= 0.72) {
+    if (abs(dot(geom_n, params.local_up)) >= 0.72) {
         let local_xz = fract(world_pos.xz) - vec2<f32>(0.5, 0.5);
         let radius = length(local_xz);
         let ring_warp = (fbm_3d(world_pos * 3.6 + vec3<f32>(4.1, 8.3, 1.7)) - 0.5) * 0.085;
@@ -651,7 +614,7 @@ fn evaluate_crumbly_soil(
         0.99,
     );
 
-    if (is_farmland && abs(geom_n.y) >= 0.5) {
+    if (is_farmland && abs(dot(geom_n, params.local_up)) >= 0.5) {
         // Tilled farmland: deep parallel plow furrows with moist dark troughs.
         let furrow_phase = ff.uv.x * 18.85 + (warp_a.x - 0.5) * 0.75;
         let furrow = 0.5 + 0.5 * sin(furrow_phase);
@@ -739,7 +702,7 @@ fn evaluate_grass_turf_surface(
     let blade_grad = blade_a.yz * 1.35 + grad_b * 1.25 + rot2_oct_inv(micro_tuft.yz) * (0.95 * micro_fade) + patch_var.yz * 0.5;
 
     // Top (+Y) or bottom (-Y) face.
-    if (abs(geom_n.y) >= 0.5) {
+    if (abs(dot(geom_n, params.local_up)) >= 0.5) {
         var top_n = geom_n;
         if (compute_normal && detail_fade > 1e-3) {
             top_n = apply_tangent_grad_normal(
@@ -767,7 +730,7 @@ fn evaluate_grass_turf_surface(
         compute_normal,
     );
 
-    let local_y = fract(world_pos.y);
+    let local_y = dot(fract(world_pos) - 0.5, params.local_up) + 0.5;
     let wrap_u = world_pos.x + world_pos.z;
     let row_seed = floor(world_pos.y);
     let lip_wave = value_noise_2d_grad(vec2<f32>(wrap_u * 3.0, row_seed * 5.7)).x;
@@ -1312,10 +1275,9 @@ fn evaluate_procedural_surface_ex(
     let surface_class = material_surface_class(material);
     if (detail_fade <= 1e-3 && surface_class != 6u) {
         let macro_far = (value_noise_3d(world_pos * 0.14) - 0.5) * 2.0;
-        let far_amp = mix(0.04, 0.16, base_roughness) * (1.0 - metallic * 0.80);
-        var far_albedo = base_albedo * clamp(1.0 + macro_far * far_amp, 0.76, 1.24);
-        if (surface_class == 3u && abs(geom_n.y) < 0.5) {
-            let local_y = fract(world_pos.y);
+        var far_albedo = bounce_color(material, world_pos);
+        if (surface_class == 3u && abs(dot(geom_n, params.local_up)) < 0.5) {
+            let local_y = dot(fract(world_pos) - 0.5, params.local_up) + 0.5;
             let turf_mask = smoothstep(0.73, 0.80, local_y);
             far_albedo = mix(vec3<f32>(0.34, 0.23, 0.14) * (1.0 + macro_far * 0.12), far_albedo, turf_mask);
         }
@@ -1519,6 +1481,21 @@ fn evaluate_procedural_surface_ex(
         );
     }
 
+    if (surface_class == 14u) {
+        // Short guard hairs follow the body-local coat. A wider undercoat
+        // pattern remains when the projected fibre spacing is subpixel.
+        let ff = face_frame(world_pos, geom_n);
+        let undercoat = value_noise_3d(world_pos * vec3<f32>(8.0, 5.0, 3.0));
+        let hairs = value_noise_2d_grad(vec2<f32>(ff.uv.x * 96.0 + undercoat, ff.uv.y * 14.0));
+        let grain = (hairs.x - 0.5) * micro_fade;
+        let color = base_albedo * (0.79 + undercoat * 0.42 + grain * 0.35);
+        var normal = geom_n;
+        if (compute_normal) {
+            normal = apply_tangent_grad_normal(geom_n, ff.t, ff.b, hairs.yz, 0.08 * micro_fade, 0.28);
+        }
+        return ProceduralSurface(color, base_roughness - grain * 0.12, normal, undercoat);
+    }
+
     if (surface_class == 13u) {
         return evaluate_masonry_brick_surface(
             base_albedo,
@@ -1548,14 +1525,24 @@ fn evaluate_procedural_surface_ex(
     );
 }
 
-/// Evaluate complete seamless procedural texture, POM, and normal perturbation
-/// for a voxel surface hit.
-fn evaluate_procedural_surface(
-    material: u32,
-    world_pos: vec3<f32>,
-    geom_n: vec3<f32>,
-    view_dir: vec3<f32>,
-    distance: f32,
-) -> ProceduralSurface {
-    return evaluate_procedural_surface_ex(material, world_pos, geom_n, view_dir, distance, true);
+// All transport paths use body-local coordinates for moving surfaces.
+fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3<f32>,
+                distance: f32, body_index: u32, need_normal: bool) -> ProceduralSurface {
+    var surface: ProceduralSurface;
+    if (body_index == SCENE_NO_BODY) {
+        surface = evaluate_procedural_surface_ex(material, scene_camera_origin() + pos_rel, geometric, v, distance, need_normal);
+    } else {
+        let body = dynamic_bodies[body_index];
+        let pos = quat_rotate(body.inv_rotation, pos_rel - body.pos_rel_radius.xyz);
+        surface = evaluate_procedural_surface_ex(material, pos, quat_rotate(body.inv_rotation, geometric),
+                                              quat_rotate(body.inv_rotation, v), distance, need_normal);
+        surface.normal = normalize(quat_rotate(body.rotation, surface.normal));
+    }
+    if (dot(surface.normal, v) <= 0.0) {
+        surface.normal = geometric;
+    }
+    if (material_emission_of(material) == 0.0) {
+        surface.albedo = clamp(surface.albedo, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return surface;
 }

@@ -314,7 +314,7 @@ pub struct ParticleGpu {
     pub vel_life: [f32; 4],
     /// Linear HDR RGBA radiance/albedo and opacity.
     pub color: [f32; 4],
-    /// `[emitter_type, alive_flag, additive_flag, seed]`.
+    /// `[emitter_type, alive_flag, seed, flags] (bit 0 additive, upper bits debris visibility)`.
     pub meta: [u32; 4],
     /// `[max_life_s, drag, gravity_scale, bounce_restitution]`.
     pub phys: [f32; 4],
@@ -472,6 +472,7 @@ impl ParticleSystem {
                 storage_entry(3, false),
                 storage_entry(4, false),
                 uniform_entry(5),
+                storage_entry(15, true),
             ],
         });
         let update_pipeline = make_pipeline(
@@ -661,6 +662,7 @@ impl ParticleSystem {
         encoder: &mut wgpu::CommandEncoder,
         overlay_params: &wgpu::Buffer,
         scene_buffer: &wgpu::Buffer,
+        material_palette: &wgpu::Buffer,
         atmo_params: &wgpu::Buffer,
         pos_depth_view: &wgpu::TextureView,
         hdr_in_view: &wgpu::TextureView,
@@ -762,6 +764,10 @@ impl ParticleSystem {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: atmo_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: material_palette.as_entire_binding(),
                 },
             ],
         });

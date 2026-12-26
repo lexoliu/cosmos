@@ -20,13 +20,12 @@
 @group(0) @binding(7) var hdr_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(8) var sss_in: texture_2d<f32>;
 @group(0) @binding(9) var half_nd_in: texture_2d<f32>;
-@group(0) @binding(10) var surface_albedo_rough_in: texture_2d<f32>;
+@group(0) @binding(10) var surface_in: texture_2d<u32>;
 
 //!include "common/camera.wgsl"
 //!include "common/material.wgsl"
 //!include "common/noise.wgsl"
 //!include "common/brdf.wgsl"
-//!include "procedural_tex.wgsl"
 
 fn is_liquid_water(material: u32) -> bool {
     return material != 0u
@@ -192,42 +191,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let voxel_pos = vec3<i32>(floor(surface_world - geometric * 0.01));
 
     let metallic = material_metallic_of(material);
-    var albedo: vec3<f32>;
-    var roughness: f32;
-    let cached_ar = textureLoad(surface_albedo_rough_in, coord, 0);
-    if (cached_ar.a > 0.0) {
-        albedo = cached_ar.rgb * 2.0;
-        roughness = cached_ar.a;
-    } else if (is_dynamic) {
-        let body = dynamic_bodies[body_slot - 1u];
-        let local_hit = quat_rotate(body.inv_rotation, pos_depth.xyz - body.pos_rel_radius.xyz);
-        let local_n = normalize(quat_rotate(body.inv_rotation, geometric));
-        let local_v = normalize(quat_rotate(body.inv_rotation, v));
-        let proc = evaluate_procedural_surface_ex(
-            material,
-            local_hit,
-            local_n,
-            local_v,
-            pos_depth.w,
-            false,
-        );
-        albedo = proc.albedo;
-        roughness = proc.roughness;
-    } else {
-        let proc = evaluate_procedural_surface_ex(
-            material,
-            surface_world,
-            geometric,
-            v,
-            pos_depth.w,
-            false,
-        );
-        albedo = proc.albedo;
-        roughness = proc.roughness;
-    }
-    // Metals have no diffuse lobe.
-    let diffuse_albedo = albedo * (1.0 - metallic);
-    let n_dot_v = max(dot(geometric, v), 1e-4);
+    let surface = unpack_surface(textureLoad(surface_in, coord, 0).xy);
+    let albedo = surface.color;
+    let roughness = surface.roughness;
+    let n_dot_v = max(dot(surface.normal, v), 1e-4);
+    let f0 = surface_f0(material, albedo);
+    let diffuse_albedo = albedo * (1.0 - metallic) * (1.0 - fresnel_avg(f0));
 
     // Direct illumination resolved by ReSTIR DI (both sun/celestial lights and
     // active emissive voxels, with Cook-Torrance GGX BRDF and S64 visibility).
@@ -259,17 +228,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let spec_ao = clamp(pow(n_dot_v + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
     let reflection = half_lit.reflect * spec_ao;
 
-    // Subtle GI-gated grazing dielectric Fresnel sheen so sunlit grass, bark,
-    // and stone edges catch natural rim scatter while sealed caves stay dark.
-    let grazing = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 5.0);
-    let dielectric_sheen = (1.0 - metallic)
-        * (1.0 - roughness)
-        * (1.0 - roughness)
-        * grazing
-        * 0.14
-        * gi_irradiance
-        * spec_ao;
-
     // Half-resolution subsurface scattering (`sss.wgsl`, bilaterally upsampled).
     let sss = half_lit.sss;
 
@@ -278,6 +236,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(
         hdr_out,
         coord,
-        vec4<f32>(direct + gi + reflection + dielectric_sheen + sss + emission, 1.0),
+        vec4<f32>(direct + gi + reflection + sss + emission, 1.0),
     );
 }

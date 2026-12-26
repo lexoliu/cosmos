@@ -705,6 +705,44 @@ fn volumetric_shaft_occluded_and_tinted_by_transmittance() {
 }
 
 #[test]
+fn mining_debris_receives_daylight_and_goes_dark_at_night() {
+    let gpu = shared_test_gpu();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 96, 64);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_camera_origin(0, 0, 10);
+    presenter.set_camera_offset(0.0, 0.0, 0.0);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_delta_time_s(1.0 / 60.0);
+    let mut sample = |sign: f32| {
+        presenter.set_sun_direction(0.0, sign * 0.6, sign * 0.8);
+        presenter.clear_particles(&gpu.queue);
+        let mut chip = ParticleEmitterRequest::preset(
+            ParticleEmitterType::MiningDebris,
+            [0.0, 0.0, 6.0],
+            1,
+            7,
+        );
+        chip.size_m = 1.2;
+        chip.origin_spread_m = 0.0;
+        chip.velocity_m_s = [0.0; 3];
+        chip.velocity_jitter_m_s = 0.0;
+        chip.gravity_scale = 0.0;
+        chip.color = [0.8, 0.2, 0.1, 1.0];
+        presenter.queue_particle_emitter(chip);
+        let (w, h, hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+        hdr[((h / 2) * w + w / 2) as usize]
+    };
+    let day = sample(1.0);
+    let night = sample(-1.0);
+    assert!(
+        day[0] > day[1] && day[0] > night[0] + 0.01,
+        "day {day:?} night {night:?}"
+    );
+}
+
+#[test]
 fn particle_tile_binned_depth_sort_occlusion_and_free_list_reclaim() {
     let gpu = shared_test_gpu();
     let mut presenter =

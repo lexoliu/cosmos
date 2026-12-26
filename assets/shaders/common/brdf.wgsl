@@ -23,40 +23,28 @@ const SUN_RADIANCE: vec3<f32> = vec3<f32>(10.8, 9.8, 8.2);
 /// Angular radius of the sun's disc, in radians (~0.53 degrees diameter).
 const SUN_DISC_ANGULAR_RADIUS: f32 = 0.00465;
 
-/// Palette albedo, broken up per voxel and per texel.
-///
-/// Kept for callers that evaluate noise at coarse voxel coordinates (such as
-/// `REFERENCE_MODE`); real-time shading uses seamless 3D triplanar POM in
-/// `procedural_tex.wgsl`.
-fn shaded_albedo(material: u32, world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
-    let base = material_albedo_of(material);
-    let voxel_tint = mix(0.92, 1.06, noise_hash3(floor(world_pos)));
-    let detail = surface_detail(surface_uv(world_pos, normal));
-    // Rough materials get more visible grain than polished ones.
-    let amplitude = mix(0.12, 0.42, material_roughness_of(material));
-    let modulation = clamp(1.0 + detail * amplitude, 0.55, 1.45);
-    return base * voxel_tint * modulation;
+// Secondary rays integrate over a wider footprint. Retain the low-frequency
+// colour field without resolving individual pores or parallax.
+fn bounce_color(material: u32, pos: vec3<f32>) -> vec3<f32> {
+    let variation = value_noise_3d(pos * 0.14) * 2.0 - 1.0;
+    let amplitude = mix(0.04, 0.16, material_roughness_of(material))
+        * (1.0 - material_metallic_of(material) * 0.8);
+    return material_albedo_of(material) * (1.0 + variation * amplitude);
 }
 
 /// GGX / Trowbridge-Reitz normal distribution in terms of `alpha = roughness^2`.
 fn D_GGX_alpha(n_dot_h: f32, alpha: f32) -> f32 {
     let a2 = alpha * alpha;
-    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    return a2 / max(BRDF_PI * d * d, 1e-6);
+    let nh2 = min(n_dot_h * n_dot_h, 1.0);
+    // Keep the narrow peak at normal incidence even for polished surfaces.
+    let ratio = alpha / ((1.0 - nh2) + nh2 * a2);
+    return ratio * ratio * INV_PI;
 }
 
 /// GGX normal distribution in terms of perceptual roughness.
 fn D_GGX(n_dot_h: f32, roughness: f32) -> f32 {
     let alpha = max(roughness * roughness, 1e-3);
     return D_GGX_alpha(n_dot_h, alpha);
-}
-
-/// GGX normal distribution (alias used by `reference_pathtrace.wgsl`).
-fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
-    let a = roughness * roughness;
-    let a2 = a * a;
-    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    return a2 / max(PI * d * d, 1e-4);
 }
 
 /// Smith GGX masking-shadowing auxiliary function `Lambda(cos_theta, alpha)`.
@@ -93,11 +81,6 @@ fn F_Schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
-/// Schlick Fresnel approximation (alias used by `reference_pathtrace.wgsl`).
-fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-    return F_Schlick(cos_theta, f0);
-}
-
 /// Exact hemisphere-averaged Schlick Fresnel: `2 * integral_0^1 F(mu) mu dmu`.
 fn fresnel_avg(f0: vec3<f32>) -> vec3<f32> {
     return f0 * (20.0 / 21.0) + vec3<f32>(1.0 / 21.0);
@@ -114,13 +97,12 @@ fn kulla_conty_f_ms(f0: vec3<f32>, e_avg: f32) -> vec3<f32> {
 }
 
 /// Combined Cook-Torrance GGX specular + energy-conserving Lambert diffuse BRDF.
-fn cook_torrance_brdf(
+fn surface_brdf(
     n: vec3<f32>,
     v: vec3<f32>,
     l: vec3<f32>,
-    albedo: vec3<f32>,
+    diffuse_color: vec3<f32>,
     roughness: f32,
-    metallic: f32,
     f0: vec3<f32>,
 ) -> vec3<f32> {
     let n_dot_l = max(dot(n, l), 0.0);
@@ -139,11 +121,14 @@ fn cook_torrance_brdf(
 
     let fresnel = F_Schlick(v_dot_h, f0);
     let specular = fresnel
-        * distribution_ggx(n_dot_h, roughness)
+        * D_GGX(n_dot_h, roughness)
         * visibility_smith(max(n_dot_l, 1e-4), n_dot_v, roughness);
-    let k_d = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
-    let diffuse = k_d * albedo * INV_PI;
-    return diffuse + specular;
+    return (vec3<f32>(1.0) - fresnel) * diffuse_color * INV_PI + specular;
+}
+
+fn cook_torrance_brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, albedo: vec3<f32>,
+                      roughness: f32, metallic: f32, f0: vec3<f32>) -> vec3<f32> {
+    return surface_brdf(n, v, l, albedo * (1.0 - metallic), roughness, f0);
 }
 
 /// Spec 05 signature wrapper deriving `F0` from `ior` and `metallic`.
@@ -197,7 +182,7 @@ fn pdf_ggx_reflection(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f32) 
     let h = h_raw / h_len;
     let n_dot_h = max(dot(n, h), 0.0);
     let v_dot_h = max(dot(v, h), 1e-4);
-    let d = distribution_ggx(n_dot_h, roughness);
+    let d = D_GGX(n_dot_h, roughness);
     return (d * n_dot_h) / (4.0 * v_dot_h);
 }
 

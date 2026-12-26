@@ -75,7 +75,11 @@ pub fn sun_strength_for_dir(sun_dir: [f32; 3]) -> f32 {
     if len <= 1e-6 {
         return 0.0;
     }
-    (sun_dir[1] / len).mul_add(1.4, 0.05).clamp(0.0, 1.0)
+    daylight(sun_dir[1] / len)
+}
+
+const fn daylight(elevation: f32) -> f32 {
+    elevation.mul_add(1.4, 0.05).clamp(0.0, 1.0)
 }
 
 /// Normalize a 3D vector with a safe zenith fallback for degenerate inputs.
@@ -159,8 +163,29 @@ impl LightTableHeader {
         emissive_aabb_min_max_flux: [f32; 4],
         emissive_aabb_max_pad: [f32; 4],
     ) -> Self {
+        Self::at_elevation(
+            sun_dir,
+            emissive_count,
+            total_emissive_power,
+            generation,
+            emissive_aabb_min_max_flux,
+            emissive_aabb_max_pad,
+            [0.0, 1.0, 0.0],
+        )
+    }
+
+    fn at_elevation(
+        sun_dir: [f32; 3],
+        emissive_count: u32,
+        total_emissive_power: f32,
+        generation: u32,
+        emissive_aabb_min_max_flux: [f32; 4],
+        emissive_aabb_max_pad: [f32; 4],
+        up: [f32; 3],
+    ) -> Self {
         let dir = normalize_dir(sun_dir);
-        let strength = sun_strength_for_dir(dir);
+        let elevation = dir[0].mul_add(up[0], dir[1].mul_add(up[1], dir[2] * up[2]));
+        let strength = daylight(elevation);
         let rad = [
             SUN_RADIANCE[0] * strength,
             SUN_RADIANCE[1] * strength,
@@ -697,16 +722,27 @@ impl GpuLightTable {
     /// directional sun header. Returns `true` if the emissive light list
     /// generation changed since the previous frame (signalling temporal DI
     /// reservoirs to drop stale light indices).
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "packed_lights is truncated to MAX_GPU_EMISSIVE_LIGHTS (16 384), fitting in u32"
-    )]
     pub fn sync(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         palette: &[MaterialGpu],
         sun_dir: [f32; 3],
+    ) -> bool {
+        self.sync_local(device, queue, palette, sun_dir, [0.0, 1.0, 0.0])
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "packed_lights is truncated to MAX_GPU_EMISSIVE_LIGHTS (16 384), fitting in u32"
+    )]
+    pub(crate) fn sync_local(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        palette: &[MaterialGpu],
+        sun_dir: [f32; 3],
+        local_up: [f32; 3],
     ) -> bool {
         if self.dirty {
             self.rebuild_packed_table(palette);
@@ -722,13 +758,14 @@ impl GpuLightTable {
                 self.buffer_capacity_lights = next_cap.max(required_lights);
             }
 
-            let header = LightTableHeader::for_sun_with_bounds(
+            let header = LightTableHeader::at_elevation(
                 sun_dir,
                 self.packed_lights.len() as u32,
                 self.total_emissive_power,
                 self.generation,
                 self.emissive_aabb_min_max_flux,
                 self.emissive_aabb_max_pad,
+                local_up,
             );
             queue.write_buffer(&self.buffer, 0, bytes_of(&header));
             self.last_uploaded_header = Some(header);
@@ -747,13 +784,14 @@ impl GpuLightTable {
                 );
             }
         } else {
-            let header = LightTableHeader::for_sun_with_bounds(
+            let header = LightTableHeader::at_elevation(
                 sun_dir,
                 self.packed_lights.len() as u32,
                 self.total_emissive_power,
                 self.generation,
                 self.emissive_aabb_min_max_flux,
                 self.emissive_aabb_max_pad,
+                local_up,
             );
             if self.last_uploaded_header != Some(header) {
                 queue.write_buffer(&self.buffer, 0, bytes_of(&header));
@@ -947,6 +985,27 @@ mod tests {
                 subsurface_color_pad: [0.0; 4],
             },
         ]
+    }
+
+    #[test]
+    fn sunlight_tracks_the_local_horizon_on_both_hemispheres() {
+        let light = |up| {
+            super::LightTableHeader::at_elevation(
+                [1.0, 0.0, 0.0],
+                0,
+                0.0,
+                0,
+                [0.0; 4],
+                [0.0; 4],
+                up,
+            )
+        };
+        let noon = light([1.0, 0.0, 0.0]);
+        let midnight = light([-1.0, 0.0, 0.0]);
+        assert_eq!(noon.directional_count, 1);
+        assert_eq!(noon.sun_radiance_power[..3], super::SUN_RADIANCE);
+        assert_eq!(midnight.directional_count, 0);
+        assert_eq!(midnight.sun_radiance_power, [0.0; 4]);
     }
 
     #[test]

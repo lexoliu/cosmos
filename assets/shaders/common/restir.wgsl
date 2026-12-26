@@ -93,51 +93,6 @@ fn restir_empty_gi_reservoir() -> GiReservoir {
     return GiReservoir(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
 }
 
-/// GGX normal distribution.
-fn restir_distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
-    let a = roughness * roughness;
-    let a2 = a * a;
-    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    return a2 / max(RESTIR_PI * d * d, 1e-4);
-}
-
-/// Smith height-correlated visibility term (`G / (4 * n_dot_l * n_dot_v)`).
-fn restir_visibility_smith(n_dot_l: f32, n_dot_v: f32, roughness: f32) -> f32 {
-    let a = roughness * roughness;
-    let a2 = a * a;
-    let lambda_v = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
-    let lambda_l = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
-    return 0.5 / max(lambda_v + lambda_l, 1e-4);
-}
-
-fn restir_fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-    return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
-}
-
-/// Combined Lambertian diffuse + Cook-Torrance GGX specular BRDF (without `n_dot_l`).
-fn restir_brdf(
-    n: vec3<f32>,
-    v: vec3<f32>,
-    l: vec3<f32>,
-    diffuse_albedo: vec3<f32>,
-    roughness: f32,
-    f0: vec3<f32>,
-) -> vec3<f32> {
-    let n_dot_l = max(dot(n, l), 0.0);
-    if (n_dot_l <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let n_dot_v = max(dot(n, v), 1e-4);
-    let h = normalize(l + v);
-    let n_dot_h = max(dot(n, h), 0.0);
-    let v_dot_h = max(dot(v, h), 0.0);
-    let fresnel = restir_fresnel_schlick(v_dot_h, f0);
-    let specular = fresnel
-        * restir_distribution_ggx(n_dot_h, roughness)
-        * restir_visibility_smith(max(n_dot_l, 1e-4), n_dot_v, roughness);
-    return diffuse_albedo / RESTIR_PI + specular;
-}
-
 struct AliasLightSample {
     index: u32,
     light: EmissiveLight,
@@ -314,7 +269,7 @@ fn restir_eval_emissive_radiance(
     if (n_dot_l <= 0.0) {
         return vec3<f32>(0.0);
     }
-    let brdf = restir_brdf(shade_n, v, geom.l_dir, diffuse_albedo, roughness, f0);
+    let brdf = surface_brdf(shade_n, v, geom.l_dir, diffuse_albedo, roughness, f0);
     return brdf * light.radiance_half_extent.rgb * geom.solid_angle * n_dot_l;
 }
 
@@ -430,15 +385,4 @@ fn restir_trace_light_visibility(
     let hit_center = vec3<f32>(hit.voxel) + vec3<f32>(0.5);
     let delta = abs(hit_center - light.pos_power.xyz);
     return all(delta <= vec3<f32>(half_ext + 0.01));
-}
-
-/// Palette albedo modulated by per-voxel and per-texel surface detail,
-/// matching `shaded_albedo` in `shade.wgsl`.
-fn restir_shaded_albedo(material: u32, voxel_world: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
-    let base = material_albedo_of(material);
-    let voxel_tint = mix(0.92, 1.06, noise_hash3(floor(voxel_world)));
-    let detail = surface_detail(surface_uv(voxel_world, normal));
-    let amplitude = mix(0.12, 0.42, material_roughness_of(material));
-    let modulation = clamp(1.0 + detail * amplitude, 0.55, 1.45);
-    return base * voxel_tint * modulation;
 }

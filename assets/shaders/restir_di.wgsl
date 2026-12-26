@@ -33,13 +33,14 @@
 /// buffer count at the WebGPU/wgpu default limit of 8) stamped by `main_temporal`
 /// (3x3 dilated for `DI_SPATIAL_RADIUS_PX = 16`) and read by `main_spatial`.
 @group(0) @binding(12) var di_active_tiles_out: texture_storage_2d<r32uint, write>;
-@group(0) @binding(19) var surface_albedo_rough_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(19) var surface_out: texture_storage_2d<rg32uint, write>;
 @group(0) @binding(20) var di_active_tiles_in: texture_2d<u32>;
 
 //!include "common/camera.wgsl"
 //!include "common/material.wgsl"
 //!include "common/noise.wgsl"
 //!include "common/stbn.wgsl"
+//!include "common/brdf.wgsl"
 //!include "common/restir.wgsl"
 //!include "procedural_tex.wgsl"
 
@@ -118,81 +119,6 @@ fn load_surface_fast(coord: vec2<i32>) -> SurfaceSample {
         v,
         albedo,
         albedo * (1.0 - metallic),
-        roughness,
-        f0,
-        pd.w,
-    );
-}
-
-fn load_surface(coord: vec2<i32>) -> SurfaceSample {
-    let pd = textureLoad(pos_depth_in, coord, 0);
-    if (pd.w <= 0.0) {
-        return SurfaceSample(
-            false,
-            vec3<f32>(0.0),
-            vec3<f32>(0.0, 1.0, 0.0),
-            vec3<f32>(0.0, 1.0, 0.0),
-            vec3<f32>(0.0, 0.0, 1.0),
-            vec3<f32>(0.0),
-            vec3<f32>(0.0),
-            1.0,
-            vec3<f32>(0.04),
-            0.0,
-        );
-    }
-    let nm = textureLoad(normal_material_in, coord, 0);
-    let material = unpack_gbuffer_material(nm.w);
-    if (material == params.water_material_id && material_opacity_of(material) < 0.95) {
-        return SurfaceSample(
-            false,
-            vec3<f32>(0.0),
-            vec3<f32>(0.0, 1.0, 0.0),
-            vec3<f32>(0.0, 1.0, 0.0),
-            vec3<f32>(0.0, 0.0, 1.0),
-            vec3<f32>(0.0),
-            vec3<f32>(0.0),
-            1.0,
-            vec3<f32>(0.04),
-            0.0,
-        );
-    }
-    let geom_n = restir_safe_normal(nm.xyz);
-    let body_slot = unpack_gbuffer_body_slot(nm.w);
-    let origin = camera_origin();
-    let world_pos = origin + pd.xyz;
-    let surf_pos = world_pos;
-    let v = normalize(-pd.xyz);
-
-    let metallic = material_metallic_of(material);
-    let f0 = material_f0(material);
-    var proc_albedo: vec3<f32>;
-    var roughness: f32;
-    var shade_n: vec3<f32>;
-    if (body_slot != 0u) {
-        let body = dynamic_bodies[body_slot - 1u];
-        let local_hit = quat_rotate(body.inv_rotation, pd.xyz - body.pos_rel_radius.xyz);
-        let local_n = normalize(quat_rotate(body.inv_rotation, geom_n));
-        let local_v = normalize(quat_rotate(body.inv_rotation, v));
-        let proc = evaluate_procedural_surface(material, local_hit, local_n, local_v, pd.w);
-        proc_albedo = proc.albedo;
-        roughness = proc.roughness;
-        shade_n = normalize(quat_rotate(body.rotation, proc.normal));
-    } else {
-        let proc = evaluate_procedural_surface(material, world_pos, geom_n, v, pd.w);
-        proc_albedo = proc.albedo;
-        roughness = proc.roughness;
-        shade_n = proc.normal;
-    }
-    let diffuse_albedo = proc_albedo * (1.0 - metallic);
-
-    return SurfaceSample(
-        true,
-        surf_pos,
-        geom_n,
-        shade_n,
-        v,
-        proc_albedo,
-        diffuse_albedo,
         roughness,
         f0,
         pd.w,
@@ -409,14 +335,14 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
     let pd = textureLoad(pos_depth_in, coord, 0);
     if (pd.w <= 0.0) {
         textureStore(di_out, coord, vec4<f32>(0.0));
-        textureStore(surface_albedo_rough_out, coord, vec4<f32>(0.0));
+        textureStore(surface_out, coord, vec4<u32>(0u));
         return;
     }
     let nm = textureLoad(normal_material_in, coord, 0);
     let material = unpack_gbuffer_material(nm.w);
     if (material == params.water_material_id && material_opacity_of(material) < 0.95) {
         textureStore(di_out, coord, vec4<f32>(0.0));
-        textureStore(surface_albedo_rough_out, coord, vec4<f32>(0.0));
+        textureStore(surface_out, coord, vec4<u32>(0u));
         return;
     }
 
@@ -437,22 +363,18 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
             has_sun = any(lit > vec3<f32>(0.0));
         }
     }
+    let v = normalize(-pd.xyz);
+    let slot = unpack_gbuffer_body_slot(nm.w);
+    let need_normal = has_sun || has_emissives || material_metallic_of(material) > 0.0 || material_roughness_of(material) < 0.5;
+    let proc = evaluate_hit(material, pd.xyz, geom_n, v, pd.w, select(SCENE_NO_BODY, slot - 1u, slot != 0u), need_normal);
+    textureStore(surface_out, coord, pack_surface(proc.albedo, proc.roughness, proc.normal));
     if (!has_sun && !has_emissives) {
         textureStore(di_out, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
-        textureStore(surface_albedo_rough_out, coord, vec4<f32>(0.0));
         return;
     }
-
-    let s = load_surface(coord);
-    if (material_emission_of(material) == 0.0) {
-        textureStore(
-            surface_albedo_rough_out,
-            coord,
-            vec4<f32>(clamp(s.raw_albedo * 0.5, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(s.roughness, 0.02, 1.0)),
-        );
-    } else {
-        textureStore(surface_albedo_rough_out, coord, vec4<f32>(0.0));
-    }
+    let s = SurfaceSample(true, surf_pos, geom_n, proc.normal, v, proc.albedo,
+        proc.albedo * (1.0 - material_metallic_of(material)), proc.roughness,
+        surface_f0(material, proc.albedo), pd.w);
 
     // 1. Directional sun/celestial direct illumination from unified light table
     //    modulated by the soft solar disc visibility mask (`shadow.wgsl`).
@@ -461,7 +383,7 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
         let l_sun = light_table.sun_dir_radius.xyz;
         let n_dot_l = max(dot(s.shade_n, l_sun), 0.0);
         if (n_dot_l > 0.0) {
-            let brdf = restir_brdf(
+            let brdf = surface_brdf(
                 s.shade_n,
                 s.v,
                 l_sun,

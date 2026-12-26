@@ -293,7 +293,7 @@ impl CircuitBreaker {
 
     /// Returns the number of traps currently inside the sliding window.
     #[must_use]
-    pub fn recent_traps(&self) -> usize {
+    pub const fn recent_traps(&self) -> usize {
         self.trap_ticks.len()
     }
 }

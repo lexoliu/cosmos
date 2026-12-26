@@ -674,7 +674,7 @@ impl CosmosApp {
     }
 
     #[must_use]
-    pub fn friend_count(&self) -> usize {
+    pub const fn friend_count(&self) -> usize {
         self.friends.len()
     }
 

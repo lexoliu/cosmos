@@ -1309,6 +1309,39 @@ pub fn rasterise_tree_in_chunk<F>(
     }
 }
 
+// Walk the nearest voxel centres along a branch, crossing one face at a
+// time. Traverse in a canonical direction so that a corner tie resolves
+// identically from either end and in every chunk intersecting the branch.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "voxel centres in i32-addressed chunks are exact integers in f64"
+)]
+fn branch_spine(a: [f64; 3], b: [f64; 3], mut visit: impl FnMut([i64; 3])) {
+    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+    let nearest = |p: f64| (p + 0.5).floor() as i64;
+    let mut cell = start.map(nearest);
+    let last = end.map(nearest);
+    visit(cell);
+    while cell != last {
+        let mut crossing = f64::INFINITY;
+        let mut axis = 0;
+        for i in 0..3 {
+            if cell[i] == last[i] {
+                continue;
+            }
+            let boundary = cell[i] as f64 + if last[i] > cell[i] { 0.5 } else { -0.5 };
+            let t = (boundary - start[i]) / (end[i] - start[i]);
+            if t < crossing {
+                crossing = t;
+                axis = i;
+            }
+        }
+        cell[axis] += (last[axis] - cell[axis]).signum();
+        visit(cell);
+    }
+}
+
 fn rasterise_branch_segments<F>(
     segments: &[BranchSegment],
     anchor: WorldPos,
@@ -1346,26 +1379,44 @@ fn rasterise_branch_segments<F>(
             continue;
         }
 
+        let mut wood = |[x, y, z]: [i64; 3]| {
+            stamp(
+                local_pos_in_chunk(x, y, z, min_x, min_y, min_z),
+                WorldPos { x, y, z },
+                trunk_material,
+                true,
+            );
+        };
         let r_sq = r * r;
-        for wz in cz0..=cz1 {
-            for wy in cy0..=cy1 {
-                for wx in cx0..=cx1 {
-                    #[expect(
-                        clippy::cast_precision_loss,
-                        reason = "voxel coordinates near planet surface fit in f64 52-bit mantissa"
-                    )]
-                    let pt = [wx as f64, wy as f64, wz as f64];
-                    if point_to_segment_dist_sq(pt, p0, p1) <= r_sq {
-                        stamp(
-                            local_pos_in_chunk(wx, wy, wz, min_x, min_y, min_z),
-                            WorldPos {
-                                x: wx,
-                                y: wy,
-                                z: wz,
-                            },
-                            trunk_material,
-                            true,
-                        );
+        // An inscribed half-metre sphere cannot reach outside its cell.
+        // Above half the space diagonal, the cylinder already contains
+        // every centre on the spine. Between them take the union once.
+        let inside = |cell: [i64; 3]| {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "voxel centres in i32-addressed chunks are exact integers in f64"
+            )]
+            let pt = cell.map(|v| v as f64);
+            point_to_segment_dist_sq(pt, p0, p1) <= r_sq
+        };
+        if r_sq < 0.75 {
+            branch_spine(p0, p1, |cell @ [x, y, z]| {
+                if (cx0..=cx1).contains(&x)
+                    && (cy0..=cy1).contains(&y)
+                    && (cz0..=cz1).contains(&z)
+                    && (r < 0.5 || !inside(cell))
+                {
+                    wood(cell);
+                }
+            });
+        }
+        if r >= 0.5 {
+            for z in cz0..=cz1 {
+                for y in cy0..=cy1 {
+                    for x in cx0..=cx1 {
+                        if inside([x, y, z]) {
+                            wood([x, y, z]);
+                        }
                     }
                 }
             }
@@ -1756,6 +1807,91 @@ mod tests {
                 spread(true),
                 spread(false)
             );
+        }
+    }
+
+    #[test]
+    fn diagonal_spine_crosses_each_face_once_in_both_directions() {
+        let trace = |a, b| {
+            let mut path = Vec::new();
+            super::branch_spine(a, b, |cell| path.push(cell));
+            path
+        };
+        let a = [-3.0, 33.0, -35.0];
+        let b = [3.0, 27.0, -29.0];
+        let line = trace(a, b);
+        assert_eq!(line, trace(b, a));
+        assert_eq!(line.len(), 1 + 6 * 3);
+        for pair in line.windows(2) {
+            assert_eq!(
+                (0..3).map(|i| pair[0][i].abs_diff(pair[1][i])).sum::<u64>(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn full_trees_stay_face_connected_across_eight_chunks() {
+        use cosmos_core::coord::ChunkCoord;
+        use std::f64::consts::FRAC_1_SQRT_2;
+
+        let registry = VegetationRegistry::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/vegetation.toml"
+        )))
+        .expect("bundled trees");
+        // An inclined trunk growing exactly through cell corners.
+        let u = FRAC_1_SQRT_2;
+        let v = 1.0 / 6.0_f64.sqrt();
+        let frame = ([u, -u, 0.0], [1.0 / 3.0_f64.sqrt(); 3], [-v, -v, 2.0 * v]);
+        let anchor = WorldPos {
+            x: 0,
+            y: 32,
+            z: -32,
+        };
+        for species in registry.iter() {
+            for seed in 0..8 {
+                let skeleton = generate_tree_skeleton(species, seed, anchor);
+                let mut wood = rustc_hash::FxHashSet::default();
+                for x in -1..=0 {
+                    for y in 0..=1 {
+                        for z in -2..=-1 {
+                            let chunk = ChunkCoord { x, y, z };
+                            super::rasterise_tree_in_chunk(
+                                &skeleton,
+                                anchor,
+                                frame,
+                                species.trunk_material,
+                                0,
+                                chunk,
+                                |local, world, _, _| {
+                                    assert_eq!(chunk.to_world_pos(local), world);
+                                    wood.insert([world.x, world.y, world.z]);
+                                },
+                            );
+                        }
+                    }
+                }
+                let root = [anchor.x, anchor.y, anchor.z];
+                assert!(wood.remove(&root));
+                let mut stack = vec![root];
+                while let Some(point) = stack.pop() {
+                    for axis in 0..3 {
+                        for step in [-1, 1] {
+                            let mut next = point;
+                            next[axis] += step;
+                            if wood.remove(&next) {
+                                stack.push(next);
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    wood.is_empty(),
+                    "{} seed {seed} detached {wood:?}",
+                    species.name
+                );
+            }
         }
     }
 

@@ -419,7 +419,7 @@ After terrain layer fill, the chunk generator places mature vegetation oriented 
 
 1. Enumerate deterministic spherical Poisson-disk tree anchor candidates across `coord` and its 26 neighbouring chunks (any neighbour within maximum canopy radius `R_max = 32 m`), seeded by `(planet.seed, anchor_chunk_coord, "trees")` so `min_spacing_m` holds seamlessly across chunk boundaries.
 2. Confirm each anchor lies on the true exterior planetary surface (`|d - surface_radius| <= 1.5 m`, solid below along `-r_hat`, open atmosphere above along `+r_hat` — never inside underground caves).
-3. Select biome and tree species from `BiomeDef`, evaluate the deterministic L-system + space-colonization skeleton in a local tangent frame aligned to `r_hat`, voxelise, and stamp only the voxels intersecting `coord` into `ChunkData`.
+3. Select biome and tree species from `BiomeDef`, evaluate the deterministic L-system + space-colonization skeleton in a local tangent frame aligned to `r_hat`, trace a face-connected spine along each segment and retain the full branch radius. Resolve corner crossings before clipping to the destination chunk so that branches meet across boundaries.
 4. Grass/flowers: probabilistic single-voxel placement on exterior soil-type surface voxels (`+r_hat` cell).
 
 This is part of the pure deterministic `generate_chunk` function. Trees produced this way are **mature**: no `ActiveChunks.vegetation` registration. Only player-planted saplings go through the growth simulation in spec 04b. The boundary is therefore: terrain generation produces fully-grown forests; player agriculture produces growing saplings.

@@ -104,17 +104,22 @@ fn effective_render_materials<'a>(
     hidden_indices: Option<&[usize]>,
 ) -> RenderMaterialBuf<'a> {
     let has_hidden = hidden_indices.is_some_and(|indices| !indices.is_empty());
-    let first_visible_fluid = chunk.ext.as_deref().and_then(|ext| {
+    let frozen = chunk.material.contains(&phases.water);
+    // Occupancy markers may hide water in the only wet cell in a chunk.
+    // Search for the first visible liquid only on the zero-copy path.
+    let start_idx = if has_hidden || frozen {
+        0
+    } else if let Some(first) = chunk.ext.as_deref().and_then(|ext| {
         (0..CHUNK_VOLUME).find(|&i| {
             ext.fluid_level[i] > 0
                 && chunk.material[i] == 0
                 && phases.liquid(ext.fluid_type[i]).is_some()
         })
-    });
-    let frozen = chunk.material.contains(&phases.water);
-    if first_visible_fluid.is_none() && !has_hidden && !frozen {
+    }) {
+        first
+    } else {
         return RenderMaterialBuf::Borrowed(&chunk.material);
-    }
+    };
     let mut merged = chunk.material.clone();
     if frozen {
         for mat in &mut *merged {
@@ -123,20 +128,18 @@ fn effective_render_materials<'a>(
             }
         }
     }
-    if let (Some(start_idx), Some(ext)) = (first_visible_fluid, chunk.ext.as_deref()) {
+    if let Some(indices) = hidden_indices {
+        for &idx in indices {
+            merged[idx] = 0;
+        }
+    }
+    if let Some(ext) = chunk.ext.as_deref() {
         for i in start_idx..CHUNK_VOLUME {
             if merged[i] == 0
                 && ext.fluid_level[i] > 0
                 && let Some(liquid) = phases.liquid(ext.fluid_type[i])
             {
                 merged[i] = liquid.material(ext.fluid_level[i]);
-            }
-        }
-    }
-    if let Some(indices) = hidden_indices {
-        for &idx in indices {
-            if idx < CHUNK_VOLUME {
-                merged[idx] = 0;
             }
         }
     }
@@ -789,6 +792,28 @@ mod tests {
         }
         world.set_voxel_non_visual(pos, Voxel::VACUUM.with_fluid(1, 97));
         assert!(!bridge.sync_world(&mut world));
+    }
+
+    #[test]
+    fn a_wading_creature_does_not_leave_a_dry_hole_in_the_liquid() {
+        let phases = super::RenderPhases::new();
+        let water = phases.water;
+        let layers = phases.liquid(water).unwrap();
+        let marker = cosmos_compiled_assets::materials().id_of("flesh").unwrap();
+        let local = cosmos_core::coord::LocalPos::new(8, 3, 0);
+        let index = local.to_index();
+        let mut chunk = ChunkData::new(ChunkCoord { x: 0, y: 0, z: 0 });
+        for level in [128, u8::MAX, 0] {
+            chunk.set(local, Voxel::solid(marker).with_fluid(water, level));
+            let rendered = super::effective_render_materials(&chunk, &phases, Some(&[index]));
+            let expected = if level == 0 {
+                0
+            } else {
+                layers.material(level)
+            };
+            assert_eq!(rendered.as_array()[index], expected);
+            assert_eq!(chunk.material[index], marker);
+        }
     }
 
     #[test]

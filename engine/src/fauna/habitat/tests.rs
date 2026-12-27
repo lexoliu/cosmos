@@ -347,6 +347,123 @@ fn buried_worm_waits_for_vibrations_and_emerges_without_consuming_the_dune() {
 }
 
 #[test]
+fn support_at_a_chunk_boundary_does_not_make_unknown_space_traversable() {
+    use cosmos_core::coord::CHUNK_SIZE;
+    let animals = assets::creatures();
+    let def = animals.get_by_name("wolf").unwrap();
+    let edge = i64::try_from(CHUNK_SIZE).unwrap();
+    let boundary = (ORIGIN.y.div_euclid(edge) + 1) * edge;
+    for y in [boundary - 1, boundary] {
+        let mut env = Habitat::new("start");
+        let start = WorldPos { y, ..ORIGIN };
+        let dest = WorldPos {
+            x: start.x + 1,
+            ..start
+        };
+        env.solid(WorldPos { y: y - 1, ..dest }, "stone");
+        let chunks = env.world.voxels().len();
+        assert_eq!(env.terrain().next_step(def, start, dest), None);
+        assert_eq!(env.world.voxels().len(), chunks);
+        let (coord, _) = WorldPos {
+            y: boundary,
+            ..dest
+        }
+        .to_chunk_and_local();
+        let _ = env.world.voxels_mut().get_or_create_chunk(coord);
+        assert_eq!(env.terrain().next_step(def, start, dest), Some(dest));
+    }
+}
+
+#[test]
+fn a_swimmer_enters_the_top_wet_cell_and_a_boar_stays_on_the_bank() {
+    let mut env = Habitat::new("start");
+    let animals = assets::creatures();
+    let wolf = animals.get_by_name("wolf").unwrap();
+    let boar = animals.get_by_name("boar").unwrap();
+    let up = Direction::PosY;
+    let wet = up.surface_offset(ORIGIN, 1, -1, 0);
+    let water = env.materials.id_of("water").unwrap();
+    env.solid(up.surface_offset(ORIGIN, 0, -1, 0), "grass");
+    let _ = env
+        .world
+        .voxels_mut()
+        .set_voxel(wet, Voxel::VACUUM.with_fluid(water, u8::MAX));
+    assert_eq!(
+        env.terrain().next_step(wolf, ORIGIN, offset(1, 0)),
+        Some(wet)
+    );
+    assert_eq!(env.terrain().next_step(boar, ORIGIN, offset(1, 0)), None);
+    assert_eq!(env.terrain().next_step(wolf, wet, ORIGIN), Some(ORIGIN));
+}
+
+#[test]
+fn walkers_detour_around_trunks_and_follow_the_surface_to_a_waypoint() {
+    let mut env = Habitat::new("start");
+    let animals = assets::creatures();
+    let def = animals.get_by_name("wolf").unwrap();
+    let up = Direction::PosY;
+    let start = WorldPos {
+        x: 2,
+        y: ORIGIN.y,
+        z: 0,
+    };
+    let at = |x, y, z| up.surface_offset(start, x, y, z);
+    for x in 0..=5 {
+        for z in 0..=1 {
+            // A bank drops by one metre behind the trunk.
+            env.solid(at(x, if x < 3 { -1 } else { -2 }, z), "grass");
+        }
+    }
+    for y in 0..=2 {
+        env.solid(at(1, y, 0), "wood");
+    }
+    let resident = env.world.voxels().len();
+    let goal = at(5, 2, 0);
+    let mut current = start;
+    let mut visited = vec![start];
+    for _ in 0..7 {
+        let next = env.terrain().next_step(def, current, goal).unwrap();
+        assert!(
+            !visited.contains(&next),
+            "backtrack from {current:?} to {next:?}"
+        );
+        visited.push(next);
+        current = next;
+    }
+    assert_eq!(visited[1], at(0, 0, 1));
+    assert_eq!(current, at(5, -1, 0));
+    assert_eq!(env.terrain().next_step(def, current, goal), None);
+    assert_eq!(env.world.voxels().len(), resident);
+}
+
+#[test]
+fn an_occupied_target_stops_the_approach_without_pacing_or_loading_more_terrain() {
+    let mut env = Habitat::new("start");
+    let animals = assets::creatures();
+    let def = animals.get_by_name("boar").unwrap();
+    let goal = offset(4, 0);
+    for x in 0..=4 {
+        env.solid(Direction::PosY.surface_offset(ORIGIN, x, -1, 0), "grass");
+    }
+    let resident = env.world.voxels().len();
+    let mut terrain = HabitatTerrain {
+        rate: crate::config::TICK_RATE,
+        world: &mut env.world,
+        planet: &env.planet,
+        materials: &env.materials,
+        occupied: |pos| pos == goal,
+    };
+    for x in 0..3 {
+        assert_eq!(
+            terrain.next_step(def, offset(x, 0), goal),
+            Some(offset(x + 1, 0))
+        );
+    }
+    assert_eq!(terrain.next_step(def, offset(3, 0), goal), None);
+    assert_eq!(terrain.world.voxels().len(), resident);
+}
+
+#[test]
 fn a_walker_can_step_onto_a_ledge_but_wont_put_its_head_in_a_wall() {
     let creatures = assets::creatures();
     let def = creatures.get_by_name("ice_bear").unwrap();

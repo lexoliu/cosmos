@@ -717,8 +717,9 @@ pub fn is_voxel_traversable(
     match locomotion {
         LocomotionType::Walking { can_swim, .. } => {
             if is_air_voxel(world, materials, pos) {
+                // Swimmers occupy the liquid itself. Treating the air above
+                // it as ground prevents a one-metre descent into the water.
                 is_solid_voxel(world, materials, down_pos)
-                    || (can_swim && is_fluid_voxel(world, materials, down_pos))
             } else {
                 can_swim && is_fluid_voxel(world, materials, pos)
             }
@@ -1010,7 +1011,67 @@ impl FineJpsSearch {
         materials: &MaterialRegistry,
         frame: &PlanetaryFrame,
     ) -> SearchStepResult {
-        if self.start == self.goal {
+        let goal = self.goal;
+        self.advance(
+            budget,
+            |p| voxel_heuristic(p, goal),
+            |search, p| search.jps_successors(p, world, materials, frame),
+        )
+    }
+
+    /// A patrol or scent sample names a column on the local surface. Use
+    /// the same frontier and cost ledger as a fine search, with the actor's
+    /// stricter occupancy probe instead of jumping over intermediate cells.
+    pub(super) fn surface_step(
+        start: WorldPos,
+        target: WorldPos,
+        locomotion: LocomotionType,
+        up: Direction,
+        mut neighbours: impl FnMut(WorldPos) -> Vec<(WorldPos, u32)>,
+    ) -> Option<WorldPos> {
+        let distance = |p: WorldPos| {
+            let (x, z) = up.surface_delta(p, target);
+            x.unsigned_abs().saturating_add(z.unsigned_abs())
+        };
+        if distance(start) == 0 {
+            return None;
+        }
+        let estimate = |p| {
+            u32::try_from(distance(p).saturating_mul(u64::from(COST_CARDINAL_OPEN)))
+                .unwrap_or(u32::MAX)
+        };
+        // A movement decision gets one scheduler slice. Recheck moving
+        // obstructions on the next stride instead of caching stale poses.
+        let mut search = Self::new(start, target, locomotion, &[], ROUND_ROBIN_SLICE_QUANTUM);
+        let result = search.advance(ROUND_ROBIN_SLICE_QUANTUM, estimate, |_, p| neighbours(p));
+        if let SearchOutcome::Found(path) = result.outcome {
+            return path.get(1).copied();
+        }
+
+        // The target can be occupied (a player, tree, food or another
+        // animal). Resolve the nearest reachable approach, preferring the
+        // cheapest route. Retain the start if nothing makes progress.
+        let mut best = search
+            .closed
+            .iter()
+            .copied()
+            .min_by_key(|p| (distance(*p), search.g_score[p], world_cmp_key(*p)))?;
+        while let Some(&parent) = search.came_from.get(&best) {
+            if parent == start {
+                return Some(best);
+            }
+            best = parent;
+        }
+        None
+    }
+
+    fn advance(
+        &mut self,
+        budget: usize,
+        estimate: impl Fn(WorldPos) -> u32,
+        mut neighbours: impl FnMut(&mut Self, WorldPos) -> Vec<(WorldPos, u32)>,
+    ) -> SearchStepResult {
+        if estimate(self.start) == 0 {
             return SearchStepResult {
                 expansions_used: 0,
                 outcome: SearchOutcome::Found(vec![self.start]),
@@ -1043,15 +1104,15 @@ impl FineJpsSearch {
             slice_used += 1;
             self.expansions_used += 1;
 
-            if current.pos == self.goal {
-                let path = self.reconstruct_full_path();
+            if estimate(current.pos) == 0 {
+                let path = self.reconstruct_full_path(current.pos);
                 return SearchStepResult {
                     expansions_used: slice_used,
                     outcome: SearchOutcome::Found(path),
                 };
             }
 
-            let successors = self.jps_successors(current.pos, world, materials, frame);
+            let successors = neighbours(self, current.pos);
             for (next_pos, step_cost) in successors {
                 if self.closed.contains(&next_pos) {
                     continue;
@@ -1060,7 +1121,7 @@ impl FineJpsSearch {
                 if tentative_g < self.g_score.get(&next_pos).copied().unwrap_or(u32::MAX) {
                     self.g_score.insert(next_pos, tentative_g);
                     self.came_from.insert(next_pos, current.pos);
-                    let f = tentative_g.saturating_add(voxel_heuristic(next_pos, self.goal));
+                    let f = tentative_g.saturating_add(estimate(next_pos));
                     self.open.push(OpenJpsNode {
                         f_score: f,
                         g_score: tentative_g,
@@ -1169,9 +1230,9 @@ impl FineJpsSearch {
         (cur, acc_cost, skipped)
     }
 
-    fn reconstruct_full_path(&self) -> Vec<WorldPos> {
-        let mut jump_points = vec![self.goal];
-        let mut cursor = self.goal;
+    fn reconstruct_full_path(&self, end: WorldPos) -> Vec<WorldPos> {
+        let mut jump_points = vec![end];
+        let mut cursor = end;
         while let Some(&prev) = self.came_from.get(&cursor) {
             jump_points.push(prev);
             if prev == self.start {

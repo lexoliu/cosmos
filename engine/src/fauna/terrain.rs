@@ -228,29 +228,38 @@ impl<Occupied: Fn(WorldPos) -> bool> HabitatTerrain<'_, Occupied> {
         origin: WorldPos,
         target: WorldPos,
     ) -> Option<WorldPos> {
-        step_candidates(self.planet, def, origin, target).find(|&pos| {
-            if !self.can_occupy(def, pos, true) {
-                return false;
-            }
-            // Leave room for the leading shoulder on approach. A single
-            // ledge is a legal next step, a full wall intersects the head.
-            if !matches!(def.locomotion, LocomotionType::Walking { .. }) {
-                return true;
-            }
-            let up = self.planet.surface_up(origin);
-            let facing = super::step_facing(self.planet, origin, pos, up);
-            let (x, y, z) = facing.offset();
-            let ahead = WorldPos {
-                x: pos.x + i64::from(x),
-                y: pos.y + i64::from(y),
-                z: pos.z + i64::from(z),
-            };
-            self.world.get_voxel_lazy(ahead).material == 0
-                || self
-                    .world
-                    .get_voxel_lazy(up.surface_offset(ahead, 0, 1, 0))
-                    .material
-                    == 0
+        if !matches!(def.locomotion, LocomotionType::Walking { .. }) {
+            return step_candidates(self.planet, def, origin, target)
+                .find(|&pos| self.can_occupy(def, pos, true));
+        }
+        let frame = super::PlanetaryFrame::from(self.planet);
+        let up = self.planet.surface_up(origin);
+        super::FineJpsSearch::surface_step(origin, target, def.locomotion, up, |from| {
+            let mut steps = super::locomotion_neighbors(
+                self.world.voxels(),
+                self.materials,
+                from,
+                def.locomotion,
+                &frame,
+            );
+            steps.retain(|&(pos, _)| {
+                // A single pose spans at most one step in either direction.
+                // Reject a route that clears the feet but clips the head.
+                let vertical = self.planet.surface_up(from);
+                let (dx, dz) = vertical.surface_delta(from, pos);
+                let flat = vertical.surface_offset(from, dx, 0, dz);
+                if (dx == 0 && dz == 0)
+                    || super::squared_dist_i64(flat, pos) > 1
+                    || !self.can_occupy(def, pos, true)
+                {
+                    return false;
+                }
+                let ahead = vertical.surface_offset(pos, dx, 0, dz);
+                let above = vertical.surface_offset(ahead, 0, 1, 0);
+                let voxels = self.world.voxels();
+                voxels.get_voxel(ahead).material == 0 || voxels.get_voxel(above).material == 0
+            });
+            steps
         })
     }
 
@@ -258,7 +267,22 @@ impl<Occupied: Fn(WorldPos) -> bool> HabitatTerrain<'_, Occupied> {
         if (self.occupied)(pos) {
             return false;
         }
-        let cell = self.world.get_voxel_lazy(pos);
+        // Path expansion never causes chunk generation. Placement may
+        // still seed a habitat just beyond the current resident set.
+        let mut sample = |p: WorldPos| {
+            if moving && matches!(def.locomotion, LocomotionType::Walking { .. }) {
+                let (coord, local) = p.to_chunk_and_local();
+                self.world
+                    .voxels()
+                    .get_chunk(coord)
+                    .map(|chunk| chunk.get(local))
+            } else {
+                Some(self.world.get_voxel_lazy(p))
+            }
+        };
+        let Some(cell) = sample(pos) else {
+            return false;
+        };
         if cell.material != 0 {
             return moving && diggable(def.locomotion, self.materials, cell.material);
         }
@@ -268,7 +292,9 @@ impl<Occupied: Fn(WorldPos) -> bool> HabitatTerrain<'_, Occupied> {
                 && cell.fluid_type == self.planet.sea_material;
         }
         let head = self.planet.habitat_offset(pos, 0, 1, 0);
-        let above = self.world.get_voxel_lazy(head);
+        let Some(above) = sample(head) else {
+            return false;
+        };
         if above.material != 0 || (self.occupied)(head) || submerged(above, self.materials) {
             return false;
         }
@@ -285,7 +311,12 @@ impl<Occupied: Fn(WorldPos) -> bool> HabitatTerrain<'_, Occupied> {
             return max_altitude <= 0.0 || altitude <= f64::from(max_altitude);
         }
         let support = self.planet.habitat_offset(pos, 0, -1, 0);
-        let ground = self.world.get_voxel_lazy(support).material;
+        let Some(Voxel {
+            material: ground, ..
+        }) = sample(support)
+        else {
+            return false;
+        };
         if ground == 0 || (self.occupied)(support) {
             return false;
         }

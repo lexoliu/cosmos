@@ -87,6 +87,21 @@ impl Leg {
         // During a leap the hind limbs fold under the pelvis and the
         // forefeet stay extended to take the first contact.
         let lift = p.tuck.mul_add(if self.rear { 1.0 } else { 0.35 }, swing);
+        // Diagonal pairs alternate. The pad extends on the backward power
+        // stroke and folds against the chest on the forward recovery.
+        let (reach, lift) = if p.paddling > 0.0 {
+            let side = if self.right == self.rear { 1.0 } else { -1.0 };
+            let (push, extend) = (std::f32::consts::TAU * p.phase).sin_cos();
+            // Sweep a third of the limb length either side of vertical.
+            let stroke = side * extend * self.hip.y / 3.0;
+            let recovery = 0.5 * f32::mul_add(side, -push, 1.0);
+            (
+                (stroke - reach).mul_add(p.paddling, reach),
+                (recovery - lift).mul_add(p.paddling, lift),
+            )
+        } else {
+            (reach, lift)
+        };
         // Stifles fold forward, elbows backward. Aim the articulated
         // hip-to-pad vector at the requested longitudinal paw position.
         let fold = if self.rear { 0.84 } else { -0.72 } * lift;
@@ -111,7 +126,10 @@ impl Leg {
             })
             .fold(f32::INFINITY, f32::min);
         let clearance = self.hip.y * 0.12f32.mul_add(p.gait.run, 0.17) * lift;
-        let raise = Vec3::Y * (clearance - floor);
+        // In deep water attach each limb to the rolling body instead of
+        // planting a paw on an imaginary horizontal plane.
+        let support = clearance - floor;
+        let raise = Vec3::Y * (p.heave().y.max(-floor) - support).mul_add(p.paddling, support);
         [
             joint_transform(root, self.hip, upper, raise),
             joint_transform(root, self.knee, lower, knee - self.knee + raise),

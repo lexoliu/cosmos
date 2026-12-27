@@ -390,7 +390,11 @@ impl RenderBridge {
             presenter,
             device,
             queue,
-            self.arena.view(),
+            crate::creature_render::Terrain {
+                scene: self.arena.view(),
+                palette: &self.phases.palette,
+                water: self.phases.water,
+            },
         );
     }
 
@@ -776,16 +780,20 @@ mod tests {
             if level != 190 {
                 assert_eq!(bridge.last_rebuild_stats.rebuilt_leaves, 1);
             }
-            let id = SceneView::new(bridge.payload_words())
-                .sample([12, 16, 4])
-                .material;
+            let terrain = crate::creature_render::Terrain {
+                scene: SceneView::new(bridge.payload_words()),
+                palette: bridge.material_palette(),
+                water,
+            };
+            let fill = cosmos_core::voxel::decode_liquid_fraction(level);
+            assert!((terrain.water_level_m(pos) - fill).abs() < f64::from(f32::EPSILON));
+            let id = terrain.scene.sample([12, 16, 4]).material;
             match level {
                 0 => assert_eq!(id, 0),
                 u8::MAX => assert_eq!(id, water),
                 _ => {
                     let data = bridge.material_palette()[usize::from(id)].subsurface_color_pad;
                     assert_eq!(data[0], f32::from(water));
-                    let fill = cosmos_core::voxel::decode_liquid_fraction(level);
                     assert!((fill + f64::from(data[3])).abs() < f64::from(f32::EPSILON));
                 }
             }

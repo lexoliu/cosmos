@@ -195,6 +195,10 @@ pub(super) fn build_species_model(
         voxel_scale: def.senses.eye_height_m / eye_y,
         speed_m_s: def.stats.speed,
         leap_clearance_m: cosmos_engine::fauna::habitat::leap_clearance_m(def),
+        can_swim: matches!(
+            def.locomotion,
+            cosmos_core::creature::LocomotionType::Walking { can_swim: true, .. }
+        ),
         centre: Vec3::new(16.0, 0.0, 15.5),
         stride,
         breath_hz,

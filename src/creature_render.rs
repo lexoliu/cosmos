@@ -4,6 +4,7 @@ mod gait;
 mod sculpt;
 
 use burrow::{Burrow, ring};
+pub use footing::Terrain;
 use footing::{Flight, Frame, Goal};
 use gait::{Gait, Leg};
 
@@ -40,6 +41,7 @@ struct SpeciesVoxelModel {
     voxel_scale: f32,
     speed_m_s: f32,
     leap_clearance_m: f64,
+    can_swim: bool,
     centre: Vec3,
     stride: f32,
     breath_hz: f32,
@@ -67,6 +69,7 @@ struct Posture {
     burrow: Burrow,
     gait: Gait,
     tuck: f32,
+    paddling: f32,
     compression: f32,
     stride: f32,
     phase: f32,
@@ -120,13 +123,13 @@ impl BodyPart {
 
 fn torso(_: &BodyPart, p: &Posture) -> (Quat, Vec3) {
     // Transfer the animal's weight towards its supporting feet.
-    let roll = (TAU * p.phase).sin() * p.motion * 0.035;
+    let roll = (TAU * p.phase).sin() * p.motion.max(p.paddling) * 0.035;
     (Quat::from_rotation_z(roll), p.heave())
 }
 
 fn head(_: &BodyPart, p: &Posture) -> (Quat, Vec3) {
     let watch = p.needs.fear;
-    let sniff = (1.0 - watch) * p.needs.hunger * (1.0 - p.motion);
+    let sniff = (1.0 - watch) * p.needs.hunger * (1.0 - p.motion) * (1.0 - p.paddling);
     let search = (p.breath * 0.57).sin() * (1.0 - p.motion) * watch.mul_add(0.12, 0.14);
     // Positive local pitch lowers the muzzle. Alert animals lift it to scan.
     let pitch = sniff.mul_add(
@@ -137,7 +140,9 @@ fn head(_: &BodyPart, p: &Posture) -> (Quat, Vec3) {
         ),
     );
     (
-        Quat::from_rotation_y(search) * Quat::from_rotation_x(pitch),
+        // Keep the muzzle clear of the surface while propelling the body.
+        Quat::from_rotation_y(search)
+            * Quat::from_rotation_x((-0.22 - pitch).mul_add(p.paddling, pitch)),
         p.heave(),
     )
 }
@@ -177,6 +182,7 @@ struct VisualCreatureState {
     pos_m: DVec3,
     lead_m: DVec3,
     flight: Flight,
+    paddling: f32,
     burrow: Burrow,
     speed_m_s: f32,
     rotation: Quat,
@@ -203,6 +209,7 @@ impl VisualCreatureState {
             pos_m: target,
             lead_m: target,
             flight: Flight::default(),
+            paddling: 0.0,
             burrow: Burrow::new(snap.cover_albedo),
             speed_m_s: 0.0,
             rotation,
@@ -235,6 +242,7 @@ impl VisualCreatureState {
             self.pos_m = target;
             self.lead_m = target;
             self.flight = Flight::default();
+            self.paddling = 0.0;
             self.speed_m_s = 0.0;
             self.rotation = rotation;
             self.motion = 0.0;
@@ -252,7 +260,16 @@ impl VisualCreatureState {
             let speed = tangent.length() / dt;
             self.speed_m_s = (speed - self.speed_m_s).mul_add(alpha, self.speed_m_s);
             let travel = tangent.length() / (model.stride * scale);
-            self.walk_phase = (self.walk_phase + travel).fract();
+            // Tread water even at rest. One recovery and one power stroke
+            // per pendulum cycle, accelerating with actual forward travel.
+            let cycle = if self.paddling > 0.0 {
+                let hip = model.legs[0].hip.y * scale;
+                let tread = dt * (frame.gravity_m_s2 / hip).sqrt() / TAU;
+                (tread - travel).max(0.0).mul_add(self.paddling, travel)
+            } else {
+                travel
+            };
+            self.walk_phase = (self.walk_phase + cycle).fract();
             self.motion = ((travel / dt).min(1.0) - self.motion).mul_add(alpha, self.motion);
             self.needs.hunger =
                 (snap.needs.hunger - self.needs.hunger).mul_add(alpha, self.needs.hunger);
@@ -277,6 +294,7 @@ impl VisualCreatureState {
                 phase: self.walk_phase,
                 motion: self.motion * (1.0 - self.flight.tuck),
                 tuck: self.flight.tuck,
+                paddling: self.paddling,
                 compression: self.flight.compression_m / scale,
                 breath: self.breath,
                 needs: self.needs,
@@ -397,7 +415,7 @@ impl CreatureDynamicRenderer {
         presenter: &mut ComputePresenter,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        terrain: cosmos_render::SceneView<'_>,
+        terrain: Terrain<'_>,
     ) {
         let mut seen: FxHashSet<ActorId> = FxHashSet::default();
         let dt = dt_seconds.clamp(0.0, 0.1);
@@ -445,11 +463,16 @@ impl CreatureDynamicRenderer {
             let frame = Frame {
                 dt,
                 gravity_m_s2: atmosphere.surface_gravity_m_s2,
+                water_m: if model.can_swim {
+                    terrain.water_level_m(snap.position)
+                } else {
+                    0.0
+                },
                 // Private palette entries beyond the registry are liquid
                 // fill levels or dynamic tissue, never solid terrain.
                 solid: |p| {
                     self.supports
-                        .get(usize::from(terrain.sample(p).material))
+                        .get(usize::from(terrain.scene.sample(p).material))
                         .copied()
                         .unwrap_or(false)
                 },
@@ -607,6 +630,7 @@ mod tests {
             phase,
             motion: 1.0,
             tuck: 0.0,
+            paddling: 0.0,
             compression: 0.0,
             breath: 1.0,
             needs: CreatureNeeds::default(),
@@ -787,6 +811,7 @@ mod tests {
         let frame = |dt| Frame {
             dt,
             gravity_m_s2: 9.806_65,
+            water_m: 0.0,
             solid: |_: [i64; 3]| false,
         };
         let walk = |hz: u16| {

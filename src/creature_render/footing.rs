@@ -11,9 +11,34 @@ pub(super) struct Goal {
     pub rotation: Quat,
 }
 
+/// The waterline comes from the same S64 cell and optical layer as the GPU.
+#[derive(Clone, Copy, Debug)]
+pub struct Terrain<'a> {
+    pub scene: cosmos_render::SceneView<'a>,
+    pub palette: &'a [cosmos_render::MaterialGpu],
+    pub water: cosmos_core::voxel::MaterialId,
+}
+
+impl Terrain<'_> {
+    pub fn water_level_m(&self, pos: cosmos_core::coord::WorldPos) -> f64 {
+        let id = self.scene.sample([pos.x, pos.y, pos.z]).material;
+        if id == self.water {
+            return 1.0;
+        }
+        let [base, _, _, layer] = self.palette[usize::from(id)].subsurface_color_pad;
+        // LiquidLayers stores the species id and negative fill in metres.
+        if layer < 0.0 && base.to_bits() == f32::from(self.water).to_bits() {
+            -f64::from(layer)
+        } else {
+            0.0
+        }
+    }
+}
+
 pub(super) struct Frame<S> {
     pub dt: f32,
     pub gravity_m_s2: f32,
+    pub water_m: f64,
     pub solid: S,
 }
 
@@ -27,6 +52,17 @@ pub(super) struct Flight {
 }
 
 impl Flight {
+    // Linearized buoyancy: the change in displaced volume is proportional
+    // to immersion. Integrate critical damping analytically, retaining the
+    // velocity at entry and the vertical velocity of a departing swimmer.
+    fn float(&mut self, rise: f64, gravity: f64, draft: f64, dt: f64) -> f64 {
+        let frequency = (gravity / draft).sqrt();
+        let slope = frequency.mul_add(-rise, self.velocity_m_s);
+        let decay = (-frequency * dt).exp();
+        self.velocity_m_s = (-frequency * slope).mul_add(dt, self.velocity_m_s) * decay;
+        slope.mul_add(dt, -rise).mul_add(decay, rise)
+    }
+
     fn settle(&mut self, impact: f32, gravity: f32, hip_m: f32, dt: f32) {
         // Absorb a landing in a quarter of the pendulum time of a leg.
         let frequency = 4.0 * (gravity / hip_m).sqrt();
@@ -125,6 +161,28 @@ impl VisualCreatureState {
         let height = self.pos_m.dot(normal);
         let rise = goal.position.dot(normal) - height;
         let hip_m = leg.hip.y * model.voxel_scale * self.variation.size_scale;
+        // At rest the swimmer displaces water to the hip line. A shallow
+        // layer over a solid bed leaves the legs bearing the animal's weight.
+        let draft = f64::from(hip_m);
+        let bed = (goal.position - normal * 0.5)
+            .floor()
+            .as_i64vec3()
+            .to_array();
+        let afloat = frame.water_m > 0.0 && (frame.water_m > draft || !(frame.solid)(bed));
+        let blend = 1.0 - (-frame.dt * (frame.gravity_m_s2 / hip_m).sqrt()).exp();
+        self.paddling = (f32::from(afloat) - self.paddling).mul_add(blend, self.paddling);
+        if afloat {
+            let lateral = self
+                .follow(goal.position, dt)
+                .reject_from_normalized(normal);
+            let vertical = self
+                .flight
+                .float(rise + frame.water_m - draft, g, draft, dt);
+            self.flight.tuck = 0.0;
+            self.flight.compression_m = 0.0;
+            self.flight.spring_m_s = 0.0;
+            return lateral + normal * vertical;
+        }
         let mut speed = self.flight.velocity_m_s;
         let horizontal_dt = if rise > 0.0 {
             // Launch once. A higher step during takeoff requires more energy,
@@ -223,6 +281,7 @@ mod tests {
                 let frame = Frame {
                     dt: 1.0 / f32::from(hz),
                     gravity_m_s2: 9.806_65,
+                    water_m: 0.0,
                     solid: |p: [i64; 3]| {
                         (glam::I64Vec3::from_array(p).as_dvec3() + 0.5).dot(front) < 1.0
                     },
@@ -270,6 +329,71 @@ mod tests {
     }
 
     #[test]
+    fn swimmers_tread_below_the_waterline_and_wade_over_shallow_beds() {
+        let mut renderer = CreatureDynamicRenderer::new();
+        for name in ["wolf", "ice_bear"] {
+            let model = renderer.model_for_species(name);
+            assert!(model.can_swim);
+            for up in Direction::all() {
+                let facing = up.surface_direction(Direction::PosZ);
+                let snap = CreatureRenderSnapshot {
+                    species_name: name.into(),
+                    ..start(facing)
+                };
+                let normal = unit(up);
+                let rotation = surface_rotation(normal.as_vec3(), unit(facing).as_vec3());
+                let goal = Goal {
+                    position: DVec3::ZERO,
+                    rotation,
+                    normal,
+                };
+                let run = |hz: u16, water_m: f64, shallow: bool| {
+                    let mut state = VisualCreatureState::new(&snap, DVec3::ZERO, rotation, model);
+                    let hip = f64::from(
+                        model.legs[0].hip.y * model.voxel_scale * state.variation.size_scale,
+                    );
+                    let mut frame = Frame {
+                        dt: 1.0 / f32::from(hz),
+                        gravity_m_s2: 9.806_65,
+                        water_m,
+                        solid: |_| shallow,
+                    };
+                    let mut crossing = 0.0;
+                    for i in 0..4 * hz {
+                        let _ = state.advance(&snap, goal, model, &frame);
+                        if i + 1 == hz / 2 {
+                            crossing = state.pos_m.dot(normal);
+                        }
+                    }
+                    let phase = state.walk_phase;
+                    let (body, pose) = state.advance(&snap, goal, model, &frame);
+                    if shallow {
+                        assert!(pose.paddling.abs() < f32::EPSILON);
+                        assert_eq!(state.pos_m, goal.position);
+                    } else {
+                        assert!(pose.paddling > 0.99);
+                        assert!((state.pos_m.dot(normal) + hip - water_m).abs() < 1e-3);
+                        assert!((phase - state.walk_phase).abs() > 1e-4);
+                        for (_, part) in model.posed(body, &pose) {
+                            assert!(part.position_m.into_iter().all(f64::is_finite));
+                            assert!(part.rotation.into_iter().all(f32::is_finite));
+                        }
+                    }
+                    frame.dt = 0.0;
+                    let (paused, _) = state.advance(&snap, goal, model, &frame);
+                    assert_eq!(body, paused);
+                    crossing
+                };
+                for level in [0.5, 1.0] {
+                    assert!((run(30, level, false) - run(120, level, false)).abs() < 1e-5);
+                }
+                run(60, 0.2, true);
+            }
+        }
+        assert!(!renderer.model_for_species("boar").can_swim);
+    }
+
+    #[test]
     fn leap_clears_the_riser_and_keeps_its_momentum_across_updates() {
         let mut renderer = CreatureDynamicRenderer::new();
         let model = renderer.model_for_species("boar");
@@ -282,6 +406,7 @@ mod tests {
         let frame = |dt| Frame {
             dt,
             gravity_m_s2: 9.806_65,
+            water_m: 0.0,
             solid: |_: [i64; 3]| false,
         };
         let jump = |hz: u16| {

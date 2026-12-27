@@ -728,8 +728,7 @@ impl ClientRuntime {
         }
         let direction = camera.direction(movement);
         let _ = session.move_player(direction);
-        self.render_bridge
-            .sync_world(session.world_mut().voxels_mut());
+        self.render_bridge.sync_session(session);
         camera.set_position(session.player_position());
     }
 
@@ -864,15 +863,13 @@ impl ClientRuntime {
             InputAction::BreakTarget => {
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     let _ = session.break_target();
-                    self.render_bridge
-                        .sync_world(session.world_mut().voxels_mut());
+                    self.render_bridge.sync_session(session);
                 }
             }
             InputAction::InteractTarget => {
                 if let AppScreen::InGame(session) = &mut self.app.screen {
                     let _ = session.interact_target();
-                    self.render_bridge
-                        .sync_world(session.world_mut().voxels_mut());
+                    self.render_bridge.sync_session(session);
                 }
             }
             InputAction::TogglePauseMenu => {
@@ -928,8 +925,7 @@ impl ClientRuntime {
                 |camera| camera.direction(movement),
             );
             let _ = session.move_player(direction);
-            self.render_bridge
-                .sync_world(session.world_mut().voxels_mut());
+            self.render_bridge.sync_session(session);
         }
         if let (Some(camera), AppScreen::InGame(session)) = (&mut self.camera, &self.app.screen) {
             camera.set_position(session.player_position());
@@ -1158,8 +1154,7 @@ impl ClientRuntime {
             session.apply_server_packet(&routed.packet);
         }
         session.finalize_remote_frame();
-        self.render_bridge
-            .sync_world(session.world_mut().voxels_mut());
+        self.render_bridge.sync_session(session);
         let position = session.player_position();
         if let Some(camera) = &mut self.camera {
             camera.set_position(position);
@@ -1277,8 +1272,7 @@ impl ClientRuntime {
             return;
         }
         if let AppScreen::InGame(session) = &mut self.app.screen {
-            self.render_bridge
-                .sync_world(session.world_mut().voxels_mut());
+            self.render_bridge.sync_session(session);
             self.camera = Some(CameraState::from_spawn(session.player_position()));
             self.scene_uploaded = true;
         }
@@ -1562,8 +1556,7 @@ impl ClientRuntime {
                 body.set_velocity(exit_vel.as_vec3());
                 self.player_body = Some(body);
                 self.held_flight = HeldFlightInput::default();
-                self.render_bridge
-                    .sync_world(session.world_mut().voxels_mut());
+                self.render_bridge.sync_session(session);
             }
             true
         } else if !piloting
@@ -1882,8 +1875,7 @@ impl ClientRuntime {
         if streamer.update(session.world_mut(), centre) {
             // Newly resident or evicted chunks are dirty, so the incremental
             // sync picks up exactly what changed.
-            self.render_bridge
-                .sync_world(session.world_mut().voxels_mut());
+            self.render_bridge.sync_session(session);
         }
     }
 
@@ -1929,8 +1921,7 @@ impl ClientRuntime {
         // Unconditional: the world's dirty set decides whether there is any
         // work, and it catches voxel edits from agriculture, machines and
         // scripts that `tick_world`'s return value never reported.
-        self.render_bridge
-            .sync_world(session.world_mut().voxels_mut());
+        self.render_bridge.sync_session(session);
     }
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
@@ -2088,25 +2079,20 @@ impl ClientRuntime {
         }
         gpu.presenter
             .set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
-        let world_tick = match &self.app.screen {
-            AppScreen::InGame(session) => session.world_tick(),
-            _ => 0,
-        };
-        let sun_dir = crate::world_time::sun_direction(world_tick);
-        gpu.presenter
-            .set_sun_direction(sun_dir[0], sun_dir[1], sun_dir[2]);
-        let (cam_origin, cam_offset) = self.camera.map_or(([0, 0, 0], [0.5, 1.62, 0.5]), |c| {
-            ([c.position.x, c.position.y, c.position.z], c.eye_offset)
-        });
-        let impostors = Self::build_planet_impostors(
-            self.chunk_streamer.as_ref(),
-            world_tick,
-            cam_origin,
-            cam_offset,
-        );
-        gpu.presenter
-            .upload_planet_impostors(&gpu.device, &gpu.queue, &impostors);
         if let AppScreen::InGame(session) = &self.app.screen {
+            let sun = cosmos_engine::sun_direction_for_planet(
+                session.world_tick(),
+                session.active_planet(),
+                cosmos_engine::config::TICK_RATE,
+            );
+            gpu.presenter.set_sun_direction(sun.x, sun.y, sun.z);
+            let (origin, offset) = self.camera.map_or(([0; 3], [0.5, 1.62, 0.5]), |c| {
+                ([c.position.x, c.position.y, c.position.z], c.eye_offset)
+            });
+            let impostors =
+                Self::build_planet_impostors(self.chunk_streamer.as_ref(), session, origin, offset);
+            gpu.presenter
+                .upload_planet_impostors(&gpu.device, &gpu.queue, &impostors);
             gpu.presenter
                 .set_atmosphere(Self::planet_atmosphere_config(session.active_planet()));
             let target_voxel = if !paused && session.script_editor().is_none() {
@@ -2122,21 +2108,30 @@ impl ClientRuntime {
             };
             gpu.presenter.set_target_voxel(target_voxel);
         } else {
+            gpu.presenter
+                .upload_planet_impostors(&gpu.device, &gpu.queue, &[]);
             gpu.presenter.set_target_voxel(None);
         }
-        self.sync_creatures_and_scene_arena(in_game, frame_dt);
+        self.sync_creatures_and_scene_arena(in_game, if paused { 0.0 } else { frame_dt });
         preset
     }
 
     fn build_planet_impostors(
         chunk_streamer: Option<&ChunkStreamer>,
-        world_tick: u64,
+        session: &crate::ingame::InGameSession,
         cam_origin: [i64; 3],
         cam_offset: [f32; 3],
     ) -> Vec<PlanetImpostorGpu> {
-        let mut impostors = vec![crate::world_time::moon_impostor(
-            world_tick, cam_origin, cam_offset,
-        )];
+        let mut impostors = Vec::new();
+        for planet in session.planets().iter() {
+            impostors.extend(crate::world_time::satellite_impostors(
+                planet,
+                session.materials(),
+                session.world_tick(),
+                cam_origin,
+                cam_offset,
+            ));
+        }
         if let Some(streamer) = chunk_streamer {
             #[allow(clippy::cast_precision_loss)]
             let viewer_pos = DVec3::new(
@@ -2189,16 +2184,14 @@ impl ClientRuntime {
                 session.step_mining_target(frame_seconds),
                 MineOutcome::Harvested { .. }
             ) {
-                self.render_bridge
-                    .sync_world(session.world_mut().voxels_mut());
+                self.render_bridge.sync_session(session);
             }
         } else if inputs_locked {
             session.reset_mining();
         }
         let falling_stats = session.step_falling_blocks(frame_seconds);
         if falling_stats.landed_count > 0 {
-            self.render_bridge
-                .sync_world(session.world_mut().voxels_mut());
+            self.render_bridge.sync_session(session);
         }
     }
 
@@ -2210,10 +2203,7 @@ impl ClientRuntime {
             for burst in session.take_break_effects() {
                 gpu.presenter.queue_particle_emitter(burst);
             }
-            let creature_snapshots = session.creature_render_snapshots();
             self.render_bridge.sync_creatures(
-                &creature_snapshots,
-                session.world().voxels(),
                 &mut gpu.presenter,
                 &gpu.device,
                 &gpu.queue,
@@ -2784,18 +2774,15 @@ impl ClientRuntime {
                         session.step_mining_target(step_dt),
                         MineOutcome::Harvested { .. }
                     ) {
-                        self.render_bridge
-                            .sync_world(session.world_mut().voxels_mut());
+                        self.render_bridge.sync_session(session);
                     }
                 } else {
                     let _ = session.break_target();
-                    self.render_bridge
-                        .sync_world(session.world_mut().voxels_mut());
+                    self.render_bridge.sync_session(session);
                 }
             } else if secondary {
                 let _ = session.interact_target();
-                self.render_bridge
-                    .sync_world(session.world_mut().voxels_mut());
+                self.render_bridge.sync_session(session);
             }
         }
     }

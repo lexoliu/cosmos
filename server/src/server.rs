@@ -15,9 +15,7 @@ use cosmos_core::actor::{
 };
 use cosmos_core::behavior::behavior_tree_can_attack;
 use cosmos_core::coord::{ChunkCoord, WorldPos};
-use cosmos_core::creature::{
-    BodyVariation, CreatureDef, creature_display_material_runtime, spawn_allows_planet_type_runtime,
-};
+use cosmos_core::creature::{BodyVariation, CreatureDef, creature_display_material_runtime};
 use cosmos_core::crop::CropRegistry;
 use cosmos_core::direction::Direction;
 use cosmos_core::identity::{
@@ -28,6 +26,11 @@ use cosmos_core::material::MaterialRegistry;
 use cosmos_core::recipe::RecipeRegistry;
 use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
 use cosmos_core::voxel::{MaterialId, Voxel};
+use cosmos_engine::fauna::{
+    FaunaPlayerTarget,
+    habitat::{HabitatActor, HabitatBehaviour, HabitatState, HabitatTick},
+    terrain::{self, HabitatTerrain},
+};
 use cosmos_engine::{
     AuthoritativeSimulation, SimulationConfig, VoiceAcousticMedium, VoiceListenerState,
     VoiceListenerTarget, VoiceRouting, VoiceSenderState, classify_voice_medium,
@@ -59,9 +62,9 @@ use cosmos_script::{
     ScriptValidator, SignalSampleKey, ThrusterSample, sensor_distance_ahead,
 };
 use cosmos_storage::{
-    CreatureNeedsRecord, CreatureRecord, MachineRecord, PlayerBodyPartRecord, PlayerBodyRecord,
-    PlayerEquipmentRecord, PlayerPubkey, PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord,
-    ScriptRecord, StorageDatabase, encode_chunk_bundle, world_pos_key,
+    CreatureRecord, MachineRecord, PlayerBodyPartRecord, PlayerBodyRecord, PlayerEquipmentRecord,
+    PlayerPubkey, PlayerRecord, PlayerStatsRecord, ScriptDiskPageRecord, ScriptRecord,
+    StorageDatabase, encode_chunk_bundle, world_pos_key,
 };
 use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
@@ -276,7 +279,7 @@ impl Default for ServerFileServerConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct ServerFilePerformanceConfig {
-    max_creatures: u32,
+    max_creatures: usize,
     creature_view_distance: u32,
     pathfinding_budget: u32,
 }
@@ -284,7 +287,7 @@ struct ServerFilePerformanceConfig {
 impl Default for ServerFilePerformanceConfig {
     fn default() -> Self {
         Self {
-            max_creatures: 500,
+            max_creatures: cosmos_engine::fauna::DEFAULT_POPULATION_CAP,
             creature_view_distance: 64,
             pathfinding_budget: 50_000,
         }
@@ -543,6 +546,7 @@ struct ServerCreatureState {
     material: MaterialId,
     home: WorldPos,
     health: f32,
+    activity: HabitatState,
     variation: BodyVariation,
 }
 
@@ -987,6 +991,7 @@ pub struct Server {
     processor_radios: FxHashMap<WorldPos, FxHashMap<u8, VecDeque<Vec<u8>>>>,
     processor_disks: FxHashMap<WorldPos, FxHashMap<u32, Vec<u8>>>,
     logistics_blocks: FxHashMap<WorldPos, LogisticsState>,
+    fauna: HabitatBehaviour,
     creatures: Vec<ServerCreatureState>,
     next_creature_id: u64,
     robots: Vec<ServerRobotState>,
@@ -1039,6 +1044,7 @@ impl Server {
             storage_path: storage.path().to_path_buf(),
             config_path,
             file_config,
+            fauna: HabitatBehaviour::new(&world),
             world,
             simulation,
             sim_config: SimulationConfig::default(),
@@ -2356,13 +2362,8 @@ impl Server {
                 material: creature.material,
                 home: creature.home,
                 health: creature.health,
-                needs: CreatureNeedsRecord {
-                    hunger_milli: 0,
-                    thirst_milli: 0,
-                    fear_milli: 0,
-                    fatigue_milli: 0,
-                },
-                patrol_index: 0,
+                needs: creature.activity.needs.into(),
+                patrol_index: creature.activity.patrol_index,
                 variation: creature.variation,
             })
             .collect::<Vec<_>>();
@@ -2453,18 +2454,13 @@ impl Server {
         self.creatures.clear();
         self.next_creature_id = 1;
         for record in records {
-            let replaced = self
-                .world
-                .set_voxel_lazy(record.pose.position, Voxel::solid(record.material));
-            // A creature's display voxel lives in the chunk as well as in the
-            // creature record, so a restored chunk already carries it. Landing
-            // on that same material is the round trip working; landing on
-            // anything else means the creature is inside a block.
-            assert!(
-                replaced.material == 0 || replaced.material == record.material,
-                "restoring creature at {:?} replaced non-empty voxel {}",
+            let def = self.creature_def(&record.species_name);
+            let _ = terrain::occupy(
+                &mut self.world,
                 record.pose.position,
-                replaced.material
+                record.material,
+                &def,
+                &self.materials,
             );
             self.next_creature_id = self.next_creature_id.max(record.id + 1);
             self.creatures.push(ServerCreatureState {
@@ -2475,6 +2471,7 @@ impl Server {
                 material: record.material,
                 home: record.home,
                 health: record.health,
+                activity: HabitatState::restore(record.needs, record.patrol_index),
                 variation: record.variation,
             });
         }
@@ -2891,27 +2888,34 @@ impl Server {
             .active_planet
             .spawn_point
             .expect("active planet spawn point missing");
-        for name in self.local_species(spawn) {
-            let def = self.creature_def(&name);
-            if let Some(pos) = self.find_spawn_position(&def, spawn) {
-                let _ = self.spawn_creature(&def, pos);
-            }
-        }
+        self.populate_habitat(spawn, true);
     }
 
-    fn local_species(&self, anchor: WorldPos) -> Vec<String> {
-        cosmos_planet::generator::surface_habitat(&self.active_planet, self.world.biomes(), anchor)
-            .biome
-            .creature_species
-            .iter()
-            .filter(|name| {
-                spawn_allows_planet_type_runtime(
-                    &self.creature_def(name).spawn_conditions,
-                    self.active_planet.planet_kind.tag(),
-                )
-            })
-            .cloned()
-            .collect()
+    fn populate_habitat(&mut self, anchor: WorldPos, initial: bool) {
+        let tick = self.tick.0;
+        let maintenance = tick.is_multiple_of(CREATURE_RESPAWN_INTERVAL_TICKS);
+        let groups = terrain::spawning_species(&self.world, &self.active_planet, tick, |name| {
+            initial || (maintenance && !self.creatures.iter().any(|c| c.species_name == name))
+        });
+        for def in groups {
+            let remaining = self
+                .file_config
+                .performance
+                .max_creatures
+                .saturating_sub(self.creatures.len());
+            let residents = self
+                .creatures
+                .iter()
+                .filter(|c| c.species_name == def.name)
+                .map(|c| c.pose.position)
+                .collect::<Vec<_>>();
+            let group = self
+                .habitat_terrain(None)
+                .spawn_group(&def, anchor, tick, residents, remaining);
+            for pos in group {
+                self.spawn_creature(&def, pos);
+            }
+        }
     }
 
     fn creature_def(&self, species_name: &str) -> CreatureDef {
@@ -2922,92 +2926,45 @@ impl Server {
             .clone()
     }
 
-    fn find_spawn_position(&mut self, def: &CreatureDef, anchor: WorldPos) -> Option<WorldPos> {
-        let roll = cosmos_engine::fauna::chunk_spawn_rng_u64(
-            self.active_planet.seed,
-            anchor.to_chunk_and_local().0,
-            self.tick.0,
-            &def.name,
-        );
-        let [low, high] = def.spawn_conditions.altitude_range;
-        let [cold, hot] = def.spawn_conditions.temperature_range;
-        for attempt in 0..32 {
-            let Some(column) = self.active_planet.habitat_column(
-                self.world.biomes(),
-                def,
-                anchor,
-                roll.rotate_left(attempt * 2),
-                true,
-            ) else {
-                continue;
-            };
-            for pos in column {
-                if !(low..=high).contains(&self.active_planet.altitude_m(pos))
-                    || !self.can_stand_at(def, pos)
-                {
-                    continue;
-                }
-                let habitat = cosmos_planet::generator::surface_habitat(
-                    &self.active_planet,
-                    self.world.biomes(),
-                    pos,
-                );
-                if habitat.biome.creature_species.contains(&def.name)
-                    && (cold..=hot).contains(&habitat.temperature_k)
-                {
-                    return Some(pos);
-                }
-            }
-        }
-        None
-    }
-
-    fn can_stand_at(&mut self, def: &CreatureDef, pos: WorldPos) -> bool {
-        use cosmos_core::creature::LocomotionType;
-        let support = self.active_planet.habitat_offset(pos, 0, -1, 0);
-        let head = self.active_planet.habitat_offset(pos, 0, 1, 0);
-        let cell = self.world.get_voxel_lazy(pos);
-        if cell.material != 0
-            || self.players.iter().any(|player| {
-                player.connected && (player.position == pos || player.position == support)
-            })
-        {
-            return false;
-        }
-        let submerged = cell.fluid_level > 0 && cell.fluid_type == self.active_planet.sea_material;
-        match def.locomotion {
-            LocomotionType::Aquatic { .. } => submerged,
-            LocomotionType::Flying { .. } => !submerged,
-            LocomotionType::Walking { .. }
-            | LocomotionType::Climbing { .. }
-            | LocomotionType::Burrowing { .. } => {
-                !submerged
-                    && self.world.get_voxel_lazy(head).material == 0
-                    && self.world.get_voxel_lazy(support).material != 0
-                    && !self
-                        .creatures
-                        .iter()
-                        .any(|other| other.pose.position == support)
-            }
+    fn habitat_terrain(
+        &mut self,
+        moving: Option<u64>,
+    ) -> HabitatTerrain<'_, impl Fn(WorldPos) -> bool> {
+        let players = &self.players;
+        let planet = &self.active_planet;
+        let creatures = &self.creatures;
+        let robots = &self.robots;
+        let machines = &self.machine_blocks;
+        HabitatTerrain {
+            rate: self.config.tick_rate_hz,
+            world: &mut self.world,
+            planet,
+            materials: &self.materials,
+            occupied: move |pos| {
+                players.iter().any(|p| {
+                    p.connected
+                        && (p.position == pos || planet.habitat_offset(p.position, 0, 1, 0) == pos)
+                }) || creatures
+                    .iter()
+                    .any(|c| Some(c.id) != moving && c.pose.position == pos)
+                    || robots.iter().any(|r| r.pose.position == pos)
+                    || machines.contains_key(&pos)
+            },
         }
     }
 
-    fn spawn_creature(&mut self, def: &CreatureDef, pos: WorldPos) -> ServerCreatureState {
+    fn spawn_creature(&mut self, def: &CreatureDef, pos: WorldPos) {
         let material = creature_display_material_runtime(def, self.active_planet.surface_material);
-        let replaced = self.world.set_voxel_lazy(pos, Voxel::solid(material));
-        assert!(
-            replaced.material == 0,
-            "server creature spawn at {pos:?} replaced non-empty voxel {}",
-            replaced.material
-        );
+        let _ = terrain::occupy(&mut self.world, pos, material, def, &self.materials);
         let creature = ServerCreatureState {
             id: self.next_creature_id,
             species_name: def.name.clone(),
-            pose: ActorPose {
-                position: pos,
-                facing: Direction::PosZ,
-                eye_height: 1.0,
-            },
+            pose: cosmos_engine::fauna::habitat::initial_pose(
+                self.next_creature_id,
+                def,
+                &self.active_planet,
+                pos,
+            ),
             profile: ActorProfile {
                 movement: MovementProfile {
                     speed: def.stats.speed,
@@ -3022,11 +2979,11 @@ impl Server {
             material,
             home: pos,
             health: def.stats.max_health,
+            activity: HabitatState::default(),
             variation: def.body_plan.variation,
         };
-        self.creatures.push(creature.clone());
+        self.creatures.push(creature);
         self.next_creature_id += 1;
-        creature
     }
 
     fn creature_spawn_packet(creature: &ServerCreatureState) -> cosmos_net::CreatureSpawn {
@@ -3040,22 +2997,14 @@ impl Server {
         }
     }
 
-    fn creature_update_packet(creature: &ServerCreatureState) -> cosmos_net::CreatureUpdate {
-        let home_distance = (creature.pose.position.x - creature.home.x).abs()
-            + (creature.pose.position.y - creature.home.y).abs()
-            + (creature.pose.position.z - creature.home.z).abs();
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "creature home distance is clamped to [0, 1] after / 16.0"
-        )]
-        let hunger = (home_distance as f32 / 16.0).clamp(0.0, 1.0);
+    const fn creature_update_packet(creature: &ServerCreatureState) -> cosmos_net::CreatureUpdate {
         cosmos_net::CreatureUpdate {
             creature_id: creature.id,
             pose: creature.pose,
             health: creature.health,
-            hunger,
-            fear: 0.0,
-            fatigue: 0.0,
+            hunger: creature.activity.needs.hunger,
+            fear: creature.activity.needs.fear,
+            fatigue: creature.activity.needs.fatigue,
         }
     }
 
@@ -3076,9 +3025,7 @@ impl Server {
             .iter()
             .position(|creature| creature.id == id)?;
         let creature = self.creatures.remove(index);
-        let _ = self
-            .world
-            .set_voxel_lazy(creature.pose.position, Voxel::VACUUM);
+        let _ = terrain::vacate(&mut self.world, creature.pose.position, creature.material);
         Some(creature)
     }
 
@@ -3416,7 +3363,11 @@ impl Server {
         outgoing.push(
             ServerPacket::VoxelChange(cosmos_net::VoxelChange {
                 pos: creature.pose.position,
-                material: 0,
+                material: self
+                    .world
+                    .voxels()
+                    .get_voxel(creature.pose.position)
+                    .material,
             })
             .into_routed(),
         );
@@ -3806,144 +3757,160 @@ impl Server {
     }
 
     fn maintain_creature_population(&mut self) -> Vec<RoutedPacket<ServerPacket>> {
-        if !self.tick.0.is_multiple_of(CREATURE_RESPAWN_INTERVAL_TICKS) {
+        let tick = self.tick.0;
+        if !tick.is_multiple_of(CREATURE_RESPAWN_INTERVAL_TICKS)
+            && !self.world.creatures().iter().any(|def| {
+                tick.is_multiple_of(u64::from(def.spawn_conditions.spawn_interval_ticks))
+            })
+        {
             return Vec::new();
         }
-        let anchor = self
+        let before = self.creatures.len();
+        let mut anchors: Vec<_> = self
             .players
             .iter()
-            .find(|player| player.connected)
-            .map_or_else(
-                || {
-                    self.active_planet
-                        .spawn_point
-                        .expect("active planet spawn point missing")
-                },
-                |player| player.position,
-            );
-        let species = self.local_species(anchor);
-        let mut outgoing = Vec::new();
-        for species_name in species {
-            if self
-                .creatures
-                .iter()
-                .any(|creature| creature.species_name == species_name)
-            {
-                continue;
-            }
-            let def = self.creature_def(&species_name);
-            if let Some(pos) = self.find_spawn_position(&def, anchor) {
-                let creature = self.spawn_creature(&def, pos);
-                outgoing.push(
-                    ServerPacket::CreatureSpawn(Self::creature_spawn_packet(&creature))
-                        .into_routed(),
-                );
-                outgoing.push(
-                    ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                        pos,
-                        material: creature.material,
-                    })
-                    .into_routed(),
-                );
+            .filter(|p| p.connected)
+            .map(|p| (p.player.0, p.position))
+            .collect();
+        anchors.sort_unstable_by_key(|&(id, _)| id);
+        let mut visited = FxHashSet::default();
+        if anchors.is_empty() {
+            let spawn = self
+                .active_planet
+                .spawn_point
+                .expect("active planet spawn point missing");
+            self.populate_habitat(spawn, false);
+        }
+        for (_, anchor) in anchors {
+            if visited.insert(anchor.to_chunk_and_local().0) {
+                self.populate_habitat(anchor, false);
             }
         }
-        outgoing
-    }
-
-    fn tick_creatures(&mut self) -> Vec<RoutedPacket<ServerPacket>> {
         let mut outgoing = Vec::new();
-        for index in 0..self.creatures.len() {
-            let creature = &self.creatures[index];
-            let def = self
-                .world
-                .creatures()
-                .get_by_name(&creature.species_name)
-                .expect("registered creature");
-            if !cosmos_engine::fauna::movement_due(
-                def,
-                creature.id,
-                self.tick.0,
-                self.config.tick_rate_hz,
-            ) {
-                continue;
-            }
-            let def = def.clone();
-            let mut creature = creature.clone();
-            let origin = creature.pose.position;
-            let nearest = self
-                .players
-                .iter()
-                .filter(|player| player.connected)
-                .map(|player| player.position)
-                .min_by_key(|p| {
-                    (p.x - origin.x).pow(2) + (p.y - origin.y).pow(2) + (p.z - origin.z).pow(2)
-                });
-            let target = nearest
-                .filter(|p| {
-                    #[expect(clippy::cast_precision_loss, reason = "local sight range in metres")]
-                    let distance_sq = ((p.x - origin.x).pow(2)
-                        + (p.y - origin.y).pow(2)
-                        + (p.z - origin.z).pow(2)) as f32;
-                    distance_sq <= def.senses.sight_range.powi(2)
-                })
-                .map_or_else(
-                    || {
-                        cosmos_engine::fauna::wander_target(
-                            &self.active_planet,
-                            &def,
-                            creature.id,
-                            creature.home,
-                            self.tick.0,
-                            self.config.tick_rate_hz,
-                            def.senses.sight_range,
-                        )
-                    },
-                    |player| {
-                        if matches!(
-                            def.behavior.as_str(),
-                            "passive_herbivore" | "aggressive_herbivore"
-                        ) && creature.health >= 0.3 * def.stats.max_health
-                        {
-                            WorldPos {
-                                x: origin.x + (origin.x - player.x),
-                                y: origin.y + (origin.y - player.y),
-                                z: origin.z + (origin.z - player.z),
-                            }
-                        } else {
-                            player
-                        }
-                    },
-                );
-            let Some(next) =
-                cosmos_engine::fauna::step_candidates(&self.active_planet, &def, origin, target)
-                    .find(|&pos| self.can_stand_at(&def, pos))
-            else {
-                continue;
-            };
-            creature.pose.position = next;
-            creature.pose.facing =
-                cosmos_engine::fauna::step_facing(&self.active_planet, origin, next);
-            let _ = self.world.set_voxel_lazy(origin, Voxel::VACUUM);
-            let _ = self
-                .world
-                .set_voxel_lazy(next, Voxel::solid(creature.material));
-            self.creatures[index] = creature.clone();
+        for creature in &self.creatures[before..] {
             outgoing.push(
-                ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                    pos: origin,
-                    material: 0,
-                })
-                .into_routed(),
+                ServerPacket::CreatureSpawn(Self::creature_spawn_packet(creature)).into_routed(),
             );
             outgoing.push(
                 ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                    pos: next,
+                    pos: creature.pose.position,
                     material: creature.material,
                 })
                 .into_routed(),
             );
+        }
+        outgoing
+    }
+
+    fn fauna_targets(&self) -> Vec<FaunaPlayerTarget> {
+        self.players
+            .iter()
+            .filter(|p| p.connected)
+            .map(|p| FaunaPlayerTarget {
+                id: p.player.0,
+                position: p.position,
+                armor: 0.0,
+            })
+            .collect()
+    }
+
+    fn tick_creatures(&mut self) -> Vec<RoutedPacket<ServerPacket>> {
+        let players = self.fauna_targets();
+        let animals: Vec<_> = self
+            .creatures
+            .iter()
+            .map(|c| {
+                let def = self
+                    .world
+                    .creatures()
+                    .get_by_name(&c.species_name)
+                    .expect("registered creature");
+                (
+                    HabitatActor {
+                        id: c.id,
+                        def,
+                        pose: c.pose,
+                        home: c.home,
+                        health: c.health,
+                    },
+                    c.activity,
+                )
+            })
+            .collect();
+        let steps = self.fauna.step(
+            &HabitatTick {
+                world: &self.world,
+                planet: &self.active_planet,
+                materials: &self.materials,
+                items: &self.items,
+                players: &players,
+                tick: self.tick.0,
+                rate: self.config.tick_rate_hz,
+            },
+            &animals,
+        );
+        let mut outgoing = Vec::new();
+        for (index, mut step) in steps.into_iter().enumerate() {
+            if let Some(pos) = step.consume(&mut self.world) {
+                outgoing.push(
+                    ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material: 0 })
+                        .into_routed(),
+                );
+            }
+            let creature = &mut self.creatures[index];
+            creature.activity = step.state;
+            if !step.due {
+                continue;
+            }
+            let origin = creature.pose.position;
+            if let Some((target, _)) = step.strike
+                && origin != target
+            {
+                creature.pose.facing = cosmos_engine::fauna::step_facing(
+                    &self.active_planet,
+                    origin,
+                    target,
+                    creature.pose.facing,
+                );
+            }
+            if let Some(target) = step.destination {
+                let def = self
+                    .world
+                    .creatures()
+                    .get_by_name(&creature.species_name)
+                    .expect("registered creature")
+                    .clone();
+                let next = self
+                    .habitat_terrain(Some(step.id))
+                    .next_step(&def, origin, target);
+                if let Some(next) = next {
+                    let creature = &mut self.creatures[index];
+                    creature.pose.position = next;
+                    creature.pose.facing = cosmos_engine::fauna::step_facing(
+                        &self.active_planet,
+                        origin,
+                        next,
+                        creature.pose.facing,
+                    );
+                    let from = terrain::vacate(&mut self.world, origin, creature.material);
+                    let to = terrain::occupy(
+                        &mut self.world,
+                        next,
+                        creature.material,
+                        &def,
+                        &self.materials,
+                    );
+                    for (pos, material) in [(origin, from), (next, to)] {
+                        outgoing.push(
+                            ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material })
+                                .into_routed(),
+                        );
+                    }
+                }
+            }
             outgoing.push(
-                ServerPacket::CreatureUpdate(Self::creature_update_packet(&creature)).into_routed(),
+                ServerPacket::CreatureUpdate(Self::creature_update_packet(&self.creatures[index]))
+                    .into_routed(),
             );
         }
         outgoing
@@ -5185,6 +5152,20 @@ mod tests {
             &weather.direct[0].packet,
             ServerPacket::ChatBroadcast { content, .. } if content.contains("storm")
         ));
+    }
+
+    #[test]
+    fn configured_population_limit_applies_to_bootstrap_and_repopulation() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("server.toml"),
+            "[performance]\nmax_creatures = 1\n",
+        )
+        .unwrap();
+        let mut server = Server::new(dir.path().join("server.redb"));
+        assert_eq!(server.creatures.len(), 1);
+        server.bootstrap_creatures();
+        assert_eq!(server.creatures.len(), 1);
     }
 
     #[test]
@@ -7316,6 +7297,13 @@ mod tests {
         let mut server = Server::with_config(&path, ServerConfig::new(1));
         let _ = server.handle_client_packet(SessionId(13), test_hello(SessionId(13)));
         let _ = server.tick_n(8);
+        server.creatures[0].activity.needs = cosmos_engine::fauna::CreatureNeeds {
+            hunger: 0.7354,
+            thirst: 0.3716,
+            fear: 0.164,
+            fatigue: 0.85,
+        };
+        server.creatures[0].activity.patrol_index = 2;
         let before = server
             .creatures
             .iter()
@@ -7324,6 +7312,8 @@ mod tests {
                     creature.id,
                     creature.pose.position,
                     creature.species_name.clone(),
+                    cosmos_storage::CreatureNeedsRecord::from(creature.activity.needs),
+                    creature.activity.patrol_index,
                 )
             })
             .collect::<Vec<_>>();
@@ -7339,6 +7329,8 @@ mod tests {
                     creature.id,
                     creature.pose.position,
                     creature.species_name.clone(),
+                    cosmos_storage::CreatureNeedsRecord::from(creature.activity.needs),
+                    creature.activity.patrol_index,
                 )
             })
             .collect::<Vec<_>>();
@@ -7376,10 +7368,22 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
         let _ = server.handle_client_packet(SessionId(12), test_hello(SessionId(12)));
-        let removed = server.creatures.pop().expect("bootstrapped creature");
-        let _ = server
-            .world
-            .set_voxel_lazy(removed.pose.position, Voxel::VACUUM);
+        let missing = server
+            .creatures
+            .last()
+            .expect("bootstrapped creature")
+            .species_name
+            .clone();
+        let ids: Vec<_> = server
+            .creatures
+            .iter()
+            .filter(|c| c.species_name == missing)
+            .map(|c| c.id)
+            .collect();
+        for id in ids {
+            server.remove_creature_by_id(id).expect("initial pack");
+        }
+        assert!(server.creatures.iter().all(|c| c.species_name != missing));
 
         let packets = server.tick_n(CREATURE_RESPAWN_INTERVAL_TICKS);
 
@@ -7392,7 +7396,7 @@ mod tests {
             server
                 .creatures
                 .iter()
-                .any(|creature| creature.species_name == removed.species_name)
+                .any(|creature| creature.species_name == missing)
         );
     }
 

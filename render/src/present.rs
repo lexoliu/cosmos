@@ -252,7 +252,8 @@ struct UpscaleParams {
     output_width: u32,
     output_height: u32,
     output_bytes_per_row: u32,
-    _padding: [u32; 3],
+    map_to_sdr: u32,
+    _padding: [u32; 2],
 }
 
 /// Tightly packed 8-bit sRGB RGB frame read back from an 8-bit presenter.
@@ -1710,6 +1711,7 @@ pub struct ComputePresenter {
     history_index: usize,
     history_valid: bool,
     temporal_upscaling_enabled: bool,
+    hdr_output: bool,
     sharpen_strength: f32,
     sampling_budget_scale: f32,
     pending_history_reset: bool,
@@ -2107,6 +2109,7 @@ impl ComputePresenter {
             history_index: 0,
             history_valid: false,
             temporal_upscaling_enabled: true,
+            hdr_output: true,
             sharpen_strength: sharpen_for_scale(render_scale),
             sampling_budget_scale: 1.0,
             pending_history_reset: false,
@@ -2309,7 +2312,8 @@ impl ComputePresenter {
             output_width: self.output_width,
             output_height: self.output_height,
             output_bytes_per_row: self.output_bytes_per_row,
-            _padding: [0; 3],
+            map_to_sdr: u32::from(!self.hdr_output && is_scene_preset(self.preset)),
+            _padding: [0; 2],
         };
         if self.last_upscale_params != Some(params) {
             self.last_upscale_params = Some(params);
@@ -2397,6 +2401,13 @@ impl ComputePresenter {
             self.history_valid = false;
             self.upscaler.reset_history();
         }
+    }
+
+    /// Select the display range on floating-point surfaces. Apply the
+    /// display transform after temporal reconstruction so toggling HDR
+    /// preserves linear history. Eight-bit surfaces always use `AgX`.
+    pub const fn set_hdr_output(&mut self, enabled: bool) {
+        self.hdr_output = enabled;
     }
 
     /// Enable or disable temporal upscaling (`ComputeTAAU`). Enabled by default

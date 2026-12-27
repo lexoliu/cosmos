@@ -273,7 +273,7 @@ fn rgba16float_outputs_linear_scrgb_hdr_headroom_above_one() {
     let emissive_wall = builder.build_for_chunk_material(&solid_wall_chunk(4));
     let wall_coord = ChunkCoord { x: 0, y: 0, z: -1 };
 
-    let frame = {
+    let (frame, sdr, restored) = {
         let gpu = shared_gpu_empty();
         let mut hdr_presenter =
             ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 64, 64);
@@ -287,9 +287,26 @@ fn rgba16float_outputs_linear_scrgb_hdr_headroom_above_one() {
         hdr_presenter.set_camera_angles(0.0, 0.0);
         hdr_presenter.set_sun_direction(0.0, 0.6, 0.8);
         hdr_presenter.set_exposure(1.0);
-        hdr_presenter.render_to_hdr_f32(&gpu.device, &gpu.queue, 1)
+        let allocations = hdr_presenter.total_texture_allocations();
+        let render = |p: &mut ComputePresenter| p.render_to_hdr_f32(&gpu.device, &gpu.queue, 1);
+        let frame = render(&mut hdr_presenter);
+        hdr_presenter.set_hdr_output(false);
+        let sdr = render(&mut hdr_presenter);
+        hdr_presenter.set_hdr_output(true);
+        let restored = render(&mut hdr_presenter);
+        drop(gpu);
+        assert_eq!(hdr_presenter.total_texture_allocations(), allocations);
+        (frame, sdr, restored)
     };
-    let center = frame.rgba[32 * 64 + 32];
+    let middle = 32 * 64 + 32;
+    let center = frame.rgba[middle];
+    assert!(
+        sdr.rgba
+            .iter()
+            .all(|c| c[..3].iter().all(|v| (0.0..=1.0).contains(v)))
+    );
+    assert!(sdr.rgba[middle][0] > sdr.rgba[middle][2]);
+    assert!(restored.rgba[middle][0] > 2.0);
     assert!(
         center[0] > 2.0,
         "Rgba16Float must preserve linear scRGB HDR headroom > 1.0 (no LDR AgX clamp), got {center:?}"

@@ -2186,6 +2186,7 @@ impl ClientRuntime {
         gpu.set_vsync_enabled(self.app.settings.vsync_enabled)
             .expect("reconfigure present mode from app settings");
         gpu.set_quality(self.app.settings.graphics_quality.tier());
+        gpu.presenter.set_hdr_output(self.app.settings.hdr_enabled);
         gpu.presenter.set_frame_index(self.frame_index);
         let frame_dt = if paused {
             0.0

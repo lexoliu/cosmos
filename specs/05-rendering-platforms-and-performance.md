@@ -399,9 +399,7 @@ Not camera exposure — a pupil model:
 
 The CPU reference image writer and WGSL display path use the same neutral AgX transform with the same exposure bounds, colour transforms, contrast curve and output transfer function.
 
-**HDR display output**: when surface format is `Rgba16Float`, bypass LDR `[0, 1]` AgX clamping and emit linear scRGB HDR radiance scaled by physical exposure (without spurious `enable f16;` directives when `SHADER_F16` is absent). When surface format is `Bgra8UnormSrgb` or `Rgba8UnormSrgb`, apply AgX tone mapping + sRGB encoding with channel order matching the negotiated swapchain format (`BGRA` vs `RGBA`).
-
-**HDR surface format negotiation**: `render/src/context.rs` queries `surface.get_capabilities(adapter)` at initialisation, preferring `TextureFormat::Rgba16Float` when HDR output is enabled, with distinct handling for `Bgra8UnormSrgb` and `Rgba8UnormSrgb`.
+Prefer an available linear scRGB float surface. Keep scene lighting and temporal reconstruction in linear HDR on that surface. With HDR output enabled, present the exposed radiance. With it disabled, apply AgX after reconstruction and undo the display transfer for linear compositing. Changing the display range retains temporal history and resident GPU resources. Eight-bit sRGB surfaces always use the display-referred AgX result.
 
 ## Path-traced reference mode
 

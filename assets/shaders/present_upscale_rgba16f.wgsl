@@ -1,3 +1,5 @@
+//!include "common/tonemap.wgsl"
+
 // Distinct from the graph-wide `Params`: this is the present-time upscale
 // block, mirroring `UpscaleParams` in `render/src/present.rs`.
 struct UpscaleParams {
@@ -6,7 +8,7 @@ struct UpscaleParams {
     output_width: u32,
     output_height: u32,
     output_bytes_per_row: u32,
-    _pad0: u32,
+    map_to_sdr: u32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -88,7 +90,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let color = resolve_color(gid.xy);
+    var color = resolve_color(gid.xy);
+    if (params.map_to_sdr != 0u) {
+        // The float surface composites in linear light even at SDR range.
+        let display = agx_tonemap(color.rgb);
+        color = vec4<f32>(agx_display_to_linear(display), color.a);
+    }
     let y_base_words = (gid.y * params.output_bytes_per_row) / 4u;
     let offset_words = y_base_words + gid.x * 2u;
     out_words[offset_words + 0u] = pack2x16float(vec2<f32>(color.x, color.y));

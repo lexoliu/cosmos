@@ -149,14 +149,16 @@ fn atmo_extinction_from_density(d: vec3<f32>, atmo: AtmosphereParams) -> vec3<f3
 const FROXEL_NEAR_M: f32 = 1.0;
 const FROXEL_FAR_M: f32 = 4096.0;
 
-fn froxel_slice_to_depth(slice_frac: f32) -> f32 {
-    let f = clamp(slice_frac, 0.0, 1.0);
+// The near and far planes sit at the centres of the first and last
+// texels. History reprojection and live surface shading use the same inverse.
+fn froxel_slice_to_depth(index: u32, count: u32) -> f32 {
+    let f = f32(index) / f32(count - 1u);
     return FROXEL_NEAR_M + (FROXEL_FAR_M - FROXEL_NEAR_M) * f * f;
 }
 
-fn froxel_depth_to_slice(depth_m: f32) -> f32 {
+fn froxel_depth_to_slice(depth_m: f32, count: u32) -> f32 {
     let norm = clamp((depth_m - FROXEL_NEAR_M) / (FROXEL_FAR_M - FROXEL_NEAR_M), 0.0, 1.0);
-    return sqrt(norm);
+    return (sqrt(norm) * f32(count - 1u) + 0.5) / f32(count);
 }
 
 // Integrate a limb-darkened solar disc over the projected square pixel.

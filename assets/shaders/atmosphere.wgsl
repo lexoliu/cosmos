@@ -29,6 +29,7 @@
 @group(0) @binding(7) var multiscatter_lut: texture_2d<f32>;
 @group(0) @binding(8) var aerial_froxels: texture_3d<f32>;
 @group(0) @binding(10) var linear_sampler: sampler;
+@group(0) @binding(12) var aerial_transmission: texture_3d<f32>;
 
 //!include "common/camera.wgsl"
 //!include "common/sky.wgsl"
@@ -71,16 +72,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let near_w = smoothstep(0.0, 3.0, pos_depth.w);
-    let slice = froxel_depth_to_slice(pos_depth.w);
-    let froxel = textureSampleLevel(
-        aerial_froxels,
-        linear_sampler,
-        vec3<f32>(clamp(uv.x, 0.0, 1.0), clamp(uv.y, 0.0, 1.0), slice),
-        0.0,
-    );
-    let eff_trans = mix(1.0, clamp(froxel.a, 0.0, 1.0), near_w);
-    let attenuated = surface * eff_trans;
-    let result = max(attenuated + froxel.rgb * near_w, vec3<f32>(0.0));
+    let slice = froxel_depth_to_slice(pos_depth.w, textureDimensions(aerial_froxels).z);
+    let point = vec3<f32>(uv, slice);
+    let scatter = textureSampleLevel(aerial_froxels, linear_sampler, point, 0.0).rgb;
+    let transmission = textureSampleLevel(aerial_transmission, linear_sampler, point, 0.0).rgb;
+    // Between the eye and the nearest slice interpolate from vacuum.
+    let fraction = min(pos_depth.w / FROXEL_NEAR_M, 1.0);
+    let result = mix(surface, surface * transmission + scatter, fraction);
     textureStore(hdr_out, coord, vec4<f32>(result, 1.0));
 }

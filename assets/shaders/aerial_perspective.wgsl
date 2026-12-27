@@ -1,10 +1,5 @@
-// 160x90x64 `rgba16float` temporal froxel aerial-perspective volume.
-//
-// Marches front-to-back across 64 non-linear depth slices covering
-// `[FROXEL_NEAR_M, FROXEL_FAR_M]` (1 m .. 4096 m) for every `(x, y)` froxel
-// column, accumulating Rayleigh + Mie + multi-scattered inscatter in `.rgb`
-// and mean transmittance in `.a`, then blends temporally with the reprojected
-// previous-frame froxel volume for smooth, flicker-free aerial haze.
+// One column per view ray. Reproject the scattered light, but use the
+// current ray's Beer-Lambert transmission in each band without temporal lag.
 
 //!include "common/types.wgsl"
 
@@ -15,32 +10,25 @@
 @group(0) @binding(4) var prev_froxels: texture_3d<f32>;
 @group(0) @binding(5) var linear_sampler: sampler;
 @group(0) @binding(6) var froxels_out: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(7) var transmission_out: texture_storage_3d<rgba16float, write>;
 
 //!include "common/camera.wgsl"
 //!include "common/sky.wgsl"
 //!include "common/air.wgsl"
 
-const FROXEL_W: u32 = 160u;
-const FROXEL_H: u32 = 90u;
-const FROXEL_D: u32 = 64u;
-
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= FROXEL_W || gid.y >= FROXEL_H) {
+    let size = textureDimensions(froxels_out);
+    if (any(gid.xy >= size.xy)) {
         return;
     }
+    let uv = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(size.xy);
 
-    let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + vec2<f32>(0.5, 0.5))
-        / vec2<f32>(f32(FROXEL_W), f32(FROXEL_H));
-
-    // Airless planet or space: zero inscatter, unit transmittance.
     if (atmo.wind_and_flags.w < 0.5 || atmo.rayleigh_scattering.w <= 1e-6) {
-        for (var z = 0u; z < FROXEL_D; z += 1u) {
-            textureStore(
-                froxels_out,
-                vec3<i32>(i32(gid.x), i32(gid.y), i32(z)),
-                vec4<f32>(0.0, 0.0, 0.0, 1.0),
-            );
+        for (var z = 0u; z < size.z; z += 1u) {
+            let cell = vec3<u32>(gid.xy, z);
+            textureStore(froxels_out, cell, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+            textureStore(transmission_out, cell, vec4<f32>(1.0));
         }
         return;
     }
@@ -63,10 +51,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var accum_trans = vec3<f32>(1.0);
     var prev_depth = 0.0;
 
-    for (var z = 0u; z < FROXEL_D; z += 1u) {
-        let slice_frac = (f32(z) + 1.0) / f32(FROXEL_D);
-        let depth = froxel_slice_to_depth(slice_frac);
-        let dt = max(depth - prev_depth, 0.05);
+    for (var z = 0u; z < size.z; z += 1u) {
+        let depth = froxel_slice_to_depth(z, size.z);
+        let dt = depth - prev_depth;
         let mid_t = prev_depth + 0.5 * dt;
         prev_depth = depth;
 
@@ -81,8 +68,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             accum_trans *= layer.transmission;
         }
 
-        let mean_trans = clamp(dot(accum_trans, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-        var current_val = vec4<f32>(accum_inscatter, mean_trans);
+        let cell = vec3<u32>(gid.xy, z);
+        textureStore(transmission_out, cell, vec4<f32>(accum_trans, 1.0));
+        var current_val = vec4<f32>(accum_inscatter, 1.0);
 
         // Temporal stabilization against previous frame's froxel grid.
         if (params.history_valid != 0u) {
@@ -96,7 +84,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 && dot(rel_prev, prev_basis[2]) > 0.0
                 && prev_distance >= FROXEL_NEAR_M && prev_distance <= FROXEL_FAR_M)
             {
-                let prev_slice = froxel_depth_to_slice(prev_distance);
+                let prev_slice = froxel_depth_to_slice(prev_distance, size.z);
                 let hist = textureSampleLevel(
                     prev_froxels,
                     linear_sampler,
@@ -108,10 +96,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
 
-        textureStore(
-            froxels_out,
-            vec3<i32>(i32(gid.x), i32(gid.y), i32(z)),
-            current_val,
-        );
+        textureStore(froxels_out, cell, current_val);
     }
 }

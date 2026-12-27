@@ -230,13 +230,13 @@ For ice, wax, leaves, thin stone, and other translucent materials:
 **Precomputation** (`atmosphere_lut.wgsl`):
 
 - Per-planet, generated once (regenerated on atmosphere parameter changes).
-- **Transmittance LUT**: 256×64 `rg16float`, indexed by (altitude, sun_zenith_cos) → Rayleigh + Mie optical depth.
-- **Multi-scattering LUT**: 32×32 `rg16float`, 2nd+ order multiple scattering.
+- **Transmittance LUT**: 256×64 `rgba16float`, indexed by altitude and solar zenith cosine, stores RGB transmission through gas, aerosols and trace absorbers.
+- **Multi-scattering LUT**: 32×32 `rgba16float`, second and higher orders of scattering.
 - Parameters derived from `PlanetDef`: `atmosphere_height_voxels` → Rayleigh/Mie scale heights, `surface_pressure_pa` → optical depth normalisation, atmospheric composition (mostly nitrogen vs CO₂ vs methane) → Rayleigh coefficients per RGB channel. Earth-like planets get the canonical (5.802, 13.558, 33.1) × 10⁻⁶ m⁻¹.
 
 **Runtime rendering** (`atmosphere.wgsl` + `aerial_perspective.wgsl`):
 
-Sky rays use quadratically spaced samples along the atmospheric segment. Aerial perspective integrates scattering and RGB transmission to the hit distance, reprojecting the view volume with the camera ray length. Both paths and the reference integrator share Rayleigh and Mie densities, solar transmission and multiple scattering. Within the first 96 m, transfer the near direct component to the shadowed light-shaft pass in proportion to its angular contribution. Count it once even for a sample spanning the split.
+Sky rays use quadratically spaced samples along the atmospheric segment. Aerial perspective integrates scattering and RGB transmission to the hit distance. Sample the 160×90×64 volumes at slice centres using distance along a unit camera ray. Reproject only the scattered light. Refresh both volumes on camera motion or projection changes and at half rate for a fixed view. Both paths and the reference integrator share Rayleigh and Mie densities, solar transmission and multiple scattering. Within the first 96 m, transfer the near direct component to the shadowed light-shaft pass in proportion to its angular contribution. Count it once even for a sample spanning the split.
 
 Use a solar angular radius of 0.00465 radians for disc coverage and penumbrae. Integrate coverage over the pixel footprint. Transport the stellar spectrum in full precision through air and water, applying each medium once. At half-precision storage boundaries, scale all channels together if the peak exceeds the finite range.
 

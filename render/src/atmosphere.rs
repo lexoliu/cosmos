@@ -744,6 +744,7 @@ pub struct AtmosphereSystem {
 
     froxels: [wgpu::Texture; 2],
     froxel_views: [wgpu::TextureView; 2],
+    transmission_view: wgpu::TextureView,
 
     starfield_cube: wgpu::Texture,
     starfield_view: wgpu::TextureView,
@@ -857,6 +858,7 @@ impl AtmosphereSystem {
         };
         let (froxel_even, froxel_even_view) = make_froxel("aerial froxels a 160x90x64");
         let (froxel_odd, froxel_odd_view) = make_froxel("aerial froxels b 160x90x64");
+        let (_, transmission_view) = make_froxel("aerial RGB transmission");
 
         let starfield_cube = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("starfield cubemap 1024x1024x6 r11g11b10f"),
@@ -1016,6 +1018,7 @@ impl AtmosphereSystem {
                 tex_3d_filterable_entry(4),
                 sampler_entry(5),
                 storage_3d_entry(6, wgpu::TextureFormat::Rgba16Float),
+                storage_3d_entry(7, wgpu::TextureFormat::Rgba16Float),
             ],
         });
         let froxel_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1118,6 +1121,7 @@ impl AtmosphereSystem {
             multiscatter_view,
             froxels: [froxel_even, froxel_odd],
             froxel_views: [froxel_even_view, froxel_odd_view],
+            transmission_view,
             starfield_cube,
             starfield_view,
             starfield_staging,
@@ -1565,6 +1569,10 @@ impl AtmosphereSystem {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(&self.froxel_views[curr_idx]),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&self.transmission_view),
+                },
             ],
         });
         {
@@ -1618,6 +1626,10 @@ impl AtmosphereSystem {
 
     pub(crate) const fn froxel_views(&self) -> &[wgpu::TextureView; 2] {
         &self.froxel_views
+    }
+
+    pub(crate) const fn transmission_view(&self) -> &wgpu::TextureView {
+        &self.transmission_view
     }
 
     pub(crate) const fn froxel_index(&self) -> usize {

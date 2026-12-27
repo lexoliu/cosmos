@@ -298,6 +298,77 @@ fn atmosphere_noon_sunset_and_distinct_planet_luts() {
 }
 
 #[test]
+fn distant_surface_transmission_matches_the_reference_in_each_band() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut scene = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 64, 64);
+    scene.set_temporal_upscaling_enabled(false);
+    scene.set_camera_fov_degrees(60.0);
+    scene.set_camera_origin(16, 16, 0);
+    scene.set_camera_offset(0.0, 0.0, 0.0);
+    scene.set_camera_angles(0.0, 0.0);
+    scene.set_sun_direction(0.0, 1.0, 0.0);
+    let mut materials = water_and_scene_palette();
+    materials[3].albedo_roughness = [0.9, 0.9, 0.9, 1.0];
+    scene.upload_material_palette(d, q, &materials);
+    // Face at 256 m. Its middle four pixels are wholly covered at this FOV.
+    let wall = S64Builder::new().build_for_chunk_material(&[3; CHUNK_VOLUME]);
+    scene
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -9 }, &wall)
+        .unwrap();
+    scene.flush_scene_arena(d, q);
+    let renderer = ReferenceRenderer::new(d);
+    let mut signal = |atmosphere| {
+        scene.set_atmosphere(atmosphere);
+        // Subtract the same unlit wall to remove all additive haze and
+        // surface lighting. The remaining signal is the transmitted emission.
+        let mut sample = |power| {
+            materials[3].metallic_emission_opacity_ior[1] = power;
+            scene.upload_material_palette(d, q, &materials);
+            scene.reset_temporal_history();
+            let (w, h, live) = scene.render_and_readback_hdr_buffer(d, q);
+            let config = ReferenceConfig::default()
+                .with_resolution(w, h)
+                .with_spp(1)
+                .with_max_bounces(1);
+            let reference = renderer
+                .render_presenter_scene(d, q, &scene, &config)
+                .expect("complete emitter");
+            [
+                mean_rgb(&live, w, 31, 31, 33, 33),
+                mean_rgb(&reference.pixels, w, 31, 31, 33, 33),
+            ]
+        };
+        let bright = sample(18.0);
+        let dark = sample(0.0);
+        [0, 1].map(|i| [0, 1, 2].map(|c| bright[i][c] - dark[i][c]))
+    };
+    let mut atmosphere = PlanetAtmosphereConfig::earth_like();
+    atmosphere.cloud_density_scale = 0.0;
+    let vacuum = signal(PlanetAtmosphereConfig {
+        has_atmosphere: false,
+        ..atmosphere
+    });
+    let air = signal(atmosphere);
+    let [live, reference] = [0, 1].map(|i| {
+        [0, 1, 2].map(|c| {
+            assert!(vacuum[i][c] > 1.0, "missing emissive wall {vacuum:?}");
+            air[i][c] / vacuum[i][c]
+        })
+    });
+    assert!(
+        live[0] > live[1] && live[1] > live[2] && live[0] - live[2] > 0.06,
+        "transmission lost its spectrum {live:?}"
+    );
+    for c in 0..3 {
+        assert!(
+            (live[c] - reference[c]).abs() < 0.005,
+            "live={live:?} reference={reference:?}"
+        );
+    }
+}
+
+#[test]
 fn solar_disc_keeps_its_spectrum_through_air_and_hdr_storage() {
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);

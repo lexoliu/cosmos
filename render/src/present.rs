@@ -1300,6 +1300,7 @@ impl GraphPipelines {
                 texture_cube_entry(9),
                 sampler_entry(10),
                 texture_cube_entry(11),
+                texture_3d_filterable_entry(12),
             ],
         });
         let atmosphere = make_pipeline(
@@ -3261,7 +3262,7 @@ impl ComputePresenter {
             // `begin_ts` borrows `self.gpu_timer`, so invoke graph with a
             // separate helper that does not borrow `self.gpu_timer`.
             let _ = begin_ts;
-            self.encode_game_graph_with_ts(device, queue, encoder, ts_span);
+            self.encode_game_graph_with_ts(device, queue, encoder, ts_span, &view_params);
 
             if taau_active {
                 let curr_hist = self.history_index;
@@ -3326,13 +3327,14 @@ impl ComputePresenter {
         }
     }
 
-    fn encode_game_graph_with_ts(
+    #[expect(clippy::float_cmp, reason = "reuse requires the same camera transform")]
+    fn prepare_scene(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        ts_span: Option<FrameTimestampSpan>,
-    ) {
+        view: &Params,
+    ) -> ActiveSubExtents {
         let extents = ActiveSubExtents::from_render(self.render_width, self.render_height);
         self.write_bloom_mip_params(queue, extents);
         self.atmosphere.write_frame_params(
@@ -3341,8 +3343,15 @@ impl ComputePresenter {
             self.camera_offset,
             !self.atmosphere_configured_explicitly,
         );
-        let update_froxels =
-            !self.history_valid || self.pending_history_reset || self.frame_index.is_multiple_of(2);
+        // A skipped update must still leave the volume in the coordinate
+        // frame that the following frame will use for reprojection.
+        let update_froxels = view.history_valid == 0
+            || view.frame_index.is_multiple_of(2)
+            || self.camera_origin != self.prev_camera_origin
+            || self.camera_offset != self.prev_camera_offset
+            || (view.camera_right, view.camera_forward) != self.prev_camera_axes
+            || view.camera_fov_degrees != view.prev_camera_fov_degrees
+            || view.width * view.prev_height != view.height * view.prev_width;
         self.atmosphere.encode_prepare_cadenced(
             device,
             encoder,
@@ -3351,6 +3360,18 @@ impl ComputePresenter {
         );
 
         self.prepare_scene_bindings(device);
+        extents
+    }
+
+    fn encode_game_graph_with_ts(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        ts_span: Option<FrameTimestampSpan>,
+        view: &Params,
+    ) {
+        let extents = self.prepare_scene(device, queue, encoder, view);
         let begin_ts =
             ts_span.and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.begin_index)));
         self.encode_scene_and_env_passes(encoder, extents, begin_ts, None);
@@ -3384,10 +3405,6 @@ impl ComputePresenter {
 
     /// Execute one full in-game compute frame and return per-pass hardware GPU
     /// durations in milliseconds (requires `wgpu::Features::TIMESTAMP_QUERY`).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "runs full GPU render graph with per-pass timestamp queries"
-    )]
     pub fn profile_pass_timings(
         &mut self,
         device: &wgpu::Device,
@@ -3414,24 +3431,7 @@ impl ComputePresenter {
         self.write_upscale_params(queue, taau_active);
         if is_scene_preset(preset) {
             self.sync_restir_uniforms(device, queue, view_params.solar);
-            let extents = ActiveSubExtents::from_render(self.render_width, self.render_height);
-            self.write_bloom_mip_params(queue, extents);
-            self.atmosphere.write_frame_params(
-                queue,
-                self.camera_origin,
-                self.camera_offset,
-                !self.atmosphere_configured_explicitly,
-            );
-            let update_froxels = !self.history_valid
-                || self.pending_history_reset
-                || self.frame_index.is_multiple_of(2);
-            self.atmosphere.encode_prepare_cadenced(
-                device,
-                &mut encoder,
-                &self.overlay_params,
-                update_froxels,
-            );
-            self.prepare_scene_bindings(device);
+            let extents = self.prepare_scene(device, queue, &mut encoder, &view_params);
             self.encode_scene_and_env_passes(&mut encoder, extents, None, Some(&mut recorder));
             let curr_hist = self.history_index;
             let scene_buffer = self

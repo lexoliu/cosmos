@@ -552,7 +552,7 @@ impl ComputePresenter {
                 ),
                 (
                     7,
-                    wgpu::BindingResource::TextureView(&self.graph_textures.hdr_a_view),
+                    wgpu::BindingResource::TextureView(&self.graph_textures.hdr_scratch_view),
                 ),
                 (
                     8,
@@ -581,11 +581,11 @@ impl ComputePresenter {
                 (3, wgpu::BindingResource::TextureView(curr_nm_view)),
                 (
                     4,
-                    wgpu::BindingResource::TextureView(&self.graph_textures.hdr_a_view),
+                    wgpu::BindingResource::TextureView(&self.graph_textures.hdr_scratch_view),
                 ),
                 (
                     5,
-                    wgpu::BindingResource::TextureView(&self.graph_textures.hdr_c_view),
+                    wgpu::BindingResource::TextureView(&self.graph_textures.hdr_scene_view),
                 ),
                 (6, self.atmosphere.params_buffer().as_entire_binding()),
                 (
@@ -617,11 +617,11 @@ impl ComputePresenter {
                     (1, wgpu::BindingResource::TextureView(curr_pd_view)),
                     (
                         2,
-                        wgpu::BindingResource::TextureView(&self.graph_textures.hdr_c_view),
+                        wgpu::BindingResource::TextureView(&self.graph_textures.hdr_scene_view),
                     ),
                     (
                         3,
-                        wgpu::BindingResource::TextureView(&self.graph_textures.hdr_b_view),
+                        wgpu::BindingResource::TextureView(&self.graph_textures.hdr_scratch_view),
                     ),
                     (4, self.planet_impostors.as_entire_binding()),
                     (5, self.atmosphere.params_buffer().as_entire_binding()),
@@ -664,7 +664,7 @@ impl ComputePresenter {
                     (1, wgpu::BindingResource::TextureView(curr_pd_view)),
                     (
                         2,
-                        wgpu::BindingResource::TextureView(&self.graph_textures.hdr_b_view),
+                        wgpu::BindingResource::TextureView(&self.graph_textures.hdr_scratch_view),
                     ),
                     (3, wgpu::BindingResource::TextureView(target)),
                     (4, self.atmosphere.params_buffer().as_entire_binding()),
@@ -750,7 +750,7 @@ impl ComputePresenter {
             shade: shade_bg,
             water: water_bg,
             atmosphere: atmosphere_bg,
-            clouds: cloud_binding(&self.graph_textures.hdr_c_view),
+            clouds: cloud_binding(&self.graph_textures.hdr_scene_view),
             cloud_light: cloud_binding(self.atmosphere.cloud_light_view()),
             volumetric: volumetric_bg,
         }
@@ -768,9 +768,9 @@ impl ComputePresenter {
     ) -> PostBindings {
         let curr_hist = self.history_index;
         let final_hdr_view = if particles_rendered {
-            &self.graph_textures.hdr_b_view
+            &self.graph_textures.hdr_scratch_view
         } else {
-            &self.graph_textures.hdr_c_view
+            &self.graph_textures.hdr_scene_view
         };
         let exposure_hist_bg = bind(
             device,

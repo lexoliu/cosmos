@@ -12,6 +12,8 @@
 //!include "common/radiance.wgsl"
 //!include "common/types.wgsl"
 
+override SUBMERGED: bool = false;
+
 @group(0) @binding(0) var<uniform> params: Params;
 //!include "common/scene.wgsl"
 @group(0) @binding(2) var pos_depth_in: texture_2d<f32>;
@@ -463,7 +465,7 @@ fn main(
     @builtin(local_invocation_index) thread: u32,
 ) {
     let origin = camera_origin();
-    let camera_underwater = (params.scene_flags & SCENE_SUBMERGED) != 0u;
+    let camera_underwater = SUBMERGED;
     if (camera_underwater) {
         if (thread == 0u) {
             wg_cam_light = water_light_access(origin, radial_up_at(origin), sun_dir());
@@ -475,11 +477,27 @@ fn main(
     // R2 tile sequence with a golden-ratio shift per frame, in fixed point.
     // Compare the high 24 bits so a full budget covers every tile exactly.
     let rank = tile.x * 0xc13fa9a9u + tile.y * 0x91e10da5u + params.frame_index * 0x9e3779b9u;
-    let paired = f32(rank >> 8u) < params.water_pair_fraction * 16777216.0;
+    let sample = f32(rank >> 8u) / 16777216.0;
+    var paired = sample < params.water_pair_fraction;
+    if (paired && !camera_underwater) {
+        // Resolve at least four samples per shortest capillary wavelength.
+        // A 2x2 quad already exceeds this density close to the surface.
+        // Fade in diagonal pairs where a pixel spans 1/8 to 1/4 wavelength.
+        let centre = min(tile.xy * vec2<u32>(16, 8) + vec2<u32>(8, 4),
+                         vec2<u32>(params.width, params.height) - 1u);
+        let pd = textureLoad(pos_depth_in, centre, 0);
+        let nm = textureLoad(normal_material_in, centre, 0);
+        if (pd.w > 0.0 && is_liquid_water(unpack_gbuffer_material(nm.w))) {
+            let footprint = wave_footprint(pd.xyz, decode_normal(nm.xyz), pd.xyz / pd.w);
+            let shortest = RIPPLE_TILE_M / (sqrt(14.0) * PACKET_CYCLES[3].w);
+            paired = sample < smoothstep(0.125, 0.25, footprint / shortest);
+        }
+    }
     let leader = root + vec2<u32>(phase & 1u, phase >> 1u);
     for (var cohort = 0u; cohort < 4u; cohort++) {
-        // Finish the traced diagonal before filtering its neighbours.
-        if (cohort == select(1u, 2u, paired)) {
+        // Finish the leading ray and optional diagonal before their
+        // neighbours read them, regardless of the tile's sample density.
+        if (cohort == 1u || (cohort == 2u && params.water_pair_fraction > 0.0)) {
             workgroupBarrier();
         }
         // Visit (0,0), (1,1), (0,1), (1,0) before the temporal rotation.

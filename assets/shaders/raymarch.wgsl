@@ -8,6 +8,8 @@
 
 //!include "common/types.wgsl"
 
+override SUBMERGED: bool = false;
+
 @group(0) @binding(0) var<uniform> params: Params;
 //!include "common/material.wgsl"
 //!include "common/scene.wgsl"
@@ -121,7 +123,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // interface. A zero-length hit on the eye's own water voxel would
     // give every pixel sky depth and invalidate translational motion.
     var hit: RayHit;
-    if ((params.scene_flags & SCENE_SUBMERGED) != 0u) {
+    if (SUBMERGED) {
         hit = trace_water_medium(origin, ray_dir, MAX_WATER_TRACE_DIST);
     } else {
         hit = trace_scene(origin, ray_dir, RAY_MAX_DISTANCE);

@@ -1272,8 +1272,14 @@ fn temporal_water_resolves_partial_tiles_without_crossing_the_bed_step() {
     // Above the step, submerged looking at both beds, and across the
     // critical angle of Snell's window. Keep the solar disk out of frame.
     presenter.set_sun_direction(-0.54, 0.72, 0.44);
-    for (height, pitch) in [(22, -1.35), (14, -1.35), (14, 0.82)] {
+    for (height, offset, pitch) in [
+        (22, 0.5, -1.35),
+        (16, 0.02, -1.35), // Just surfaced, well inside one ripple per quad.
+        (14, 0.5, -1.35),
+        (14, 0.5, 0.82),
+    ] {
         presenter.set_camera_origin(16, height, -10);
+        presenter.set_camera_offset(0.0, offset, 0.5);
         presenter.set_camera_angles(0.0, pitch);
         presenter.set_temporal_upscaling_enabled(false);
         let fully_traced = read(&mut presenter);

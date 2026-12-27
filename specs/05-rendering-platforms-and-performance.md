@@ -58,20 +58,11 @@ The CPU does not determine exact compute workload. The GPU uses indirect dispatc
 
 Transfer (chunk upload) and compute (ray march, shading) are built as independent `CommandEncoder` submissions via separate `queue.submit()` calls, allowing driver-level overlap.
 
-### Ring buffer streaming upload
+### Incremental scene uploads
 
-Chunk data uploads use a pre-allocated ring staging buffer to avoid per-frame allocation. Only dirty chunks are uploaded.
+The header addresses the S64 payload at the front of the buffer and the hash index at the back. Both grow into the free space between them. Rehash only the index when its capacity changes. On buffer growth, copy the old payload on the GPU and apply the batched dirty ranges after the copy in the same submission. The initial upload skips unused space.
 
-### UMA zero-copy path
-
-On unified memory platforms (especially Apple Silicon):
-
-- If `MAPPABLE_PRIMARY_BUFFERS` is supported: use shared `MAP_WRITE | STORAGE` buffers for S64 uploads.
-- CPU rebuilds chunk S64 data (via rayon) → writes directly into GPU-visible shared memory.
-- GPU ray march passes read from that shared buffer directly.
-- **Fallback**: platforms without UMA support use `queue.write_buffer()` + staging buffer.
-
-This is expressed as a capability path, not a hardcoded platform check.
+Use shared primary storage on devices with `MAPPABLE_PRIMARY_BUFFERS`. Map at creation and stream subsequent edits through `queue.write_buffer()` so frames reading this storage never need to drain for a new CPU mapping. Use reusable staging buffers on other devices and for ordered writes during growth.
 
 ## Level of detail (LOD) via S64 hierarchy
 
@@ -248,7 +239,7 @@ Sediment faces touching water darken through the reduced escape cone of saturate
 
 Real-time and reference rendering share the wave field, dielectric interface, absorption coefficients and submerged light path. Six wave bands anchored to the planet propagate with deep-water angular frequency `sqrt(g * k)` for local gravity `g` and wavenumber `k`. Wind controls energy while phase stays continuous. Four short bands centred between 24 cm and 2.4 cm each spread their energy over four directions and include surface tension with `ω² = g k + σ k³ / ρ`. Filter projected wavelengths between four and two pixels. Transfer unresolved mean-square ripple slope into the GGX width for the solar reflection. The reference renderer samples the solar disc separately from the reflected sky. Long waves focus sunlight onto the bed. Trace direct solar visibility separately from diffuse sky access so an object shadow does not extinguish skylight. Refraction follows the water volume until a solid, a dynamic body or another interface. Integrate wavelength-dependent extinction and in-scattering over the actual distance in water. The reference renderer samples reflection and transmission over multiple bounces. Compare shallow and deep pools in linear light before display mapping.
 
-Share rays only across matching interface orientations, heights and optical paths. Reconstruct reflected and transmitted light with slope weights from the local GGX width. Keep internal reflection separate from transmission. Reuse bed visibility on matching materials and resolve sediment colour, caustics and water extinction for each eye ray. Trace independent paths at discontinuities and in unjittered views. Spatial samples from the current frame remain valid when the temporal history is reset.
+Share rays only across matching interface orientations, heights and optical paths. Reconstruct reflected and transmitted light with slope weights from the local GGX width. Keep internal reflection separate from transmission. Reuse bed visibility on matching materials and resolve sediment colour, caustics and water extinction for each eye ray. Trace independent paths at discontinuities and in unjittered views. Spatial samples from the current frame remain valid when the temporal history is reset. When the projected pixel width on water is below one eighth of the shortest capillary wavelength, one sample per 2×2 quad resolves at least four samples per wavelength. Increase diagonal sampling smoothly up to the available budget as the width reaches one quarter of that wavelength.
 
 **Underwater rendering**. A submerged eye traces to the first solid, moving body or exit interface. Store its actual depth, normal, material, body slot and motion in the primary G-buffer. Use that hit in water shading and in temporal reconstruction. Invalidate history on crossing the surface. Underwater transport replaces the opaque surface and aerial passes, retaining cloud illumination, particles and post-processing.
 
@@ -560,7 +551,7 @@ InferenceEngine trait
 
 | Optimisation | Mechanism | Requires hal escape | Impact |
 |---|---|---|---|
-| UMA zero-copy | `MAPPABLE_PRIMARY_BUFFERS`, `MAP_WRITE \| STORAGE` | No (pure wgpu) | Eliminate staging copy for dirty chunks |
+| Shared primary storage | `MAPPABLE_PRIMARY_BUFFERS`, `MAP_WRITE \| STORAGE` | No (pure wgpu) | Map at creation, stream edits without a mapping wait |
 | MetalFX temporal upscaling | Low-res render → MetalFX upscale | Yes | Significant render cost reduction |
 | MetalFX denoise+upscale | Few rays + noisy image → simultaneous denoise and upscale | Yes | Can replace custom denoise pass |
 | MetalFX frame interpolation | Generate intermediate frame every 2 frames | Yes | Increase perceived framerate |

@@ -135,6 +135,11 @@ fn ripple_slope(relative: vec3<f32>, wind: vec3<f32>, up: vec3<f32>, footprint: 
     return slope;
 }
 
+fn wave_footprint(relative: vec3<f32>, up: vec3<f32>, incident: vec3<f32>) -> f32 {
+    let width = 2.0 * pixel_radius_m(abs(dot(relative, forward_dir())));
+    return width / max(abs(dot(incident, up)), 0.08);
+}
+
 fn water_interface(relative: vec3<f32>, face: vec3<f32>, up: vec3<f32>, incident: vec3<f32>) -> WaterInterface {
     let roughness = material_roughness_of(params.water_material_id);
     // The calm-water intercept of the Cox–Munk mean-square slope model.
@@ -144,8 +149,7 @@ fn water_interface(relative: vec3<f32>, face: vec3<f32>, up: vec3<f32>, incident
         let p = relative - atmo.planet_center_radius.xyz;
         let wind = atmo.wind_and_flags.xyz;
         let tangent_wind = wind - up * dot(wind, up);
-        let width = 2.0 * pixel_radius_m(abs(dot(relative, forward_dir())));
-        let footprint = width / max(abs(dot(incident, up)), 0.08);
+        let footprint = wave_footprint(relative, up, incident);
         let ripple = ripple_slope(relative, tangent_wind, up, footprint);
         var grad = ripple.xyz;
         variance += ripple.w;

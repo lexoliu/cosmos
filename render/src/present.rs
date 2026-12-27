@@ -331,6 +331,20 @@ impl FormatKind {
     }
 }
 
+#[derive(Default)]
+struct FrameDiagnostics<'a> {
+    profiler: Option<&'a mut PassTimestampRecorder>,
+    lighting: Option<LightingReadback<'a>>,
+}
+
+// The GPU copy has to precede the water and atmosphere passes, which
+// reuse the opaque attachment. Cloning a wgpu handle retains the texture.
+struct LightingReadback<'a> {
+    source: wgpu::Texture,
+    target: wgpu::TexelCopyBufferInfo<'a>,
+    extent: wgpu::Extent3d,
+}
+
 /// Per-pass GPU timestamp recorder used only by [`ComputePresenter::profile_pass_timings`].
 struct PassTimestampRecorder {
     query_set: wgpu::QuerySet,
@@ -489,9 +503,8 @@ struct GraphTextures {
     di_reservoirs_temp: wgpu::Buffer,
     gi_reservoirs: [wgpu::Buffer; 2],
     gi_reservoirs_temp: wgpu::Buffer,
-    hdr_a_view: wgpu::TextureView,
-    hdr_b_view: wgpu::TextureView,
-    hdr_c_view: wgpu::TextureView,
+    hdr_scratch_view: wgpu::TextureView,
+    hdr_scene_view: wgpu::TextureView,
     bloom_down_views: [wgpu::TextureView; MAX_BLOOM_MIPS],
     bloom_up_views: [wgpu::TextureView; MAX_BLOOM_MIPS - 1],
     gi_view: wgpu::TextureView,
@@ -518,9 +531,8 @@ struct GraphTextures {
     _half_nd: [wgpu::Texture; 2],
     _surface_cache: wgpu::Texture,
     _shadow_mask: wgpu::Texture,
-    hdr_a: wgpu::Texture,
-    hdr_b: wgpu::Texture,
-    hdr_c: wgpu::Texture,
+    hdr_scratch: wgpu::Texture,
+    hdr_scene: wgpu::Texture,
     _bloom_down: [wgpu::Texture; MAX_BLOOM_MIPS],
     bloom_up: [wgpu::Texture; MAX_BLOOM_MIPS - 1],
     gi: wgpu::Texture,
@@ -663,20 +675,14 @@ impl GraphTextures {
             make_res_buf("graph di reservoirs b", di_res_bytes),
         ];
         let di_reservoirs_temp = make_res_buf("graph di reservoirs temp", di_res_bytes);
-        let (hdr_a, hdr_a_view) = make(
-            "graph hdr_a",
+        let (hdr_scratch, hdr_scratch_view) = make(
+            "graph hdr_scratch",
             wgpu::TextureFormat::Rgba16Float,
             width,
             height,
         );
-        let (hdr_b, hdr_b_view) = make(
-            "graph hdr_b",
-            wgpu::TextureFormat::Rgba16Float,
-            width,
-            height,
-        );
-        let (hdr_c, hdr_c_view) = make(
-            "graph hdr_c",
+        let (hdr_scene, hdr_scene_view) = make(
+            "graph hdr_scene",
             wgpu::TextureFormat::Rgba16Float,
             width,
             height,
@@ -836,9 +842,8 @@ impl GraphTextures {
             di_reservoirs_temp,
             gi_reservoirs,
             gi_reservoirs_temp,
-            hdr_a_view,
-            hdr_b_view,
-            hdr_c_view,
+            hdr_scratch_view,
+            hdr_scene_view,
             bloom_down_views,
             bloom_up_views,
             gi_view,
@@ -856,9 +861,8 @@ impl GraphTextures {
             _half_nd: [half_nd_a, half_nd_b],
             _surface_cache: surface_cache,
             _shadow_mask: shadow_mask,
-            hdr_a,
-            hdr_b,
-            hdr_c,
+            hdr_scratch,
+            hdr_scene,
             _bloom_down: bloom_down,
             bloom_up,
             gi,
@@ -875,7 +879,7 @@ impl GraphTextures {
 
 #[derive(Debug)]
 struct GraphPipelines {
-    raymarch: wgpu::ComputePipeline,
+    raymarch: [wgpu::ComputePipeline; 2],
     raymarch_layout: wgpu::BindGroupLayout,
     shadow: wgpu::ComputePipeline,
     shadow_1tap: wgpu::ComputePipeline,
@@ -899,7 +903,7 @@ struct GraphPipelines {
     reflect_layout: wgpu::BindGroupLayout,
     sss: wgpu::ComputePipeline,
     sss_layout: wgpu::BindGroupLayout,
-    water: wgpu::ComputePipeline,
+    water: [wgpu::ComputePipeline; 2],
     water_layout: wgpu::BindGroupLayout,
     volumetric: wgpu::ComputePipeline,
     volumetric_layout: wgpu::BindGroupLayout,
@@ -973,7 +977,8 @@ impl GraphPipelines {
                 storage_buffer_entry(18, true),
             ],
         });
-        let raymarch = make_pipeline(device, "graph raymarch", &raymarch_layout, &raymarch_shader);
+        let raymarch =
+            make_medium_pipelines(device, "graph raymarch", &raymarch_layout, &raymarch_shader);
 
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph shadow bgl"),
@@ -1269,7 +1274,7 @@ impl GraphPipelines {
                 storage_buffer_entry(18, true),
             ],
         });
-        let water = make_pipeline(device, "graph water", &water_layout, &water_shader);
+        let water = make_medium_pipelines(device, "graph water", &water_layout, &water_shader);
         let volumetric_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph volumetric bgl"),
             entries: &[
@@ -1513,12 +1518,44 @@ fn make_pipeline(
     make_pipeline_entry(device, label, bg_layout, shader, "main")
 }
 
+// Each view is wholly in air or water. Specialize before GPU code
+// generation so the other medium's ray traversal cannot raise the
+// register requirement of every invocation.
+fn make_medium_pipelines(
+    device: &wgpu::Device,
+    label: &str,
+    bg_layout: &wgpu::BindGroupLayout,
+    shader: &wgpu::ShaderModule,
+) -> [wgpu::ComputePipeline; 2] {
+    [0.0, 1.0].map(|submerged| {
+        make_pipeline_with_constants(
+            device,
+            label,
+            bg_layout,
+            shader,
+            "main",
+            &[("SUBMERGED", submerged)],
+        )
+    })
+}
+
 fn make_pipeline_entry(
     device: &wgpu::Device,
     label: &str,
     bg_layout: &wgpu::BindGroupLayout,
     shader: &wgpu::ShaderModule,
     entry_point: &str,
+) -> wgpu::ComputePipeline {
+    make_pipeline_with_constants(device, label, bg_layout, shader, entry_point, &[])
+}
+
+fn make_pipeline_with_constants(
+    device: &wgpu::Device,
+    label: &str,
+    bg_layout: &wgpu::BindGroupLayout,
+    shader: &wgpu::ShaderModule,
+    entry_point: &str,
+    constants: &[(&str, f64)],
 ) -> wgpu::ComputePipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
@@ -1530,7 +1567,10 @@ fn make_pipeline_entry(
         layout: Some(&layout),
         module: shader,
         entry_point: Some(entry_point),
-        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            constants,
+            ..Default::default()
+        },
         cache: None,
     })
 }
@@ -1735,7 +1775,7 @@ pub struct ComputePresenter {
     submerged: bool,
     target_voxel: Option<[i32; 3]>,
     atmosphere_configured_explicitly: bool,
-    last_final_hdr_is_b: bool,
+    last_frame_has_particles: bool,
     last_bloom_extents: Option<(u32, u32)>,
     last_upscale_params: Option<UpscaleParams>,
 }
@@ -2135,7 +2175,7 @@ impl ComputePresenter {
             submerged: false,
             target_voxel: None,
             atmosphere_configured_explicitly: false,
-            last_final_hdr_is_b: false,
+            last_frame_has_particles: false,
             last_bloom_extents: None,
             last_upscale_params: None,
         }
@@ -2764,8 +2804,8 @@ impl ComputePresenter {
         self.scene_arena.remove_chunk(coord)
     }
 
-    /// Stream pending dirty ranges in the persistent GPU arena via the ring
-    /// buffer (or UMA zero-copy mapping when `MAPPABLE_PRIMARY_BUFFERS` is set).
+    /// Stream pending dirty ranges in the persistent GPU arena without
+    /// blocking the render loop on previous submissions.
     pub fn flush_scene_arena(
         &mut self,
         device: &wgpu::Device,
@@ -3224,7 +3264,7 @@ impl ComputePresenter {
             label: Some("raymarch"),
             timestamp_writes,
         });
-        pass.set_pipeline(&self.graph_pipelines.raymarch);
+        pass.set_pipeline(&self.graph_pipelines.raymarch[usize::from(self.submerged)]);
         pass.set_bind_group(0, &bindings.raymarch, &[]);
         pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
     }
@@ -3314,16 +3354,16 @@ impl ComputePresenter {
         encoder: &mut wgpu::CommandEncoder,
         preset: u32,
     ) {
-        self.encode_frame::<false>(device, queue, encoder, preset, None);
+        self.encode_frame(device, queue, encoder, preset, FrameDiagnostics::default());
     }
 
-    fn encode_frame<const CAPTURE_LIGHTING: bool>(
+    fn encode_frame(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         preset: u32,
-        profiler: Option<&mut PassTimestampRecorder>,
+        diagnostics: FrameDiagnostics<'_>,
     ) {
         // Upload the 128x128x64 STBN 3D texture and 32x32 R16Float Kulla-Conty
         // multi-scattering LUT once on first frame.
@@ -3333,7 +3373,7 @@ impl ComputePresenter {
         self.preset = preset;
         if is_scene_preset(preset) {
             self.sync_view(device, queue);
-            if CAPTURE_LIGHTING && self.submerged {
+            if diagnostics.lighting.is_some() && self.submerged {
                 // The last frame may have skipped every lighting reservoir.
                 self.reset_temporal_history();
             }
@@ -3349,19 +3389,19 @@ impl ComputePresenter {
             self.sync_restir_uniforms(device, queue, view_params.solar);
         }
 
-        let ts_span = if profiler.is_none() {
+        let ts_span = if diagnostics.profiler.is_none() {
             self.gpu_timer.begin_frame()
         } else {
             None
         };
         if is_scene_preset(preset) {
-            self.encode_game_graph_with_ts::<CAPTURE_LIGHTING>(
+            self.encode_game_graph_with_ts(
                 device,
                 queue,
                 encoder,
                 ts_span,
                 &view_params,
-                profiler,
+                diagnostics,
             );
 
             if taau_active {
@@ -3467,28 +3507,28 @@ impl ComputePresenter {
         extents
     }
 
-    fn encode_game_graph_with_ts<const CAPTURE_LIGHTING: bool>(
+    fn encode_game_graph_with_ts(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         ts_span: Option<FrameTimestampSpan>,
         view: &Params,
-        mut profiler: Option<&mut PassTimestampRecorder>,
+        mut diagnostics: FrameDiagnostics<'_>,
     ) {
         let extents = self.prepare_scene(device, queue, encoder, view);
         let begin_ts =
             ts_span.and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.begin_index)));
-        self.encode_scene_and_env_passes::<CAPTURE_LIGHTING>(
+        self.encode_scene_and_env_passes(
             encoder,
             extents,
             begin_ts,
-            profiler.as_deref_mut(),
+            diagnostics.profiler.as_deref_mut(),
+            diagnostics.lighting,
         );
 
         // Particle emit -> S64/radial-gravity/wind update -> 16x16 tile bin ->
-        // depth-sorted HDR composite (`hdr_c` -> `hdr_b`, preserving `hdr_a`
-        // as untouched pre-atmosphere `shade.wgsl` output).
+        // depth-sorted HDR composite from the scene into the scratch image.
         let curr_hist = self.history_index;
         let scene_buffer = self
             .legacy_scene_words
@@ -3503,14 +3543,20 @@ impl ComputePresenter {
             &self.material_palette,
             &self.atmosphere,
             &self.graph_textures.pos_depth_views[curr_hist],
-            &self.graph_textures.hdr_c_view,
-            &self.graph_textures.hdr_b_view,
+            &self.graph_textures.hdr_scene_view,
+            &self.graph_textures.hdr_scratch_view,
             extents.full,
             self.delta_time_s,
         );
-        self.last_final_hdr_is_b = particles_rendered;
+        self.last_frame_has_particles = particles_rendered;
 
-        self.encode_post_passes(device, encoder, extents, particles_rendered, profiler);
+        self.encode_post_passes(
+            device,
+            encoder,
+            extents,
+            particles_rendered,
+            diagnostics.profiler,
+        );
     }
 
     /// Execute one full in-game compute frame and return per-pass hardware GPU
@@ -3529,7 +3575,16 @@ impl ComputePresenter {
             label: Some("cosmos pass profile encoder"),
         });
         let mut recorder = PassTimestampRecorder::new(device);
-        self.encode_frame::<false>(device, queue, &mut encoder, preset, Some(&mut recorder));
+        self.encode_frame(
+            device,
+            queue,
+            &mut encoder,
+            preset,
+            FrameDiagnostics {
+                profiler: Some(&mut recorder),
+                lighting: None,
+            },
+        );
         recorder.finish_and_read(device, queue, encoder)
     }
 
@@ -3537,12 +3592,13 @@ impl ComputePresenter {
         clippy::too_many_lines,
         reason = "explicit bind-group wiring and dispatch sequence for the scene and environment compute passes"
     )]
-    fn encode_scene_and_env_passes<const CAPTURE_LIGHTING: bool>(
+    fn encode_scene_and_env_passes(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         extents: ActiveSubExtents,
         begin_timestamp: Option<(&wgpu::QuerySet, u32)>,
         mut profiler: Option<&mut PassTimestampRecorder>,
+        lighting: Option<LightingReadback<'_>>,
     ) {
         let curr_hist = self.history_index;
         let bindings = self.graph_textures.bindings.scene[curr_hist]
@@ -3618,7 +3674,7 @@ impl ComputePresenter {
         }
         // Water consumes the primary hit, the cloud light field and the
         // scene directly. Its output covers every pixel of a submerged view.
-        if CAPTURE_LIGHTING || !self.submerged || self.graph_textures.lighting_pending {
+        if lighting.is_some() || !self.submerged || self.graph_textures.lighting_pending {
             let shadow_pipeline = if self.history_valid && !self.pending_history_reset {
                 &self.graph_pipelines.shadow_1tap
             } else {
@@ -3769,11 +3825,18 @@ impl ComputePresenter {
                 &bindings.shade,
                 extents.full,
             );
+            if let Some(copy) = lighting {
+                encoder.copy_texture_to_buffer(
+                    copy.source.as_image_copy(),
+                    copy.target,
+                    copy.extent,
+                );
+            }
         }
         dispatch_step(
             encoder,
             "water",
-            &self.graph_pipelines.water,
+            &self.graph_pipelines.water[usize::from(self.submerged)],
             &bindings.water,
             // Each lane visits one 2x2 quad of the 16x8 water tile.
             (extents.full.0.div_ceil(2), extents.full.1),
@@ -4147,18 +4210,9 @@ impl ComputePresenter {
         });
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-        // Diagnostics explicitly request the lighting attachments, even
-        // below water where the normal frame does not consume them.
-        self.encode_frame::<true>(device, queue, &mut encoder, IN_GAME_PRESET, None);
-        let texture = select_tex(&self.graph_textures);
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
+        let copy = LightingReadback {
+            source: select_tex(&self.graph_textures).clone(),
+            target: wgpu::TexelCopyBufferInfo {
                 buffer: &readback,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
@@ -4166,10 +4220,20 @@ impl ComputePresenter {
                     rows_per_image: Some(height),
                 },
             },
-            wgpu::Extent3d {
+            extent: wgpu::Extent3d {
                 width,
                 height,
                 depth_or_array_layers: 1,
+            },
+        };
+        self.encode_frame(
+            device,
+            queue,
+            &mut encoder,
+            IN_GAME_PRESET,
+            FrameDiagnostics {
+                profiler: None,
+                lighting: Some(copy),
             },
         );
         queue.submit(Some(encoder.finish()));
@@ -4259,12 +4323,12 @@ impl ComputePresenter {
         let w = self.render_width;
         let h = self.render_height;
         self.render_and_readback_rgba16f_texture(device, queue, w, h, "hdr shaded readback", |t| {
-            &t.hdr_a
+            &t.hdr_scratch
         })
     }
 
     /// Execute an in-game frame and read back the pre-post-process linear HDR
-    /// radiance buffer (`hdr_a`, output of `shade.wgsl` before atmosphere/bloom/
+    /// radiance buffer (output of `shade.wgsl` before atmosphere/bloom/
     /// exposure/tonemapping) for physical transport verification against the
     /// path-traced reference.
     pub fn render_and_readback_hdr_lit(
@@ -4272,11 +4336,7 @@ impl ComputePresenter {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> (u32, u32, Vec<[f32; 4]>) {
-        let w = self.render_width;
-        let h = self.render_height;
-        self.render_and_readback_rgba16f_texture(device, queue, w, h, "hdr_lit readback", |t| {
-            &t.hdr_a
-        })
+        self.render_and_readback_hdr_shaded(device, queue)
     }
 
     /// Execute an in-game frame and read back the full-resolution `ReSTIR` DI
@@ -4495,7 +4555,7 @@ impl ComputePresenter {
     }
 
     /// Execute the real-time compute graph and read back the pre-post-processing
-    /// linear-HDR radiance buffer (`hdr_b`, directly after shading and
+    /// linear-HDR radiance buffer (directly after shading and
     /// atmosphere, before bloom, eye adaptation, tone mapping, and upscaling).
     ///
     /// # Panics
@@ -4515,10 +4575,10 @@ impl ComputePresenter {
             label: Some("linear hdr readback encoder"),
         });
         self.encode_compute_only(device, queue, &mut encoder, preset);
-        let final_hdr_tex = if self.last_final_hdr_is_b {
-            &self.graph_textures.hdr_b
+        let final_hdr_tex = if self.last_frame_has_particles {
+            &self.graph_textures.hdr_scratch
         } else {
-            &self.graph_textures.hdr_c
+            &self.graph_textures.hdr_scene
         };
         let image = Self::readback_rgba16f_texture(
             device,
@@ -4527,7 +4587,7 @@ impl ComputePresenter {
             final_hdr_tex,
             self.render_width,
             self.render_height,
-            "graph hdr_b readback",
+            "scene HDR readback",
         );
         self.gpu_timer.submitted(queue);
         image
@@ -4657,7 +4717,7 @@ impl ComputePresenter {
     }
 
     /// Execute an in-game frame and read back the pre-composite linear HDR
-    /// buffer (`hdr_b`, `Rgba16Float`) decoded to `[f32; 4]` per render pixel.
+    /// buffer (`Rgba16Float`) decoded to `[f32; 4]` per render pixel.
     pub fn render_and_readback_hdr_buffer(
         &mut self,
         device: &wgpu::Device,
@@ -4669,10 +4729,10 @@ impl ComputePresenter {
             label: Some("hdr buffer readback encoder"),
         });
         self.encode_compute_only(device, queue, &mut encoder, IN_GAME_PRESET);
-        let final_hdr_tex = if self.last_final_hdr_is_b {
-            &self.graph_textures.hdr_b
+        let final_hdr_tex = if self.last_frame_has_particles {
+            &self.graph_textures.hdr_scratch
         } else {
-            &self.graph_textures.hdr_c
+            &self.graph_textures.hdr_scene
         };
         let rgba = readback_rgba16f_texture(device, queue, encoder, final_hdr_tex, w, h);
         self.gpu_timer.submitted(queue);

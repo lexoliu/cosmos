@@ -2592,11 +2592,12 @@ impl ComputePresenter {
         controller: &mut DynamicResolutionController,
         cpu_fallback_ms: f32,
     ) -> DrsFrameControl {
-        controller.set_reconstruction_limit(if self.temporal_upscaling_enabled {
+        let minimum = if self.temporal_upscaling_enabled {
             self.upscaler.minimum_scale()
         } else {
             RenderScale::MIN
-        });
+        };
+        controller.set_reconstruction_limit(minimum);
         // CPU time belongs to the last submitted preset. GPU measurements
         // can arrive out of order, so their eligibility follows the submission.
         let sample = self.gpu_timer.take_drs_sample(device, queue);
@@ -2606,6 +2607,16 @@ impl ComputePresenter {
         } else {
             controller.frame_control(self.frame_index, false)
         };
+        // Feedback can lag several frames. Do not spend the same headroom
+        // again before measuring the more expensive graph. Also measure
+        // each resolution floor before reducing resolution or sampling further.
+        let scale = control.render_scale.get();
+        if scale > self.render_scale.get()
+            || control.sampling_budget_scale > self.sampling_budget_scale
+            || (scale < self.render_scale.get() && (scale == RenderScale::MIN || scale <= minimum))
+        {
+            self.gpu_timer.require_fresh_drs_sample();
+        }
         self.apply_render_scale(device, control.render_scale);
         self.sharpen_strength = control.sharpen_strength;
         self.sampling_budget_scale = control.sampling_budget_scale.clamp(0.5, 1.0);
@@ -3317,6 +3328,9 @@ impl ComputePresenter {
         let submerged = self.eye_in_water();
         if self.submerged != submerged {
             self.submerged = submerged;
+            // The two media use different lighting passes. Earlier queries
+            // cannot predict the cost of the graph about to be submitted.
+            self.gpu_timer.require_fresh_drs_sample();
             self.reset_temporal_history();
         }
         self.sync_view_bodies(device, queue);
@@ -3510,7 +3524,7 @@ impl ComputePresenter {
             let begin_ts = ts_span
                 .and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.begin_index)));
             self.encode_overlay(device, encoder, begin_ts);
-            self.gpu_timer.exclude_overlay_from_drs();
+            self.gpu_timer.require_fresh_drs_sample();
             self.history_valid = false;
             self.upscaler.reset_history();
         }

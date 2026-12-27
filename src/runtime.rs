@@ -1,3 +1,5 @@
+mod weather;
+
 use egui::TextureHandle;
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
@@ -114,6 +116,7 @@ pub struct ClientRuntime {
     gpu: Option<GpuContext>,
     egui: Option<EguiRuntime>,
     render_bridge: RenderBridge,
+    weather: weather::WeatherVisuals,
     ship_render_bridge: ShipRenderBridge,
     engine_mode: Option<ServerMode>,
     engine_consumers: Option<EngineConsumers>,
@@ -451,6 +454,7 @@ impl ClientRuntime {
             gpu: None,
             egui: None,
             render_bridge: RenderBridge::new(),
+            weather: weather::WeatherVisuals::default(),
             ship_render_bridge: ShipRenderBridge::new(),
             engine_mode: None,
             engine_consumers: None,
@@ -1113,6 +1117,7 @@ impl ClientRuntime {
     fn reset_scene_upload(&mut self) {
         self.shutdown_local_engine();
         self.render_bridge = RenderBridge::new();
+        self.weather = weather::WeatherVisuals::default();
         self.ship_render_bridge = ShipRenderBridge::new();
         self.camera = None;
         self.save_thumbnail = None;
@@ -1296,6 +1301,23 @@ impl ClientRuntime {
             180,
         );
         presenter.set_frame_index(self.frame_index);
+        let [x, y, z] = camera.eye_offset;
+        presenter.set_camera_offset(x, y, z);
+        weather::WeatherVisuals::default().sync(session, &gpu.device, &gpu.queue, &mut presenter);
+        presenter.set_time_s(self.render_time_s);
+        let origin = [camera.position.x, camera.position.y, camera.position.z];
+        let impostors = Self::build_planet_impostors(
+            self.chunk_streamer.as_ref(),
+            session,
+            origin,
+            camera.eye_offset,
+        );
+        presenter.upload_planet_impostors(&gpu.device, &gpu.queue, &impostors);
+        presenter.upload_material_palette(
+            &gpu.device,
+            &gpu.queue,
+            &crate::creature_render::client_palette(session.materials()),
+        );
         presenter.set_camera_origin(
             i32::try_from(camera.position.x).expect("camera x overflowed i32"),
             i32::try_from(camera.position.y).expect("camera y overflowed i32"),
@@ -2047,7 +2069,7 @@ impl ClientRuntime {
         gpu.set_quality(self.app.settings.graphics_quality.tier());
         gpu.presenter.set_frame_index(self.frame_index);
         let frame_dt = if paused {
-            1e-4
+            0.0
         } else if self.last_frame_seconds > 0.0 {
             self.last_frame_seconds.clamp(1.0 / 240.0, 0.1)
         } else {
@@ -2080,12 +2102,8 @@ impl ClientRuntime {
         gpu.presenter
             .set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
         if let AppScreen::InGame(session) = &self.app.screen {
-            let sun = cosmos_engine::sun_direction_for_planet(
-                session.world_tick(),
-                session.active_planet(),
-                cosmos_engine::config::TICK_RATE,
-            );
-            gpu.presenter.set_sun_direction(sun.x, sun.y, sun.z);
+            self.weather
+                .sync(session, &gpu.device, &gpu.queue, &mut gpu.presenter);
             let (origin, offset) = self.camera.map_or(([0; 3], [0.5, 1.62, 0.5]), |c| {
                 ([c.position.x, c.position.y, c.position.z], c.eye_offset)
             });
@@ -2093,8 +2111,6 @@ impl ClientRuntime {
                 Self::build_planet_impostors(self.chunk_streamer.as_ref(), session, origin, offset);
             gpu.presenter
                 .upload_planet_impostors(&gpu.device, &gpu.queue, &impostors);
-            gpu.presenter
-                .set_atmosphere(Self::planet_atmosphere_config(session.active_planet()));
             let target_voxel = if !paused && session.script_editor().is_none() {
                 session.target().map(|target| {
                     [
@@ -2112,7 +2128,7 @@ impl ClientRuntime {
                 .upload_planet_impostors(&gpu.device, &gpu.queue, &[]);
             gpu.presenter.set_target_voxel(None);
         }
-        self.sync_creatures_and_scene_arena(in_game, if paused { 0.0 } else { frame_dt });
+        self.sync_creatures_and_scene_arena(in_game, frame_dt);
         preset
     }
 
@@ -2271,14 +2287,22 @@ impl ClientRuntime {
             clippy::cast_precision_loss,
             reason = "planet radius and atmosphere height fit within f32 visual precision"
         )]
-        PlanetAtmosphereConfig::from_planet_params(
+        let mut config = PlanetAtmosphereConfig::from_planet_params(
             [planet.center.x, planet.center.y, planet.center.z],
             planet.radius as f32,
             planet.has_atmosphere,
             planet.atmosphere_height as f32,
             planet.surface_pressure_pa,
             composition,
-        )
+        );
+        config.spin_axis = DVec3::from_array(planet.spin_axis()).as_vec3().to_array();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "GPU particle integration uses f32 m/s²"
+        )]
+        let gravity = planet.surface_gravity_m_s2() as f32;
+        config.surface_gravity_m_s2 = gravity;
+        config
     }
 
     fn render_egui_overlay(
@@ -2350,7 +2374,8 @@ impl ClientRuntime {
             pixels_per_point: full_output.pixels_per_point,
         };
         submit_egui_primitives(
-            gpu,
+            &gpu.device,
+            &gpu.queue,
             &mut egui_runtime.renderer,
             surface_texture,
             &clipped_primitives,
@@ -2425,20 +2450,19 @@ fn resolve_in_game_key_action_with_controls(
 }
 
 fn submit_egui_primitives(
-    gpu: &GpuContext,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
     renderer: &mut Renderer,
     surface_texture: &wgpu::Texture,
     clipped_primitives: &[egui::ClippedPrimitive],
     screen_descriptor: &ScreenDescriptor,
 ) {
-    let mut encoder = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("egui encoder"),
-        });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("egui encoder"),
+    });
     let extra = renderer.update_buffers(
-        &gpu.device,
-        &gpu.queue,
+        device,
+        queue,
         &mut encoder,
         clipped_primitives,
         screen_descriptor,
@@ -2464,8 +2488,7 @@ fn submit_egui_primitives(
             .forget_lifetime();
         renderer.render(&mut render_pass, clipped_primitives, screen_descriptor);
     }
-    gpu.queue.submit(extra);
-    gpu.queue.submit(Some(encoder.finish()));
+    queue.submit(extra.into_iter().chain(std::iter::once(encoder.finish())));
 }
 impl ApplicationHandler for ClientRuntime {
     fn device_event(

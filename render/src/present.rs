@@ -2316,6 +2316,14 @@ impl ComputePresenter {
         }
     }
 
+    const fn water_pair_fraction(&self) -> f32 {
+        if self.quality.reflection_bounces > 1 {
+            self.sampling_budget_scale.mul_add(2.0, -1.0)
+        } else {
+            0.0
+        }
+    }
+
     fn build_params(&self) -> Params {
         let jitter = self.current_jitter(self.preset);
         Params {
@@ -2325,11 +2333,7 @@ impl ComputePresenter {
             // One ray pair per quad is always retained. Spread the remainder
             // across tiles so recovering a little headroom cannot double the
             // cost of all surface and submerged transport at once.
-            water_pair_fraction: if self.quality.reflection_bounces > 1 {
-                self.sampling_budget_scale.mul_add(2.0, -1.0)
-            } else {
-                0.0
-            },
+            water_pair_fraction: self.water_pair_fraction(),
             motion_stride_words: self.graph_textures.motion_bytes_per_row / 4,
             history_valid: u32::from(self.history_valid && !self.pending_history_reset),
             reflection_bounces: self.quality.reflection_bounces.max(1),
@@ -3922,13 +3926,15 @@ impl ComputePresenter {
             interface_tiles,
         );
         if let Some(pipeline) = &self.graph_pipelines.crystal {
-            dispatch_step(
-                encoder,
-                "crystal",
-                pipeline,
-                &bindings.water,
-                interface_tiles,
-            );
+            // Four rows of 2x3 groups cover twelve pixels at the high
+            // tier's sampling floor. Other crystal tiles use water's 2x2 layout.
+            let tiles = if self.water_pair_fraction() == 0.0 && self.quality.reflection_bounces > 1
+            {
+                (interface_tiles.0, (interface_tiles.1 * 2).div_ceil(3))
+            } else {
+                interface_tiles
+            };
+            dispatch_step(encoder, "crystal", pipeline, &bindings.water, tiles);
         }
         // Air and clouds ping-pong back to the same HDR image. A
         // submerged ray integrates its own medium all the way to the eye.

@@ -219,8 +219,9 @@ fn underwater_light() {
     eye_light = water_light_access(origin, radial_up_at(origin), sun_dir());
 }
 
-// Each lane group covers one position in all 32 quads of a 16x8 tile.
-// Rotate one or two path pairs through each quad. Unmatched water
+// Each lane owns one sample group. Normal tiles cover 16x8 pixels.
+// With the minimum high-tier budget smooth crystal tiles cover 16x12.
+// Rotate one or two path pairs through each group. Unmatched water
 // levels and unjittered frames trace fully. Every pixel retains its
 // own wave slope, wavelength-dependent critical angle and volume integral.
 struct WaterLight {
@@ -233,7 +234,7 @@ struct WaterLight {
     kind: u32,
     wave: vec3<f32>,
 }
-var<workgroup> quad_light: array<WaterLight, 64>;
+var<workgroup> tile_light: array<WaterLight, 64>;
 
 // Stay within half a liquid level along the geometric normal and within
 // a quarter of a metre in the plane, including at grazing angles.
@@ -241,13 +242,14 @@ fn same_water_plane(delta: vec3<f32>, face: vec3<f32>) -> bool {
     return abs(dot(delta, face)) < 0.5 / 255.0 && dot(delta, delta) < 0.0625;
 }
 
-struct Quad {
+struct SampleGroup {
     pixel: vec2<u32>,
     leader: vec2<u32>,
     thread: u32,
     phase: u32,
     cohort: u32,
     paired: bool,
+    rows: u32,
 }
 
 const SURFACE_PATH = 1u;
@@ -255,7 +257,7 @@ const TRANSMITTED_PATH = 2u;
 const INTERNAL_PATH = 3u;
 const BED_PATH = 4u;
 
-fn primary_path(q: Quad) -> bool {
+fn primary_path(q: SampleGroup) -> bool {
     return q.cohort == 0u || (q.paired && q.cohort == 1u);
 }
 
@@ -264,7 +266,7 @@ fn compatible(other: WaterLight, pos: vec3<f32>, face: vec3<f32>, kind: u32) -> 
         same_water_plane(other.surface - pos, face);
 }
 
-fn reuse_path(q: Quad, pos: vec3<f32>, face: vec3<f32>, kind: u32) -> bool {
+fn reuse_path(q: SampleGroup, pos: vec3<f32>, face: vec3<f32>, kind: u32) -> bool {
     // All candidates come from this workgroup in the current frame.
     // Crossing the surface invalidates temporal data only.
     if (primary_path(q) ||
@@ -272,10 +274,10 @@ fn reuse_path(q: Quad, pos: vec3<f32>, face: vec3<f32>, kind: u32) -> bool {
         q.leader.x >= params.width || q.leader.y >= params.height) {
         return false;
     }
-    return compatible(quad_light[q.thread], pos, face, kind);
+    return compatible(tile_light[q.thread], pos, face, kind);
 }
 
-fn publish_path(q: Quad, pos: vec3<f32>, face: vec3<f32>, kind: u32,
+fn publish_path(q: SampleGroup, pos: vec3<f32>, face: vec3<f32>, kind: u32,
                 wave: vec3<f32>, value: WaterLight) {
     if (primary_path(q)) {
         var light = value;
@@ -283,11 +285,11 @@ fn publish_path(q: Quad, pos: vec3<f32>, face: vec3<f32>, kind: u32,
         light.surface = pos;
         light.face = encode_normal(face);
         light.wave = wave;
-        quad_light[q.thread + 32u * q.cohort] = light;
+        tile_light[q.thread + 32u * q.cohort] = light;
     }
 }
 
-fn submerged_radiance(q: Quad, origin: vec3<f32>) -> vec3<f32> {
+fn submerged_radiance(q: SampleGroup, origin: vec3<f32>) -> vec3<f32> {
     let view = view_ray(jittered_screen_uv(q.pixel));
     let r_hat = radial_up_at(origin);
     let sun = sun_dir();
@@ -415,11 +417,12 @@ fn trace_surface(pos: vec3<f32>, face: vec3<f32>, view: vec3<f32>, r_hat: vec3<f
     return light;
 }
 
-fn filtered_light(q: Quad, pos: vec3<f32>, face: vec3<f32>, kind: u32,
+fn filtered_light(q: SampleGroup, pos: vec3<f32>, face: vec3<f32>, kind: u32,
                   surface: WaterInterface) -> WaterLight {
     // The compatible leader always contributes, even at a partial tile.
     let direction = vec2<i32>(q.pixel) - vec2<i32>(q.leader);
-    let pixel = vec2<i32>(q.pixel % vec2<u32>(16u, 8u));
+    let height = 4u * q.rows;
+    let pixel = vec2<i32>(q.pixel % vec2<u32>(16u, height));
     let axial = array<vec2<i32>, 4>(vec2<i32>(1, 0), vec2<i32>(-1, 0),
                                    vec2<i32>(0, 1), vec2<i32>(0, -1));
     var light: WaterLight;
@@ -427,6 +430,7 @@ fn filtered_light(q: Quad, pos: vec3<f32>, face: vec3<f32>, kind: u32,
     let alpha = surface.roughness * surface.roughness;
     for (var i = 0; i < 4; i++) {
         var tap: vec2<i32>;
+        var spatial = 1.0;
         if (q.paired) {
             tap = pixel + axial[i];
         } else {
@@ -434,19 +438,24 @@ fn filtered_light(q: Quad, pos: vec3<f32>, face: vec3<f32>, kind: u32,
             if (any((axes == vec2<i32>(1)) & (direction == vec2<i32>(0)))) {
                 continue;
             }
-            tap = pixel - direction + 2 * direction * axes;
+            tap = pixel - direction + vec2<i32>(2, i32(q.rows)) * sign(direction) * axes;
+            if (q.rows == 3u && direction.y != 0) {
+                // Bilinear weights for the two unequally distant rows.
+                let far = f32(abs(direction.y)) / 3.0;
+                spatial = select(1.0 - far, far, axes.y == 1);
+            }
         }
-        if (any(tap < vec2<i32>(0)) || any(tap >= vec2<i32>(16, 8))) {
+        if (any(tap < vec2<i32>(0)) || any(tap >= vec2<i32>(16, i32(height)))) {
             continue;
         }
         let group = u32(tap.x & 1) ^ (q.phase & 1u);
-        let index = u32((tap.y >> 1) * 8 + (tap.x >> 1)) + 32u * group;
-        let other = quad_light[index];
+        let index = u32((tap.y / i32(q.rows)) * 8 + (tap.x >> 1)) + 32u * group;
+        let other = tile_light[index];
         if (compatible(other, pos, face, kind)) {
             // Suppress rays that cross a wave crest. Use the resolved GGX
             // width to measure the normal difference in slope space.
             let slope = other.wave - surface.normal;
-            let w = (alpha * alpha) / (alpha * alpha + dot(slope, slope));
+            let w = spatial * (alpha * alpha) / (alpha * alpha + dot(slope, slope));
             light.reflected += other.reflected * w;
             light.refracted += other.refracted * w;
             light.visibility += other.visibility * w;
@@ -461,7 +470,7 @@ fn filtered_light(q: Quad, pos: vec3<f32>, face: vec3<f32>, kind: u32,
     return light;
 }
 
-fn surface_radiance(q: Quad) -> vec3<f32> {
+fn surface_radiance(q: SampleGroup) -> vec3<f32> {
     let coord = vec2<i32>(q.pixel);
     let normal_material = textureLoad(normal_material_in, coord, 0);
     let pos_depth = textureLoad(pos_depth_in, coord, 0);
@@ -516,7 +525,10 @@ fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, fir
     // Sample on the inside, as in the reference path. In particular, a
     // tangent sky ray must not alternate between the pane and the air.
     let contact_pos = offset_interface(origin + pd.xyz, -geometric);
-    let contact = medium_light_access(select(first, entry, submerged), contact_pos, up);
+    let clear_in_water = submerged && material_subsurface_of(first) == 0.0;
+    let contact = medium_light_access(select(first, entry, clear_in_water), contact_pos, up, geometric);
+    // Share the incoming light, but resolve the frost pattern at each eye pixel.
+    light.visibility = ice_illumination(up, contact);
     // Two boundaries per pane and a further pair for internal reflection.
     let crossings = 2u * (1u + params.reflection_bounces);
     for (var lobe = 0u; lobe < select(1u, 2u, submerged); lobe++) {
@@ -529,6 +541,7 @@ fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, fir
         var medium = entry;
         var next = first;
         var footprint = pd.w;
+        var frost: vec4<f32>;
         for (var i = 0u; i < crossings; i++) {
             let n1 = medium_ior(medium);
             let n2 = medium_ior(next);
@@ -536,7 +549,10 @@ fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, fir
             if (i > 0u) {
                 f = fresnel_dielectric_exact(dot(-dir, face), n1, n2);
             }
+            var outward = geom;
             if ((i == 0u && lobe == 1u) || (i != 0u && f >= 1.0)) {
+                outward = -geom;
+                frost = vec4<f32>(0.0);
                 dir = reflect(dir, face);
                 pos = offset_interface(pos, geom);
             } else {
@@ -567,7 +583,7 @@ fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, fir
                 var local_up = up;
                 if (i != 0u) {
                     local_up = radial_up_at(pos);
-                    access = medium_light_access(medium, pos, local_up);
+                    access = medium_light_access(medium, pos, local_up, outward);
                 }
                 // A solid bed integrates its water segment with the caustic
                 // lighting below. Boundary paths instead carry it forward.
@@ -576,7 +592,7 @@ fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, fir
                     if (water) {
                         volume = water_segment(hit.distance, dir, up, beam, access);
                     } else {
-                        volume = crystal_segment(medium, hit.distance, local_up, access);
+                        volume = crystal_segment(medium, hit.distance, ice_illumination(local_up, access), frost);
                     }
                     radiance += weight * volume.scatter;
                     weight *= volume.transmission;
@@ -599,6 +615,7 @@ fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, fir
             let finish = evaluate_hit(next, pos - origin, geom, -dir, footprint, hit.body_index, true, water);
             if (terrain_crystal(hit)) {
                 face = crystal_normal(dir, geom, finish.normal);
+                frost = ice_frost(next, finish.albedo, finish.roughness);
                 continue;
             }
             let background = Surface(finish.albedo, finish.roughness, finish.normal);
@@ -619,7 +636,12 @@ fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, fir
     return light;
 }
 
-fn crystal_radiance(q: Quad, nm: vec4<u32>) -> vec3<f32> {
+// The leader always traces. At most the five followers of each of
+// the 32 groups need another full path at a seam or critical angle.
+var<workgroup> boundary_count: atomic<u32>;
+var<workgroup> boundary_lanes: array<u32, 160>;
+
+fn resolve_crystal(q: SampleGroup, nm: vec4<u32>, defer_boundary: bool) {
     let pd = textureLoad(pos_depth_in, q.pixel, 0);
     let first = unpack_gbuffer_material(nm.w);
     let surface = unpack_surface(textureLoad(surface_in, q.pixel, 0).xy);
@@ -643,16 +665,26 @@ fn crystal_radiance(q: Quad, nm: vec4<u32>) -> vec3<f32> {
     if (!rim && reuse_path(q, pd.xyz, geom, kind)) {
         light = filtered_light(q, pd.xyz, geom, kind, WaterInterface(face, surface.roughness));
     } else {
+        if (defer_boundary && !primary_path(q)) {
+            let slot = atomicAdd(&boundary_count, 1u);
+            boundary_lanes[slot] = q.cohort * 32u + q.thread;
+            return;
+        }
         light = trace_crystal(pd, geom, face, first, entry, up, f);
         if (!rim) {
             publish_path(q, pd.xyz, geom, kind, face, light);
         }
     }
-    if (!submerged) {
-        return textureLoad(hdr_in, q.pixel, 0).rgb + (1.0 - f) * light.refracted;
+    let frost = ice_frost(first, surface.color, surface.roughness);
+    let through = light.visibility * frost.rgb + (1.0 - frost.a) * light.refracted;
+    var color: vec3<f32>;
+    if (submerged) {
+        let volume = water_segment(pd.w, view, up, refracted_sun(up, sun_dir()), eye_light);
+        color = volume.scatter + volume.transmission * mix(through, light.reflected, f);
+    } else {
+        color = textureLoad(hdr_in, q.pixel, 0).rgb + (1.0 - f) * through;
     }
-    let volume = water_segment(pd.w, view, up, refracted_sun(up, sun_dir()), eye_light);
-    return volume.scatter + volume.transmission * mix(light.refracted, light.reflected, f);
+    textureStore(hdr_out, q.pixel, vec4<f32>(half_radiance(color), 1.0));
 }
 
 fn pair_tile(tile: vec2<u32>, capillary: bool) -> bool {
@@ -678,19 +710,24 @@ fn pair_tile(tile: vec2<u32>, capillary: bool) -> bool {
     return paired;
 }
 
-fn tile_quad(tile: vec2<u32>, thread: u32, cohort: u32, paired: bool) -> Quad {
-    let root = tile * vec2<u32>(16, 8) + vec2<u32>(thread % 8u, thread / 8u) * 2u;
-    let phase = params.frame_index % 4u;
-    let leader = root + vec2<u32>(phase & 1u, phase >> 1u);
+fn wait_for_leaders(cohort: u32) {
     // Finish the leading ray and optional diagonal before their
     // neighbours read them, regardless of the tile's sample density.
     if (cohort == 1u || (cohort == 2u && params.water_pair_fraction > 0.0)) {
         workgroupBarrier();
     }
-    // Visit (0,0), (1,1), (0,1), (1,0) before the temporal rotation.
+}
+
+fn tile_sample(tile: vec2<u32>, thread: u32, cohort: u32, paired: bool, rows: u32) -> SampleGroup {
+    let root = (tile * vec2<u32>(8, 4) + vec2<u32>(thread % 8u, thread / 8u)) * vec2<u32>(2u, rows);
+    let phase = params.frame_index % (2u * rows);
+    let leader = root + vec2<u32>(phase & 1u, phase >> 1u);
+    // Paired 2x2 groups visit their diagonal second. In a 2x3 group
+    // visit each row in turn, starting on the frame's leading row.
     let lane = (cohort ^ ((cohort & 1u) << 1u)) ^ phase;
-    let gid = root + vec2<u32>(lane & 1u, lane >> 1u);
-    return Quad(gid, leader, thread, phase, cohort, paired);
+    let row = select(lane >> 1u, ((cohort >> 1u) + (phase >> 1u)) % 3u, rows == 3u);
+    let gid = root + vec2<u32>(lane & 1u, row);
+    return SampleGroup(gid, leader, thread, phase, cohort, paired, rows);
 }
 
 // Keep the register footprint of multi-interface paths out of both
@@ -701,14 +738,32 @@ fn crystal(
     @builtin(local_invocation_index) thread: u32,
 ) {
     let paired = pair_tile(tile.xy, false);
-    for (var cohort = 0u; cohort < 4u; cohort++) {
-        let q = tile_quad(tile.xy, thread, cohort, paired);
+    let temporal = params.jitter_x != 0.0 || params.jitter_y != 0.0;
+    let extended = params.water_pair_fraction == 0.0 && params.reflection_bounces > 1u;
+    let stride = select(2u, 3u, extended);
+    let count = 2u * stride;
+    // Finish the primary cohorts, then batch independent edge
+    // rays together so sparse rims do not serialize whole lane groups.
+    for (var batch = 0u; batch < select(count, 2u * count - 1u, temporal); batch++) {
+        wait_for_leaders(batch);
+        if (batch == count) {
+            workgroupBarrier();
+        }
+        var lane = batch * 32u + thread;
+        if (batch >= count) {
+            let slot = (batch - count) * 32u + thread;
+            if (slot >= atomicLoad(&boundary_count)) {
+                continue;
+            }
+            lane = boundary_lanes[slot];
+        }
+        let q = tile_sample(tile.xy, lane % 32u, lane / 32u, paired, stride);
         if (q.pixel.x >= params.width || q.pixel.y >= params.height) {
             continue;
         }
         let nm = textureLoad(normal_material_in, q.pixel, 0);
         if (crystal_boundary(nm.w)) {
-            textureStore(hdr_out, q.pixel, vec4<f32>(half_radiance(crystal_radiance(q, nm)), 1.0));
+            resolve_crystal(q, nm, temporal && batch < count);
         }
     }
 }
@@ -722,7 +777,8 @@ fn main(
     let camera_underwater = SUBMERGED;
     let paired = pair_tile(tile.xy, !camera_underwater);
     for (var cohort = 0u; cohort < 4u; cohort++) {
-        let q = tile_quad(tile.xy, thread, cohort, paired);
+        wait_for_leaders(cohort);
+        let q = tile_sample(tile.xy, thread, cohort, paired, 2u);
         if (q.pixel.x >= params.width || q.pixel.y >= params.height) {
             continue;
         }

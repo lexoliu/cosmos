@@ -1254,6 +1254,67 @@ fn glass_and_ice_transmit_a_displaced_image_but_remain_solid_to_the_probe() {
 }
 
 #[test]
+fn covered_glacier_receives_side_light_only_through_an_opening() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (registry, mut palette, _) = crystal_palette();
+    let ice = registry.id_of("ice").unwrap();
+    let baffle = registry.id_of("coal").unwrap();
+    palette[usize::from(baffle)].albedo_roughness = [0.0, 0.0, 0.0, 1.0];
+    let mut presenter = crystal_presenter(&gpu, &palette, 32, 32);
+    // The sunlight and zenith rays run into the cap in both scenes.
+    // A black screen behind the eye excludes a reflected sky image.
+    presenter.set_sun_direction(0.0, 0.8, -0.6);
+    let renderer = ReferenceRenderer::new(d);
+    let config = ReferenceConfig::default()
+        .with_resolution(32, 32)
+        .with_spp(8)
+        .with_max_bounces(4);
+    let mut builder = S64Builder::new();
+    let mut sample = |open: bool| {
+        let cells = std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| {
+            let p = LocalPos::from_index(i);
+            if p.z == 22
+                || p.z == 8
+                || p.y == 12
+                || p.x == 8
+                || p.x == 24
+                || (p.y == 18 && (p.z < 15 || !open))
+            {
+                baffle
+            } else if (9..15).contains(&p.z) {
+                ice
+            } else {
+                0
+            }
+        });
+        presenter
+            .upsert_chunk_s64(
+                ChunkCoord { x: 0, y: 0, z: 0 },
+                &builder.build_for_chunk_material(&cells),
+            )
+            .unwrap();
+        presenter.flush_scene_arena(d, q);
+        presenter.reset_temporal_history();
+        let (w, _, live) = presenter.render_and_readback_hdr_buffer(d, q);
+        let reference = renderer
+            .render_presenter_scene(d, q, &presenter, &config)
+            .unwrap();
+        assert!(reference.all_finite());
+        [
+            mean_rgb(&live, w, 10, 10, 22, 22),
+            mean_rgb(&reference.pixels, w, 10, 10, 22, 22),
+        ]
+    };
+    let sealed = sample(false);
+    let open = sample(true);
+    for (dark, lit) in sealed.into_iter().zip(open) {
+        assert!(lit[2] > 0.02 && lit[2] > lit[0], "glacier tint {lit:?}");
+        assert!(dark[2] < 0.1 * lit[2], "sealed {dark:?}, exposed {lit:?}");
+    }
+}
+
+#[test]
 fn solar_disc_survives_refraction_through_clear_glass() {
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);
@@ -1323,7 +1384,6 @@ fn temporal_crystal_paths_keep_the_ice_glass_seam_in_air_and_water() {
     let mut presenter = crystal_presenter(&gpu, &palette, 48, 48);
     // The seam intersects the centre pixel of an odd-sized image. Keep
     // the whole image inside Snell's window even from the submerged eye.
-    presenter.set_render_scale(device, RenderScale::new(37.0 / 48.0));
     presenter.set_camera_offset(0.0, 0.5, 0.5);
     // The sun at the nadir leaves a constant night sky behind the panes.
     let mut builder = S64Builder::new();
@@ -1363,14 +1423,36 @@ fn temporal_crystal_paths_keep_the_ice_glass_seam_in_air_and_water() {
                 [0, w / 2 - 4, w / 2 + 1, w - 4].map(|x| mean_rgb(&pixels, w, x, 0, x + 4, h));
             (tint, bands)
         };
+        presenter.resize(device, 48, 48);
+        presenter.set_render_scale(device, RenderScale::new(37.0 / 48.0));
         presenter.set_temporal_upscaling_enabled(false);
         let (tint, full) = sample(&mut presenter);
         assert!(tint[1] < tint[2] * 0.85, "lost ice tint {tint:?}");
         presenter.set_temporal_upscaling_enabled(true);
-        for tier in [QualityTier::STANDARD, QualityTier::HIGH] {
+        for (tier, stressed) in [
+            (QualityTier::STANDARD, false),
+            (QualityTier::HIGH, false),
+            (QualityTier::HIGH, true),
+        ] {
             presenter.set_quality(tier);
+            if stressed {
+                // Keep the same odd internal dimensions while driving
+                // both scale and the secondary sampling budget to the floor.
+                presenter.resize(device, 74, 74);
+                presenter.set_temporal_upscaling_enabled(false);
+                let mut drs = cosmos_render::DynamicResolutionController::new(
+                    1000.0 / 60.0,
+                    RenderScale::new(0.5),
+                );
+                for _ in 0..16 {
+                    drs.update_from_frame_time(50.0);
+                }
+                let control = presenter.update_drs(device, queue, &mut drs, 50.0);
+                assert_eq!(control.sampling_budget_scale, 0.5);
+                presenter.set_temporal_upscaling_enabled(true);
+            }
             presenter.reset_temporal_history();
-            for phase in 1..=4 {
+            for phase in 1..=if stressed { 6 } else { 4 } {
                 presenter.set_frame_index(phase);
                 let (colour, sampled) = sample(&mut presenter);
                 for (a, b) in colour

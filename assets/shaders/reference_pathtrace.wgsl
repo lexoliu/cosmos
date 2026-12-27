@@ -240,6 +240,8 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
     var footprint_distance = 0.0;
     var spread = 1.0;
     var water_access: WaterLightAccess;
+    var ice_outward: vec3<f32>;
+    var ice_layer: vec4<f32>;
     if (submerged_camera) {
         water_access = water_light_access(ray_origin, radial_up_at(ray_origin), sun);
     }
@@ -262,8 +264,8 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         } else if (medium != 0u) {
             hit = trace_medium(ray_origin, ray_dir, max_dist, medium);
             let up = radial_up_at(ray_origin);
-            let access = medium_light_access(medium, ray_origin, up);
-            let segment = crystal_segment(medium, hit.distance, up, access);
+            let access = medium_light_access(medium, ray_origin, up, ice_outward);
+            let segment = crystal_segment(medium, hit.distance, ice_illumination(up, access), ice_layer);
             radiance += throughput * segment.scatter;
             throughput *= segment.transmission;
             if (!hit.hit) {
@@ -330,6 +332,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
                 let finish = evaluate_hit(material, hit_pos - camera_origin(), geometric, -ray_dir,
                                           footprint_distance, hit.body_index, true, submerged);
                 face = crystal_normal(ray_dir, geometric, finish.normal);
+                ice_layer = ice_frost(material, finish.albedo, finish.roughness);
             } else if (submerged || medium == 0u) {
                 let wave = water_interface(hit_pos - camera_origin(), geometric, up, ray_dir);
                 face = wave.normal;
@@ -358,7 +361,11 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             }
             // The geometric face locates the boundary even when the wave slope
             // differs from the grid normal. Never start in the previous cell.
-            ray_origin = offset_interface(hit_pos, select(geometric, -geometric, transmit));
+            ice_outward = select(-geometric, geometric, transmit);
+            if (!transmit) {
+                ice_layer = vec4<f32>(0.0);
+            }
+            ray_origin = offset_interface(hit_pos, -ice_outward);
             ray_dir = normalize(outgoing);
             prev_bsdf_pdf = 0.0;
             continue;

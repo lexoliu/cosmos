@@ -926,10 +926,25 @@ fn evaluate_rock_stone_surface(
     return ProceduralSurface(rock_albedo, rock_rough, shaded_n, h);
 }
 
-/// Evaluate wind-rippled desert/beach silica sand (`surface_class == 7`).
+// Return normalized relief and its two slopes in metres per metre.
+// Integrate out the harmonic first at grazing angles and in the distance.
+fn sediment_crest(uv: vec2<f32>, k: vec2<f32>, warp: vec3<f32>, footprint: f32,
+                  harmonic: f32, lag: f32, height_m: f32) -> vec3<f32> {
+    let phase = dot(uv, k) + warp.x;
+    let grad = k + warp.yz;
+    let span = footprint * length(grad);
+    let first = 1.0 - smoothstep(0.5 * BRDF_PI, BRDF_PI, span);
+    let second = harmonic * (1.0 - smoothstep(0.25 * BRDF_PI, 0.5 * BRDF_PI, span));
+    let value = first * sin(phase) + second * sin(2.0 * phase - lag);
+    let slope = first * cos(phase) + 2.0 * second * cos(2.0 * phase - lag);
+    return vec3<f32>(value * 0.5, grad * (height_m * slope));
+}
+
+/// Evaluate air- and water-deposited silica sand (`surface_class == 7`).
 fn evaluate_sand_ripple_surface(
     base_albedo: vec3<f32>,
     base_roughness: f32,
+    saturation: f32,
     world_pos: vec3<f32>,
     geom_n: vec3<f32>,
     view_dir: vec3<f32>,
@@ -941,21 +956,38 @@ fn evaluate_sand_ripple_surface(
 ) -> ProceduralSurface {
     let ff = face_frame(world_pos, geom_n);
     let macro_3d = value_noise_3d(world_pos * 0.18 + vec3<f32>(8.3, 2.1, 14.7));
-    let warp = fbm_2d_grad(ff.uv * 1.5 + vec2<f32>(3.1, 7.9), fine_fade, 0.0);
     var relief = 0.5;
     var slope = vec2<f32>(0.0);
+    var sorting = 0.34;
     if (geom_n.y > 0.5) {
-        // Asymmetric wind ripples on exposed sand. Filter the shorter
-        // harmonic first as the projected wavelength approaches two pixels.
-        let wave = vec2<f32>(19.55, 5.95);
-        let phase = dot(ff.uv, wave) + (warp.x - 0.5) * 4.2;
-        let span = footprint * length(wave);
-        let fundamental = 1.0 - smoothstep(0.5 * BRDF_PI, BRDF_PI, span);
-        let harmonic = 0.24 * (1.0 - smoothstep(0.25 * BRDF_PI, 0.5 * BRDF_PI, span));
-        relief += 0.5 * (fundamental * sin(phase) + harmonic * sin(phase * 2.0 - 0.6));
-        // Four millimetres of relief around the mean surface.
-        slope = (wave + 6.3 * warp.yz) * (0.004 * (fundamental * cos(phase)
-            + 2.0 * harmonic * cos(phase * 2.0 - 0.6)));
+        // Anchor bedforms to the sediment, not the instantaneous wind.
+        // Local variations in deposition bend the crest over metre scales.
+        let local = value_noise_2d_grad(ff.uv * 1.5 + vec2<f32>(3.1, 7.9));
+        let drift = value_noise_2d_grad(rot2_oct(ff.uv * 0.45) + vec2<f32>(8.6, 4.7));
+        let warp = vec3<f32>(local.x - 0.5, local.yz * 1.5) * 2.6
+            + vec3<f32>(drift.x - 0.5, rot2_oct_inv(drift.yz) * 0.45) * 6.0;
+        // The damp beach retains a mixture of both deposits. Blend their
+        // heights rather than their phase to keep crests fixed across a tide.
+        var bed = vec3<f32>(0.0);
+        if (saturation < 1.0) {
+            // Asymmetric lee faces, 31 cm spacing and 4 mm amplitude.
+            bed = sediment_crest(ff.uv, vec2<f32>(19.55, 5.95), warp, footprint,
+                                  0.24, 0.6, 0.004);
+        }
+        if (saturation > 0.0) {
+            // Oscillating flow produces more symmetric ridges. Interference
+            // between two trains (18 and 14 cm) splits and rejoins crests.
+            let wash = sediment_crest(ff.uv, vec2<f32>(30.23, -17.45), warp, footprint,
+                                      0.14, 0.5 * BRDF_PI, 0.004);
+            let backwash = sediment_crest(ff.uv, vec2<f32>(43.35, -11.62), -warp, footprint,
+                                          0.14, 0.5 * BRDF_PI, 0.003);
+            bed = mix(bed, mix(wash, backwash, 0.38), saturation);
+        }
+        // A wet crest is defined mostly by grazing light. Limit colour
+        // contrast to the subtle sorting of lighter and heavier grains.
+        sorting = mix(0.20, 0.06, saturation);
+        relief += bed.x;
+        slope = bed.yz;
     } else if (abs(geom_n.y) < 0.5) {
         // Exposed banks cut across sediment beds. The deposits continue in
         // height around corners instead of wrapping the dune down the wall.
@@ -974,7 +1006,8 @@ fn evaluate_sand_ripple_surface(
         sparkle = smoothstep(0.84, 0.96, glint_n) * micro_fade;
     }
 
-    let shade = mix(0.82, 1.16, relief) * mix(0.88, 1.12, macro_3d) * (1.0 + (grains.x - 0.5) * 0.28 * fine_fade);
+    let shade = (1.0 + sorting * (relief - 0.5)) * mix(0.88, 1.12, macro_3d)
+        * (1.0 + (grains.x - 0.5) * 0.28 * fine_fade);
     let sand_albedo = min(base_albedo * shade + vec3<f32>(sparkle * 0.20), vec3<f32>(1.0));
     let sand_rough = clamp(base_roughness - sparkle * 0.58 + (0.5 - relief) * 0.06, 0.18, 0.99);
 
@@ -1468,6 +1501,7 @@ fn evaluate_procedural_surface_ex(
         return evaluate_sand_ripple_surface(
             base_albedo,
             base_roughness,
+            saturation,
             world_pos,
             geom_n,
             view_dir,

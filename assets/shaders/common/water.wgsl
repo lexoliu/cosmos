@@ -338,26 +338,58 @@ fn crystal_normal(view: vec3<f32>, geometric: vec3<f32>, finish: vec3<f32>) -> v
         && dot(reflect(view, finish), geometric) > 0.0);
 }
 
-// Only water and scattering inclusions need incident light. A clear
-// dielectric attenuates its background without adding a source term.
-fn medium_light_access(material: u32, pos: vec3<f32>, up: vec3<f32>) -> WaterLightAccess {
-    if (is_liquid_water(material) || material_subsurface_of(material) > 0.0) {
+// A side face admits light from the sky in front of it even when a
+// snow cap blocks the zenith. At a vertical wall the exposed half-sky
+// and the half behind it each subtend pi sr. Use the bisector of the
+// two hemispheres for the outward sample. Flat sheets need no side ray.
+fn medium_light_access(material: u32, pos: vec3<f32>, up: vec3<f32>,
+                       outward: vec3<f32>) -> WaterLightAccess {
+    if (is_liquid_water(material)) {
         return water_light_access(pos, up, sun_dir());
     }
-    return WaterLightAccess(vec3<f32>(0.0), vec3<f32>(0.0));
+    if (material_subsurface_of(material) == 0.0) {
+        return WaterLightAccess(vec3<f32>(0.0), vec3<f32>(0.0));
+    }
+    var access = water_light_access(pos, up, sun_dir());
+    let tilt = abs(dot(outward, up));
+    // Fade the lateral sample to zero as the face becomes more
+    // horizontal than vertical (cos 45 degrees).
+    if (tilt < 0.70710678) {
+        let side = normalize(up + outward);
+        let transmittance = trace_segment_transmittance(pos, side, MAX_WATER_TRACE_DIST);
+        let fraction = 0.5 * (1.0 - smoothstep(0.0, 0.70710678, tilt));
+        access.sky = mix(access.sky, transmittance, fraction);
+    }
+    return access;
+}
+
+fn ice_illumination(up: vec3<f32>, access: WaterLightAccess) -> vec3<f32> {
+    return params.solar * access.sun / (4.0 * SKY_PI) + sky_at(up, up) * access.sky * 0.5;
+}
+
+// Model the roughness above the clear finish as the areal fraction of
+// a fully rough frost layer. It scatters part of the transmitted lobe
+// instead of adding light to it. Clear glass has no frost.
+fn ice_frost(id: u32, color: vec3<f32>, roughness: f32) -> vec4<f32> {
+    let base = material_roughness_of(id);
+    if (material_subsurface_of(id) <= 0.0 || roughness <= base) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(color, 1.0) * ((roughness - base) / (1.0 - base));
 }
 
 // Integrate single scattering from inclusions in ice. The isotropic
 // phase function spreads a solar beam over 4 pi sr and a diffuse sky
 // covers the upper hemisphere. Pure glass has no in-scattering.
-fn crystal_segment(material: u32, length_m: f32, up: vec3<f32>, access: WaterLightAccess) -> MediumSegment {
+fn crystal_segment(material: u32, length_m: f32, incoming: vec3<f32>, frost: vec4<f32>) -> MediumSegment {
     let sigma = crystal_extinction(material);
     let tr = exp(-sigma * length_m);
     let scatter = crystal_scattering(material);
     if (scatter == 0.0) {
         return MediumSegment(tr, vec3<f32>(0.0));
     }
-    let incoming = params.solar * access.sun / (4.0 * SKY_PI) + sky_at(up, up) * access.sky * 0.5;
     let tint = material_subsurface_color_of(material);
-    return MediumSegment(tr, incoming * tint * scatter * ((1.0 - tr) / sigma));
+    let volume = tint * scatter * ((1.0 - tr) / sigma);
+    let clear = 1.0 - frost.a;
+    return MediumSegment(tr * clear, incoming * (frost.rgb + clear * volume));
 }

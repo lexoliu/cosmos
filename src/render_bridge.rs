@@ -484,6 +484,9 @@ impl RenderBridge {
                 actor.position,
             );
             (actor.position, point.as_vec3().to_array())
+        } else if self.hidden_creature_positions.contains(&contact) {
+            // A stale terrain readback must never turn into a hit on a moving animal.
+            return None;
         } else {
             (contact, probe.hit_offset)
         };
@@ -559,6 +562,18 @@ mod tests {
         assert!(
             bridge
                 .decode_probe(probe(cosmos::ship_render::SHIP_BODY_ID_OFFSET))
+                .is_none()
+        );
+        bridge.hidden_creature_positions.insert(position);
+        assert!(
+            bridge
+                .decode_probe(InteractionProbe {
+                    has_hit: 1,
+                    hit_x: 31,
+                    hit_y: 1500,
+                    hit_z: -32,
+                    ..probe(0)
+                })
                 .is_none()
         );
         bridge.snapshots.clear();

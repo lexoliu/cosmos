@@ -19,7 +19,7 @@ use cosmos_core::voxel::MaterialId;
 use cosmos_engine::config::TICK_RATE;
 use cosmos_engine::fauna::{
     CreatureNeeds, FaunaPlayerTarget,
-    habitat::{HabitatActor, HabitatBehaviour, HabitatState, HabitatTick},
+    habitat::{HabitatActor, HabitatBehaviour, HabitatState, HabitatTick, creature_death},
     terrain::{self, HabitatTerrain},
 };
 use cosmos_engine::player_sim::{
@@ -52,8 +52,7 @@ use cosmos_physics::{
 };
 use cosmos_planet::{
     GameWorld, PlanetDef, PlanetRegistry, extract_stack, gather_event_for_material, insert_stack,
-    place_voxel_for_player, remove_voxel_for_player, remove_voxel_or_liquid_for_player,
-    starter_inventory, starter_quickbar,
+    place_voxel_for_player, remove_voxel_for_player, starter_inventory, starter_quickbar,
 };
 use cosmos_script::{
     CellOffset, ContainerItemSample, CreatureSensorSample, GlobalScriptBudget,
@@ -3415,10 +3414,20 @@ impl InGameSession {
         let Some(target) = self.target else {
             return false;
         };
+        // A completed dig can reveal a different target at the same coordinates
+        // before a new probe arrives. Never transfer the old hit to that actor.
+        if self.creature_id_at(target.hit).is_some()
+            && self.world.voxels().get_voxel(target.hit).material != target.material
+        {
+            self.target = None;
+            return false;
+        }
         if self.is_remote() {
             let mut queued = false;
             for pos in self.build_target_positions(target.hit, target.face) {
-                if !can_interact_with(&self.player, pos) {
+                if !can_interact_with(&self.player, pos)
+                    || (pos != target.hit && self.creature_id_at(pos).is_some())
+                {
                     continue;
                 }
                 // Rejections can be silent. Bound outstanding visual hints to a burst batch.
@@ -3484,31 +3493,8 @@ impl InGameSession {
                 pos,
                 gravity_m_s2,
             );
-            if let Some(item) = self.items.item_for_material(material) {
-                let _leftover = self.inventory.insert_stack(
-                    &self.items,
-                    ItemStack {
-                        item,
-                        count: 1,
-                        durability: self.items[item].default_durability(),
-                    },
-                );
-            } else {
-                debug_assert!(
-                    false,
-                    "missing item definition for broken material {material}"
-                );
-                tracing::error!(
-                    material,
-                    "missing item definition for broken voxel material"
-                );
-            }
-            self.pending_packets
-                .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                    pos,
-                    material: 0,
-                }));
-            self.apply_material_event(material, 1);
+            self.collect_material(material, 1);
+            self.publish_voxel_change(pos);
             removed_count = removed_count.saturating_add(1);
             changed = true;
         }
@@ -3785,8 +3771,11 @@ impl InGameSession {
             .iter()
             .position(|&(hit, _)| hit == pos)
             && let Some((_, face)) = self.pending_break_faces.remove(index)
-            && material == 0
             && previous.material != 0
+            && (material == 0
+                || self
+                    .creature_at(pos)
+                    .is_some_and(|(_, marker)| marker == material))
             && self.creature_id_at(pos).is_none()
         {
             self.record_break(pos, self.materials.solid_form(previous.material), face);
@@ -4431,6 +4420,16 @@ impl InGameSession {
         true
     }
 
+    fn collect_material(&mut self, material: MaterialId, count: u8) {
+        if let Some(stack) = self.items.stack_for_material(material, u16::from(count)) {
+            let _leftover = self.inventory.insert_stack(&self.items, stack);
+            self.apply_material_event(material, u64::from(count));
+        } else {
+            debug_assert!(false, "missing item definition for material {material}");
+            tracing::error!(material, "missing item definition for harvested material");
+        }
+    }
+
     fn apply_material_event(&mut self, material: MaterialId, amount: u64) {
         if let Some(event) = gather_event_for_material(&self.materials, material) {
             self.apply_event(event, amount);
@@ -4796,6 +4795,14 @@ impl InGameSession {
         true
     }
 
+    fn publish_voxel_change(&mut self, pos: WorldPos) {
+        self.pending_packets
+            .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+                pos,
+                material: self.world.voxels().get_voxel(pos).material,
+            }));
+    }
+
     fn remove_world_actor_or_voxel(&mut self, pos: WorldPos) -> Option<MaterialId> {
         if let Some(robot_id) = self.robot_id_at(pos) {
             let robot = self
@@ -4809,7 +4816,8 @@ impl InGameSession {
             return Some(robot.material);
         }
         let previous = self.world.get_voxel_lazy(pos);
-        let removed = remove_voxel_or_liquid_for_player(&mut self.world, &self.materials, pos);
+        let occupant = self.creature_at(pos).map(|(_, marker)| marker);
+        let removed = terrain::excavate(&mut self.world, &self.materials, pos, occupant);
         if removed == Some(self.processor_material()) {
             self.remove_processor_block(pos);
         }
@@ -4966,8 +4974,8 @@ impl InGameSession {
         if self.is_remote() {
             return true;
         }
-        if pos == direct_hit && self.creature_id_at(pos).is_some() {
-            return true;
+        if self.creature_id_at(pos).is_some() {
+            return pos == direct_hit;
         }
         let voxel = self.world.voxels().get_voxel(pos);
         let has_liquid = voxel.material == 0
@@ -5839,18 +5847,10 @@ impl InGameSession {
             }
             ScriptEffect::RemoveVoxel { offset } => {
                 let target = Self::offset_world_pos(processor_pos, offset);
-                if self.world.get_voxel_lazy(target).material == 0 {
-                    return Err(format!("script remove target {target:?} is empty"));
+                if self.remove_world_actor_or_voxel(target).is_none() {
+                    return Err(format!("script remove target {target:?} has no terrain"));
                 }
-                let _ = self
-                    .world
-                    .set_voxel_lazy(target, cosmos_core::voxel::Voxel::VACUUM);
-                self.placed_voxels.remove(&target);
-                self.pending_packets
-                    .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                        pos: target,
-                        material: 0,
-                    }));
+                self.publish_voxel_change(target);
                 Ok(())
             }
             _ => unreachable!("non-voxel script effect routed to voxel handler"),
@@ -5909,7 +5909,14 @@ impl InGameSession {
                     ));
                 };
                 let def = self.find_creature_def(&creature.species_name);
-                self.queue_creature_death(target_id, &creature, &def);
+                self.pending_packets
+                    .push(ServerPacket::CreatureDeath(creature_death(
+                        &self.active_planet,
+                        self.world_tick,
+                        target_id,
+                        creature.actor.pose(),
+                        &def,
+                    )));
                 Ok(())
             }
             _ => unreachable!("non-combat script effect routed to combat handler"),
@@ -6566,14 +6573,15 @@ impl InGameSession {
             }));
     }
 
-    fn creature_id_at(&self, pos: WorldPos) -> Option<ActorId> {
-        self.creatures.iter().find_map(|(id, creature)| {
-            if creature.actor.pose().position == pos {
-                Some(*id)
-            } else {
-                None
-            }
+    fn creature_at(&self, pos: WorldPos) -> Option<(ActorId, MaterialId)> {
+        self.creatures.iter().find_map(|(&id, creature)| {
+            (creature.actor.pose().position == pos).then_some((id, creature.actor.material))
         })
+    }
+
+    fn creature_id_at(&self, pos: WorldPos) -> Option<ActorId> {
+        let (id, marker) = self.creature_at(pos)?;
+        (self.world.voxels().get_voxel(pos).material == marker).then_some(id)
     }
 
     fn remove_creature_at(&mut self, pos: WorldPos) -> Option<(ActorId, CreatureState)> {
@@ -6610,28 +6618,18 @@ impl InGameSession {
             return false;
         };
         let def = self.find_creature_def(&creature.species_name);
-        self.queue_creature_death(id, &creature, &def);
-        for drop in &def.drops {
-            let passes = drop.chance >= 0.5
-                || ((self.world_tick + pos.x.unsigned_abs() + pos.z.unsigned_abs()) % 100)
-                    < u64::from(trunc_clamped_u8(drop.chance * 100.0, 100));
-            if !passes {
-                continue;
-            }
-            if let Some(item) = self.items.item_for_material(drop.material) {
-                for _ in 0..drop.count {
-                    let _leftover = self.inventory.insert_stack(
-                        &self.items,
-                        ItemStack {
-                            item,
-                            count: 1,
-                            durability: self.items[item].default_durability(),
-                        },
-                    );
-                }
-            }
-            self.apply_material_event(drop.material, u64::from(drop.count));
+        let death = creature_death(
+            &self.active_planet,
+            self.world_tick,
+            id,
+            creature.actor.pose(),
+            &def,
+        );
+        for drop in &death.drops {
+            self.collect_material(drop.material, drop.count);
         }
+        self.pending_packets
+            .push(ServerPacket::CreatureDeath(death));
         true
     }
 
@@ -6750,15 +6748,6 @@ impl InGameSession {
             fear: creature.activity.needs.fear,
             fatigue: creature.activity.needs.fatigue,
         })
-    }
-
-    fn queue_creature_death(&mut self, id: ActorId, creature: &CreatureState, def: &CreatureDef) {
-        self.pending_packets
-            .push(ServerPacket::CreatureDeath(cosmos_net::CreatureDeath {
-                creature_id: id,
-                pose: creature.actor.pose(),
-                drops: def.drops.clone(),
-            }));
     }
 
     fn move_robot_actor(&mut self, id: ActorId, target: WorldPos) -> bool {
@@ -6979,14 +6968,6 @@ fn round_clamped_u8(value: f32, max: u8) -> u8 {
         return 0;
     }
     value.round().clamp(0.0, f32::from(max)) as u8
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn trunc_clamped_u8(value: f32, max: u8) -> u8 {
-    if !value.is_finite() {
-        return 0;
-    }
-    value.clamp(0.0, f32::from(max)) as u8
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -10147,6 +10128,64 @@ mod tests {
             ServerPacket::CreatureUpdate(update)
                 if update.creature_id == creature_id && update.pose.position == target
         )));
+    }
+
+    #[test]
+    fn mining_above_a_burrow_collects_the_cover_before_exposing_its_occupant() {
+        use super::MineOutcome;
+        use cosmos_core::voxel::Voxel;
+        let (_, mut session) = survival_session();
+        let pos = offset(session.player_position(), 1, 0, 0);
+        let home = offset(pos, 0, 1, 0);
+        let sand = session.materials.id_of("sand").unwrap();
+        let worm = session.find_creature_def("sand_worm");
+        let _ = session.world.set_voxel_lazy(home, Voxel::VACUUM);
+        let _ = session.world.set_voxel_lazy(pos, Voxel::solid(sand));
+        session.spawn_creature(&worm, home);
+        let id = session.creature_id_at(home).unwrap();
+        assert!(session.move_creature_actor(id, pos));
+        assert_eq!(session.creature_id_at(pos), None);
+        let marker = session.creatures[&id].actor.material;
+        let _ = session.drain_packets();
+        let before = session.inventory.count_material(&session.items, sand);
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit: pos,
+                place: home,
+                face: Direction::PosY,
+                material: sand,
+            }),
+        });
+        assert!(matches!(
+            session.step_mining_target(0.01),
+            MineOutcome::InProgress { .. }
+        ));
+        assert!(
+            matches!(session.step_mining_target(60.0), MineOutcome::Harvested { material, .. } if material == sand)
+        );
+        assert_eq!(
+            session.inventory.count_material(&session.items, sand),
+            before + 1
+        );
+        assert_eq!(session.take_break_effects().len(), 1);
+        assert_eq!(session.creature_id_at(pos), Some(id));
+        assert!(matches!(
+            session.step_mining_target(0.01),
+            MineOutcome::EmptyTarget
+        ));
+        assert_eq!(session.remove_world_actor_or_voxel(pos), None);
+        let packets = session.drain_packets();
+        assert!(packets.iter().any(|packet| matches!(packet,
+            ServerPacket::VoxelChange(change) if change.pos == pos && change.material == marker
+        )));
+        assert!(
+            !packets
+                .iter()
+                .any(|packet| matches!(packet, ServerPacket::CreatureDeath(_)))
+        );
+        assert!(session.harvest_creature(pos));
+        assert!(!session.harvest_creature(pos));
+        assert_eq!(session.world.get_voxel_lazy(pos).material, 0);
     }
 
     #[test]

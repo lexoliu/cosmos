@@ -4,7 +4,7 @@
 Validates that `load_workspace_graph` matches `cargo metadata --no-deps` on the
 live Cosmos workspace and checks package/target scoping across docs, binary UI,
 integration tests, benchmarks, cross-directory assets, mid-tier crates,
-15-minute PR test budgeting, and fail-closed fallback paths.
+PR test budgeting, and fail-closed fallback paths.
 """
 
 from __future__ import annotations
@@ -90,7 +90,8 @@ class AffectedScopeTests(unittest.TestCase):
         return ["cargo", "nextest", "run", "-p", "cosmos", *flags, "--no-tests", "warn"]
 
     def _assert_no_cosmos_lib_leak(self, plan: dict[str, object]) -> None:
-        for cmd in (*plan["crates_nextest_cmds"], *plan["client_nextest_cmds"]):
+        members = [cmd for job in plan["crates_shards"] for cmd in job["commands"]]
+        for cmd in (*members, *plan["client_nextest_cmds"]):
             if "-p" in cmd and "cosmos" in cmd:
                 # Cargo's `--tests` flag includes `[lib]` (`test = true`), so
                 # root `cosmos` fast nextest commands must enumerate `--test`
@@ -198,29 +199,36 @@ class AffectedScopeTests(unittest.TestCase):
             plan["affected_packages"],
             ["cosmos", "cosmos-render", "cosmos-test-harness"],
         )
-        self.assertTrue(plan["crates_needs_vulkan"])
         self.assertTrue(plan["client_needs_vulkan"])
         self._assert_no_cosmos_lib_leak(plan)
-        self.assertEqual(
-            plan["crates_nextest_cmds"],
-            [
-                [
-                    "cargo",
-                    "nextest",
-                    "run",
-                    "-p",
-                    "cosmos-render",
-                    "-p",
-                    "cosmos-test-harness",
-                    "--no-tests",
-                    "warn",
-                ]
-            ],
-        )
+        self.assertEqual(len(plan["crates_shards"]), 4)
+        for i, job in enumerate(plan["crates_shards"], 1):
+            self.assertTrue(job["needs_vulkan"])
+            self.assertFalse(job["needs_alsa_udev"])
+            self.assertEqual(job["commands"], [[
+                "cargo", "nextest", "run", "-p", "cosmos-render", "-p",
+                "cosmos-test-harness", "--no-tests", "warn", "--partition", f"count:{i}/4",
+            ]])
         self.assertEqual(
             plan["client_nextest_cmds"],
             [self._expected_root_fast_nextest_cmd()],
         )
+
+    def test_water_and_server_targets_stay_in_separate_builds(self) -> None:
+        plan = affected_scope.compute_affected_scope(
+            self.graph, ["render/tests/gpu_atmo_water.rs", "server/src/lib.rs"]
+        )
+        server, *render = plan["crates_shards"]
+        self.assertEqual(server["commands"], [
+            ["cargo", "nextest", "run", "-p", "cosmos-server", "--no-tests", "warn"]
+        ])
+        self.assertEqual(len(render), 4)
+        for i, job in enumerate(render, 1):
+            self.assertTrue(job["needs_vulkan"])
+            self.assertEqual(job["commands"], [[
+                "cargo", "nextest", "run", "-p", "cosmos-render", "--test",
+                "gpu_atmo_water", "--no-tests", "warn", "--partition", f"count:{i}/4",
+            ]])
 
     def test_member_integration_test_edit_does_not_cascade_downstream(self) -> None:
         plan = affected_scope.compute_affected_scope(
@@ -229,14 +237,13 @@ class AffectedScopeTests(unittest.TestCase):
         )
         self.assertEqual(plan["affected_packages"], ["cosmos-render"])
         self.assertFalse(plan["lint_needs_alsa_udev"])
-        self.assertFalse(plan["crates_needs_alsa_udev"])
-        self.assertTrue(plan["crates_needs_vulkan"])
         self.assertTrue(plan["run_test_crates"])
-        self.assertEqual(plan["crates_shard_count"], 1)
-        self.assertEqual(plan["crates_shards"], [1])
+        job, = plan["crates_shards"]
+        self.assertFalse(job["needs_alsa_udev"])
+        self.assertTrue(job["needs_vulkan"])
         self.assertFalse(plan["run_test_client"])
         self.assertEqual(
-            plan["crates_nextest_cmds"],
+            job["commands"],
             [
                 [
                     "cargo",
@@ -260,8 +267,9 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertFalse(plan["run_fmt"])
         self.assertEqual(plan["affected_packages"], ["cosmos-core", "cosmos-simulate"])
         self.assertFalse(plan["lint_needs_alsa_udev"])
-        self.assertFalse(plan["crates_needs_alsa_udev"])
-        self.assertFalse(plan["crates_needs_vulkan"])
+        job, = plan["crates_shards"]
+        self.assertFalse(job["needs_alsa_udev"])
+        self.assertFalse(job["needs_vulkan"])
         self.assertTrue(plan["run_test_crates"])
         self.assertFalse(plan["run_test_client"])
         self.assertIsNone(plan["crates_doctest_cmd"])
@@ -298,8 +306,19 @@ class AffectedScopeTests(unittest.TestCase):
                 self.assertTrue(plan["full_workspace"], f"{path} must trigger full workspace")
                 self.assertEqual(len(plan["affected_packages"]), len(self.graph.packages))
                 self.assertTrue(plan["run_test_crates"])
-                self.assertEqual(plan["crates_shard_count"], 3)
-                self.assertEqual(plan["crates_shards"], [1, 2, 3])
+                jobs = plan["crates_shards"]
+                self.assertEqual(len(jobs), 6)
+                partitions = {}
+                for job in jobs:
+                    command, = job["commands"]
+                    self.assertEqual(command[-2], "--partition")
+                    for package, flag in zip(command[1:], command):
+                        if flag == "-p":
+                            partitions.setdefault(package, []).append(command[-1])
+                self.assertEqual(set(partitions), set(self.graph.packages) - {"cosmos"})
+                for name, parts in partitions.items():
+                    count = 4 if name in {"cosmos-render", "cosmos-test-harness"} else 2
+                    self.assertEqual(parts, [f"count:{i}/{count}" for i in range(1, count + 1)])
             self.assertTrue(plan["run_test_client"])
             self.assertEqual(plan["client_shard_count"], 4)
             self.assertEqual(plan["client_shards"], [1, 2, 3, 4])
@@ -308,10 +327,8 @@ class AffectedScopeTests(unittest.TestCase):
                 self.assertEqual(cmd[-3:], ["--", "-D", "warnings"])
                 self.assertNotIn("-A", cmd)
             self.assertEqual(plan["client_nextest_cmds"], [expected_root_cmd])
-            self.assertNotIn(
-                ["cargo", "nextest", "run", "--workspace", "--no-tests", "warn"],
-                plan["crates_nextest_cmds"],
-            )
+            for job in plan["crates_shards"]:
+                self.assertTrue(all("--workspace" not in cmd for cmd in job["commands"]))
             if path != "assets/unmapped_new_asset.dat":
                 self.assertEqual(plan["unmapped_files"], [], f"{path} must be recognized explicitly")
 

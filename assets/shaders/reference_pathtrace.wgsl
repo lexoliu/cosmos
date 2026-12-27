@@ -137,7 +137,45 @@ fn sanitize_radiance(c: vec3<f32>) -> vec3<f32> {
 // Integrate the same scene at finer angular and aerial resolution.
 const SKY_MARCH_STEPS: u32 = 48u;
 const HORIZON_STEPS: u32 = 48u;
+const SEPARATE_SHAFTS = false;
+//!include "common/air.wgsl"
 //!include "common/celestial.wgsl"
+
+// March the primary ray independently from the temporal perspective volume.
+// Additional visibility rays integrate local shadows through the atmosphere.
+fn reference_surface_air(view: vec3<f32>, distance: f32, surface: vec3<f32>) -> vec3<f32> {
+    if (atmo.wind_and_flags.w < 0.5 || atmo.rayleigh_scattering.w <= 1e-6) {
+        return surface;
+    }
+    let origin = -atmo.planet_center_radius.xyz;
+    let shell = atmo_intersect_sphere(origin, view, vec3<f32>(0.0), atmo.atmo_radii_scales.x);
+    let start = max(0.0, shell.x);
+    let end = min(shell.y, distance);
+    if (end <= start) {
+        return surface;
+    }
+    let sun = sun_dir();
+    let mu = clamp(dot(view, sun), -1.0, 1.0);
+    let phase = vec2<f32>(rayleigh_phase(mu), henyey_greenstein(mu, atmo.atmo_radii_scales.w));
+    // Resolve at most 8 m per sample near the camera. Longer segments
+    // use the same integration budget as the sky.
+    let steps = min(u32(ceil((end - start) / 8.0)), SKY_MARCH_STEPS);
+    let dt = (end - start) / f32(steps);
+    var light = vec3<f32>(0.0);
+    var transmission = vec3<f32>(1.0);
+    for (var i = 0u; i < steps; i++) {
+        let t = start + (f32(i) + 0.5) * dt;
+        let offset = view * t;
+        var visibility = vec3<f32>(1.0);
+        if (t < SHAFT_RANGE_M) {
+            visibility = trace_shadow_transmittance(camera_origin() + offset, sun, SHAFT_SHADOW_M);
+        }
+        let layer = air_segment(origin + offset, dt, sun, phase, visibility);
+        light += transmission * layer.scatter;
+        transmission *= layer.transmission;
+    }
+    return surface * transmission + light;
+}
 
 fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
     var rng = seed_rng(pixel, sample_idx, ref_params.seed);
@@ -346,9 +384,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
 
     var result = sanitize_radiance(radiance);
     if (!submerged_camera && ref_params.enable_aerial_perspective != 0u && primary_distance > 0.0) {
-        let attenuated = result * extinction_factor(primary_distance);
-        let inscatter = aerial_perspective(primary_distance, primary_dir);
-        result = sanitize_radiance(attenuated + inscatter);
+        result = sanitize_radiance(reference_surface_air(primary_dir, primary_distance, result));
     }
     return result;
 }

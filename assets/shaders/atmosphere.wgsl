@@ -36,6 +36,8 @@
 const SKY_MARCH_STEPS: u32 = 24u;
 
 const HORIZON_STEPS: u32 = 12u;
+const SEPARATE_SHAFTS = true;
+//!include "common/air.wgsl"
 //!include "common/celestial.wgsl"
 
 /// Evaluate seeded starfield cubemap with altitude-dependent scintillation

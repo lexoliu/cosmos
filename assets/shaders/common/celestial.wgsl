@@ -281,42 +281,22 @@ fn evaluate_atmosphere_sky(
     let phase_m = henyey_greenstein(cos_theta, atmo.atmo_radii_scales.w);
     let solar = atmo.solar_irradiance_alt.rgb;
 
-    let dt = (t_end - t_start) / f32(SKY_MARCH_STEPS);
+    let shaft = select(0.0, shaft_share(phase_m, dot(cam_up, sun)), SEPARATE_SHAFTS);
+    let phase = vec2<f32>(phase_r, phase_m);
+    var prev = t_start;
     var inscatter = vec3<f32>(0.0);
     var transmittance = vec3<f32>(1.0);
 
     for (var i = 0u; i < SKY_MARCH_STEPS; i += 1u) {
-        let t = t_start + (f32(i) + 0.5) * dt;
-        let p = origin_p + view * t;
-        let r = length(p);
-        let alt = max(r - bottom_r, 0.0);
-        let up = p / max(r, 1e-4);
-        let sun_mu = dot(up, sun);
-
-        let dens = atmo_density_at(alt, atmo);
-        let sigma_r = atmo.rayleigh_scattering.rgb * dens.x;
-        let sigma_m = atmo.mie_scattering_extinction.rgb * dens.y;
-        let sigma_t = max(atmo_extinction_from_density(dens, atmo), vec3<f32>(1e-7));
-
-        let t_uv = transmittance_lut_uv(max(r, bottom_r), sun_mu, bottom_r, top_r);
-        let sun_trans = textureSampleLevel(transmittance_lut, linear_sampler, t_uv, 0.0).rgb;
-        // Smooth geometric planet-shadow terminator eliminates discrete
-        // concentric rings in the twilight and night sky.
-        let r_ratio = min(bottom_r / max(r, bottom_r), 1.0);
-        let horizon_mu = -sqrt(max(1.0 - r_ratio * r_ratio, 0.0));
-        let sun_vis = smoothstep(horizon_mu - 0.04, horizon_mu + 0.04, sun_mu);
-        let ms_vis = smoothstep(horizon_mu - 0.14, horizon_mu + 0.06, sun_mu);
-
-        let ms_uv = multiscatter_lut_uv(max(r, bottom_r), sun_mu, bottom_r, top_r);
-        let psi_ms = textureSampleLevel(multiscatter_lut, linear_sampler, ms_uv, 0.0).rgb * ms_vis;
-
-        let scatter = (sigma_r * phase_r + sigma_m * phase_m) * sun_trans * sun_vis
-            + (sigma_r + sigma_m) * psi_ms;
-        let step_trans = exp(-sigma_t * dt);
-        let integ = (vec3<f32>(1.0) - step_trans) / sigma_t;
-
-        inscatter += transmittance * scatter * solar * integ;
-        transmittance *= step_trans;
+        // Quadratic spacing resolves the denser lower atmosphere.
+        let u = f32(i + 1u) / f32(SKY_MARCH_STEPS);
+        let next = mix(t_start, t_end, u*u);
+        let t = 0.5 * (prev + next);
+        let dt = next - prev;
+        let layer = air_segment(origin_p + view * t, dt, sun, phase, unshadowed_share(t, dt, shaft));
+        inscatter += transmittance * layer.scatter;
+        transmittance *= layer.transmission;
+        prev = next;
     }
 
     var bg_contrib = vec3<f32>(0.0);

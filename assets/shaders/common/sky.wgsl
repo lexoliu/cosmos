@@ -159,9 +159,6 @@ fn froxel_depth_to_slice(depth_m: f32) -> f32 {
     return sqrt(norm);
 }
 
-/// Analytical sky radiance along a view direction, including the sun disc.
-/// Used by secondary passes (`gi.wgsl`, `reflect.wgsl`, `shade.wgsl`) that do
-/// not bind the full Bruneton LUTs.
 // Integrate a limb-darkened solar disc over the projected square pixel.
 // A sub-pixel sun can straddle four pixels without covering their centres.
 fn solar_disc(view: vec3<f32>, sun: vec3<f32>, irradiance: vec3<f32>) -> vec3<f32> {
@@ -246,15 +243,17 @@ fn sky_radiance_indirect(view_dir: vec3<f32>) -> vec3<f32> {
     return sky_radiance_ex(view_dir, false);
 }
 
-const ATMOSPHERE_DENSITY: f32 = 0.014;
+// The near volume resolves voxel shadows along the first 96 m of
+// forward-scattered light. Split this part out of the unshadowed integral
+// so a clear ray has the same energy with and without visibility sampling.
+const SHAFT_RANGE_M = 96.0;
+const SHAFT_SHADOW_M = 48.0;
 
-fn extinction_factor(distance: f32) -> vec3<f32> {
-    return exp(-distance * (RAYLEIGH_BETA + vec3<f32>(MIE_BETA)) * ATMOSPHERE_DENSITY);
+fn shaft_share(mie_phase: f32, sun_mu: f32) -> f32 {
+    return smoothstep(0.012, 0.024, mie_phase * smoothstep(-0.08, 0.12, sun_mu));
 }
 
-fn aerial_perspective(distance: f32, view_dir: vec3<f32>) -> vec3<f32> {
-    let cos_theta = clamp(dot(view_dir, sun_dir()), -1.0, 1.0);
-    let scatter =
-        ZENITH_TINT * SKY_INTENSITY * (0.65 + 0.35 * smoothstep(-0.2, 1.0, cos_theta));
-    return scatter * (vec3<f32>(1.0) - extinction_factor(distance));
+fn unshadowed_share(mid_t: f32, dt: f32, shaft: f32) -> vec3<f32> {
+    let fraction = clamp((SHAFT_RANGE_M - mid_t) / dt + 0.5, 0.0, 1.0);
+    return vec3<f32>(1.0 - shaft * fraction);
 }

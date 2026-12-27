@@ -18,6 +18,7 @@
 
 //!include "common/camera.wgsl"
 //!include "common/sky.wgsl"
+//!include "common/air.wgsl"
 
 const FROXEL_W: u32 = 160u;
 const FROXEL_H: u32 = 90u;
@@ -53,7 +54,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let planet_center = atmo.planet_center_radius.xyz;
     let bottom_r = max(atmo.planet_center_radius.w, 1.0);
     let top_r = max(atmo.atmo_radii_scales.x, bottom_r + 1.0);
-    let solar = atmo.solar_irradiance_alt.rgb;
+    let phase = vec2<f32>(phase_r, phase_m);
+    let shaft = shaft_share(phase_m, dot(params.local_up, sun));
     let cam_delta = camera_delta_from_prev();
     let prev_basis = prev_camera_basis();
 
@@ -72,41 +74,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let p_rel = view * mid_t;
         let p_planet = p_rel - planet_center;
         let r = length(p_planet);
-        let alt = r - bottom_r;
-
-        // Clamp negative altitudes slightly below nominal sea-level radius so
-        // carved valleys and coastal lowlands keep smooth aerial perspective,
-        // and add gentle altitude-stratified valley mist for crisp depth layering.
-        if (r >= bottom_r - 256.0 && r <= top_r) {
-            let clamped_alt = max(alt, 0.0);
-            let clamped_r = max(r, bottom_r);
-            let up = p_planet / max(r, 1e-4);
-            let sun_mu = dot(up, sun);
-            let dens = atmo_density_at(clamped_alt, atmo);
-            let valley_mist = exp(-clamped_alt / 80.0) * 0.00012;
-            let sigma_r = atmo.rayleigh_scattering.rgb * dens.x;
-            let sigma_m = atmo.mie_scattering_extinction.rgb * dens.y
-                + vec3<f32>(valley_mist);
-            let sigma_t = max(
-                atmo_extinction_at(clamped_alt, atmo) + vec3<f32>(valley_mist * 1.1),
-                vec3<f32>(1e-7),
-            );
-
-            let t_uv = transmittance_lut_uv(clamped_r, sun_mu, bottom_r, top_r);
-            let sun_trans = textureSampleLevel(transmittance_lut, linear_sampler, t_uv, 0.0).rgb;
-            let sun_ground = atmo_intersect_sphere(p_planet, sun, vec3<f32>(0.0), bottom_r - 256.0);
-            let sun_vis = select(1.0, 0.0, sun_ground.x > 0.0);
-
-            let ms_uv = multiscatter_lut_uv(clamped_r, sun_mu, bottom_r, top_r);
-            let psi_ms = textureSampleLevel(multiscatter_lut, linear_sampler, ms_uv, 0.0).rgb;
-
-            let scatter_single = (sigma_r * phase_r + sigma_m * phase_m) * sun_trans * sun_vis;
-            let scatter_multi = (sigma_r + sigma_m) * psi_ms;
-            let step_trans = exp(-sigma_t * dt);
-            let integ = (vec3<f32>(1.0) - step_trans) / sigma_t;
-
-            accum_inscatter += accum_trans * (scatter_single + scatter_multi) * solar * integ;
-            accum_trans *= step_trans;
+        // Integrate above the local relief envelope, including low coasts.
+        if (r >= bottom_r - max(atmo.cloud_drift.w, 1.0) && r <= top_r) {
+            let layer = air_segment(p_planet, dt, sun, phase, unshadowed_share(mid_t, dt, shaft));
+            accum_inscatter += accum_trans * layer.scatter;
+            accum_trans *= layer.transmission;
         }
 
         let mean_trans = clamp(dot(accum_trans, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
@@ -116,12 +88,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (params.history_valid != 0u) {
             let rel_prev = view * depth + cam_delta;
             let prev_uv = project_to_prev_uv(rel_prev);
-            let prev_z_dist = dot(rel_prev, prev_basis[2]);
+            // Each slice records distance along a unit view ray, not
+            // camera-space z. Using z pulls fog inward at the screen edges.
+            let prev_distance = length(rel_prev);
             if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0
                 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0
-                && prev_z_dist >= FROXEL_NEAR_M && prev_z_dist <= FROXEL_FAR_M)
+                && dot(rel_prev, prev_basis[2]) > 0.0
+                && prev_distance >= FROXEL_NEAR_M && prev_distance <= FROXEL_FAR_M)
             {
-                let prev_slice = froxel_depth_to_slice(prev_z_dist);
+                let prev_slice = froxel_depth_to_slice(prev_distance);
                 let hist = textureSampleLevel(
                     prev_froxels,
                     linear_sampler,

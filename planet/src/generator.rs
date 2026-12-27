@@ -446,18 +446,125 @@ pub fn surface_sampler<'a>(
     planet: &PlanetDef,
     biomes: &'a BiomeRegistry,
 ) -> impl Fn([f64; 3]) -> SurfaceHabitat<'a> {
-    let terrain = TerrainNoise::new(planet.seed, planet.noise_params);
-    let climate = BiomeSampler::new(planet);
-    let table = PlanetBiomes::new(planet, biomes);
+    let field = climate_sampler(planet, biomes);
     move |direction| {
-        let radius_m = surface_radius_from_unit(planet, &terrain, direction);
-        let sample = climate.sample_3d(planet, &table, direction, radius_m, radius_m);
+        let (radius_m, sample) = field(direction);
         SurfaceHabitat {
             radius_m,
             biome: sample.biome,
             temperature_k: sample.temperature_k,
             moisture: sample.moisture,
         }
+    }
+}
+
+fn radial_position(planet: &PlanetDef, raw_r_hat: [f64; 3], raw_surf_r: f64) -> WorldPos {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "planet-relative surface position fits in i64"
+    )]
+    WorldPos {
+        x: planet.center.x + (raw_r_hat[0] * raw_surf_r).round() as i64,
+        y: planet.center.y + (raw_r_hat[1] * raw_surf_r).round() as i64,
+        z: planet.center.z + (raw_r_hat[2] * raw_surf_r).round() as i64,
+    }
+}
+
+fn climate_sampler<'a>(
+    planet: &PlanetDef,
+    biomes: &'a BiomeRegistry,
+) -> impl Fn([f64; 3]) -> (f64, SurfaceSample<'a>) {
+    let terrain = TerrainNoise::new(planet.seed, planet.noise_params);
+    let climate = BiomeSampler::new(planet);
+    let table = PlanetBiomes::new(planet, biomes);
+    move |direction| {
+        let radius_m = surface_radius_from_unit(planet, &terrain, direction);
+        let sample = climate.sample_3d(planet, &table, direction, radius_m, radius_m);
+        (radius_m, sample)
+    }
+}
+
+/// One radial sample of the exterior surface, averaged over a forest stand.
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceCover {
+    /// Visible terrain, water or ice.
+    pub material: MaterialId,
+    /// Canopy material and projected fraction of the underlying surface.
+    pub canopy: Option<(MaterialId, f32)>,
+    /// Elevation above the mean planetary radius, including the canopy.
+    pub elevation_m: f32,
+}
+
+/// Sample visible cover without populating whole voxel chunks. Water and
+/// plant growth follow the same climate and species limits as generation.
+///
+/// # Panics
+///
+/// Panics if the biome table names a missing plant or a species without growth stages.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "radii are exact in f64, local relief fits in f32 metres"
+)]
+pub fn surface_cover_sampler(
+    planet: &PlanetDef,
+    biomes: &BiomeRegistry,
+    vegetation: &VegetationRegistry,
+) -> impl Fn([f64; 3]) -> SurfaceCover {
+    let field = climate_sampler(planet, biomes);
+    let density = vegetation_noise(planet);
+    move |direction| {
+        let (radius, sample) = field(direction);
+        let mean = planet.radius as f64;
+        if let Some(sea) = planet.sea_level
+            && radius < sea as f64
+        {
+            let surface = sea_voxel(planet, &sample);
+            return SurfaceCover {
+                material: if surface.material == VACUUM_MATERIAL_ID {
+                    surface.fluid_type
+                } else {
+                    surface.material
+                },
+                canopy: None,
+                elevation_m: (sea as f64 - mean) as f32,
+            };
+        }
+
+        let mut cover = SurfaceCover {
+            material: surface_cover(planet, sample.biome, radius),
+            canopy: None,
+            elevation_m: (radius - mean) as f32,
+        };
+        if !planet.has_atmosphere
+            || sample.biome.vegetation_density == 0.0
+            || planet
+                .sea_level
+                .is_some_and(|sea| radius <= sea as f64 + 0.5)
+        {
+            return cover;
+        }
+        let pos = radial_position(planet, direction, radius);
+        if let Some(species) = select_species_3d(sample, vegetation, planet, pos) {
+            let stage = species
+                .growth_stages
+                .last()
+                .expect("validated plant growth stages");
+            let leaves = species.canopy_algorithm.leaf_radius != 0;
+            let (material, width) = if leaves {
+                (species.leaf_material, stage.canopy_radius)
+            } else {
+                (species.trunk_material, species.lsystem.trunk_radius)
+            };
+            // Crown area divided by the square of the minimum spacing.
+            let relative_radius = f32::from(width) / f32::from(species.min_spacing);
+            let projected = std::f32::consts::PI * relative_radius * relative_radius;
+            let fraction =
+                (projected * tree_density(sample.biome, &density, mean, direction)).min(1.0);
+            cover.canopy = Some((material, fraction));
+            cover.elevation_m = fraction.mul_add(f32::from(stage.trunk_height), cover.elevation_m);
+        }
+        cover
     }
 }
 
@@ -637,7 +744,7 @@ impl BiomeSampler {
         Self {
             temperature: build_biome_noise(planet.seed.wrapping_add(101), 0.0018),
             moisture: build_biome_noise(planet.seed.wrapping_add(202), 0.0032),
-            vegetation: build_biome_noise(planet.seed.wrapping_add(303), 0.05),
+            vegetation: vegetation_noise(planet),
         }
     }
 
@@ -1689,25 +1796,17 @@ fn evaluate_tree_cell_candidate<'a>(
         return None;
     }
 
-    #[expect(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        reason = "planetary radius fits in f64 and fastnoise-lite expects f32 samples"
-    )]
-    let (vx, vy, vz) = {
-        let r = planet.radius as f64;
-        (
-            (r_hat[0] * r) as f32,
-            (r_hat[1] * r) as f32,
-            (r_hat[2] * r) as f32,
-        )
-    };
-    let noise_01 =
-        f32::midpoint(biome_sampler.vegetation.get_noise_3d(vx, vy, vz), 1.0).clamp(0.0, 1.0);
     let cell_roll = terrain_hash(planet.seed ^ SALT_TREE_DENSITY, cx, cy, cz);
     // Modulate the establishment probability, not the random draw. A
     // positive noise floor otherwise suppresses nearly all arid species.
-    if cell_roll >= sample.biome.vegetation_density * (0.5 + noise_01) {
+    #[expect(clippy::cast_precision_loss, reason = "planetary radius fits in f64")]
+    let density = tree_density(
+        sample.biome,
+        &biome_sampler.vegetation,
+        planet.radius as f64,
+        r_hat,
+    );
+    if cell_roll >= density {
         return None;
     }
 
@@ -1792,15 +1891,7 @@ fn snap_exterior_surface_voxel(
     raw_r_hat: [f64; 3],
     raw_surf_r: f64,
 ) -> Option<(WorldPos, f64, [f64; 3], f64)> {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "planet-relative surface position fits in i64"
-    )]
-    let mut pos = WorldPos {
-        x: planet.center.x + (raw_r_hat[0] * raw_surf_r).round() as i64,
-        y: planet.center.y + (raw_r_hat[1] * raw_surf_r).round() as i64,
-        z: planet.center.z + (raw_r_hat[2] * raw_surf_r).round() as i64,
-    };
+    let mut pos = radial_position(planet, raw_r_hat, raw_surf_r);
     let up = radial_cardinal_up(raw_r_hat);
 
     // Adjust along local cardinal radial normal so `pos` is the exact outermost
@@ -2034,6 +2125,20 @@ fn shrub_material(
     let species = select_species_3d(sample, vegetation, planet, ground)?;
     (species.canopy_algorithm.leaf_radius > 0 && species.leaf_material != 0)
         .then_some(species.leaf_material)
+}
+
+fn vegetation_noise(planet: &PlanetDef) -> FastNoiseLite {
+    build_biome_noise(planet.seed.wrapping_add(303), 0.05)
+}
+
+fn tree_density(biome: &BiomeDef, noise: &FastNoiseLite, radius: f64, r_hat: [f64; 3]) -> f32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "planetary radius fits in f64 and fastnoise-lite expects f32 samples"
+    )]
+    let [vx, vy, vz] = r_hat.map(|x| (x * radius) as f32);
+    let noise_01 = f32::midpoint(noise.get_noise_3d(vx, vy, vz), 1.0).clamp(0.0, 1.0);
+    biome.vegetation_density * (0.5 + noise_01)
 }
 
 fn select_species_3d<'a>(
@@ -2696,17 +2801,7 @@ mod tests {
         [[s, s, 0.0], [-s, -s, 0.0], [0.0, s, -s], [t, -t, t]]
     }
 
-    fn world_along(planet: &PlanetDef, dir: [f64; 3], radial_dist: f64) -> WorldPos {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "planet-relative radial probe fits in i64"
-        )]
-        WorldPos {
-            x: planet.center.x + (dir[0] * radial_dist).round() as i64,
-            y: planet.center.y + (dir[1] * radial_dist).round() as i64,
-            z: planet.center.z + (dir[2] * radial_dist).round() as i64,
-        }
-    }
+    use super::radial_position as world_along;
 
     #[test]
     fn generation_is_deterministic_for_same_chunk() {
@@ -2820,6 +2915,63 @@ mod tests {
         assert_eq!(chunk.material(local), planet.sea_ice_material.expect("ice"));
         assert_eq!(chunk.fluid_level(local), 0);
         assert!(chunk.temperature_kelvin(local) < cosmos_simulate::weather::FREEZING_POINT_WATER_K);
+    }
+
+    #[test]
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "test planet radii fit in f64 and relief is stored in metres as f32"
+    )]
+    fn distant_cover_tracks_generated_climate_and_shorelines() {
+        let registry = planets();
+        let biomes = biomes();
+        let vegetation = vegetation();
+        let mut forests = 0;
+        let mut oceans = 0;
+        let mut ice_fields = 0;
+        for planet in registry.iter() {
+            let terrain = super::surface_sampler(planet, &biomes);
+            let cover = super::surface_cover_sampler(planet, &biomes, &vegetation);
+            for dir in sphere_directions(1024) {
+                let habitat = terrain(dir);
+                let visible = cover(dir);
+                let elevation = habitat.radius_m - planet.radius as f64;
+                if let Some(sea) = planet.sea_level
+                    && habitat.radius_m < sea as f64
+                {
+                    assert_eq!(visible.canopy, None);
+                    assert!((visible.elevation_m - (sea - planet.radius) as f32).abs() < 0.001);
+                    if let Some(ice) = planet.sea_ice_material
+                        && habitat.temperature_k < cosmos_simulate::FREEZING_POINT_WATER_K
+                    {
+                        assert_eq!(visible.material, ice);
+                        ice_fields += 1;
+                    } else {
+                        assert_eq!(visible.material, planet.sea_material);
+                        oceans += 1;
+                    }
+                } else {
+                    assert_eq!(
+                        visible.material,
+                        super::surface_cover(planet, habitat.biome, habitat.radius_m)
+                    );
+                    if let Some((material, fraction)) = visible.canopy {
+                        assert!(habitat.biome.vegetation_density > 0.0);
+                        assert!(fraction > 0.0 && fraction <= 1.0);
+                        assert!(habitat.biome.tree_species.iter().any(|name| {
+                            let tree = vegetation.get_by_name(name).unwrap();
+                            tree.leaf_material == material || tree.trunk_material == material
+                        }));
+                        assert!(visible.elevation_m > elevation as f32);
+                        forests += 1;
+                    } else {
+                        assert!((visible.elevation_m - elevation as f32).abs() < 0.001);
+                    }
+                }
+            }
+        }
+        assert!(forests > 0 && oceans > 0 && ice_fields > 0);
     }
 
     #[test]

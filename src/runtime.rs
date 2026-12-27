@@ -191,8 +191,10 @@ pub struct ClientRuntime {
     /// Generation of the scene the presenter currently holds; `None` means it
     /// holds nothing yet, so the next frame must upload whatever the bridge has.
     uploaded_scene_generation: Option<u64>,
-    /// When the last simulation tick was accounted for; `None` outside a session.
+    /// Last active frame. Pauses clear this anchor without consuming a partial tick.
     world_tick_clock: Option<Instant>,
+    /// Simulated time short of the next world tick.
+    world_tick_remainder: Duration,
     /// Continuous player body. Local sessions only; a remote session's
     /// position is the server's.
     player_body: Option<PlayerBody>,
@@ -539,6 +541,7 @@ impl ClientRuntime {
             scene_uploaded: false,
             uploaded_scene_generation: None,
             world_tick_clock: None,
+            world_tick_remainder: Duration::ZERO,
             player_body: None,
             held_movement: HeldMovement::default(),
             held_flight: HeldFlightInput::default(),
@@ -2025,20 +2028,28 @@ impl ClientRuntime {
     /// machine throughput and creature behaviour all sped up on a fast machine
     /// and crawled on a slow one. Ticks are now metered against wall time.
     fn advance_world_simulation(&mut self, now: Instant) {
-        if !matches!(self.app.screen, AppScreen::InGame(_)) || self.is_local_singleplayer_paused() {
+        if !matches!(self.app.screen, AppScreen::InGame(_)) {
+            self.world_tick_clock = None;
+            self.world_tick_remainder = Duration::ZERO;
+            return;
+        }
+        if self.is_local_singleplayer_paused() {
             self.world_tick_clock = None;
             return;
         }
-        let last = *self.world_tick_clock.get_or_insert(now);
-        let elapsed = now
-            .saturating_duration_since(last)
-            .min(MAX_WORLD_TICK_CATCH_UP);
+        // Keep the sub-tick phase through pause/resume, but never repay
+        // the part of a long stall beyond the catch-up interval.
+        let last = self.world_tick_clock.replace(now).unwrap_or(now);
+        let elapsed = self.world_tick_remainder
+            + now
+                .saturating_duration_since(last)
+                .min(MAX_WORLD_TICK_CATCH_UP);
         let ticks = u32::try_from(elapsed.as_nanos() / WORLD_TICK_INTERVAL.as_nanos())
             .expect("world tick backlog is bounded by MAX_WORLD_TICK_CATCH_UP");
+        self.world_tick_remainder = elapsed.checked_sub(WORLD_TICK_INTERVAL * ticks).unwrap();
         if ticks == 0 {
             return;
         }
-        self.world_tick_clock = Some(last + WORLD_TICK_INTERVAL * ticks);
 
         let AppScreen::InGame(session) = &mut self.app.screen else {
             unreachable!("screen checked above");
@@ -2917,6 +2928,47 @@ mod tests {
     use crate::settings::InputBindings;
     use std::time::Instant;
     use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+
+    #[test]
+    fn an_overdue_frame_does_not_leave_a_backlog_on_the_following_walk_frames() {
+        use crate::app::{
+            AppScreen,
+            tests::{test_app, test_session},
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(tmp.path());
+        let session = test_session(&app);
+        let start = session.world_tick();
+        app.screen = AppScreen::InGame(session);
+        let mut client = super::ClientRuntime::new(app);
+        let now = Instant::now();
+        client.advance_world_simulation(now);
+        let half = super::WORLD_TICK_INTERVAL / 2;
+        client.advance_world_simulation(now + half);
+        let late = now + half + 4 * super::MAX_WORLD_TICK_CATCH_UP;
+        client.advance_world_simulation(late);
+        let tick = |client: &super::ClientRuntime| {
+            let AppScreen::InGame(session) = &client.app.screen else {
+                panic!()
+            };
+            session.world_tick()
+        };
+        let cap = super::MAX_WORLD_TICK_CATCH_UP.as_nanos() / super::WORLD_TICK_INTERVAL.as_nanos();
+        let caught_up = start + u64::try_from(cap).unwrap();
+        assert_eq!(tick(&client), caught_up);
+        assert_eq!(client.world_tick_remainder, half);
+        client.advance_world_simulation(late + half / 2);
+        assert_eq!(tick(&client), caught_up);
+        client.pause_menu_visible = true;
+        client.advance_world_simulation(late + half);
+        let resume = late + super::MAX_WORLD_TICK_CATCH_UP;
+        client.pause_menu_visible = false;
+        client.advance_world_simulation(resume);
+        assert_eq!(tick(&client), caught_up);
+        client.advance_world_simulation(resume + half / 2);
+        assert_eq!(tick(&client), caught_up + 1);
+        assert_eq!(client.world_tick_remainder, std::time::Duration::ZERO);
+    }
 
     #[test]
     fn walking_and_jumping_publish_one_eye_across_world_ticks() {

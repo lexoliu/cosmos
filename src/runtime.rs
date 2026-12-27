@@ -1931,14 +1931,15 @@ impl ClientRuntime {
     /// the controller lowers the internal resolution when frames run long and
     /// hands it back when they do not — which is what lets a machine that
     /// cannot hold the target stay responsive instead of just running slow.
-    fn resolve_render_scale(&mut self) -> RenderScale {
+    fn update_render_scale(&mut self) {
         let ceiling = self.app.settings.render_scale;
         if !self.app.settings.dynamic_resolution {
             self.dynamic_resolution = None;
             if let Some(gpu) = &mut self.gpu {
                 let _ = gpu.presenter.poll_gpu_frame_ms(&gpu.device, &gpu.queue);
+                gpu.set_render_scale(ceiling);
             }
-            return ceiling;
+            return;
         }
         // Aim at the frame cap when there is one, otherwise at 60 Hz.
         let target_ms = self
@@ -1975,8 +1976,9 @@ impl ClientRuntime {
             } else {
                 controller.update_from_frame_time(cpu_ms);
             }
+        } else if let Some(gpu) = &mut self.gpu {
+            gpu.set_render_scale(controller.render_scale());
         }
-        controller.render_scale()
     }
 
     /// Keep terrain generated around the player.
@@ -2176,14 +2178,13 @@ impl ClientRuntime {
         };
 
         let in_game = matches!(self.app.screen, AppScreen::InGame(_));
-        let render_scale = self.resolve_render_scale();
+        self.update_render_scale();
         let paused = self.is_local_singleplayer_paused();
         let Some(gpu) = &mut self.gpu else {
             return preset;
         };
         gpu.set_vsync_enabled(self.app.settings.vsync_enabled)
             .expect("reconfigure present mode from app settings");
-        gpu.set_render_scale(render_scale);
         gpu.set_quality(self.app.settings.graphics_quality.tier());
         gpu.presenter.set_frame_index(self.frame_index);
         let frame_dt = if paused {

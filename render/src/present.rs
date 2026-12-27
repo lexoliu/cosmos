@@ -2362,13 +2362,14 @@ impl ComputePresenter {
         self.quality
     }
 
-    /// Update internal DRS render scale without destroying or reallocating any
-    /// GPU textures whenever the new sub-viewport fits inside the pre-allocated
-    /// texture pool (which holds for every DRS scale up to native resolution).
-    ///
-    /// Only when supersampling (`render_scale > 1.0`) exceeds the current
-    /// pool capacity does the pool grow once to accommodate the higher bound.
+    /// Set a fixed scale with the full sampling budget of the selected tier.
     pub fn set_render_scale(&mut self, device: &wgpu::Device, render_scale: RenderScale) {
+        self.sampling_budget_scale = 1.0;
+        self.apply_render_scale(device, render_scale);
+    }
+
+    // DRS adjusts the active sub-viewport without reallocating the texture pool.
+    fn apply_render_scale(&mut self, device: &wgpu::Device, render_scale: RenderScale) {
         if self.render_scale == render_scale {
             return;
         }
@@ -2498,7 +2499,7 @@ impl ComputePresenter {
         } else {
             controller.update_from_gpu_or_cpu_ms(None, cpu_fallback_ms, self.frame_index)
         };
-        self.set_render_scale(device, control.render_scale);
+        self.apply_render_scale(device, control.render_scale);
         self.sharpen_strength = control.sharpen_strength;
         self.sampling_budget_scale = control.sampling_budget_scale.clamp(0.5, 1.0);
         if control.reset_history {

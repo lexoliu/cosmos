@@ -795,25 +795,26 @@ fn foliage_wind_offset_at(p: vec3<f32>, time_s: f32) -> vec3<f32> {
     if (time_s <= 0.0 || strength <= 1e-4) {
         return vec3<f32>(0.0);
     }
-    let w_raw = vec2<f32>(params.wind_x, params.wind_z);
-    let w_len = length(w_raw);
-    let w_dir = select(vec2<f32>(0.90, 0.436), w_raw / max(w_len, 1e-4), w_len > 1e-4);
-    let w_perp = vec2<f32>(-w_dir.y, w_dir.x);
-
-    let along = dot(p.xz, w_dir);
-    let across = dot(p.xz, w_perp);
+    let up = params.local_up;
+    let wind = vec3<f32>(params.wind_x, params.wind_y, params.wind_z);
+    let tangent = wind - dot(wind, up) * up;
+    let w_dir = tangent / max(length(tangent), 1e-4);
+    let w_perp = cross(w_dir, up);
+    let along = dot(p, w_dir);
+    let across = dot(p, w_perp);
+    let height = dot(p, up);
     // Traveling low-frequency wind gust envelope across the forest canopy.
     let gust = 0.65 + 0.35 * sin(time_s * 0.55 - along * 0.08 + across * 0.04);
     let amp = strength * gust;
 
-    let phase_sway = time_s * 2.0 - along * 0.42 + p.y * 0.24;
-    let phase_flutter = time_s * 3.8 + p.x * 1.15 - p.z * 0.95 + p.y * 0.72;
+    let phase_sway = time_s * 2.0 - along * 0.42 + height * 0.24;
+    let phase_flutter = time_s * 3.8 + along * 1.15 - across * 0.95 + height * 0.72;
     let sway_along = (sin(phase_sway) * 0.16 + sin(phase_flutter) * 0.05) * amp;
     let sway_across = (cos(phase_sway * 0.87 + 1.2) * 0.08 + cos(phase_flutter * 1.13) * 0.035) * amp;
     let sway_y = sin(phase_sway * 1.35 + 0.6) * 0.035 * amp;
 
     let horiz = w_dir * sway_along + w_perp * sway_across;
-    return vec3<f32>(horiz.x, sway_y, horiz.y);
+    return horiz + up * sway_y;
 }
 
 /// Fast branchless continuous 3D gyroid-like foliage cluster occupancy at wind-advected
@@ -955,6 +956,15 @@ fn trace_foliage_voxel_hit(
     return scene_ray_miss();
 }
 
+
+// Beer-Lambert extinction per metre for a canopy with the registered leaf
+// absorption and projected leaf area. Isotropic leaf angles project half
+// their area along a ray (G = 0.5).
+fn canopy_extinction(absorption: vec3<f32>, opacity: f32) -> vec3<f32> {
+    return absorption * opacity + vec3<f32>(0.5 * opacity);
+}
+
+
 /// March a shadow ray through a 4x4x4 porous foliage voxel, returning RGB
 /// Beer-Lambert transmittance across the solid leaf clusters intersected
 /// (`vec3(1.0)` when the ray passes entirely through open air gaps).
@@ -1056,7 +1066,8 @@ fn trace_foliage_voxel_shadow_transmittance(
     if (solid_dist <= 1e-5) {
         return vec3<f32>(1.0);
     }
-    let sigma = material_absorption_of(material) * 3.0 + vec3<f32>(2.4);
+    // Here the micro-DDA already measured the solid leaf path length.
+    let sigma = material_absorption_of(material) * 2.0 + vec3<f32>(1.0);
     return exp(-solid_dist * sigma);
 }
 
@@ -1714,7 +1725,7 @@ fn trace_shadow_transmittance_impl(
                 let abs_coeff = material_absorption_of(sample.material);
                 let has_abs = any(abs_coeff > vec3<f32>(1e-5));
                 let base_sigma = select(vec3<f32>(opacity * 0.85), abs_coeff, has_abs);
-                let sigma = select(base_sigma, abs_coeff * 1.4 + vec3<f32>(0.85), is_foliage);
+                let sigma = select(base_sigma, canopy_extinction(abs_coeff, opacity), is_foliage);
                 transmittance *= exp(-step_m * sigma);
             }
             let trans_cut = select(0.005, 0.02, coarse_lod);
@@ -1762,46 +1773,6 @@ fn trace_shadow_transmittance_impl(
 /// Physical RGB shadow transmittance with near-field porous 3D foliage dappling.
 fn trace_shadow_transmittance(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> vec3<f32> {
     return trace_shadow_transmittance_impl(origin, dir, max_distance, true, false);
-}
-
-/// Ultra-fast exact-L2 vertical `+Y` canopy transmittance probe (up to 8 m).
-/// Replaces a full 3D DDA ray for `gi.wgsl`'s overhead sky probe on foliage
-/// undersides: zero float divisions, zero AABB tests, exact L2 porosity.
-fn trace_zenith_transmittance_8m(origin: vec3<f32>) -> vec3<f32> {
-    if (scene_is_empty()) {
-        return vec3<f32>(1.0);
-    }
-    let start = vec3<i32>(floor(origin));
-    var y = start.y;
-    let y_end = start.y + 8;
-    var cache = empty_chunk_cache();
-    var transmittance = vec3<f32>(1.0);
-    for (var i = 0u; i < 8u; i += 1u) {
-        if (y >= y_end) {
-            break;
-        }
-        let sample = sample_scene_cached_lod(vec3<i32>(start.x, y, start.z), &cache, SCENE_LOD_L2);
-        if (sample.material != 0u) {
-            let opacity = material_opacity_of(sample.material);
-            if (opacity >= 0.99) {
-                return vec3<f32>(0.0);
-            }
-            let is_foliage = material_is_porous_foliage(sample.material);
-            let abs_coeff = material_absorption_of(sample.material);
-            let has_abs = any(abs_coeff > vec3<f32>(1e-5));
-            let base_sigma = select(vec3<f32>(opacity * 0.85), abs_coeff, has_abs);
-            let sigma = select(base_sigma, abs_coeff * 1.4 + vec3<f32>(0.85), is_foliage);
-            transmittance *= exp(-sigma);
-            if (max(max(transmittance.r, transmittance.g), transmittance.b) < 0.005) {
-                return vec3<f32>(0.0);
-            }
-            y += 1;
-        } else {
-            let align_mask = ~(sample.skip - 1);
-            y = (y & align_mask) + sample.skip;
-        }
-    }
-    return transmittance;
 }
 
 /// Fast static-only RGB shadow transmittance using analytic Beer-Lambert canopy
@@ -1881,7 +1852,7 @@ fn trace_shadow_transmittance_coarse(
             let has_abs = any(abs_coeff > vec3<f32>(1e-5));
             let base_sigma = select(vec3<f32>(opacity * 0.85), abs_coeff, has_abs);
             let foliage_scale = select(1.0, 0.38, min_lod == SCENE_LOD_L1);
-            let sigma = select(base_sigma, (abs_coeff * 1.4 + vec3<f32>(0.85)) * foliage_scale, is_foliage);
+            let sigma = select(base_sigma, (canopy_extinction(abs_coeff, opacity)) * foliage_scale, is_foliage);
             transmittance *= exp(-step_m * sigma);
             if (max(max(transmittance.r, transmittance.g), transmittance.b) < 0.005) {
                 return vec3<f32>(0.0);
@@ -2001,7 +1972,7 @@ fn trace_shadow_transmittance_volumetric(
             let has_abs = any(abs_coeff > vec3<f32>(1e-5));
             let base_sigma = select(vec3<f32>(opacity * 0.85), abs_coeff, has_abs);
             let foliage_scale = select(1.0, 0.38, min_lod == SCENE_LOD_L1);
-            let sigma = select(base_sigma, (abs_coeff * 1.4 + vec3<f32>(0.85)) * foliage_scale, is_foliage);
+            let sigma = select(base_sigma, (canopy_extinction(abs_coeff, opacity)) * foliage_scale, is_foliage);
             transmittance *= exp(-step_m * sigma);
             if (max(max(transmittance.r, transmittance.g), transmittance.b) < 0.02) {
                 return vec3<f32>(0.0);

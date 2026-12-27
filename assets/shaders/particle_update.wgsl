@@ -71,7 +71,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let planet_center_world = camera_origin() + atmo.planet_center_radius.xyz;
     let to_planet = planet_center_world - pos;
     let dist_center = length(to_planet);
-    var gravity_dir = vec3<f32>(0.0, -1.0, 0.0);
+    var gravity_dir = -params.local_up;
     if (dist_center > 1e-3) {
         gravity_dir = to_planet / dist_center;
     }
@@ -115,6 +115,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         final_pos = pos;
     }
 
+    if (p.kind_flags.x == 0u) {
+        // Compute visibility once per fragment, not once per covered pixel.
+        let sun = trace_shadow_transmittance_coarse(final_pos, sun_dir(), 64.0);
+        let sky = trace_shadow_transmittance_coarse(final_pos, -gravity_dir, 32.0);
+        let sky_y = dot(sky, vec3<f32>(0.2126, 0.7152, 0.0722));
+        // Reserve the low bit for the blend mode.
+        p.kind_flags.w = (pack4x8unorm(vec4<f32>(sun, sky_y)) & 0xfffffffeu) | (p.kind_flags.w & 1u);
+    }
     p.pos_size = vec4<f32>(final_pos, p.pos_size.w);
     p.vel_life = vec4<f32>(vel, new_life);
     particles[slot] = p;

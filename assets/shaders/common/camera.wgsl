@@ -98,7 +98,7 @@ fn sun_dir() -> vec3<f32> {
 /// Daylight factor: full above the horizon, zero at night, with a short dusk
 /// ramp so the transition is not a hard cut.
 fn sun_strength() -> f32 {
-    return clamp(sun_dir().y * 1.4 + 0.05, 0.0, 1.0);
+    return clamp(dot(sun_dir(), params.local_up) * 1.4 + 0.05, 0.0, 1.0);
 }
 
 /// Half a pixel in metres on a plane perpendicular to the camera axis.

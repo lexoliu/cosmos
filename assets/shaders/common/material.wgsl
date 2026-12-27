@@ -99,8 +99,39 @@ fn material_is_wood_bark(id: u32) -> bool {
 
 /// Normal-incidence reflectance. Dielectrics derive F0 from the index of
 /// refraction; metals reflect their albedo instead.
-fn material_f0(id: u32) -> vec3<f32> {
+fn surface_f0(id: u32, color: vec3<f32>) -> vec3<f32> {
     let ior = material_ior_of(id);
     let dielectric = pow((ior - 1.0) / (ior + 1.0), 2.0);
-    return mix(vec3<f32>(dielectric), material_albedo_of(id), material_metallic_of(id));
+    // Bound conductor tint variation by the available reflectance range.
+    // A lossless channel stays lossless under surface detail modulation.
+    let base = material_albedo_of(id);
+    let tint = base + (color - base) * (1.0 - base);
+    return mix(vec3<f32>(dielectric), clamp(tint, vec3<f32>(0.0), vec3<f32>(1.0)), material_metallic_of(id));
+}
+
+fn material_f0(id: u32) -> vec3<f32> {
+    return surface_f0(id, material_albedo_of(id));
+}
+
+// Store square-root encoded linear colour (including emissive headroom),
+// perceptual roughness and a full-sphere octahedral normal in eight bytes.
+fn pack_surface(color: vec3<f32>, roughness: f32, n: vec3<f32>) -> vec4<u32> {
+    let oct = n.xy / dot(abs(n), vec3<f32>(1.0));
+    let folded = (1.0 - abs(oct.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), oct >= vec2<f32>(0.0));
+    return vec4<u32>(pack4x8unorm(vec4<f32>(sqrt(max(color, vec3<f32>(0.0))) * 0.5, roughness)),
+                     pack2x16snorm(select(oct, folded, n.z < 0.0)), 0u, 0u);
+}
+
+struct Surface {
+    color: vec3<f32>,
+    roughness: f32,
+    normal: vec3<f32>,
+}
+
+fn unpack_surface(bits: vec2<u32>) -> Surface {
+    let ar = unpack4x8unorm(bits.x);
+    let xy = unpack2x16snorm(bits.y);
+    let z = 1.0 - abs(xy.x) - abs(xy.y);
+    let correction = select(vec2<f32>(-1.0), vec2<f32>(1.0), xy >= vec2<f32>(0.0)) * min(z, 0.0);
+    return Surface(ar.rgb * ar.rgb * 4.0, ar.a, normalize(vec3<f32>(xy + correction, z)));
 }

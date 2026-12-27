@@ -1547,6 +1547,7 @@ impl EngineWorld {
             &self.crops,
             &self.materials,
             self.config.simulation.agriculture,
+            self.active_planet.center,
             Some(dirty_masks),
         );
     }

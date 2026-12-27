@@ -180,7 +180,7 @@ fn main(
 
     for (var k = 0u; k < count; k += 1u) {
         let p_depth = wg_depths[k];
-        if (p_depth <= 0.05 || (scene_depth > 0.0 && p_depth > scene_depth)) {
+        if (p_depth <= 0.05) {
             continue;
         }
         let p = particles[wg_indices[k]];
@@ -190,6 +190,42 @@ fn main(
         if (dist >= 1.0) {
             continue;
         }
+
+        // Mining fragments tumble about independent axes. Intersect a local
+        // cuboid with the view ray so each visible face has its own normal.
+        if (p.kind_flags.x == 0u) {
+            let seed = f32(p.kind_flags.z & 65535u) / 65536.0;
+            let age = p.phys.x - p.vel_life.w;
+            let angle = seed * 6.2831853 + age * (4.0 + 9.0 * seed);
+            let tilt = angle * 0.73;
+            let x_axis = vec3<f32>(cos(angle), 0.0, sin(angle));
+            let y_axis = vec3<f32>(-sin(angle)*sin(tilt), cos(tilt), cos(angle)*sin(tilt));
+            let frame = mat3x3<f32>(x_axis, y_axis, cross(x_axis, y_axis));
+            let ray = view_ray((pixel_center + vec2<f32>(params.jitter_x, params.jitter_y)) / vec2<f32>(f32(params.width), f32(params.height)));
+            let origin = transpose(frame) * (camera_origin() - p.pos_size.xyz);
+            let local_ray = transpose(frame) * ray;
+            let inv = select(vec3<f32>(-1.0), vec3<f32>(1.0), local_ray >= vec3<f32>(0.0)) / max(abs(local_ray), vec3<f32>(1e-6));
+            let half_size = p.pos_size.w * vec3<f32>(0.5, 0.24 + seed * 0.18, 0.36);
+            let mid = -origin * inv;
+            let extent = half_size * abs(inv);
+            let near = mid - extent;
+            let far = mid + extent;
+            let entry = max(near.x, max(near.y, near.z));
+            if (entry <= 0.0 || entry > min(far.x, min(far.y, far.z)) || (scene_depth > 0.0 && entry > scene_depth)) {
+                continue;
+            }
+            let normal = frame * (-sign(local_ray) * step(vec3<f32>(entry), near));
+            let sky = 0.5 + 0.5 * dot(normal, params.local_up);
+            let sun = max(dot(normal, sun_dir()), 0.0) * sun_strength();
+            let visibility = unpack4x8unorm(p.kind_flags.w & 0xfffffffeu);
+            let light = vec3<f32>(0.14, 0.19, 0.25) * sky * visibility.w * sun_strength()
+                + vec3<f32>(3.44, 3.12, 2.61) * sun * visibility.rgb;
+            let fade = smoothstep(0.0, 0.18, p.vel_life.w / p.phys.x);
+            hdr = mix(hdr, p.color.rgb * light, fade * p.color.a);
+            continue;
+        }
+
+        if (scene_depth > 0.0 && p_depth > scene_depth) { continue; }
 
         // Smooth radial billboard kernel with crisp core and soft anti-aliased edge.
         let falloff = 1.0 - dist * dist;

@@ -10,14 +10,15 @@ root = { Selector = [
 name = "aggressive_herbivore"
 root = { Selector = [
   { Sequence = [ { HealthBelow = 0.3 }, { AttackMelee = { damage = 8.0, range = 2.0 } } ] },
-  "FleeFromTarget",
+  { Sequence = [ "CanSeeTarget", "FleeFromTarget" ] },
+  { Sequence = [ { HungerAbove = 0.7 }, { Eat = { target_material = 24 } } ] },
   { Wander = { radius = 20.0 } },
 ] }
 
 [[behavior_tree]]
 name = "pack_hunter"
 root = { Selector = [
-  { Sequence = [ "CanSeeTarget", { CallAllies = { radius = 18.0 } }, "ChaseTarget", { AttackMelee = { damage = 10.0, range = 2.5 } } ] },
+  { Sequence = [ "CanSeeTarget", { CallAllies = { radius = 18.0 } }, { AttackMelee = { damage = 10.0, range = 2.5 } } ] },
   { Wander = { radius = 28.0 } },
 ] }
 

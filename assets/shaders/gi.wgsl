@@ -40,6 +40,7 @@
 //!include "common/material.wgsl"
 //!include "common/noise.wgsl"
 //!include "common/stbn.wgsl"
+//!include "common/brdf.wgsl"
 //!include "common/restir.wgsl"
 
 const GI_MAX_DISTANCE: f32 = 24.0;
@@ -192,9 +193,9 @@ fn eval_bounce_radiance(
     material: u32,
     rnd_emissive: vec4<f32>,
 ) -> vec3<f32> {
-    let hit_albedo = material_albedo_of(material);
+    let hit_albedo = bounce_color(material, x_s);
     let hit_metallic = material_metallic_of(material);
-    let hit_diffuse = hit_albedo * (1.0 - hit_metallic);
+    let hit_diffuse = hit_albedo * (1.0 - hit_metallic) * (1.0 - fresnel_avg(surface_f0(material, hit_albedo)));
     let eps = max(2e-3, length(x_s - camera_origin()) * 2e-5);
     var rad = vec3<f32>(0.0);
 
@@ -214,7 +215,7 @@ fn eval_bounce_radiance(
                 GI_SHADOW_MAX_DISTANCE,
             );
             sun_vis_cached = sun_vis;
-            has_front_sun_vis = sun_d.y > 0.25;
+            has_front_sun_vis = dot(sun_d, params.local_up) > 0.25;
             if (any(sun_vis > vec3<f32>(0.0))) {
                 rad += (hit_diffuse / RESTIR_PI) * light_table.sun_radiance_power.rgb * sun_vis * raw_ndl;
             }
@@ -226,7 +227,7 @@ fn eval_bounce_radiance(
                     sun_d,
                     GI_SHADOW_MAX_DISTANCE,
                 );
-                if (sun_d.y > 0.25 && any(back_vis > vec3<f32>(0.05))) {
+                if (dot(sun_d, params.local_up) > 0.25 && any(back_vis > vec3<f32>(0.05))) {
                     sun_vis_cached = back_vis;
                     has_front_sun_vis = true;
                 }
@@ -243,16 +244,18 @@ fn eval_bounce_radiance(
 
     // 1b. Canopy multi-scatter sky transmittance for porous foliage: reuse
     //     daytime overhead sun transmittance when already traced above, and
-    //     otherwise fire a short 12 m zenith probe so undersides stay lit
+    //     otherwise fire a short zenith probe so undersides stay lit
     //     while sealed caves remain pitch dark.
-    if (material_is_porous_foliage(material)) {
-        let up_dir = vec3<f32>(0.0, 1.0, 0.0);
+    let sky_cosine = max(dot(n_s, params.local_up), 0.0);
+    let leaves = material_is_porous_foliage(material);
+    if (leaves || sky_cosine > 0.0) {
+        let up_dir = params.local_up;
         var up_vis = sun_vis_cached;
-        if (!has_front_sun_vis) {
-            up_vis = trace_zenith_transmittance_8m(x_s + n_s * eps);
+        if (!has_front_sun_vis || !any(up_vis > vec3<f32>(0.0))) {
+            up_vis = trace_shadow_transmittance_coarse(x_s + n_s * eps, up_dir, GI_SHADOW_MAX_DISTANCE);
         }
         if (any(up_vis > vec3<f32>(0.0))) {
-            rad += hit_diffuse * sky_radiance_indirect(up_dir) * up_vis * 0.95;
+            rad += hit_diffuse * sky_radiance_indirect(up_dir) * up_vis * select(sky_cosine, 0.95, leaves);
         }
     }
 

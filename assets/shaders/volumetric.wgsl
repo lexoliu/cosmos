@@ -62,7 +62,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
     let view = view_ray(uv);
     let phase = henyey_greenstein(clamp(dot(view, sun), -1.0, 1.0), HG_G);
-    if (phase * daylight < 0.012) {
+    // Fade over one stop at the off-axis cutoff to avoid a visible cone
+    // boundary across the sky as the camera turns.
+    let contribution = smoothstep(0.012, 0.024, phase * daylight);
+    if (contribution == 0.0) {
         textureStore(vol_out, coord, vec4<f32>(0.0));
         return;
     }
@@ -94,10 +97,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let jitter = stbn_scalar(gid.xy, params.frame_index, 3u);
     let dt = march_distance / f32(steps);
     var accum = vec3<f32>(0.0);
-    var t = max((jitter - 0.5) * dt, 0.0);
 
     for (var i = 0u; i < steps; i += 1u) {
-        t += dt;
+        // Stratify inside each segment, including the segment at the wall.
+        let t = (f32(i) + jitter) * dt;
         let p = origin + view * t;
         // Sample points are in open air, so no surface offset is needed.
         // Quarter-resolution shafts use porosity-calibrated volumetric canopy extinction.
@@ -106,6 +109,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             accum += shaft_tint * sun_vis * phase * exp(-t * 0.018) * dt;
         }
     }
-    accum *= daylight * 0.045;
+    accum *= daylight * contribution * 0.045;
     textureStore(vol_out, coord, vec4<f32>(accum, 1.0));
 }

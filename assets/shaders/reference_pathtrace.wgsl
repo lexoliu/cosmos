@@ -186,7 +186,7 @@ fn specular_lobe_probability(
     if (metallic >= 0.999) {
         return 1.0;
     }
-    let f_view = fresnel_schlick(max(dot(n, v), 0.0), f0);
+    let f_view = F_Schlick(max(dot(n, v), 0.0), f0);
     let spec_weight = max(max(f_view.r, f_view.g), f_view.b);
     let diff_weight = (1.0 - metallic) * max(max(albedo.r, albedo.g), albedo.b);
     return clamp(spec_weight / max(spec_weight + diff_weight, 1e-4), 0.1, 0.95);
@@ -394,34 +394,12 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         let hit_pos = ray_origin + ray_dir * hit.distance;
         let material = hit.material;
         let metallic = material_metallic_of(material);
-        let f0 = material_f0(material);
         let v = -ray_dir;
-
-        // Evaluate the shared seamless 3D triplanar procedural surface + POM on
-        // primary hits (world space for static chunks, body-local space for
-        // dynamic VoxelBody instances) so near-field material detail matches
-        // `shade.wgsl` and `restir_di.wgsl`; secondary bounces use base optics.
-        var albedo = material_albedo_of(material);
-        var roughness = material_roughness_of(material);
-        var n = geometric;
-        if (bounce == 0u) {
-            if (hit.body_index != SCENE_NO_BODY) {
-                let body = dynamic_bodies[hit.body_index];
-                let hit_rel = hit_pos - scene_camera_origin();
-                let local_hit = quat_rotate(body.inv_rotation, hit_rel - body.pos_rel_radius.xyz);
-                let local_n = normalize(quat_rotate(body.inv_rotation, geometric));
-                let local_v = normalize(quat_rotate(body.inv_rotation, v));
-                let proc = evaluate_procedural_surface(material, local_hit, local_n, local_v, hit.distance);
-                albedo = proc.albedo;
-                roughness = proc.roughness;
-                n = normalize(quat_rotate(body.rotation, proc.normal));
-            } else {
-                let proc = evaluate_procedural_surface(material, hit_pos, geometric, v, hit.distance);
-                albedo = proc.albedo;
-                roughness = proc.roughness;
-                n = proc.normal;
-            }
-        }
+        let surface = evaluate_hit(material, hit_pos - scene_camera_origin(), geometric, v, hit.distance, hit.body_index, true);
+        let albedo = surface.albedo;
+        let roughness = surface.roughness;
+        let n = surface.normal;
+        let f0 = surface_f0(material, albedo);
 
         // Self-emission at every bounce illuminates neighbouring voxels via path transport.
         let emission = albedo * material_emission_of(material);

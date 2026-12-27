@@ -25,6 +25,7 @@
 //!include "common/noise.wgsl"
 //!include "common/sky.wgsl"
 //!include "common/material.wgsl"
+//!include "common/brdf.wgsl"
 
 const IOR_AIR: f32 = 1.0;
 const IOR_WATER: f32 = 1.333;
@@ -66,11 +67,13 @@ fn radial_up_at(world_pos: vec3<f32>) -> vec3<f32> {
     return delta / len;
 }
 
-/// Sample a planet-fixed wave field. Projecting each position onto its own
-/// tangent plane would make both coordinates zero on an origin-centred sea.
-/// Project only the derivative, so wave crests cross the poles continuously.
-fn radial_gerstner_normal(world_pos: vec3<f32>, r_hat: vec3<f32>) -> vec3<f32> {
-    let p = (world_pos - camera_origin()) - atmo.planet_center_radius.xyz;
+// Direction and amplitude are shared by surface slopes and refracted ray density.
+struct WaveField {
+    dirs: array<vec3<f32>, 4>,
+    amplitude: f32,
+}
+
+fn local_waves(r_hat: vec3<f32>) -> WaveField {
     let wind = atmo.wind_and_flags.xyz;
     let speed = length(wind);
     let tangent_wind = wind - r_hat * dot(wind, r_hat);
@@ -84,32 +87,33 @@ fn radial_gerstner_normal(world_pos: vec3<f32>, r_hat: vec3<f32>) -> vec3<f32> {
         normalize(swell * 0.65 - crosswind[1] * 0.76),
         normalize(swell * 0.30 + (crosswind[0] + crosswind[1]) * 0.67),
     );
-    let freqs = array<f32, 4>(0.62, 1.15, 2.05, 3.40);
-    let amps = array<f32, 4>(0.065, 0.042, 0.024, 0.013);
-    let speeds = array<f32, 4>(1.65, 2.10, 2.85, 3.60);
+    return WaveField(dirs, amp_scale);
+}
 
+// Wave number (rad/m), amplitude (m), angular frequency (rad/s), direction index.
+// The last two capillary bands fade as their wavelength falls below a pixel.
+const WAVES = array<vec4<f32>, 6>(
+    vec4<f32>(0.62, 0.065, 1.65, 0.0),
+    vec4<f32>(1.15, 0.042, 2.10, 1.0),
+    vec4<f32>(2.05, 0.024, 2.85, 2.0),
+    vec4<f32>(3.40, 0.013, 3.60, 3.0),
+    vec4<f32>(6.6, 0.0045, 4.4, 1.0),
+    vec4<f32>(11.2, 0.0028, 5.2, 3.0),
+);
+
+// Wave phases stay in planet space so crests cross the poles continuously.
+fn radial_gerstner_normal(world_pos: vec3<f32>, r_hat: vec3<f32>) -> vec3<f32> {
+    let p = (world_pos - camera_origin()) - atmo.planet_center_radius.xyz;
+    let field = local_waves(r_hat);
+    let fade = 1.0 - smoothstep(10.0, 38.0, length(world_pos - camera_origin()));
     var grad = vec3<f32>(0.0);
-    for (var i = 0u; i < 4u; i += 1u) {
-        let d = dirs[i];
-        let k = freqs[i];
-        let a = amps[i] * amp_scale;
-        let phase = dot(p, d) * k - params.time_s * speeds[i];
-        // Analytic Gerstner slope derivative.
-        let slope = k * a * cos(phase);
-        grad += d * slope;
+    for (var i = 0u; i < 6u; i += 1u) {
+        let wave = WAVES[i];
+        let dir = field.dirs[u32(wave.w)];
+        let phase = dot(p, dir) * wave.x - params.time_s * wave.z;
+        grad += dir * (wave.x * wave.y * cos(phase) * select(1.0, fade, i >= 4u));
     }
-
-    // Distance-faded fine capillary wind ripples (12..40 m fade avoids far shimmer).
-    let cam_dist = length(world_pos - camera_origin());
-    let cap_fade = (1.0 - smoothstep(10.0, 38.0, cam_dist)) * amp_scale;
-    if (cap_fade > 1e-3) {
-        let c1 = dirs[1];
-        let c2 = dirs[3];
-        grad += c1 * (6.6 * 0.0045 * cap_fade * cos(dot(p, c1) * 6.6 - params.time_s * 4.4));
-        grad += c2 * (11.2 * 0.0028 * cap_fade * cos(dot(p, c2) * 11.2 - params.time_s * 5.2));
-    }
-
-    return normalize(r_hat - (grad - r_hat * dot(grad, r_hat)));
+    return normalize(r_hat - field.amplitude * (grad - r_hat * dot(grad, r_hat)));
 }
 
 /// Exact unpolarized dielectric Fresnel reflectance for `n1 -> n2`.
@@ -181,22 +185,28 @@ fn trace_water_medium(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> Water
     return WaterTraceHit(0u, vec3<i32>(0), vec3<i32>(0), max_dist, 0u);
 }
 
-/// Procedural dual-octave underwater sunlight caustics driven by wave refraction.
-fn underwater_caustics(world_pos: vec3<f32>, r_hat: vec3<f32>, sun: vec3<f32>, depth_m: f32) -> f32 {
-    let sun_up = max(dot(sun, r_hat), 0.0);
-    if (sun_up <= 0.02) {
-        return 0.0;
+// First-order Snell mapping from the free surface to the bed. Its Jacobian
+// measures the area covered by a pencil of sunlight after refraction.
+fn caustic_gain(world_pos: vec3<f32>, up: vec3<f32>, sun: vec3<f32>, depth: f32) -> f32 {
+    let eta = IOR_AIR / IOR_WATER;
+    let down = refract(-sun, up, eta);
+    let travel = depth / max(-dot(down, up), 0.001);
+    let p = (world_pos - camera_origin()) - atmo.planet_center_radius.xyz - travel * down;
+    let frame = basis_around(up);
+    let field = local_waves(up);
+    var jac = vec3<f32>(1.0, 0.0, 1.0);
+    for (var i = 0u; i < 6u; i += 1u) {
+        let wave = WAVES[i];
+        let dir = field.dirs[u32(wave.w)];
+        let tangent = vec2<f32>(dot(dir, frame[0]), dot(dir, frame[1]));
+        let phase = dot(p, dir) * wave.x - params.time_s * wave.z;
+        let curvature = -wave.x * wave.x * wave.y * sin(phase);
+        jac += (travel * (1.0 - eta) * field.amplitude * curvature)
+            * tangent.xxy * tangent.xyy;
     }
-    let frame = basis_around(sun);
-    // Project along sunlight direction so caustics slant with solar angle.
-    let projected = (world_pos - camera_origin()) - atmo.planet_center_radius.xyz;
-    let uv = vec2<f32>(dot(projected, frame[0]), dot(projected, frame[1]));
-    let t = params.time_s * 1.4;
-    let w1 = sin(uv.x * 2.3 + t) * cos(uv.y * 2.1 - t * 0.8);
-    let w2 = sin((uv.x * 1.6 - uv.y * 1.9) * 1.7 + t * 1.15)
-        * cos((uv.x * 1.4 + uv.y * 1.5) * 2.2 - t * 0.9);
-    let ridge = pow(clamp(1.0 - abs(w1 + w2) * 0.65, 0.0, 1.0), 4.0);
-    return ridge * exp(-depth_m * 0.075) * sun_up;
+    // Finite solar disc and scattering limit the peak at a fold.
+    let area = abs(jac.x * jac.z - jac.y * jac.y);
+    return mix(1.0, 1.0 / max(area, 0.33), exp(-travel * 0.075));
 }
 
 /// Evaluate sky radiance along `dir` relative to local planetary radial vertical
@@ -285,7 +295,8 @@ fn shade_submerged(
 
     let hit_pos = ray_origin + ray_dir * d;
     let n = normalize(vec3<f32>(hit.normal));
-    let albedo = material_albedo_of(hit.material);
+    let albedo = bounce_color(hit.material, hit_pos - (camera_origin() + atmo.planet_center_radius.xyz));
+    let diffuse = albedo * (1.0 - material_metallic_of(hit.material)) * (1.0 - fresnel_avg(surface_f0(hit.material, albedo)));
     let emission = albedo * material_emission_of(hit.material);
     let n_dot_l = max(dot(n, sun), 0.0);
 
@@ -295,10 +306,13 @@ fn shade_submerged(
     if (n_dot_l * daylight > 0.0) {
         sun_vis = trace_shadow_transmittance(hit_pos + n * 0.025, sun, 64.0);
     }
-    let caustics = underwater_caustics(hit_pos, r_hat, sun, d);
-    let direct = (albedo / SKY_PI) * atmo.solar_irradiance_alt.rgb * sun_vis * daylight
-        * (n_dot_l * (0.75 + 1.45 * caustics));
-    let ambient = albedo * WATER_SCATTER_TINT * (0.18 + 0.55 * daylight * vis_luma);
+    var gain = 1.0;
+    if (any(sun_vis > vec3<f32>(0.0))) {
+        gain = caustic_gain(hit_pos, r_hat, sun, max(0.0, -dot(ray_dir, r_hat) * d));
+    }
+    let direct = (diffuse / SKY_PI) * SUN_RADIANCE * sun_vis * daylight
+        * (n_dot_l * gain);
+    let ambient = diffuse * WATER_SCATTER_TINT * (0.18 + 0.55 * daylight * vis_luma);
     let seabed = direct + ambient + emission;
 
     return seabed * beer + fog_radiance * (vec3<f32>(1.0) - beer);
@@ -321,16 +335,18 @@ fn trace_water_above_surface(
     }
     let hit_pos = start + ray_dir * hit.distance;
     let hit_n = normalize(vec3<f32>(hit.normal));
-    let albedo = material_albedo_of(hit.material);
+    let albedo = bounce_color(hit.material, hit_pos - (camera_origin() + atmo.planet_center_radius.xyz));
+    let diffuse = albedo * (1.0 - material_metallic_of(hit.material)) * (1.0 - fresnel_avg(surface_f0(hit.material, albedo)));
     let emission = albedo * material_emission_of(hit.material);
     let sun = sun_dir();
     let n_dot_l = max(dot(hit_n, sun), 0.0);
     var direct = vec3<f32>(0.0);
-    if (n_dot_l > 0.0) {
+    if (n_dot_l > 0.0 && sun_strength() > 0.0) {
         let vis = trace_shadow_transmittance(hit_pos + hit_n * 0.02, sun, 64.0);
-        direct = (albedo / SKY_PI) * atmo.solar_irradiance_alt.rgb * vis * n_dot_l;
+        direct = surface_brdf(hit_n, -ray_dir, sun, diffuse, material_roughness_of(hit.material),
+            surface_f0(hit.material, albedo)) * SUN_RADIANCE * sun_strength() * vis * n_dot_l;
     }
-    let amb = albedo * sky_radiance_indirect(hit_n) * 0.55;
+    let amb = diffuse * sky_radiance_indirect(hit_n) * 0.55;
     return max(direct + amb + emission, vec3<f32>(0.0));
 }
 
@@ -560,17 +576,13 @@ fn main(
     let half_vec = normalize(sun - view);
     let n_dot_h = max(dot(n, half_vec), 0.0);
     let n_dot_l = max(dot(n, sun), 0.0);
-    let alpha_w = 0.045;
-    let a2_w = alpha_w * alpha_w;
-    let denom_w = n_dot_h * n_dot_h * (a2_w - 1.0) + 1.0;
-    let ggx_d = a2_w / max(3.14159265 * denom_w * denom_w, 1e-5);
-    let sun_glint = atmo.solar_irradiance_alt.rgb
-        * surf_sun_vis
-        * min(ggx_d * 0.08, 12.0)
-        * n_dot_l
-        * max(dot(sun, r_hat), 0.0);
-
-    var water_col = mix(light.refracted, light.reflected, fresnel) + sun_glint * (0.20 + 0.80 * fresnel);
+    let n_dot_v = max(dot(-view, n), 0.001);
+    let sun_fresnel = fresnel_dielectric_exact(dot(sun, half_vec), IOR_AIR, IOR_WATER);
+    // Micro-slope variance contains the short waves below Gerstner scale.
+    let roughness = sqrt(0.045);
+    let glint = D_GGX(n_dot_h, roughness) * visibility_smith(n_dot_l, n_dot_v, roughness);
+    let sun_glint = SUN_RADIANCE * sun_strength() * surf_sun_vis * (sun_fresnel * glint * n_dot_l);
+    var water_col = mix(light.refracted, light.reflected, fresnel) + sun_glint;
 
     // Subtle organic shoreline contact foam where shallow water meets solid terrain.
     if (light.bed_distance < 0.55) {

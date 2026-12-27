@@ -98,3 +98,39 @@ fn basis_around(n: vec3<f32>) -> mat2x3<f32> {
     let t = normalize(cross(helper, n));
     return mat2x3<f32>(t, cross(n, t));
 }
+
+/// Integer lattice hashing avoids trigonometric banding far from the origin.
+fn proc_hash3_i32(cell: vec3<i32>) -> f32 {
+    var h = (u32(cell.x) * 0x9E3779B1u)
+        ^ (u32(cell.y) * 0x85EBCA77u)
+        ^ (u32(cell.z) * 0xC2B2AE3Du);
+    h = (h ^ (h >> 16u)) * 0x45D9F3Bu;
+    h = h ^ (h >> 16u);
+    return f32(h & 0x00FFFFFFu) / 16777216.0;
+}
+
+/// C^2-continuous 3D value noise in `[0, 1]` using quintic Hermite interpolation.
+fn value_noise_3d(p: vec3<f32>) -> f32 {
+    let i = vec3<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+
+    let n000 = proc_hash3_i32(i + vec3<i32>(0, 0, 0));
+    let n100 = proc_hash3_i32(i + vec3<i32>(1, 0, 0));
+    let n010 = proc_hash3_i32(i + vec3<i32>(0, 1, 0));
+    let n110 = proc_hash3_i32(i + vec3<i32>(1, 1, 0));
+    let n001 = proc_hash3_i32(i + vec3<i32>(0, 0, 1));
+    let n101 = proc_hash3_i32(i + vec3<i32>(1, 0, 1));
+    let n011 = proc_hash3_i32(i + vec3<i32>(0, 1, 1));
+    let n111 = proc_hash3_i32(i + vec3<i32>(1, 1, 1));
+
+    let nx00 = mix(n000, n100, u.x);
+    let nx10 = mix(n010, n110, u.x);
+    let nx01 = mix(n001, n101, u.x);
+    let nx11 = mix(n011, n111, u.x);
+
+    let nxy0 = mix(nx00, nx10, u.y);
+    let nxy1 = mix(nx01, nx11, u.y);
+
+    return mix(nxy0, nxy1, u.z);
+}

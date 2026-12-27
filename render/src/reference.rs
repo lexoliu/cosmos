@@ -842,10 +842,6 @@ impl ReferenceRenderer {
     ///
     /// Panics if `config.width == 0`, `config.height == 0`, or GPU readback fails.
     #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "explicit bind-group entries for scene, dynamic bodies, impostors, and progressive dispatch loop"
-    )]
     pub fn render_buffers(
         &self,
         device: &wgpu::Device,
@@ -854,6 +850,22 @@ impl ReferenceRenderer {
         camera: &ReferenceCamera,
         buffers: ReferenceSceneBuffers<'_>,
     ) -> LinearHdrImage {
+        self.render_local(device, queue, config, camera, buffers, [0.0, 1.0, 0.0])
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "explicit bind-group entries for scene, dynamic bodies, impostors, and progressive dispatch loop"
+    )]
+    fn render_local(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        config: &ReferenceConfig,
+        camera: &ReferenceCamera,
+        buffers: ReferenceSceneBuffers<'_>,
+        local_up: [f32; 3],
+    ) -> LinearHdrImage {
         assert!(
             config.width > 0 && config.height > 0,
             "resolution must be positive"
@@ -861,7 +873,9 @@ impl ReferenceRenderer {
         let total_samples = config.spp.max(1);
         let batch_size = config.samples_per_dispatch.max(1);
 
-        let params = Params::for_reference(config.width, config.height, camera, config.exposure);
+        let mut params =
+            Params::for_reference(config.width, config.height, camera, config.exposure);
+        params.local_up = local_up;
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
 
         let pixel_count = (config.width as usize) * (config.height as usize);
@@ -1016,7 +1030,7 @@ impl ReferenceRenderer {
             multiscatter_view: atmo.multiscatter_view(),
             linear_sampler: atmo.linear_clamp_sampler(),
         });
-        self.render_buffers(
+        self.render_local(
             device,
             queue,
             config,
@@ -1030,6 +1044,7 @@ impl ReferenceRenderer {
                 dynamic_bvh_nodes: Some(presenter.dynamic_bodies().bvh_buffer()),
                 dynamic_s64_words: Some(presenter.dynamic_bodies().s64_buffer()),
             },
+            presenter.local_up(),
         )
     }
 

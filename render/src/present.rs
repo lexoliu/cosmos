@@ -117,6 +117,8 @@ pub(crate) struct Params {
     target_voxel_y: i32,
     target_voxel_z: i32,
     target_voxel_active: u32,
+    pub(crate) local_up: [f32; 3],
+    wind_y: f32,
 }
 
 impl Params {
@@ -176,6 +178,8 @@ impl Params {
             target_voxel_z: 0,
             // Bit 0 = selection outline (off in reference), bit 1 = allow dynamic bodies.
             target_voxel_active: 2,
+            local_up: [0.0, 1.0, 0.0],
+            wind_y: 0.0,
         }
     }
 }
@@ -476,14 +480,14 @@ struct GraphTextures {
     half_nd_views: [wgpu::TextureView; 2],
     /// Cached procedural `(albedo * 0.5, roughness)` (`rgba8unorm`) written by
     /// `restir_di_spatial` so `shade.wgsl` skips duplicate procedural evaluation.
-    surface_albedo_rough_view: wgpu::TextureView,
+    surface_cache_view: wgpu::TextureView,
     /// Half-resolution subsurface scattering radiance (`rgba16float`) read by `shade.wgsl`.
     sss_view: wgpu::TextureView,
     vol_view: wgpu::TextureView,
     _pos_depth: [wgpu::Texture; 2],
     _normal_material: [wgpu::Texture; 2],
     _half_nd: [wgpu::Texture; 2],
-    _surface_albedo_rough: wgpu::Texture,
+    _surface_cache: wgpu::Texture,
     _shadow_mask: wgpu::Texture,
     hdr_a: wgpu::Texture,
     hdr_b: wgpu::Texture,
@@ -762,9 +766,9 @@ impl GraphTextures {
             mip0_w,
             mip0_h,
         );
-        let (surface_albedo_rough, surface_albedo_rough_view) = make(
-            "graph surface albedo roughness",
-            wgpu::TextureFormat::Rgba8Unorm,
+        let (surface_cache, surface_cache_view) = make(
+            "graph surface cache",
+            wgpu::TextureFormat::Rg32Uint,
             width,
             height,
         );
@@ -813,13 +817,13 @@ impl GraphTextures {
             reflect_history_views: [reflect_hist_a_view, reflect_hist_b_view],
             reflect_denoised_view,
             half_nd_views: [half_nd_a_view, half_nd_b_view],
-            surface_albedo_rough_view,
+            surface_cache_view,
             sss_view,
             vol_view,
             _pos_depth: [pd_a, pd_b],
             _normal_material: [nm_a, nm_b],
             _half_nd: [half_nd_a, half_nd_b],
-            _surface_albedo_rough: surface_albedo_rough,
+            _surface_cache: surface_cache,
             _shadow_mask: shadow_mask,
             hdr_a,
             hdr_b,
@@ -1018,7 +1022,7 @@ impl GraphPipelines {
                     storage_buffer_entry(16, true),
                     storage_buffer_entry(17, true),
                     storage_buffer_entry(18, true),
-                    storage_texture_entry(19, wgpu::TextureFormat::Rgba8Unorm),
+                    storage_texture_entry(19, wgpu::TextureFormat::Rg32Uint),
                     texture_entry(20, wgpu::TextureSampleType::Uint),
                 ],
             });
@@ -1075,7 +1079,7 @@ impl GraphPipelines {
                 storage_texture_entry(7, wgpu::TextureFormat::Rgba16Float),
                 texture_entry(8, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(9, wgpu::TextureSampleType::Float { filterable: false }),
-                texture_entry(10, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(10, wgpu::TextureSampleType::Uint),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
                 storage_buffer_entry(17, true),
@@ -1170,6 +1174,7 @@ impl GraphPipelines {
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
                 texture_entry(3, wgpu::TextureSampleType::Uint),
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
+                texture_entry(5, wgpu::TextureSampleType::Uint),
                 texture_3d_entry(14),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
@@ -2111,13 +2116,29 @@ impl ComputePresenter {
             .clamp(16, self.quality.cloud_steps.max(16))
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "subtract integer planet coordinates before converting camera-relative metres"
+    )]
+    pub(crate) fn local_up(&self) -> [f32; 3] {
+        let center = self.atmosphere.config().planet_center_m;
+        let relative: [f32; 3] = std::array::from_fn(|i| {
+            (i64::from(self.camera_origin[i]) - center[i]) as f32 + self.camera_offset[i]
+        });
+        let distance = relative[0].hypot(relative[1]).hypot(relative[2]);
+        if !self.atmosphere_configured_explicitly || distance == 0.0 {
+            return [0.0, 1.0, 0.0];
+        }
+        relative.map(|v| v / distance)
+    }
+
     fn build_params(&self) -> Params {
         let jitter = self.current_jitter(self.preset);
         let atmo_cfg = self.atmosphere.config();
         let (wind_x, wind_z, wind_strength) = if atmo_cfg.has_atmosphere {
             let wx = atmo_cfg.wind_velocity_m_s[0];
             let wz = atmo_cfg.wind_velocity_m_s[2];
-            let speed = wx.hypot(wz);
+            let speed = wx.hypot(wz).hypot(atmo_cfg.wind_velocity_m_s[1]);
             if speed > 1e-4 {
                 (wx, wz, (speed / 6.0).clamp(0.25, 2.0))
             } else {
@@ -2174,6 +2195,8 @@ impl ComputePresenter {
             target_voxel_x: self.target_voxel.map_or(0, |v| v[0]),
             target_voxel_y: self.target_voxel.map_or(0, |v| v[1]),
             target_voxel_z: self.target_voxel.map_or(0, |v| v[2]),
+            local_up: self.local_up(),
+            wind_y: atmo_cfg.wind_velocity_m_s[1],
             target_voxel_active: u32::from(self.target_voxel.is_some())
                 | (u32::from(self.dynamic_bodies.active_body_count() > 0) << 1),
         }
@@ -3035,9 +3058,13 @@ impl ComputePresenter {
                 .rebuild_from_scene_words(self.scene_arena.arena().words(), &self.cached_palette);
             self.scene_arena_mutated_externally = false;
         }
-        let light_table_changed =
-            self.light_table
-                .sync(device, queue, &self.cached_palette, self.sun_dir);
+        let light_table_changed = self.light_table.sync_local(
+            device,
+            queue,
+            &self.cached_palette,
+            self.sun_dir,
+            self.local_up(),
+        );
         let spatial_taps = if self.quality.shadow_taps >= 8 { 5 } else { 3 };
         let truncated = u32::from(self.light_table.is_truncated());
         let changed_u32 = u32::from(light_table_changed);
@@ -3227,6 +3254,7 @@ impl ComputePresenter {
             encoder,
             &self.overlay_params,
             scene_buffer,
+            &self.material_palette,
             self.atmosphere.params_buffer(),
             &self.graph_textures.pos_depth_views[curr_hist],
             &self.graph_textures.hdr_c_view,
@@ -3313,6 +3341,7 @@ impl ComputePresenter {
                 &mut encoder,
                 &self.overlay_params,
                 scene_buffer,
+                &self.material_palette,
                 self.atmosphere.params_buffer(),
                 &self.graph_textures.pos_depth_views[curr_hist],
                 &self.graph_textures.hdr_c_view,
@@ -3708,7 +3737,7 @@ impl ComputePresenter {
                 wgpu::BindGroupEntry {
                     binding: 19,
                     resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.surface_albedo_rough_view,
+                        &self.graph_textures.surface_cache_view,
                     ),
                 },
                 wgpu::BindGroupEntry {
@@ -4006,6 +4035,12 @@ impl ComputePresenter {
                     resource: wgpu::BindingResource::TextureView(&self.graph_textures.reflect_view),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.graph_textures.surface_cache_view,
+                    ),
+                },
+                wgpu::BindGroupEntry {
                     binding: 14,
                     resource: wgpu::BindingResource::TextureView(self.stbn.view()),
                 },
@@ -4151,7 +4186,7 @@ impl ComputePresenter {
                 wgpu::BindGroupEntry {
                     binding: 10,
                     resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.surface_albedo_rough_view,
+                        &self.graph_textures.surface_cache_view,
                     ),
                 },
                 wgpu::BindGroupEntry {

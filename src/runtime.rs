@@ -37,7 +37,7 @@ use cosmos_engine::{
 use cosmos_physics::{FlightControlInput, InputFocus};
 use cosmos_render::{
     AtmosphereComposition, DynamicResolutionController, GpuContext, PlanetAtmosphereConfig,
-    PlanetImpostorDesc, PlanetImpostorGpu, RenderScale, build_material_palette,
+    PlanetImpostorDesc, PlanetImpostorGpu, RenderScale,
 };
 use glam::DVec3;
 
@@ -2206,7 +2206,10 @@ impl ClientRuntime {
         let Some(gpu) = &mut self.gpu else {
             return;
         };
-        if let AppScreen::InGame(session) = &self.app.screen {
+        if let AppScreen::InGame(session) = &mut self.app.screen {
+            for burst in session.take_break_effects() {
+                gpu.presenter.queue_particle_emitter(burst);
+            }
             let creature_snapshots = session.creature_render_snapshots();
             self.render_bridge.sync_creatures(
                 &creature_snapshots,
@@ -2250,6 +2253,7 @@ impl ClientRuntime {
                     &gpu.queue,
                 );
             } else {
+                gpu.presenter.clear_particles(&gpu.queue);
                 gpu.presenter.scene_arena_mut().clear();
                 let _ = gpu.presenter.flush_scene_arena(&gpu.device, &gpu.queue);
                 self.render_bridge.mark_presenter_unsynced();
@@ -2531,7 +2535,7 @@ impl ApplicationHandler for ClientRuntime {
         gpu.presenter.upload_material_palette(
             &gpu.device,
             &gpu.queue,
-            &build_material_palette(&self.app.materials),
+            &crate::creature_render::client_palette(&self.app.materials),
         );
 
         let egui_ctx = egui::Context::default();

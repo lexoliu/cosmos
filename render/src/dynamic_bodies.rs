@@ -330,8 +330,10 @@ pub struct DynamicBvhNodeGpu {
     pub aabb_min: [f32; 4],
     /// Camera-relative AABB max (`xyz`), `w` = 0.0.
     pub aabb_max: [f32; 4],
-    /// Interior: `[left_node, right_node, BVH_NODE_INTERIOR, 0]`.
-    /// Leaf: `[first_body, body_count, BVH_NODE_LEAF, 0]`.
+    /// Nodes are stored in pre-order. `end` skips the whole subtree on a
+    /// miss and the root's `end` bounds the active part of the GPU buffer.
+    /// Interior: `[left_node, right_node, BVH_NODE_INTERIOR, end]`.
+    /// Leaf: `[first_body, body_count, BVH_NODE_LEAF, end]`.
     /// Empty root: `[0, 0, BVH_NODE_EMPTY, 0]`.
     pub node_info: [u32; 4],
 }
@@ -1238,13 +1240,13 @@ fn build_bvh_recursive(
                 u32::try_from(start).expect("leaf start overflowed u32"),
                 u32::try_from(count).expect("leaf count overflowed u32"),
                 BVH_NODE_LEAF,
-                0,
+                node_index + 1,
             ],
         });
         return node_index;
     }
 
-    // Reserve placeholder interior node so children indices are contiguous.
+    // Write each subtree in a contiguous range starting at its parent.
     nodes.push(DynamicBvhNodeGpu::empty());
 
     let ext = [cmax[0] - cmin[0], cmax[1] - cmin[1], cmax[2] - cmin[2]];
@@ -1269,7 +1271,12 @@ fn build_bvh_recursive(
     nodes[node_index as usize] = DynamicBvhNodeGpu {
         aabb_min: [bmin[0], bmin[1], bmin[2], 0.0],
         aabb_max: [bmax[0], bmax[1], bmax[2], 0.0],
-        node_info: [left, right, BVH_NODE_INTERIOR, 0],
+        node_info: [
+            left,
+            right,
+            BVH_NODE_INTERIOR,
+            u32::try_from(nodes.len()).expect("bvh node count overflowed u32"),
+        ],
     };
     node_index
 }
@@ -1676,17 +1683,13 @@ impl DynamicBodySceneView<'_> {
         max_distance: f32,
         required_flags: u32,
     ) -> Option<DynamicRayHit> {
-        if self.bvh_nodes.is_empty() || self.bvh_nodes[0].node_info[2] == BVH_NODE_EMPTY {
-            return None;
-        }
-        let mut best: Option<DynamicRayHit> = None;
+        let mut best = None;
         let mut best_t = max_distance;
-        let mut stack = [0u32; 32];
-        let mut sp = 1usize;
-
-        while sp > 0 {
-            sp -= 1;
-            let node = self.bvh_nodes[stack[sp] as usize];
+        let end = self.bvh_nodes.first()?.node_info[3];
+        let mut index = 0;
+        while index < end {
+            let node = &self.bvh_nodes[index as usize];
+            index = node.node_info[3];
             if intersect_aabb_cpu(
                 ray_origin_rel,
                 dir,
@@ -1714,61 +1717,8 @@ impl DynamicBodySceneView<'_> {
                         best = Some(hit);
                     }
                 }
-            } else if node.node_info[2] == BVH_NODE_INTERIOR {
-                let left_idx = node.node_info[0];
-                let right_idx = node.node_info[1];
-                let left = self.bvh_nodes[left_idx as usize];
-                let right = self.bvh_nodes[right_idx as usize];
-                let hl = intersect_aabb_cpu(
-                    ray_origin_rel,
-                    dir,
-                    [left.aabb_min[0], left.aabb_min[1], left.aabb_min[2]],
-                    [left.aabb_max[0], left.aabb_max[1], left.aabb_max[2]],
-                    best_t,
-                );
-                let hr = intersect_aabb_cpu(
-                    ray_origin_rel,
-                    dir,
-                    [right.aabb_min[0], right.aabb_min[1], right.aabb_min[2]],
-                    [right.aabb_max[0], right.aabb_max[1], right.aabb_max[2]],
-                    best_t,
-                );
-                match (hl, hr) {
-                    (Some((tl, _, _)), Some((tr, _, _))) => {
-                        if tl <= tr {
-                            if sp < stack.len() {
-                                stack[sp] = right_idx;
-                                sp += 1;
-                            }
-                            if sp < stack.len() {
-                                stack[sp] = left_idx;
-                                sp += 1;
-                            }
-                        } else {
-                            if sp < stack.len() {
-                                stack[sp] = left_idx;
-                                sp += 1;
-                            }
-                            if sp < stack.len() {
-                                stack[sp] = right_idx;
-                                sp += 1;
-                            }
-                        }
-                    }
-                    (Some(_), None) => {
-                        if sp < stack.len() {
-                            stack[sp] = left_idx;
-                            sp += 1;
-                        }
-                    }
-                    (None, Some(_)) => {
-                        if sp < stack.len() {
-                            stack[sp] = right_idx;
-                            sp += 1;
-                        }
-                    }
-                    (None, None) => {}
-                }
+            } else {
+                index = node.node_info[0];
             }
         }
         best
@@ -2215,6 +2165,49 @@ mod tests {
             )
             .expect("hit chunk 1 of multi-chunk body");
         assert_eq!(hit1.material, 5);
+    }
+
+    #[test]
+    fn preorder_skips_whole_subtrees_and_finds_the_nearest_body_from_either_end() {
+        let mut scene = DynamicBodyScene::default();
+        // An odd count splits unevenly. A ray along the axis intersects
+        // every box, and in one direction visits the furthest leaf first.
+        for i in 1..=17_u16 {
+            let cube = cube_chunk(0, 1, i);
+            scene
+                .upsert_body_chunks(
+                    u64::from(i),
+                    DynamicBodyTransform::from_translation([f64::from(i) * 2.0, 0.0, 0.0]),
+                    DYNAMIC_BODY_DEFAULT_FLAGS,
+                    [(ChunkCoord { x: 0, y: 0, z: 0 }, &*cube)],
+                )
+                .unwrap();
+        }
+        scene.prepare_for_camera([0; 3], [0.0; 3]);
+        let nodes = scene.bvh_nodes();
+        assert_eq!(nodes[0].node_info[3] as usize, nodes.len());
+        for (idx, node) in nodes.iter().enumerate() {
+            let [left, right, kind, end] = node.node_info;
+            if kind == super::BVH_NODE_INTERIOR {
+                assert_eq!(left as usize, idx + 1);
+                assert_eq!(nodes[left as usize].node_info[3], right);
+                assert_eq!(nodes[right as usize].node_info[3], end);
+            } else {
+                assert_eq!(end as usize, idx + 1);
+            }
+        }
+        let view = scene.cpu_view();
+        for (x, dx, expected) in [(0.0, 1.0, 1), (36.0, -1.0, 17), (17.5, 1.0, 9)] {
+            let hit = view
+                .trace_ray_rel(
+                    [x, 0.5, 0.5],
+                    [dx, 0.0, 0.0],
+                    40.0,
+                    DYNAMIC_BODY_FLAG_ACTIVE,
+                )
+                .expect("ray should hit the closest cube");
+            assert_eq!(hit.material, expected);
+        }
     }
 
     #[test]

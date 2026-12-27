@@ -62,8 +62,6 @@ const DYNAMIC_BODY_FLAG_CAST_SHADOWS: u32 = 2u;
 const DYNAMIC_BODY_FLAG_RECEIVE_SHADOWS: u32 = 4u;
 const DYNAMIC_BODY_FLAG_MULTI_CHUNK: u32 = 8u;
 
-const BVH_NODE_EMPTY: u32 = 0u;
-const BVH_NODE_INTERIOR: u32 = 1u;
 const BVH_NODE_LEAF: u32 = 2u;
 
 const DYN_MAX_STEPS: u32 = 256u;
@@ -665,7 +663,7 @@ fn trace_single_dynamic_body(
     return scene_ray_miss();
 }
 
-/// Traverse the flat BVH of active dynamic bodies front-to-back, returning the
+/// Traverse the flat BVH of active dynamic bodies in pre-order, returning the
 /// closest hit strictly within `max_distance` (or the first hit if `any_hit`).
 fn trace_dynamic_bodies(
     origin: vec3<f32>,
@@ -677,21 +675,16 @@ fn trace_dynamic_bodies(
     if ((params.target_voxel_active & 2u) == 0u) {
         return scene_ray_miss();
     }
-    if (arrayLength(&dynamic_bvh_nodes) == 0u || dynamic_bvh_nodes[0].node_info.z == BVH_NODE_EMPTY) {
-        return scene_ray_miss();
-    }
-
     let ray_origin_rel = origin - scene_camera_origin();
     var best = scene_ray_miss();
     var best_t = max_distance;
-
-    var stack: array<u32, 16>;
-    stack[0] = 0u;
-    var sp = 1u;
-
-    while (sp > 0u) {
-        sp -= 1u;
-        let node = dynamic_bvh_nodes[stack[sp]];
+    // Every missing node points past its entire subtree. The root carries
+    // the active length even when the backing buffer still holds more nodes.
+    let end = dynamic_bvh_nodes[0].node_info.w;
+    var index = 0u;
+    while (index < end) {
+        let node = dynamic_bvh_nodes[index];
+        index = node.node_info.w;
         let box_hit = intersect_aabb(
             ray_origin_rel,
             dir,
@@ -721,41 +714,10 @@ fn trace_dynamic_bodies(
                     }
                 }
             }
-        } else if (node.node_info.z == BVH_NODE_INTERIOR) {
-            let left_idx = node.node_info.x;
-            let right_idx = node.node_info.y;
-            let left = dynamic_bvh_nodes[left_idx];
-            let right = dynamic_bvh_nodes[right_idx];
-            let hl = intersect_aabb(
-                ray_origin_rel,
-                dir,
-                left.aabb_min.xyz,
-                left.aabb_max.xyz,
-                best_t,
-            );
-            let hr = intersect_aabb(
-                ray_origin_rel,
-                dir,
-                right.aabb_min.xyz,
-                right.aabb_max.xyz,
-                best_t,
-            );
-            if (hl.hit && hr.hit) {
-                if (hl.t_enter <= hr.t_enter) {
-                    if (sp < 16u) { stack[sp] = right_idx; sp += 1u; }
-                    if (sp < 16u) { stack[sp] = left_idx; sp += 1u; }
-                } else {
-                    if (sp < 16u) { stack[sp] = left_idx; sp += 1u; }
-                    if (sp < 16u) { stack[sp] = right_idx; sp += 1u; }
-                }
-            } else if (hl.hit) {
-                if (sp < 16u) { stack[sp] = left_idx; sp += 1u; }
-            } else if (hr.hit) {
-                if (sp < 16u) { stack[sp] = right_idx; sp += 1u; }
-            }
+        } else {
+            index = node.node_info.x;
         }
     }
-
     return best;
 }
 

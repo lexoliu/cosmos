@@ -193,7 +193,12 @@ impl RenderBridge {
     }
 
     fn sync_masks(&mut self, world: &mut VoxelWorld) {
-        let next: FxHashSet<_> = self.snapshots.iter().map(|s| s.position).collect();
+        let next: FxHashSet<_> = self
+            .snapshots
+            .iter()
+            .filter(|s| s.cover_albedo.is_none())
+            .map(|s| s.position)
+            .collect();
         if next != self.hidden_creature_positions {
             for pos in self.hidden_creature_positions.symmetric_difference(&next) {
                 let (coord, local) = pos.to_chunk_and_local();
@@ -477,7 +482,10 @@ impl RenderBridge {
         // latest visible population and keep its actual contact for occlusion.
         let (hit, offset) = if let Some(body) = probe.dynamic_body_id() {
             let id = crate::creature_render::part_owner(body)?;
-            let actor = self.snapshots.iter().find(|actor| actor.id == id)?;
+            let actor = self
+                .snapshots
+                .iter()
+                .find(|actor| actor.id == id && actor.cover_albedo.is_none())?;
             let point = cosmos_engine::player_sim::relative_position_m(
                 contact,
                 glam::Vec3::from_array(probe.hit_offset),
@@ -528,6 +536,7 @@ mod tests {
                 position,
                 facing: Direction::PosX,
                 needs: cosmos_engine::fauna::CreatureNeeds::default(),
+                cover_albedo: None,
             });
         let probe = |body: u64| InteractionProbe {
             has_hit: 2,
@@ -576,6 +585,12 @@ mod tests {
                 })
                 .is_none()
         );
+        bridge.snapshots[0].cover_albedo = Some([0.4, 0.3, 0.2]);
+        assert!(
+            bridge
+                .decode_probe(probe(crate::creature_render::part_body_id(4, 1)))
+                .is_none()
+        );
         bridge.snapshots.clear();
         assert!(
             bridge
@@ -604,6 +619,7 @@ mod tests {
                 position: old,
                 facing: cosmos_core::direction::Direction::PosX,
                 needs: cosmos_engine::fauna::CreatureNeeds::default(),
+                cover_albedo: None,
             });
         bridge.sync_masks(&mut world);
         let generation = bridge.generation();
@@ -627,7 +643,7 @@ mod tests {
         for p in [[31, 1, 0], [32, 1, 0], [32, 0, 0]] {
             assert_eq!(view.sample(p).material, 0);
         }
-        bridge.snapshots.clear();
+        bridge.snapshots[0].cover_albedo = Some([0.4, 0.3, 0.2]);
         world.set_voxel(old, Voxel::solid(2));
         bridge.sync_masks(&mut world);
         assert_eq!(

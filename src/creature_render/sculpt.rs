@@ -182,7 +182,7 @@ pub(super) fn build_species_model(
         }
         "sand_worm" => {
             worm(&mut model, pal);
-            (6.18, 28.0, 0.18, 0.0)
+            (super::burrow::HEAD_RADIUS, 28.0, 0.18, 0.0)
         }
         _ => {
             from_plan(&mut model, &def.body_plan, pal);
@@ -193,6 +193,7 @@ pub(super) fn build_species_model(
         parts: model.parts,
         legs: model.legs,
         voxel_scale: def.senses.eye_height_m / eye_y,
+        speed_m_s: def.stats.speed,
         centre: Vec3::new(16.0, 0.0, 15.5),
         stride,
         breath_hz,
@@ -422,9 +423,10 @@ fn bear(m: &mut Sculpt, p: CreaturePalette) {
 }
 
 fn worm(m: &mut Sculpt, p: CreaturePalette) {
-    for segment in 0_u8..5 {
-        let z = f32::mul_add(f32::from(segment), 5.65, 4.5);
-        let radius = f32::mul_add(f32::from(segment), 0.39, 4.62);
+    use super::burrow::{HEAD_RADIUS, RINGS, SPACING};
+    for segment in 0_u8..RINGS {
+        let z = f32::mul_add(f32::from(segment), SPACING, 4.5);
+        let radius = f32::mul_add(f32::from(RINGS - 1 - segment), -0.39, HEAD_RADIUS);
         let centre = [16.0, radius, z];
         m.oval(centre, [radius, radius, 4.6], p.chitin);
         m.oval(
@@ -432,7 +434,7 @@ fn worm(m: &mut Sculpt, p: CreaturePalette) {
             [radius + 0.57, radius, 2.33],
             p.scales,
         );
-        if segment == 4 {
+        if segment == RINGS - 1 {
             // Feeding disc, recessed mouth and an inward-facing radial row of teeth.
             m.oval([16.0, radius, z + 3.0], [4.6, 4.62, 1.75], p.flesh);
             m.oval([16.0, radius, z + 3.55], [3.5, 3.45, 1.3], p.horn);
@@ -455,7 +457,11 @@ fn worm(m: &mut Sculpt, p: CreaturePalette) {
                 );
             }
         }
-        m.finish(centre, f32::from(4 - segment) / 6.0, ring);
+        m.finish(
+            centre,
+            f32::from(RINGS - 1 - segment) / f32::from(RINGS - 1),
+            ring,
+        );
     }
 }
 

@@ -238,6 +238,8 @@ pub struct CreatureRenderSnapshot {
     pub facing: Direction,
     /// Authoritative drives used to animate posture between position updates.
     pub needs: CreatureNeeds,
+    /// Linear albedo of intact soil covering the animal, if buried.
+    pub cover_albedo: Option<[f32; 3]>,
 }
 
 /// Player survival state across all five physiological axes.
@@ -3103,20 +3105,22 @@ impl InGameSession {
     pub fn creature_render_snapshots(&self) -> Vec<CreatureRenderSnapshot> {
         self.creatures
             .iter()
-            // The marker is absent while a burrower is beneath undisturbed soil.
-            .filter(|(_, creature)| {
-                self.world
-                    .voxels()
-                    .get_voxel(creature.actor.pose().position)
-                    .material
-                    == creature.actor.material
-            })
-            .map(|(&id, creature)| CreatureRenderSnapshot {
-                id,
-                species_name: creature.species_name.clone(),
-                position: creature.actor.pose().position,
-                facing: creature.actor.pose().facing,
-                needs: creature.activity.needs,
+            .filter_map(|(&id, creature)| {
+                let pose = creature.actor.pose();
+                let material = self.world.voxels().get_voxel(pose.position).material;
+                // An unloaded cell has neither an occupancy marker nor cover.
+                if material == 0 {
+                    return None;
+                }
+                Some(CreatureRenderSnapshot {
+                    id,
+                    species_name: creature.species_name.clone(),
+                    position: pose.position,
+                    facing: pose.facing,
+                    needs: creature.activity.needs,
+                    cover_albedo: (material != creature.actor.material)
+                        .then(|| self.materials[material].optical.albedo),
+                })
             })
             .collect()
     }
@@ -3397,12 +3401,7 @@ impl InGameSession {
         burst.size_m = if props.granular { 0.045 } else { 0.095 };
         burst.drag = if props.granular { 1.4 } else { 0.4 };
         burst.bounce_restitution = props.hardness * 0.45;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "particle physics uses f32 metres per second squared"
-        )]
-        let gravity = self.local_gravity_magnitude_at(center) as f32;
-        burst.gravity_scale = gravity / 9.81;
+        // The particle pass applies the planet's inverse-square gravity at each grain.
         let [red, green, blue] = props.optical.albedo;
         burst.color = [red, green, blue, 1.0];
         self.break_effects.push(burst);
@@ -10145,6 +10144,16 @@ mod tests {
         let id = session.creature_id_at(home).unwrap();
         assert!(session.move_creature_actor(id, pos));
         assert_eq!(session.creature_id_at(pos), None);
+        let snapshot = |s: &InGameSession| {
+            s.creature_render_snapshots()
+                .into_iter()
+                .find(|c| c.id == id)
+                .unwrap()
+        };
+        assert_eq!(
+            snapshot(&session).cover_albedo,
+            Some(session.materials[sand].optical.albedo)
+        );
         let marker = session.creatures[&id].actor.material;
         let _ = session.drain_packets();
         let before = session.inventory.count_material(&session.items, sand);
@@ -10167,8 +10176,11 @@ mod tests {
             session.inventory.count_material(&session.items, sand),
             before + 1
         );
-        assert_eq!(session.take_break_effects().len(), 1);
+        let grains = session.take_break_effects();
+        assert_eq!(grains.len(), 1);
+        assert!((grains[0].gravity_scale - 1.0).abs() < f32::EPSILON);
         assert_eq!(session.creature_id_at(pos), Some(id));
+        assert!(snapshot(&session).cover_albedo.is_none());
         assert!(matches!(
             session.step_mining_target(0.01),
             MineOutcome::EmptyTarget

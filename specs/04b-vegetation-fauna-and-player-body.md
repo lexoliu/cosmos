@@ -282,7 +282,7 @@ BodyVariation {
 }
 ```
 
-The client constructs articulated voxel parts from the species definition. Wolves, boars and ice bears have distinct silhouettes and articulated upper and lower limbs. The ratio of speed squared to local gravity times hip height determines the transition from a four-beat walk to a diagonal trot and a running bound. The lowest occupied edge of each supporting paw touches the local ground plane. The sand worm bends through a chain of segments. The simulation supplies pose, facing and needs. Stride follows distance travelled while breathing, tail motion and head posture continue between steps. Pause freezes the pose. Teleportation starts a new motion history.
+The client constructs articulated voxel parts from the species definition. Wolves, boars and ice bears have distinct silhouettes and articulated upper and lower limbs. The ratio of speed squared to local gravity times hip height determines the transition from a four-beat walk to a diagonal trot and a running bound. The lowest occupied edge of each supporting paw touches the local ground plane. The sand worm turns five overlapping plates into a vertical arc as it dives and emerges head first. Each surface crossing throws grains of the covering material under local gravity. The simulation supplies pose, facing and needs. Stride follows distance travelled while breathing, tail motion and head posture continue between steps. Pause freezes the pose. Teleportation starts a new motion history.
 
 **Partial destruction**: creature bodies use the existing `VoxelBody` fracture system. Destroying voxels in a body part region degrades that part's function. When a part's voxel count drops below 50% of its template count, the associated capability is halved. At 0%, the capability is lost entirely. Disconnected parts (e.g., a severed leg) become independent falling `VoxelBody` debris.
 
@@ -338,7 +338,9 @@ CreatureSenses {
 
 At placement, intersect the planet and local biome rosters with altitude, temperature, light, occupancy and locomotion limits. The group must fit its minimum size, the local density limit and the world population cap. The local and hosted simulation use the same terrain probes and behaviour trees.
 
-Sight originates at the species eye height. Nearby threats interrupt rest and foraging. Healthy, satiated wolves avoid contact. Hunger or injury engages the pack hunt. Boars flee detected threats and can defend themselves when hurt. Ice bears patrol their territory. Buried worms sense vibration and remain absent from the visible scene until they emerge. A food voxel can satisfy one competing claim, and a solid corner blocks feeding and drinking.
+Sight originates at the species eye height. Nearby threats interrupt rest and foraging. Healthy, satiated wolves avoid contact. Hunger or injury engages the pack hunt. Boars flee detected threats and can defend themselves when hurt. Ice bears patrol their territory. A burrow entrance requires continuous diggable cover below the animal and the eight cells around it. Buried worms sense vibration. Intact soil remains visible and selectable throughout a dive. The client removes the animal's geometry once all plates disappear below the surface. Digging through cover exposes the occupant and collects the soil without damaging the animal.
+
+On death, roll each registered drop independently in registry order using the planet seed, actor ID, chunk, tick and creature drop salt. The inventory and death packet consume the same result, including an empty yield. A food voxel can satisfy one competing claim, and a solid corner blocks feeding and drinking.
 
 ### Voxel-native pathfinding
 

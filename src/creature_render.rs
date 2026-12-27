@@ -1,6 +1,8 @@
+mod burrow;
 mod gait;
 mod sculpt;
 
+use burrow::{Burrow, ring};
 use gait::{Gait, Leg};
 
 use cosmos::actors::ActorId;
@@ -34,6 +36,7 @@ struct SpeciesVoxelModel {
     parts: Vec<BodyPart>,
     legs: Vec<Leg>,
     voxel_scale: f32,
+    speed_m_s: f32,
     centre: Vec3,
     stride: f32,
     breath_hz: f32,
@@ -58,6 +61,7 @@ impl SpeciesVoxelModel {
 }
 
 struct Posture {
+    burrow: Burrow,
     gait: Gait,
     stride: f32,
     phase: f32,
@@ -144,17 +148,6 @@ fn tail(_: &BodyPart, p: &Posture) -> (Quat, Vec3) {
     )
 }
 
-fn ring(part: &BodyPart, p: &Posture) -> (Quat, Vec3) {
-    // The same travelling wave controls lateral displacement and segment tangent.
-    let angle = TAU * (p.phase - part.phase_offset);
-    let flex = 0.1 * part.phase_offset.mul_add(-TAU, p.breath).sin();
-    let bend = angle.sin() * p.motion;
-    (
-        Quat::from_rotation_y(flex.mul_add(0.2, 0.27 * angle.cos() * p.motion)),
-        Vec3::X * bend.mul_add(1.6, flex),
-    )
-}
-
 pub const fn part_body_id(id: ActorId, index: u64) -> u64 {
     CREATURE_BODY_ID_OFFSET + id * PARTS_PER_ACTOR + index
 }
@@ -178,6 +171,7 @@ struct VisualCreatureState {
     species_name: String,
     pos_m: DVec3,
     lead_m: DVec3,
+    burrow: Burrow,
     speed_m_s: f32,
     rotation: Quat,
     walk_phase: f32,
@@ -202,6 +196,7 @@ impl VisualCreatureState {
             species_name: snap.species_name.clone(),
             pos_m: target,
             lead_m: target,
+            burrow: Burrow::new(snap.cover_albedo),
             speed_m_s: 0.0,
             rotation,
             walk_phase: phase,
@@ -269,6 +264,7 @@ impl VisualCreatureState {
             DynamicBodyTransform::new(origin.to_array(), self.rotation.to_array())
                 .with_scale(scale),
             Posture {
+                burrow: self.burrow,
                 gait: model.legs.first().map_or_else(Gait::default, |leg| {
                     Gait::at_speed(self.speed_m_s, gravity_m_s2, leg.hip.y * scale)
                 }),
@@ -295,6 +291,47 @@ impl VisualCreatureState {
         DYNAMIC_BODY_DEFAULT_FLAGS
             | u32::from_le_bytes([0, r.cast_unsigned(), g.cast_unsigned(), b.cast_unsigned()])
     }
+}
+
+fn surface_frame(snap: &CreatureRenderSnapshot, center: [i64; 3]) -> (DVec3, Quat) {
+    let pos = snap.position;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "positions inside the active planetary frame fit in f64 metres"
+    )]
+    let (base, relative) = (
+        DVec3::new(pos.x as f64, pos.y as f64, pos.z as f64),
+        DVec3::new(
+            (pos.x - center[0]) as f64,
+            (pos.y - center[1]) as f64,
+            (pos.z - center[2]) as f64,
+        ),
+    );
+    let up = (relative + 0.5).normalize().as_vec3();
+
+    let vertical = cosmos_core::direction::Direction::radial_up(
+        WorldPos {
+            x: center[0],
+            y: center[1],
+            z: center[2],
+        },
+        pos,
+    );
+    // Enter through the intact face above the sediment. Burrow
+    // articulation handles depth, independently of horizontal travel.
+    let mut target = base + 0.5 - up.as_dvec3() * 0.5;
+    if snap.cover_albedo.is_some() {
+        let (x, y, z) = vertical.offset();
+        target += glam::IVec3::new(x, y, z).as_dvec3();
+    }
+    let facing = if snap.facing == vertical || snap.facing == vertical.opposite() {
+        vertical.surface_direction(cosmos_core::direction::Direction::PosZ)
+    } else {
+        snap.facing
+    };
+    let (x, y, z) = facing.offset();
+    let rotation = surface_rotation(up, glam::IVec3::new(x, y, z).as_vec3());
+    (target, rotation)
 }
 
 fn surface_rotation(up: Vec3, forward: Vec3) -> Quat {
@@ -348,37 +385,7 @@ impl CreatureDynamicRenderer {
         for snap in snapshots {
             seen.insert(snap.id);
             let model = Arc::clone(self.model_for_species(&snap.species_name));
-            let center = atmosphere.planet_center_m;
-            let pos = snap.position;
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "positions inside the active planetary frame fit in f64 metres"
-            )]
-            let (base, relative) = (
-                DVec3::new(pos.x as f64, pos.y as f64, pos.z as f64),
-                DVec3::new(
-                    (pos.x - center[0]) as f64,
-                    (pos.y - center[1]) as f64,
-                    (pos.z - center[2]) as f64,
-                ),
-            );
-            let up = (relative + 0.5).normalize().as_vec3();
-            let target = base + 0.5 - up.as_dvec3() * 0.5;
-            let vertical = cosmos_core::direction::Direction::radial_up(
-                WorldPos {
-                    x: center[0],
-                    y: center[1],
-                    z: center[2],
-                },
-                pos,
-            );
-            let facing = if snap.facing == vertical || snap.facing == vertical.opposite() {
-                vertical.surface_direction(cosmos_core::direction::Direction::PosZ)
-            } else {
-                snap.facing
-            };
-            let (x, y, z) = facing.offset();
-            let rotation = surface_rotation(up, glam::IVec3::new(x, y, z).as_vec3());
+            let (target, rotation) = surface_frame(snap, atmosphere.planet_center_m);
             if self
                 .active
                 .get(&snap.id)
@@ -392,6 +399,24 @@ impl CreatureDynamicRenderer {
                 .entry(snap.id)
                 .or_insert_with(|| VisualCreatureState::new(snap, target, rotation, &model));
             let teleported = state.pos_m.distance_squared(target) > 64.0;
+            let was_concealed = state.burrow.concealed();
+            if teleported {
+                state.burrow = Burrow::new(snap.cover_albedo);
+            } else if snap.cover_albedo.is_some() || state.burrow != Burrow::default() {
+                let stride = model.stride * model.voxel_scale * state.variation.size_scale;
+                if let Some(color) = state
+                    .burrow
+                    .advance(snap.cover_albedo, dt * model.speed_m_s / stride)
+                {
+                    let [a, b, c, d, ..] = state.variation.seed_hash.to_le_bytes();
+                    presenter.queue_particle_emitter(burrow::eject_sand(
+                        target,
+                        rotation * Vec3::Y,
+                        color,
+                        u32::from_le_bytes([a, b, c, d]),
+                    ));
+                }
+            }
             let (root, posture) = state.advance(
                 snap,
                 target,
@@ -400,6 +425,12 @@ impl CreatureDynamicRenderer {
                 dt,
                 atmosphere.surface_gravity_m_s2,
             );
+            if state.burrow.concealed() {
+                if !was_concealed {
+                    remove_parts(presenter, snap.id);
+                }
+                continue;
+            }
             for (index, (geometry, transform)) in (0_u64..).zip(model.posed(root, &posture)) {
                 let body_id = part_body_id(snap.id, index);
                 let update = if teleported {
@@ -540,6 +571,7 @@ mod tests {
 
     fn posture(model: &SpeciesVoxelModel, phase: f32) -> Posture {
         Posture {
+            burrow: Burrow::default(),
             gait: Gait::at_speed(1.0, 1.0, 1.0),
             stride: model.stride,
             phase,
@@ -611,6 +643,34 @@ mod tests {
     }
 
     #[test]
+    fn chitin_plates_stay_connected_during_entry_and_emergence() {
+        let mut renderer = CreatureDynamicRenderer::new();
+        let model = renderer.model_for_species("sand_worm");
+        let mut p = posture(model, 0.0);
+        p.motion = 0.0;
+        for cover in [Some([0.4, 0.2, 0.1]), None] {
+            for _ in 0..60 {
+                let _ = p.burrow.advance(cover, 1.0 / 60.0);
+                let mut previous = None;
+                for plate in &model.parts {
+                    let (rotation, translation) = ring(plate, &p);
+                    let centre = plate.pivot + translation;
+                    if let Some(last) = previous {
+                        // At most one model voxel of separation error at a hinge.
+                        assert!((centre.distance(last) - burrow::SPACING).abs() < 1.0);
+                    }
+                    if p.burrow.concealed() {
+                        assert!(centre.y + burrow::HEAD_RADIUS < 0.0);
+                    }
+                    assert!(rotation.is_normalized());
+                    previous = Some(centre);
+                }
+            }
+            assert_eq!(p.burrow.concealed(), cover.is_some());
+        }
+    }
+
+    #[test]
     fn gait_follows_local_gravity_and_compresses_at_mid_stance() {
         let earth = Gait::at_speed(1.0, 9.806_65, 0.5);
         let moon = Gait::at_speed(1.0, 1.62, 0.5);
@@ -671,6 +731,7 @@ mod tests {
         let model = renderer.model_for_species("wolf");
         let snap = CreatureRenderSnapshot {
             id: 17,
+            cover_albedo: None,
             species_name: "wolf".into(),
             facing: Direction::PosZ,
             position: WorldPos {

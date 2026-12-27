@@ -406,6 +406,66 @@ fn atmosphere_space_starfield_and_distant_planets() {
 }
 
 #[test]
+fn relief_moves_the_horizon_and_surface_data_expires_when_the_planet_changes() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 96, 64);
+    presenter.upload_material_palette(d, q, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::airless());
+    presenter.set_camera_origin(0, 100, 0);
+    presenter.set_camera_offset(0.0, 0.0, 0.0);
+    presenter.set_camera_angles(0.0, -0.25);
+    presenter.set_camera_fov_degrees(60.0);
+    presenter.set_sun_direction(0.0, 1.0, 0.0);
+    // At 100 m above a 2 km sphere the horizon dips 0.31 radians. Raise
+    // the eastern plateau by 75 m so its horizon dips just 0.15 radians.
+    let map = cosmos_render::PlanetSurfaceMap::from_sampler(|[x, _, _]| {
+        if x > 0.0 {
+            ([0.06, 0.35, 0.06], 75.0)
+        } else {
+            ([0.40, 0.06, 0.06], 0.0)
+        }
+    });
+    presenter.upload_planet_surface(q, &map);
+    let (w, h, frame) = presenter.render_and_readback_hdr_buffer(d, q);
+    let config = cosmos_render::ReferenceConfig::default()
+        .with_resolution(w, h)
+        .with_spp(1)
+        .with_max_bounces(1);
+    let traced =
+        cosmos_render::ReferenceRenderer::new(d).render_presenter_scene(d, q, &presenter, &config);
+    let low = mean_rgb(&frame, w, 20, 42, 34, 50);
+    let east = mean_rgb(&frame, w, 64, 30, 76, 34);
+    let west = mean_rgb(&frame, w, 20, 30, 32, 34);
+    assert!(
+        low[0] > low[1] * 4.0 && low[0] > 0.2,
+        "lower ground {low:?}"
+    );
+    assert!(
+        east[1] > east[0] * 4.0 && east[1] > 0.2,
+        "raised plateau {east:?}"
+    );
+    assert!(west[0] < low[0] * 0.1, "sky above lowland {west:?}");
+    let reference = mean_rgb(&traced.pixels, w, 64, 30, 76, 34);
+    assert!(
+        (east[1] / reference[1] - 1.0).abs() < 0.05,
+        "{east:?} vs {reference:?}"
+    );
+    assert!(mean_rgb(&traced.pixels, w, 20, 30, 32, 34)[0] < low[0] * 0.1);
+    presenter.set_atmosphere(PlanetAtmosphereConfig {
+        planet_center_m: [0, -3000, 0],
+        ..PlanetAtmosphereConfig::airless()
+    });
+    let (_, _, space) = presenter.render_and_readback_hdr_buffer(d, q);
+    let switched = mean_rgb(&space, w, 64, 30, 76, 34);
+    assert!(
+        switched[1] < east[1] * 0.1,
+        "previous plateau still visible {switched:?}"
+    );
+}
+
+#[test]
 fn clouds_cumulus_weather_map_and_multi_scattering() {
     let gpu = shared_test_gpu();
     let mut presenter =
@@ -421,13 +481,27 @@ fn clouds_cumulus_weather_map_and_multi_scattering() {
     let clear_weather = vec![WeatherTexel::clear(); 32 * 32];
     presenter.upload_weather_map(&gpu.device, &gpu.queue, 32, 32, &clear_weather);
     let (w, _h, clear_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
-    let clear_mean = mean_rgb(&clear_hdr, w, 16, 12, 80, 52);
+    // The unresolved solar disc can be thousands of times brighter than
+    // the surrounding sky. Test scattering beside it and occultation on it.
+    let beside_disc = |image: &[[f32; 4]]| {
+        let left = mean_rgb(image, w, 16, 12, w / 2 - 2, 52);
+        let right = mean_rgb(image, w, w / 2 + 2, 12, 80, 52);
+        std::array::from_fn::<_, 3, _>(|c| f32::midpoint(left[c], right[c]))
+    };
+    let clear_mean = beside_disc(&clear_hdr);
 
     // 2. Dense cumulus weather map -> bright multi-scattered cloud radiance over sky.
     let cumulus_weather = vec![WeatherTexel::cumulus(0.92, 0.90); 32 * 32];
     presenter.upload_weather_map(&gpu.device, &gpu.queue, 32, 32, &cumulus_weather);
     let (_, _, cumulus_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
-    let cumulus_mean = mean_rgb(&cumulus_hdr, w, 16, 12, 80, 52);
+    let cumulus_mean = beside_disc(&cumulus_hdr);
+    let peak = |image: &[[f32; 4]]| image.iter().map(|p| p[0]).fold(0.0, f32::max);
+    let clear_sun = peak(&clear_hdr);
+    let covered_sun = peak(&cumulus_hdr);
+    assert!(
+        covered_sun < clear_sun,
+        "clouds must attenuate the solar disc: {covered_sun} vs {clear_sun}"
+    );
 
     // Multi-scattered cumulus clouds add bright white/warm radiance (higher R & G than blue sky).
     assert!(
@@ -439,7 +513,7 @@ fn clouds_cumulus_weather_map_and_multi_scattering() {
     //    through cumulus clouds scatters more brightly than looking away from the sun.
     presenter.set_camera_angles(std::f32::consts::PI, 0.65); // Looking away from sun (+Z)
     let (_, _, away_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
-    let away_mean = mean_rgb(&away_hdr, w, 16, 12, 80, 52);
+    let away_mean = beside_disc(&away_hdr);
     let fwd_lum = cumulus_mean[0] + cumulus_mean[1] + cumulus_mean[2];
     let back_lum = away_mean[0] + away_mean[1] + away_mean[2];
     assert!(

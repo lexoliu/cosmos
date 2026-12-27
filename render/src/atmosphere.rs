@@ -20,6 +20,7 @@ use crate::shader::{resolve_includes, sources};
 const SURFACE_FACE_SIZE: u32 = 192;
 
 /// The active planet beyond the resident voxels. RGB is linear albedo.
+///
 /// Alpha encodes the signed height relative to the reference sphere, using
 /// the actual relief of this world to preserve small differences in slope.
 #[derive(Debug)]
@@ -39,8 +40,9 @@ impl PlanetSurfaceMap {
     pub fn from_sampler(sample: impl Fn([f64; 3]) -> ([f32; 3], f32) + Sync) -> Self {
         let edge = SURFACE_FACE_SIZE as usize;
         let texel = |i: usize| {
-            let coord =
-                |k: usize| (2.0 * f64::from(k as u32) + 1.0) / f64::from(SURFACE_FACE_SIZE) - 1.0;
+            let coord = |k: usize| {
+                2.0f64.mul_add(f64::from(k as u32), 1.0) / f64::from(SURFACE_FACE_SIZE) - 1.0
+            };
             let u = coord(i % edge);
             let v = coord((i / edge) % edge);
             // WebGPU cube faces in +X, -X, +Y, -Y, +Z, -Z order.

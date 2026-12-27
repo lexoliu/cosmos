@@ -22,11 +22,13 @@ use cosmos_core::coord::{
 use cosmos_core::direction::Direction;
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::sim::{SimSalt, chunk_rng, rand_core::Rng};
-use cosmos_core::voxel::{MaterialId, VACUUM_MATERIAL_ID};
+use cosmos_core::voxel::{
+    DEFAULT_TEMPERATURE_KELVIN, MaterialId, VACUUM_MATERIAL_ID, Voxel, decode_temperature_kelvin,
+};
 use cosmos_voxel::VoxelWorld;
 
 use crate::active::sort_chunks_morton;
-use crate::fluid::voxel_fluid_species;
+use crate::fluid::{is_gas_voxel, voxel_fluid_species};
 
 /// Default weather update cadence in server ticks (`20 ticks = 1.0 s` at 20 Hz).
 pub const DEFAULT_WEATHER_UPDATE_INTERVAL_TICKS: u64 = 20;
@@ -49,11 +51,11 @@ pub struct WeatherPlanetParams {
     pub radius_m: f64,
     /// Atmosphere height above surface (m).
     pub atmosphere_height_m: f64,
-    /// Axial tilt in radians (tilts spin axis from `+Y` toward `+X`).
+    /// Axial tilt in radians (tilts spin axis from `+Z` toward `+Y`).
     pub axial_tilt_rad: f32,
     /// Sidereal rotation period in seconds (`<= 0.0` disables Coriolis/zonal forcing).
     pub rotation_period_seconds: f32,
-    /// Baseline moisture recharge rate per update step (`kg/(m²·s)`).
+    /// Evaporation rate over exposed liquid water (`kg/(m²·s)`).
     pub evaporation_rate_kg_m2_s: f32,
     /// Column cloud water saturation threshold (`kg/m²`) triggering precipitation.
     pub saturation_threshold_kg_m2: f32,
@@ -176,6 +178,25 @@ impl WeatherState {
             updraft_column: vec![0.0; cells],
             last_updated_tick: 0,
         }
+    }
+
+    /// Seed the global water column at the centre of each latitude/longitude
+    /// cell, with the same spin frame and bin order used by advection.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the atmospheric grid uses 32 × 64 cells"
+    )]
+    pub fn from_climate(spin_axis: Vec3, water_at: impl Fn(Vec3) -> f32) -> Self {
+        let mut state = Self::new();
+        let d_lat = PI / state.lat_bins as f32;
+        let d_lon = TAU / state.lon_bins as f32;
+        for (index, water) in state.cloud_water_column.iter_mut().enumerate() {
+            let lat = ((index / state.lon_bins) as f32 + 0.5).mul_add(d_lat, -FRAC_PI_2);
+            let lon = ((index % state.lon_bins) as f32 + 0.5).mul_add(d_lon, -PI);
+            *water = water_at(lat_lon_to_dir(lat, lon, spin_axis));
+        }
+        state
     }
 
     /// Returns the 3D wind vector (m/s) at `coord`, or `Vec3::ZERO` if not yet computed.
@@ -344,7 +365,7 @@ pub fn step_weather(
     let computed: Vec<(ChunkCoord, Vec3, f32)> = sorted_coords
         .par_iter()
         .map(|&coord| {
-            let (wind, updraft) = compute_chunk_wind_and_updraft(world, coord, config);
+            let (wind, updraft, _) = compute_chunk_wind_and_updraft(world, coord, config);
             (coord, wind, updraft)
         })
         .collect();
@@ -379,6 +400,9 @@ pub fn step_weather_world(
     }
 
     let planet = config.planet.unwrap_or_default();
+    if planet.atmosphere_height_m <= 0.0 {
+        return WeatherStepStats::default();
+    }
     let spin_axis = planet.spin_axis();
     let dt_weather = config.dt_seconds * (interval as f32);
     let sorted_coords = sort_chunks_morton(active);
@@ -393,29 +417,26 @@ pub fn step_weather_world(
         state.updraft.insert(sample.coord, sample.updraft_m_s);
     }
 
-    let mut bin_updraft_accum: Vec<(f32, u32)> = vec![(0.0, 0); state.lat_bins * state.lon_bins];
+    let mut forcing = vec![(0.0_f32, 0.0_f32, 0_u32); state.lat_bins * state.lon_bins];
 
-    if planet.evaporation_rate_kg_m2_s > 0.0 && dt_weather > 0.0 {
-        let base_evap = planet.evaporation_rate_kg_m2_s * dt_weather;
-        for cell in &mut state.cloud_water_column {
-            *cell = (*cell + base_evap).min(planet.max_cloud_water_kg_m2);
-        }
-    }
-
+    // Each column exchanges water through its exposed surface. A deeper
+    // reservoir or an additional stack of dry chunks does not increase flux.
     for sample in &chunk_samples {
         let (li, lo) = dir_to_grid_bin(sample.r_hat, spin_axis, state.lat_bins, state.lon_bins);
         let idx = li * state.lon_bins + lo;
-        if sample.water_evap_kg_m2 > 0.0 {
-            state.cloud_water_column[idx] = (state.cloud_water_column[idx]
-                + sample.water_evap_kg_m2)
-                .min(planet.max_cloud_water_kg_m2);
-        }
-        bin_updraft_accum[idx].0 += sample.updraft_m_s;
-        bin_updraft_accum[idx].1 += 1;
+        let (area, updraft, count) = &mut forcing[idx];
+        *area += sample.water_fraction;
+        *updraft += sample.updraft_m_s;
+        *count += 1;
     }
 
-    for (idx, (sum_u, count)) in bin_updraft_accum.into_iter().enumerate() {
+    for (idx, (area, sum_u, count)) in forcing.into_iter().enumerate() {
         if count > 0 {
+            let exposure = area / count as f32;
+            let water = &mut state.cloud_water_column[idx];
+            *water = (exposure * planet.evaporation_rate_kg_m2_s.max(0.0))
+                .mul_add(dt_weather, *water)
+                .min(planet.max_cloud_water_kg_m2);
             let chunk_avg = sum_u / (count as f32);
             state.updraft_column[idx] = state.updraft_column[idx].max(chunk_avg);
         }
@@ -457,7 +478,7 @@ pub fn step_weather_world(
             let v = (rng.next_u64() as usize % CHUNK_SIZE) as u8;
 
             let Some((drop_pos, local_temp_k)) =
-                find_top_atmosphere_cell(world, sample.coord, up_dir, u, v, sample.mean_temp_k)
+                find_top_atmosphere_cell(world, materials, sample, up_dir, u, v)
             else {
                 continue;
             };
@@ -506,7 +527,7 @@ struct ChunkWeatherSample {
     wind: Vec3,
     updraft_m_s: f32,
     mean_temp_k: f32,
-    water_evap_kg_m2: f32,
+    water_fraction: f32,
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -517,24 +538,13 @@ fn sample_chunk_weather(
     config: WeatherStepConfig,
     planet: WeatherPlanetParams,
 ) -> ChunkWeatherSample {
-    let (wind, updraft_m_s) = compute_chunk_wind_and_updraft(world, coord, config);
-    let mean_temp_k = average_chunk_temperature(world, coord);
+    let (wind, updraft_m_s, mean_temp_k) = compute_chunk_wind_and_updraft(world, coord, config);
     let r_hat = chunk_radial_unit(coord, planet.center);
 
-    let water_id = materials.id_of("water");
-    let mut water_voxels = 0usize;
-    if let (Some(chunk), Some(wid)) = (world.get_chunk(coord), water_id) {
-        for index in 0..CHUNK_VOLUME {
-            let local = LocalPos::from_index(index);
-            let voxel = chunk.get(local);
-            if voxel_fluid_species(voxel, materials) == Some(wid) {
-                water_voxels += 1;
-            }
-        }
-    }
-    let water_evap_kg_m2 = if water_voxels > 0 {
-        let coverage = (water_voxels as f32 / (CHUNK_SIZE * CHUNK_SIZE) as f32).min(1.0);
-        coverage * planet.evaporation_rate_kg_m2_s.max(0.0) * 2.0
+    let water_fraction = if planet.evaporation_rate_kg_m2_s > 0.0 {
+        materials.id_of("water").map_or(0.0, |water_id| {
+            exposed_water_fraction(world, coord, dominant_direction(r_hat), materials, water_id)
+        })
     } else {
         0.0
     };
@@ -545,7 +555,7 @@ fn sample_chunk_weather(
         wind,
         updraft_m_s,
         mean_temp_k,
-        water_evap_kg_m2,
+        water_fraction,
     }
 }
 
@@ -553,7 +563,7 @@ fn compute_chunk_wind_and_updraft(
     world: &VoxelWorld,
     coord: ChunkCoord,
     config: WeatherStepConfig,
-) -> (Vec3, f32) {
+) -> (Vec3, f32, f32) {
     let center_temp = average_chunk_temperature(world, coord);
     let grad_x = average_chunk_temperature(
         world,
@@ -595,13 +605,10 @@ fn compute_chunk_wind_and_updraft(
         },
     );
 
-    let thermal_bias = (center_temp - 293.0) * 0.001;
-    let raw_thermal =
-        Vec3::new(-grad_x, thermal_bias - grad_y, -grad_z) * config.convection_constant;
-    let updraft = ((center_temp - 293.0) * config.updraft_gain).max(0.0);
-
+    let raw_thermal = -Vec3::new(grad_x, grad_y, grad_z) * config.convection_constant;
+    let updraft = ((center_temp - DEFAULT_TEMPERATURE_KELVIN) * config.updraft_gain).max(0.0);
     let Some(planet) = config.planet else {
-        return (raw_thermal, updraft);
+        return (raw_thermal, updraft, center_temp);
     };
 
     let r_hat = chunk_radial_unit(coord, planet.center);
@@ -610,7 +617,7 @@ fn compute_chunk_wind_and_updraft(
     let combined = planetary_wind + raw_thermal;
     let tangent_wind = combined - r_hat * combined.dot(r_hat);
     let radial_thermal = raw_thermal.dot(r_hat).max(0.0);
-    (tangent_wind, updraft + radial_thermal)
+    (tangent_wind, updraft + radial_thermal, center_temp)
 }
 
 /// Evaluates three-cell Coriolis/latitudinal tangent wind (m/s) on a rotating tilted planet.
@@ -737,34 +744,118 @@ fn classify_precipitation(
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn find_top_atmosphere_cell(
+fn column_top(dir: Direction, u: u8, v: u8) -> LocalPos {
+    let last = (CHUNK_SIZE - 1) as u8;
+    match dir {
+        Direction::PosY => LocalPos::new(u, last, v),
+        Direction::NegY => LocalPos::new(u, 0, v),
+        Direction::PosX => LocalPos::new(last, u, v),
+        Direction::NegX => LocalPos::new(0, u, v),
+        Direction::PosZ => LocalPos::new(u, v, last),
+        Direction::NegZ => LocalPos::new(u, v, 0),
+    }
+}
+
+fn open_air(voxel: Voxel, materials: &MaterialRegistry) -> bool {
+    voxel_fluid_species(voxel, materials).map_or(voxel.material == VACUUM_MATERIAL_ID, |species| {
+        is_gas_voxel(voxel, species, materials)
+    })
+}
+
+/// The outermost surface in the resident column. Start above any loaded
+/// canopy or roof and walk inward, never searching for air below a solid.
+fn exterior_surface(
     world: &VoxelWorld,
+    materials: &MaterialRegistry,
     coord: ChunkCoord,
-    up_dir: Direction,
+    up: Direction,
     u: u8,
     v: u8,
-    fallback_temp_k: f32,
-) -> Option<(WorldPos, f32)> {
-    let chunk = world.get_chunk(coord)?;
-    let max_idx = (CHUNK_SIZE - 1) as u8;
-
-    for step in 0..CHUNK_SIZE as u8 {
-        let local = match up_dir {
-            Direction::PosY => LocalPos::new(u, max_idx - step, v),
-            Direction::NegY => LocalPos::new(u, step, v),
-            Direction::PosX => LocalPos::new(max_idx - step, u, v),
-            Direction::NegX => LocalPos::new(step, u, v),
-            Direction::PosZ => LocalPos::new(u, v, max_idx - step),
-            Direction::NegZ => LocalPos::new(u, v, step),
-        };
-        let voxel = chunk.get(local);
-        if voxel.material == VACUUM_MATERIAL_ID {
-            let t = voxel.temperature_kelvin();
-            let eff_t = if t > 0.0 { t } else { fallback_temp_k };
-            return Some((coord.to_world_pos(local), eff_t));
+) -> Option<(WorldPos, Voxel)> {
+    let top = coord.to_world_pos(column_top(up, u, v));
+    let mut pos = top;
+    let mut height = 0;
+    while world
+        .get_chunk(up.surface_offset(pos, 0, 1, 0).to_chunk_and_local().0)
+        .is_some()
+    {
+        pos = up.surface_offset(pos, 0, CHUNK_SIZE_I64, 0);
+        height += CHUNK_SIZE_I64;
+    }
+    for step in 0..(height + CHUNK_SIZE_I64) {
+        let contact = up.surface_offset(pos, 0, -step, 0);
+        let cell = world.get_voxel(contact);
+        if !open_air(cell, materials) {
+            return Some((contact, cell));
         }
     }
     None
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a chunk face contains 1024 cells"
+)]
+fn exposed_water_fraction(
+    world: &VoxelWorld,
+    coord: ChunkCoord,
+    up: Direction,
+    materials: &MaterialRegistry,
+    water_id: MaterialId,
+) -> f32 {
+    let Some(chunk) = world.get_chunk(coord) else {
+        return 0.0;
+    };
+    let Some(ext) = chunk.ext.as_deref() else {
+        return 0.0;
+    };
+    let mut exposed = 0_u32;
+    for (index, &species) in ext.fluid_type.iter().enumerate() {
+        if species != water_id || ext.fluid_level[index] == 0 {
+            continue;
+        }
+        let local = LocalPos::from_index(index);
+        let p = coord.to_world_pos(local);
+        let above = up.surface_offset(p, 0, 1, 0);
+        if !open_air(world.get_voxel(above), materials) {
+            continue;
+        }
+        let (u, v) = match up {
+            Direction::PosX | Direction::NegX => (local.y, local.z),
+            Direction::PosY | Direction::NegY => (local.x, local.z),
+            Direction::PosZ | Direction::NegZ => (local.x, local.y),
+        };
+        if let Some((surface, cell)) = exterior_surface(world, materials, coord, up, u, v)
+            && surface == p
+            && cell.temperature_kelvin() >= FREEZING_POINT_WATER_K
+        {
+            exposed += 1;
+        }
+    }
+    exposed as f32 / (CHUNK_SIZE * CHUNK_SIZE) as f32
+}
+
+fn find_top_atmosphere_cell(
+    world: &VoxelWorld,
+    materials: &MaterialRegistry,
+    sample: &ChunkWeatherSample,
+    up: Direction,
+    u: u8,
+    v: u8,
+) -> Option<(WorldPos, f32)> {
+    let (surface, _) = exterior_surface(world, materials, sample.coord, up, u, v)?;
+    let pos = up.surface_offset(surface, 0, 1, 0);
+    let (coord, local) = pos.to_chunk_and_local();
+    let air = world.get_chunk(coord)?.get(local);
+    let temperature = air.temperature_kelvin();
+    Some((
+        pos,
+        if temperature > 0.0 {
+            temperature
+        } else {
+            sample.mean_temp_k
+        },
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -791,11 +882,11 @@ fn inject_precipitation_voxel(
             let add = rain_level.max(1);
             cell.material = VACUUM_MATERIAL_ID;
             cell.fluid_type = wid;
-            cell.fluid_level = cell.fluid_level.saturating_add(add);
+            cell.fluid_level = add;
             cell.set_temperature_kelvin(temp_k.max(FREEZING_POINT_WATER_K));
         }
         PrecipitationKind::Snow => {
-            let Some(mat_id) = snow_id.or(ice_id).or(water_id) else {
+            let Some(mat_id) = snow_id else {
                 return false;
             };
             cell.material = mat_id;
@@ -805,7 +896,7 @@ fn inject_precipitation_voxel(
             cell.set_temperature_kelvin(temp_k.clamp(1.0, FREEZING_POINT_WATER_K - 1.0));
         }
         PrecipitationKind::Hail => {
-            let Some(mat_id) = ice_id.or(snow_id).or(water_id) else {
+            let Some(mat_id) = ice_id else {
                 return false;
             };
             cell.material = mat_id;
@@ -917,14 +1008,17 @@ fn wrap_lon(lon: f32) -> f32 {
 
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn average_chunk_temperature(world: &VoxelWorld, coord: ChunkCoord) -> f32 {
-    let Some(chunk) = world.get_chunk(coord) else {
-        return 293.0;
+    let Some(ext) = world
+        .get_chunk(coord)
+        .and_then(|chunk| chunk.ext.as_deref())
+    else {
+        return DEFAULT_TEMPERATURE_KELVIN;
     };
-    let mut total = 0.0f64;
-    for index in 0..CHUNK_VOLUME {
-        let local = LocalPos::from_index(index);
-        total += f64::from(chunk.get(local).temperature_kelvin());
-    }
+    let total: f64 = ext
+        .temperature
+        .iter()
+        .map(|&raw| f64::from(decode_temperature_kelvin(raw)))
+        .sum();
     (total / CHUNK_VOLUME as f64) as f32
 }
 

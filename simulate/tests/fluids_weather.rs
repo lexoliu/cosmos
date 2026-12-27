@@ -18,7 +18,7 @@ use cosmos_simulate::{
 use cosmos_voxel::VoxelWorld;
 use glam::Vec3;
 
-/// Loads the canonical 37-material SI registry from `assets/materials.toml`.
+/// Loads the canonical SI registry from `assets/materials.toml`.
 fn canonical_si_materials() -> MaterialRegistry {
     MaterialRegistry::from_toml_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -916,13 +916,129 @@ fn granular_falls_radially_inward_across_all_six_planetary_hemispheres() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+fn weather_exchanges_moisture_only_across_an_exposed_liquid_surface() {
+    let materials = canonical_si_materials();
+    let water = materials.id_of("water").unwrap();
+    let ice = materials.id_of("ice").unwrap();
+    let stone = materials.id_of("stone").unwrap();
+    let coord = ChunkCoord { x: 0, y: 156, z: 0 };
+    let roof = ChunkCoord {
+        y: coord.y + 1,
+        ..coord
+    };
+    let mut world = VoxelWorld::new();
+    let planet = WeatherPlanetParams {
+        rotation_period_seconds: 0.0,
+        ..WeatherPlanetParams::starter()
+    };
+    let mut weather = WeatherState::new();
+    let update = |world: &mut VoxelWorld, weather: &mut WeatherState, seconds: f32| {
+        let cfg = WeatherStepConfig {
+            planet: Some(planet),
+            dt_seconds: seconds,
+            update_interval_ticks: 1,
+            ..WeatherStepConfig::default()
+        };
+        step_weather_world(world, &[coord], &materials, weather, cfg, 1)
+    };
+    let moisture = |weather: &WeatherState| {
+        weather
+            .snapshot()
+            .cloud_water_column
+            .into_iter()
+            .sum::<f32>()
+    };
+    let layer = |world: &mut VoxelWorld, coord, height, voxel| {
+        let chunk = world.get_or_create_chunk(coord);
+        for x in 0..32 {
+            for z in 0..32 {
+                let _ = chunk.set(LocalPos::new(x, height, z), voxel);
+            }
+        }
+    };
+    let liquid = Voxel::VACUUM
+        .with_fluid(water, 255)
+        .with_temperature_kelvin(298.0);
+    layer(&mut world, coord, 2, liquid);
+    update(&mut world, &mut weather, 0.5);
+    let half = moisture(&weather);
+    assert!(0.5f32.mul_add(-planet.evaporation_rate_kg_m2_s, half).abs() < 1e-5);
+    layer(&mut world, coord, 3, liquid);
+    weather.set_all_cloud_water(0.0);
+    update(&mut world, &mut weather, 1.0);
+    assert!(2.0f32.mul_add(-half, moisture(&weather)).abs() < 1e-5);
+    weather.set_all_cloud_water(0.0);
+    layer(&mut world, coord, 4, Voxel::solid(ice));
+    update(&mut world, &mut weather, 1.0);
+    assert!(moisture(&weather) < 1e-6);
+    layer(&mut world, coord, 4, Voxel::VACUUM);
+    layer(&mut world, roof, 8, Voxel::solid(stone));
+    update(&mut world, &mut weather, 1.0);
+    assert!(moisture(&weather) < 1e-6);
+    weather.set_all_cloud_water(2.0);
+    let stats = update(&mut world, &mut weather, 1.0);
+    assert_ne!(stats.events, [] as [cosmos_simulate::PrecipitationEvent; 0]);
+    for event in stats.events {
+        let (chunk, local) = event.pos.to_chunk_and_local();
+        assert_eq!(chunk, roof);
+        assert_eq!(local.y, 9);
+    }
+}
+
+fn build_weather_world(
+    materials: &MaterialRegistry,
+    warm: ChunkCoord,
+    cold: ChunkCoord,
+    storm: ChunkCoord,
+) -> VoxelWorld {
+    let mut world = VoxelWorld::new();
+    let air = materials.id_of("air").expect("air");
+    let rock = materials.id_of("stone").expect("stone");
+    for (coord, temp_k) in [(warm, 295.0), (cold, 255.0), (storm, 295.0)] {
+        let chunk = world.get_or_create_chunk(coord);
+        let air_voxel = Voxel::VACUUM
+            .with_fluid(air, 128)
+            .with_temperature_kelvin(temp_k)
+            .with_pressure_pascal(STANDARD_ATMOSPHERE_PASCAL);
+        for idx in 0..CHUNK_VOLUME {
+            let local = LocalPos::from_index(idx);
+            let floor = (coord == warm && local.y == 0)
+                || (coord == cold && local.x == 0)
+                || (coord == storm && local.z == 0);
+            let cell = if floor {
+                Voxel::solid(rock).with_temperature_kelvin(temp_k)
+            } else {
+                air_voxel
+            };
+            let _ = chunk.set(local, cell);
+        }
+    }
+    world
+}
+
+fn weather_digest(world: &VoxelWorld, snap: &cosmos_simulate::WeatherSnapshot) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&world_blake3_digest(world));
+    for val in &snap.cloud_water_column {
+        hasher.update(&val.to_bits().to_le_bytes());
+    }
+    for (c, w) in &snap.wind_vectors {
+        hasher.update(&c.x.to_le_bytes());
+        hasher.update(&c.y.to_le_bytes());
+        hasher.update(&c.z.to_le_bytes());
+        hasher.update(&w.x.to_bits().to_le_bytes());
+        hasher.update(&w.y.to_bits().to_le_bytes());
+        hasher.update(&w.z.to_bits().to_le_bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
+
+#[test]
 fn cpu_weather_20_tick_cadence_rain_snow_hail_and_snapshot_determinism() {
     let materials = canonical_si_materials();
     let water = materials.id_of("water").expect("water");
     let snow = materials.id_of("snow").expect("snow");
     let ice = materials.id_of("ice").expect("ice");
-    let air = materials.id_of("air").expect("air");
 
     let planet = WeatherPlanetParams::starter();
     let spin_axis = planet.spin_axis();
@@ -930,28 +1046,9 @@ fn cpu_weather_20_tick_cadence_rain_snow_hail_and_snapshot_determinism() {
     let cold_coord = ChunkCoord { x: 156, y: 0, z: 0 };
     let storm_coord = ChunkCoord { x: 0, y: 0, z: 156 };
 
-    let build_weather_world = || {
-        let mut world = VoxelWorld::new();
-        for &(coord, temp_k) in &[
-            (warm_coord, 295.0_f32),
-            (cold_coord, 255.0_f32),
-            (storm_coord, 295.0_f32),
-        ] {
-            let chunk = world.get_or_create_chunk(coord);
-            let air_voxel = Voxel::VACUUM
-                .with_fluid(air, 128)
-                .with_temperature_kelvin(temp_k)
-                .with_pressure_pascal(STANDARD_ATMOSPHERE_PASCAL);
-            for idx in 0..CHUNK_VOLUME {
-                let _ = chunk.set(LocalPos::from_index(idx), air_voxel);
-            }
-        }
-        world
-    };
-
     let run_weather = |threads: usize| {
         run_on_pool(threads, || {
-            let mut world = build_weather_world();
+            let mut world = build_weather_world(&materials, warm_coord, cold_coord, storm_coord);
             let mut weather_state = WeatherState::new();
             weather_state.set_all_cloud_water(3.0);
             weather_state.set_updraft_at_dir(Vec3::Z, spin_axis, 14.0);
@@ -1013,7 +1110,19 @@ fn cpu_weather_20_tick_cadence_rain_snow_hail_and_snapshot_determinism() {
                     .iter()
                     .any(|e| e.kind == PrecipitationKind::Hail)
             );
-            assert!(total_fluid_levels(&world, water) > 0);
+            assert_eq!(
+                total_fluid_levels(&world, water),
+                stats_20.rain_injected as u64 * u64::from(config.rain_drop_fluid_level),
+                "rain must not turn the previous gas fill into liquid"
+            );
+            for event in &stats_20.events {
+                let (coord, local) = event.pos.to_chunk_and_local();
+                assert!(
+                    (coord == warm_coord && local.y == 1)
+                        || (coord == cold_coord && local.x == 1)
+                        || (coord == storm_coord && local.z == 1)
+                );
+            }
             assert!(total_solid_count(&world, snow) > 0);
             assert!(total_solid_count(&world, ice) > 0);
 
@@ -1021,20 +1130,7 @@ fn cpu_weather_20_tick_cadence_rain_snow_hail_and_snapshot_determinism() {
             assert_eq!(snap.tick, DEFAULT_WEATHER_UPDATE_INTERVAL_TICKS);
             assert_eq!(snap.wind_vectors.len(), 3);
 
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(&world_blake3_digest(&world));
-            for val in &snap.cloud_water_column {
-                hasher.update(&val.to_bits().to_le_bytes());
-            }
-            for (c, w) in &snap.wind_vectors {
-                hasher.update(&c.x.to_le_bytes());
-                hasher.update(&c.y.to_le_bytes());
-                hasher.update(&c.z.to_le_bytes());
-                hasher.update(&w.x.to_bits().to_le_bytes());
-                hasher.update(&w.y.to_bits().to_le_bytes());
-                hasher.update(&w.z.to_bits().to_le_bytes());
-            }
-            *hasher.finalize().as_bytes()
+            weather_digest(&world, &snap)
         })
     };
 

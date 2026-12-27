@@ -326,7 +326,7 @@ fn restir_trace_light_visibility_static(
         return false;
     }
 
-    let hit = trace_static_scene_vis(origin, dir, dist + 0.05);
+    let hit = trace_static_scene_vis(origin, dir, dist + 0.05, false);
     if (!hit.hit) {
         return true;
     }
@@ -375,7 +375,7 @@ fn restir_trace_light_visibility(
         return false;
     }
 
-    let hit = trace_scene_solid(origin, dir, dist + 0.05);
+    let hit = trace_scene_solid(origin, dir, dist + 0.05, false);
     if (!hit.hit) {
         return true;
     }

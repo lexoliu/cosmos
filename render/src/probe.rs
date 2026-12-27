@@ -19,7 +19,7 @@ use bytemuck::{Pod, Zeroable};
 
 /// What the view ray hit, as written by `raymarch.wgsl`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct InteractionProbe {
     /// World-space X coordinate of the hit voxel.
     pub hit_x: i32,
@@ -39,12 +39,8 @@ pub struct InteractionProbe {
     pub material: u32,
     /// Non-zero when the centre view ray intersected a solid voxel.
     pub has_hit: u32,
-    /// Trailing 16-byte WGSL struct alignment padding.
-    #[expect(
-        clippy::pub_underscore_fields,
-        reason = "ABI padding matching WGSL InteractionProbe"
-    )]
-    pub _padding: [u32; 3],
+    /// Fractional contact point in the hit voxel, for visibility checks.
+    pub hit_offset: [f32; 3],
 }
 
 impl InteractionProbe {
@@ -62,7 +58,7 @@ impl InteractionProbe {
             face: 0,
             material: 0,
             has_hit: 0,
-            _padding: [0; 3],
+            hit_offset: [0.0; 3],
         }
     }
 

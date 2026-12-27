@@ -371,6 +371,75 @@ fn dynamic_body_casts_directional_shadow_onto_static_terrain_and_shadow_tracks_m
 }
 
 #[test]
+fn moving_body_blocks_skylight_and_releases_the_contact_patch() {
+    let gpu = create_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut palette = test_palette();
+    palette[1].albedo_roughness = [0.03, 0.03, 0.03, 0.9];
+    let mut presenter = ComputePresenter::new(device, wgpu::TextureFormat::Rgba16Float, 96, 64);
+    presenter.upload_material_palette(device, queue, &palette);
+    presenter.set_temporal_upscaling_enabled(false);
+    let mut builder = S64Builder::new();
+    let floor = builder.build_for_chunk_material(&box_chunk(0, 32, 0, 4, 0, 32, 4));
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &floor)
+        .unwrap();
+    presenter.flush_scene_arena(device, queue);
+
+    // View the floor through a 20 cm gap. Grazing sunlight enters from +X
+    // under the body in both poses, so only indirect visibility changes.
+    presenter.set_camera_origin(16, 4, -12);
+    presenter.set_camera_offset(0.0, 0.16, 0.0);
+    presenter.set_camera_angles(0.0, -0.16);
+    presenter.set_sun_direction(1.0, 0.025, 0.0);
+    let pose =
+        |x| DynamicBodyTransform::new([x, 4.20, -13.625], [0.0, 0.0, 0.0, 1.0]).with_scale(0.125);
+    presenter
+        .upsert_dynamic_body_chunks(
+            1,
+            pose(18.0),
+            DYNAMIC_BODY_DEFAULT_FLAGS,
+            [(
+                ChunkCoord { x: 0, y: 0, z: 0 },
+                &*box_chunk(0, 10, 0, 2, 0, 10, 1),
+            )],
+        )
+        .unwrap();
+    let mut frame = 0;
+    let mut patch = |x| {
+        presenter.set_dynamic_body_transform(1, pose(x)).unwrap();
+        let mut sum = 0.0;
+        // Average four frames over the middle 12x4 pixels, allowing the
+        // temporal denoiser to settle after each descriptor-only movement.
+        for i in 0..12 {
+            presenter.set_frame_index(frame);
+            frame += 1;
+            let (width, _, pixels) = presenter.render_and_readback_hdr_shaded(device, queue);
+            if i >= 8 {
+                for y in 30..34 {
+                    for col in 42..54 {
+                        sum += luminance(pixels[(y * width + col) as usize]);
+                    }
+                }
+            }
+        }
+        sum / (4.0 * 12.0 * 4.0)
+    };
+    let open = patch(18.0);
+    let covered = patch(15.375);
+    let clear = patch(18.0);
+    drop(gpu);
+    assert!(
+        open > 0.0 && covered < open * 0.8,
+        "open={open} under body={covered} clear={clear}"
+    );
+    assert!(
+        clear > open * 0.8,
+        "contact shadow stayed after the body left: {open} -> {covered} -> {clear}"
+    );
+}
+
+#[test]
 fn dynamic_body_receives_shadows_from_static_terrain_and_other_dynamic_bodies() {
     let gpu = create_test_gpu();
     let palette = test_palette();

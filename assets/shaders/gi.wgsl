@@ -54,6 +54,9 @@ const GI_SPATIAL_RADIUS_HALF_PX: f32 = 8.0;
 const GI_KIND_EMPTY: f32 = 0.0;
 const GI_KIND_SURFACE: f32 = 1.0;
 const GI_KIND_SKY: f32 = 2.0;
+// Unlike a static surface, a secondary hit on an articulated part has no
+// stable world-space position on the next frame.
+const GI_KIND_DYNAMIC: f32 = 3.0;
 
 /// Workgroup-shared bounce emissive candidate tile (208 bytes of shared memory).
 var<workgroup> wg_gi_lights: array<EmissiveLight, 4>;
@@ -119,7 +122,7 @@ fn sample_cosine_hemisphere(n: vec3<f32>, seed: vec2<f32>) -> vec3<f32> {
 
 /// Unit incoming direction from visible point `x_v` toward GI sample `r`.
 fn gi_sample_dir(x_v: vec3<f32>, r: GiReservoir) -> vec3<f32> {
-    if (r.sample_pos_kind.w > 1.5) {
+    if (r.sample_pos_kind.w == GI_KIND_SKY) {
         return normalize(r.sample_pos_kind.xyz);
     }
     let d = r.sample_pos_kind.xyz - x_v;
@@ -136,7 +139,7 @@ fn gi_target_pdf(x_v: vec3<f32>, n_v: vec3<f32>, r: GiReservoir) -> f32 {
     if (lum <= 0.0) {
         return 0.0;
     }
-    if (r.sample_pos_kind.w > 1.5) {
+    if (r.sample_pos_kind.w == GI_KIND_SKY) {
         let wi = normalize(r.sample_pos_kind.xyz);
         let cos_v = max(dot(n_v, wi), 0.0);
         return lum * cos_v;
@@ -164,7 +167,7 @@ fn gi_shift_jacobian(x_c: vec3<f32>, x_q: vec3<f32>, r: GiReservoir) -> f32 {
         return 0.0;
     }
     // Infinite-distance sky direction shifts with unit Jacobian.
-    if (r.sample_pos_kind.w > 1.5) {
+    if (r.sample_pos_kind.w == GI_KIND_SKY) {
         return 1.0;
     }
     let x_s = r.sample_pos_kind.xyz;
@@ -330,7 +333,7 @@ fn eval_bounce_radiance(
 fn gi_sample_visible(x_v: vec3<f32>, n_v: vec3<f32>, r: GiReservoir) -> bool {
     let eps = max(2e-3, length(x_v - camera_origin()) * 2e-5);
     let origin = x_v + n_v * eps;
-    if (r.sample_pos_kind.w > 1.5) {
+    if (r.sample_pos_kind.w == GI_KIND_SKY) {
         let dir = normalize(r.sample_pos_kind.xyz);
         if (dot(n_v, dir) <= 0.0) {
             return false;
@@ -396,7 +399,7 @@ fn reproject_gi_reservoir(
     if (dot(p_n_v, prev_n) > 0.9 && depth_rel < 0.08) {
         let prev = gi_reservoirs_in[gi_reservoir_index(prev_coord)];
         let m_prev = min(prev.sample_normal_m.w, max_m);
-        if (m_prev > 0.0) {
+        if (m_prev > 0.0 && prev.sample_pos_kind.w != GI_KIND_DYNAMIC) {
             *out_prev = prev;
             return m_prev;
         }
@@ -452,7 +455,7 @@ fn run_gi_initial_temporal(
     let dir = sample_cosine_hemisphere(p.n_v, rnd_ray);
     let eps = max(2e-3, p.depth * 2e-5);
     let origin = p.x_v + p.n_v * eps;
-    let hit = trace_static_scene_gi(origin, dir, GI_MAX_DISTANCE);
+    let hit = trace_scene_gi(origin, dir, GI_MAX_DISTANCE);
 
     var curr = restir_empty_gi_reservoir();
     let cos_v = max(dot(p.n_v, dir), 1e-4);
@@ -462,7 +465,8 @@ fn run_gi_initial_temporal(
         let n_s = normalize(hit.normal);
         let bounce_rad = eval_bounce_radiance(x_s, n_s, hit.material, rnd_bounce);
         let has_energy = restir_luminance(bounce_rad) > 0.0;
-        curr.sample_pos_kind = vec4<f32>(x_s, GI_KIND_SURFACE);
+        let kind = select(GI_KIND_SURFACE, GI_KIND_DYNAMIC, hit.body_index != SCENE_NO_BODY);
+        curr.sample_pos_kind = vec4<f32>(x_s, kind);
         curr.sample_normal_m = vec4<f32>(n_s, 1.0);
         curr.radiance_w = vec4<f32>(bounce_rad, select(0.0, RESTIR_PI / cos_v, has_energy));
     } else {
@@ -668,6 +672,18 @@ fn run_gi_spatial_and_resolve(
         }
     }
 
+    // A moving part may now mask the sky or an older bounce. Test the
+    // winning segment against the current BVH even when the primary is static.
+    if ((params.target_voxel_active & 2u) != 0u && final_r.radiance_w.w > 0.0) {
+        let wi = gi_sample_dir(p.x_v, final_r);
+        let eps = max(2e-3, p.depth * 2e-5);
+        let limit = select(distance(final_r.sample_pos_kind.xyz, p.x_v) - 2.0 * eps,
+                           GI_MAX_DISTANCE, final_r.sample_pos_kind.w == GI_KIND_SKY);
+        let flags = DYNAMIC_BODY_FLAG_ACTIVE | DYNAMIC_BODY_FLAG_CAST_SHADOWS;
+        if (trace_dynamic_bodies(p.x_v + p.n_v * eps, wi, limit, flags, true).hit) {
+            final_r.radiance_w.w = 0.0;
+        }
+    }
     gi_reservoirs_out[out_idx] = final_r;
 
     var irradiance = vec3<f32>(0.0);

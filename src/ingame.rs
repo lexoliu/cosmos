@@ -290,45 +290,47 @@ struct CreatureState {
     activity: HabitatState,
 }
 
-fn resolve_clear_spawn_stand(world: &GameWorld, spawn: WorldPos) -> WorldPos {
-    let is_clear_ground = |pos: WorldPos| {
-        let voxels = world.voxels();
-        let below = voxels.get_voxel(WorldPos {
-            x: pos.x,
-            y: pos.y - 1,
-            z: pos.z,
-        });
-        let feet = voxels.get_voxel(pos);
-        let head = voxels.get_voxel(WorldPos {
-            x: pos.x,
-            y: pos.y + 1,
-            z: pos.z,
-        });
-        let sky = voxels.get_voxel(WorldPos {
-            x: pos.x,
-            y: pos.y + 2,
-            z: pos.z,
-        });
-        below.material != 0 && feet.material == 0 && head.material == 0 && sky.material == 0
+fn resolve_clear_spawn_stand(
+    world: &GameWorld,
+    planet: &PlanetDef,
+    materials: &MaterialRegistry,
+    spawn: WorldPos,
+) -> WorldPos {
+    use cosmos_engine::player_sim::{body::Immersion, is_solid_voxel};
+
+    let voxels = world.voxels();
+    let clear = |pos| {
+        !is_solid_voxel(voxels, materials, pos)
+            && Immersion::liquid_height(&voxels.get_voxel(pos), materials).is_none()
     };
-    if is_clear_ground(spawn) {
-        return spawn;
-    }
-    for radius in 1_i64..=12 {
-        for (dx, dz) in spiral_ring(radius) {
-            for dy in -4_i64..=8 {
-                let candidate = WorldPos {
-                    x: spawn.x + dx,
-                    y: spawn.y + dy,
-                    z: spawn.z + dz,
-                };
-                if is_clear_ground(candidate) {
-                    return candidate;
+    let up = planet.surface_up(spawn);
+    // Prefer the authored column, then nearby stands on the same surface.
+    // A single empty shaft can put the player's face against a trunk. Leave
+    // a body-width of clearance on all sides without cutting down vegetation.
+    let mut sheltered = None;
+    for radius in 0..=12 {
+        for (east, north) in spiral_ring(radius) {
+            for height in -4..=8 {
+                let pos = up.surface_offset(spawn, east, height, north);
+                let local = planet.surface_up(pos);
+                if !is_solid_voxel(voxels, materials, local.surface_offset(pos, 0, -1, 0))
+                    || !(0..=2).all(|h| clear(local.surface_offset(pos, 0, h, 0)))
+                {
+                    continue;
+                }
+                sheltered.get_or_insert(pos);
+                let open = (-1..=1).all(|x| {
+                    (-1..=1).all(|z| (0..=2).all(|h| clear(local.surface_offset(pos, x, h, z))))
+                });
+                if open {
+                    return pos;
                 }
             }
         }
     }
-    spawn
+    // A narrow but dry ledge is usable on steep terrain. Open ocean has
+    // no dry stand at all and starts at its authored surface.
+    sheltered.unwrap_or(spawn)
 }
 
 fn move_materialized_actor<A: WorldActor>(
@@ -828,7 +830,7 @@ impl InGameSession {
         let spawn = active_planet
             .spawn_point
             .expect("in-game sessions require a planet spawn point");
-        let spawn = resolve_clear_spawn_stand(&world, spawn);
+        let spawn = resolve_clear_spawn_stand(&world, &active_planet, &materials, spawn);
         active_planet.spawn_point = Some(spawn);
         let starter_planet_name = active_planet.name.clone();
         let mut visited_planets = FxHashSet::default();
@@ -1931,8 +1933,11 @@ impl InGameSession {
         };
         if self.active_planet.name != dominant.name {
             self.active_planet = dominant.clone();
-            self.simulation
-                .enter_atmosphere(&dominant, self.world.biomes(), &self.materials);
+            self.simulation.enter_atmosphere(
+                &self.active_planet,
+                self.world.biomes(),
+                &self.materials,
+            );
         }
         let dominant = &self.active_planet;
         let center = world_pos_to_dvec3(dominant.center);
@@ -11623,6 +11628,31 @@ mod tests {
     #[test]
     fn start_spawn_is_temperate_with_starter_clothing_and_multiple_creatures() {
         let (_, mut session) = survival_session();
+        let spawn = session.player_position();
+        let up = session.active_planet().surface_up(spawn);
+        let voxels = session.world.voxels();
+        assert!(cosmos_engine::player_sim::is_solid_voxel(
+            voxels,
+            &session.materials,
+            up.surface_offset(spawn, 0, -1, 0)
+        ));
+        for east in -1..=1 {
+            for north in -1..=1 {
+                for height in 0..=2 {
+                    let pos = up.surface_offset(spawn, east, height, north);
+                    let voxel = voxels.get_voxel(pos);
+                    assert!(
+                        !cosmos_engine::player_sim::is_solid_voxel(voxels, &session.materials, pos)
+                            && cosmos_engine::player_sim::body::Immersion::liquid_height(
+                                &voxel,
+                                &session.materials,
+                            )
+                            .is_none(),
+                        "spawn at {spawn:?} obstructed by {voxel:?} at {pos:?}"
+                    );
+                }
+            }
+        }
         let ambient_k = session.environment_temperature_kelvin();
         assert!(
             (278.0..=308.0).contains(&ambient_k),

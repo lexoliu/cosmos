@@ -550,6 +550,7 @@ fn expand_static_planet(planet: &cosmos_planet::PlanetDef) -> proc_macro2::Token
     let surface_temperature_k = f32_const(planet.surface_temperature_k);
     let sea_level = option_i64(planet.sea_level);
     let sea_material = planet.sea_material;
+    let sea_ice_material = option_u16(planet.sea_ice_material);
     let axial_tilt_rad = f32_const(planet.axial_tilt_rad);
     let rotation_period_seconds = f32_const(planet.rotation_period_seconds);
     let noise_params = expand_noise_params(planet.noise_params);
@@ -576,6 +577,7 @@ fn expand_static_planet(planet: &cosmos_planet::PlanetDef) -> proc_macro2::Token
             surface_temperature_k: #surface_temperature_k,
             sea_level: #sea_level,
             sea_material: #sea_material,
+            sea_ice_material: #sea_ice_material,
             axial_tilt_rad: #axial_tilt_rad,
             rotation_period_seconds: #rotation_period_seconds,
             noise_params: #noise_params,

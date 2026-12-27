@@ -19,7 +19,7 @@ use fastnoise_lite::{
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::planet::{CaveParams, NoiseParams, PlanetDef, SpawnColumn};
+use crate::planet::{CaveParams, NoiseParams, PlanetDef, PlanetKind, SpawnColumn};
 use crate::poi::{
     RuinVoxelKind, anomaly_region_from_instance, generate_bsp_ruin_plan, local_to_world_pos,
     poi_instances_for_chunk,
@@ -72,6 +72,7 @@ const CARDINAL_OFFSETS: [(i8, i8, i8); 6] = [
 struct TerrainNoise {
     height: FastNoiseLite,
     relief: FastNoiseLite,
+    vents: FastNoiseLite,
     warp: FastNoiseLite,
     core: FastNoiseLite,
 }
@@ -94,9 +95,15 @@ impl TerrainNoise {
 
         // A relief province spans roughly eight local terrain wavelengths.
         let relief = build_biome_noise(seed.wrapping_add(83), params.frequency / 8.0);
+        // One volcanic or impact centre per two terrain wavelengths.
+        let mut vents = build_biome_noise(seed.wrapping_add(97), params.frequency * 0.5);
+        vents.set_noise_type(Some(NoiseType::Cellular));
+        vents.set_cellular_distance_function(Some(CellularDistanceFunction::Euclidean));
+        vents.set_cellular_return_type(Some(CellularReturnType::Distance));
         Self {
             height,
             relief,
+            vents,
             warp,
             core,
         }
@@ -165,6 +172,43 @@ pub fn generate_chunk(
     chunk
 }
 
+fn surface_cover(planet: &PlanetDef, biome: &BiomeDef, surface_radius: f64) -> MaterialId {
+    let Some(sea) = planet.sea_level else {
+        return biome.surface_material;
+    };
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "planetary radii fit in f64 metres"
+    )]
+    let depth = sea as f64 - surface_radius;
+    // The outer metre above water is the swash zone. Waves sort coarse
+    // sediment in the first three metres below it, with finer deposits beyond.
+    if depth < -1.0 {
+        biome.surface_material
+    } else if depth <= 3.0 {
+        biome.shore_material
+    } else {
+        biome.seabed_material
+    }
+}
+
+fn sea_voxel(planet: &PlanetDef, sample: &SurfaceSample<'_>) -> Voxel {
+    let (solid, fluid, level) = if let Some(ice) = planet.sea_ice_material
+        && sample.temperature_k < cosmos_simulate::weather::FREEZING_POINT_WATER_K
+    {
+        (ice, VACUUM_MATERIAL_ID, 0)
+    } else {
+        (VACUUM_MATERIAL_ID, planet.sea_material, u8::MAX)
+    };
+    Voxel::new(
+        solid,
+        fluid,
+        level,
+        sample.temperature_k,
+        sample.pressure_pa,
+    )
+}
+
 fn fill_chunk_terrain_and_atmosphere(
     chunk: &mut ChunkData,
     planet: &PlanetDef,
@@ -216,7 +260,6 @@ fn fill_chunk_terrain_and_atmosphere(
             );
             continue;
         }
-        let subsurface_radius = (surface_radius - 5.0).max(0.0);
         let core_radius = if distance <= core_upper_bound {
             core_radius_from_unit(planet, terrain_noise, r_hat)
         } else {
@@ -238,7 +281,9 @@ fn fill_chunk_terrain_and_atmosphere(
             } else {
                 let material = if distance < core_radius {
                     planet.core_material
-                } else if distance < subsurface_radius {
+                } else if depth_below_surface >= 1 {
+                    // Only the outer metre receives the surface cover. A
+                    // newly exposed lower voxel must show the subsoil.
                     select_subsurface_material(
                         planet.seed,
                         sample.biome,
@@ -246,7 +291,7 @@ fn fill_chunk_terrain_and_atmosphere(
                         depth_below_surface,
                     )
                 } else {
-                    sample.biome.surface_material
+                    surface_cover(planet, sample.biome, surface_radius)
                 };
                 Voxel::new(
                     material,
@@ -257,13 +302,7 @@ fn fill_chunk_terrain_and_atmosphere(
                 )
             }
         } else if in_sea {
-            Voxel::new(
-                VACUUM_MATERIAL_ID,
-                planet.sea_material,
-                u8::MAX,
-                sample.temperature_k,
-                sample.pressure_pa,
-            )
+            sea_voxel(planet, &sample)
         } else {
             make_open_air_or_vacuum(planet, distance, sample.temperature_k)
         };
@@ -284,29 +323,24 @@ pub(crate) fn surface_radius_for_unit(planet: &PlanetDef, r_hat: [f64; 3]) -> f6
 }
 
 impl PlanetDef {
+    /// Outward cardinal axis, with the same tie break used for vegetation growth.
+    #[must_use]
+    pub const fn surface_up(&self, pos: WorldPos) -> cosmos_core::direction::Direction {
+        cosmos_core::direction::Direction::radial_up(self.center, pos)
+    }
+
     /// Nearest outward voxel step, using the terrain generator's axis tie break.
     #[must_use]
     pub fn radial_up_step(&self, pos: WorldPos) -> [i64; 3] {
-        let (x, y, z) = radial_cardinal_up(radial_distance_and_unit(self, pos).1);
+        let (x, y, z) = self.surface_up(pos).offset();
         [i64::from(x), i64::from(y), i64::from(z)]
     }
 
     /// Apply two tangent offsets and an outward displacement in voxel metres.
     #[must_use]
     pub fn habitat_offset(&self, pos: WorldPos, east: i64, height: i64, north: i64) -> WorldPos {
-        let [x, y, z] = self.radial_up_step(pos);
-        let [dx, dy, dz] = if x != 0 {
-            [height * x, east, north]
-        } else if y != 0 {
-            [east, height * y, north]
-        } else {
-            [east, north, height * z]
-        };
-        WorldPos {
-            x: pos.x + dx,
-            y: pos.y + dy,
-            z: pos.z + dz,
-        }
+        self.surface_up(pos)
+            .surface_offset(pos, east, height, north)
     }
 
     /// Height above the sea or nominal radius of a dry planet, rounded to metres.
@@ -561,6 +595,7 @@ struct BiomeSampler {
 struct SurfaceSample<'a> {
     biome: &'a BiomeDef,
     insolation: f32,
+    moisture: f32,
     temperature_k: f32,
     pressure_pa: f32,
 }
@@ -629,9 +664,18 @@ impl BiomeSampler {
         // Subsiding air around 30 degrees latitude dries the subtropics.
         // Coastal evaporation moderates the dry belt.
         let dry_belt = (cos_sq_lat - 0.75).abs().mul_add(-4.0, 1.0).max(0.0);
-        let moisture_signal = moisture
+        let humidity = moisture
             .mul_add(0.85, 0.12f32.mul_add(-dry_belt, 0.25 * ocean_influence))
             .clamp(0.0, 1.0);
+        // A dry atmosphere lacks the reservoir supplying the coastal cycle.
+        let moisture_signal = match planet.planet_kind {
+            PlanetKind::Starter | PlanetKind::Frozen => humidity,
+            PlanetKind::Desert => humidity * 0.20,
+            PlanetKind::Volcanic
+            | PlanetKind::Radiation
+            | PlanetKind::AsteroidBelt
+            | PlanetKind::GasGiant => 0.0,
+        };
         #[expect(
             clippy::cast_precision_loss,
             clippy::cast_possible_truncation,
@@ -667,6 +711,7 @@ impl BiomeSampler {
         SurfaceSample {
             biome,
             insolation: cos_sq_lat.sqrt(),
+            moisture: moisture_signal,
             temperature_k,
             pressure_pa,
         }
@@ -900,7 +945,55 @@ fn surface_radius_from_unit(
     let uplift = province.max(0.0);
     let ridge = 2.0f32.mul_add(-detail.abs(), 1.0);
     let plain = detail.mul_add(0.68, province * 0.32);
-    let relief = uplift.mul_add(ridge - plain, plain).clamp(-1.0, 1.0);
+    let weathered = uplift.mul_add(ridge - plain, plain);
+    let relief = match planet.planet_kind {
+        PlanetKind::Starter => weathered,
+        PlanetKind::Desert => {
+            // A prevailing cross-equatorial wind drives asymmetric dunes.
+            // Three quarters stoss slope and one quarter lee slip face.
+            let [ax, ay, az] = planet.spin_axis();
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "surface noise uses f32 metres"
+            )]
+            let fetch =
+                ax.mul_add(f64::from(wx), ay.mul_add(f64::from(wy), az * f64::from(wz))) as f32;
+            let phase = (fetch * planet.noise_params.frequency * 2.0).rem_euclid(1.0);
+            let dune = (phase / 0.75).min((1.0 - phase) / 0.25);
+            // Sand accumulates in basins. Wind scours the high ridges bare.
+            let sand = (0.5 - province).clamp(0.0, 1.0);
+            sand.mul_add((dune - 0.5).mul_add(0.30, plain) - weathered, weathered)
+        }
+        PlanetKind::Frozen => {
+            // Broad ice sheets bury low relief, with exposed nunataks above.
+            let exposure = detail.abs().mul_add(0.5, province).clamp(0.0, 1.0);
+            let sheet = province.mul_add(0.45, detail * 0.25);
+            exposure.mul_add(weathered - sheet, sheet)
+        }
+        PlanetKind::Volcanic | PlanetKind::AsteroidBelt => {
+            // Euclidean cellular distance is returned with a -1 offset.
+            let radius = terrain_noise.vents.get_noise_3d(sx, sy, sz) + 1.0;
+            if planet.planet_kind == PlanetKind::Volcanic {
+                // Cinder cone with a collapsed central vent and a raised lip.
+                let cone = (1.0 - radius / 0.48).max(0.0);
+                let vent = (radius / 0.12).mul_add(-(radius / 0.12), 1.0).max(0.0);
+                cone.mul_add(0.95, vent.mul_add(-0.62, weathered * 0.48))
+            } else {
+                // Excavated bowl, narrow ejecta rim, undisturbed far field.
+                let x = radius / 0.26;
+                let bowl = x.mul_add(-x, 1.0).max(0.0);
+                let rim = (x - 1.0).abs().mul_add(-4.0, 1.0).max(0.0);
+                bowl.mul_add(-0.58, rim.mul_add(0.16, plain * 0.65))
+            }
+        }
+        PlanetKind::Radiation => {
+            // Differential erosion exposes flat caps above incised gullies.
+            let cap = (plain * 4.0).clamp(-1.0, 1.0);
+            cap.mul_add(0.38, weathered * 0.52)
+        }
+        PlanetKind::GasGiant => plain,
+    }
+    .clamp(-1.0, 1.0);
     f64::from(relief).mul_add(f64::from(planet.noise_params.amplitude), r)
 }
 
@@ -1580,23 +1673,13 @@ fn evaluate_tree_cell_candidate<'a>(
     let noise_01 =
         f32::midpoint(biome_sampler.vegetation.get_noise_3d(vx, vy, vz), 1.0).clamp(0.0, 1.0);
     let cell_roll = terrain_hash(planet.seed ^ SALT_TREE_DENSITY, cx, cy, cz);
-    let density_roll = cell_roll.mul_add(0.7, noise_01 * 0.3);
-    if density_roll > sample.biome.vegetation_density {
+    // Modulate the establishment probability, not the random draw. A
+    // positive noise floor otherwise suppresses nearly all arid species.
+    if cell_roll >= sample.biome.vegetation_density * (0.5 + noise_01) {
         return None;
     }
 
-    let species = select_species_3d(sample.biome, vegetation, planet.seed, world_pos);
-    // For establishment, the seedling needs both warmth and sufficient
-    // annual insolation. A warm local anomaly cannot sustain a polar forest.
-    let seedling = species
-        .growth_stages
-        .first()
-        .expect("validated growth stages");
-    if sample.temperature_k < f32::from(seedling.min_temperature)
-        || sample.insolation < seedling.min_light
-    {
-        return None;
-    }
+    let species = select_species_3d(sample, vegetation, planet, world_pos)?;
     let priority = terrain_hash_u64(planet.seed ^ SALT_TREE_PRIO, cx, cy, cz);
 
     Some(CandidateTreeAnchor {
@@ -1774,15 +1857,7 @@ fn stamp_surface_vegetation(
 
     let planet_biomes = PlanetBiomes::new(planet, biomes);
 
-    // 1. Collect exterior surface voxels in `coord` for ground cover before
-    //    stamping trees so newly stamped trunks/leaves are never mistaken for ground.
-    let ground_cover_spots = if has_surface_or_interior {
-        collect_ground_cover_spots(chunk, planet, surface_radii, coord)
-    } else {
-        Vec::new()
-    };
-
-    // 2. Enumerate deterministic spherical Poisson-disk tree anchors across
+    // Enumerate deterministic spherical Poisson-disk tree anchors across
     //    `coord` and its 26 neighbouring chunks (`±1` / `MAX_TREE_EXTENT_M` halo),
     //    evaluate L-system + space-colonization skeletons oriented along `r_hat`,
     //    and stamp only voxels intersecting `coord` into exterior air.
@@ -1831,63 +1906,64 @@ fn stamp_surface_vegetation(
         );
     }
 
-    // 3. Probabilistic single-voxel surface ground cover (grass/flowers) on
-    //    unoccupied exterior surface cells.
-    for (world, distance, r_hat, surface_radius, above_local) in ground_cover_spots {
-        if chunk.get(above_local).material != 0 {
-            continue;
-        }
-        let sample =
-            biome_sampler.sample_3d(planet, &planet_biomes, r_hat, distance, surface_radius);
-        if sample.biome.vegetation_density <= 0.0 {
-            continue;
-        }
-        maybe_stamp_ground_cover(
-            chunk,
-            planet,
-            vegetation,
-            sample.biome,
-            planet.seed,
-            world,
-            above_local,
-        );
+    if !has_surface_or_interior {
+        return;
     }
-}
-
-fn collect_ground_cover_spots(
-    chunk: &ChunkData,
-    planet: &PlanetDef,
-    surface_radii: &[f64],
-    coord: ChunkCoord,
-) -> Vec<(WorldPos, f64, [f64; 3], f64, LocalPos)> {
-    let mut ground_cover_spots = Vec::new();
-    for (index, &surface_radius) in surface_radii.iter().enumerate() {
+    // The air voxel owns its shrub, even when the soil is in another
+    // chunk. The immutable terrain field excludes tree and cave surfaces.
+    for (index, &radius) in surface_radii.iter().enumerate() {
         let local = LocalPos::from_index(index);
-        if chunk.get(local).material == 0 {
+        let cell = chunk.get(local);
+        if cell.material != 0 || (cell.fluid_level > 0 && cell.fluid_type == planet.sea_material) {
             continue;
         }
-        let world = coord.to_world_pos(local);
-        let (distance, r_hat) = radial_distance_and_unit(planet, world);
-        if (distance - surface_radius).abs() > 1.5 {
+        let air = coord.to_world_pos(local);
+        let (distance, _) = radial_distance_and_unit(planet, air);
+        if distance <= radius || distance - radius > 1.5 {
             continue;
         }
-        let up = radial_cardinal_up(r_hat);
-        let Some(above_local) = neighbor_local(local, up.0, up.1, up.2) else {
-            continue;
+        let ground = planet.habitat_offset(air, 0, -1, 0);
+        let (d, r_hat) = radial_distance_and_unit(planet, ground);
+        let (owner, soil) = ground.to_chunk_and_local();
+        let ground_radius = if owner == coord {
+            surface_radii[soil.to_index()]
+        } else {
+            surface_radius_from_unit(planet, terrain_noise, r_hat)
         };
-        let above = chunk.get(above_local);
-        if above.material != 0 {
-            continue;
-        }
-        if planet.sea_material != 0
-            && above.fluid_type == planet.sea_material
-            && above.fluid_level > 0
+        if d > ground_radius
+            || d < ground_radius - 1.5
+            || should_carve_cave(
+                planet,
+                cave_noise,
+                ground,
+                i64::from(ground_radius - d >= 1.0),
+            )
         {
             continue;
         }
-        ground_cover_spots.push((world, distance, r_hat, surface_radius, above_local));
+        let sample = biome_sampler.sample_3d(planet, &planet_biomes, r_hat, d, ground_radius);
+        let Some(material) = shrub_material(sample, vegetation, planet, ground) else {
+            continue;
+        };
+        // Root mats require a stable slope. Reject a rise of more than a
+        // metre per metre along either tangent, including across chunk seams.
+        let height = |east, north| {
+            let pos = planet.habitat_offset(ground, east, 0, north);
+            let (neighbour, loc) = pos.to_chunk_and_local();
+            if neighbour == coord {
+                surface_radii[loc.to_index()]
+            } else {
+                surface_radius_from_unit(
+                    planet,
+                    terrain_noise,
+                    radial_distance_and_unit(planet, pos).1,
+                )
+            }
+        };
+        if (height(1, 0) - height(-1, 0)).hypot(height(0, 1) - height(0, -1)) <= 2.0 {
+            set_material_if_open_air(chunk, planet, local, material);
+        }
     }
-    ground_cover_spots
 }
 
 fn set_trunk_if_exterior_air_or_leaves(
@@ -1910,48 +1986,63 @@ fn set_trunk_if_exterior_air_or_leaves(
     }
 }
 
-fn maybe_stamp_ground_cover(
-    chunk: &mut ChunkData,
-    planet: &PlanetDef,
+fn shrub_material(
+    sample: SurfaceSample<'_>,
     vegetation: &VegetationRegistry,
-    biome: &BiomeDef,
-    seed: u64,
-    world: WorldPos,
-    above_local: LocalPos,
-) {
-    let roll = terrain_hash(seed ^ 0x0A11_CE01, world.x, world.y, world.z);
-    if roll > biome.vegetation_density * 0.2 {
-        return;
+    planet: &PlanetDef,
+    ground: WorldPos,
+) -> Option<MaterialId> {
+    // Short grasses are part of the turf shader. Only established woody
+    // understory occupies a metre of space, even in a wet forest.
+    let density = sample.biome.vegetation_density * sample.biome.precipitation * sample.moisture;
+    let roll = terrain_hash(planet.seed ^ 0x0A11_CE01, ground.x, ground.y, ground.z);
+    if roll >= density * 0.2 {
+        return None;
     }
-    let species = select_species_3d(biome, vegetation, seed, world);
-    set_material_if_open_air(chunk, planet, above_local, species.leaf_material);
+    let species = select_species_3d(sample, vegetation, planet, ground)?;
+    (species.canopy_algorithm.leaf_radius > 0 && species.leaf_material != 0)
+        .then_some(species.leaf_material)
 }
 
 fn select_species_3d<'a>(
-    biome: &BiomeDef,
+    sample: SurfaceSample<'_>,
     vegetation: &'a VegetationRegistry,
-    seed: u64,
+    planet: &PlanetDef,
     world: WorldPos,
-) -> &'a VegetationSpeciesDef {
-    assert!(
-        !biome.tree_species.is_empty(),
-        "biome {} must define tree species",
-        biome.name
-    );
-    #[expect(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "biome species count is small and index is clamped"
-    )]
-    let index = ((terrain_hash(seed ^ 0x5150_C135, world.x, world.y, world.z)
-        * biome.tree_species.len() as f32)
-        .floor() as usize)
-        .min(biome.tree_species.len() - 1);
-    let species_name = &biome.tree_species[index];
-    vegetation
-        .get_by_name(species_name)
-        .unwrap_or_else(|| panic!("missing vegetation species {species_name}"))
+) -> Option<&'a VegetationSpeciesDef> {
+    let names = &sample.biome.tree_species;
+    let count = u64::try_from(names.len()).expect("species count fits in u64");
+    if count == 0 {
+        return None;
+    }
+    let roll = terrain_hash_u64(planet.seed ^ 0x5150_C135, world.x, world.y, world.z);
+    let start = usize::try_from(roll % count).expect("bounded by species count");
+    // Search cyclically from a seeded species so an unsuitable wetland
+    // plant cannot exclude a viable upland neighbour in the same biome.
+    names[start..]
+        .iter()
+        .chain(&names[..start])
+        .find_map(|name| {
+            let species = vegetation
+                .get_by_name(name)
+                .unwrap_or_else(|| panic!("missing vegetation species {name}"));
+            let seedling = species
+                .growth_stages
+                .first()
+                .expect("validated growth stages");
+            // Mangrove prop roots reach the water table within two metres;
+            // inland swamp soils remain saturated independently of sea level.
+            let tidal = sample.biome.name == "swamp"
+                || (planet.sea_level.is_some() && planet.altitude_m(world) <= 2);
+            (sample.temperature_k >= f32::from(seedling.min_temperature)
+                && sample.insolation >= seedling.min_light
+                && if species.name == "mangrove" {
+                    tidal
+                } else {
+                    planet.sea_level.is_none() || planet.altitude_m(world) > 1
+                })
+            .then_some(species)
+        })
 }
 
 fn stamp_pois(
@@ -2639,6 +2730,66 @@ mod tests {
         assert_ne!(a.material, b.material);
     }
 
+    // Fibonacci sphere gives equal-area samples without favouring the poles.
+    fn sphere_directions(count: u32) -> impl Iterator<Item = [f64; 3]> {
+        (0..count).map(move |i| {
+            let z = (f64::from(i) + 0.5) * 2.0 / f64::from(count) - 1.0;
+            let r = f64::mul_add(z, -z, 1.0).sqrt();
+            let (sin, cos) =
+                (f64::from(i) * std::f64::consts::PI * (3.0 - 5.0_f64.sqrt())).sin_cos();
+            [r * cos, r * sin, z]
+        })
+    }
+
+    #[test]
+    fn non_habitable_worlds_expose_distinct_mineral_terrain_without_flora_or_fauna() {
+        let registry = planets();
+        let biomes = biomes();
+        for name in ["volcanic", "radiation", "asteroid_belt", "gas_giant"] {
+            let planet = registry.get_by_name(name).expect("planet");
+            let table = super::PlanetBiomes::new(planet, &biomes);
+            let terrain = TerrainNoise::new(planet.seed, planet.noise_params);
+            let climate = super::BiomeSampler::new(planet);
+            let mut materials = FxHashSet::default();
+            for dir in sphere_directions(1024) {
+                let radius = surface_radius_from_unit(planet, &terrain, dir);
+                #[expect(clippy::cast_precision_loss, reason = "planet radius in metres")]
+                let elevation = radius - planet.radius as f64;
+                assert!(elevation.abs() <= f64::from(planet.noise_params.amplitude));
+                let sample = climate.sample_3d(planet, &table, dir, radius, radius);
+                assert_eq!(sample.biome.tree_species, [] as [std::string::String; 0]);
+                assert_eq!(
+                    sample.biome.creature_species,
+                    [] as [std::string::String; 0]
+                );
+                assert_eq!(sample.moisture, 0.0);
+                materials.insert(sample.biome.surface_material);
+            }
+            assert!(materials.len() >= 2, "{name}: {materials:?}");
+        }
+    }
+
+    #[test]
+    fn subfreezing_sea_basin_starts_as_solid_ice() {
+        let registry = planets();
+        let planet = registry.get_by_name("frozen").expect("planet");
+        let terrain = TerrainNoise::new(planet.seed, planet.noise_params);
+        #[expect(clippy::cast_precision_loss, reason = "sea radius in metres")]
+        let sea = planet.sea_level.expect("ocean") as f64;
+        let pos = sphere_directions(4096)
+            .map(|dir| world_along(planet, dir, sea - 1.0))
+            .find(|&pos| {
+                let (radius, dir) = radial_distance_and_unit(planet, pos);
+                radius <= sea && radius > surface_radius_from_unit(planet, &terrain, dir)
+            })
+            .expect("frozen sea basin");
+        let (coord, local) = pos.to_chunk_and_local();
+        let chunk = generate_chunk(planet, &biomes(), &vegetation(), &pois(), coord);
+        assert_eq!(chunk.material(local), planet.sea_ice_material.expect("ice"));
+        assert_eq!(chunk.fluid_level(local), 0);
+        assert!(chunk.temperature_kelvin(local) < cosmos_simulate::weather::FREEZING_POINT_WATER_K);
+    }
+
     #[test]
     fn starter_surface_spans_wet_dry_warm_and_frozen_land() {
         let registry = planets();
@@ -2649,13 +2800,7 @@ mod tests {
         let climate = super::BiomeSampler::new(planet);
         let mut land = std::collections::BTreeSet::new();
         let mut sea = 0;
-        // Fibonacci sphere gives equal-area samples without favouring the poles.
-        for i in 0..8192 {
-            let z = (f64::from(i) + 0.5) / 4096.0 - 1.0;
-            let r = f64::mul_add(z, -z, 1.0).sqrt();
-            let (sin, cos) =
-                (f64::from(i) * std::f64::consts::PI * (3.0 - 5.0_f64.sqrt())).sin_cos();
-            let dir = [r * cos, r * sin, z];
+        for dir in sphere_directions(8192) {
             let radius = surface_radius_from_unit(planet, &terrain, dir);
             #[expect(clippy::cast_precision_loss, reason = "starter radius fits exactly")]
             let water = planet.sea_level.expect("sea") as f64;
@@ -2717,6 +2862,8 @@ mod tests {
             name: "test".to_owned(),
             surface_material: 1,
             subsurface_material: 2,
+            shore_material: 20,
+            seabed_material: 22,
             vegetation_density: 0.5,
             tree_species: vec!["oak".to_owned()],
             creature_species: vec!["boar".to_owned()],
@@ -2996,6 +3143,125 @@ mod tests {
             eq_avg > pole_avg + 20.0,
             "equator ({eq_avg:.2} K) should be substantially warmer than poles ({pole_avg:.2} K)"
         );
+    }
+
+    #[test]
+    fn shore_and_basin_cells_use_the_local_sediment_instead_of_submerged_turf() {
+        let registry = planets();
+        let planet = registry.get_by_name("start").unwrap();
+        let biomes = biomes();
+        let vegetation = vegetation();
+        let structures = pois();
+        let sea = planet.sea_level.unwrap();
+        // Sample the sea-facing slope spanning the benchmark shoreline.
+        let mut shallow = 0;
+        let mut deep = 0;
+        for z in [-39, -7] {
+            let coord = WorldPos {
+                x: -16,
+                y: sea - 1,
+                z,
+            }
+            .to_chunk_and_local()
+            .0;
+            let chunk = generate_chunk(planet, &biomes, &vegetation, &structures, coord);
+            for i in 0..CHUNK_VOLUME {
+                let local = LocalPos::from_index(i);
+                let pos = coord.to_world_pos(local);
+                let voxel = chunk.get(local);
+                if voxel.material == 0 || planet.altitude_m(pos) >= 0 {
+                    continue;
+                }
+                let (distance, _) = radial_distance_and_unit(planet, pos);
+                let h = super::surface_habitat(planet, &biomes, pos);
+                if !(0.0..1.0).contains(&(h.radius_m - distance)) {
+                    continue;
+                }
+                #[expect(clippy::cast_precision_loss, reason = "surface radius in metres")]
+                let depth = sea as f64 - h.radius_m;
+                let expected = if depth <= 3.0 {
+                    shallow += 1;
+                    h.biome.shore_material
+                } else {
+                    deep += 1;
+                    h.biome.seabed_material
+                };
+                assert_eq!(voxel.material, expected, "wrong sediment at {pos:?}");
+            }
+        }
+        assert!(
+            shallow > 0 && deep > 0,
+            "shore profile samples {shallow} / {deep}"
+        );
+    }
+
+    #[test]
+    fn understory_needs_a_leafy_species_in_a_viable_habitat() {
+        let registry = planets();
+        let planet = registry.get_by_name("start").unwrap();
+        let biomes = biomes();
+        let vegetation = vegetation();
+        let summer = super::SurfaceSample {
+            biome: biomes.get_by_name("tropical_forest").unwrap(),
+            temperature_k: 304.0,
+            pressure_pa: planet.surface_pressure_pa,
+            insolation: 1.0,
+            moisture: 1.0,
+        };
+        let desert = super::SurfaceSample {
+            biome: biomes.get_by_name("desert").unwrap(),
+            ..summer
+        };
+        let frozen = super::SurfaceSample {
+            temperature_k: 240.0,
+            ..summer
+        };
+        let dry = super::SurfaceSample {
+            moisture: 0.0,
+            ..summer
+        };
+        let mut shrubs = 0;
+        let mut tidal_mangroves = 0;
+        let sea = planet.sea_level.unwrap();
+        for x in -128..128 {
+            let upland = WorldPos {
+                x,
+                y: sea + 10,
+                z: 0,
+            };
+            for sample in [desert, frozen, dry] {
+                assert_eq!(
+                    super::shrub_material(sample, &vegetation, planet, upland),
+                    None
+                );
+            }
+            assert_eq!(
+                super::select_species_3d(summer, &vegetation, planet, upland)
+                    .unwrap()
+                    .name,
+                "oak"
+            );
+            let tidal = WorldPos {
+                x,
+                y: sea + 1,
+                z: 0,
+            };
+            if super::select_species_3d(summer, &vegetation, planet, tidal)
+                .unwrap()
+                .name
+                == "mangrove"
+            {
+                tidal_mangroves += 1;
+            }
+            if let Some(material) = super::shrub_material(summer, &vegetation, planet, upland) {
+                assert_eq!(
+                    material,
+                    vegetation.get_by_name("oak").unwrap().leaf_material
+                );
+                shrubs += 1;
+            }
+        }
+        assert!(shrubs > 0 && tidal_mangroves > 0);
     }
 
     #[test]

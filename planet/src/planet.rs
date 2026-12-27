@@ -191,6 +191,8 @@ pub struct PlanetDef {
     pub sea_level: Option<i64>,
     /// Liquid material ID filling basins below `sea_level` (`0` when dry).
     pub sea_material: MaterialId,
+    /// Solid ice covering a water sea below the freezing point, if present.
+    pub sea_ice_material: Option<MaterialId>,
     /// Axial obliquity in radians (`0..=pi`).
     pub axial_tilt_rad: f32,
     /// Sidereal rotation period in seconds.
@@ -229,8 +231,22 @@ impl PlanetDef {
     /// temperate mid-latitude rather than directly on a pole.
     #[must_use]
     pub fn spin_axis(&self) -> [f64; 3] {
-        let tilt = f64::from(self.axial_tilt_rad);
-        [0.0, tilt.sin(), tilt.cos()]
+        cosmos_core::direction::spin_axis(self.axial_tilt_rad)
+    }
+
+    /// Fraction of one rotation since midnight at the prime meridian.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "registered periods are positive seconds and the phase is in [0,1)"
+    )]
+    pub fn rotation_phase(&self, tick: u64, rate: std::num::NonZeroU32) -> f32 {
+        let ticks = (f64::from(self.rotation_period_seconds) * f64::from(rate.get()))
+            .round()
+            .max(1.0) as u64;
+        ((tick % ticks) as f64 / ticks as f64) as f32
     }
 
     /// Outer radius of the planet's atmosphere (or surface if airless), in metres.
@@ -281,6 +297,8 @@ pub struct StaticPlanetDef {
     pub sea_level: Option<i64>,
     /// Liquid material ID filling basins below `sea_level`.
     pub sea_material: MaterialId,
+    /// Solid ice covering a water sea below the freezing point, if present.
+    pub sea_ice_material: Option<MaterialId>,
     /// Axial obliquity in radians (`0..=pi`).
     pub axial_tilt_rad: f32,
     /// Sidereal rotation period in seconds.
@@ -491,6 +509,16 @@ fn validate_climate_and_sea(planet: &PlanetDef, name: &str) -> Result<(), Planet
         ));
     }
 
+    if planet
+        .sea_ice_material
+        .is_some_and(|ice| ice == 0 || planet.sea_level.is_none())
+    {
+        return Err(invalid_field(
+            name,
+            "sea_ice_material",
+            "requires a nonzero ice material and a sea",
+        ));
+    }
     match planet.sea_level {
         Some(sea_r) => {
             #[expect(
@@ -753,6 +781,7 @@ impl PlanetRegistry {
                 surface_temperature_k: planet.surface_temperature_k,
                 sea_level: planet.sea_level,
                 sea_material: planet.sea_material,
+                sea_ice_material: planet.sea_ice_material,
                 axial_tilt_rad: planet.axial_tilt_rad,
                 rotation_period_seconds: planet.rotation_period_seconds,
                 noise_params: planet.noise_params,
@@ -894,6 +923,26 @@ impl PlanetRegistry {
                     field: "sea_material",
                     material: planet.sea_material,
                 });
+            }
+            if let Some(ice) = planet.sea_ice_material {
+                let Some(def) = materials.get(ice) else {
+                    return Err(PlanetLoadError::UnknownMaterial {
+                        planet: planet.name.clone(),
+                        field: "sea_ice_material",
+                        material: ice,
+                    });
+                };
+                if materials.id_of("water") != Some(planet.sea_material)
+                    || def.phase_at_293k != cosmos_core::material::Phase::Solid
+                    || (def.melting_point - cosmos_simulate::weather::FREEZING_POINT_WATER_K).abs()
+                        > f32::EPSILON
+                {
+                    return Err(invalid_field(
+                        &planet.name,
+                        "sea_ice_material",
+                        "requires a water ocean and solid ice with the same melting point",
+                    ));
+                }
             }
             for sat in &planet.satellites {
                 if materials.get(sat.surface_material).is_none() {

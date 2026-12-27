@@ -760,6 +760,35 @@ fn growth_stage(species: &VegetationSpeciesDef, roll: u64) -> &TreeGrowthStage {
         })
 }
 
+fn taper_whorls(
+    segments: &mut [BranchSegment],
+    colonized_tips: &mut [[f32; 3]],
+    base_trunk_h: f32,
+    radius: f32,
+) {
+    // Whorl length is proportional to the age of that tier. Apply
+    // the cone to *every* joint, including the original L-system
+    // branches, so no branch separates from its terminal needles.
+    let leader = segments
+        .iter()
+        .map(|seg| seg.end[1])
+        .fold(base_trunk_h, f32::max);
+    let taper = |joint: &mut [f32; 3]| {
+        let remaining = (leader - joint[1]) / (leader - base_trunk_h).max(1.0);
+        let width = radius * remaining;
+        let reach = joint[0].hypot(joint[2]);
+        if reach > width {
+            joint[0] *= width / reach;
+            joint[2] *= width / reach;
+        }
+    };
+    for branch in segments {
+        taper(&mut branch.start);
+        taper(&mut branch.end);
+    }
+    colonized_tips.iter_mut().for_each(taper);
+}
+
 /// Evaluate a deterministic L-system + space-colonization tree skeleton in the
 /// local tangent frame (`+Y = r_hat`, origin `[0, 0, 0]` at `anchor`).
 ///
@@ -798,17 +827,13 @@ pub fn generate_tree_skeleton(
     )]
     let max_f_chain = max_lsystem_forward_chain(&expanded).max(1) as f32;
     // Individual variation stays within the species growth envelope.
-    let target_trunk_h =
-        f32::from(stage.trunk_height.max(2)) * age_rng.next_signed().mul_add(0.12, 1.0);
-    let base_trunk_h = if has_canopy {
-        (target_trunk_h * 0.45).clamp(2.0, max_skeleton_reach * 0.45)
-    } else {
-        (target_trunk_h * 0.55).clamp(2.0, max_skeleton_reach * 0.55)
-    };
-    let raw_step = f32::from(species.lsystem.segment_length.max(1));
-    let crown_budget = (max_skeleton_reach - base_trunk_h).max(2.0);
-    let desired_crown_h = (target_trunk_h * 0.95).clamp(3.0, crown_budget);
-    let step_len = (desired_crown_h / max_f_chain).min(raw_step).max(0.75);
+    let target_trunk_h = (f32::from(stage.trunk_height) * age_rng.next_signed().mul_add(0.12, 1.0))
+        .clamp(2.0, max_skeleton_reach);
+    // The bare bole and leader share the stage height. Short segments still
+    // contribute to a long chain and must not each round up to a whole voxel.
+    let base_trunk_h = (target_trunk_h * 0.40).max(1.0);
+    let step_len = ((target_trunk_h - base_trunk_h) / max_f_chain)
+        .min(f32::from(species.lsystem.segment_length));
     let base_radius = (f32::from(species.lsystem.trunk_radius.max(1)) * 0.45).clamp(0.45, 1.35);
 
     let mut segments = Vec::new();
@@ -827,6 +852,7 @@ pub fn generate_tree_skeleton(
         species.lsystem.branch_angle,
         species.lsystem.randomness,
         max_skeleton_reach,
+        f32::from(stage.canopy_radius),
         &mut rng,
         &mut segments,
     );
@@ -837,7 +863,7 @@ pub fn generate_tree_skeleton(
     if has_canopy {
         let mut canopy_rng =
             DeterministicRng::from_anchor(seed, anchor, &species.name, SALT_CANOPY_RNG);
-        let colonized_tips = run_space_colonization(
+        let mut colonized_tips = run_space_colonization(
             species,
             stage,
             &mut segments,
@@ -847,8 +873,19 @@ pub fn generate_tree_skeleton(
             &mut canopy_rng,
         );
 
-        let effective_leaf_r = leaf_radius
-            .min(f32::from(stage.canopy_radius.max(1)))
+        if species.name == "frost_pine" {
+            taper_whorls(
+                &mut segments,
+                &mut colonized_tips,
+                base_trunk_h,
+                f32::from(stage.canopy_radius),
+            );
+        }
+
+        // The radius in the registry describes a terminal mass, not the
+        // entire crown. Leave light wells between neighbouring branches.
+        let effective_leaf_r = (leaf_radius * 0.65)
+            .min(f32::from(stage.canopy_radius))
             .max(1.0);
         let min_cluster_dist_sq = (effective_leaf_r * 0.55).max(1.0).powi(2);
 
@@ -896,6 +933,7 @@ fn interpret_lsystem_turtle(
     base_angle: f32,
     randomness: f32,
     max_skeleton_reach: f32,
+    canopy_radius: f32,
     rng: &mut DeterministicRng,
     segments: &mut Vec<BranchSegment>,
 ) -> Vec<[f32; 3]> {
@@ -913,14 +951,34 @@ fn interpret_lsystem_turtle(
 
     for symbol in expanded.chars() {
         match symbol {
+            // Stilt roots fan around the bare bole and enter the ground
+            // one voxel below the anchor instead of becoming leafy tips.
+            'R' => {
+                let spread = canopy_radius.min(trunk_top[1]) * rng.next_f32().mul_add(0.25, 0.75);
+                let foot = [turtle.right[0] * spread, -1.0, turtle.right[2] * spread];
+                let knee = [foot[0] * 0.8, trunk_top[1] * 0.45, foot[2] * 0.8];
+                for (start, end) in [(trunk_top, knee), (knee, foot)] {
+                    segments.push(BranchSegment {
+                        start,
+                        end,
+                        radius_m: base_radius * 0.8,
+                    });
+                }
+                rotate_turtle_roll(&mut turtle, GOLDEN_ANGLE_RAD);
+            }
             'F' => {
                 let jitter = (rng.next_signed() * randomness).mul_add(0.25, 1.0);
-                let len = (step_len * jitter).max(0.5);
+                let len = step_len * jitter;
                 let mut next_pos = [
                     turtle.heading[0].mul_add(len, turtle.pos[0]),
                     turtle.heading[1].mul_add(len, turtle.pos[1]).max(1.0),
                     turtle.heading[2].mul_add(len, turtle.pos[2]),
                 ];
+                let spread = next_pos[0].hypot(next_pos[2]);
+                if canopy_radius > 0.0 && spread > canopy_radius {
+                    next_pos[0] *= canopy_radius / spread;
+                    next_pos[2] *= canopy_radius / spread;
+                }
                 let reach = vec3_len(next_pos);
                 if reach > max_skeleton_reach {
                     let s = max_skeleton_reach / reach;
@@ -981,7 +1039,7 @@ fn interpret_lsystem_turtle(
 
 fn run_space_colonization(
     species: &VegetationSpeciesDef,
-    mature_stage: &TreeGrowthStage,
+    stage: &TreeGrowthStage,
     segments: &mut Vec<BranchSegment>,
     initial_tips: &[[f32; 3]],
     base_trunk_h: f32,
@@ -997,8 +1055,7 @@ fn run_space_colonization(
 
     let mut attractors = sample_crown_attractors(
         algo.attraction_points,
-        influence_r,
-        f32::from(mature_stage.canopy_radius.max(2)),
+        f32::from(stage.canopy_radius.max(1)),
         initial_tips,
         base_trunk_h,
         max_skeleton_reach,
@@ -1006,16 +1063,13 @@ fn run_space_colonization(
     );
 
     let mut nodes: Vec<[f32; 3]> = initial_tips.to_vec();
-    if nodes.is_empty() {
-        nodes.push([0.0, base_trunk_h, 0.0]);
-    }
     let mut has_children = vec![false; nodes.len()];
 
     for _ in 0..MAX_COLONIZATION_ITERS {
         if attractors.is_empty() || nodes.len() >= MAX_COLONIZATION_NODES {
             break;
         }
-        let mut added = step_space_colonization(
+        let added = step_space_colonization(
             &mut attractors,
             &mut nodes,
             &mut has_children,
@@ -1025,7 +1079,6 @@ fn run_space_colonization(
             step_m,
             max_skeleton_reach,
         );
-        let _ = &mut added;
         if added == 0 {
             break;
         }
@@ -1135,48 +1188,38 @@ fn step_space_colonization(
 
 fn sample_crown_attractors(
     attraction_points: u16,
-    influence_r: f32,
-    min_canopy_radius: f32,
+    canopy_radius: f32,
     initial_tips: &[[f32; 3]],
     base_trunk_h: f32,
     max_skeleton_reach: f32,
     rng: &mut DeterministicRng,
 ) -> Vec<[f32; 3]> {
-    let mut min_y = f32::MAX;
-    let mut max_y = base_trunk_h;
-    let mut max_horiz = 1.0_f32;
-    for tip in initial_tips {
-        min_y = min_y.min(tip[1]);
-        max_y = max_y.max(tip[1]);
-        max_horiz = max_horiz.max(tip[0].hypot(tip[2]));
-    }
-    if min_y > max_y {
-        min_y = base_trunk_h;
-    }
-
-    let crown_center_y = influence_r
-        .mul_add(0.2, f32::midpoint(min_y, max_y))
-        .clamp(base_trunk_h + 1.0, max_skeleton_reach - 1.5);
-    let crown_vert_radius = ((max_y - min_y).mul_add(0.5, influence_r * 0.55).max(2.0))
-        .min((max_skeleton_reach - crown_center_y).max(1.5));
-    let crown_horiz_radius = influence_r
-        .mul_add(0.65, max_horiz)
-        .max(min_canopy_radius)
-        .min(max_skeleton_reach * 0.85);
-
+    let top = initial_tips
+        .iter()
+        .map(|tip| tip[1])
+        .fold(base_trunk_h, f32::max);
+    let depth = (top - base_trunk_h).max(1.0);
     let attractor_count = usize::from(attraction_points).min(MAX_COLONIZATION_ATTRACTORS);
     let mut attractors: Vec<[f32; 3]> = Vec::with_capacity(attractor_count);
-    for _ in 0..attractor_count {
-        // Uniform sample inside unit sphere using spherical coordinates.
+    for i in 0..attractor_count {
+        // Grow around the grammar's branch tips. Lower, older pine whorls
+        // reach further than the leader, while broadleaf shoots share an
+        // ellipsoidal crown. Influence distance only selects nearby buds.
+        let tip = initial_tips[i % initial_tips.len()];
+        let spread = tip[0].hypot(tip[2]);
+        let azimuth = rng.next_f32() * TAU;
         let z = rng.next_signed();
-        let phi = rng.next_f32() * TAU;
-        let r_xy = z.mul_add(-z, 1.0).max(0.0).sqrt();
-        let rad = rng.next_f32().cbrt();
-        let px = rad * r_xy * phi.cos() * crown_horiz_radius;
-        let py = (rad * z)
-            .mul_add(crown_vert_radius, crown_center_y)
-            .max(base_trunk_h + 0.5);
-        let pz = rad * r_xy * phi.sin() * crown_horiz_radius;
+        let radial = rng.next_f32().cbrt();
+        let horizontal = radial * z.mul_add(-z, 1.0).max(0.0).sqrt();
+        // A bud near the leader has had less time to extend laterally.
+        // Use its remaining height to bound expansion in both directions.
+        let headroom = top - tip[1];
+        let patch = (canopy_radius - spread).max(0.0).min(headroom);
+        let px = (horizontal * azimuth.cos()).mul_add(patch, tip[0]);
+        let pz = (horizontal * azimuth.sin()).mul_add(patch, tip[2]);
+        let py = (radial * z)
+            .mul_add(depth.min(canopy_radius).min(headroom * 0.5), tip[1])
+            .clamp(base_trunk_h, top + 1.0);
         let mut p = [px, py, pz];
         let len = vec3_len(p);
         if len > max_skeleton_reach {
@@ -1643,6 +1686,77 @@ mod tests {
             err,
             VegetationLoadError::BiomeSpeciesMismatch { .. }
         ));
+    }
+
+    #[test]
+    fn growth_forms_follow_maturity_and_species() {
+        let registry =
+            VegetationRegistry::from_toml_str(include_str!("../../assets/vegetation.toml"))
+                .unwrap();
+        let anchor = WorldPos {
+            x: 11,
+            y: 5000,
+            z: -3,
+        };
+        let specimen = |name: &str, mature: bool| {
+            let mut species = registry.get_by_name(name).unwrap().clone();
+            let stage = if mature {
+                species.growth_stages.last().unwrap()
+            } else {
+                &species.growth_stages[0]
+            };
+            species.growth_stages = vec![stage.clone()];
+            generate_tree_skeleton(&species, 42, anchor)
+        };
+        for name in ["oak", "birch", "frost_pine", "mangrove", "cactus"] {
+            let young = specimen(name, false);
+            let adult = specimen(name, true);
+            assert!(
+                adult.bounding_radius_m > young.bounding_radius_m,
+                "{name} did not grow"
+            );
+            for cluster in &adult.leaves {
+                assert!(
+                    super::vec3_len(cluster.center) + cluster.radius_m <= adult.bounding_radius_m
+                );
+            }
+            let roots = adult.segments.iter().filter(|seg| seg.end[1] < 0.0).count();
+            if name == "mangrove" {
+                assert!(roots >= 3);
+            } else {
+                assert_eq!(roots, 0);
+            }
+        }
+        let cactus = specimen("cactus", true);
+        assert!(
+            cactus
+                .segments
+                .iter()
+                .all(|seg| seg.end[0].hypot(seg.end[2]) < f32::EPSILON)
+        );
+        let mut conifer = registry.get_by_name("frost_pine").unwrap().clone();
+        conifer.growth_stages = vec![conifer.growth_stages.last().unwrap().clone()];
+        for seed in 0..64 {
+            let pine = generate_tree_skeleton(&conifer, seed, anchor);
+            let top = pine
+                .segments
+                .iter()
+                .map(|seg| seg.end[1])
+                .fold(0.0, f32::max);
+            let spread = |upper| {
+                pine.leaves
+                    .iter()
+                    .filter(|cluster| (cluster.center[1] > top * 0.8) == upper)
+                    .map(|cluster| cluster.center[0].hypot(cluster.center[2]) + cluster.radius_m)
+                    .fold(0.0, f32::max)
+            };
+            assert!(
+                spread(true) > 0.0 && spread(true) < spread(false),
+                "pine must taper to a leader: {} / {}",
+                spread(true),
+                spread(false)
+            );
+        }
     }
 
     #[test]

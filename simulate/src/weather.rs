@@ -89,8 +89,7 @@ impl WeatherPlanetParams {
     /// Returns the unit planetary spin axis vector tilted by `axial_tilt_rad`.
     #[must_use]
     pub fn spin_axis(&self) -> Vec3 {
-        let (sin_t, cos_t) = self.axial_tilt_rad.sin_cos();
-        Vec3::new(sin_t, cos_t, 0.0).normalize_or_zero()
+        glam::DVec3::from_array(cosmos_core::direction::spin_axis(self.axial_tilt_rad)).as_vec3()
     }
 }
 

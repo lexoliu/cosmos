@@ -1280,6 +1280,12 @@ fn occupied_distance(fill: f32, voxel: vec3<i32>, from_corner: vec3<f32>, dir: v
     return max(segment.y - segment.x, 0.0);
 }
 
+// A segment crosses at most its projected length plus a fractional
+// cell on each axis. Count the starting cell as well.
+fn segment_cell_limit(segment: vec3<f32>) -> u32 {
+    return u32(dot(abs(segment), vec3<f32>(1.0))) + 4u;
+}
+
 const MAX_WATER_TRACE_DIST: f32 = 64.0;
 // A hit with material zero is an exit into air. A miss means the ray
 // exhausted its optical range inside the starting medium. Contiguous
@@ -1292,8 +1298,7 @@ fn trace_medium_static(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32, medium:
     var voxel = base;
     var normal = default_face_normal(dir, vec3<i32>(sign(dir)));
     var cache = empty_chunk_cache();
-    // The projected ray length plus a possible fractional cell per axis.
-    let steps = u32(dot(abs(dir), vec3<f32>(max_dist))) + 4u;
+    let steps = segment_cell_limit(dir * max_dist);
     for (var i = 0u; i < steps; i += 1u) {
         let sample = sample_scene_cached_lod(voxel, &cache, SCENE_LOD_L2);
         if (sample.fill < 1.0) {
@@ -1854,6 +1859,12 @@ fn trace_shadow_transmittance_volumetric(
 // coordinate at large radii. A centimetre bias would cross a thin film.
 fn offset_interface(p: vec3<f32>, side: vec3<f32>) -> vec3<f32> {
     return p + side * max(vec3<f32>(0.0005), abs(p) * 6e-8);
+}
+
+// Preserve metre detail to the far end of the segment.
+fn trace_segment_transmittance(origin: vec3<f32>, dir: vec3<f32>, dist: f32) -> vec3<f32> {
+    let steps = segment_cell_limit(dir * dist);
+    return trace_static_optics(origin, dir, dist, steps, dist, -log(0.005));
 }
 
 fn trace_static_optics(

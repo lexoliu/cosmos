@@ -309,10 +309,7 @@ fn restir_emissive_transmittance(
     }
     let dist = length(segment);
     let dir = segment / dist;
-    // Each family of grid planes can contribute one more crossing than
-    // the projected length in metres. Keep metre detail to the far end.
-    let steps = u32(dot(abs(segment), vec3<f32>(1.0))) + 4u;
-    let tr = trace_static_optics(source, dir, dist, steps, dist, -log(0.005));
+    let tr = trace_segment_transmittance(source, dir, dist);
     if (with_bodies && any(tr > vec3<f32>(0.0))) {
         let flags = DYNAMIC_BODY_FLAG_ACTIVE | DYNAMIC_BODY_FLAG_CAST_SHADOWS;
         if (trace_dynamic_bodies(source, dir, dist, flags, true).hit) {

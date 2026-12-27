@@ -138,6 +138,13 @@ impl LiquidLayers {
 }
 
 impl MaterialGpu {
+    /// Mirror the class tag and opaque-panel exception in `is_crystal`.
+    pub(crate) fn is_transparent_crystal(&self) -> bool {
+        self.subsurface_color_pad[3].round_ties_even().to_bits()
+            == MATERIAL_FLAG_CRYSTAL_ICE.to_bits()
+            && self.metallic_emission_opacity_ior[2] < 0.99
+    }
+
     /// The reserved empty material (vacuum): absorbs nothing, emits nothing,
     /// reflects nothing.
     #[must_use]
@@ -418,6 +425,10 @@ mod tests {
         // Smooth translucent media (ice, glass) use crystal-ice surface class (never porous foliage).
         let ice_id = registry.id_of("ice").expect("ice exists");
         let glass_id = registry.id_of("glass").expect("glass exists");
+        let panel_id = registry.id_of("solar_panel").expect("solar panel exists");
+        assert!(palette[usize::from(ice_id)].is_transparent_crystal());
+        assert!(palette[usize::from(glass_id)].is_transparent_crystal());
+        assert!(!palette[usize::from(panel_id)].is_transparent_crystal());
         assert_eq!(
             palette[usize::from(ice_id)].subsurface_color_pad[3],
             super::MATERIAL_FLAG_CRYSTAL_ICE

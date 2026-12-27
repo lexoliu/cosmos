@@ -56,10 +56,10 @@ fn water_sky_sample(dir: vec3<f32>, r_hat: vec3<f32>, transmit_sun: bool) -> vec
     return cloud_reflection(dir, sky * transmission);
 }
 
-fn bed_visibility(hit: RayHit, origin: vec3<f32>, view: vec3<f32>, beam: WaterBeam) -> vec3<f32> {
+fn bed_visibility(hit: RayHit, origin: vec3<f32>, view: vec3<f32>, beam: WaterBeam) -> vec4<f32> {
     if (!hit.hit || dot(hit.normal, beam.direction) <= 0.0 ||
         !any(beam.irradiance > vec3<f32>(0.0))) {
-        return vec3<f32>(0.0);
+        return vec4<f32>(0.0);
     }
     let start = offset_interface(origin + view * hit.distance, hit.normal);
     return bed_sun_visibility(start, beam.direction, sun_dir());
@@ -74,10 +74,9 @@ fn shade_water_bed(
     r_hat: vec3<f32>,
     access: WaterLightAccess,
     beam: WaterBeam,
-    sun_vis: vec3<f32>,
+    sun_vis: vec4<f32>,
     surface: Surface,
 ) -> vec3<f32> {
-    let sun = sun_dir();
     let d = max(hit.distance, 0.0);
     let volume = water_segment(d, ray_dir, r_hat, beam, access);
     if (!hit.hit) {
@@ -94,10 +93,10 @@ fn shade_water_bed(
     let n_dot_l = max(dot(n, beam.direction), 0.0);
     let depth = max(0.0, -dot(ray_dir, r_hat) * d);
     var direct = vec3<f32>(0.0);
-    if (any(sun_vis > vec3<f32>(0.0))) {
-        let gain = caustic_gain(hit_pos, r_hat, sun, depth);
+    if (any(sun_vis.rgb > vec3<f32>(0.0))) {
+        let gain = caustic_gain(hit_pos, r_hat, beam.direction, sun_vis.w);
         let brdf = surface_brdf(n, -ray_dir, beam.direction, body_color, surface.roughness, f0);
-        direct = brdf * beam.irradiance * sun_vis * (n_dot_l * gain);
+        direct = brdf * beam.irradiance * sun_vis.rgb * (n_dot_l * gain);
     }
 
     // Projected solid angle of the sky hemisphere for this face. A vertical
@@ -388,13 +387,16 @@ fn submerged_radiance(q: Quad, origin: vec3<f32>) -> vec3<f32> {
     if (bed && reuse_path(q, pos, hit.normal, kind)) {
         light = filtered_light(q, pos, hit.normal, kind, WaterInterface(hit.normal, 1.0));
     } else {
-        light.visibility = bed_visibility(hit, origin, view, beam);
+        let sunlight = bed_visibility(hit, origin, view, beam);
+        light.visibility = sunlight.rgb;
+        light.bed_distance = sunlight.w;
         if (bed) {
             publish_path(q, pos, hit.normal, kind, hit.normal, light);
         }
     }
     let surface = unpack_surface(textureLoad(surface_in, q.pixel, 0).xy);
-    return shade_water_bed(hit, origin, view, r_hat, cam_light, beam, light.visibility, surface);
+    let sunlight = vec4<f32>(light.visibility, light.bed_distance);
+    return shade_water_bed(hit, origin, view, r_hat, cam_light, beam, sunlight, surface);
 }
 
 fn trace_surface(pos: vec3<f32>, face: vec3<f32>, view: vec3<f32>, r_hat: vec3<f32>,
@@ -503,50 +505,48 @@ fn surface_radiance(q: Quad) -> vec3<f32> {
 // the length inside each medium. Reflection in air is resolved by the
 // GGX pass. A submerged eye has no opaque lighting pass, so trace both
 // outgoing lobes there. Total internal reflection always stays inside.
-fn crystal_radiance(coord: vec2<i32>, nm: vec4<u32>) -> vec3<f32> {
-    let pd = textureLoad(pos_depth_in, coord, 0);
-    let first = unpack_gbuffer_material(nm.w);
-    let surface = unpack_surface(textureLoad(surface_in, coord, 0).xy);
+fn trace_crystal(pd: vec4<f32>, geometric: vec3<f32>, entry_face: vec3<f32>, first: u32,
+                 entry: u32, up: vec3<f32>, fresnel: f32) -> WaterLight {
     let origin = camera_origin();
-    let up = radial_up_at(origin + pd.xyz);
     let view = pd.xyz / pd.w;
-    let submerged = (params.scene_flags & SCENE_SUBMERGED) != 0u;
-    let entry = select(0u, params.water_material_id, submerged);
+    let submerged = entry != 0u;
     let beam = refracted_sun(up, sun_dir());
-    var radiance = vec3<f32>(0.0);
-    var eye_tr = vec3<f32>(1.0);
-    if (submerged) {
-        let volume = water_segment(pd.w, view, up, beam, eye_light);
-        eye_tr = volume.transmission;
-        radiance = volume.scatter;
-    } else {
-        radiance = textureLoad(hdr_in, coord, 0).rgb;
-    }
-
+    var light: WaterLight;
+    // The reflected and transmitted paths have the same first contact.
+    // Sample on the inside, as in the reference path. In particular, a
+    // tangent sky ray must not alternate between the pane and the air.
+    let contact_pos = offset_interface(origin + pd.xyz, -geometric);
+    let contact = medium_light_access(select(first, entry, submerged), contact_pos, up);
     // Two boundaries per pane and a further pair for internal reflection.
     let crossings = 2u * (1u + params.reflection_bounces);
     for (var lobe = 0u; lobe < select(1u, 2u, submerged); lobe++) {
-        var weight = eye_tr;
+        var radiance = vec3<f32>(0.0);
+        var weight = vec3<f32>(1.0);
         var pos = origin + pd.xyz;
         var dir = view;
-        var geom = decode_normal(nm.xyz);
-        var face = crystal_normal(view, geom, surface.normal);
+        var geom = geometric;
+        var face = entry_face;
         var medium = entry;
         var next = first;
         var footprint = pd.w;
         for (var i = 0u; i < crossings; i++) {
             let n1 = medium_ior(medium);
             let n2 = medium_ior(next);
-            let f = fresnel_dielectric_exact(dot(-dir, face), n1, n2);
+            var f = fresnel;
+            if (i > 0u) {
+                f = fresnel_dielectric_exact(dot(-dir, face), n1, n2);
+            }
             if ((i == 0u && lobe == 1u) || (i != 0u && f >= 1.0)) {
-                weight *= f;
                 dir = reflect(dir, face);
                 pos = offset_interface(pos, geom);
             } else {
                 if (f >= 1.0) {
                     break;
                 }
-                weight *= 1.0 - f;
+                // The first Fresnel split belongs to the individual eye ray.
+                if (i > 0u) {
+                    weight *= 1.0 - f;
+                }
                 dir = normalize(refract(dir, face, n1 / n2));
                 pos = offset_interface(pos, -geom);
                 medium = next;
@@ -563,17 +563,20 @@ fn crystal_radiance(coord: vec2<i32>, nm: vec4<u32>) -> vec3<f32> {
                 }
             } else {
                 hit = trace_medium(pos, dir, MAX_WATER_TRACE_DIST, medium);
-                if (water) {
-                    access = water_light_access(pos, up, sun_dir());
+                access = contact;
+                var local_up = up;
+                if (i != 0u) {
+                    local_up = radial_up_at(pos);
+                    access = medium_light_access(medium, pos, local_up);
                 }
                 // A solid bed integrates its water segment with the caustic
                 // lighting below. Boundary paths instead carry it forward.
-                if (!water || !hit.hit || hit.material == 0u || is_crystal(hit.material)) {
+                if (!water || !hit.hit || hit.material == 0u || terrain_crystal(hit)) {
                     var volume: MediumSegment;
                     if (water) {
                         volume = water_segment(hit.distance, dir, up, beam, access);
                     } else {
-                        volume = crystal_segment(medium, pos, hit.distance);
+                        volume = crystal_segment(medium, hit.distance, local_up, access);
                     }
                     radiance += weight * volume.scatter;
                     weight *= volume.transmission;
@@ -594,7 +597,7 @@ fn crystal_radiance(coord: vec2<i32>, nm: vec4<u32>) -> vec3<f32> {
                 continue;
             }
             let finish = evaluate_hit(next, pos - origin, geom, -dir, footprint, hit.body_index, true, water);
-            if (is_crystal(next) && hit.body_index == SCENE_NO_BODY) {
+            if (terrain_crystal(hit)) {
                 face = crystal_normal(dir, geom, finish.normal);
                 continue;
             }
@@ -607,39 +610,58 @@ fn crystal_radiance(coord: vec2<i32>, nm: vec4<u32>) -> vec3<f32> {
             }
             break;
         }
+        if (lobe == 0u) {
+            light.refracted = radiance;
+        } else {
+            light.reflected = radiance;
+        }
     }
-    return radiance;
+    return light;
 }
 
-// Keep the register footprint of multi-interface paths out of both
-// regular water pipelines. Only pixels with a solid boundary write here.
-@compute @workgroup_size(8, 8, 1)
-fn crystal(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= params.width || id.y >= params.height) {
-        return;
+fn crystal_radiance(q: Quad, nm: vec4<u32>) -> vec3<f32> {
+    let pd = textureLoad(pos_depth_in, q.pixel, 0);
+    let first = unpack_gbuffer_material(nm.w);
+    let surface = unpack_surface(textureLoad(surface_in, q.pixel, 0).xy);
+    let up = radial_up_at(camera_origin() + pd.xyz);
+    let view = pd.xyz / pd.w;
+    let submerged = (params.scene_flags & SCENE_SUBMERGED) != 0u;
+    let entry = select(0u, params.water_material_id, submerged);
+    let geom = decode_normal(nm.xyz);
+    let face = crystal_normal(view, geom, surface.normal);
+    let n1 = medium_ior(entry);
+    let n2 = medium_ior(first);
+    let f = fresnel_dielectric_exact(dot(-view, face), n1, n2);
+    // Keep the projected exit through a parallel sheet on the same side
+    // of the critical angle. Trace the one-pixel rim independently.
+    let inside = refract(view, face, n1 / n2);
+    let cosine = abs(dot(inside, geom));
+    let critical = sqrt(1.0 - (IOR_AIR * IOR_AIR) / (n2 * n2));
+    let rim = abs(cosine - critical) < 2.0 * pixel_radius_m(1.0);
+    let kind = 4u * first + 2u * u32(f >= 1.0) + u32(cosine < critical);
+    var light: WaterLight;
+    if (!rim && reuse_path(q, pd.xyz, geom, kind)) {
+        light = filtered_light(q, pd.xyz, geom, kind, WaterInterface(face, surface.roughness));
+    } else {
+        light = trace_crystal(pd, geom, face, first, entry, up, f);
+        if (!rim) {
+            publish_path(q, pd.xyz, geom, kind, face, light);
+        }
     }
-    let coord = vec2<i32>(id.xy);
-    let nm = textureLoad(normal_material_in, coord, 0);
-    if (crystal_boundary(nm.w)) {
-        textureStore(hdr_out, coord, vec4<f32>(half_radiance(crystal_radiance(coord, nm)), 1.0));
+    if (!submerged) {
+        return textureLoad(hdr_in, q.pixel, 0).rgb + (1.0 - f) * light.refracted;
     }
+    let volume = water_segment(pd.w, view, up, refracted_sun(up, sun_dir()), eye_light);
+    return volume.scatter + volume.transmission * mix(light.refracted, light.reflected, f);
 }
 
-@compute @workgroup_size(32, 1, 1)
-fn main(
-    @builtin(workgroup_id) tile: vec3<u32>,
-    @builtin(local_invocation_index) thread: u32,
-) {
-    let origin = camera_origin();
-    let camera_underwater = SUBMERGED;
-    let root = tile.xy * vec2<u32>(16, 8) + vec2<u32>(thread % 8u, thread / 8u) * 2u;
-    let phase = params.frame_index % 4u;
+fn pair_tile(tile: vec2<u32>, capillary: bool) -> bool {
     // R2 tile sequence with a golden-ratio shift per frame, in fixed point.
     // Compare the high 24 bits so a full budget covers every tile exactly.
     let rank = tile.x * 0xc13fa9a9u + tile.y * 0x91e10da5u + params.frame_index * 0x9e3779b9u;
     let sample = f32(rank >> 8u) / 16777216.0;
     var paired = sample < params.water_pair_fraction;
-    if (paired && !camera_underwater) {
+    if (paired && capillary) {
         // Resolve at least four samples per shortest capillary wavelength.
         // A 2x2 quad already exceeds this density close to the surface.
         // Fade in diagonal pairs where a pixel spans 1/8 to 1/4 wavelength.
@@ -653,21 +675,58 @@ fn main(
             paired = sample < smoothstep(0.125, 0.25, footprint / shortest);
         }
     }
+    return paired;
+}
+
+fn tile_quad(tile: vec2<u32>, thread: u32, cohort: u32, paired: bool) -> Quad {
+    let root = tile * vec2<u32>(16, 8) + vec2<u32>(thread % 8u, thread / 8u) * 2u;
+    let phase = params.frame_index % 4u;
     let leader = root + vec2<u32>(phase & 1u, phase >> 1u);
+    // Finish the leading ray and optional diagonal before their
+    // neighbours read them, regardless of the tile's sample density.
+    if (cohort == 1u || (cohort == 2u && params.water_pair_fraction > 0.0)) {
+        workgroupBarrier();
+    }
+    // Visit (0,0), (1,1), (0,1), (1,0) before the temporal rotation.
+    let lane = (cohort ^ ((cohort & 1u) << 1u)) ^ phase;
+    let gid = root + vec2<u32>(lane & 1u, lane >> 1u);
+    return Quad(gid, leader, thread, phase, cohort, paired);
+}
+
+// Keep the register footprint of multi-interface paths out of both
+// regular water pipelines. Only pixels with a solid boundary write here.
+@compute @workgroup_size(32, 1, 1)
+fn crystal(
+    @builtin(workgroup_id) tile: vec3<u32>,
+    @builtin(local_invocation_index) thread: u32,
+) {
+    let paired = pair_tile(tile.xy, false);
     for (var cohort = 0u; cohort < 4u; cohort++) {
-        // Finish the leading ray and optional diagonal before their
-        // neighbours read them, regardless of the tile's sample density.
-        if (cohort == 1u || (cohort == 2u && params.water_pair_fraction > 0.0)) {
-            workgroupBarrier();
-        }
-        // Visit (0,0), (1,1), (0,1), (1,0) before the temporal rotation.
-        let lane = (cohort ^ ((cohort & 1u) << 1u)) ^ phase;
-        let gid = root + vec2<u32>(lane & 1u, lane >> 1u);
-        if (gid.x >= params.width || gid.y >= params.height) {
+        let q = tile_quad(tile.xy, thread, cohort, paired);
+        if (q.pixel.x >= params.width || q.pixel.y >= params.height) {
             continue;
         }
-        let coord = vec2<i32>(gid);
-        let q = Quad(gid, leader, thread, phase, cohort, paired);
+        let nm = textureLoad(normal_material_in, q.pixel, 0);
+        if (crystal_boundary(nm.w)) {
+            textureStore(hdr_out, q.pixel, vec4<f32>(half_radiance(crystal_radiance(q, nm)), 1.0));
+        }
+    }
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn main(
+    @builtin(workgroup_id) tile: vec3<u32>,
+    @builtin(local_invocation_index) thread: u32,
+) {
+    let origin = camera_origin();
+    let camera_underwater = SUBMERGED;
+    let paired = pair_tile(tile.xy, !camera_underwater);
+    for (var cohort = 0u; cohort < 4u; cohort++) {
+        let q = tile_quad(tile.xy, thread, cohort, paired);
+        if (q.pixel.x >= params.width || q.pixel.y >= params.height) {
+            continue;
+        }
+        let coord = vec2<i32>(q.pixel);
         let nm = textureLoad(normal_material_in, coord, 0);
         if (camera_underwater) {
             if (crystal_boundary(nm.w)) {

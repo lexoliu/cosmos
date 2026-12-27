@@ -232,6 +232,9 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
     var radiance = vec3<f32>(0.0);
     var primary_distance = -1.0;
     var prev_bsdf_pdf = 0.0;
+    // Along a chain of ideal boundaries there is no continuous BSDF
+    // density or competing light sample for the transmitted solar disc.
+    var eye_delta = true;
     let submerged_camera = is_liquid_water(material_at_point(ray_origin));
     var medium = select(0u, params.water_material_id, submerged_camera);
     var footprint_distance = 0.0;
@@ -258,7 +261,9 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             }
         } else if (medium != 0u) {
             hit = trace_medium(ray_origin, ray_dir, max_dist, medium);
-            let segment = crystal_segment(medium, ray_origin, hit.distance);
+            let up = radial_up_at(ray_origin);
+            let access = medium_light_access(medium, ray_origin, up);
+            let segment = crystal_segment(medium, hit.distance, up, access);
             radiance += throughput * segment.scatter;
             throughput *= segment.transmission;
             if (!hit.hit) {
@@ -289,7 +294,9 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
                 // If the BSDF-sampled ray lands inside the solar disc, combine with
                 // NEE using Veach MIS to keep glossy sun reflections unbiased and
                 // free of double-counting.
-                if (dot(ray_dir, sun) >= cos_sun_max && prev_bsdf_pdf > 0.0) {
+                if (eye_delta) {
+                    radiance += throughput * solar_disc(ray_dir, sun, sun_irradiance) * (1.0 - cloud.a);
+                } else if (dot(ray_dir, sun) >= cos_sun_max && prev_bsdf_pdf > 0.0) {
                     let mis_bsdf = power_heuristic(prev_bsdf_pdf, pdf_sun);
                     let sun_disc_radiance = sun_irradiance / sun_solid_angle;
                     radiance += throughput * sun_disc_radiance * mis_bsdf * (1.0 - cloud.a);
@@ -312,7 +319,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         footprint_distance += spread * hit.distance;
         let hit_pos = ray_origin + ray_dir * hit.distance;
         let material = hit.material;
-        let entering_crystal = is_crystal(material) && hit.body_index == SCENE_NO_BODY;
+        let entering_crystal = terrain_crystal(hit);
         let entering_water = is_liquid_water(material);
         if (entering_crystal || entering_water || (medium != 0u && material == 0u)) {
             // Sample the two delta lobes in proportion to their Fresnel weights.
@@ -338,6 +345,11 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             let n2 = medium_ior(material);
             let f = fresnel_dielectric_exact(dot(-ray_dir, face), n1, n2);
             let transmit = f < 1.0 && rand_f32(&rng) >= f;
+            // Only reflection from the free surface already sampled
+            // the solar disc in water_glint. Refraction did not.
+            if (!transmit && entering_water && medium == 0u) {
+                eye_delta = false;
+            }
             var outgoing = reflect(ray_dir, face);
             if (transmit) {
                 outgoing = refract(ray_dir, face, n1 / n2);
@@ -384,7 +396,11 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             let shadow_origin = hit_pos + geometric * 2e-3;
             var sun_vis: vec3<f32>;
             if (submerged) {
-                sun_vis = bed_sun_visibility(shadow_origin, sun_sample_dir, air_sun);
+                let sunlight = bed_sun_visibility(shadow_origin, sun_sample_dir, air_sun);
+                sun_vis = sunlight.rgb;
+                if (any(sun_vis > vec3<f32>(0.0))) {
+                    sun_vis *= caustic_gain(hit_pos, radial_up_at(hit_pos), sun_sample_dir, sunlight.w);
+                }
             } else {
                 sun_vis = trace_shadow_transmittance_impl(
                     shadow_origin, sun_sample_dir, SECONDARY_MAX_DISTANCE, bounce == 0u, bounce > 0u,
@@ -442,6 +458,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
 
         ray_origin = hit_pos + geometric * 2e-3;
         ray_dir = next_dir;
+        eye_delta = false;
         prev_bsdf_pdf = pdf;
     }
 

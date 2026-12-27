@@ -913,7 +913,8 @@ struct GraphPipelines {
     sss: wgpu::ComputePipeline,
     sss_layout: wgpu::BindGroupLayout,
     water: [wgpu::ComputePipeline; 2],
-    crystal: wgpu::ComputePipeline,
+    water_shader: wgpu::ShaderModule,
+    crystal: Option<wgpu::ComputePipeline>,
     underwater_light: wgpu::ComputePipeline,
     water_layout: wgpu::BindGroupLayout,
     volumetric: wgpu::ComputePipeline,
@@ -1296,13 +1297,6 @@ impl GraphPipelines {
             ],
         });
         let water = make_medium_pipelines(device, "graph water", &water_layout, &water_shader);
-        let crystal = make_pipeline_entry(
-            device,
-            "graph crystal",
-            &water_layout,
-            &water_shader,
-            "crystal",
-        );
         let underwater_light = make_pipeline_entry(
             device,
             "graph underwater light",
@@ -1516,7 +1510,8 @@ impl GraphPipelines {
             sss,
             sss_layout,
             water,
-            crystal,
+            water_shader,
+            crystal: None,
             underwater_light,
             water_layout,
             volumetric,
@@ -3130,6 +3125,22 @@ impl ComputePresenter {
             .map_or(u32::MAX, |index| {
                 u32::try_from(index).expect("material palette exceeds GPU address space")
             });
+        // Compile at palette load, before any pane can enter view. A
+        // palette without a transmissive solid never needs this traversal.
+        let graph = &mut self.graph_pipelines;
+        if palette.iter().any(MaterialGpu::is_transparent_crystal) {
+            graph.crystal.get_or_insert_with(|| {
+                make_pipeline_entry(
+                    device,
+                    "graph crystal",
+                    &graph.water_layout,
+                    &graph.water_shader,
+                    "crystal",
+                )
+            });
+        } else {
+            graph.crystal = None;
+        }
         self.cached_palette = palette.to_vec();
         if let Some(words) = &self.cached_legacy_scene_words {
             self.light_table
@@ -3901,21 +3912,24 @@ impl ComputePresenter {
                 (1, 1),
             );
         }
+        // Each lane visits one 2x2 quad of a 16x8 interface tile.
+        let interface_tiles = (extents.full.0.div_ceil(2), extents.full.1);
         dispatch_step(
             encoder,
             "water",
             &self.graph_pipelines.water[usize::from(self.submerged)],
             &bindings.water,
-            // Each lane visits one 2x2 quad of the 16x8 water tile.
-            (extents.full.0.div_ceil(2), extents.full.1),
+            interface_tiles,
         );
-        dispatch_step(
-            encoder,
-            "crystal",
-            &self.graph_pipelines.crystal,
-            &bindings.water,
-            extents.full,
-        );
+        if let Some(pipeline) = &self.graph_pipelines.crystal {
+            dispatch_step(
+                encoder,
+                "crystal",
+                pipeline,
+                &bindings.water,
+                interface_tiles,
+            );
+        }
         // Air and clouds ping-pong back to the same HDR image. A
         // submerged ray integrates its own medium all the way to the eye.
         if !self.submerged {

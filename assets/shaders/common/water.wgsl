@@ -181,11 +181,13 @@ fn fresnel_dielectric_exact(cos_i_raw: f32, n1: f32, n2: f32) -> f32 {
 
 // First-order Snell mapping from the free surface to the bed. Its Jacobian
 // measures the area covered by a pencil of sunlight after refraction.
-fn caustic_gain(world_pos: vec3<f32>, up: vec3<f32>, sun: vec3<f32>, depth: f32) -> f32 {
+fn caustic_gain(world_pos: vec3<f32>, up: vec3<f32>, beam: vec3<f32>, travel: f32) -> f32 {
+    // No wind waves at a solid boundary.
+    if (travel <= 0.0) {
+        return 1.0;
+    }
     let eta = IOR_AIR / IOR_WATER;
-    let down = refract(-sun, up, eta);
-    let travel = depth / max(-dot(down, up), 0.001);
-    let p = (world_pos - camera_origin()) - atmo.planet_center_radius.xyz - travel * down;
+    let p = (world_pos - camera_origin()) - atmo.planet_center_radius.xyz + travel * beam;
     let frame = basis_around(up);
     let wind = atmo.wind_and_flags.xyz;
     let tangent_wind = wind - up * dot(wind, up);
@@ -244,12 +246,16 @@ fn refracted_sun(up: vec3<f32>, sun: vec3<f32>) -> WaterBeam {
     return WaterBeam(direction, params.solar * (flux / max(dot(up, direction), 1e-4)));
 }
 
+fn terrain_crystal(hit: RayHit) -> bool {
+    return hit.body_index == SCENE_NO_BODY && is_crystal(hit.material);
+}
+
 // A shadow ray follows the refracted direction up to the boundary, then
 // follows the solar beam through the air to allow real overhead occluders.
-fn bed_sun_visibility(pos: vec3<f32>, beam: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
+fn bed_sun_visibility(pos: vec3<f32>, beam: vec3<f32>, sun: vec3<f32>) -> vec4<f32> {
     let exit = trace_water_medium(pos, beam, MAX_WATER_TRACE_DIST);
-    if (!exit.hit || (exit.material != 0u && !is_crystal(exit.material))) {
-        return vec3<f32>(0.0);
+    if (!exit.hit || (exit.material != 0u && !terrain_crystal(exit))) {
+        return vec4<f32>(0.0);
     }
     let boundary = pos + beam * exit.distance;
     var air = offset_interface(boundary, -exit.normal);
@@ -261,13 +267,13 @@ fn bed_sun_visibility(pos: vec3<f32>, beam: vec3<f32>, sun: vec3<f32>) -> vec3<f
         let n = -exit.normal;
         let mu = dot(n, sun);
         if (mu <= 0.0) {
-            return vec3<f32>(0.0);
+            return vec4<f32>(0.0);
         }
         let ior = material_ior_of(exit.material);
         let ice_dir = -refract(-sun, n, IOR_AIR / ior);
         let lid = trace_medium(air, ice_dir, MAX_WATER_TRACE_DIST, exit.material);
         if (!lid.hit || lid.material != 0u) {
-            return vec3<f32>(0.0);
+            return vec4<f32>(0.0);
         }
         let entry = 1.0 - fresnel_dielectric_exact(mu, IOR_AIR, ior);
         let leave = 1.0 - fresnel_dielectric_exact(dot(ice_dir, n), ior, IOR_WATER);
@@ -275,7 +281,10 @@ fn bed_sun_visibility(pos: vec3<f32>, beam: vec3<f32>, sun: vec3<f32>) -> vec3<f
         tr *= exp(-crystal_extinction(exit.material) * lid.distance) * (entry * leave / max(free, 1e-5));
         air = offset_interface(air + ice_dir * lid.distance, -lid.normal);
     }
-    return tr * trace_shadow_transmittance(air, sun, MAX_WATER_TRACE_DIST) * cloud_visibility(air, sun);
+    let visible = tr * trace_shadow_transmittance(air, sun, MAX_WATER_TRACE_DIST) * cloud_visibility(air, sun);
+    // The fourth component measures metres from the free surface along
+    // the solar beam, independent of the observer's position in the water.
+    return vec4<f32>(visible, select(0.0, exit.distance, exit.material == 0u));
 }
 
 // Keep collimated sunlight separate from the diffuse sky. A tree can
@@ -287,7 +296,9 @@ struct WaterLightAccess {
 }
 
 fn water_light_access(pos: vec3<f32>, up: vec3<f32>, sun: vec3<f32>) -> WaterLightAccess {
-    let skylight = trace_shadow_transmittance_coarse(pos, up, MAX_WATER_TRACE_DIST);
+    // A coarse leaf can replace a thin pane and the air beside it by
+    // four metres of ice. Trace the actual column, skipping empty nodes.
+    let skylight = trace_segment_transmittance(pos, up, MAX_WATER_TRACE_DIST);
     var sunlight = vec3<f32>(0.0);
     if (dot(up, sun) > 0.0 && any(params.solar > vec3<f32>(0.0))) {
         sunlight = trace_shadow_transmittance(pos, sun, MAX_WATER_TRACE_DIST) * cloud_visibility(pos, sun);
@@ -327,18 +338,25 @@ fn crystal_normal(view: vec3<f32>, geometric: vec3<f32>, finish: vec3<f32>) -> v
         && dot(reflect(view, finish), geometric) > 0.0);
 }
 
+// Only water and scattering inclusions need incident light. A clear
+// dielectric attenuates its background without adding a source term.
+fn medium_light_access(material: u32, pos: vec3<f32>, up: vec3<f32>) -> WaterLightAccess {
+    if (is_liquid_water(material) || material_subsurface_of(material) > 0.0) {
+        return water_light_access(pos, up, sun_dir());
+    }
+    return WaterLightAccess(vec3<f32>(0.0), vec3<f32>(0.0));
+}
+
 // Integrate single scattering from inclusions in ice. The isotropic
 // phase function spreads a solar beam over 4 pi sr and a diffuse sky
 // covers the upper hemisphere. Pure glass has no in-scattering.
-fn crystal_segment(material: u32, origin: vec3<f32>, length_m: f32) -> MediumSegment {
+fn crystal_segment(material: u32, length_m: f32, up: vec3<f32>, access: WaterLightAccess) -> MediumSegment {
     let sigma = crystal_extinction(material);
     let tr = exp(-sigma * length_m);
     let scatter = crystal_scattering(material);
     if (scatter == 0.0) {
         return MediumSegment(tr, vec3<f32>(0.0));
     }
-    let up = radial_up_at(origin);
-    let access = water_light_access(origin, up, sun_dir());
     let incoming = params.solar * access.sun / (4.0 * SKY_PI) + sky_at(up, up) * access.sky * 0.5;
     let tint = material_subsurface_color_of(material);
     return MediumSegment(tr, incoming * tint * scatter * ((1.0 - tr) / sigma));

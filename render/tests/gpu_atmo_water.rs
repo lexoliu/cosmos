@@ -1108,9 +1108,14 @@ fn crystal_palette() -> (
     (registry, palette, emitter)
 }
 
-fn crystal_presenter(gpu: &TestGpu, palette: &[MaterialGpu]) -> ComputePresenter {
+fn crystal_presenter(
+    gpu: &TestGpu,
+    palette: &[MaterialGpu],
+    width: u32,
+    height: u32,
+) -> ComputePresenter {
     let (d, q) = (&gpu.device, &gpu.queue);
-    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 48, 24);
+    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, width, height);
     presenter.upload_material_palette(d, q, palette);
     presenter.set_temporal_upscaling_enabled(false);
     presenter.set_camera_origin(16, 16, 17);
@@ -1152,7 +1157,7 @@ fn glass_and_ice_transmit_a_displaced_image_but_remain_solid_to_the_probe() {
     let panel = registry.id_of("solar_panel").unwrap();
     let backing = registry.id_of("coal").unwrap();
     let liquid = registry.id_of("water").unwrap();
-    let mut presenter = crystal_presenter(&gpu, &palette);
+    let mut presenter = crystal_presenter(&gpu, &palette, 48, 24);
     let renderer = ReferenceRenderer::new(d);
     let config = ReferenceConfig::default()
         .with_resolution(48, 24)
@@ -1244,6 +1249,208 @@ fn glass_and_ice_transmit_a_displaced_image_but_remain_solid_to_the_probe() {
             edge[i],
             shifted[i],
             beyond[i]
+        );
+    }
+}
+
+#[test]
+fn solar_disc_survives_refraction_through_clear_glass() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (registry, palette, _) = crystal_palette();
+    let mut presenter = crystal_presenter(&gpu, &palette, 49, 49);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::airless());
+    presenter.set_sun_direction(0.0, 0.0, -1.0);
+    let tracer = ReferenceRenderer::new(d);
+    let config = ReferenceConfig::default()
+        .with_resolution(49, 49)
+        .with_spp(32)
+        .with_max_bounces(3);
+    let mut builder = S64Builder::new();
+    let mut sample = |material| {
+        let cells = std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| {
+            if LocalPos::from_index(i).z == 14 {
+                material
+            } else {
+                0
+            }
+        });
+        presenter
+            .upsert_chunk_s64(
+                ChunkCoord { x: 0, y: 0, z: 0 },
+                &builder.build_for_chunk_material(&cells),
+            )
+            .unwrap();
+        presenter.flush_scene_arena(d, q);
+        presenter.reset_temporal_history();
+        let (w, h, live) = presenter.render_and_readback_hdr_buffer(d, q);
+        let reference = tracer
+            .render_presenter_scene(d, q, &presenter, &config)
+            .unwrap();
+        // Integrate over the footprint of the unresolved disc and its displaced image.
+        [
+            central_luminance(&live, w, h),
+            central_luminance(&reference.pixels, w, h),
+        ]
+    };
+    let clear = sample(0);
+    let through = sample(registry.id_of("glass").unwrap());
+    let opaque = sample(registry.id_of("solar_panel").unwrap());
+    for i in 0..2 {
+        // Two near-normal Fresnel losses of ~4% and 1 m of absorption.
+        // Allow for the finite number of sampled reflection events.
+        assert!(
+            clear[i] > 10.0 && (0.65..1.1).contains(&(through[i] / clear[i])),
+            "solar transmission {through:?} vs {clear:?}"
+        );
+        assert!(
+            opaque[i] < clear[i] * 0.05,
+            "opaque backing {opaque:?} vs {clear:?}"
+        );
+    }
+}
+
+#[test]
+fn temporal_crystal_paths_keep_the_ice_glass_seam_in_air_and_water() {
+    use cosmos_render::{QualityTier, RenderScale};
+
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let (registry, palette, _) = crystal_palette();
+    let liquid = registry.id_of("water").unwrap();
+    let glass = registry.id_of("glass").unwrap();
+    let ice = registry.id_of("ice").unwrap();
+    let mut presenter = crystal_presenter(&gpu, &palette, 48, 48);
+    // The seam intersects the centre pixel of an odd-sized image. Keep
+    // the whole image inside Snell's window even from the submerged eye.
+    presenter.set_render_scale(device, RenderScale::new(37.0 / 48.0));
+    presenter.set_camera_offset(0.0, 0.5, 0.5);
+    // The sun at the nadir leaves a constant night sky behind the panes.
+    let mut builder = S64Builder::new();
+    for medium in [0, liquid] {
+        let cells = std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| {
+            let p = LocalPos::from_index(i);
+            match p.z {
+                14 if p.x < 16 => ice,
+                14 => glass,
+                15..=20 => medium,
+                _ => 0,
+            }
+        });
+        presenter
+            .upsert_chunk_s64(
+                ChunkCoord { x: 0, y: 0, z: 0 },
+                &builder.build_for_chunk_material(&cells),
+            )
+            .unwrap();
+        presenter.flush_scene_arena(device, queue);
+        let sample = |p: &mut ComputePresenter| {
+            let (w, h, pixels) = p.render_and_readback_hdr_buffer(device, queue);
+            assert_eq!((w, h), (37, 37));
+            assert!(
+                pixels
+                    .iter()
+                    .all(|p| p[..3].iter().all(|v| v.is_finite() && *v > 0.0))
+            );
+            // Track colour at the exact columns on either side of the seam
+            // and in the partial tiles. Integrate brightness over two quads:
+            // the subpixel shift changes the path length near the edge.
+            let tint = [0, w / 2 - 1, w / 2 + 1, w - 1].map(|x| {
+                let [r, _, b] = mean_rgb(&pixels, w, x, 0, x + 1, h);
+                r / b
+            });
+            let bands =
+                [0, w / 2 - 4, w / 2 + 1, w - 4].map(|x| mean_rgb(&pixels, w, x, 0, x + 4, h));
+            (tint, bands)
+        };
+        presenter.set_temporal_upscaling_enabled(false);
+        let (tint, full) = sample(&mut presenter);
+        assert!(tint[1] < tint[2] * 0.85, "lost ice tint {tint:?}");
+        presenter.set_temporal_upscaling_enabled(true);
+        for tier in [QualityTier::STANDARD, QualityTier::HIGH] {
+            presenter.set_quality(tier);
+            presenter.reset_temporal_history();
+            for phase in 1..=4 {
+                presenter.set_frame_index(phase);
+                let (colour, sampled) = sample(&mut presenter);
+                for (a, b) in colour
+                    .iter()
+                    .zip(&tint)
+                    .chain(sampled.iter().flatten().zip(full.iter().flatten()))
+                {
+                    // Match the temporal water test's tenth-of-a-stop tolerance.
+                    assert!(
+                        (a / b).log2().abs() < 0.1,
+                        "medium {medium} {tier:?} phase {phase}: {colour:?} vs {tint:?}, {sampled:?} vs {full:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wind_focuses_sunlight_on_an_open_bed_but_not_under_an_ice_lid() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (registry, palette, _) = crystal_palette();
+    let sand = registry.id_of("sand").unwrap();
+    let water = registry.id_of("water").unwrap();
+    let ice = registry.id_of("ice").unwrap();
+    let mut presenter = crystal_presenter(&gpu, &palette, 48, 24);
+    presenter.set_camera_origin(16, 14, 16);
+    presenter.set_camera_angles(0.0, -std::f32::consts::FRAC_PI_2);
+    presenter.set_sun_direction(0.0, 1.0, 0.0);
+    presenter.set_wind_velocity([7.0, 0.0, 3.0]);
+    let tracer = ReferenceRenderer::new(d);
+    let config = ReferenceConfig::default()
+        .with_resolution(48, 24)
+        .with_spp(8)
+        .with_max_bounces(0);
+    let mut builder = S64Builder::new();
+    let mut measure = |cover| {
+        let cells =
+            std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| match LocalPos::from_index(i).y {
+                0..=11 => sand,
+                12..=15 => water,
+                16 => cover,
+                _ => 0,
+            });
+        presenter
+            .upsert_chunk_s64(
+                ChunkCoord { x: 0, y: 0, z: 0 },
+                &builder.build_for_chunk_material(&cells),
+            )
+            .unwrap();
+        presenter.flush_scene_arena(d, q);
+        let frames = [0.0, 1.5].map(|time| {
+            presenter.reset_temporal_history();
+            presenter.set_time_s(time);
+            let (_, _, live) = presenter.render_and_readback_hdr_buffer(d, q);
+            let reference = tracer
+                .render_presenter_scene(d, q, &presenter, &config)
+                .unwrap();
+            [
+                live.iter().map(|p| p[1]).collect::<Vec<_>>(),
+                reference.pixels.iter().map(|p| p[1]).collect(),
+            ]
+        });
+        [0, 1].map(|i| {
+            let a = &frames[0][i];
+            let b = &frames[1][i];
+            let energy = a.iter().sum::<f32>();
+            assert!(energy.is_finite() && energy > 0.0);
+            a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>() / energy
+        })
+    };
+    let open = measure(0);
+    let covered = measure(ice);
+    for i in 0..2 {
+        // Resolve at least 1% modulation in open water. The stationary lid
+        // should be stable within the relative precision of binary16.
+        assert!(
+            open[i] > 0.01 && covered[i] < 0.001,
+            "open {open:?}, ice {covered:?}"
         );
     }
 }

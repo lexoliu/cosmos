@@ -1546,7 +1546,7 @@ fn evaluate_procedural_surface_ex(
         );
     }
 
-    if (surface_class == 14u) {
+    if (surface_class == COAT) {
         // Short guard hairs follow the body-local coat. A wider undercoat
         // pattern remains when the projected fibre spacing is subpixel.
         let ff = face_frame(world_pos, geom_n);
@@ -1702,10 +1702,7 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
         surface = evaluate_procedural_surface_ex(material, vec2<f32>(0.0), pos, quat_rotate(body.inv_rotation, geometric),
                                               quat_rotate(body.inv_rotation, v), distance, need_normal);
         surface.normal = normalize(quat_rotate(body.rotation, surface.normal));
-        // Coat colour stays with the individual across poses and BVH reordering.
-        if (material_surface_class(material) == 14u) {
-            surface.albedo *= vec3<f32>(1.0) + unpack4x8snorm(body.grid_dims_flags.w).yzw;
-        }
+        surface.albedo = coat_color(material, surface.albedo, body.grid_dims_flags.w);
     }
     if (dot(surface.normal, v) <= 0.0) {
         surface.normal = geometric;

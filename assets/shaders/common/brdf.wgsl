@@ -34,10 +34,21 @@ fn filtered_albedo(material: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     return color * (1.0 + variation * amplitude);
 }
 
-fn bounce_color(material: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    let voxel = vec3<i32>(floor(pos - n * 0.001));
-    let basis = growth_frame(voxel_radial(voxel));
+fn bounce_color(hit: RayHit, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let material = hit.material;
+    if (hit.body_index != SCENE_NO_BODY) {
+        let body = dynamic_bodies[hit.body_index];
+        let local = quat_rotate(body.inv_rotation, pos - scene_camera_origin() - body.pos_rel_radius.xyz);
+        let color = filtered_albedo(material, local, quat_rotate(body.inv_rotation, n));
+        return coat_color(material, color, body.grid_dims_flags.w);
+    }
+    let basis = growth_frame(voxel_radial(hit.voxel));
     return filtered_albedo(material, (surface_origin() + (pos - scene_camera_origin())) * basis, n * basis);
+}
+
+// Diffuse energy remaining after the hemispherical Fresnel return.
+fn diffuse_reflectance(material: u32, albedo: vec3<f32>) -> vec3<f32> {
+    return albedo * (1.0 - material_metallic_of(material)) * (1.0 - fresnel_avg(surface_f0(material, albedo)));
 }
 
 fn granular_surface(kind: u32) -> bool {

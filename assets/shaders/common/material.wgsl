@@ -86,6 +86,7 @@ fn material_surface_class(id: u32) -> u32 {
     return u32(max(round(material_of(id).subsurface_color_pad.w), 0.0));
 }
 
+const COAT = 14u;
 const BIRCH_BARK = 15u;
 const CACTUS_STEM = 16u;
 const PINE_NEEDLES = 17u;
@@ -94,6 +95,14 @@ const WET_TISSUE = 19u;
 const TILLED_SOIL = 20u;
 const CLAY = 21u;
 const ASH = 22u;
+
+// Preserve individual colour through animation, BVH reordering and reflections.
+fn coat_color(material: u32, color: vec3<f32>, flags: u32) -> vec3<f32> {
+    if (material_surface_class(material) != COAT) {
+        return color;
+    }
+    return min(color * (vec3<f32>(1.0) + unpack4x8snorm(flags).yzw), vec3<f32>(1.0));
+}
 
 /// True for rough, translucent foliage materials (e.g. leaves) that trace a
 /// deterministic 3D porous sub-voxel cluster structure with open air gaps.

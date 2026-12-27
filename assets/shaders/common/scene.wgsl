@@ -1432,9 +1432,8 @@ fn trace_static_scene_gi_opaque(origin: vec3<f32>, dir: vec3<f32>, max_distance:
     return false;
 }
 
-/// Static-only fast GI bounce/visibility ray march (`<= 8 m` L2, `> 8 m` L1,
-/// max 32 steps). Dedicated function so `gi.wgsl` never compiles dynamic-body
-/// BVH traversal or porous foliage micro-DDA/wind trig into its register file.
+/// Static GI march. Resolve near foliage with a wind-displaced occupancy
+/// sample and switch to four-metre cells beyond 16 m.
 fn trace_static_scene_gi(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
     if (scene_is_empty()) {
         return scene_ray_miss();
@@ -1582,7 +1581,7 @@ fn trace_static_scene_vis(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32, 
     return scene_ray_miss();
 }
 
-/// Fast secondary-GI ray march: full 1 m L2 near-field (<= 8 m), 4 m L1 beyond.
+/// Clip the dynamic ray to the first static hit.
 fn trace_scene_gi(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
     let static_hit = trace_static_scene_gi(origin, dir, max_distance);
     let dyn_limit = select(max_distance, static_hit.distance, static_hit.hit);

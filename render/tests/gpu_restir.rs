@@ -662,7 +662,15 @@ fn trace_reference_pixel(
     (direct, gi_irr, total)
 }
 
-fn patch_mean(buf: &[[f32; 4]], width: u32, x0: u32, x1: u32, y0: u32, y1: u32) -> [f32; 3] {
+fn patch_mean<const N: usize>(
+    buf: &[[f32; N]],
+    width: u32,
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+) -> [f32; 3] {
+    assert!(x0 < x1 && y0 < y1);
     let mut sum = [0.0f64; 3];
     let mut count = 0.0f64;
     for y in y0..y1 {
@@ -1397,6 +1405,70 @@ fn gi_cornell_box_color_bleeding_matches_reference() {
         left_err < 0.35 && right_err < 0.35,
         "gi_cornell_box colour bleed magnitude must match path-traced reference: gpu_left={gi_left:?}, ref_left={ref_gi_left:?}, gpu_right={gi_right:?}, ref_right={ref_gi_right:?}"
     );
+}
+
+#[test]
+fn skylight_reflected_by_an_upright_wall_tints_the_sheltered_floor() {
+    use cosmos_render::{ReferenceConfig, ReferenceRenderer};
+    let gpu = shared_test_gpu();
+    let reference = ReferenceRenderer::new(&gpu.device);
+    let palette = restir_palette();
+    let mut builder = S64Builder::new();
+    let mut measure = |wall| {
+        // A three-metre skylight beside the east wall. The sun is directly
+        // overhead, so the vertical face receives only diffuse sky light.
+        let mut voxels = build_sealed_room(1, wall, 4, 1, 1, 1);
+        fill_box(&mut voxels, 7..=25, 13..=21, 7..=26, 0);
+        fill_box(&mut voxels, 7..=20, 11..=12, 7..=26, 1);
+        let room = builder.build_for_chunk_material(&voxels);
+        let mut p = setup_presenter(
+            &gpu,
+            &palette,
+            &room,
+            wgpu::TextureFormat::Rgba16Float,
+            48,
+            48,
+        );
+        p.set_camera_origin(20, 9, 16);
+        p.set_camera_offset(0.0, 0.5, 0.5);
+        p.set_camera_angles(0.0, -1.45);
+        p.set_sun_direction(0.0, 1.0, 0.0);
+        let mut mean = [0.0; 3];
+        for frame in 0..32 {
+            p.set_frame_index(frame);
+            let (w, _, hdr) = p.render_and_readback_hdr_lit(&gpu.device, &gpu.queue);
+            if frame >= 16 {
+                let patch = patch_mean(&hdr, w, 14, 34, 14, 34);
+                for (total, component) in mean.iter_mut().zip(patch) {
+                    *total += component / 16.0;
+                }
+            }
+        }
+        let image = reference
+            .render_presenter_scene(
+                &gpu.device,
+                &gpu.queue,
+                &p,
+                &ReferenceConfig::default()
+                    .with_resolution(48, 48)
+                    .with_spp(64)
+                    .with_max_bounces(2),
+            )
+            .expect("complete skylight paths");
+        let traced = patch_mean(&image.pixels, image.width, 14, 34, 14, 34);
+        (mean, traced)
+    };
+    let (red, red_path) = measure(2);
+    let (green, green_path) = measure(3);
+    for (transferred, traced) in [
+        (red[0] - green[0], red_path[0] - green_path[0]),
+        (green[1] - red[1], green_path[1] - red_path[1]),
+    ] {
+        assert!(
+            traced > 0.0 && transferred > 0.0 && (transferred / traced - 1.0).abs() < 0.5,
+            "wall tint {transferred} vs {traced}, red {red:?} vs {red_path:?}, green {green:?} vs {green_path:?}"
+        );
+    }
 }
 
 #[test]

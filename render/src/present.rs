@@ -2500,15 +2500,14 @@ impl ComputePresenter {
         } else {
             RenderScale::MIN
         });
-        let control = if self.gpu_timer.is_supported() {
-            if let Some(ms) = self.gpu_timer.take_drs_sample(device, queue) {
-                controller.update_from_gpu_or_cpu_ms(Some(ms), cpu_fallback_ms, self.frame_index)
-            } else {
-                // No new measurement. Advance the jitter only.
-                controller.frame_control(self.frame_index, false)
-            }
+        // CPU time belongs to the last submitted preset. GPU measurements
+        // can arrive out of order, so their eligibility follows the submission.
+        let sample = self.gpu_timer.take_drs_sample(device, queue);
+        let cpu_sample = !self.gpu_timer.is_supported() && is_scene_preset(self.preset);
+        let control = if sample.is_some() || cpu_sample {
+            controller.update_from_gpu_or_cpu_ms(sample, cpu_fallback_ms, self.frame_index)
         } else {
-            controller.update_from_gpu_or_cpu_ms(None, cpu_fallback_ms, self.frame_index)
+            controller.frame_control(self.frame_index, false)
         };
         self.apply_render_scale(device, control.render_scale);
         self.sharpen_strength = control.sharpen_strength;
@@ -3292,6 +3291,7 @@ impl ComputePresenter {
         } else {
             self.clear_probe(queue);
             self.encode_overlay(device, encoder, begin_ts);
+            self.gpu_timer.exclude_overlay_from_drs();
             self.history_valid = false;
             self.upscaler.reset_history();
         }

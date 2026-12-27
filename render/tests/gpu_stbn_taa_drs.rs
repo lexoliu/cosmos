@@ -220,6 +220,23 @@ fn zero_allocation_drs_across_repeated_scale_steps_and_sub_viewports() {
     reason = "verifies both hardware TIMESTAMP_QUERY DRS and no-timestamp CPU fallback end to end"
 )]
 fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
+    fn menu_timing_is_not_scene_load(gpu: &TestGpu, presenter: &mut ComputePresenter) {
+        let mut control = DynamicResolutionController::with_initial_scale(
+            1000.0 / 60.0,
+            RenderScale::full(),
+            RenderScale::new(0.5),
+        );
+        let original = control;
+        for preset in [3, 5, 4] {
+            let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, preset);
+            let diagnostic = presenter.wait_gpu_frame_ms(&gpu.device, &gpu.queue);
+            assert_eq!(diagnostic.is_some(), presenter.supports_gpu_timestamps());
+            presenter.update_drs(&gpu.device, &gpu.queue, &mut control, 100.0);
+            assert_eq!(control, original);
+        }
+        presenter.set_render_scale(&gpu.device, RenderScale::full());
+    }
+
     // 1. Hardware/driver timestamp path (discrete/integrated GPU or software Vulkan).
     let gpu = create_test_gpu_with_optional_features();
     let negotiated = optional_device_features(&gpu.adapter);
@@ -264,6 +281,7 @@ fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
         );
         let allocs_before = presenter.total_texture_allocations();
 
+        menu_timing_is_not_scene_load(&gpu, &mut presenter);
         let mut controller = DynamicResolutionController::new(0.001, RenderScale::full());
         let pending = presenter.update_drs(&gpu.device, &gpu.queue, &mut controller, 60.0);
         assert_eq!(pending.render_scale, RenderScale::full());
@@ -347,6 +365,7 @@ fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
     );
     let allocs_before = fallback_presenter.total_texture_allocations();
 
+    menu_timing_is_not_scene_load(&gpu_no_ts, &mut fallback_presenter);
     let mut fallback_ctrl = DynamicResolutionController::new(16.6, RenderScale::full());
     for f in 0..30u32 {
         fallback_presenter.set_frame_index(f);

@@ -745,7 +745,14 @@ def compute_affected_scope(
     if members and not crates_shards:
         raise ValueError("member checks selected without a test target")
 
-    client_shard_count = 4 if (run_test_client and root_sel.all_targets) else 1
+    # Keep the eight render_present cases spread across runners even for
+    # a focused shader edit. Hash partitioning placed four on one runner.
+    render_client = (
+        root_sel.all_targets
+        or root_sel.all_integration_tests
+        or "render_present" in root_sel.integration_tests
+    )
+    client_shard_count = 4 if (run_test_client and render_client) else 1
     client_shards = list(range(1, client_shard_count + 1))
 
     return {

@@ -275,7 +275,7 @@ jobs:
           for cmd in json.loads(os.environ["NEXTEST_CMDS"]):
               run_cmd = list(cmd)
               if shard_count > 1:
-                  run_cmd.extend(["--partition", f"hash:{shard}/{shard_count}"])
+                  run_cmd.extend(["--partition", f"count:{shard}/{shard_count}"])
               print("+", shlex.join(run_cmd), flush=True)
               subprocess.run(run_cmd, check=True)
           PY

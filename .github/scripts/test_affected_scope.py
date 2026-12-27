@@ -274,6 +274,14 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertFalse(plan["run_test_client"])
         self.assertIsNone(job["doctest"])
 
+    def test_presenter_only_edit_still_distributes_gpu_work(self) -> None:
+        plan = affected_scope.compute_affected_scope(self.graph, ["tests/render_present.rs"])
+        self.assertEqual(plan["client_shards"], [1, 2, 3, 4])
+        self.assertEqual(plan["client_nextest_cmds"], [
+            ["cargo", "nextest", "run", "-p", "cosmos", "--test", "render_present",
+             "--no-tests", "warn"],
+        ])
+
     def test_material_registry_runs_its_rendering_consumers(self) -> None:
         plan = affected_scope.compute_affected_scope(self.graph, ["assets/materials.toml"])
         targets = {
@@ -366,8 +374,8 @@ class AffectedScopeTests(unittest.TestCase):
         self.assertEqual(plan["affected_packages"], ["cosmos"])
         self.assertFalse(plan["run_test_crates"])
         self.assertTrue(plan["run_test_client"])
-        self.assertEqual(plan["client_shard_count"], 1)
-        self.assertEqual(plan["client_shards"], [1])
+        self.assertEqual(plan["client_shard_count"], 4)
+        self.assertEqual(plan["client_shards"], [1, 2, 3, 4])
         self.assertIsNone(plan["client_doctest_cmd"])
         self._assert_no_cosmos_lib_leak(plan)
         self.assertEqual(

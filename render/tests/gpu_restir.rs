@@ -705,6 +705,51 @@ fn fill_box(
     }
 }
 
+#[test]
+fn recolouring_a_resident_lamp_changes_its_radiance_and_sampling_power() {
+    let gpu = shared_test_gpu();
+    let mut palette = restir_palette();
+    let mut voxels = empty_chunk();
+    voxels[LocalPos::new(1, 2, 3).to_index()] = 5;
+    voxels[LocalPos::new(4, 5, 6).to_index()] = 7;
+    let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+    let chunk = S64Builder::new().build_for_chunk_material(&voxels);
+    let mut lights = cosmos_render::GpuLightTable::new(&gpu.device, 2);
+    let sync = |lights: &mut cosmos_render::GpuLightTable, palette: &[MaterialGpu]| {
+        lights.sync(&gpu.device, &gpu.queue, palette, [0.0, 1.0, 0.0])
+    };
+    lights.upsert_chunk(coord, &chunk, &palette);
+    assert!(sync(&mut lights, &palette));
+    assert_eq!(lights.emissive_count(), 2);
+    let previous = lights.packed_lights().to_vec();
+    let power = lights.total_emissive_power();
+    let generation = lights.generation();
+
+    palette[5].albedo_roughness = [0.0, 0.25, 1.0, 0.8];
+    palette[5].metallic_emission_opacity_ior[1] = 4.0;
+    lights.upsert_chunk(coord, &chunk, &palette);
+    assert!(sync(&mut lights, &palette));
+    assert_ne!(lights.generation(), generation);
+    assert!(lights.total_emissive_power() < power);
+    let changed = lights.packed_lights();
+    let lamp = changed.iter().find(|l| l.pos_power[0] < 2.0).unwrap();
+    assert_eq!(lamp.radiance_half_extent, [0.0, 1.0, 4.0, 0.5]);
+    assert!(
+        previous
+            .iter()
+            .zip(changed)
+            .any(|(a, b)| a.alias_index != b.alias_index)
+    );
+    let generation = lights.generation();
+    palette[5].albedo_roughness[3] = 0.2;
+    lights.upsert_chunk(coord, &chunk, &palette);
+    assert!(!sync(&mut lights, &palette));
+    assert_eq!(lights.generation(), generation);
+    lights.remove_chunk(coord);
+    assert!(sync(&mut lights, &palette));
+    assert_eq!(lights.emissive_count(), 0);
+}
+
 fn empty_chunk() -> Box<[u16; CHUNK_VOLUME]> {
     vec![0u16; CHUNK_VOLUME]
         .into_boxed_slice()
@@ -754,6 +799,50 @@ fn setup_presenter(
     presenter.set_camera_fov_degrees(60.0);
     presenter.set_exposure(1.0);
     presenter
+}
+
+#[test]
+fn light_table_follows_the_active_scene_across_bulk_and_incremental_edits() {
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let palette = restir_palette();
+    let mut voxels = empty_chunk();
+    voxels[LocalPos::new(9, 14, 14).to_index()] = 5;
+    let lamp = S64Builder::new().build_for_chunk_material(&voxels);
+    let mut presenter = setup_presenter(
+        &gpu,
+        &palette,
+        &lamp,
+        wgpu::TextureFormat::Rgba16Float,
+        32,
+        32,
+    );
+    let single = presenter.scene_arena().arena().words().to_vec();
+    let a = ChunkCoord { x: 0, y: 0, z: 0 };
+    let b = ChunkCoord { x: 1, ..a };
+    let rendered_count = |p: &mut ComputePresenter| {
+        let _ = p.render_to_hdr_f32(device, queue, 1);
+        p.emissive_light_count()
+    };
+    presenter.scene_arena_mut().clear();
+    presenter.upsert_chunk_s64(a, &lamp).unwrap();
+    presenter.upsert_chunk_s64(b, &lamp).unwrap();
+
+    // The packed scene supersedes the pending two-chunk scan until the
+    // arena is activated again.
+    presenter.upload_scene_words(device, queue, &single);
+    assert_eq!(rendered_count(&mut presenter), 1);
+    presenter.flush_scene_arena(device, queue);
+    assert_eq!(rendered_count(&mut presenter), 2);
+
+    presenter.upload_scene_words(device, queue, &single);
+    assert_eq!(rendered_count(&mut presenter), 1);
+    assert!(presenter.remove_chunk_s64(a));
+    presenter.flush_scene_arena(device, queue);
+    assert_eq!(rendered_count(&mut presenter), 1);
+    assert!(presenter.remove_chunk_s64(b));
+    presenter.flush_scene_arena(device, queue);
+    assert_eq!(rendered_count(&mut presenter), 0);
 }
 
 #[test]
@@ -829,10 +918,48 @@ fn sealed_dark_cave_renders_dark_without_sky_leak() {
     );
 }
 
+fn reference_lit_back_wall(
+    presenter: &ComputePresenter,
+    room_s64: &S64,
+    palette: &[MaterialGpu],
+) -> [f32; 3] {
+    let view = SceneView::new(presenter.scene_arena().arena().words());
+    let ref_lights = build_ref_lights(ChunkCoord { x: 0, y: 0, z: 0 }, room_s64, palette);
+    let mut ref_total = [0.0f32; 3];
+    let mut samples = 0.0f32;
+    for py in (26..38u32).step_by(3) {
+        for px in (38..48u32).step_by(3) {
+            let (_, _, tot) = trace_reference_pixel(
+                &view,
+                palette,
+                &ref_lights,
+                [16.5, 12.5, 23.5],
+                0.0,
+                0.0,
+                60.0,
+                [0.2, 0.95, 0.1],
+                64,
+                64,
+                px,
+                py,
+                64,
+            );
+            for c in 0..3 {
+                ref_total[c] += tot[c];
+            }
+            samples += 1.0;
+        }
+    }
+    for ch in &mut ref_total {
+        *ch /= samples;
+    }
+    ref_total
+}
+
 #[test]
 fn shade_emission_illuminates_room_directly_and_indirectly_with_dynamic_removal() {
     let gpu = shared_test_gpu();
-    let palette = restir_palette();
+    let mut palette = restir_palette();
     let mut builder = S64Builder::new();
 
     // Sealed neutral-white room with a warm orange emissive block on the right
@@ -895,42 +1022,24 @@ fn shade_emission_illuminates_room_directly_and_indirectly_with_dynamic_removal(
         "ReSTIR GI must indirectly illuminate the shadowed alcove with warm bounced light: {alcove_total:?}"
     );
 
-    // Compare direct-lit back wall patch against CPU path-traced reference.
-    let view = SceneView::new(presenter.scene_arena().arena().words());
-    let ref_lights = build_ref_lights(ChunkCoord { x: 0, y: 0, z: 0 }, &room_s64, &palette);
-    let mut ref_total = [0.0f32; 3];
-    let mut samples = 0.0f32;
-    for py in (26..38u32).step_by(3) {
-        for px in (38..48u32).step_by(3) {
-            let (_, _, tot) = trace_reference_pixel(
-                &view,
-                &palette,
-                &ref_lights,
-                [16.5, 12.5, 23.5],
-                0.0,
-                0.0,
-                60.0,
-                [0.2, 0.95, 0.1],
-                64,
-                64,
-                px,
-                py,
-                64,
-            );
-            for c in 0..3 {
-                ref_total[c] += tot[c];
-            }
-            samples += 1.0;
-        }
-    }
-    for ch in &mut ref_total {
-        *ch /= samples;
-    }
+    let ref_total = reference_lit_back_wall(&presenter, &room_s64, &palette);
     let rel_err =
         (luminance(direct_lit_total) - luminance(ref_total)).abs() / luminance(ref_total).max(1e-3);
     assert!(
         rel_err < 0.30,
         "shade_emission direct+indirect radiance must match path-traced reference: gpu={direct_lit_total:?}, ref={ref_total:?}, rel_err={rel_err:.3}"
+    );
+
+    // The lamp still has the same material ID and exposed faces.
+    // The next frame must use its new colour even without a chunk edit.
+    palette[5].albedo_roughness.swap(0, 2);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &palette);
+    presenter.set_frame_index(warmup + 2);
+    let (_, _, cool) = presenter.render_and_readback_di(&gpu.device, &gpu.queue);
+    let cool = patch_mean(&cool, w, 38, 48, 26, 38);
+    assert!(
+        cool[2] > 0.25 && cool[2] > cool[1] && cool[1] > cool[0],
+        "light after recolouring the lamp: {cool:?}"
     );
 
     // Dynamic light removal: removing the emissive block must immediately turn
@@ -941,7 +1050,7 @@ fn shade_emission_illuminates_room_directly_and_indirectly_with_dynamic_removal(
         .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &dark_s64)
         .expect("update chunk");
     presenter.flush_scene_arena(&gpu.device, &gpu.queue);
-    presenter.set_frame_index(18);
+    presenter.set_frame_index(warmup + 3);
     let (_, _, di_after) = presenter.render_and_readback_di(&gpu.device, &gpu.queue);
     assert_eq!(presenter.emissive_light_count(), 0);
     let max_di_after = di_after

@@ -13,6 +13,8 @@
 //!   each carrying its world-space centre, luminous power, HDR radiance,
 //!   half-extent, exposed 6-face bitmask, and O(1) Walker alias table entry.
 
+mod emitters;
+
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use cosmos_core::coord::{CHUNK_SIZE, ChunkCoord, LocalPos};
 use cosmos_core::voxel::MaterialId;
@@ -96,16 +98,16 @@ pub(crate) fn normalize_dir(v: [f32; 3]) -> [f32; 3] {
 /// Return true if a palette material emits non-trivial radiance.
 #[must_use]
 pub fn is_emissive_material(mat: &MaterialGpu) -> bool {
+    luminance(emitted_radiance(mat)) > 1e-6
+}
+
+fn emitted_radiance(mat: &MaterialGpu) -> [f32; 3] {
     let emission = mat.metallic_emission_opacity_ior[1];
     if emission <= 1e-6 {
-        return false;
+        return [0.0; 3];
     }
-    let rad = [
-        mat.albedo_roughness[0] * emission,
-        mat.albedo_roughness[1] * emission,
-        mat.albedo_roughness[2] * emission,
-    ];
-    luminance(rad) > 1e-6
+    let [r, g, b, _] = mat.albedo_roughness;
+    [r * emission, g * emission, b * emission]
 }
 
 /// Header at the start of the unified GPU light table storage buffer (80 bytes).
@@ -627,40 +629,18 @@ pub fn sample_alias_table(lights: &[EmissiveLightGpu], u: f32) -> Option<usize> 
     }
 }
 
-// Preserve the index order of the full power ranking, including the
-// position tie-break for equally bright sources. Only the GPU prefix
-// needs to be sorted when new chunks stream in.
-fn retain_brightest(lights: &mut Vec<EmissiveLightGpu>) -> bool {
-    if lights.len() <= MAX_GPU_EMISSIVE_LIGHTS {
-        return false;
-    }
-    let rank = |a: &EmissiveLightGpu, b: &EmissiveLightGpu| {
-        b.pos_power[3]
-            .total_cmp(&a.pos_power[3])
-            .then_with(|| a.pos_power[0].total_cmp(&b.pos_power[0]))
-            .then_with(|| a.pos_power[1].total_cmp(&b.pos_power[1]))
-            .then_with(|| a.pos_power[2].total_cmp(&b.pos_power[2]))
-    };
-    lights.select_nth_unstable_by(MAX_GPU_EMISSIVE_LIGHTS, rank);
-    lights.truncate(MAX_GPU_EMISSIVE_LIGHTS);
-    lights.sort_unstable_by(rank);
-    true
-}
-
 /// Persistent GPU light table managing active emissive voxel lights alongside
 /// the directional sun/celestial light descriptor.
 #[derive(Debug)]
 pub struct GpuLightTable {
-    per_chunk: FxHashMap<ChunkCoord, Vec<RawEmissiveVoxel>>,
+    sources: emitters::Emitters,
     packed_lights: Vec<EmissiveLightGpu>,
     total_emissive_power: f32,
     emissive_aabb_min_max_flux: [f32; 4],
     emissive_aabb_max_pad: [f32; 4],
     truncated: bool,
     generation: u32,
-    last_uploaded_generation: u32,
     last_uploaded_header: Option<LightTableHeader>,
-    dirty: bool,
     buffer: wgpu::Buffer,
     buffer_capacity_lights: usize,
 }
@@ -673,16 +653,14 @@ impl GpuLightTable {
         let cap = initial_capacity.max(64);
         let buffer = Self::create_buffer(device, cap);
         Self {
-            per_chunk: FxHashMap::default(),
+            sources: emitters::Emitters::default(),
             packed_lights: Vec::new(),
             total_emissive_power: 0.0,
             emissive_aabb_min_max_flux: [0.0; 4],
             emissive_aabb_max_pad: [0.0; 4],
             truncated: false,
             generation: 1,
-            last_uploaded_generation: 0,
             last_uploaded_header: None,
-            dirty: true,
             buffer,
             buffer_capacity_lights: cap,
         }
@@ -702,37 +680,18 @@ impl GpuLightTable {
     /// Update extracted emissive voxels for a single chunk.
     pub fn upsert_chunk(&mut self, coord: ChunkCoord, s64: &S64, palette: &[MaterialGpu]) {
         let extracted = extract_chunk_emissives(coord, s64, palette);
-        let changed = match (self.per_chunk.get(&coord), extracted.is_empty()) {
-            (None, true) => false,
-            (Some(prev), false) if prev == &extracted => false,
-            (_, true) => {
-                self.per_chunk.remove(&coord);
-                true
-            }
-            (_, false) => {
-                self.per_chunk.insert(coord, extracted);
-                true
-            }
-        };
-        if changed {
-            self.dirty = true;
-        }
+        self.sources.replace_chunk(coord, extracted, palette);
     }
 
-    /// Remove all emissive voxels belonging to `coord`.
+    /// Remove all emissive voxels belonging to the chunk.
     pub fn remove_chunk(&mut self, coord: ChunkCoord) {
-        if self.per_chunk.remove(&coord).is_some() {
-            self.dirty = true;
-        }
+        self.sources.remove_chunk(coord);
     }
 
-    /// Replace all chunk emissive records by scanning packed `scene_words`.
+    /// Replace all chunk emissive records by scanning packed scene words.
     pub fn rebuild_from_scene_words(&mut self, scene_words: &[u32], palette: &[MaterialGpu]) {
-        let next = extract_scene_words_emissives(scene_words, palette);
-        if next != self.per_chunk {
-            self.per_chunk = next;
-            self.dirty = true;
-        }
+        self.sources
+            .replace_scene(extract_scene_words_emissives(scene_words, palette), palette);
     }
 
     /// Rebuild and upload the GPU light table buffer if dirty, and refresh the
@@ -767,10 +726,12 @@ impl GpuLightTable {
         sun_dir: [f32; 3],
         solar: [f32; 3],
     ) -> bool {
-        if self.dirty {
-            self.rebuild_packed_table(palette);
+        let changed = self.sources.update(palette, &mut self.packed_lights)
+            || self.last_uploaded_header.is_none();
+        self.truncated = self.sources.truncated();
+        if changed {
+            self.rebuild_sampling_distribution();
             self.generation = self.generation.wrapping_add(1).max(1);
-            self.dirty = false;
 
             let required_lights = self.packed_lights.len().max(1);
             if required_lights > self.buffer_capacity_lights {
@@ -781,103 +742,33 @@ impl GpuLightTable {
                 self.buffer_capacity_lights = next_cap.max(required_lights);
             }
 
-            let header = LightTableHeader::for_irradiance(
-                sun_dir,
-                self.packed_lights.len() as u32,
-                self.total_emissive_power,
-                self.generation,
-                self.emissive_aabb_min_max_flux,
-                self.emissive_aabb_max_pad,
-                solar,
-            );
-            queue.write_buffer(&self.buffer, 0, bytes_of(&header));
-            self.last_uploaded_header = Some(header);
             let entries_offset = std::mem::size_of::<LightTableHeader>() as u64;
-            if self.packed_lights.is_empty() {
-                queue.write_buffer(
-                    &self.buffer,
-                    entries_offset,
-                    bytes_of(&EmissiveLightGpu::empty()),
-                );
+            let sentinel = [EmissiveLightGpu::empty()];
+            let entries = if self.packed_lights.is_empty() {
+                &sentinel[..]
             } else {
-                queue.write_buffer(
-                    &self.buffer,
-                    entries_offset,
-                    cast_slice(&self.packed_lights),
-                );
-            }
-        } else {
-            let header = LightTableHeader::for_irradiance(
-                sun_dir,
-                self.packed_lights.len() as u32,
-                self.total_emissive_power,
-                self.generation,
-                self.emissive_aabb_min_max_flux,
-                self.emissive_aabb_max_pad,
-                solar,
-            );
-            if self.last_uploaded_header != Some(header) {
-                queue.write_buffer(&self.buffer, 0, bytes_of(&header));
-                self.last_uploaded_header = Some(header);
-            }
+                &self.packed_lights
+            };
+            queue.write_buffer(&self.buffer, entries_offset, cast_slice(entries));
         }
 
-        let changed = self.generation != self.last_uploaded_generation;
-        self.last_uploaded_generation = self.generation;
+        let header = LightTableHeader::for_irradiance(
+            sun_dir,
+            self.packed_lights.len() as u32,
+            self.total_emissive_power,
+            self.generation,
+            self.emissive_aabb_min_max_flux,
+            self.emissive_aabb_max_pad,
+            solar,
+        );
+        if self.last_uploaded_header != Some(header) {
+            queue.write_buffer(&self.buffer, 0, bytes_of(&header));
+            self.last_uploaded_header = Some(header);
+        }
         changed
     }
 
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "exposed face count is in 1..=6, exact in f32"
-    )]
-    fn rebuild_packed_table(&mut self, palette: &[MaterialGpu]) {
-        self.packed_lights.clear();
-
-        // Deterministic chunk ordering keeps alias indices reproducible across runs.
-        let mut coords: Vec<ChunkCoord> = self.per_chunk.keys().copied().collect();
-        coords.sort_unstable_by_key(|c| (c.z, c.y, c.x));
-
-        for coord in coords {
-            let Some(chunk_lights) = self.per_chunk.get(&coord) else {
-                continue;
-            };
-            for raw in chunk_lights {
-                let Some(mat) = palette.get(usize::from(raw.material_id)) else {
-                    continue;
-                };
-                let emission = mat.metallic_emission_opacity_ior[1];
-                if emission <= 1e-6 {
-                    continue;
-                }
-                let radiance = [
-                    mat.albedo_roughness[0] * emission,
-                    mat.albedo_roughness[1] * emission,
-                    mat.albedo_roughness[2] * emission,
-                ];
-                let lum = luminance(radiance);
-                let exposed_faces = raw.face_mask.count_ones().max(1) as f32;
-                let power = lum * raw.area_scale * exposed_faces;
-                if power <= 1e-6 {
-                    continue;
-                }
-                self.packed_lights.push(EmissiveLightGpu {
-                    pos_power: [
-                        raw.world_center[0],
-                        raw.world_center[1],
-                        raw.world_center[2],
-                        power,
-                    ],
-                    radiance_half_extent: [radiance[0], radiance[1], radiance[2], raw.half_extent],
-                    alias_prob: 1.0,
-                    alias_index: 0,
-                    face_mask: raw.face_mask,
-                    area_scale: raw.area_scale,
-                });
-            }
-        }
-
-        self.truncated = retain_brightest(&mut self.packed_lights);
+    fn rebuild_sampling_distribution(&mut self) {
         self.total_emissive_power = build_alias_table(&mut self.packed_lights);
         if self.packed_lights.is_empty() {
             self.emissive_aabb_min_max_flux = [0.0; 4];
@@ -1084,35 +975,159 @@ mod tests {
         assert_eq!(ceiling.face_mask, FACE_NEG_Y);
     }
 
+    fn voxel_center(index: u16) -> [f32; 3] {
+        let local = LocalPos::from_index(usize::from(index));
+        [local.x, local.y, local.z].map(|c| f32::from(c) + 0.5)
+    }
+
     #[test]
     fn overflow_keeps_the_brightest_lights_in_deterministic_order() {
-        use super::{MAX_GPU_EMISSIVE_LIGHTS, retain_brightest};
+        use super::{MAX_GPU_EMISSIVE_LIGHTS, RawEmissiveVoxel, emitters::Emitters};
         // Equal-power layers in reverse spatial order. The cutoff
         // intersects a layer, so all three position components matter.
-        let mut lights: Vec<_> = (0..=u16::try_from(MAX_GPU_EMISSIVE_LIGHTS * 2).unwrap())
+        let palette = test_palette();
+        let coord = ChunkCoord { x: 0, y: 0, z: 0 };
+        let sources: Vec<_> = (0..u16::try_from(MAX_GPU_EMISSIVE_LIGHTS * 2).unwrap())
             .rev()
-            .map(|i| EmissiveLightGpu {
-                pos_power: [
-                    f32::from(i / 1024),
-                    f32::from((i / 32) % 32),
-                    f32::from(i % 32),
-                    f32::from(1 + i % 5),
-                ],
-                ..EmissiveLightGpu::empty()
+            .map(|i| RawEmissiveVoxel {
+                world_center: voxel_center(i),
+                material_id: 2,
+                face_mask: (1 << (1 + i % 5)) - 1,
+                half_extent: 0.5,
+                area_scale: 1.0,
             })
             .collect();
-        let mut expected = lights.clone();
+        let mut expected = sources.clone();
         expected.sort_by(|a, b| {
-            b.pos_power[3]
-                .total_cmp(&a.pos_power[3])
-                .then_with(|| a.pos_power[..3].partial_cmp(&b.pos_power[..3]).unwrap())
+            b.face_mask
+                .count_ones()
+                .cmp(&a.face_mask.count_ones())
+                .then_with(|| a.world_center.partial_cmp(&b.world_center).unwrap())
         });
-        assert!(retain_brightest(&mut lights));
+        let mut catalog = Emitters::default();
+        let mut lights = Vec::new();
+        catalog.replace_chunk(coord, sources, &palette);
+        assert!(catalog.update(&palette, &mut lights));
+        assert!(catalog.truncated());
         assert_eq!(lights.len(), MAX_GPU_EMISSIVE_LIGHTS);
-        assert!(lights.iter().eq(&expected[..MAX_GPU_EMISSIVE_LIGHTS]));
-        lights.reverse();
-        assert!(!retain_brightest(&mut lights));
-        assert!(lights.iter().rev().eq(&expected[..MAX_GPU_EMISSIVE_LIGHTS]));
+        for (light, raw) in lights.iter().zip(&expected) {
+            assert_eq!(light.pos_power[..3], raw.world_center);
+            assert_eq!(light.face_mask, raw.face_mask);
+        }
+
+        build_alias_table(&mut lights);
+        let original = lights.clone();
+        let next = ChunkCoord { x: 1, ..coord };
+        let mut newcomer = RawEmissiveVoxel {
+            world_center: [32.5, 0.5, 0.5],
+            material_id: 3,
+            face_mask: 1,
+            ..expected[0]
+        };
+        catalog.replace_chunk(next, vec![newcomer], &palette);
+        assert!(!catalog.update(&palette, &mut lights));
+        assert_eq!(lights, original);
+        newcomer.material_id = 2;
+        newcomer.face_mask = FACE_ALL;
+        catalog.replace_chunk(next, vec![newcomer], &palette);
+        assert!(catalog.update(&palette, &mut lights));
+        assert_eq!(lights[0].pos_power[..3], newcomer.world_center);
+        catalog.remove_chunk(next);
+        assert!(catalog.update(&palette, &mut lights));
+        build_alias_table(&mut lights);
+        assert_eq!(lights, original);
+        // Below the cap the original S64 order is used.
+        expected.truncate(MAX_GPU_EMISSIVE_LIGHTS);
+        expected.reverse();
+        catalog.replace_chunk(coord, expected.clone(), &palette);
+        assert!(catalog.update(&palette, &mut lights));
+        assert!(!catalog.truncated());
+        assert!(
+            lights
+                .iter()
+                .zip(&expected)
+                .all(|(l, r)| l.pos_power[..3] == r.world_center)
+        );
+
+        build_alias_table(&mut lights);
+        let traversal = lights.clone();
+        newcomer.material_id = 3;
+        newcomer.face_mask = 1;
+        catalog.replace_chunk(next, vec![newcomer], &palette);
+        assert!(catalog.update(&palette, &mut lights));
+        assert!(catalog.truncated());
+        build_alias_table(&mut lights);
+        assert_eq!(lights, original);
+        catalog.remove_chunk(next);
+        assert!(catalog.update(&palette, &mut lights));
+        assert!(!catalog.truncated());
+        build_alias_table(&mut lights);
+        assert_eq!(lights, traversal);
+    }
+
+    #[test]
+    fn distinct_sources_survive_coincident_world_coordinates_and_chunk_eviction() {
+        use super::{
+            FACE_NEG_X, FACE_POS_X, MAX_GPU_EMISSIVE_LIGHTS, RawEmissiveVoxel, emitters::Emitters,
+        };
+        let palette = test_palette();
+        let mut catalog = Emitters::default();
+        let mut lights = Vec::new();
+        let a = ChunkCoord {
+            x: 1 << 23,
+            y: 0,
+            z: 0,
+        };
+        let b = ChunkCoord { x: a.x + 1, ..a };
+        let raw = RawEmissiveVoxel {
+            world_center: [268_435_488.0, 0.5, 0.5],
+            material_id: 2,
+            face_mask: FACE_ALL,
+            half_extent: 0.5,
+            area_scale: 1.0,
+        };
+        // Force the ranked path. Both distant lights outrank the dim layer
+        // despite sharing their rounded centre and radiant power.
+        let origin = ChunkCoord { x: 0, ..a };
+        let dim = (0..u16::try_from(MAX_GPU_EMISSIVE_LIGHTS).unwrap())
+            .map(|i| RawEmissiveVoxel {
+                world_center: voxel_center(i),
+                material_id: 3,
+                ..raw
+            })
+            .collect();
+        catalog.replace_chunk(origin, dim, &palette);
+        catalog.replace_chunk(
+            b,
+            vec![RawEmissiveVoxel {
+                face_mask: FACE_NEG_X,
+                ..raw
+            }],
+            &palette,
+        );
+        catalog.replace_chunk(
+            a,
+            vec![RawEmissiveVoxel {
+                face_mask: FACE_POS_X,
+                ..raw
+            }],
+            &palette,
+        );
+        assert!(catalog.update(&palette, &mut lights));
+        assert_eq!(lights[0].face_mask, FACE_POS_X);
+        assert_eq!(lights[1].face_mask, FACE_NEG_X);
+        catalog.remove_chunk(a);
+        assert!(catalog.update(&palette, &mut lights));
+        assert!(catalog.truncated());
+        assert_eq!(lights[0].face_mask, FACE_NEG_X);
+        assert_eq!(lights[1].face_mask, FACE_ALL);
+        catalog.remove_chunk(b);
+        assert!(catalog.update(&palette, &mut lights));
+        assert!(!catalog.truncated());
+        assert_eq!(lights.len(), MAX_GPU_EMISSIVE_LIGHTS);
+        catalog.remove_chunk(origin);
+        assert!(catalog.update(&palette, &mut lights));
+        assert_eq!(lights, [] as [EmissiveLightGpu; 0]);
     }
 
     #[test]

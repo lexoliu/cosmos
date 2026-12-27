@@ -1759,7 +1759,7 @@ pub struct ComputePresenter {
     upscale_params: wgpu::Buffer,
 
     scene_arena: GpuSceneArena,
-    scene_arena_mutated_externally: bool,
+    scene_lights_dirty: bool,
     legacy_scene_words: Option<wgpu::Buffer>,
     dynamic_bodies: GpuDynamicBodyManager,
     cached_legacy_scene_words: Option<Vec<u32>>,
@@ -2160,7 +2160,7 @@ impl ComputePresenter {
             upscale_bind_group_layout,
             upscale_params,
             scene_arena,
-            scene_arena_mutated_externally: false,
+            scene_lights_dirty: false,
             legacy_scene_words,
             dynamic_bodies,
             cached_legacy_scene_words: None,
@@ -2826,11 +2826,28 @@ impl ComputePresenter {
         &self.scene_arena
     }
 
+    fn use_scene_arena(&mut self) {
+        if self.legacy_scene_words.take().is_some() {
+            self.cached_legacy_scene_words = None;
+            self.scene_lights_dirty = true;
+        }
+    }
+
+    fn refresh_scene_lights(&mut self) {
+        if std::mem::take(&mut self.scene_lights_dirty) {
+            let words = self
+                .cached_legacy_scene_words
+                .as_deref()
+                .unwrap_or_else(|| self.scene_arena.arena().words());
+            self.light_table
+                .rebuild_from_scene_words(words, &self.cached_palette);
+        }
+    }
+
     /// Mutably borrow the persistent GPU scene arena.
     pub fn scene_arena_mut(&mut self) -> &mut GpuSceneArena {
-        self.legacy_scene_words = None;
-        self.cached_legacy_scene_words = None;
-        self.scene_arena_mutated_externally = true;
+        self.use_scene_arena();
+        self.scene_lights_dirty = true;
         &mut self.scene_arena
     }
 
@@ -2841,19 +2858,23 @@ impl ComputePresenter {
     ///
     /// Returns [`ArenaError`] if inserting the chunk exceeds the GPU voxel budget.
     pub fn upsert_chunk_s64(&mut self, coord: ChunkCoord, s64: &S64) -> Result<(), ArenaError> {
-        self.legacy_scene_words = None;
-        self.cached_legacy_scene_words = None;
+        self.use_scene_arena();
         self.scene_arena.upsert_chunk(coord, s64)?;
-        self.light_table
-            .upsert_chunk(coord, s64, &self.cached_palette);
+        // An external arena edit already requires one complete scan at flush
+        // or render time. This includes the initial bulk load after clear().
+        if !self.scene_lights_dirty {
+            self.light_table
+                .upsert_chunk(coord, s64, &self.cached_palette);
+        }
         Ok(())
     }
 
     /// Remove a chunk from the persistent scene arena.
     pub fn remove_chunk_s64(&mut self, coord: ChunkCoord) -> bool {
-        self.legacy_scene_words = None;
-        self.cached_legacy_scene_words = None;
-        self.light_table.remove_chunk(coord);
+        self.use_scene_arena();
+        if !self.scene_lights_dirty {
+            self.light_table.remove_chunk(coord);
+        }
         self.scene_arena.remove_chunk(coord)
     }
 
@@ -2864,13 +2885,8 @@ impl ComputePresenter {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> ArenaFlushStats {
-        self.legacy_scene_words = None;
-        self.cached_legacy_scene_words = None;
-        if self.scene_arena_mutated_externally {
-            self.light_table
-                .rebuild_from_scene_words(self.scene_arena.arena().words(), &self.cached_palette);
-            self.scene_arena_mutated_externally = false;
-        }
+        self.use_scene_arena();
+        self.refresh_scene_lights();
         self.scene_arena.flush(device, queue)
     }
 
@@ -3096,8 +3112,7 @@ impl ComputePresenter {
             cast_slice(data),
         );
         self.cached_legacy_scene_words = Some(scene_words.to_vec());
-        self.light_table
-            .rebuild_from_scene_words(scene_words, &self.cached_palette);
+        self.scene_lights_dirty = true;
     }
 
     /// Upload the material palette. The registry is fixed for a session, so
@@ -3149,13 +3164,9 @@ impl ComputePresenter {
             graph.crystal = None;
         }
         self.cached_palette = palette.to_vec();
-        if let Some(words) = &self.cached_legacy_scene_words {
-            self.light_table
-                .rebuild_from_scene_words(words, &self.cached_palette);
-        } else if !self.scene_arena.arena().is_empty() {
-            self.light_table
-                .rebuild_from_scene_words(self.scene_arena.arena().words(), &self.cached_palette);
-        }
+        // Changes to opacity or emission can expose previously hidden sources.
+        self.scene_lights_dirty |=
+            self.cached_legacy_scene_words.is_some() || !self.scene_arena.arena().is_empty();
     }
 
     fn dispatch_render_xy(&self, cpass: &mut wgpu::ComputePass<'_>) {
@@ -3367,11 +3378,7 @@ impl ComputePresenter {
         queue: &wgpu::Queue,
         solar: [f32; 3],
     ) {
-        if self.scene_arena_mutated_externally {
-            self.light_table
-                .rebuild_from_scene_words(self.scene_arena.arena().words(), &self.cached_palette);
-            self.scene_arena_mutated_externally = false;
-        }
+        self.refresh_scene_lights();
         let light_table_changed =
             self.light_table
                 .sync_local(device, queue, &self.cached_palette, self.sun_dir, solar);

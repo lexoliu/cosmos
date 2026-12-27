@@ -1,4 +1,7 @@
+mod gait;
 mod sculpt;
+
+use gait::{Gait, Leg};
 
 use cosmos::actors::ActorId;
 use cosmos_compiled_assets as compiled_assets;
@@ -22,13 +25,14 @@ use crate::ingame::CreatureRenderSnapshot;
 /// Dynamic body ID namespace offset so creature IDs never collide with future ship/debris IDs.
 const CREATURE_BODY_ID_OFFSET: u64 = 1_000_000;
 
-/// The torso, head, tail and four legs share one local coordinate system.
-/// A worm occupies five of the seven slots, one for each overlapping ring.
-const PARTS_PER_ACTOR: u64 = 7;
+/// Torso, head, tail, four upper and four lower limbs. The five worm
+/// segments occupy the first slots in the same actor namespace.
+const PARTS_PER_ACTOR: u64 = 3 + 2 * 4;
 
 #[derive(Debug)]
 struct SpeciesVoxelModel {
     parts: Vec<BodyPart>,
+    legs: Vec<Leg>,
     voxel_scale: f32,
     centre: Vec3,
     stride: f32,
@@ -37,7 +41,24 @@ struct SpeciesVoxelModel {
     variation: BodyVariation,
 }
 
+impl SpeciesVoxelModel {
+    fn posed<'a>(
+        &'a self,
+        root: DynamicBodyTransform,
+        posture: &'a Posture,
+    ) -> impl Iterator<Item = (&'a S64, DynamicBodyTransform)> {
+        self.parts
+            .iter()
+            .map(move |part| (&part.s64, part.transform(root, posture)))
+            .chain(self.legs.iter().flat_map(move |leg| {
+                let [upper, lower] = leg.pose(root, posture);
+                [(&leg.upper, upper), (&leg.lower, lower)]
+            }))
+    }
+}
+
 struct Posture {
+    gait: Gait,
     stride: f32,
     phase: f32,
     motion: f32,
@@ -48,12 +69,12 @@ struct Posture {
 
 impl Posture {
     fn heave(&self) -> Vec3 {
-        // In model voxels. Two weight transfers per stride, one per diagonal pair.
-        let bounce = 0.27 * self.motion * (2.0 * TAU * self.phase).cos();
+        // In model voxels, lower the torso at mid-stance.
+        let bounce = self.motion * self.gait.weight_transfer(self.phase);
         Vec3::Y
             * 0.24f32.mul_add(
                 -self.needs.fatigue,
-                0.12f32.mul_add(self.breath.sin(), -bounce),
+                0.12f32.mul_add(self.breath.sin(), bounce),
             )
     }
 }
@@ -66,18 +87,25 @@ struct BodyPart {
     pivot: Vec3,
     phase_offset: f32,
     joint: Joint,
-    // Lowest occupied point in each longitudinal slice, for paw contact.
-    sole: Vec<(f32, f32)>,
+}
+
+fn joint_transform(
+    root: DynamicBodyTransform,
+    pivot: Vec3,
+    joint: Quat,
+    translation: Vec3,
+) -> DynamicBodyTransform {
+    let rotation = Quat::from_array(root.rotation);
+    let offset = (pivot - joint * pivot + translation) * root.voxel_scale;
+    let pos = DVec3::from_array(root.position_m) + (rotation * offset).as_dvec3();
+    DynamicBodyTransform::new(pos.to_array(), (rotation * joint).to_array())
+        .with_scale(root.voxel_scale)
 }
 
 impl BodyPart {
     fn transform(&self, root: DynamicBodyTransform, posture: &Posture) -> DynamicBodyTransform {
-        let rotation = Quat::from_array(root.rotation);
         let (joint, translation) = (self.joint)(self, posture);
-        let offset = (self.pivot - joint * self.pivot + translation) * root.voxel_scale;
-        let pos = DVec3::from_array(root.position_m) + (rotation * offset).as_dvec3();
-        DynamicBodyTransform::new(pos.to_array(), (rotation * joint).to_array())
-            .with_scale(root.voxel_scale)
+        joint_transform(root, self.pivot, joint, translation)
     }
 }
 
@@ -116,37 +144,6 @@ fn tail(_: &BodyPart, p: &Posture) -> (Quat, Vec3) {
     )
 }
 
-fn leg(part: &BodyPart, p: &Posture) -> (Quat, Vec3) {
-    let phase = (p.phase + part.phase_offset).fract();
-    // The supporting paw travels backwards as far as the root travels forwards.
-    // The returning paw sweeps forward with a smooth, raised arc.
-    let (reach, lift) = if phase < 0.5 {
-        (0.25 - phase, 0.0)
-    } else {
-        let t = phase.mul_add(2.0, -1.0);
-        (
-            (0.5 * t * t).mul_add(2.0f32.mul_add(-t, 3.0), -0.25),
-            (std::f32::consts::PI * t).sin().powi(2),
-        )
-    };
-    let angle = (-reach * p.stride * p.motion / part.pivot.y).asin();
-    let (sin, cos) = angle.sin_cos();
-    let floor = part
-        .sole
-        .iter()
-        .map(|&(z, y)| {
-            let edge = if sin > 0.0 { z + 1.0 } else { z };
-            f32::mul_add(
-                sin,
-                -(edge - part.pivot.z),
-                f32::mul_add(cos, y - part.pivot.y, part.pivot.y),
-            )
-        })
-        .fold(f32::INFINITY, f32::min);
-    let raise = (lift * part.pivot.y * 0.2).mul_add(p.motion, -floor);
-    (Quat::from_rotation_x(angle), Vec3::Y * raise)
-}
-
 fn ring(part: &BodyPart, p: &Posture) -> (Quat, Vec3) {
     // The same travelling wave controls lateral displacement and segment tangent.
     let angle = TAU * (p.phase - part.phase_offset);
@@ -170,6 +167,8 @@ fn remove_parts(presenter: &mut ComputePresenter, id: ActorId) {
 struct VisualCreatureState {
     species_name: String,
     pos_m: DVec3,
+    lead_m: DVec3,
+    speed_m_s: f32,
     rotation: Quat,
     walk_phase: f32,
     breath: f32,
@@ -192,6 +191,8 @@ impl VisualCreatureState {
         Self {
             species_name: snap.species_name.clone(),
             pos_m: target,
+            lead_m: target,
+            speed_m_s: 0.0,
             rotation,
             walk_phase: phase,
             breath: phase * TAU,
@@ -208,6 +209,7 @@ impl VisualCreatureState {
         rotation: Quat,
         model: &SpeciesVoxelModel,
         dt: f32,
+        gravity_m_s2: f32,
     ) -> (DynamicBodyTransform, Posture) {
         let scale = model.voxel_scale * self.variation.size_scale;
         let delta = target - self.pos_m;
@@ -215,11 +217,19 @@ impl VisualCreatureState {
         // A discontinuity larger than eight steps is a teleport, not a stride.
         if delta.length_squared() > 64.0 {
             self.pos_m = target;
+            self.lead_m = target;
+            self.speed_m_s = 0.0;
             self.rotation = rotation;
             self.motion = 0.0;
         } else if dt > 0.0 {
-            // Resolve one authoritative step over roughly 120 ms and turn with the stride.
-            let step = (delta * f64::from(1.0 - (-dt * 8.5).exp())).as_vec3();
+            // Exact critically damped response to the metre steps. Two
+            // cascaded poles give a mean lag of 2/17 s without a velocity
+            // discontinuity on each new simulation snapshot.
+            let elapsed = f64::from(dt) * 17.0;
+            let decay = (-elapsed).exp();
+            let lag = self.lead_m - target;
+            let step = (delta * (1.0 - decay) + lag * (elapsed * decay)).as_vec3();
+            self.lead_m = target + lag * decay;
             self.pos_m += step.as_dvec3();
             let tangent = step.reject_from_normalized(up);
             let heading = if tangent.length_squared() > 1e-7 {
@@ -229,6 +239,8 @@ impl VisualCreatureState {
             };
             let alpha = 1.0 - (-dt * 10.0).exp();
             self.rotation = self.rotation.slerp(heading, alpha).normalize();
+            let speed = tangent.length() / dt;
+            self.speed_m_s = (speed - self.speed_m_s).mul_add(alpha, self.speed_m_s);
             let travel = tangent.length() / (model.stride * scale);
             self.walk_phase = (self.walk_phase + travel).fract();
             self.motion = ((travel / dt).min(1.0) - self.motion).mul_add(alpha, self.motion);
@@ -247,6 +259,9 @@ impl VisualCreatureState {
             DynamicBodyTransform::new(origin.to_array(), self.rotation.to_array())
                 .with_scale(scale),
             Posture {
+                gait: model.legs.first().map_or_else(Gait::default, |leg| {
+                    Gait::at_speed(self.speed_m_s, gravity_m_s2, leg.hip.y * scale)
+                }),
                 stride: model.stride,
                 phase: self.walk_phase,
                 motion: self.motion,
@@ -319,10 +334,11 @@ impl CreatureDynamicRenderer {
     ) {
         let mut seen: FxHashSet<ActorId> = FxHashSet::default();
         let dt = dt_seconds.clamp(0.0, 0.1);
+        let atmosphere = presenter.atmosphere_config();
         for snap in snapshots {
             seen.insert(snap.id);
             let model = Arc::clone(self.model_for_species(&snap.species_name));
-            let center = presenter.atmosphere_config().planet_center_m;
+            let center = atmosphere.planet_center_m;
             let pos = snap.position;
             #[expect(
                 clippy::cast_precision_loss,
@@ -366,10 +382,16 @@ impl CreatureDynamicRenderer {
                 .entry(snap.id)
                 .or_insert_with(|| VisualCreatureState::new(snap, target, rotation, &model));
             let teleported = state.pos_m.distance_squared(target) > 64.0;
-            let (root, posture) = state.advance(snap, target, rotation, &model, dt);
-            for (index, part) in (0_u64..).zip(&model.parts) {
+            let (root, posture) = state.advance(
+                snap,
+                target,
+                rotation,
+                &model,
+                dt,
+                atmosphere.surface_gravity_m_s2,
+            );
+            for (index, (geometry, transform)) in (0_u64..).zip(model.posed(root, &posture)) {
                 let body_id = CREATURE_BODY_ID_OFFSET + snap.id * PARTS_PER_ACTOR + index;
-                let transform = part.transform(root, &posture);
                 let update = if teleported {
                     presenter.set_dynamic_body_transforms(body_id, transform, transform)
                 } else {
@@ -380,7 +402,7 @@ impl CreatureDynamicRenderer {
                         body_id,
                         transform,
                         state.flags(),
-                        [(ChunkCoord { x: 0, y: 0, z: 0 }, part.s64.clone())],
+                        [(ChunkCoord { x: 0, y: 0, z: 0 }, geometry.clone())],
                     )
                 {
                     tracing::error!(?error, body_id, "could not upload creature part");
@@ -499,6 +521,7 @@ mod tests {
 
     fn posture(model: &SpeciesVoxelModel, phase: f32) -> Posture {
         Posture {
+            gait: Gait::at_speed(1.0, 1.0, 1.0),
             stride: model.stride,
             phase,
             motion: 1.0,
@@ -509,43 +532,90 @@ mod tests {
     }
 
     #[test]
-    fn complete_gait_keeps_supporting_feet_on_the_local_ground() {
+    fn joint_and_pad_stay_connected_across_the_full_gait() {
         let mut renderer = CreatureDynamicRenderer::new();
         for name in ["wolf", "boar", "ice_bear", "sand_worm"] {
             let model = renderer.model_for_species(name);
-            let worm = name == "sand_worm";
-            assert_eq!(model.parts.len(), if worm { 5 } else { 7 });
-            for part in &model.parts {
-                assert!(part.s64.data.len() > 2 && !part.sole.is_empty() && part.pivot.is_finite());
-            }
             let root = DynamicBodyTransform::default().with_scale(model.voxel_scale);
-            for i in 0_u8..64 {
-                let p = posture(model, f32::from(i) / 64.0);
-                let mut grounded = 0;
-                for part in &model.parts[if worm { 0 } else { 3 }..] {
-                    let transform = part.transform(root, &p);
-                    let orientation = Quat::from_array(transform.rotation);
-                    assert!(orientation.is_normalized());
-                    let min_y = part
-                        .sole
-                        .iter()
-                        .flat_map(|&(z, y)| {
-                            [z, z + 1.0].map(|edge| {
-                                let corner = Vec3::new(part.pivot.x, y, edge) * model.voxel_scale;
-                                transform.position_m[1] + f64::from((orientation * corner).y)
+            let expected = if name == "sand_worm" { 5 } else { 11 };
+            let p = posture(model, 0.0);
+            assert_eq!(model.posed(root, &p).count(), expected);
+            for (geometry, pose) in model.posed(root, &p) {
+                assert!(geometry.data.len() > 2);
+                assert!(Quat::from_array(pose.rotation).is_normalized());
+            }
+            for speed in [0.0, 0.45, 0.7, 1.0, 1.5, 2.0] {
+                let mut min_support = 4;
+                let mut max_support = 0;
+                for i in 0_u8..128 {
+                    let mut p = posture(model, f32::from(i) / 128.0);
+                    p.gait = Gait::at_speed(speed, 1.0, 1.0);
+                    p.motion = if speed == 0.0 { 0.0 } else { 1.0 };
+                    let mut grounded = 0;
+                    for leg in &model.legs {
+                        let [upper, lower] = leg.pose(root, &p);
+                        let point = |body: DynamicBodyTransform, local: Vec3| {
+                            let q = Quat::from_array(body.rotation);
+                            assert!(q.is_normalized());
+                            DVec3::from_array(body.position_m)
+                                + (q * local * model.voxel_scale).as_dvec3()
+                        };
+                        assert!(point(upper, leg.knee).distance(point(lower, leg.knee)) < 1e-5);
+                        assert!((Quat::from_array(lower.rotation) * Vec3::Y).y > 0.0);
+                        let minimum = leg
+                            .sole
+                            .iter()
+                            .flat_map(|&(z, y)| {
+                                [z, z + 1.0]
+                                    .map(|edge| point(lower, Vec3::new(leg.paw.x, y, edge)).y)
                             })
-                        })
-                        .fold(f64::INFINITY, f64::min);
-                    assert!(min_y >= -1e-5, "{name} pierced the ground by {} m", -min_y);
-                    grounded += usize::from(min_y.abs() < 1e-5);
+                            .fold(f64::INFINITY, f64::min);
+                        assert!(minimum >= -1e-5, "{name} pierced ground by {} m", -minimum);
+                        grounded += usize::from(minimum.abs() < 1e-5);
+                    }
+                    min_support = min_support.min(grounded);
+                    max_support = max_support.max(grounded);
                 }
-                assert!(
-                    grounded >= if worm { 5 } else { 2 },
-                    "{name} lost support at {i}"
-                );
-                if !worm && (i == 16 || i == 48) {
-                    assert_eq!(grounded, 2, "opposite feet should be in the air");
+                if !model.legs.is_empty() {
+                    if speed == 0.0 {
+                        assert_eq!(min_support, 4);
+                    } else if speed <= 1.0 {
+                        assert!(min_support >= 2);
+                        assert!(max_support >= if speed < 0.5 { 3 } else { 2 });
+                    } else if speed >= 2.0 {
+                        assert_eq!(min_support, 0, "running should include suspension");
+                        assert_eq!(max_support, 2);
+                    }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn gait_follows_local_gravity_and_compresses_at_mid_stance() {
+        let earth = Gait::at_speed(1.0, 9.806_65, 0.5);
+        let moon = Gait::at_speed(1.0, 1.62, 0.5);
+        for gait in [earth, moon] {
+            assert!(gait.weight_transfer(0.0) > gait.weight_transfer(0.25));
+        }
+        assert!(moon.weight_transfer(0.0) > earth.weight_transfer(0.0));
+    }
+
+    #[test]
+    fn supporting_paw_remains_stationary_as_the_hips_advance() {
+        let mut renderer = CreatureDynamicRenderer::new();
+        for name in ["wolf", "boar", "ice_bear"] {
+            let model = renderer.model_for_species(name);
+            let leg = &model.legs[0];
+            let pad = |phase| {
+                let mut root = DynamicBodyTransform::default().with_scale(model.voxel_scale);
+                root.position_m[2] = f64::from(phase * model.stride * model.voxel_scale);
+                let [_, lower] = leg.pose(root, &posture(model, phase));
+                lower.position_m[2]
+                    + f64::from((Quat::from_array(lower.rotation) * leg.paw).z * model.voxel_scale)
+            };
+            for i in 1_u8..=32 {
+                assert!((pad(f32::from(i) / 64.0) - pad(0.0)).abs() < 1e-5);
             }
         }
     }
@@ -563,11 +633,11 @@ mod tests {
                 Quat::from_array(model.parts[1].transform(root, p).rotation) * Vec3::Z
             };
             let low = direction(&p);
-            let paw = model.parts[3].transform(root, &p);
+            let paw = model.legs[0].pose(root, &p);
             p.needs.fear = 1.0;
             let high = direction(&p);
             assert!(high.y > low.y + 0.4);
-            assert_eq!(model.parts[3].transform(root, &p), paw);
+            assert_eq!(model.legs[0].pose(root, &p), paw);
             let torso = model.parts[0].transform(root, &p);
             let tail = model.parts[2].transform(root, &p);
             p.breath += 1.5;
@@ -600,7 +670,14 @@ mod tests {
         let walk = |hz: u16| {
             let mut state = initial(&snap);
             for _ in 0..hz {
-                let _ = state.advance(&snap, DVec3::Z, Quat::IDENTITY, model, 1.0 / f32::from(hz));
+                let _ = state.advance(
+                    &snap,
+                    DVec3::Z,
+                    Quat::IDENTITY,
+                    model,
+                    1.0 / f32::from(hz),
+                    9.806_65,
+                );
             }
             state
         };
@@ -611,8 +688,29 @@ mod tests {
         assert!(slow.pos_m.distance(fast.pos_m) < 1e-6);
         assert!(slow.motion < 0.02 && fast.motion < 0.02);
         let breath = fast.breath;
-        let _ = fast.advance(&snap, DVec3::Z, Quat::IDENTITY, model, 0.0);
+        let _ = fast.advance(&snap, DVec3::Z, Quat::IDENTITY, model, 0.0, 9.806_65);
         assert_eq!(fast.breath.to_bits(), breath.to_bits());
+        let destination = DVec3::X * 50.0;
+        let (_, stopped) = fast.advance(
+            &snap,
+            destination,
+            Quat::IDENTITY,
+            model,
+            1.0 / 60.0,
+            9.806_65,
+        );
+        assert_eq!(fast.pos_m, destination);
+        assert_eq!(fast.lead_m, destination);
+        assert_eq!(stopped.motion.to_bits(), 0_f32.to_bits());
+        let _ = fast.advance(
+            &snap,
+            destination,
+            Quat::IDENTITY,
+            model,
+            1.0 / 60.0,
+            9.806_65,
+        );
+        assert_eq!(fast.pos_m, destination);
         for dir in Direction::all() {
             let vector = |d: Direction| {
                 let (x, y, z) = d.offset();

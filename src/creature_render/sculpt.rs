@@ -7,12 +7,13 @@ use cosmos_core::voxel::MaterialId;
 use cosmos_render::S64Builder;
 use glam::Vec3;
 
-use super::{BodyPart, CreaturePalette, Joint, SpeciesVoxelModel, head, leg, ring, tail, torso};
+use super::{BodyPart, CreaturePalette, Joint, Leg, SpeciesVoxelModel, head, ring, tail, torso};
 
 struct Sculpt {
     cells: Box<[MaterialId; CHUNK_VOLUME]>,
     builder: S64Builder,
     parts: Vec<BodyPart>,
+    legs: Vec<Leg>,
 }
 
 impl Sculpt {
@@ -23,7 +24,8 @@ impl Sculpt {
                 .try_into()
                 .expect("chunk volume"),
             builder: S64Builder::new(),
-            parts: Vec::with_capacity(7),
+            parts: Vec::new(),
+            legs: Vec::new(),
         }
     }
 
@@ -78,8 +80,23 @@ impl Sculpt {
         }
     }
 
-    fn finish(&mut self, pivot: [f32; 3], phase_offset: f32, joint: Joint) {
+    fn geometry(&mut self) -> cosmos_render::S64 {
         let s64 = self.builder.build_for_chunk_material(&self.cells);
+        self.cells.fill(0);
+        s64
+    }
+
+    fn finish(&mut self, pivot: [f32; 3], phase_offset: f32, joint: Joint) {
+        let s64 = self.geometry();
+        self.parts.push(BodyPart {
+            s64,
+            pivot: Vec3::from_array(pivot),
+            phase_offset,
+            joint,
+        });
+    }
+
+    fn sole(&self) -> Vec<(f32, f32)> {
         let mut bottom = [u8::MAX; CHUNK_SIZE];
         for (index, &mat) in self.cells.iter().enumerate() {
             if mat != 0 {
@@ -88,19 +105,11 @@ impl Sculpt {
                 *min = (*min).min(pos.y);
             }
         }
-        let sole = (0_u8..)
+        (0_u8..)
             .zip(bottom)
             .filter(|&(_, y)| y != u8::MAX)
             .map(|(z, y)| (f32::from(z), f32::from(y)))
-            .collect();
-        self.parts.push(BodyPart {
-            s64,
-            pivot: Vec3::from_array(pivot),
-            phase_offset,
-            joint,
-            sole,
-        });
-        self.cells.fill(0);
+            .collect()
     }
 
     fn legs(&mut self, shape: &Limbs) {
@@ -114,16 +123,23 @@ impl Sculpt {
                 let ankle = [x, 1.25, z + if rear { -0.55 } else { 0.25 }];
                 let r = shape.radius;
                 self.taper(hip, knee, [r * 1.43, r * 1.9, r * 1.74], 0.77, shape.upper);
+                let upper = self.geometry();
                 self.taper(knee, hock, [r, r * 1.15, r * 1.15], 0.78, shape.lower);
                 self.taper(hock, ankle, [r * 0.8, r, r * 0.87], 0.95, shape.lower);
-                self.oval(
-                    [x, 0.92, ankle[2] + 0.48],
-                    [1.16 * r, 1.07, 1.42 * r],
-                    shape.foot,
-                );
-                // The opposite fore and hind feet share a stance phase in a trot.
-                let phase = if rear == (side < 0.0) { 0.0 } else { 0.5 };
-                self.finish(hip, phase, leg);
+                let pad = ankle[2] + 0.48;
+                self.oval([x, 0.92, pad], [1.16 * r, 1.07, 1.42 * r], shape.foot);
+                let sole = self.sole();
+                let lower = self.geometry();
+                self.legs.push(Leg {
+                    upper,
+                    lower,
+                    hip: Vec3::from_array(hip),
+                    knee: Vec3::from_array(knee),
+                    paw: Vec3::new(x, 0.0, pad),
+                    right: side > 0.0,
+                    rear,
+                    sole,
+                });
             }
         }
     }
@@ -175,6 +191,7 @@ pub(super) fn build_species_model(
     };
     SpeciesVoxelModel {
         parts: model.parts,
+        legs: model.legs,
         voxel_scale: def.senses.eye_height_m / eye_y,
         centre: Vec3::new(16.0, 0.0, 15.5),
         stride,

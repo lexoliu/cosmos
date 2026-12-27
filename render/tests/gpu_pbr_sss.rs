@@ -1244,6 +1244,61 @@ fn grass_grows_only_on_the_outward_face_across_both_z_poles() {
     }
 }
 
+#[test]
+fn bark_wraps_around_a_bend_until_the_branch_is_cut() {
+    let gpu = shared_test_gpu();
+    let mut wood = opaque_material([0.42, 0.27, 0.14], 0.92, 0.0, 0.0, 1.45);
+    wood.subsurface_color_pad[3] = MATERIAL_FLAG_WOOD_BARK;
+    let mut builder = S64Builder::new();
+    let mut p = ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 64, 64);
+    p.upload_material_palette(&gpu.device, &gpu.queue, &[MaterialGpu::empty(), wood]);
+    p.set_temporal_upscaling_enabled(false);
+    p.set_camera_origin(16, 16, 14);
+    p.set_camera_offset(0.5, 0.5, 0.0);
+    p.set_camera_angles(0.0, 0.0);
+    p.set_camera_fov_degrees(60.0);
+    // Looking into the end of an upright trunk at the positive Z pole.
+    let mut atmo = p.atmosphere_config();
+    atmo.planet_center_m = [16, 16, -5000];
+    p.set_atmosphere(atmo);
+    p.set_sun_direction(0.0, 0.24, 1.0);
+
+    let [straight, bent, cut] = [(false, true), (true, true), (true, false)].map(|(root, limb)| {
+        let tree = build_chunk_s64(&mut builder, |cells| {
+            cells[LocalPos::new(16, 16, 12).to_index()] = 1;
+            if root {
+                cells[LocalPos::new(16, 16, 11).to_index()] = 1;
+            }
+            if limb {
+                cells[LocalPos::new(17, 16, 12).to_index()] = 1;
+            }
+        });
+        p.upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &tree)
+            .expect("branch");
+        p.flush_scene_arena(&gpu.device, &gpu.queue);
+        p.reset_temporal_history();
+        let (_, _, image) = p.render_and_readback_di(&gpu.device, &gpu.queue);
+        image
+    });
+    drop(gpu);
+    let difference = |other: &[[f32; 4]]| {
+        let mut sum = 0.0;
+        for y in 12..52 {
+            for x in 12..52 {
+                let i = y * 64 + x;
+                sum += (bent[i][0] - other[i][0]).abs();
+            }
+        }
+        sum / (40.0 * 40.0)
+    };
+    let bark = difference(&straight);
+    let rings = difference(&cut);
+    assert!(
+        rings > 0.01 && bark < rings * 0.25,
+        "bark {bark}, cut {rings}"
+    );
+}
+
 /// Verifies that woody trunk materials (`MATERIAL_FLAG_WOOD_BARK`) render
 /// anisotropic vertically furrowed bark texture (stronger horizontal luminance
 /// variation across bark fissures than vertical variation along the trunk).

@@ -1571,25 +1571,34 @@ fn evaluate_procedural_surface_ex(
     );
 }
 
-// Orient grain along connected timber. At a fork, prefer the radial trunk
-// unless a transverse limb has more support on its two opposing faces.
-fn wood_frame(voxel: vec3<i32>, material: u32, radial: mat3x3<f32>) -> mat3x3<f32> {
+// At an elbow prefer a continuation tangent to the visible face. An
+// exposed end shows growth rings only when the grain cannot turn into
+// another limb or a terminal spray of leaves.
+fn wood_frame(voxel: vec3<i32>, material: u32, radial: mat3x3<f32>, face: vec3<f32>) -> mat3x3<f32> {
     var cache = empty_chunk_cache();
     var best = 0u;
     var frame = radial;
+    var shoot = vec3<f32>(0.0);
     for (var i = 0u; i < 3u; i++) {
         let axis = radial[(i + 1u) % 3u];
         let step = vec3<i32>(axis);
         let a = sample_scene_cached(voxel + step, &cache).material;
         let b = sample_scene_cached(voxel - step, &cache).material;
         let count = u32(a == material) + u32(b == material);
-        if (count > best) {
+        let tangent = dot(axis, face) == 0.0;
+        if (count == 2u && tangent) {
+            return growth_frame(axis);
+        }
+        if (count > 0u && (count > best || (tangent && dot(frame[1], face) != 0.0))) {
             best = count;
             frame = growth_frame(axis);
-            if (count == 2u) {
-                break;
-            }
         }
+        if (tangent && (material_is_porous_foliage(a) || material_is_porous_foliage(b))) {
+            shoot = axis;
+        }
+    }
+    if (best > 0u && dot(frame[1], face) != 0.0 && any(shoot != vec3<f32>(0.0))) {
+        return growth_frame(shoot);
     }
     return frame;
 }
@@ -1709,7 +1718,7 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
         let r = voxel_radial(voxel);
         var basis = growth_frame(r);
         if (material_is_wood_bark(material) && distance < 64.0) {
-            basis = wood_frame(voxel, material, basis);
+            basis = wood_frame(voxel, material, basis, geometric);
         }
         let pos = surface_origin() + pos_rel;
         var sample_pos = pos;

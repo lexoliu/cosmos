@@ -16,9 +16,9 @@ use crate::i18n::{Language, Localizer};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum GraphicsQuality {
     /// Standard sampling budget.
-    #[default]
     Standard,
     /// High sampling budget.
+    #[default]
     High,
 }
 
@@ -1502,11 +1502,15 @@ mod tests {
 
     #[test]
     fn settings_round_trip_through_toml() {
+        assert_eq!(
+            AppSettings::default().graphics_quality,
+            GraphicsQuality::High
+        );
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");
         let mut settings = AppSettings {
             language: Language::Japanese,
-            graphics_quality: GraphicsQuality::High,
+            graphics_quality: GraphicsQuality::Standard,
             render_scale: RenderScale::new(0.75),
             hdr_enabled: false,
             vsync_enabled: false,

@@ -215,7 +215,7 @@ pub fn remove_voxel_or_liquid_for_player(
     let voxel = world.get_voxel_lazy(pos);
     if voxel.material != 0 {
         let _ = world.set_voxel_lazy(pos, Voxel::VACUUM);
-        return Some(voxel.material);
+        return Some(materials.solid_form(voxel.material));
     }
     if voxel.fluid_level > 0
         && materials

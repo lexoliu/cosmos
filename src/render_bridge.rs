@@ -56,7 +56,7 @@ impl RenderPhases {
     fn new() -> Self {
         let materials = compiled_assets::materials();
         let water = materials.id_of("water").expect("registered water");
-        let ice = materials.id_of("ice").expect("registered ice");
+        let ice = materials.solid_form(water);
         let mut palette = crate::creature_render::client_palette(&materials);
         let mut liquids = vec![None; materials.len()];
         for (id, _, def) in materials.iter() {

@@ -1410,7 +1410,8 @@ impl InGameSession {
             self.mining.reset();
             return MineOutcome::EmptyTarget;
         }
-        let Some(mat_def) = self.materials.get(voxel.material) else {
+        let broken_material = self.materials.solid_form(voxel.material);
+        let Some(mat_def) = self.materials.get(broken_material) else {
             self.mining.reset();
             return MineOutcome::EmptyTarget;
         };
@@ -1443,7 +1444,6 @@ impl InGameSession {
                 progress_fraction: self.mining.progress_fraction(),
             };
         }
-        let broken_material = voxel.material;
         let had_tool = self.selected_item().and_then(|s| s.durability).is_some();
         self.mining.reset();
         if !self.break_target() {
@@ -2806,7 +2806,9 @@ impl InGameSession {
             if !can_interact_with(&self.player, target.hit) {
                 return None;
             }
-            target.material = self.world.voxels().get_voxel(target.hit).material;
+            target.material = self
+                .materials
+                .solid_form(self.world.voxels().get_voxel(target.hit).material);
             if target.material == 0 {
                 return None;
             }
@@ -3777,7 +3779,7 @@ impl InGameSession {
             && previous.material != 0
             && self.creature_id_at(pos).is_none()
         {
-            self.record_break(pos, previous.material, face);
+            self.record_break(pos, self.materials.solid_form(previous.material), face);
         }
         let processor_material = self.processor_material();
         if previous.material == processor_material && material != processor_material {
@@ -7580,11 +7582,12 @@ mod tests {
             recipes(),
             achievements(),
         );
+        let stone = session.materials.id_of("stone").unwrap();
         let origin = session.player_position();
         let hit = offset(origin, 0, 1, 0);
         let _ = session
             .world_mut()
-            .set_voxel_lazy(hit, cosmos_core::voxel::Voxel::solid(5));
+            .set_voxel_lazy(hit, cosmos_core::voxel::Voxel::solid(stone));
         session.apply_probe(InteractionProbeResult {
             hit: Some(InteractionTarget {
                 hit,
@@ -7595,7 +7598,7 @@ mod tests {
         });
         let target = session.target().expect("target from probe");
         assert_eq!(target.place.y, origin.y + 2);
-        assert_eq!(target.material, 5);
+        assert_eq!(target.material, stone);
     }
 
     #[test]
@@ -8319,6 +8322,60 @@ mod tests {
         session.world.set_voxel_lazy(hit, Voxel::VACUUM);
         session.apply_probe_at(probe(), visible);
         assert!(session.target().is_none(), "stale GPU hit after removal");
+    }
+
+    #[test]
+    fn mining_frozen_water_uses_ice_hardness_drop_and_debris() {
+        use super::{MineOutcome, TargetActionPromptKind};
+        use cosmos_core::voxel::Voxel;
+        let (_, mut session) = survival_session();
+        let water = session.materials.id_of("water").unwrap();
+        let ice = session.materials.id_of("ice").unwrap();
+        let hit = offset(session.player_position(), 0, 1, -1);
+        let place = offset(hit, 0, 0, 1);
+        session
+            .world
+            .set_voxel_lazy(hit, Voxel::new(water, 0, 0, 260.0, 101_325.0));
+        session.apply_probe(InteractionProbeResult {
+            hit: Some(InteractionTarget {
+                hit,
+                place,
+                material: ice,
+                face: Direction::PosZ,
+            }),
+        });
+        let target = session.target().unwrap();
+        assert_eq!(target.material, ice);
+        assert_eq!(
+            session.target_break_action_kind(target),
+            Some(TargetActionPromptKind::HoldToMine)
+        );
+        let before = |s: &InGameSession, m| s.inventory().count_material(s.items(), m);
+        let ice_count = before(&session, ice);
+        let water_count = before(&session, water);
+        assert!(matches!(
+            session.step_mining_target(0.01),
+            MineOutcome::InProgress { .. }
+        ));
+        assert_eq!(session.world.voxels().get_voxel(hit).material, water);
+        let remaining = session.mining_session().required_seconds;
+        assert!(
+            matches!(session.step_mining_target(remaining), MineOutcome::Harvested{material,..} if material == ice)
+        );
+        assert_eq!(before(&session, ice), ice_count + 1);
+        assert_eq!(before(&session, water), water_count);
+        assert_eq!(session.world.voxels().get_voxel(hit).material, 0);
+        let bursts = session.take_break_effects();
+        assert_eq!(bursts.len(), 1);
+        assert_eq!(bursts[0].color[..3], session.materials[ice].optical.albedo);
+        assert!(matches!(
+            session.step_mining_target(remaining),
+            MineOutcome::EmptyTarget
+        ));
+        assert_eq!(
+            session.take_break_effects(),
+            [] as [cosmos_render::ParticleEmitterRequest; 0]
+        );
     }
 
     #[test]

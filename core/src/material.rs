@@ -370,6 +370,20 @@ impl MaterialRegistry {
         self.materials.get(usize::from(id))
     }
 
+    /// Material of a block occupying the structural slot.
+    ///
+    /// Freezing conserves the water species in storage. Its mechanical,
+    /// optical and inventory properties are those of ice once solidified.
+    #[must_use]
+    pub fn solid_form(&self, species: MaterialId) -> MaterialId {
+        if self.name_of(species) == Some("water")
+            && let Some(ice) = self.id_of("ice")
+        {
+            return ice;
+        }
+        species
+    }
+
     /// Looks up the numeric `MaterialId` for a material identifier name.
     #[must_use]
     pub fn id_of(&self, name: &str) -> Option<MaterialId> {

@@ -106,6 +106,8 @@ struct InteractionProbe {
     hit_offset_x: f32,
     hit_offset_y: f32,
     hit_offset_z: f32,
+    body_id_low: u32,
+    body_id_high: u32,
 }
 
 /// Active half-resolution sub-viewport extent for the current DRS render size.

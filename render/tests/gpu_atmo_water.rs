@@ -615,6 +615,18 @@ fn passing_cloud_shades_the_ground_and_clears_without_stale_light() {
     }
 }
 
+fn read_probe(presenter: &mut ComputePresenter, gpu: &TestGpu) -> cosmos_render::InteractionProbe {
+    let submission = presenter.submit_interaction_probe(&gpu.device, &gpu.queue);
+    gpu.device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            // The Vulkan runner measured 32.2 s on a cold scene.
+            timeout: Some(std::time::Duration::from_secs(33)),
+        })
+        .unwrap();
+    presenter.collect_interaction_probe(&gpu.device)
+}
+
 #[test]
 fn interaction_probe_picks_solid_through_water_and_stops_at_a_wall() {
     let gpu = shared_test_gpu();
@@ -625,20 +637,6 @@ fn interaction_probe_picks_solid_through_water_and_stops_at_a_wall() {
     presenter.set_water_material_id(5);
     presenter.set_camera_angles(0.0, 0.0);
     presenter.set_camera_offset(0.5, 0.5, 0.5);
-    let frame = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("interaction probe frame"),
-        size: wgpu::Extent3d {
-            width: 64,
-            height: 64,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
     let mut cells = [0; CHUNK_VOLUME];
     let at = |z| LocalPos::new(16, 16, z).to_index();
     cells[at(8)] = 1;
@@ -651,15 +649,7 @@ fn interaction_probe_picks_solid_through_water_and_stops_at_a_wall() {
             .unwrap();
         presenter.flush_scene_arena(device, queue);
         presenter.set_camera_origin(16, 16, origin - 32);
-        presenter.encode_and_present(device, queue, &frame, 1);
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                // Cold Vulkan tests in this group ran for up to 32.2 s.
-                timeout: Some(std::time::Duration::from_secs(33)),
-            })
-            .unwrap();
-        let hit = presenter.collect_interaction_probe(device);
+        let hit = read_probe(&mut presenter, &gpu);
         assert_ne!(hit.has_hit, 0);
         assert_eq!((hit.hit_x, hit.hit_y, hit.hit_z), (16, 16, expected_z - 32));
         assert_eq!(hit.place_z, hit.hit_z + 1);
@@ -667,6 +657,33 @@ fn interaction_probe_picks_solid_through_water_and_stops_at_a_wall() {
             assert!((actual - expected).abs() < 0.001, "{hit:?}");
         }
         assert_eq!(hit.material, material);
+        assert_eq!(hit.dynamic_body_id(), None);
+    }
+
+    // A half-metre rotated block over the wall has local voxel (0,0,0).
+    // Its world-space face is at z = -20.25 and its stable ID needs both words.
+    let id = 0x1234_5678_9abc_def0;
+    let mut cube = [0; CHUNK_VOLUME];
+    cube[0] = 1;
+    let rot = std::f32::consts::FRAC_1_SQRT_2;
+    let transform =
+        cosmos_render::DynamicBodyTransform::new([16.25, 16.25, -20.25], [0.0, rot, 0.0, rot])
+            .with_scale(0.5);
+    presenter
+        .upsert_dynamic_body_chunks(
+            id,
+            transform,
+            cosmos_render::DYNAMIC_BODY_DEFAULT_FLAGS,
+            [(ChunkCoord { x: 0, y: 0, z: 0 }, &cube)],
+        )
+        .unwrap();
+    presenter.flush_dynamic_bodies(device, queue);
+    let hit = read_probe(&mut presenter, &gpu);
+    assert_eq!(hit.dynamic_body_id(), Some(id));
+    assert_eq!((hit.hit_x, hit.hit_y, hit.hit_z), (16, 16, -21));
+    assert_eq!(hit.place_z, -20);
+    for (actual, expected) in hit.hit_offset.into_iter().zip([0.5, 0.5, 0.75]) {
+        assert!((actual - expected).abs() < 0.001, "{hit:?}");
     }
 }
 
@@ -745,20 +762,6 @@ fn partial_liquids_preserve_radial_surfaces_and_only_water_allows_mining_through
     let gpu = shared_test_gpu();
     let (d, q) = (&gpu.device, &gpu.queue);
     let (mut presenter, layers) = layered_water(&gpu);
-    let target = d.create_texture(&wgpu::TextureDescriptor {
-        label: Some("partial liquid probe"),
-        size: wgpu::Extent3d {
-            width: 64,
-            height: 64,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
     let mut tank = [0u16; CHUNK_VOLUME];
     tank[LocalPos::new(16, 16, 14).to_index()] = 3;
     tank[LocalPos::new(14, 16, 16).to_index()] = 3;
@@ -800,13 +803,7 @@ fn partial_liquids_preserve_radial_surfaces_and_only_water_allows_mining_through
                     let mut offset = [0.5; 3];
                     offset[axis] = if direction > 0 { h } else { 1.0 - h };
                     presenter.set_camera_offset(offset[0], offset[1], offset[2]);
-                    presenter.encode_and_present(d, q, &target, 1);
-                    d.poll(wgpu::PollType::Wait {
-                        submission_index: None,
-                        timeout: Some(std::time::Duration::from_secs(20)),
-                    })
-                    .unwrap();
-                    let probe = presenter.collect_interaction_probe(d);
+                    let probe = read_probe(&mut presenter, &gpu);
                     assert_eq!(
                         probe.material, expected,
                         "axis={axis}, direction={direction}, fill={level}, h={h}"

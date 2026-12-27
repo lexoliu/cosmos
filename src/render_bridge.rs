@@ -455,30 +455,46 @@ impl RenderBridge {
         self.arena.words()
     }
 
-    #[must_use]
-    #[allow(clippy::unused_self)]
-    pub fn decode_probe(&self, probe: InteractionProbe) -> InteractionProbeResult {
+    pub fn apply_probe(&self, session: &mut InGameSession, probe: InteractionProbe) {
+        if let Some((target, contact)) = self.decode_probe(probe) {
+            session.apply_probe_at(InteractionProbeResult { hit: Some(target) }, contact);
+        } else {
+            session.apply_probe(InteractionProbeResult { hit: None });
+        }
+    }
+
+    fn decode_probe(&self, probe: InteractionProbe) -> Option<(InteractionTarget, [f32; 3])> {
         if probe.has_hit == 0 {
-            return InteractionProbeResult { hit: None };
+            return None;
         }
-        let material =
-            MaterialId::try_from(probe.material).expect("interaction material overflowed u16");
-        InteractionProbeResult {
-            hit: Some(InteractionTarget {
-                hit: WorldPos {
-                    x: i64::from(probe.hit_x),
-                    y: i64::from(probe.hit_y),
-                    z: i64::from(probe.hit_z),
-                },
-                place: WorldPos {
-                    x: i64::from(probe.place_x),
-                    y: i64::from(probe.place_y),
-                    z: i64::from(probe.place_z),
-                },
-                face: decode_direction(probe.face),
-                material,
-            }),
-        }
+        let contact = WorldPos {
+            x: i64::from(probe.hit_x),
+            y: i64::from(probe.hit_y),
+            z: i64::from(probe.hit_z),
+        };
+        let face = decode_direction(probe.face);
+        // A moving limb is not a terrain voxel. Resolve the body against the
+        // latest visible population and keep its actual contact for occlusion.
+        let (hit, offset) = if let Some(body) = probe.dynamic_body_id() {
+            let id = crate::creature_render::part_owner(body)?;
+            let actor = self.snapshots.iter().find(|actor| actor.id == id)?;
+            let point = cosmos_engine::player_sim::relative_position_m(
+                contact,
+                glam::Vec3::from_array(probe.hit_offset),
+                actor.position,
+            );
+            (actor.position, point.as_vec3().to_array())
+        } else {
+            (contact, probe.hit_offset)
+        };
+        let target = InteractionTarget {
+            hit,
+            place: face.surface_offset(hit, 0, 1, 0),
+            face,
+            material: MaterialId::try_from(probe.material)
+                .expect("interaction material overflowed u16"),
+        };
+        Some((target, offset))
     }
 }
 
@@ -490,6 +506,68 @@ mod tests {
     use cosmos_voxel::{ChunkData, VoxelWorld};
 
     use super::RenderBridge;
+
+    #[test]
+    fn pick_follows_the_owner_of_a_moving_part_and_discards_retired_bodies() {
+        use cosmos_core::direction::Direction;
+        use cosmos_render::InteractionProbe;
+        let mut bridge = RenderBridge::new();
+        let position = WorldPos {
+            x: 31,
+            y: 1500,
+            z: -32,
+        };
+        bridge
+            .snapshots
+            .push(crate::ingame::CreatureRenderSnapshot {
+                id: 4,
+                species_name: "boar".into(),
+                position,
+                facing: Direction::PosX,
+                needs: cosmos_engine::fauna::CreatureNeeds::default(),
+            });
+        let probe = |body: u64| InteractionProbe {
+            has_hit: 2,
+            body_words: [
+                u32::try_from(body & u64::from(u32::MAX)).unwrap(),
+                u32::try_from(body >> 32).unwrap(),
+            ],
+            hit_x: 32,
+            hit_y: 1501,
+            hit_z: -32,
+            hit_offset: [0.25, 0.125, 0.75],
+            face: 4,
+            material: 1,
+            ..InteractionProbe::empty()
+        };
+        for part in [0, 1, 10] {
+            let (hit, point) = bridge
+                .decode_probe(probe(crate::creature_render::part_body_id(4, part)))
+                .unwrap();
+            assert_eq!(hit.hit, position);
+            assert_eq!(hit.place, WorldPos { z: -31, ..position });
+            assert!(
+                glam::Vec3::from_array(point)
+                    .abs_diff_eq(glam::Vec3::new(1.25, 1.125, 0.75), f32::EPSILON)
+            );
+        }
+        assert!(
+            bridge
+                .decode_probe(probe(cosmos::falling_blocks::FALLING_BLOCK_BODY_ID_OFFSET))
+                .is_none()
+        );
+        assert!(
+            bridge
+                .decode_probe(probe(cosmos::ship_render::SHIP_BODY_ID_OFFSET))
+                .is_none()
+        );
+        bridge.snapshots.clear();
+        assert!(
+            bridge
+                .decode_probe(probe(crate::creature_render::part_body_id(4, 1)))
+                .is_none()
+        );
+    }
 
     #[test]
     fn crossing_a_chunk_boundary_hides_markers_and_keeps_simultaneous_edits() {

@@ -155,10 +155,20 @@ fn ring(part: &BodyPart, p: &Posture) -> (Quat, Vec3) {
     )
 }
 
+pub const fn part_body_id(id: ActorId, index: u64) -> u64 {
+    CREATURE_BODY_ID_OFFSET + id * PARTS_PER_ACTOR + index
+}
+
+pub fn part_owner(body: u64) -> Option<ActorId> {
+    // Ship and falling-block bodies occupy separate high-word namespaces.
+    (CREATURE_BODY_ID_OFFSET..cosmos::falling_blocks::FALLING_BLOCK_BODY_ID_OFFSET)
+        .contains(&body)
+        .then(|| (body - CREATURE_BODY_ID_OFFSET) / PARTS_PER_ACTOR)
+}
+
 fn remove_parts(presenter: &mut ComputePresenter, id: ActorId) {
     for index in 0..PARTS_PER_ACTOR {
-        let _ =
-            presenter.remove_dynamic_body(CREATURE_BODY_ID_OFFSET + id * PARTS_PER_ACTOR + index);
+        let _ = presenter.remove_dynamic_body(part_body_id(id, index));
     }
 }
 
@@ -391,7 +401,7 @@ impl CreatureDynamicRenderer {
                 atmosphere.surface_gravity_m_s2,
             );
             for (index, (geometry, transform)) in (0_u64..).zip(model.posed(root, &posture)) {
-                let body_id = CREATURE_BODY_ID_OFFSET + snap.id * PARTS_PER_ACTOR + index;
+                let body_id = part_body_id(snap.id, index);
                 let update = if teleported {
                     presenter.set_dynamic_body_transforms(body_id, transform, transform)
                 } else {

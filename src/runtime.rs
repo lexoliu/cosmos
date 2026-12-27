@@ -2091,7 +2091,7 @@ impl ClientRuntime {
             .expect("gpu checked above")
             .render_compute_to_surface(&frame, preset);
         if let AppScreen::InGame(session) = &mut self.app.screen {
-            session.apply_probe_at(self.render_bridge.decode_probe(probe), probe.hit_offset);
+            self.render_bridge.apply_probe(session, probe);
         }
 
         let pause_action = self.render_egui_overlay(&frame.texture, frame_started_at);

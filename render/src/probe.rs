@@ -37,10 +37,12 @@ pub struct InteractionProbe {
     pub face: u32,
     /// Material ID of the hit voxel.
     pub material: u32,
-    /// Non-zero when the centre view ray intersected a solid voxel.
+    /// Centre ray result. Zero for a miss, one for terrain, two for a moving body.
     pub has_hit: u32,
     /// Fractional contact point in the hit voxel, for visibility checks.
     pub hit_offset: [f32; 3],
+    /// Low and high words of the stable instance ID, independent of BVH ordering.
+    pub body_words: [u32; 2],
 }
 
 impl InteractionProbe {
@@ -59,7 +61,15 @@ impl InteractionProbe {
             material: 0,
             has_hit: 0,
             hit_offset: [0.0; 3],
+            body_words: [0; 2],
         }
+    }
+
+    /// The dynamic body under the crosshair, if any. Body zero is a valid ID.
+    #[must_use]
+    pub fn dynamic_body_id(self) -> Option<u64> {
+        (self.has_hit == 2)
+            .then(|| u64::from(self.body_words[0]) | (u64::from(self.body_words[1]) << 32))
     }
 
     pub(crate) const SIZE: u64 = std::mem::size_of::<Self>() as u64;

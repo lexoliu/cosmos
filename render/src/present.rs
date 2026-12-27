@@ -3092,6 +3092,33 @@ impl ComputePresenter {
         );
     }
 
+    fn sync_view_bodies(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self
+            .dynamic_bodies
+            .has_pending_updates(self.camera_origin_i64(), self.camera_offset)
+        {
+            self.flush_dynamic_bodies(device, queue);
+        }
+    }
+
+    fn encode_raymarch(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+        extent: [u32; 2],
+    ) {
+        let bindings = self.graph_textures.bindings.scene[self.history_index]
+            .as_ref()
+            .expect("prepared scene bindings");
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("raymarch"),
+            timestamp_writes,
+        });
+        pass.set_pipeline(&self.graph_pipelines.raymarch);
+        pass.set_bind_group(0, &bindings.raymarch, &[]);
+        pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
+    }
+
     fn clear_probe(&self, queue: &wgpu::Queue) {
         queue.write_buffer(
             &self.probe,
@@ -3183,6 +3210,9 @@ impl ComputePresenter {
         self.kulla_conty.encode_upload_if_pending(encoder);
 
         self.preset = preset;
+        if is_scene_preset(preset) {
+            self.sync_view_bodies(device, queue);
+        }
         let taau_active = self.should_use_taau(preset);
         let curr_jitter = self.current_jitter(preset);
         let solar = self.write_overlay_params(queue);
@@ -3197,16 +3227,6 @@ impl ComputePresenter {
             ts_span.and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.begin_index)));
 
         if is_scene_preset(preset) {
-            let cam_origin = self.camera_origin_i64();
-            let cam_offset = self.camera_offset;
-            if self
-                .dynamic_bodies
-                .has_pending_updates(cam_origin, cam_offset)
-            {
-                let _ = self
-                    .dynamic_bodies
-                    .flush(device, queue, cam_origin, cam_offset);
-            }
             // Copy query_set pointer cleanly via split borrow avoidance:
             // `begin_ts` borrows `self.gpu_timer`, so invoke graph with a
             // separate helper that does not borrow `self.gpu_timer`.
@@ -3354,22 +3374,15 @@ impl ComputePresenter {
         self.stbn.encode_upload_if_pending(&mut encoder);
         self.kulla_conty.encode_upload_if_pending(&mut encoder);
         self.preset = preset;
+        if is_scene_preset(preset) {
+            self.sync_view_bodies(device, queue);
+        }
         let taau_active = self.should_use_taau(preset);
         let curr_jitter = self.current_jitter(preset);
         let solar = self.write_overlay_params(queue);
         self.write_upscale_params(queue, taau_active);
         if is_scene_preset(preset) {
             self.sync_restir_uniforms(device, queue, solar);
-            let cam_origin = self.camera_origin_i64();
-            let cam_offset = self.camera_offset;
-            if self
-                .dynamic_bodies
-                .has_pending_updates(cam_origin, cam_offset)
-            {
-                let _ = self
-                    .dynamic_bodies
-                    .flush(device, queue, cam_origin, cam_offset);
-            }
             let extents = ActiveSubExtents::from_render(self.render_width, self.render_height);
             self.write_bloom_mip_params(queue, extents);
             self.atmosphere.write_frame_params(
@@ -3486,13 +3499,11 @@ impl ComputePresenter {
                 },
                 |prof| prof.next_writes("raymarch"),
             );
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("raymarch"),
+            self.encode_raymarch(
+                encoder,
                 timestamp_writes,
-            });
-            cpass.set_pipeline(&self.graph_pipelines.raymarch);
-            cpass.set_bind_group(0, &bindings.raymarch, &[]);
-            self.dispatch_render_xy(&mut cpass);
+                [self.render_width, self.render_height],
+            );
         }
 
         encoder.copy_buffer_to_texture(
@@ -3852,11 +3863,41 @@ impl ComputePresenter {
                 depth_or_array_layers: 1,
             },
         );
-        self.probe_readback.encode(&mut encoder, &self.probe);
-
-        queue.submit(Some(encoder.finish()));
-        self.probe_readback.start_mapping();
+        self.submit_with_probe(queue, encoder);
         self.gpu_timer.submitted(queue);
+    }
+
+    fn submit_with_probe(
+        &mut self,
+        queue: &wgpu::Queue,
+        mut encoder: wgpu::CommandEncoder,
+    ) -> wgpu::SubmissionIndex {
+        self.probe_readback.encode(&mut encoder, &self.probe);
+        let submission = queue.submit(Some(encoder.finish()));
+        self.probe_readback.start_mapping();
+        submission
+    }
+
+    /// Submit the unjittered crosshair ray without advancing the frame history.
+    ///
+    /// For headless scene checks. Poll the returned submission and use
+    /// [`Self::collect_interaction_probe`] to read the result. Interactive
+    /// frames already include this dispatch in their primary visibility pass.
+    pub fn submit_interaction_probe(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> wgpu::SubmissionIndex {
+        self.sync_view_bodies(device, queue);
+        self.write_overlay_params(queue);
+        self.prepare_scene_bindings(device);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("interaction probe"),
+        });
+        // Invocation (0,0) traces the centre ray. Other invocations in the
+        // first group only touch the next frame's scratch G-buffer.
+        self.encode_raymarch(&mut encoder, None, [1, 1]);
+        self.submit_with_probe(queue, encoder)
     }
 }
 

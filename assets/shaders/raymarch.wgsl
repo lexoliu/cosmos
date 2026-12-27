@@ -40,6 +40,8 @@ fn clear_interaction_probe() {
     interaction_probe.hit_offset_x = 0.0;
     interaction_probe.hit_offset_y = 0.0;
     interaction_probe.hit_offset_z = 0.0;
+    interaction_probe.body_id_low = 0u;
+    interaction_probe.body_id_high = 0u;
 }
 
 /// Trace down the unjittered view axis and record what the player is looking at,
@@ -51,8 +53,20 @@ fn update_interaction_probe() {
     if (!hit.hit) {
         return;
     }
-    let hit_voxel = vec3<i32>(hit.voxel.x, hit.voxel.y, hit.voxel.z);
-    let hit_normal = vec3<i32>(hit.local_normal.x, hit.local_normal.y, hit.local_normal.z);
+    let base = vec3<i32>(params.camera_x, params.camera_y, params.camera_z);
+    let eye = vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
+    let point = eye + forward_dir() * hit.distance;
+    var hit_voxel = hit.voxel;
+    var hit_normal = hit.local_normal;
+    if (hit.body_index != SCENE_NO_BODY) {
+        // Dynamic hits use scaled, rotated model coordinates. Return the
+        // actual world contact and stable identity even if the BVH is rebuilt.
+        let body = dynamic_bodies[hit.body_index];
+        interaction_probe.body_id_low = bitcast<u32>(body.chunk_min_id.w);
+        interaction_probe.body_id_high = body.payload_meta.z;
+        hit_voxel = base + vec3<i32>(floor(point));
+        hit_normal = -default_face_normal(hit.normal, vec3<i32>(sign(hit.normal)));
+    }
     let place = hit_voxel + hit_normal;
     interaction_probe.hit_x = hit_voxel.x;
     interaction_probe.hit_y = hit_voxel.y;
@@ -62,16 +76,11 @@ fn update_interaction_probe() {
     interaction_probe.place_z = place.z;
     interaction_probe.face = face_id(hit_normal);
     interaction_probe.material = hit.material;
-    // Subtract integer coordinates before adding sub-voxel offsets so
-    // the contact stays on the selected face even far from the origin.
-    let base = vec3<i32>(params.camera_x, params.camera_y, params.camera_z);
-    let eye = vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
-    let contact = clamp(vec3<f32>(base - hit_voxel) + eye + forward_dir() * hit.distance,
-                        vec3<f32>(0.0), vec3<f32>(1.0));
+    let contact = clamp(vec3<f32>(base - hit_voxel) + point, vec3<f32>(0.0), vec3<f32>(1.0));
     interaction_probe.hit_offset_x = contact.x;
     interaction_probe.hit_offset_y = contact.y;
     interaction_probe.hit_offset_z = contact.z;
-    interaction_probe.has_hit = 1u;
+    interaction_probe.has_hit = select(1u, 2u, hit.body_index != SCENE_NO_BODY);
 }
 
 /// Query dynamic `VoxelBody` world-space displacement `(curr - prev)` in metres

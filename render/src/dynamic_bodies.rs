@@ -264,7 +264,7 @@ pub struct DynamicBodyGpu {
     /// `xyz` = local chunk grid dimensions (`dx, dy, dz >= 1`). Low byte of `w` holds
     /// flags, upper bytes hold optional signed-normalized RGB coat variation.
     pub grid_dims_flags: [u32; 4],
-    /// `x` = `u64` word offset in `dynamic_s64_words`, `y` = GPU slot index, `z/w` = reserved.
+    /// `x` = `u64` word offset in `dynamic_s64_words`, `y` = GPU slot index, `z` = high 32 bits of body ID, `w` = reserved.
     pub payload_meta: [u32; 4],
 }
 
@@ -1146,7 +1146,7 @@ fn build_body_gpu(body: &BodyRecord, cam_m: [f64; 3]) -> DynamicBodyGpu {
             body.grid_dims[2],
             body.flags,
         ],
-        payload_meta: [body.payload_offset_u64, 0, 0, 0],
+        payload_meta: [body.payload_offset_u64, 0, (body.id >> 32) as u32, 0],
     }
 }
 

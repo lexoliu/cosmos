@@ -37,6 +37,10 @@
 
 //!include "common/camera.wgsl"
 //!include "common/sky.wgsl"
+@group(0) @binding(19) var<uniform> atmo: AtmosphereParams;
+@group(0) @binding(20) var linear_sampler: sampler;
+//!include "common/cloud_projection.wgsl"
+//!include "common/cloud_light.wgsl"
 //!include "common/material.wgsl"
 //!include "common/noise.wgsl"
 //!include "common/stbn.wgsl"
@@ -216,7 +220,8 @@ fn eval_bounce_radiance(
             sun_vis_cached = sun_vis;
             has_front_sun_vis = dot(sun_d, params.local_up) > 0.25;
             if (any(sun_vis > vec3<f32>(0.0))) {
-                rad += (hit_diffuse / RESTIR_PI) * light_table.sun_radiance_power.rgb * sun_vis * raw_ndl;
+                rad += (hit_diffuse / RESTIR_PI) * light_table.sun_radiance_power.rgb * sun_vis * raw_ndl
+                    * cloud_visibility(x_s, sun_d);
             }
         } else {
             let sub = material_subsurface_of(material);
@@ -234,7 +239,7 @@ fn eval_bounce_radiance(
                     let sss_tint = material_subsurface_color_of(material);
                     rad += (sss_tint * sub * 0.42 / RESTIR_PI)
                         * light_table.sun_radiance_power.rgb
-                        * back_vis
+                        * back_vis * cloud_visibility(x_s, sun_d)
                         * (-raw_ndl);
                 }
             }
@@ -461,7 +466,7 @@ fn run_gi_initial_temporal(
         curr.sample_normal_m = vec4<f32>(n_s, 1.0);
         curr.radiance_w = vec4<f32>(bounce_rad, select(0.0, RESTIR_PI / cos_v, has_energy));
     } else {
-        let sky = sky_radiance_indirect(dir);
+        let sky = cloud_reflection(dir, sky_radiance_indirect(dir));
         let has_energy = restir_luminance(sky) > 0.0;
         curr.sample_pos_kind = vec4<f32>(dir, GI_KIND_SKY);
         curr.sample_normal_m = vec4<f32>(-dir, 1.0);

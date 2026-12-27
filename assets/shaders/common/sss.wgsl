@@ -127,7 +127,7 @@ fn evaluate_sss_with_sun_vis(
                 surface_world + geom_n * 0.005,
                 l,
                 32.0,
-            );
+            ) * cloud_visibility(surface_world, l);
         }
         let sun_irradiance = params.solar * SSS_INV_PI;
         return max(
@@ -158,7 +158,8 @@ fn evaluate_sss_with_sun_vis(
         if (has_front_vis && dot(geom_n, l) > 0.0) {
             front_sun_vis = known_front_vis;
         } else {
-            front_sun_vis = trace_shadow_transmittance_coarse(surface_world + geom_n * 0.005, l, 32.0);
+            front_sun_vis = trace_shadow_transmittance_coarse(surface_world + geom_n * 0.005, l, 32.0)
+                * cloud_visibility(surface_world, l);
         }
     }
 
@@ -171,7 +172,8 @@ fn evaluate_sss_with_sun_vis(
         let forward_lobe = pow(clamp(dot(v, -h_back), 0.0, 1.0), 2.5);
         let back_drive = back_wrap * 0.65 + forward_lobe * max(dot(-geom_n, l) + subsurface, 0.0) * 0.45;
         if (back_drive > 1e-4) {
-            let back_vis = trace_shadow_transmittance_coarse(thick.exit_pos, l, 32.0);
+            let back_vis = trace_shadow_transmittance_coarse(thick.exit_pos, l, 32.0)
+                * cloud_visibility(thick.exit_pos, l);
             back_term = back_vis * back_drive;
         }
     }

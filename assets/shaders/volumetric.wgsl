@@ -16,6 +16,9 @@
 @group(0) @binding(6) var linear_sampler: sampler;
 
 //!include "common/camera.wgsl"
+//!include "common/noise.wgsl"
+//!include "common/cloud_projection.wgsl"
+//!include "common/cloud_light.wgsl"
 //!include "common/sky.wgsl"
 //!include "common/stbn.wgsl"
 
@@ -110,7 +113,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let p = origin + view * t;
         // Sample points are in open air, so no surface offset is needed.
         // Quarter-resolution shafts use porosity-calibrated volumetric canopy extinction.
-        let sun_vis = trace_shadow_transmittance_volumetric(p, sun, SHAFT_SHADOW_M);
+        let sun_vis = trace_shadow_transmittance_volumetric(p, sun, SHAFT_SHADOW_M) * cloud_visibility(p, sun);
         accum += sun_vis;
     }
     accum *= shaft_tint / f32(steps);

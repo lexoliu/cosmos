@@ -18,6 +18,9 @@ use crate::shader::{resolve_includes, sources};
 // A cube face spans two radii. This samples the starter planet at
 // 52 m or finer, outside the region covered by metre-scale voxels.
 const SURFACE_FACE_SIZE: u32 = 192;
+// At a 1 km cloud base a central equal-area texel spans 25 m,
+// matching the smallest cells of the 32³ erosion volume.
+pub(crate) const CLOUD_LIGHT_SIZE: u32 = 160;
 
 /// The active planet beyond the resident voxels. RGB is linear albedo.
 ///
@@ -757,7 +760,9 @@ pub struct AtmosphereSystem {
     relief_m: f32,
     weather_map: wgpu::Texture,
     weather_view: wgpu::TextureView,
+    cloud_light_view: wgpu::TextureView,
     weather_size: (u32, u32),
+    peak_cloud_coverage: f32,
     cloud_drift_m: [f32; 3],
 
     linear_clamp_sampler: wgpu::Sampler,
@@ -827,6 +832,8 @@ impl AtmosphereSystem {
             MULTISCATTER_LUT_SIZE,
             MULTISCATTER_LUT_SIZE,
         );
+
+        let (_, cloud_light_view) = make_lut("cloud light", CLOUD_LIGHT_SIZE, CLOUD_LIGHT_SIZE);
 
         let make_froxel = |label: &str| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -1124,7 +1131,9 @@ impl AtmosphereSystem {
             relief_m: 0.0,
             weather_map,
             weather_view,
+            cloud_light_view,
             weather_size: (DEFAULT_WEATHER_MAP_SIZE, DEFAULT_WEATHER_MAP_SIZE),
+            peak_cloud_coverage: 0.0,
             cloud_drift_m: [0.0; 3],
             linear_clamp_sampler,
             linear_repeat_sampler,
@@ -1230,6 +1239,13 @@ impl AtmosphereSystem {
             (width * height) as usize,
             "weather map texel count must match width * height"
         );
+        // Bilinear sampling cannot exceed the largest uploaded column.
+        let peak = texels
+            .iter()
+            .map(|cell| cell.coverage)
+            .max()
+            .expect("nonempty weather map");
+        self.peak_cloud_coverage = f32::from(peak) / f32::from(u8::MAX);
         if self.weather_size != (width, height) {
             let (tex, view) = create_weather_texture(device, width, height);
             self.weather_map = tex;
@@ -1255,6 +1271,15 @@ impl AtmosphereSystem {
                 depth_or_array_layers: 1,
             },
         );
+    }
+
+    pub(crate) const fn cloud_light_view(&self) -> &wgpu::TextureView {
+        &self.cloud_light_view
+    }
+
+    pub(crate) fn has_clouds(&self) -> bool {
+        self.config.cloud_density_scale > 0.0
+            && self.peak_cloud_coverage + self.config.cloud_coverage_bias > 0.0
     }
 
     /// Update camera-relative atmosphere uniforms for the current frame.
@@ -1287,6 +1312,9 @@ impl AtmosphereSystem {
             }
         }
         let mut gpu = cfg.to_gpu(camera_origin_m, camera_offset_m);
+        if !self.has_clouds() {
+            gpu.cloud_shell[3] = 0.0;
+        }
         gpu.cloud_drift[..3].copy_from_slice(&self.cloud_drift_m);
         gpu.cloud_drift[3] = self.relief_m;
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&gpu));
@@ -1681,7 +1709,7 @@ const fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-const fn tex_2d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub(crate) const fn tex_2d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -1707,7 +1735,7 @@ const fn tex_3d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-const fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub(crate) const fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,

@@ -201,7 +201,7 @@ fn bed_sun_visibility(pos: vec3<f32>, beam: vec3<f32>, sun: vec3<f32>) -> vec3<f
     }
     let air = pos + beam * exit.distance - exit.normal * 0.02;
     return exp(-water_extinction() * exit.distance)
-        * trace_shadow_transmittance(air, sun, MAX_WATER_TRACE_DIST);
+        * trace_shadow_transmittance(air, sun, MAX_WATER_TRACE_DIST) * cloud_visibility(air, sun);
 }
 
 // Keep collimated sunlight separate from the diffuse sky. A tree can
@@ -216,7 +216,7 @@ fn water_light_access(pos: vec3<f32>, up: vec3<f32>, sun: vec3<f32>) -> WaterLig
     let skylight = trace_shadow_transmittance_coarse(pos, up, MAX_WATER_TRACE_DIST);
     var sunlight = vec3<f32>(0.0);
     if (dot(up, sun) > 0.0 && any(params.solar > vec3<f32>(0.0))) {
-        sunlight = trace_shadow_transmittance(pos, sun, MAX_WATER_TRACE_DIST);
+        sunlight = trace_shadow_transmittance(pos, sun, MAX_WATER_TRACE_DIST) * cloud_visibility(pos, sun);
     }
     return WaterLightAccess(sunlight, skylight);
 }

@@ -586,7 +586,7 @@ struct ReferenceParams {
     _pad1: u32,
 }
 
-/// Borrowed Bruneton/Hillaire atmospheric LUTs bound to [`ReferenceRenderer`].
+/// Borrowed atmospheric, weather and celestial textures bound to [`ReferenceRenderer`].
 #[derive(Debug, Clone, Copy)]
 pub struct ReferenceAtmosphereBuffers<'a> {
     /// Active [`crate::AtmosphereGpu`] uniform buffer (`@binding(5)`).
@@ -599,6 +599,16 @@ pub struct ReferenceAtmosphereBuffers<'a> {
     pub linear_sampler: &'a wgpu::Sampler,
     /// Distant planet albedo and relief in six WebGPU cube faces.
     pub surface_view: &'a wgpu::TextureView,
+    /// Seeded stellar radiance cube.
+    pub stars: &'a wgpu::TextureView,
+    /// Cloud water, type and precipitation from the simulation.
+    pub weather: &'a wgpu::TextureView,
+    /// Three-dimensional cloud shape and erosion volumes.
+    pub cloud_base: &'a wgpu::TextureView,
+    /// Fine-scale, tileable erosion noise.
+    pub cloud_detail: &'a wgpu::TextureView,
+    /// Periodic sampling for wind-advected cloud volumes.
+    pub repeat_sampler: &'a wgpu::Sampler,
 }
 
 /// Borrowed GPU scene storage buffers traced by [`ReferenceRenderer::render_buffers`].
@@ -610,7 +620,7 @@ pub struct ReferenceSceneBuffers<'a> {
     pub material_palette: &'a wgpu::Buffer,
     /// Optional distant [`PlanetImpostorGpu`] storage buffer (`@binding(4)`).
     pub planet_impostors: Option<&'a wgpu::Buffer>,
-    /// Optional Bruneton/Hillaire atmosphere LUTs (`@binding(5..=8)`).
+    /// Optional atmospheric and celestial resources (`@binding(5..=14)`).
     pub atmosphere: Option<ReferenceAtmosphereBuffers<'a>>,
     /// Optional dynamic `VoxelBody` descriptor buffer (`@binding(16)`).
     pub dynamic_bodies: Option<&'a wgpu::Buffer>,
@@ -643,6 +653,7 @@ pub struct ReferenceRenderer {
     empty_impostors: wgpu::Buffer,
     empty_atmo_params: wgpu::Buffer,
     empty_lut_view: wgpu::TextureView,
+    empty_volume: wgpu::TextureView,
     empty_lut_sampler: wgpu::Sampler,
     empty_surface_view: wgpu::TextureView,
     empty_dynamic_bodies: wgpu::Buffer,
@@ -689,13 +700,18 @@ fn readback_accum_buffer(
 
 fn create_empty_atmosphere_fallbacks(
     device: &wgpu::Device,
-) -> (wgpu::Buffer, wgpu::TextureView, wgpu::Sampler) {
+) -> (
+    wgpu::Buffer,
+    wgpu::TextureView,
+    wgpu::TextureView,
+    wgpu::Sampler,
+) {
     let empty_atmo_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("reference empty atmosphere params"),
         contents: bytemuck::bytes_of(&crate::atmosphere::AtmosphereGpu::zeroed()),
         usage: wgpu::BufferUsages::UNIFORM,
     });
-    let empty_lut_tex = device.create_texture(&wgpu::TextureDescriptor {
+    let descriptor = wgpu::TextureDescriptor {
         label: Some("reference empty atmosphere lut"),
         size: wgpu::Extent3d {
             width: 1,
@@ -708,15 +724,29 @@ fn create_empty_atmosphere_fallbacks(
         format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
-    });
-    let empty_lut_view = empty_lut_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    };
+    let empty_lut_view = device
+        .create_texture(&descriptor)
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    let empty_volume = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("reference cloud-free sky"),
+            dimension: wgpu::TextureDimension::D3,
+            ..descriptor
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default());
     let empty_lut_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("reference empty atmosphere sampler"),
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
-    (empty_atmo_params, empty_lut_view, empty_lut_sampler)
+    (
+        empty_atmo_params,
+        empty_lut_view,
+        empty_volume,
+        empty_lut_sampler,
+    )
 }
 
 impl ReferenceRenderer {
@@ -741,7 +771,12 @@ impl ReferenceRenderer {
                 tex_2d_filterable_entry(6),
                 tex_2d_filterable_entry(7),
                 filtering_sampler_entry(8),
+                crate::present::texture_cube_entry(9),
+                tex_2d_filterable_entry(10),
                 crate::present::texture_cube_entry(11),
+                crate::present::texture_3d_filterable_entry(12),
+                crate::present::texture_3d_filterable_entry(13),
+                filtering_sampler_entry(14),
                 storage_entry(15, true),
                 storage_entry(16, true),
                 storage_entry(17, true),
@@ -786,7 +821,7 @@ impl ReferenceRenderer {
             contents: bytemuck::bytes_of(&PlanetImpostorGpu::empty()),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let (empty_atmo_params, empty_lut_view, empty_lut_sampler) =
+        let (empty_atmo_params, empty_lut_view, empty_volume, empty_lut_sampler) =
             create_empty_atmosphere_fallbacks(device);
         let empty_dynamic_bodies = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("reference empty dynamic bodies"),
@@ -812,6 +847,7 @@ impl ReferenceRenderer {
             empty_impostors,
             empty_atmo_params,
             empty_lut_view,
+            empty_volume,
             empty_lut_sampler,
             empty_surface_view: crate::atmosphere::surface_cube(device, 1).1,
             empty_dynamic_bodies,
@@ -877,25 +913,18 @@ impl ReferenceRenderer {
         });
 
         let impostors_buf = buffers.planet_impostors.unwrap_or(&self.empty_impostors);
-        let (atmo_params_buf, trans_view, ms_view, atmo_sampler, surface) =
-            buffers.atmosphere.map_or(
-                (
-                    &self.empty_atmo_params,
-                    &self.empty_lut_view,
-                    &self.empty_lut_view,
-                    &self.empty_lut_sampler,
-                    &self.empty_surface_view,
-                ),
-                |atmo| {
-                    (
-                        atmo.params_buffer,
-                        atmo.transmittance_view,
-                        atmo.multiscatter_view,
-                        atmo.linear_sampler,
-                        atmo.surface_view,
-                    )
-                },
-            );
+        let sky = buffers.atmosphere.unwrap_or(ReferenceAtmosphereBuffers {
+            params_buffer: &self.empty_atmo_params,
+            transmittance_view: &self.empty_lut_view,
+            multiscatter_view: &self.empty_lut_view,
+            linear_sampler: &self.empty_lut_sampler,
+            surface_view: &self.empty_surface_view,
+            stars: &self.empty_surface_view,
+            weather: &self.empty_lut_view,
+            cloud_base: &self.empty_volume,
+            cloud_detail: &self.empty_volume,
+            repeat_sampler: &self.empty_lut_sampler,
+        });
         let dyn_bodies_buf = buffers.dynamic_bodies.unwrap_or(&self.empty_dynamic_bodies);
         let dyn_bvh_buf = buffers.dynamic_bvh_nodes.unwrap_or(&self.empty_dynamic_bvh);
         let dyn_s64_buf = buffers.dynamic_s64_words.unwrap_or(&self.empty_dynamic_s64);
@@ -925,23 +954,43 @@ impl ReferenceRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
-                    resource: atmo_params_buf.as_entire_binding(),
+                    resource: sky.params_buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
-                    resource: wgpu::BindingResource::TextureView(trans_view),
+                    resource: wgpu::BindingResource::TextureView(sky.transmittance_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 7,
-                    resource: wgpu::BindingResource::TextureView(ms_view),
+                    resource: wgpu::BindingResource::TextureView(sky.multiscatter_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 8,
-                    resource: wgpu::BindingResource::Sampler(atmo_sampler),
+                    resource: wgpu::BindingResource::Sampler(sky.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(sky.stars),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(sky.weather),
                 },
                 wgpu::BindGroupEntry {
                     binding: 11,
-                    resource: wgpu::BindingResource::TextureView(surface),
+                    resource: wgpu::BindingResource::TextureView(sky.surface_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(sky.cloud_base),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::TextureView(sky.cloud_detail),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::Sampler(sky.repeat_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 15,
@@ -1019,6 +1068,11 @@ impl ReferenceRenderer {
             multiscatter_view: atmo.multiscatter_view(),
             linear_sampler: atmo.linear_clamp_sampler(),
             surface_view: atmo.surface_view(),
+            stars: atmo.starfield_view(),
+            weather: atmo.weather_view(),
+            cloud_base: atmo.cloud_base_view(),
+            cloud_detail: atmo.cloud_detail_view(),
+            repeat_sampler: atmo.linear_repeat_sampler(),
         });
         self.render_local(
             device,

@@ -37,6 +37,7 @@ pub(super) struct SceneBindings {
     pub(super) water: wgpu::BindGroup,
     pub(super) atmosphere: [wgpu::BindGroup; 2],
     pub(super) clouds: wgpu::BindGroup,
+    pub(super) cloud_light: wgpu::BindGroup,
     pub(super) volumetric: wgpu::BindGroup,
 }
 
@@ -163,6 +164,15 @@ impl ComputePresenter {
                     wgpu::BindingResource::TextureView(&self.graph_textures.shadow_mask_view),
                 ),
                 (4, wgpu::BindingResource::TextureView(curr_nm_view)),
+                (6, self.atmosphere.params_buffer().as_entire_binding()),
+                (
+                    8,
+                    wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
+                ),
+                (
+                    21,
+                    wgpu::BindingResource::TextureView(self.atmosphere.cloud_light_view()),
+                ),
                 (14, wgpu::BindingResource::TextureView(self.stbn.view())),
                 (15, self.material_palette.as_entire_binding()),
                 (16, dyn_bodies_buf.as_entire_binding()),
@@ -304,6 +314,15 @@ impl ComputePresenter {
                 (12, wgpu::BindingResource::TextureView(prev_half_nd)),
                 (13, self.light_table.buffer().as_entire_binding()),
                 (14, wgpu::BindingResource::TextureView(self.stbn.view())),
+                (19, self.atmosphere.params_buffer().as_entire_binding()),
+                (
+                    20,
+                    wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
+                ),
+                (
+                    21,
+                    wgpu::BindingResource::TextureView(self.atmosphere.cloud_light_view()),
+                ),
                 (15, self.material_palette.as_entire_binding()),
                 (16, dyn_bodies_buf.as_entire_binding()),
                 (17, dyn_bvh_buf.as_entire_binding()),
@@ -341,6 +360,15 @@ impl ComputePresenter {
                 (12, wgpu::BindingResource::TextureView(curr_half_nd)),
                 (13, self.light_table.buffer().as_entire_binding()),
                 (14, wgpu::BindingResource::TextureView(self.stbn.view())),
+                (19, self.atmosphere.params_buffer().as_entire_binding()),
+                (
+                    20,
+                    wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
+                ),
+                (
+                    21,
+                    wgpu::BindingResource::TextureView(self.atmosphere.cloud_light_view()),
+                ),
                 (15, self.material_palette.as_entire_binding()),
                 (16, dyn_bodies_buf.as_entire_binding()),
                 (17, dyn_bvh_buf.as_entire_binding()),
@@ -428,6 +456,15 @@ impl ComputePresenter {
                     5,
                     wgpu::BindingResource::TextureView(&self.graph_textures.surface_cache_view),
                 ),
+                (6, self.atmosphere.params_buffer().as_entire_binding()),
+                (
+                    8,
+                    wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
+                ),
+                (
+                    21,
+                    wgpu::BindingResource::TextureView(self.atmosphere.cloud_light_view()),
+                ),
                 (14, wgpu::BindingResource::TextureView(self.stbn.view())),
                 (15, self.material_palette.as_entire_binding()),
                 (16, dyn_bodies_buf.as_entire_binding()),
@@ -475,6 +512,15 @@ impl ComputePresenter {
                 (
                     5,
                     wgpu::BindingResource::TextureView(&self.graph_textures.shadow_mask_view),
+                ),
+                (19, self.atmosphere.params_buffer().as_entire_binding()),
+                (
+                    20,
+                    wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
+                ),
+                (
+                    21,
+                    wgpu::BindingResource::TextureView(self.atmosphere.cloud_light_view()),
                 ),
                 (15, self.material_palette.as_entire_binding()),
                 (16, dyn_bodies_buf.as_entire_binding()),
@@ -550,6 +596,10 @@ impl ComputePresenter {
                     8,
                     wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
                 ),
+                (
+                    21,
+                    wgpu::BindingResource::TextureView(self.atmosphere.cloud_light_view()),
+                ),
                 (15, self.material_palette.as_entire_binding()),
                 (16, dyn_bodies_buf.as_entire_binding()),
                 (17, dyn_bvh_buf.as_entire_binding()),
@@ -600,49 +650,52 @@ impl ComputePresenter {
             )
         });
 
-        let clouds_bg = bind(
-            device,
-            "graph clouds bg",
-            &self.graph_pipelines.clouds_layout,
-            [
-                (0, self.overlay_params.as_entire_binding()),
-                (1, wgpu::BindingResource::TextureView(curr_pd_view)),
-                (
-                    2,
-                    wgpu::BindingResource::TextureView(&self.graph_textures.hdr_b_view),
-                ),
-                (
-                    3,
-                    wgpu::BindingResource::TextureView(&self.graph_textures.hdr_c_view),
-                ),
-                (4, self.atmosphere.params_buffer().as_entire_binding()),
-                (
-                    5,
-                    wgpu::BindingResource::TextureView(self.atmosphere.transmittance_view()),
-                ),
-                (
-                    6,
-                    wgpu::BindingResource::TextureView(self.atmosphere.weather_view()),
-                ),
-                (
-                    7,
-                    wgpu::BindingResource::TextureView(self.atmosphere.cloud_base_view()),
-                ),
-                (
-                    8,
-                    wgpu::BindingResource::TextureView(self.atmosphere.cloud_detail_view()),
-                ),
-                (
-                    9,
-                    wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
-                ),
-                (
-                    10,
-                    wgpu::BindingResource::Sampler(self.atmosphere.linear_repeat_sampler()),
-                ),
-                (14, wgpu::BindingResource::TextureView(self.stbn.view())),
-            ],
-        );
+        let cloud_binding = |target| {
+            bind(
+                device,
+                "graph clouds bg",
+                &self.graph_pipelines.clouds_layout,
+                [
+                    (0, self.overlay_params.as_entire_binding()),
+                    (1, wgpu::BindingResource::TextureView(curr_pd_view)),
+                    (
+                        2,
+                        wgpu::BindingResource::TextureView(&self.graph_textures.hdr_b_view),
+                    ),
+                    (3, wgpu::BindingResource::TextureView(target)),
+                    (4, self.atmosphere.params_buffer().as_entire_binding()),
+                    (
+                        5,
+                        wgpu::BindingResource::TextureView(self.atmosphere.transmittance_view()),
+                    ),
+                    (
+                        6,
+                        wgpu::BindingResource::TextureView(self.atmosphere.weather_view()),
+                    ),
+                    (
+                        7,
+                        wgpu::BindingResource::TextureView(self.atmosphere.cloud_base_view()),
+                    ),
+                    (
+                        8,
+                        wgpu::BindingResource::TextureView(self.atmosphere.cloud_detail_view()),
+                    ),
+                    (
+                        9,
+                        wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
+                    ),
+                    (
+                        10,
+                        wgpu::BindingResource::Sampler(self.atmosphere.linear_repeat_sampler()),
+                    ),
+                    (
+                        11,
+                        wgpu::BindingResource::TextureView(self.atmosphere.multiscatter_view()),
+                    ),
+                    (14, wgpu::BindingResource::TextureView(self.stbn.view())),
+                ],
+            )
+        };
 
         let volumetric_bg = bind(
             device,
@@ -664,6 +717,10 @@ impl ComputePresenter {
                 (
                     6,
                     wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
+                ),
+                (
+                    21,
+                    wgpu::BindingResource::TextureView(self.atmosphere.cloud_light_view()),
                 ),
                 (14, wgpu::BindingResource::TextureView(self.stbn.view())),
                 (15, self.material_palette.as_entire_binding()),
@@ -689,7 +746,8 @@ impl ComputePresenter {
             shade: shade_bg,
             water: water_bg,
             atmosphere: atmosphere_bg,
-            clouds: clouds_bg,
+            clouds: cloud_binding(&self.graph_textures.hdr_c_view),
+            cloud_light: cloud_binding(self.atmosphere.cloud_light_view()),
             volumetric: volumetric_bg,
         }
     }

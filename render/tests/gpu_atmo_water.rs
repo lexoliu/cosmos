@@ -33,8 +33,9 @@ use std::thread;
 use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos};
 use cosmos_render::{
     ComputePresenter, MAX_PARTICLES, MaterialGpu, ParticleEmitterRequest, ParticleEmitterType,
-    PlanetAtmosphereConfig, PlanetImpostorDesc, PlanetImpostorGpu, QualityTier, S64Builder,
-    WeatherTexel, encode_rgb8_png, request_device_with_optional_features,
+    PlanetAtmosphereConfig, PlanetImpostorDesc, PlanetImpostorGpu, QualityTier, ReferenceConfig,
+    ReferenceRenderer, S64Builder, WeatherTexel, encode_rgb8_png,
+    request_device_with_optional_features,
 };
 
 struct ThreadWaker(thread::Thread);
@@ -489,6 +490,26 @@ fn clouds_cumulus_weather_map_and_multi_scattering() {
         std::array::from_fn::<_, 3, _>(|c| f32::midpoint(left[c], right[c]))
     };
     let clear_mean = beside_disc(&clear_hdr);
+    let renderer = ReferenceRenderer::new(&gpu.device);
+    let reference = |scene: &ComputePresenter| {
+        let sky = renderer.render_presenter_scene(
+            &gpu.device,
+            &gpu.queue,
+            scene,
+            &ReferenceConfig {
+                width: w,
+                height: 64,
+                spp: 1,
+                max_bounces: 0,
+                ..ReferenceConfig::default()
+            },
+        );
+        sky.pixels
+            .iter()
+            .map(|&[r, g, b]| [r, g, b, 1.0])
+            .collect::<Vec<_>>()
+    };
+    let reference_clear = reference(&presenter);
 
     // 2. Dense cumulus weather map -> bright multi-scattered cloud radiance over sky.
     let cumulus_weather = vec![WeatherTexel::cumulus(0.92, 0.90); 32 * 32];
@@ -498,6 +519,23 @@ fn clouds_cumulus_weather_map_and_multi_scattering() {
     let peak = |image: &[[f32; 4]]| image.iter().map(|p| p[0]).fold(0.0, f32::max);
     let clear_sun = peak(&clear_hdr);
     let covered_sun = peak(&cumulus_hdr);
+    let reference_clouds = reference(&presenter);
+    let reference_clear_mean = beside_disc(&reference_clear);
+    let reference_cloud_mean = beside_disc(&reference_clouds);
+    assert!(
+        peak(&reference_clouds) < peak(&reference_clear),
+        "reference solar disc must be attenuated"
+    );
+    for channel in 0..3 {
+        let expected = reference_cloud_mean[channel] - reference_clear_mean[channel];
+        let actual = cumulus_mean[channel] - clear_mean[channel];
+        // Compare the integrated scattered light, allowing for jittered live
+        // integration and the separate near-field shafts in the final composite.
+        assert!(
+            expected > 0.0 && (actual - expected).abs() < expected * 0.25,
+            "cloud scatter channel {channel}: live={actual}, reference={expected}"
+        );
+    }
     assert!(
         covered_sun < clear_sun,
         "clouds must attenuate the solar disc: {covered_sun} vs {clear_sun}"
@@ -520,6 +558,61 @@ fn clouds_cumulus_weather_map_and_multi_scattering() {
         fwd_lum > back_lum * 1.2,
         "dual-lobe HG phase must scatter brighter toward the sun (silver lining): fwd={cumulus_mean:?}, away={away_mean:?}"
     );
+}
+
+#[test]
+fn passing_cloud_shades_the_ground_and_clears_without_stale_light() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut scene = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 64, 48);
+    scene.upload_material_palette(d, q, &water_and_scene_palette());
+    scene.set_temporal_upscaling_enabled(false);
+    scene.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+    scene.set_camera_origin(16, 4, 16);
+    scene.set_camera_offset(0.5, 0.5, 0.5);
+    scene.set_camera_angles(0.0, -1.2);
+    scene.set_sun_direction(0.0, 0.78, -0.62);
+    let floor = vec![1u16; CHUNK_VOLUME];
+    let ground = S64Builder::new().build_for_chunk_material(floor.as_slice().try_into().unwrap());
+    scene
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: -1, z: 0 }, &ground)
+        .unwrap();
+    scene.flush_scene_arena(d, q);
+    let renderer = ReferenceRenderer::new(d);
+    let sky = |scene: &mut ComputePresenter, weather| {
+        scene.upload_weather_map(d, q, 8, 8, &[weather; 64]);
+        scene.reset_temporal_history();
+        let (w, h, pixels) = scene.render_and_readback_hdr_buffer(d, q);
+        let reference = renderer.render_presenter_scene(
+            d,
+            q,
+            scene,
+            &ReferenceConfig {
+                width: w,
+                height: h,
+                spp: 1,
+                max_bounces: 1,
+                ..ReferenceConfig::default()
+            },
+        );
+        [
+            mean_rgb(&pixels, w, 24, 16, 40, 32)[1],
+            mean_rgb(&reference.pixels, w, 24, 16, 40, 32)[1],
+        ]
+    };
+    let clear = sky(&mut scene, WeatherTexel::clear());
+    let overcast = sky(&mut scene, WeatherTexel::cumulus(1.0, 1.0));
+    let recovered = sky(&mut scene, WeatherTexel::clear());
+    for index in 0..2 {
+        assert!(
+            overcast[index] > 0.0 && overcast[index] < clear[index] * 0.75,
+            "sun must be attenuated without losing ambient light: clear={clear:?}, overcast={overcast:?}"
+        );
+        assert!(
+            (recovered[index] - clear[index]).abs() < 0.02 * clear[index],
+            "cloud shadow persisted: clear={clear:?}, recovered={recovered:?}"
+        );
+    }
 }
 
 #[test]

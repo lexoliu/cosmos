@@ -33,6 +33,10 @@ struct ParticleCounters {
 
 //!include "common/camera.wgsl"
 //!include "common/sky.wgsl"
+//!include "common/noise.wgsl"
+//!include "common/cloud_projection.wgsl"
+//!include "common/cloud_light.wgsl"
+@group(0) @binding(20) var linear_sampler: sampler;
 
 
 fn kill_particle(slot: u32) {
@@ -116,7 +120,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (p.kind_flags.x == 0u || p.kind_flags.x == 5u || p.kind_flags.x == 6u || p.kind_flags.x == 10u) {
         // Compute visibility once per fragment, not once per covered pixel.
-        let sun = trace_shadow_transmittance_coarse(final_pos, sun_dir(), 64.0);
+        let sun = trace_shadow_transmittance_coarse(final_pos, sun_dir(), 64.0)
+            * cloud_visibility(final_pos, sun_dir());
         let sky = trace_shadow_transmittance_coarse(final_pos, -gravity_dir, 32.0);
         let sky_y = dot(sky, vec3<f32>(0.2126, 0.7152, 0.0722));
         // Reserve the low bit for the blend mode.

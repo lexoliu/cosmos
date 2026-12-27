@@ -473,6 +473,8 @@ impl ParticleSystem {
                 storage_entry(4, false),
                 uniform_entry(5),
                 storage_entry(15, true),
+                crate::atmosphere::sampler_entry(20),
+                crate::atmosphere::tex_2d_filterable_entry(21),
             ],
         });
         let update_pipeline = make_pipeline(
@@ -663,7 +665,7 @@ impl ParticleSystem {
         overlay_params: &wgpu::Buffer,
         scene_buffer: &wgpu::Buffer,
         material_palette: &wgpu::Buffer,
-        atmo_params: &wgpu::Buffer,
+        atmosphere: &crate::AtmosphereSystem,
         pos_depth_view: &wgpu::TextureView,
         hdr_in_view: &wgpu::TextureView,
         hdr_out_view: &wgpu::TextureView,
@@ -763,11 +765,19 @@ impl ParticleSystem {
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
-                    resource: atmo_params.as_entire_binding(),
+                    resource: atmosphere.params_buffer().as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 15,
                     resource: material_palette.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 20,
+                    resource: wgpu::BindingResource::Sampler(atmosphere.linear_clamp_sampler()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 21,
+                    resource: wgpu::BindingResource::TextureView(atmosphere.cloud_light_view()),
                 },
             ],
         });

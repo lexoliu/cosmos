@@ -12,7 +12,35 @@ struct CelestialComposite {
     moon_halo: vec3<f32>,
 }
 
+@group(0) @binding(9) var starfield_cube: texture_cube<f32>;
 @group(0) @binding(11) var planet_surface: texture_cube<f32>;
+
+/// Evaluate seeded starfield cubemap with altitude-dependent scintillation
+/// applied only to prominent stars so dim Milky Way dust stays smooth.
+fn sample_stars(view: vec3<f32>) -> vec3<f32> {
+    // Surface observers adapt to daylight. Bright stars emerge through
+    // civil and astronomical twilight (solar elevation -6 to -18 degrees).
+    // Above the atmosphere the local daylight veil disappears.
+    let up = normalize(-atmo.planet_center_radius.xyz);
+    let sun_height = dot(up, sun_dir());
+    let density = atmo_density_at(atmo.solar_irradiance_alt.w, atmo).x;
+    let daylight = smoothstep(-0.309017, -0.104528, sun_height);
+    let veil = daylight * smoothstep(0.0, 0.1, density) * atmo.wind_and_flags.w;
+    if (veil >= 1.0) {
+        return vec3<f32>(0.0);
+    }
+    let raw = textureSampleLevel(starfield_cube, linear_sampler, view, 0.0).rgb * (1.0 - veil);
+    let star_lum = dot(raw, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let scint_mask = smoothstep(0.08, 0.35, star_lum);
+    // Scintillation amplitude decays exponentially with altitude (zero in space).
+    let has_atmo = atmo.wind_and_flags.w;
+    let h_r = max(atmo.atmo_radii_scales.y, 1.0);
+    let alt = max(atmo.solar_irradiance_alt.w, 0.0);
+    let scint_amp = 0.28 * has_atmo * exp(-alt / h_r) * scint_mask;
+    let phase = dot(floor(view * 1024.0), vec3<f32>(12.9898, 78.233, 37.719));
+    let twinkle = 1.0 + scint_amp * sin(params.time_s * 5.5 + phase);
+    return raw * max(twinkle, 0.25);
+}
 
 /// Fast bit-mixed 3D integer hash in `[0, 1)` for procedural lunar surface relief.
 fn atmo_hash3(cell: vec3<i32>) -> f32 {

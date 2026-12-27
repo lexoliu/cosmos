@@ -16,6 +16,11 @@
 
 //!include "common/camera.wgsl"
 //!include "common/sky.wgsl"
+//!include "common/noise.wgsl"
+@group(0) @binding(19) var<uniform> atmo: AtmosphereParams;
+@group(0) @binding(20) var linear_sampler: sampler;
+//!include "common/cloud_projection.wgsl"
+//!include "common/cloud_light.wgsl"
 //!include "common/material.wgsl"
 //!include "common/sss.wgsl"
 

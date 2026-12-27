@@ -34,6 +34,11 @@
 @group(0) @binding(4) var normal_material_in: texture_2d<u32>;
 
 //!include "common/camera.wgsl"
+//!include "common/sky.wgsl"
+@group(0) @binding(6) var<uniform> atmo: AtmosphereParams;
+@group(0) @binding(8) var linear_sampler: sampler;
+//!include "common/cloud_projection.wgsl"
+//!include "common/cloud_light.wgsl"
 //!include "common/noise.wgsl"
 //!include "common/stbn.wgsl"
 
@@ -200,7 +205,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    textureStore(shadow_out, coord, vec4<f32>(lit / max(samples_taken, 1.0), 1.0));
+    textureStore(shadow_out, coord, vec4<f32>(lit * (cloud_visibility(world_pos, dir) / max(samples_taken, 1.0)), 1.0));
 }
 
 /// Lean single-tap STBN-rotated solar-disc shadow pass for steady-state
@@ -259,5 +264,5 @@ fn main_1tap(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         lit = trace_shadow_transmittance(origin + tap_dir * 1e-3, tap_dir, SHADOW_MAX_DISTANCE);
     }
-    textureStore(shadow_out, coord, vec4<f32>(lit, 1.0));
+    textureStore(shadow_out, coord, vec4<f32>(lit * cloud_visibility(world_pos, dir), 1.0));
 }

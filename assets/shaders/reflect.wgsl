@@ -23,6 +23,10 @@
 
 @group(0) @binding(5) var surface_in: texture_2d<u32>;
 //!include "common/camera.wgsl"
+@group(0) @binding(6) var<uniform> atmo: AtmosphereParams;
+@group(0) @binding(8) var linear_sampler: sampler;
+//!include "common/cloud_projection.wgsl"
+//!include "common/cloud_light.wgsl"
 //!include "common/sky.wgsl"
 //!include "common/material.wgsl"
 //!include "common/noise.wgsl"
@@ -47,7 +51,7 @@ fn shade_reflection_hit_diffuse(hit: RayHit, hit_world: vec3<f32>) -> vec3<f32> 
     let n_dot_l = max(dot(hit_n, l), 0.0);
     var sun_vis = vec3<f32>(0.0);
     if (n_dot_l > 0.0) {
-        sun_vis = trace_shadow_transmittance(hit_world + hit_n * 0.005, l, 48.0);
+        sun_vis = trace_shadow_transmittance(hit_world + hit_n * 0.005, l, 48.0) * cloud_visibility(hit_world, l);
     }
 
     let diffuse_albedo = albedo * (1.0 - metallic) * (1.0 - fresnel_avg(surface_f0(hit.material, albedo)));
@@ -77,7 +81,7 @@ fn trace_reflection_radiance(
 ) -> vec3<f32> {
     let hit = trace_scene(origin, dir, max_dist);
     if (!hit.hit) {
-        return sky_radiance_indirect(dir);
+        return cloud_reflection(dir, sky_radiance_indirect(dir));
     }
 
     let hit_world = origin + dir * hit.distance;
@@ -106,7 +110,7 @@ fn trace_reflection_radiance(
                 let hit2_world = hit_world + hit_n * 0.004 + bounce2_dir * hit2.distance;
                 li2 = shade_reflection_hit_diffuse(hit2, hit2_world);
             } else {
-                li2 = sky_radiance_indirect(bounce2_dir);
+                li2 = cloud_reflection(bounce2_dir, sky_radiance_indirect(bounce2_dir));
             }
 
             let v2_dot_h2 = max(dot(hit_v, s2.h), 0.0);

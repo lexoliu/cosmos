@@ -22,6 +22,8 @@
 @group(0) @binding(8) var linear_sampler: sampler;
 
 //!include "common/camera.wgsl"
+//!include "common/cloud_projection.wgsl"
+//!include "common/cloud_light.wgsl"
 //!include "common/noise.wgsl"
 //!include "common/sky.wgsl"
 //!include "common/material.wgsl"
@@ -41,7 +43,7 @@ fn water_sky_sample(dir: vec3<f32>, r_hat: vec3<f32>, transmit_sun: bool) -> vec
     let r = max(length(atmo.planet_center_radius.xyz), bottom_r);
     let uv = transmittance_lut_uv(r, max(dot(dir, r_hat), 0.0), bottom_r, top_r);
     let transmission = textureSampleLevel(transmittance_lut, linear_sampler, uv, 0.0).rgb;
-    return sky * transmission;
+    return cloud_reflection(dir, sky * transmission);
 }
 
 /// Shade a submerged solid voxel hit with Beer-Lambert depth absorption,
@@ -114,7 +116,7 @@ fn trace_water_above_surface(
     let n_dot_l = max(dot(hit_n, sun), 0.0);
     var direct = vec3<f32>(0.0);
     if (n_dot_l > 0.0 && any(params.solar > vec3<f32>(0.0))) {
-        let vis = trace_shadow_transmittance(hit_pos + hit_n * 0.02, sun, 64.0);
+        let vis = trace_shadow_transmittance(hit_pos + hit_n * 0.02, sun, 64.0) * cloud_visibility(hit_pos, sun);
         direct = surface_brdf(hit_n, -ray_dir, sun, diffuse, material_roughness_of(hit.material),
             surface_f0(hit.material, albedo)) * params.solar * vis * n_dot_l;
     }

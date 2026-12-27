@@ -45,6 +45,12 @@ pub mod sources {
         pub const AIR_WGSL: &str = shader_source!("common/air.wgsl");
         /// Shared planetary horizon, celestial bodies and sky integration.
         pub const CELESTIAL_WGSL: &str = shader_source!("common/celestial.wgsl");
+        /// Weather-driven, wind-advected cloud density and light transport.
+        pub const CLOUD_WGSL: &str = shader_source!("common/cloud.wgsl");
+        /// Equal-area directions for the reflected sky and sun visibility.
+        pub const CLOUD_PROJECTION_WGSL: &str = shader_source!("common/cloud_projection.wgsl");
+        /// Filtered cloud illumination sampled by surface and volume passes.
+        pub const CLOUD_LIGHT_WGSL: &str = shader_source!("common/cloud_light.wgsl");
         /// Dispersive water interfaces, surface waves and submerged scene traversal.
         pub const WATER_WGSL: &str = shader_source!("common/water.wgsl");
         /// `AgX` tone-mapping matrices, curve, and vignette.
@@ -144,6 +150,12 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/sky.wgsl", sources::common::SKY_WGSL),
     ("common/air.wgsl", sources::common::AIR_WGSL),
     ("common/celestial.wgsl", sources::common::CELESTIAL_WGSL),
+    ("common/cloud.wgsl", sources::common::CLOUD_WGSL),
+    (
+        "common/cloud_projection.wgsl",
+        sources::common::CLOUD_PROJECTION_WGSL,
+    ),
+    ("common/cloud_light.wgsl", sources::common::CLOUD_LIGHT_WGSL),
     ("common/water.wgsl", sources::common::WATER_WGSL),
     ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
     ("common/brdf.wgsl", sources::common::BRDF_WGSL),

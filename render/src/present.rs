@@ -891,6 +891,7 @@ struct GraphPipelines {
     atmosphere: wgpu::ComputePipeline,
     atmosphere_layout: wgpu::BindGroupLayout,
     clouds: wgpu::ComputePipeline,
+    cloud_light: wgpu::ComputePipeline,
     clouds_layout: wgpu::BindGroupLayout,
     bloom_extract: wgpu::ComputePipeline,
     bloom_extract_layout: wgpu::BindGroupLayout,
@@ -967,6 +968,9 @@ impl GraphPipelines {
                 texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_texture_entry(3, wgpu::TextureFormat::Rgba16Float),
                 texture_entry(4, wgpu::TextureSampleType::Uint),
+                uniform_buffer_entry(6),
+                sampler_entry(8),
+                texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 texture_3d_entry(14),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
@@ -1123,6 +1127,9 @@ impl GraphPipelines {
                     texture_entry(12, wgpu::TextureSampleType::Float { filterable: false }),
                     storage_buffer_entry(13, true),
                     texture_3d_entry(14),
+                    uniform_buffer_entry(19),
+                    sampler_entry(20),
+                    texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                     storage_buffer_entry(15, true),
                     storage_buffer_entry(16, true),
                     storage_buffer_entry(17, true),
@@ -1168,6 +1175,9 @@ impl GraphPipelines {
                 texture_entry(12, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_buffer_entry(13, true),
                 texture_3d_entry(14),
+                uniform_buffer_entry(19),
+                sampler_entry(20),
+                texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
                 storage_buffer_entry(17, true),
@@ -1191,6 +1201,9 @@ impl GraphPipelines {
                 texture_entry(3, wgpu::TextureSampleType::Uint),
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
                 texture_entry(5, wgpu::TextureSampleType::Uint),
+                uniform_buffer_entry(6),
+                sampler_entry(8),
+                texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 texture_3d_entry(14),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
@@ -1211,6 +1224,9 @@ impl GraphPipelines {
                 texture_entry(3, wgpu::TextureSampleType::Uint),
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
                 texture_entry(5, wgpu::TextureSampleType::Float { filterable: false }),
+                uniform_buffer_entry(19),
+                sampler_entry(20),
+                texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
                 storage_buffer_entry(17, true),
@@ -1231,6 +1247,7 @@ impl GraphPipelines {
                 uniform_buffer_entry(6),
                 texture_entry(7, wgpu::TextureSampleType::Float { filterable: true }),
                 sampler_entry(8),
+                texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
                 storage_buffer_entry(17, true),
@@ -1248,6 +1265,7 @@ impl GraphPipelines {
                 uniform_buffer_entry(4),
                 texture_entry(5, wgpu::TextureSampleType::Float { filterable: true }),
                 sampler_entry(6),
+                texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 texture_3d_entry(14),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
@@ -1300,10 +1318,18 @@ impl GraphPipelines {
                 texture_3d_filterable_entry(8),
                 sampler_entry(9),
                 sampler_entry(10),
+                texture_entry(11, wgpu::TextureSampleType::Float { filterable: true }),
                 texture_3d_entry(14),
             ],
         });
         let clouds = make_pipeline(device, "graph clouds", &clouds_layout, &clouds_shader);
+        let cloud_light = make_pipeline_entry(
+            device,
+            "graph cloud light",
+            &clouds_layout,
+            &clouds_shader,
+            "cloud_light",
+        );
 
         let bloom_extract_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1436,6 +1462,7 @@ impl GraphPipelines {
             atmosphere,
             atmosphere_layout,
             clouds,
+            cloud_light,
             clouds_layout,
             bloom_extract,
             bloom_extract_layout,
@@ -1563,7 +1590,7 @@ const fn texture_3d_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-const fn texture_3d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub(crate) const fn texture_3d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -3273,7 +3300,7 @@ impl ComputePresenter {
             &self.overlay_params,
             scene_buffer,
             &self.material_palette,
-            self.atmosphere.params_buffer(),
+            &self.atmosphere,
             &self.graph_textures.pos_depth_views[curr_hist],
             &self.graph_textures.hdr_c_view,
             &self.graph_textures.hdr_b_view,
@@ -3355,7 +3382,7 @@ impl ComputePresenter {
                 &self.overlay_params,
                 scene_buffer,
                 &self.material_palette,
-                self.atmosphere.params_buffer(),
+                &self.atmosphere,
                 &self.graph_textures.pos_depth_views[curr_hist],
                 &self.graph_textures.hdr_c_view,
                 &self.graph_textures.hdr_b_view,
@@ -3486,6 +3513,18 @@ impl ComputePresenter {
             cpass.dispatch_workgroups(extent.0.div_ceil(8), extent.1.div_ceil(8), 1);
         };
 
+        if self.atmosphere.has_clouds() {
+            dispatch_step(
+                encoder,
+                "cloud_light",
+                &self.graph_pipelines.cloud_light,
+                &bindings.cloud_light,
+                (
+                    crate::atmosphere::CLOUD_LIGHT_SIZE,
+                    crate::atmosphere::CLOUD_LIGHT_SIZE,
+                ),
+            );
+        }
         let shadow_pipeline = if self.history_valid && !self.pending_history_reset {
             &self.graph_pipelines.shadow_1tap
         } else {

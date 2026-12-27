@@ -48,6 +48,10 @@ struct ReferenceParams {
 @group(0) @binding(6) var transmittance_lut: texture_2d<f32>;
 @group(0) @binding(7) var multiscatter_lut: texture_2d<f32>;
 @group(0) @binding(8) var linear_sampler: sampler;
+@group(0) @binding(10) var weather_map: texture_2d<f32>;
+@group(0) @binding(12) var cloud_base_noise: texture_3d<f32>;
+@group(0) @binding(13) var cloud_detail_noise: texture_3d<f32>;
+@group(0) @binding(14) var repeat_sampler: sampler;
 //!include "common/material.wgsl"
 //!include "common/noise.wgsl"
 //!include "common/brdf.wgsl"
@@ -140,6 +144,28 @@ const HORIZON_STEPS: u32 = 48u;
 const SEPARATE_SHAFTS = false;
 //!include "common/air.wgsl"
 //!include "common/celestial.wgsl"
+const CLOUD_SKIP_EMPTY = false;
+//!include "common/cloud.wgsl"
+
+// Independent shadow integral from the actual receiver. Unlike the live
+// directional cache this resolves parallax and fine erosion at every step.
+fn cloud_visibility(world: vec3<f32>, sun: vec3<f32>) -> f32 {
+    if (atmo.cloud_shell.w <= 1e-4 || atmo.wind_and_flags.w < 0.5) {
+        return 1.0;
+    }
+    let origin = (world - camera_origin()) - atmo.planet_center_radius.xyz;
+    let path = cloud_interval(origin, sun, 0.0);
+    if (path.y <= path.x) {
+        return 1.0;
+    }
+    let dt = (path.y - path.x) / 64.0;
+    var tau = 0.0;
+    for (var i = 0u; i < 64u; i++) {
+        let t = path.x + (f32(i) + 0.5) * dt;
+        tau += sample_cloud_density_ex(origin + sun * t, true) * dt;
+    }
+    return exp(-tau * CLOUD_EXTINCTION);
+}
 
 // March the primary ray independently from the temporal perspective volume.
 // Additional visibility rays integrate local shadows through the atmosphere.
@@ -168,7 +194,8 @@ fn reference_surface_air(view: vec3<f32>, distance: f32, surface: vec3<f32>) -> 
         let offset = view * t;
         var visibility = vec3<f32>(1.0);
         if (t < SHAFT_RANGE_M) {
-            visibility = trace_shadow_transmittance(camera_origin() + offset, sun, SHAFT_SHADOW_M);
+            let receiver = camera_origin() + offset;
+            visibility = trace_shadow_transmittance(receiver, sun, SHAFT_SHADOW_M) * cloud_visibility(receiver, sun);
         }
         let layer = air_segment(origin + offset, dt, sun, phase, visibility);
         light += transmission * layer.scatter;
@@ -231,21 +258,26 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
                 if (atmo.planet_center_radius.w > 0.0) {
                     let sun_disc = solar_disc(ray_dir, sun, atmo.solar_irradiance_alt.rgb);
                     let bright_celestials = composite_planet_impostors(ray_dir, sun_disc);
-                    radiance += throughput * evaluate_atmosphere_sky(ray_dir, vec3<f32>(0.0), bright_celestials);
+                    radiance += throughput * evaluate_atmosphere_sky(ray_dir, sample_stars(ray_dir), bright_celestials);
                 } else {
                     let sky = sky_radiance(ray_dir);
                     radiance += throughput * composite_planet_impostors(ray_dir, sky).color;
                 }
             } else {
                 // Diffuse/Rayleigh/Mie sky dome is sampled via BSDF directly.
-                radiance += throughput * sky_radiance_indirect(ray_dir);
+                let sky = sky_radiance_indirect(ray_dir);
+                var cloud = vec4<f32>(0.0);
+                if (atmo.cloud_shell.w > 1e-4) {
+                    cloud = cloud_transport(ray_dir, 0.0, 64u, rand_f32(&rng));
+                }
+                radiance += throughput * (sky * (1.0 - cloud.a) + cloud.rgb);
                 // If the BSDF-sampled ray lands inside the solar disc, combine with
                 // NEE using Veach MIS to keep glossy sun reflections unbiased and
                 // free of double-counting.
                 if (dot(ray_dir, sun) >= cos_sun_max && prev_bsdf_pdf > 0.0) {
                     let mis_bsdf = power_heuristic(prev_bsdf_pdf, pdf_sun);
                     let sun_disc_radiance = sun_irradiance / sun_solid_angle;
-                    radiance += throughput * sun_disc_radiance * mis_bsdf;
+                    radiance += throughput * sun_disc_radiance * mis_bsdf * (1.0 - cloud.a);
                 }
             }
             break;
@@ -325,7 +357,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             } else {
                 sun_vis = trace_shadow_transmittance_impl(
                     shadow_origin, sun_sample_dir, SECONDARY_MAX_DISTANCE, bounce == 0u, bounce > 0u,
-                );
+                ) * cloud_visibility(shadow_origin, sun_sample_dir);
             }
             if (any(sun_vis > vec3<f32>(0.0))) {
                 let brdf = cook_torrance_brdf(n, v, sun_sample_dir, albedo, roughness, metallic, f0);
@@ -385,6 +417,10 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
     var result = sanitize_radiance(radiance);
     if (!submerged_camera && ref_params.enable_aerial_perspective != 0u && primary_distance > 0.0) {
         result = sanitize_radiance(reference_surface_air(primary_dir, primary_distance, result));
+    }
+    if (!submerged_camera && atmo.cloud_shell.w > 1e-4) {
+        // Twice the finest live sampling rate with no empty-space skipping.
+        result = cloud_view(primary_dir, result, primary_distance, 128u, rand_f32(&rng));
     }
     return result;
 }

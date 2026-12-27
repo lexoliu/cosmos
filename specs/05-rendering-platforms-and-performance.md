@@ -276,7 +276,9 @@ Resolve the face against radial gravity. Turf grows on the outer face, roots tra
 - **Lighting**: per sample point, march 6 steps toward the sun to estimate inscatter using the transmittance LUT.
 - **Multi-scattering approximation**: octave summation of 3 scattering bounces with decreasing extinction and phase coefficients (Wrenninge 2015 / Hillaire 2016 method) — produces the bright billows interior of cumulus clouds without true multi-bounce path tracing cost.
 - **Scattering**: dual-lobe Henyey-Greenstein phase function (forward + backward scattering → silver lining).
-- **Performance**: half resolution + temporal-spatial reprojection + 4-frame checkerboard.
+- March visible cloud intervals at the internal resolution with blue-noise jitter. Skip empty space and resolve the leading edge when a coarse sample detects water. Apply the near air column to the opacity-weighted cloud radiance.
+- Project premultiplied cloud radiance and opacity onto a 160² Lambert equal-area map. Look up secondary reflections by direction and direct sun visibility from the receiver projected into the cloud layer. Terrain, bounced light, leaf transmission, water, shafts and particles share that field. Diffuse sky access remains independent.
+- Reference captures use the same weather, star catalogue and moving cloud density with 128 samples along primary rays and 64 along receiver-to-sun rays, without the directional cache or empty-space skipping.
 - **Wind & authoritative weather coupling**: cloud coverage and water-column density are sampled directly from the authoritative CPU weather snapshot produced by `cosmos-simulate` (spec 04) — never fed back from GPU to server, preserving headless server authority and cross-client determinism.
 
 ### Spatiotemporal Blue Noise (STBN)

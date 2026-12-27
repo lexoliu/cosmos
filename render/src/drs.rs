@@ -207,8 +207,9 @@ pub struct GpuFrameTimer {
     next_sequence: u64,
     latest_gpu_ms: Option<f32>,
     latest_sequence: u64,
-    // Menu submissions can complete several frames after returning to the world.
-    first_scene_sequence: u64,
+    // Late completions from an overlay or cheaper settings still update
+    // diagnostics but cannot drive the new scene's resolution.
+    first_drs_sequence: u64,
     // Diagnostic polls can precede DRS. Leave the newest completed sample
     // available until the controller consumes it, even after a blocking read.
     pending_drs_ms: Option<f32>,
@@ -239,7 +240,7 @@ impl GpuFrameTimer {
                 next_sequence: 1,
                 latest_gpu_ms: None,
                 latest_sequence: 0,
-                first_scene_sequence: 1,
+                first_drs_sequence: 1,
                 pending_drs_ms: None,
             };
         }
@@ -266,7 +267,7 @@ impl GpuFrameTimer {
             next_sequence: 1,
             latest_gpu_ms: None,
             latest_sequence: 0,
-            first_scene_sequence: 1,
+            first_drs_sequence: 1,
             pending_drs_ms: None,
         }
     }
@@ -439,10 +440,10 @@ impl GpuFrameTimer {
         self.collect(device, queue, true)
     }
 
-    /// Retain diagnostics but exclude all submissions through this overlay
-    /// from the cost estimate for the next 3D scene.
-    pub(crate) const fn exclude_overlay_from_drs(&mut self) {
-        self.first_scene_sequence = self.next_sequence;
+    /// Keep older submissions available to diagnostics only. The first new
+    /// submission may occupy any ring slot and complete out of order.
+    pub(crate) const fn require_fresh_drs_sample(&mut self) {
+        self.first_drs_sequence = self.next_sequence;
         self.pending_drs_ms = None;
     }
 
@@ -510,7 +511,7 @@ impl GpuFrameTimer {
                     if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
                         self.latest_gpu_ms = Some(elapsed_ms);
                         self.latest_sequence = slot.sequence;
-                        if slot.sequence >= self.first_scene_sequence {
+                        if slot.sequence >= self.first_drs_sequence {
                             self.pending_drs_ms = Some(elapsed_ms);
                         }
                     }

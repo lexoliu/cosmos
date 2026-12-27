@@ -163,6 +163,8 @@ impl DynamicResolutionController {
     /// How much of the scale one frame may move, so the resolution drifts
     /// rather than visibly stepping.
     const ADJUST_STEP: f32 = 0.02;
+    // Ten steps span the lower half of the sample budget.
+    const SAMPLING_STEP: f32 = 0.05;
     /// Weight of the newest frame in the smoothed frame time. A single long
     /// frame — a chunk upload, a window drag — must not drop the resolution.
     const SMOOTHING: f32 = 0.1;
@@ -280,33 +282,41 @@ impl DynamicResolutionController {
         self.ema_frame_ms =
             frame_ms.mul_add(Self::SMOOTHING, self.ema_frame_ms * (1.0 - Self::SMOOTHING));
         let error = self.ema_frame_ms - self.target_frame_ms;
-        let next = if error > Self::SLOWER_THAN_TARGET_MS {
+        let scale = self.current.get();
+        if error > Self::SLOWER_THAN_TARGET_MS {
             let overload_ratio = (error / self.target_frame_ms).clamp(0.0, 2.0);
             let down_step = overload_ratio.mul_add(0.04, Self::ADJUST_STEP).min(0.08);
-            self.current.get() - down_step
-        } else if error < -Self::FASTER_THAN_TARGET_MS {
-            // GPU timestamps arrive several frames after the scale change.
-            // Recover more slowly than we shed load to avoid overshooting.
-            f32::mul_add(Self::ADJUST_STEP, 0.25, self.current.get())
-        } else {
-            self.current.get()
-        };
-        let next = next.clamp(self.floor, self.ceiling.get());
-        if self.current.get() > RenderScale::MIN && next < RenderScale::MIN {
-            // First settle at the ordinary floor before using extended DRS.
-            self.current = RenderScale(RenderScale::MIN);
-            self.ema_frame_ms = self.target_frame_ms;
-        } else {
-            self.current = RenderScale(next);
+            let next = (scale - down_step).max(self.floor);
+            if scale > RenderScale::MIN && next <= RenderScale::MIN {
+                // Measure at the ordinary floor before using extended DRS.
+                self.current = RenderScale(RenderScale::MIN);
+                self.ema_frame_ms = self.target_frame_ms;
+            } else {
+                self.current = RenderScale(next);
+                if scale <= self.floor {
+                    self.sampling_budget_scale =
+                        (self.sampling_budget_scale - Self::SAMPLING_STEP).max(0.5);
+                }
+            }
+            return;
         }
 
-        // Spec 05: if hardware remains over budget even at the minimum internal
-        // resolution, smoothly reduce sampling counts before ever
-        // considering feature removal.
-        if self.current.get() <= self.floor + f32::EPSILON && error > Self::SLOWER_THAN_TARGET_MS {
-            self.sampling_budget_scale = (self.sampling_budget_scale - 0.05).max(0.5);
-        } else if error < -Self::FASTER_THAN_TARGET_MS {
-            self.sampling_budget_scale = (self.sampling_budget_scale + 0.05).min(1.0);
+        // Cheap frames can leave the average low as a more expensive view
+        // comes into sight. Keep the recovery margin after the *next* step,
+        // charging for its sample count or pixel area, never both at once.
+        let cost = self.ema_frame_ms.max(frame_ms);
+        let budget = self.target_frame_ms - Self::FASTER_THAN_TARGET_MS;
+        if self.sampling_budget_scale < 1.0 {
+            let next = (self.sampling_budget_scale + Self::SAMPLING_STEP).min(1.0);
+            if cost * next < budget * self.sampling_budget_scale {
+                self.sampling_budget_scale = next;
+            }
+        } else {
+            // Recover a quarter as fast as the normal downward step.
+            let next = f32::mul_add(Self::ADJUST_STEP, 0.25, scale).min(self.ceiling.get());
+            if cost * next * next < budget * scale * scale {
+                self.current = RenderScale(next);
+            }
         }
     }
 
@@ -432,6 +442,50 @@ mod tests {
         run(&mut drs, 5.0, 160);
         assert_eq!(drs.render_scale(), ceiling);
         assert_eq!(drs.sampling_budget_scale(), 1.0);
+    }
+
+    #[test]
+    fn recovery_waits_for_headroom_and_restores_one_cost_at_a_time() {
+        let mut control = DynamicResolutionController::new(16.0, RenderScale::full());
+        control.set_reconstruction_limit(RenderScale::ADAPTIVE_MIN);
+        run(&mut control, 30.0, 60);
+        assert_eq!(control.sampling_budget_scale(), 0.5);
+        let mut restored = false;
+        for _ in 0..80 {
+            let before = control;
+            control.update_from_frame_time(5.0);
+            if control.sampling_budget_scale() > before.sampling_budget_scale() {
+                assert_eq!(control.render_scale().get(), RenderScale::ADAPTIVE_MIN);
+                restored = true;
+            }
+            if control.render_scale() != before.render_scale() {
+                assert_eq!(before.sampling_budget_scale(), 1.0);
+                break;
+            }
+        }
+        assert!(restored && control.render_scale().get() > RenderScale::ADAPTIVE_MIN);
+        let recovered = control.render_scale();
+        // Leaving the water makes the latest frame expensive while the
+        // smoothed cost still says it is safe to raise resolution.
+        control.update_from_frame_time(18.0);
+        assert!(control.smoothed_frame_ms() < 14.5);
+        assert_eq!(control.render_scale(), recovered);
+        run(&mut control, 18.0, 60);
+        assert_eq!(control.render_scale().get(), RenderScale::ADAPTIVE_MIN);
+        run(&mut control, 5.0, 180);
+        assert_eq!(control.render_scale(), RenderScale::full());
+    }
+
+    #[test]
+    fn recovery_keeps_the_margin_after_adding_pixels() {
+        let half = RenderScale::new(0.5);
+        let mut control =
+            DynamicResolutionController::with_initial_scale(16.0, RenderScale::full(), half);
+        // 14.4 fits below 14.5 ms but the next 1% increase on both axes does not.
+        run(&mut control, 14.4, 100);
+        assert_eq!(control.render_scale(), half);
+        run(&mut control, 14.0, 20);
+        assert!(control.render_scale().get() > half.get());
     }
 
     #[test]

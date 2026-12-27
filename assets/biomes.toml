@@ -2,6 +2,8 @@
 name = "desert"
 surface_material = 20
 subsurface_material = 2
+shore_material = 20
+seabed_material = 20
 vegetation_density = 0.08
 tree_species = ["cactus"]
 creature_species = ["sand_worm"]
@@ -16,6 +18,8 @@ precipitation = 0.04
 name = "savanna"
 surface_material = 19
 subsurface_material = 3
+shore_material = 20
+seabed_material = 22
 vegetation_density = 0.3
 tree_species = ["oak"]
 creature_species = ["boar"]
@@ -31,6 +35,8 @@ precipitation = 0.28
 name = "tropical_forest"
 surface_material = 19
 subsurface_material = 3
+shore_material = 20
+seabed_material = 22
 vegetation_density = 0.92
 tree_species = ["mangrove", "oak"]
 creature_species = ["boar", "wolf"]
@@ -46,6 +52,8 @@ precipitation = 0.96
 name = "grassland"
 surface_material = 19
 subsurface_material = 3
+shore_material = 20
+seabed_material = 22
 vegetation_density = 0.18
 tree_species = ["birch"]
 creature_species = ["boar"]
@@ -62,6 +70,8 @@ precipitation = 0.24
 name = "temperate_forest"
 surface_material = 19
 subsurface_material = 3
+shore_material = 20
+seabed_material = 22
 vegetation_density = 0.84
 tree_species = ["oak", "birch"]
 creature_species = ["wolf", "boar"]
@@ -77,6 +87,8 @@ precipitation = 0.58
 name = "swamp"
 surface_material = 19
 subsurface_material = 22
+shore_material = 22
+seabed_material = 22
 vegetation_density = 0.72
 tree_species = ["mangrove"]
 creature_species = ["boar", "wolf"]
@@ -91,6 +103,8 @@ precipitation = 0.9
 name = "tundra"
 surface_material = 17
 subsurface_material = 3
+shore_material = 21
+seabed_material = 21
 vegetation_density = 0.0
 tree_species = []
 creature_species = ["ice_bear"]
@@ -105,6 +119,8 @@ precipitation = 0.18
 name = "boreal_forest"
 surface_material = 19
 subsurface_material = 3
+shore_material = 21
+seabed_material = 22
 vegetation_density = 0.62
 tree_species = ["frost_pine"]
 creature_species = ["wolf", "ice_bear"]
@@ -120,6 +136,8 @@ precipitation = 0.44
 name = "snow_forest"
 surface_material = 17
 subsurface_material = 3
+shore_material = 21
+seabed_material = 21
 vegetation_density = 0.48
 tree_species = ["frost_pine"]
 creature_species = ["ice_bear", "wolf"]
@@ -134,6 +152,8 @@ precipitation = 0.54
 name = "ice_desert"
 surface_material = 17
 subsurface_material = 16
+shore_material = 16
+seabed_material = 16
 vegetation_density = 0.0
 tree_species = []
 creature_species = ["ice_bear"]
@@ -148,6 +168,8 @@ precipitation = 0.08
 name = "taiga"
 surface_material = 17
 subsurface_material = 3
+shore_material = 21
+seabed_material = 21
 vegetation_density = 0.38
 tree_species = ["frost_pine"]
 creature_species = ["wolf", "ice_bear"]
@@ -162,6 +184,8 @@ precipitation = 0.31
 name = "glacier"
 surface_material = 16
 subsurface_material = 16
+shore_material = 16
+seabed_material = 16
 vegetation_density = 0.0
 tree_species = []
 creature_species = ["ice_bear"]
@@ -171,3 +195,144 @@ ore_weights = [
 ]
 base_temperature = 220.0
 precipitation = 0.12
+
+[[biome]]
+name = "stony_desert"
+surface_material = 21
+subsurface_material = 2
+shore_material = 21
+seabed_material = 2
+vegetation_density = 0.0
+tree_species = []
+creature_species = []
+ore_weights = [
+  { material = 9, weight = 1.0 },
+  { material = 27, weight = 0.6 },
+]
+base_temperature = 299.0
+precipitation = 0.12
+
+[[biome]]
+name = "volcanic_ash"
+surface_material = 15
+subsurface_material = 2
+shore_material = 21
+seabed_material = 2
+vegetation_density = 0.0
+tree_species = []
+creature_species = []
+ore_weights = [
+  { material = 2, weight = 1.5 },
+  { material = 27, weight = 0.6 },
+]
+base_temperature = 346.0
+precipitation = 0.0
+
+[[biome]]
+name = "lava_field"
+surface_material = 2
+subsurface_material = 2
+shore_material = 2
+seabed_material = 2
+vegetation_density = 0.0
+tree_species = []
+creature_species = []
+ore_weights = [
+  { material = 9, weight = 1.4 },
+  { material = 27, weight = 0.8 },
+]
+base_temperature = 378.0
+precipitation = 0.0
+
+[[biome]]
+name = "mineral_badlands"
+surface_material = 21
+subsurface_material = 2
+shore_material = 21
+seabed_material = 2
+vegetation_density = 0.0
+tree_species = []
+creature_species = []
+ore_weights = [
+  { material = 9, weight = 1.0 },
+  { material = 27, weight = 0.9 },
+]
+base_temperature = 324.0
+precipitation = 0.0
+
+[[biome]]
+name = "exposed_rock"
+surface_material = 2
+subsurface_material = 2
+shore_material = 2
+seabed_material = 2
+vegetation_density = 0.0
+tree_species = []
+creature_species = []
+ore_weights = [
+  { material = 9, weight = 0.9 },
+  { material = 2, weight = 1.2 },
+]
+base_temperature = 290.0
+precipitation = 0.0
+
+[[biome]]
+name = "deep_ice"
+surface_material = 16
+subsurface_material = 16
+shore_material = 16
+seabed_material = 16
+vegetation_density = 0.0
+tree_species = []
+creature_species = []
+ore_weights = [{ material = 16, weight = 1.0 }]
+base_temperature = 150.0
+precipitation = 0.0
+
+[[biome]]
+name = "deep_rock"
+surface_material = 2
+subsurface_material = 2
+shore_material = 2
+seabed_material = 2
+vegetation_density = 0.0
+tree_species = []
+creature_species = []
+ore_weights = [
+  { material = 9, weight = 1.2 },
+  { material = 2, weight = 0.6 },
+]
+base_temperature = 180.0
+precipitation = 0.0
+
+[[biome]]
+name = "regolith"
+surface_material = 21
+subsurface_material = 2
+shore_material = 21
+seabed_material = 2
+vegetation_density = 0.0
+tree_species = []
+creature_species = []
+ore_weights = [
+  { material = 9, weight = 1.0 },
+  { material = 27, weight = 0.5 },
+]
+base_temperature = 185.0
+precipitation = 0.0
+
+[[biome]]
+name = "impact_breccia"
+surface_material = 2
+subsurface_material = 2
+shore_material = 2
+seabed_material = 2
+vegetation_density = 0.0
+tree_species = []
+creature_species = []
+ore_weights = [
+  { material = 9, weight = 1.5 },
+  { material = 2, weight = 0.75 },
+]
+base_temperature = 165.0
+precipitation = 0.0

@@ -1465,3 +1465,111 @@ signal = "None"
 is_soil = false
 is_farmland = false
 optical = { albedo = [0.22, 0.56, 0.44], roughness = 0.30, metallic = 0.82, emission = 0.14, ior = 2.1, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.0, subsurface_color = [0.0, 0.0, 0.0], _padding = 0.0 }
+
+[materials.birch_wood]
+id = 57
+display_name_key = "material.birch_wood"
+density = 650.0
+phase_at_293k = "Solid"
+melting_point = 873.0
+boiling_point = 1200.0
+ignition_point = 573.0
+molar_mass = 0.16214
+thermal_conductivity = 0.15
+specific_heat = 1650.0
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0
+emissivity = 0.90
+hardness = 2.0
+tensile_strength = 40000000.0
+compressive_strength = 50000000.0
+slide_angle = 0.7854
+sound_absorption = [0.35, 0.28, 0.20]
+sound_speed = 3850.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.57, 0.51, 0.42], roughness = 0.83, metallic = 0.0, emission = 0.0, ior = 1.45, opacity = 1.0, absorption = [0.0, 0.0, 0.0], subsurface = 0.02, subsurface_color = [0.32, 0.23, 0.14], _padding = 0.0 }
+
+[materials.frost_needles]
+id = 58
+display_name_key = "material.frost_needles"
+density = 165.0
+phase_at_293k = "Solid"
+melting_point = 700.0
+boiling_point = 1000.0
+ignition_point = 510.0
+molar_mass = 0.16214
+thermal_conductivity = 0.1
+specific_heat = 1920.0
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0
+emissivity = 0.95
+hardness = 0.3
+tensile_strength = 150000.0
+compressive_strength = 100000.0
+slide_angle = 0.6981
+sound_absorption = [0.40, 0.52, 0.65]
+sound_speed = 400.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.082, 0.165, 0.144], roughness = 0.61, metallic = 0.0, emission = 0.0, ior = 1.35, opacity = 0.62, absorption = [0.44, 0.22, 0.23], subsurface = 0.78, subsurface_color = [0.22, 0.48, 0.45], _padding = 0.0 }
+
+[materials.cactus]
+id = 59
+display_name_key = "material.cactus"
+density = 875.0
+phase_at_293k = "Solid"
+melting_point = 700.0
+boiling_point = 1000.0
+ignition_point = 620.0
+molar_mass = 0.16214
+thermal_conductivity = 0.52
+specific_heat = 3850.0
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0
+emissivity = 0.95
+hardness = 0.6
+tensile_strength = 450000.0
+compressive_strength = 350000.0
+slide_angle = 0.6981
+sound_absorption = [0.40, 0.52, 0.65]
+sound_speed = 1450.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.122, 0.244, 0.094], roughness = 0.58, metallic = 0.0, emission = 0.0, ior = 1.41, opacity = 1.0, absorption = [0.6, 0.24, 0.55], subsurface = 0.25, subsurface_color = [0.32, 0.42, 0.12], _padding = 0.0 }
+
+[materials.mangrove_leaves]
+id = 60
+display_name_key = "material.mangrove_leaves"
+density = 245.0
+phase_at_293k = "Solid"
+melting_point = 700.0
+boiling_point = 1000.0
+ignition_point = 510.0
+molar_mass = 0.16214
+thermal_conductivity = 0.12
+specific_heat = 2250.0
+latent_heat_fusion = 0.0
+latent_heat_vaporization = 0.0
+viscosity = 0.0
+emissivity = 0.95
+hardness = 0.3
+tensile_strength = 150000.0
+compressive_strength = 100000.0
+slide_angle = 0.6981
+sound_absorption = [0.40, 0.52, 0.65]
+sound_speed = 400.0
+granular = false
+signal = "None"
+is_soil = false
+is_farmland = false
+optical = { albedo = [0.061, 0.135, 0.043], roughness = 0.51, metallic = 0.0, emission = 0.0, ior = 1.46, opacity = 0.78, absorption = [0.46, 0.17, 0.58], subsurface = 0.54, subsurface_color = [0.18, 0.30, 0.065], _padding = 0.0 }

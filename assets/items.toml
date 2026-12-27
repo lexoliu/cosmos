@@ -24,6 +24,7 @@ material = 5
 
 [[item]]
 name = "wood_block"
+harvest_from = [57]
 kind = { Block = { material = 6 } }
 max_stack = 64
 material = 6
@@ -193,6 +194,7 @@ material = 23
 
 [[item]]
 name = "leaves_block"
+harvest_from = [58, 60]
 kind = { Block = { material = 24 } }
 max_stack = 64
 material = 24
@@ -383,3 +385,9 @@ name = "chemical_reactor_block"
 kind = { Block = { material = 56 } }
 max_stack = 8
 material = 56
+
+[[item]]
+name = "cactus_block"
+kind = { Block = { material = 59 } }
+max_stack = 64
+material = 59

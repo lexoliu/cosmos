@@ -264,7 +264,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
                 if (atmo.planet_center_radius.w > 0.0) {
                     let sun_disc = solar_disc(ray_dir, sun, atmo.solar_irradiance_alt.rgb);
                     let bright_celestials = composite_planet_impostors(ray_dir, sun_disc);
-                    radiance += throughput * evaluate_atmosphere_sky(ray_dir, sample_stars(ray_dir), bright_celestials);
+                    radiance += throughput * evaluate_atmosphere_sky(ray_dir, sample_stars(ray_dir), bright_celestials, hit.distance);
                 } else {
                     let sky = sky_radiance_indirect(ray_dir) + solar_disc(ray_dir, sun, params.solar);
                     radiance += throughput * composite_planet_impostors(ray_dir, sky).color;

@@ -42,6 +42,9 @@ struct AtmosphereParams {
     spin_gravity: vec4<f32>,
     // Integrated wind displacement (xyz, m) and surface relief range (w, m).
     cloud_drift: vec4<f32>,
+    // Planet tangent axes, projection scale and local relief in metres.
+    region_u: vec4<f32>,
+    region_v: vec4<f32>,
 }
 
 fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {

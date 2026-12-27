@@ -655,6 +655,15 @@ impl ComputePresenter {
                         12,
                         wgpu::BindingResource::TextureView(self.atmosphere.transmission_view()),
                     ),
+                    (15, self.material_palette.as_entire_binding()),
+                    (
+                        19,
+                        wgpu::BindingResource::TextureView(self.atmosphere.region_view()),
+                    ),
+                    (
+                        21,
+                        wgpu::BindingResource::TextureView(self.atmosphere.cloud_light_view()),
+                    ),
                 ],
             )
         });

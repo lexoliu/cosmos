@@ -83,7 +83,7 @@ The S64 tree is inherently a multi-level LOD structure. The rendering system exp
 
 **Atmospheric scattering covers LOD transitions.** The aerial perspective system physically correctly overlays blue haze on distant objects — real mountains kilometres away appear bluish too. This naturally masks precision loss at LOD boundaries. Players see "distance naturally blending into atmosphere," not "suddenly getting blurry."
 
-For an observer at height `h` above a spherical surface of radius `R`, the distance to the tangent point is `sqrt(h * (2R + h))`. At 2 m above the starter planet (R = 5 km) the level horizon is about 141 m away. Peaks rise above that horizon. Beyond resident voxels a six-face map (192 × 192 samples per face) stores albedo and relief sampled from the terrain, sea, ice and projected canopy. Sampling uses the same climate and growth rules as the loaded surface.
+For an observer at height `h` above a spherical surface of radius `R`, the distance to the tangent point is `sqrt(h * (2R + h))`. At 2 m above the starter planet (R = 5 km) the level horizon is about 141 m away. Peaks rise above that horizon. Beyond resident voxels a six-face map (192 × 192 samples per face) stores albedo and relief sampled from the terrain, sea, ice and projected canopy. A 1024 × 1024 tangent-plane map at 1 m spacing resolves terrain and separate branch and leaf occupancy above it, using the same climate, roots and growth stages as chunk generation. The maps blend in linear albedo and metres across the outer 128 m. Both renderers begin this search beyond the resident voxel scene and account for slope, terrain shadows, clouds and atmospheric transmission.
 
 ### LOD transition: no pop-in
 

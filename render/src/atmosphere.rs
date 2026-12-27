@@ -37,8 +37,7 @@ impl PlanetSurfaceMap {
     #[must_use]
     #[expect(
         clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "cube coordinates are bounded by the face size, UNORM channels by saturation"
+        reason = "cube coordinates are bounded by the face size"
     )]
     pub fn from_sampler(sample: impl Fn([f64; 3]) -> ([f32; 3], f32) + Sync) -> Self {
         let edge = SURFACE_FACE_SIZE as usize;
@@ -61,6 +60,15 @@ impl PlanetSurfaceMap {
             sample(p.map(|x| x * inv))
         };
         let samples: Vec<_> = (0..6 * edge * edge).into_par_iter().map(texel).collect();
+        Self::encode(samples)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "UNORM channels are saturated before quantisation"
+    )]
+    fn encode(samples: Vec<([f32; 3], f32)>) -> Self {
         // Zero is reserved for passes without a planet map. A flat sphere
         // still needs a non-zero range to encode its surface.
         let relief_m = samples.iter().map(|s| s.1.abs()).fold(1.0, f32::max);
@@ -73,6 +81,111 @@ impl PlanetSurfaceMap {
             .collect();
         Self { texels, relief_m }
     }
+
+    fn upload(&self, queue: &wgpu::Queue, texture: &wgpu::Texture) {
+        queue.write_texture(
+            texture.as_image_copy(),
+            bytemuck::cast_slice(&self.texels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(texture.width() * 4),
+                rows_per_image: Some(texture.height()),
+            },
+            texture.size(),
+        );
+    }
+}
+
+/// Higher resolution surface between resident voxels and the planet cube.
+/// The axes span a tangent plane whose normal points out of the planet.
+#[derive(Debug)]
+pub struct PlanetSurfaceRegion {
+    axes: [[f32; 3]; 2],
+    columns: Vec<[u32; 4]>,
+    relief_m: f32,
+}
+
+impl PlanetSurfaceRegion {
+    /// One column per metre voxel across the L1 region.
+    pub const EDGE: u32 = 1024;
+    /// Width of the tangent plane in metres.
+    pub const WIDTH_M: f32 = crate::L1_MAX_DISTANCE_M;
+    /// Distance between adjacent texel centres on the tangent plane.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the grid edge fits exactly in f32"
+    )]
+    pub const SPACING_M: f32 = Self::WIDTH_M / Self::EDGE as f32;
+
+    /// Encode ground and vertical occupancy in one integer texture. The
+    /// unit axes point along increasing columns and rows respectively.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless there are exactly `EDGE × EDGE` samples.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "local terrain heights and tree tips fit in whole i32 metres and f32"
+    )]
+    pub fn new(axes: [[f32; 3]; 2], samples: &[cosmos_core::biome::SurfaceColumn]) -> Self {
+        assert_eq!(
+            samples.len(),
+            (Self::EDGE * Self::EDGE) as usize,
+            "regional surface dimensions"
+        );
+        let mut relief_m = 1.0_f32;
+        let columns = samples
+            .iter()
+            .map(|cell| {
+                // Preserve the exponent and leading seven mantissa bits. At
+                // 32 m relief this gives quarter-metre height increments.
+                let ground = cell.elevation_m.to_bits() & 0xffff_0000;
+                let base = f32::from_bits(ground).floor() as i32;
+                relief_m = relief_m.max(cell.elevation_m.abs());
+                let mut occupancy = |layer: cosmos_core::biome::PlantLayer| {
+                    if layer.mask == 0 || layer.top_m <= base {
+                        return 0;
+                    }
+                    relief_m = relief_m.max(layer.top_m as f32 + 0.5);
+                    // Convert top-down coverage to one bit per metre above
+                    // the ground. Only the first 32 levels are above this cell.
+                    let height = layer.top_m.abs_diff(base);
+                    let levels = layer.mask.reverse_bits();
+                    if height > u32::BITS {
+                        levels.checked_shl(height - u32::BITS).unwrap_or_default()
+                    } else {
+                        levels >> (u32::BITS - height)
+                    }
+                };
+                [
+                    ground | u32::from(cell.material),
+                    u32::from(cell.wood.material) | (u32::from(cell.leaves.material) << 16),
+                    occupancy(cell.wood),
+                    occupancy(cell.leaves),
+                ]
+            })
+            .collect();
+        Self {
+            axes,
+            columns,
+            relief_m,
+        }
+    }
+}
+
+pub(crate) fn region_texture(
+    device: &wgpu::Device,
+    edge: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    create_map_texture(
+        device,
+        "local terrain and canopy",
+        edge,
+        edge,
+        wgpu::TextureFormat::Rgba32Uint,
+    )
 }
 
 pub(crate) fn surface_cube(device: &wgpu::Device, edge: u32) -> (wgpu::Texture, wgpu::TextureView) {
@@ -420,6 +533,8 @@ impl PlanetAtmosphereConfig {
                 cloud_shell: [0.0, 0.0, -1.0, 0.0],
                 spin_gravity: self.spin_gravity(),
                 cloud_drift: [0.0; 4],
+                region_u: [0.0; 4],
+                region_v: [0.0; 4],
             };
         }
 
@@ -527,6 +642,8 @@ impl PlanetAtmosphereConfig {
             ],
             spin_gravity: self.spin_gravity(),
             cloud_drift: [0.0; 4],
+            region_u: [0.0; 4],
+            region_v: [0.0; 4],
             cloud_shell: [
                 self.cloud_base_altitude_m.max(0.0),
                 self.cloud_top_altitude_m
@@ -556,7 +673,7 @@ impl PlanetAtmosphereConfig {
 }
 
 /// GPU uniform layout mirroring `AtmosphereParams` in `assets/shaders/common/sky.wgsl`
-/// (ten 16-byte WGSL vectors).
+/// (twelve 16-byte WGSL vectors).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct AtmosphereGpu {
@@ -582,6 +699,10 @@ pub struct AtmosphereGpu {
     pub spin_gravity: [f32; 4],
     /// Integrated wind displacement (xyz, m) and surface relief range (w, m).
     pub cloud_drift: [f32; 4],
+    /// Regional column axis and ratio of mean radius to width.
+    pub region_u: [f32; 4],
+    /// Regional row axis and signed elevation range (m), zero when absent.
+    pub region_v: [f32; 4],
 }
 
 impl AtmosphereGpu {
@@ -759,6 +880,9 @@ pub struct AtmosphereSystem {
     surface_cube: wgpu::Texture,
     surface_view: wgpu::TextureView,
     relief_m: f32,
+    region: wgpu::Texture,
+    region_view: wgpu::TextureView,
+    region_axes: [[f32; 4]; 2],
     weather_map: wgpu::Texture,
     weather_view: wgpu::TextureView,
     cloud_light_view: wgpu::TextureView,
@@ -925,8 +1049,15 @@ impl AtmosphereSystem {
             make_noise_3d("cloud detail noise 32^3", CLOUD_DETAIL_NOISE_SIZE);
 
         let (surface_cube, surface_view) = surface_cube(device, SURFACE_FACE_SIZE);
-        let (weather_map, weather_view) =
-            create_weather_texture(device, DEFAULT_WEATHER_MAP_SIZE, DEFAULT_WEATHER_MAP_SIZE);
+        let edge = PlanetSurfaceRegion::EDGE;
+        let (region, region_view) = region_texture(device, edge);
+        let (weather_map, weather_view) = create_map_texture(
+            device,
+            "cloud weather map 2d",
+            DEFAULT_WEATHER_MAP_SIZE,
+            DEFAULT_WEATHER_MAP_SIZE,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
 
         let linear_clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atmo linear clamp sampler"),
@@ -1133,6 +1264,9 @@ impl AtmosphereSystem {
             surface_cube,
             surface_view,
             relief_m: 0.0,
+            region,
+            region_view,
+            region_axes: [[0.0; 4]; 2],
             weather_map,
             weather_view,
             cloud_light_view,
@@ -1168,6 +1302,7 @@ impl AtmosphereSystem {
             || self.config.planet_radius_m.to_bits() != config.planet_radius_m.to_bits()
         {
             self.relief_m = 0.0;
+            self.region_axes = [[0.0; 4]; 2];
             self.cloud_drift_m = [0.0; 3];
         }
         if !self.config.lut_parameters_equal(&config) {
@@ -1178,16 +1313,34 @@ impl AtmosphereSystem {
 
     pub(crate) fn upload_surface(&mut self, queue: &wgpu::Queue, surface: &PlanetSurfaceMap) {
         self.relief_m = surface.relief_m;
+        surface.upload(queue, &self.surface_cube);
+    }
+
+    pub(crate) fn upload_region(&mut self, queue: &wgpu::Queue, region: &PlanetSurfaceRegion) {
+        let [[ux, uy, uz], [vx, vy, vz]] = region.axes;
+        self.region_axes = [
+            [
+                ux,
+                uy,
+                uz,
+                self.config.planet_radius_m / PlanetSurfaceRegion::WIDTH_M,
+            ],
+            [vx, vy, vz, region.relief_m],
+        ];
         queue.write_texture(
-            self.surface_cube.as_image_copy(),
-            bytemuck::cast_slice(&surface.texels),
+            self.region.as_image_copy(),
+            bytemuck::cast_slice(&region.columns),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(SURFACE_FACE_SIZE * 4),
-                rows_per_image: Some(SURFACE_FACE_SIZE),
+                bytes_per_row: Some(PlanetSurfaceRegion::EDGE * 16),
+                rows_per_image: None,
             },
-            self.surface_cube.size(),
+            self.region.size(),
         );
+    }
+
+    pub(crate) const fn region_view(&self) -> &wgpu::TextureView {
+        &self.region_view
     }
 
     pub(crate) const fn surface_view(&self) -> &wgpu::TextureView {
@@ -1251,7 +1404,13 @@ impl AtmosphereSystem {
             .expect("nonempty weather map");
         self.peak_cloud_coverage = f32::from(peak) / f32::from(u8::MAX);
         if self.weather_size != (width, height) {
-            let (tex, view) = create_weather_texture(device, width, height);
+            let (tex, view) = create_map_texture(
+                device,
+                "cloud weather map 2d",
+                width,
+                height,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
             self.weather_map = tex;
             self.weather_view = view;
             self.weather_size = (width, height);
@@ -1321,6 +1480,7 @@ impl AtmosphereSystem {
         }
         gpu.cloud_drift[..3].copy_from_slice(&self.cloud_drift_m);
         gpu.cloud_drift[3] = self.relief_m;
+        [gpu.region_u, gpu.region_v] = self.region_axes;
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&gpu));
     }
 
@@ -1685,13 +1845,15 @@ impl AtmosphereSystem {
     }
 }
 
-fn create_weather_texture(
+fn create_map_texture(
     device: &wgpu::Device,
+    label: &str,
     width: u32,
     height: u32,
+    format: wgpu::TextureFormat,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("cloud weather map 2d"),
+        label: Some(label),
         size: wgpu::Extent3d {
             width,
             height,
@@ -1700,7 +1862,7 @@ fn create_weather_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -1808,7 +1970,7 @@ mod tests {
 
     #[test]
     fn atmosphere_gpu_layout_is_ten_wgsl_vectors() {
-        assert_eq!(std::mem::size_of::<AtmosphereGpu>(), 160);
+        assert_eq!(std::mem::size_of::<AtmosphereGpu>(), 192);
         assert_eq!(std::mem::align_of::<AtmosphereGpu>(), 4);
     }
 

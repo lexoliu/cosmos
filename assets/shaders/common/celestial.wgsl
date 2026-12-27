@@ -14,6 +14,7 @@ struct CelestialComposite {
 
 @group(0) @binding(9) var starfield_cube: texture_cube<f32>;
 @group(0) @binding(11) var planet_surface: texture_cube<f32>;
+@group(0) @binding(19) var region_surface: texture_2d<u32>;
 
 /// Evaluate seeded starfield cubemap with altitude-dependent scintillation
 /// applied only to prominent stars so dim Milky Way dust stays smooth.
@@ -206,64 +207,210 @@ fn composite_planet_impostors(view: vec3<f32>, bg_celestial: vec3<f32>) -> Celes
     return CelestialComposite(bg_celestial + halo_accum, 0.0, moon_halo);
 }
 
-// Locate the first crossing of the radial height field beyond the voxel
-// scene. Intersect the relief shell first so open sky rays can exit before
-// reading the map. The inner sphere bounds the search for steep views.
-fn ground_range(origin: vec3<f32>, view: vec3<f32>, radius: f32) -> f32 {
-    let relief = atmo.cloud_drift.w;
+// Gnomonic projection onto the same tangent plane used by generation.
+// Fade through the outer quarter of the half-width, where both maps exist.
+fn terrain_uv(p: vec3<f32>) -> vec3<f32> {
+    let u = atmo.region_u.xyz;
+    let v = atmo.region_v.xyz;
+    let z = dot(p, cross(u, v));
+    if (z <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let xy = vec2<f32>(dot(p, u), dot(p, v)) * (atmo.region_u.w / z);
+    let edge = max(abs(xy.x), abs(xy.y));
+    return vec3<f32>(xy + vec2<f32>(0.5), 1.0 - smoothstep(0.375, 0.5, edge));
+}
+
+// One lookup returns the ground elevation and material, both plant
+// materials and separate metre-resolution wood and leaf masks.
+struct TerrainCell {
+    height: f32,
+    ground: u32,
+    plant: u32,
+}
+
+fn terrain_cell(p: vec3<f32>, uv: vec3<f32>, elevation: f32) -> TerrainCell {
+    var cell: TerrainCell;
+    if (uv.z < 1.0) {
+        let h = textureSampleLevel(planet_surface, linear_sampler, p, 0.0).a;
+        cell.height = (2.0 * h - 1.0) * atmo.cloud_drift.w;
+    }
+    if (uv.z > 0.0) {
+        let coord = vec2<i32>(uv.xy * vec2<f32>(textureDimensions(region_surface)));
+        let column = textureLoad(region_surface, coord, 0);
+        let local = bitcast<f32>(column.x & 0xffff0000u);
+        cell.height = mix(cell.height, local, uv.z);
+        cell.ground = column.x & 0xffffu;
+        // Shrink the crown towards the blended canopy at the map edge.
+        let h = local - floor(local) + (elevation - cell.height) / uv.z;
+        if (h >= 0.5 && h < 32.5) {
+            let bit = 1u << u32(h - 0.5);
+            if ((column.z & bit) != 0u) {
+                cell.plant = column.y & 0xffffu;
+            } else if ((column.w & bit) != 0u) {
+                cell.plant = column.y >> 16u;
+            }
+        }
+    }
+    return cell;
+}
+
+fn terrain_sample(p: vec3<f32>) -> TerrainCell {
+    return terrain_cell(p, terrain_uv(p), length(p) - atmo.planet_center_radius.w);
+}
+
+fn terrain_blocked(p: vec3<f32>) -> f32 {
+    let cell = terrain_sample(p);
+    return select(0.0, 1.0, cell.plant != 0u || length(p) <= atmo.planet_center_radius.w + cell.height);
+}
+
+struct TerrainHit {
+    distance: f32,
+    plant: u32,
+}
+
+fn region_spacing(radius: f32) -> f32 {
+    return radius / (max(atmo.region_u.w, 1e-6) * f32(textureDimensions(region_surface).x));
+}
+
+// Search the relief shell only beyond resident voxels. A tree or hillside
+// removed in the foreground cannot reappear before the voxel boundary.
+fn ground_range(origin: vec3<f32>, view: vec3<f32>, radius: f32, resident_exit: f32) -> TerrainHit {
+    let relief = max(atmo.cloud_drift.w, atmo.region_v.w);
     if (relief == 0.0) {
-        return atmo_intersect_sphere(origin, view, vec3<f32>(0.0), radius).x;
+        return TerrainHit(atmo_intersect_sphere(origin, view, vec3<f32>(0.0), radius).x, 0u);
     }
     let outer = atmo_intersect_sphere(origin, view, vec3<f32>(0.0), radius + relief);
     let spacing = 2.0 * radius / f32(textureDimensions(planet_surface).x);
-    let start = max(outer.x, spacing);
+    let local = region_spacing(radius);
+    let start = max(max(outer.x, resident_exit), min(local, spacing));
     if (outer.y <= start) {
-        return -1.0;
+        return TerrainHit(-1.0, 0u);
     }
     let inner = atmo_intersect_sphere(origin, view, vec3<f32>(0.0), radius - relief);
     let end = select(outer.y, max(inner.x, start), inner.x > 0.0);
-    // Each sample covers at most a map cell until the integration budget
-    // is exhausted on near-tangent rays. Interpolate the first sign change.
     let count = clamp(ceil((end - start) / spacing), 1.0, f32(HORIZON_STEPS));
-    let dt = (end - start) / count;
+    let coarse = (end - start) / count;
+    var t = start;
+    var last_t = start;
     var prev = 0.0;
-    for (var i = 0u; i <= u32(count); i += 1u) {
-        let t = start + f32(i) * dt;
+    // The diagonal spans fewer than two grid widths.
+    let limit = 2u * textureDimensions(region_surface).x + HORIZON_STEPS;
+    for (var i = 0u; i <= limit; i += 1u) {
         let p = origin + t * view;
-        let h = textureSampleLevel(planet_surface, linear_sampler, p, 0.0).a;
-        let gap = length(p) - radius - (h * 2.0 - 1.0) * relief;
+        let uv = terrain_uv(p);
+        let elevation = length(p) - radius;
+        let cell = terrain_cell(p, uv, elevation);
+        let gap = elevation - cell.height;
         if (gap <= 0.0) {
-            if (i == 0u) {
-                return start;
+            if (i == 0u || uv.z >= 1.0) {
+                return TerrainHit(t, 0u);
             }
-            return t + dt * gap / (prev - gap);
+            return TerrainHit(mix(last_t, t, prev / (prev - gap)), 0u);
+        }
+        if (cell.plant != 0u) {
+            return TerrainHit(t, cell.plant);
+        }
+        if (t >= end) {
+            break;
         }
         prev = gap;
+        last_t = t;
+        t = min(t + select(coarse, min(coarse, local), uv.z > 0.0), end);
     }
-    return -1.0;
+    return TerrainHit(-1.0, 0u);
 }
 
-// Reconstruct the slope with centred height differences in a tangent plane.
-// Cubemap filtering crosses the six face boundaries without a pole seam.
-fn ground_light(hit_p: vec3<f32>, sun: vec3<f32>, direct: vec3<f32>) -> vec3<f32> {
+// Resolve the near canopy in metre steps before checking the more distant
+// relief. Each additional leaf cluster attenuates the transmitted sunlight.
+fn terrain_sun(hit_p: vec3<f32>, sun: vec3<f32>, step_m: f32, radius: f32) -> f32 {
+    var visibility = 1.0;
+    var t = step_m;
+    for (var i = 0u; i < 16u; i += 1u) {
+        let p = hit_p + sun*t;
+        let elevation = length(p) - radius;
+        if (elevation > max(atmo.region_v.w, atmo.cloud_drift.w)) {
+            break;
+        }
+        let cell = terrain_cell(p, terrain_uv(p), elevation);
+        let clearance = (elevation - cell.height) / t;
+        visibility = min(visibility, smoothstep(-SUN_DISC_ANGULAR_RADIUS, SUN_DISC_ANGULAR_RADIUS, clearance));
+        if (cell.plant != 0u) {
+            visibility *= 1.0 - material_opacity_of(cell.plant);
+        }
+        if (visibility <= 0.0) {
+            break;
+        }
+        t += select(t, step_m, i < 8u);
+    }
+    return visibility;
+}
+
+fn ground_light(hit_p: vec3<f32>, view: vec3<f32>, plant: u32, sun: vec3<f32>, direct: vec3<f32>) -> vec3<f32> {
     let up = normalize(hit_p);
-    let relief = atmo.cloud_drift.w;
-    if (relief == 0.0) {
+    if (atmo.cloud_drift.w == 0.0 && atmo.region_v.w == 0.0) {
         return vec3<f32>(atmo.ozone_absorption_ground.w / SKY_PI) * max(dot(up, sun), 0.0) * direct;
     }
-    let land = textureSampleLevel(planet_surface, linear_sampler, up, 0.0);
-    let ref_axis = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(up.x) > 0.9);
-    let x = normalize(cross(ref_axis, up));
-    let y = cross(up, x);
-    let step = 1.0 / f32(textureDimensions(planet_surface).x);
-    let dh_x = textureSampleLevel(planet_surface, linear_sampler, up + step*x, 0.0).a
-        - textureSampleLevel(planet_surface, linear_sampler, up - step*x, 0.0).a;
-    let dh_y = textureSampleLevel(planet_surface, linear_sampler, up + step*y, 0.0).a
-        - textureSampleLevel(planet_surface, linear_sampler, up - step*y, 0.0).a;
-    let normal = normalize(up - (dh_x*x + dh_y*y) * (relief / (step * length(hit_p))));
-    let visible = smoothstep(-SUN_DISC_ANGULAR_RADIUS, SUN_DISC_ANGULAR_RADIUS, dot(up, sun));
-    let sky = sky_at(up, up) * (0.5 + 0.5 * dot(up, normal));
-    return land.rgb * (sky + direct * (max(dot(normal, sun), 0.0) * visible / SKY_PI));
+    let radius = atmo.planet_center_radius.w;
+    let uv = terrain_uv(hit_p);
+    let frame = basis_around(up);
+    let global = 2.0 * radius / f32(textureDimensions(planet_surface).x);
+    let spacing = select(global, region_spacing(radius), uv.z > 0.0);
+    var p = hit_p;
+    var normal = up;
+    var albedo = vec3<f32>(0.0);
+    var access = 1.0;
+    var transmission = 0.0;
+    if (plant != 0u) {
+        // Estimate the crown normal and open sky from the six adjacent
+        // cells. Face the viewer where the occupancy gradient vanishes.
+        let x = frame[0] * spacing;
+        let y = frame[1] * spacing;
+        let above = terrain_blocked(p + up);
+        let lower = terrain_blocked(p - up);
+        let nx = terrain_blocked(p - x);
+        let px = terrain_blocked(p + x);
+        let ny = terrain_blocked(p - y);
+        let py = terrain_blocked(p + y);
+        let gradient = frame * vec2<f32>(nx - px, ny - py) + (lower - above) * up;
+        normal = normalize(gradient - 0.5 * view);
+        access = 1.0 - (nx + px + ny + py + 2.0 * above) / 6.0;
+        albedo = material_albedo_of(plant);
+        transmission = (1.0 - material_opacity_of(plant)) * material_subsurface_of(plant);
+    } else {
+        let cell = terrain_sample(p);
+        p = up * (radius + cell.height);
+        if (uv.z < 1.0) {
+            albedo = textureSampleLevel(planet_surface, linear_sampler, up, 0.0).rgb;
+        }
+        if (uv.z > 0.0) {
+            var local = material_albedo_of(cell.ground);
+            // Mean of the shaded root mat and tips in filtered_albedo.
+            if (material_surface_class(cell.ground) == 3u) {
+                local *= 0.71;
+            }
+            albedo = mix(albedo, local, uv.z);
+        }
+        let x = spacing * frame[0];
+        let y = spacing * frame[1];
+        let slope = vec2<f32>(
+            terrain_sample(p + x).height - terrain_sample(p - x).height,
+            terrain_sample(p + y).height - terrain_sample(p - y).height,
+        ) / (2.0 * spacing);
+        normal = normalize(up - frame * slope);
+        if (uv.z > 0.0) {
+            access = terrain_sun(p, up, spacing, radius);
+        }
+    }
+    let cosine = dot(normal, sun);
+    var visible = smoothstep(-SUN_DISC_ANGULAR_RADIUS, SUN_DISC_ANGULAR_RADIUS, dot(up, sun))
+        * (max(cosine, 0.0) + transmission * max(-cosine, 0.0));
+    if (visible > 0.0) {
+        visible *= terrain_sun(p, sun, spacing, radius);
+        visible *= cloud_visibility(camera_origin() + atmo.planet_center_radius.xyz + p, sun);
+    }
+    let sky = sky_at(up, up) * (0.5 + 0.5 * dot(up, normal)) * access;
+    return albedo * (sky + direct * (visible / SKY_PI));
 }
 
 /// Integrate Bruneton/Hillaire atmosphere along `view` using the precomputed
@@ -272,6 +419,7 @@ fn evaluate_atmosphere_sky(
     view: vec3<f32>,
     stars: vec3<f32>,
     celestials: CelestialComposite,
+    resident_exit: f32,
 ) -> vec3<f32> {
     let visible_stars = stars * (1.0 - celestials.occluded);
     let bottom_r = max(atmo.planet_center_radius.w, 1.0);
@@ -280,14 +428,15 @@ fn evaluate_atmosphere_sky(
     let raw_r = length(raw);
     let cam_up = select(params.local_up, raw / max(raw_r, 1e-4), raw_r > 1e-4);
     // The voxel terrain and oceans can extend below the mean radius.
-    let mapped = atmo.cloud_drift.w > 0.0;
+    let mapped = atmo.cloud_drift.w > 0.0 || atmo.region_v.w > 0.0;
     let cam_r = select(max(raw_r, bottom_r + 1.0), raw_r, mapped);
     let origin_p = cam_up * cam_r;
-    let ground = ground_range(origin_p, view, bottom_r);
+    let terrain = ground_range(origin_p, view, bottom_r, resident_exit);
+    let ground = terrain.distance;
     let hits_ground = ground > 0.0;
     if (atmo.wind_and_flags.w < 0.5 || atmo.rayleigh_scattering.w <= 1e-6) {
         if (hits_ground && mapped) {
-            return ground_light(origin_p + view * ground, sun_dir(), atmo.solar_irradiance_alt.rgb);
+            return ground_light(origin_p + view * ground, view, terrain.plant, sun_dir(), atmo.solar_irradiance_alt.rgb);
         }
         return visible_stars + celestials.color;
     }
@@ -340,9 +489,9 @@ fn evaluate_atmosphere_sky(
         let hit_p = origin_p + view * t_end;
         let hit_up = normalize(hit_p);
         let sun_mu = dot(hit_up, sun);
-        let t_uv = transmittance_lut_uv(bottom_r, sun_mu, bottom_r, top_r);
+        let t_uv = transmittance_lut_uv(length(hit_p), sun_mu, bottom_r, top_r);
         let sun_trans = textureSampleLevel(transmittance_lut, linear_sampler, t_uv, 0.0).rgb;
-        let ground_bounce = ground_light(hit_p, sun, sun_trans * solar);
+        let ground_bounce = ground_light(hit_p, view, terrain.plant, sun, sun_trans * solar);
         bg_contrib = ground_bounce * transmittance;
     }
 

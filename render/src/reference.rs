@@ -615,6 +615,8 @@ pub struct ReferenceAtmosphereBuffers<'a> {
     pub linear_sampler: &'a wgpu::Sampler,
     /// Distant planet albedo and relief in six WebGPU cube faces.
     pub surface_view: &'a wgpu::TextureView,
+    /// Regional terrain, branch and leaf columns.
+    pub region_view: &'a wgpu::TextureView,
     /// Seeded stellar radiance cube.
     pub stars: &'a wgpu::TextureView,
     /// Cloud water, type and precipitation from the simulation.
@@ -636,7 +638,7 @@ pub struct ReferenceSceneBuffers<'a> {
     pub material_palette: &'a wgpu::Buffer,
     /// Optional distant [`PlanetImpostorGpu`] storage buffer (`@binding(4)`).
     pub planet_impostors: Option<&'a wgpu::Buffer>,
-    /// Optional atmospheric and celestial resources (`@binding(5..=14)`).
+    /// Optional atmospheric and celestial resources (`@binding(5..=14, 19)`).
     pub atmosphere: Option<ReferenceAtmosphereBuffers<'a>>,
     /// Optional dynamic `VoxelBody` descriptor buffer (`@binding(16)`).
     pub dynamic_bodies: Option<&'a wgpu::Buffer>,
@@ -672,6 +674,7 @@ pub struct ReferenceRenderer {
     empty_volume: wgpu::TextureView,
     empty_lut_sampler: wgpu::Sampler,
     empty_surface_view: wgpu::TextureView,
+    empty_region_view: wgpu::TextureView,
     empty_dynamic_bodies: wgpu::Buffer,
     empty_dynamic_bvh: wgpu::Buffer,
     empty_dynamic_s64: wgpu::Buffer,
@@ -842,6 +845,7 @@ impl ReferenceRenderer {
                 storage_entry(16, true),
                 storage_entry(17, true),
                 storage_entry(18, true),
+                crate::present::texture_entry(19, wgpu::TextureSampleType::Uint),
             ],
         });
 
@@ -911,6 +915,7 @@ impl ReferenceRenderer {
             empty_volume,
             empty_lut_sampler,
             empty_surface_view: crate::atmosphere::surface_cube(device, 1).1,
+            empty_region_view: crate::atmosphere::region_texture(device, 1).1,
             empty_dynamic_bodies,
             empty_dynamic_bvh,
             empty_dynamic_s64,
@@ -988,6 +993,7 @@ impl ReferenceRenderer {
             multiscatter_view: &self.empty_lut_view,
             linear_sampler: &self.empty_lut_sampler,
             surface_view: &self.empty_surface_view,
+            region_view: &self.empty_region_view,
             stars: &self.empty_surface_view,
             weather: &self.empty_lut_view,
             cloud_base: &self.empty_volume,
@@ -1077,6 +1083,10 @@ impl ReferenceRenderer {
                     binding: 18,
                     resource: dyn_s64_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: wgpu::BindingResource::TextureView(sky.region_view),
+                },
             ],
         });
 
@@ -1148,6 +1158,7 @@ impl ReferenceRenderer {
             multiscatter_view: atmo.multiscatter_view(),
             linear_sampler: atmo.linear_clamp_sampler(),
             surface_view: atmo.surface_view(),
+            region_view: atmo.region_view(),
             stars: atmo.starfield_view(),
             weather: atmo.weather_view(),
             cloud_base: atmo.cloud_base_view(),

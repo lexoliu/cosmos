@@ -1343,6 +1343,9 @@ impl GraphPipelines {
                 sampler_entry(10),
                 texture_cube_entry(11),
                 texture_3d_filterable_entry(12),
+                storage_buffer_entry(15, true),
+                texture_entry(19, wgpu::TextureSampleType::Uint),
+                texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
             ],
         });
         let atmosphere = make_pipeline(
@@ -1646,7 +1649,7 @@ const fn storage_texture_entry(
     }
 }
 
-const fn texture_entry(
+pub(crate) const fn texture_entry(
     binding: u32,
     sample_type: wgpu::TextureSampleType,
 ) -> wgpu::BindGroupLayoutEntry {
@@ -2717,6 +2720,16 @@ impl ComputePresenter {
     ) {
         self.atmosphere.upload_surface(queue, surface);
         self.pending_history_reset = true;
+    }
+
+    /// Refresh terrain and canopy outside loaded chunks without replacing
+    /// the whole planet. Call after configuring the target planet.
+    pub fn upload_surface_region(
+        &mut self,
+        queue: &wgpu::Queue,
+        region: &crate::PlanetSurfaceRegion,
+    ) {
+        self.atmosphere.upload_region(queue, region);
     }
 
     /// Current planetary atmosphere configuration.

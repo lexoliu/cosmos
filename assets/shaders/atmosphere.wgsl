@@ -39,6 +39,10 @@ const SKY_MARCH_STEPS: u32 = 24u;
 const HORIZON_STEPS: u32 = 12u;
 const SEPARATE_SHAFTS = true;
 //!include "common/air.wgsl"
+//!include "common/material.wgsl"
+//!include "common/noise.wgsl"
+//!include "common/cloud_projection.wgsl"
+//!include "common/cloud_light.wgsl"
 //!include "common/celestial.wgsl"
 
 @compute @workgroup_size(8, 8, 1)
@@ -56,7 +60,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let stars = sample_stars(view);
         let sun_disc = solar_disc(view, sun_dir(), atmo.solar_irradiance_alt.rgb);
         let celestials = composite_planet_impostors(view, sun_disc);
-        let color = evaluate_atmosphere_sky(view, stars, celestials);
+        let color = evaluate_atmosphere_sky(view, stars, celestials, pos_depth.x);
         textureStore(hdr_out, coord, vec4<f32>(half_radiance(color), 1.0));
         return;
     }

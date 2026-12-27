@@ -40,8 +40,8 @@ pub use atmosphere::{
     AtmosphereComposition, AtmosphereGpu, AtmosphereSystem, CLOUD_BASE_NOISE_SIZE,
     CLOUD_DETAIL_NOISE_SIZE, DEFAULT_STARFIELD_SEED, DEFAULT_WEATHER_MAP_SIZE,
     EARTH_RAYLEIGH_BETA_M1, EARTH_SURFACE_PRESSURE_PA, FROXEL_DEPTH, FROXEL_HEIGHT, FROXEL_WIDTH,
-    MULTISCATTER_LUT_SIZE, PlanetAtmosphereConfig, PlanetSurfaceMap, STARFIELD_FACE_SIZE,
-    TRANSMITTANCE_LUT_HEIGHT, TRANSMITTANCE_LUT_WIDTH, WeatherTexel,
+    MULTISCATTER_LUT_SIZE, PlanetAtmosphereConfig, PlanetSurfaceMap, PlanetSurfaceRegion,
+    STARFIELD_FACE_SIZE, TRANSMITTANCE_LUT_HEIGHT, TRANSMITTANCE_LUT_WIDTH, WeatherTexel,
 };
 pub use chunk_gpu::{ChunkGpu, ChunkGpuManager, ChunkUpload};
 pub use context::{RenderContext, SurfaceConfig};

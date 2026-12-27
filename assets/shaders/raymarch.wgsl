@@ -127,6 +127,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         hit = trace_water_medium(origin, ray_dir, MAX_WATER_TRACE_DIST);
     } else {
         hit = trace_scene(origin, ray_dir, RAY_MAX_DISTANCE);
+        // On a miss, x carries the resident scene exit to the sky pass.
+        pos_depth.x = hit.distance;
     }
 
     var motion = vec2<f32>(0.0, 0.0);

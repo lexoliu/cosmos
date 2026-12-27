@@ -1427,7 +1427,10 @@ fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> R
         voxel = adjacent_voxel(cell, sample.skip, origin_frac + dir * t, origin_cell, crossing.normal);
     }
 
-    return scene_ray_miss();
+    // Record the extent of resident empty space for the distant terrain pass.
+    var miss = scene_ray_miss();
+    miss.distance = select(0.0, scene_box.t_exit, scene_box.t_enter <= 0.0);
+    return miss;
 }
 
 /// Fast opaque-occluder-only visibility ray for ReSTIR GI spatial shifts

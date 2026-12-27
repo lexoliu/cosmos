@@ -599,6 +599,88 @@ fn relief_moves_the_horizon_and_surface_data_expires_when_the_planet_changes() {
 }
 
 #[test]
+fn regional_canopy_resolves_a_narrow_ridge_and_expires_with_the_planet() {
+    use cosmos_core::biome::{PlantLayer, SurfaceColumn};
+    use cosmos_render::PlanetSurfaceRegion;
+
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 96, 64);
+    let mut palette = water_and_scene_palette();
+    palette[1].albedo_roughness = [0.35, 0.05, 0.05, 0.9];
+    palette[2].albedo_roughness = [0.04, 0.42, 0.08, 0.8];
+    presenter.upload_material_palette(d, q, &palette);
+    presenter.set_temporal_upscaling_enabled(false);
+    let world = PlanetAtmosphereConfig::airless();
+    presenter.set_atmosphere(world);
+    presenter.set_camera_origin(0, 20, 0);
+    presenter.set_camera_offset(0.0, 0.0, 0.0);
+    presenter.set_camera_angles(0.0, -0.08);
+    presenter.set_camera_fov_degrees(60.0);
+    presenter.set_sun_direction(0.0, 0.8, 0.6);
+    let globe = cosmos_render::PlanetSurfaceMap::from_sampler(|_| ([0.35, 0.05, 0.05], 0.0));
+    presenter.upload_planet_surface(q, &globe);
+    // On this sphere the level horizon dips 0.14 radians. A six-metre
+    // band of 19 m crowns 100 m ahead should break the eastern skyline.
+    let edge = PlanetSurfaceRegion::EDGE as usize;
+    let mut samples = vec![
+        SurfaceColumn {
+            material: 1,
+            elevation_m: 0.0,
+            wood: PlantLayer::default(),
+            leaves: PlantLayer::default(),
+        };
+        edge * edge
+    ];
+    for row in edge / 2 + 98..edge / 2 + 104 {
+        for x in edge / 2..edge {
+            samples[row * edge + x].leaves = PlantLayer {
+                material: 2,
+                top_m: 19,
+                mask: 0xff,
+            };
+        }
+    }
+    let region = PlanetSurfaceRegion::new([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0]], &samples);
+    presenter.upload_surface_region(q, &region);
+    let (w, h, frame) = presenter.render_and_readback_hdr_buffer(d, q);
+    let config = ReferenceConfig::default()
+        .with_resolution(w, h)
+        .with_spp(4)
+        .with_max_bounces(1);
+    let reference = ReferenceRenderer::new(d)
+        .render_presenter_scene(d, q, &presenter, &config)
+        .expect("complete reference frame");
+    let crown = mean_rgb(&frame, w, 54, 31, 67, 33);
+    let traced = mean_rgb(&reference.pixels, w, 54, 31, 67, 33);
+    let sky = mean_rgb(&frame, w, 29, 31, 42, 33);
+    assert!(
+        crown[1] > 0.15 && crown[1] > 3.0 * crown[0],
+        "crown {crown:?}"
+    );
+    assert!(sky[1] < 0.1 * crown[1], "sky {sky:?}");
+    let gap = mean_rgb(&frame, w, 54, 39, 67, 41);
+    assert!(
+        gap[0] > 3.0 * gap[1] && gap[0] > 0.1,
+        "ground under crown {gap:?}"
+    );
+    assert!(
+        (crown[1] / traced[1] - 1.0).abs() < 0.1,
+        "{crown:?} vs {traced:?}"
+    );
+
+    presenter.set_atmosphere(PlanetAtmosphereConfig {
+        planet_center_m: [0, -3000, 0],
+        ..world
+    });
+    presenter.set_atmosphere(world);
+    presenter.upload_planet_surface(q, &globe);
+    let (_, _, bare) = presenter.render_and_readback_hdr_buffer(d, q);
+    let switched = mean_rgb(&bare, w, 54, 31, 67, 33);
+    assert!(switched[1] < 0.1 * crown[1], "stale region {switched:?}");
+}
+
+#[test]
 fn clouds_cumulus_weather_map_and_multi_scattering() {
     let gpu = shared_test_gpu();
     let mut presenter =

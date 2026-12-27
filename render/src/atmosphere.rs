@@ -114,6 +114,13 @@ pub struct PlanetAtmosphereConfig {
     pub cloud_density_scale: f32,
 }
 
+// Incident starlight before atmospheric extinction, in renderer radiance
+// units. The starter atmosphere transmits approximately [10.8, 9.8, 8.2]
+// at zenith. Planet colours come from the intervening gas and aerosols.
+// Preserve the stellar spectrum of the Earth-like preset and normalize
+// its power to the daylight calibration used by the light table.
+const STELLAR_IRRADIANCE: [f32; 3] = [6.4 * 1.86, 6.1 * 1.86, 5.7 * 1.86];
+
 impl Default for PlanetAtmosphereConfig {
     fn default() -> Self {
         Self::earth_like()
@@ -133,7 +140,7 @@ impl PlanetAtmosphereConfig {
             surface_pressure_pa: EARTH_SURFACE_PRESSURE_PA,
             composition: AtmosphereComposition::EarthLike,
             ground_albedo: 0.25,
-            solar_irradiance: [6.4, 6.1, 5.7],
+            solar_irradiance: STELLAR_IRRADIANCE,
             wind_velocity_m_s: [4.5, 0.0, 2.0],
             cloud_base_altitude_m: 900.0,
             cloud_top_altitude_m: 2_200.0,
@@ -153,7 +160,7 @@ impl PlanetAtmosphereConfig {
             surface_pressure_pa: 82_000.0,
             composition: AtmosphereComposition::Desert,
             ground_albedo: 0.35,
-            solar_irradiance: [6.8, 6.1, 5.2],
+            solar_irradiance: STELLAR_IRRADIANCE,
             wind_velocity_m_s: [9.0, 0.0, 3.5],
             cloud_base_altitude_m: 1_200.0,
             cloud_top_altitude_m: 2_100.0,
@@ -173,7 +180,7 @@ impl PlanetAtmosphereConfig {
             surface_pressure_pa: 68_000.0,
             composition: AtmosphereComposition::Frozen,
             ground_albedo: 0.55,
-            solar_irradiance: [5.8, 6.0, 6.4],
+            solar_irradiance: STELLAR_IRRADIANCE,
             wind_velocity_m_s: [7.0, 0.0, -4.0],
             cloud_base_altitude_m: 700.0,
             cloud_top_altitude_m: 1_700.0,
@@ -193,7 +200,7 @@ impl PlanetAtmosphereConfig {
             surface_pressure_pa: 185_000.0,
             composition: AtmosphereComposition::Volcanic,
             ground_albedo: 0.12,
-            solar_irradiance: [6.6, 5.8, 4.8],
+            solar_irradiance: STELLAR_IRRADIANCE,
             wind_velocity_m_s: [11.0, 0.0, 6.0],
             cloud_base_altitude_m: 600.0,
             cloud_top_altitude_m: 2_400.0,
@@ -214,7 +221,7 @@ impl PlanetAtmosphereConfig {
             surface_pressure_pa: 0.0,
             composition: AtmosphereComposition::Airless,
             ground_albedo: 0.15,
-            solar_irradiance: [6.4, 6.1, 5.7],
+            solar_irradiance: STELLAR_IRRADIANCE,
             wind_velocity_m_s: [0.0, 0.0, 0.0],
             cloud_base_altitude_m: 0.0,
             cloud_top_altitude_m: 0.0,
@@ -465,6 +472,94 @@ pub struct AtmosphereGpu {
     /// `x` = cloud base altitude (m), `y` = cloud top altitude (m),
     /// `z` = coverage bias, `w` = density multiplier.
     pub cloud_shell: [f32; 4],
+}
+
+impl AtmosphereGpu {
+    // Spectral irradiance normal to the solar beam, before surface projection.
+    // Use the same density profiles as the transmittance LUT. Only one ray is
+    // needed per frame, so scene passes need neither a texture read nor a
+    // separate atmospheric integration at each visible point.
+    pub(crate) fn sunlight(&self, elevation: f32) -> [f32; 3] {
+        const INTERVALS: u8 = 24;
+        let [red, green, blue, altitude] = self.solar_irradiance_alt;
+        let sun = [red, green, blue];
+        let ground = self.planet_center_radius[3];
+        let radius = ground + altitude;
+        let [top, rayleigh_h, mie_h, _] = self.atmo_radii_scales;
+        let horizon = -(ground / radius)
+            .mul_add(-(ground / radius), 1.0)
+            .max(0.0)
+            .sqrt();
+        // The solar disc takes two angular radii to clear the limb.
+        let arc = crate::restir::SUN_ANGULAR_RADIUS_RAD;
+        let visible = (0.5 + (elevation - horizon) / (2.0 * arc)).clamp(0.0, 1.0);
+        if visible <= 0.0 {
+            return [0.0; 3];
+        }
+        if self.rayleigh_scattering[3] == 0.0 {
+            return sun.map(|channel| visible * channel);
+        }
+
+        let projected = radius * elevation;
+        let disc = projected.mul_add(projected, (top - radius) * (top + radius));
+        if disc <= 0.0 {
+            return sun.map(|channel| visible * channel);
+        }
+        let half_chord = disc.sqrt();
+        let start = (-projected - half_chord).max(0.0);
+        let end = (-projected + half_chord).max(0.0);
+        // Quadratic spacing resolves the thin aerosol layer near the ground.
+        // Split a grazing chord at closest approach to sample both halves.
+        let tangent = (-projected).clamp(start, end);
+        let mut column = [0.0_f32; 3];
+        for extent in [start - tangent, end - tangent] {
+            if extent == 0.0 {
+                continue;
+            }
+            let mut previous = tangent;
+            for step in 1..=INTERVALS {
+                let u = f32::from(step) / f32::from(INTERVALS);
+                let edge = extent.mul_add(u * u, tangent);
+                let ds = (edge - previous).abs();
+                let distance = f32::midpoint(previous, edge);
+                let r = distance
+                    .mul_add(2.0f32.mul_add(projected, distance), radius * radius)
+                    .max(0.0)
+                    .sqrt();
+                let height = (r - ground).max(0.0);
+                let ozone = (1.0 - (height / (top - ground) - 0.4).abs() / 0.25).max(0.0);
+                column[0] = ds.mul_add((-height / rayleigh_h).exp(), column[0]);
+                column[1] = ds.mul_add((-height / mie_h).exp(), column[1]);
+                column[2] = ds.mul_add(ozone, column[2]);
+                previous = edge;
+            }
+        }
+        std::array::from_fn(|i| {
+            let optical_depth = self.rayleigh_scattering[i].mul_add(
+                column[0],
+                self.mie_scattering_extinction[3]
+                    .mul_add(column[1], self.ozone_absorption_ground[i] * column[2]),
+            );
+            visible * sun[i] * (-optical_depth).exp()
+        })
+    }
+
+    // Relative single-scattered sky energy for the analytical secondary-ray
+    // dome. The full view still integrates the Bruneton LUTs. No atmosphere
+    // means no diffuse sky illumination on a body in vacuum.
+    pub(crate) fn sky_filter(&self) -> [f32; 3] {
+        let [_, rayleigh_h, mie_h, _] = self.atmo_radii_scales;
+        let altitude = self.solar_irradiance_alt[3];
+        let rayleigh = rayleigh_h * (-altitude / rayleigh_h).exp();
+        let mie = mie_h * (-altitude / mie_h).exp();
+        std::array::from_fn(|i| {
+            let tau = self.rayleigh_scattering[i]
+                .mul_add(rayleigh, self.mie_scattering_extinction[i] * mie);
+            let reference = EARTH_REFERENCE_SCALE_HEIGHT_M * EARTH_RAYLEIGH_BETA_M1[i];
+            let energy = self.solar_irradiance_alt[i] / STELLAR_IRRADIANCE[i];
+            energy * (-tau).exp_m1() / (-reference).exp_m1()
+        })
+    }
 }
 
 /// CPU weather field cell uploaded to the volumetric cloud pass.
@@ -1341,6 +1436,14 @@ impl AtmosphereSystem {
         &self.multiscatter_view
     }
 
+    pub(crate) const fn froxel_views(&self) -> &[wgpu::TextureView; 2] {
+        &self.froxel_views
+    }
+
+    pub(crate) const fn froxel_index(&self) -> usize {
+        self.froxel_index
+    }
+
     /// Texture view for the current ping-pong 160×90×64 temporal froxel volume.
     #[must_use]
     pub const fn active_froxel_view(&self) -> &wgpu::TextureView {
@@ -1490,6 +1593,26 @@ const fn storage_3d_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::Bi
 #[cfg(test)]
 mod tests {
     use super::{AtmosphereComposition, AtmosphereGpu, PlanetAtmosphereConfig, WeatherTexel};
+
+    #[test]
+    fn atmosphere_filters_the_direct_beam_and_the_indirect_sky() {
+        let eye = [0, 0, 0];
+        let atmosphere = PlanetAtmosphereConfig::earth_like();
+        let air = atmosphere.to_gpu(eye, [0.0; 3]);
+        let noon = air.sunlight(1.0);
+        let low = air.sunlight(0.06);
+        for i in 0..3 {
+            assert!(low[i] < noon[i] && noon[i] < atmosphere.solar_irradiance[i]);
+        }
+        assert!(low[0] / low[2] > noon[0] / noon[2]);
+        assert_eq!(air.sunlight(-0.1), [0.0; 3]);
+        assert!(air.sky_filter().into_iter().all(|c| c > 0.0));
+        let vacuum = PlanetAtmosphereConfig::airless();
+        let space = vacuum.to_gpu(eye, [0.0; 3]);
+        assert_eq!(space.sky_filter(), [0.0; 3]);
+        assert_eq!(space.sunlight(0.05), vacuum.solar_irradiance);
+        assert_eq!(space.sunlight(1.0), vacuum.solar_irradiance);
+    }
 
     #[test]
     fn atmosphere_gpu_layout_is_128_bytes() {

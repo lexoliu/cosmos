@@ -91,8 +91,8 @@ fn setup_world_presenter(
         width,
         height,
     );
-    presenter.set_render_scale(&gpu.device, &gpu.queue, RenderScale::full());
-    presenter.set_quality(QualityTier::HIGH, &gpu.queue);
+    presenter.set_render_scale(&gpu.device, RenderScale::full());
+    presenter.set_quality(QualityTier::HIGH);
     presenter.set_camera_origin(
         i32::try_from(camera_origin.x).expect("camera x overflowed i32"),
         i32::try_from(camera_origin.y).expect("camera y overflowed i32"),

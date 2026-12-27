@@ -74,6 +74,11 @@ struct Params {
     target_voxel_active: u32,
     local_up: vec3<f32>,
     wind_y: f32,
+    camera_voxel_from_center: vec3<f32>,
+    radial_frame: u32,
+    // The direct beam and diffuse scattering scale at the camera's altitude.
+    solar: vec3<f32>,
+    sky_filter: vec3<f32>,
 }
 
 /// Dynamic `VoxelBody` motion region for body-relative motion vector emission.

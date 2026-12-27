@@ -1,6 +1,7 @@
 //! Compute-only render graph, zero-allocation DRS texture pool, STBN sampling,
 //! temporal-spatial denoising, `ComputeTAAU`, and headless frame readback.
 
+mod bindings;
 #[cfg(all(target_os = "macos", feature = "metalfx"))]
 #[allow(unsafe_code)]
 mod metalfx;
@@ -117,12 +118,18 @@ pub(crate) struct Params {
     target_voxel_y: i32,
     target_voxel_z: i32,
     target_voxel_active: u32,
-    pub(crate) local_up: [f32; 3],
+    local_up: [f32; 3],
     wind_y: f32,
+    camera_voxel_from_center: [f32; 3],
+    radial_frame: u32,
+    solar: [f32; 3],
+    _solar_padding: f32,
+    sky_filter: [f32; 3],
+    _sky_padding: f32,
 }
 
 impl Params {
-    pub(crate) const fn for_reference(
+    pub(crate) fn for_reference(
         width: u32,
         height: u32,
         camera: &ReferenceCamera,
@@ -180,6 +187,13 @@ impl Params {
             target_voxel_active: 2,
             local_up: [0.0, 1.0, 0.0],
             wind_y: 0.0,
+            camera_voxel_from_center: [0.0; 3],
+            radial_frame: 0,
+            solar: crate::restir::SUN_RADIANCE
+                .map(|v| v * crate::restir::sun_strength_for_dir(camera.sun_direction)),
+            _solar_padding: 0.0,
+            sky_filter: [1.0; 3],
+            _sky_padding: 0.0,
         }
     }
 }
@@ -227,7 +241,7 @@ struct BloomMipParams {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 struct UpscaleParams {
     render_width: u32,
     render_height: u32,
@@ -432,6 +446,7 @@ impl ActiveSubExtents {
 /// inside these textures without destroying or reallocating any GPU texture.
 #[derive(Debug)]
 struct GraphTextures {
+    bindings: bindings::GraphBindings,
     allocated_width: u32,
     allocated_height: u32,
     /// Ping-pong current/previous `position_depth` (`rgba32float`).
@@ -785,6 +800,7 @@ impl GraphTextures {
             (mip0_h / 2).max(1),
         );
         Self {
+            bindings: bindings::GraphBindings::default(),
             allocated_width: width,
             allocated_height: height,
             pos_depth_views: [pd_a_view, pd_b_view],
@@ -1598,6 +1614,7 @@ pub struct ComputePresenter {
     denoise_strides: Vec<wgpu::Buffer>,
     /// Pre-allocated `ReSTIR` DI pass uniforms `[mode_0_temporal, mode_1_spatial]`.
     restir_di_params: [wgpu::Buffer; 2],
+    last_restir_params: Option<[RestirParams; 2]>,
     /// Pre-allocated `ReSTIR` GI pass uniforms `[mode_0_temporal, mode_1_spatial]`.
     restir_gi_params: [wgpu::Buffer; 2],
     /// Pre-allocated bloom mip sub-viewport parameter uniforms:
@@ -1672,6 +1689,7 @@ pub struct ComputePresenter {
     atmosphere_configured_explicitly: bool,
     last_final_hdr_is_b: bool,
     last_bloom_extents: Option<(u32, u32)>,
+    last_upscale_params: Option<UpscaleParams>,
 }
 
 const fn align_to(value: u32, alignment: u32) -> u32 {
@@ -1991,7 +2009,7 @@ impl ComputePresenter {
         let default_offset = [0.5, 1.62, 0.5];
         let default_angles = [0.0, 0.0];
 
-        let presenter = Self {
+        Self {
             format_kind,
             overlay_pipeline,
             overlay_bind_group_layout,
@@ -1999,6 +2017,7 @@ impl ComputePresenter {
             denoise_temporal_params,
             denoise_strides,
             restir_di_params: di_params_buffers,
+            last_restir_params: None,
             restir_gi_params: gi_params_buffers,
             bloom_down_params,
             bloom_up_params,
@@ -2066,10 +2085,8 @@ impl ComputePresenter {
             atmosphere_configured_explicitly: false,
             last_final_hdr_is_b: false,
             last_bloom_extents: None,
-        };
-        presenter.write_overlay_params(None);
-        presenter.write_upscale_params(None, false);
-        presenter
+            last_upscale_params: None,
+        }
     }
 
     fn should_use_taau(&self, preset: u32) -> bool {
@@ -2120,11 +2137,14 @@ impl ComputePresenter {
         clippy::cast_precision_loss,
         reason = "subtract integer planet coordinates before converting camera-relative metres"
     )]
-    pub(crate) fn local_up(&self) -> [f32; 3] {
+    fn camera_voxel_from_center(&self) -> [f32; 3] {
         let center = self.atmosphere.config().planet_center_m;
-        let relative: [f32; 3] = std::array::from_fn(|i| {
-            (i64::from(self.camera_origin[i]) - center[i]) as f32 + self.camera_offset[i]
-        });
+        std::array::from_fn(|i| (i64::from(self.camera_origin[i]) - center[i]) as f32)
+    }
+
+    fn local_up(&self) -> [f32; 3] {
+        let voxel = self.camera_voxel_from_center();
+        let relative: [f32; 3] = std::array::from_fn(|i| voxel[i] + self.camera_offset[i]);
         let distance = relative[0].hypot(relative[1]).hypot(relative[2]);
         if !self.atmosphere_configured_explicitly || distance == 0.0 {
             return [0.0, 1.0, 0.0];
@@ -2132,46 +2152,51 @@ impl ComputePresenter {
         relative.map(|v| v / distance)
     }
 
+    /// Keep path tracing and interactive transport at the same instant, including
+    /// moving cutouts in primary, shadow and indirect rays.
+    pub(crate) fn scene_params(&self, width: u32, height: u32, exposure: f32) -> Params {
+        let atmosphere = self.atmosphere.config();
+        let [wind_x, wind_y, wind_z] = if atmosphere.has_atmosphere {
+            atmosphere.wind_velocity_m_s
+        } else {
+            [0.0; 3]
+        };
+        // The leaf displacement field is calibrated for a 6 m/s breeze.
+        let speed = wind_x.hypot(wind_y).hypot(wind_z);
+        let local_up = self.local_up();
+        let dir = crate::restir::normalize_dir(self.sun_dir);
+        let elevation = dir[0].mul_add(
+            local_up[0],
+            dir[1].mul_add(local_up[1], dir[2] * local_up[2]),
+        );
+        let air = atmosphere.to_gpu(self.camera_origin, self.camera_offset);
+        Params {
+            solar: air.sunlight(elevation),
+            sky_filter: air.sky_filter(),
+            time_s: self.time_s,
+            water_material_id: self.water_material_id,
+            wind_x,
+            wind_y,
+            wind_z,
+            wind_strength: (speed / 6.0).min(2.0),
+            local_up,
+            camera_voxel_from_center: self.camera_voxel_from_center(),
+            radial_frame: u32::from(self.atmosphere_configured_explicitly),
+            ..Params::for_reference(width, height, &self.reference_camera(), exposure)
+        }
+    }
+
     fn build_params(&self) -> Params {
         let jitter = self.current_jitter(self.preset);
-        let atmo_cfg = self.atmosphere.config();
-        let (wind_x, wind_z, wind_strength) = if atmo_cfg.has_atmosphere {
-            let wx = atmo_cfg.wind_velocity_m_s[0];
-            let wz = atmo_cfg.wind_velocity_m_s[2];
-            let speed = wx.hypot(wz).hypot(atmo_cfg.wind_velocity_m_s[1]);
-            if speed > 1e-4 {
-                (wx, wz, (speed / 6.0).clamp(0.25, 2.0))
-            } else {
-                (0.0, 0.0, 0.0)
-            }
-        } else {
-            (0.0, 0.0, 0.0)
-        };
         Params {
-            width: self.render_width,
-            height: self.render_height,
             preset: self.preset,
             frame_index: self.frame_index,
-            exposure: self.exposure,
             shadow_taps: self.effective_shadow_taps(),
             denoise_passes: self.effective_denoise_passes(),
             motion_stride_words: self.graph_textures.motion_bytes_per_row / 4,
-            camera_x: self.camera_origin[0],
-            camera_y: self.camera_origin[1],
-            camera_z: self.camera_origin[2],
             history_valid: u32::from(self.history_valid && !self.pending_history_reset),
-            camera_frac_x: self.camera_offset[0],
-            camera_frac_y: self.camera_offset[1],
-            camera_frac_z: self.camera_offset[2],
             reflection_bounces: self.quality.reflection_bounces.max(1),
-            camera_yaw: self.camera_angles[0],
-            camera_pitch: self.camera_angles[1],
-            camera_fov_degrees: self.camera_fov_degrees,
             delta_time_s: self.delta_time_s,
-            sun_dir_x: self.sun_dir[0],
-            sun_dir_y: self.sun_dir[1],
-            sun_dir_z: self.sun_dir[2],
-            time_s: self.time_s,
             jitter_x: jitter[0],
             jitter_y: jitter[1],
             prev_jitter_x: self.prev_jitter[0],
@@ -2188,25 +2213,19 @@ impl ComputePresenter {
             prev_camera_pitch: self.prev_camera_angles[1],
             prev_camera_fov_degrees: self.prev_camera_fov_degrees,
             cloud_steps: self.effective_cloud_steps(),
-            water_material_id: self.water_material_id,
-            wind_x,
-            wind_z,
-            wind_strength,
             target_voxel_x: self.target_voxel.map_or(0, |v| v[0]),
             target_voxel_y: self.target_voxel.map_or(0, |v| v[1]),
             target_voxel_z: self.target_voxel.map_or(0, |v| v[2]),
-            local_up: self.local_up(),
-            wind_y: atmo_cfg.wind_velocity_m_s[1],
             target_voxel_active: u32::from(self.target_voxel.is_some())
                 | (u32::from(self.dynamic_bodies.active_body_count() > 0) << 1),
+            ..self.scene_params(self.render_width, self.render_height, self.exposure)
         }
     }
 
-    fn write_overlay_params(&self, queue: Option<&wgpu::Queue>) {
+    fn write_overlay_params(&self, queue: &wgpu::Queue) -> [f32; 3] {
         let params = self.build_params();
-        if let Some(queue) = queue {
-            queue.write_buffer(&self.overlay_params, 0, bytemuck::bytes_of(&params));
-        }
+        queue.write_buffer(&self.overlay_params, 0, bytemuck::bytes_of(&params));
+        params.solar
     }
 
     fn write_bloom_mip_params(&mut self, queue: &wgpu::Queue, extents: ActiveSubExtents) {
@@ -2233,7 +2252,7 @@ impl ComputePresenter {
         }
     }
 
-    fn write_upscale_params(&self, queue: Option<&wgpu::Queue>, taau_active: bool) {
+    fn write_upscale_params(&mut self, queue: &wgpu::Queue, taau_active: bool) {
         let (src_width, src_height) = if taau_active {
             (self.output_width, self.output_height)
         } else {
@@ -2247,14 +2266,15 @@ impl ComputePresenter {
             output_bytes_per_row: self.output_bytes_per_row,
             _padding: [0; 3],
         };
-        if let Some(queue) = queue {
+        if self.last_upscale_params != Some(params) {
+            self.last_upscale_params = Some(params);
             queue.write_buffer(&self.upscale_params, 0, bytemuck::bytes_of(&params));
         }
     }
 
     /// Reallocate fixed max-resolution render targets when the OS window
     /// resizes. Never called by DRS `RenderScale` adjustments within the supported range.
-    pub fn resize(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) {
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         let width = width.max(1);
         let height = height.max(1);
         if !self.upscaler.resize(device, width, height) {
@@ -2284,18 +2304,11 @@ impl ComputePresenter {
         self.pending_history_reset = true;
         self.prev_render_width = self.render_width;
         self.prev_render_height = self.render_height;
-        self.write_overlay_params(Some(queue));
-        let taau_active = self.should_use_taau(self.preset);
-        self.write_upscale_params(Some(queue), taau_active);
     }
 
     /// Set the sampling budget the graph runs at.
-    pub fn set_quality(&mut self, quality: QualityTier, queue: &wgpu::Queue) {
-        if self.quality == quality {
-            return;
-        }
+    pub const fn set_quality(&mut self, quality: QualityTier) {
         self.quality = quality;
-        self.write_overlay_params(Some(queue));
     }
 
     /// Current sampling quality tier.
@@ -2310,12 +2323,7 @@ impl ComputePresenter {
     ///
     /// Only when supersampling (`render_scale > 1.0`) exceeds the current
     /// pool capacity does the pool grow once to accommodate the higher bound.
-    pub fn set_render_scale(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        render_scale: RenderScale,
-    ) {
+    pub fn set_render_scale(&mut self, device: &wgpu::Device, render_scale: RenderScale) {
         if self.render_scale == render_scale {
             return;
         }
@@ -2343,10 +2351,6 @@ impl ComputePresenter {
             self.history_valid = false;
             self.upscaler.reset_history();
         }
-
-        self.write_overlay_params(Some(queue));
-        let taau_active = self.should_use_taau(self.preset);
-        self.write_upscale_params(Some(queue), taau_active);
     }
 
     /// Enable or disable temporal upscaling (`ComputeTAAU`). Enabled by default
@@ -2442,7 +2446,7 @@ impl ComputePresenter {
         let gpu_ms = self.gpu_timer.poll_gpu_frame_ms(device, queue);
         let control =
             controller.update_from_gpu_or_cpu_ms(gpu_ms, cpu_fallback_ms, self.frame_index);
-        self.set_render_scale(device, queue, control.render_scale);
+        self.set_render_scale(device, control.render_scale);
         self.sharpen_strength = control.sharpen_strength;
         self.sampling_budget_scale = control.sampling_budget_scale.clamp(0.5, 1.0);
         if control.reset_history {
@@ -3052,55 +3056,55 @@ impl ComputePresenter {
         ]
     }
 
-    fn sync_restir_uniforms(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    fn sync_restir_uniforms(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        solar: [f32; 3],
+    ) {
         if self.scene_arena_mutated_externally {
             self.light_table
                 .rebuild_from_scene_words(self.scene_arena.arena().words(), &self.cached_palette);
             self.scene_arena_mutated_externally = false;
         }
-        let light_table_changed = self.light_table.sync_local(
-            device,
-            queue,
-            &self.cached_palette,
-            self.sun_dir,
-            self.local_up(),
-        );
+        let light_table_changed =
+            self.light_table
+                .sync_local(device, queue, &self.cached_palette, self.sun_dir, solar);
         let spatial_taps = if self.quality.shadow_taps >= 8 { 5 } else { 3 };
         let truncated = u32::from(self.light_table.is_truncated());
         let changed_u32 = u32::from(light_table_changed);
         let di_stride = self.graph_textures.allocated_width;
         let gi_stride = (self.graph_textures.allocated_width / 2).max(1);
+        // Parameters change only when a pool grows, a tier changes or
+        // the set of light sources changes. The sun itself lives in the table.
+        let di = RestirParams {
+            mode: 0,
+            spatial_taps,
+            reservoir_stride: di_stride,
+            light_table_changed: changed_u32,
+            max_temporal_m: DEFAULT_DI_MAX_TEMPORAL_M,
+            initial_candidates: DEFAULT_DI_INITIAL_CANDIDATES,
+            light_table_truncated: truncated,
+            pad0: 0,
+        };
+        let gi = RestirParams {
+            reservoir_stride: gi_stride,
+            max_temporal_m: DEFAULT_GI_MAX_TEMPORAL_M,
+            initial_candidates: 1,
+            ..di
+        };
+        if self.last_restir_params == Some([di, gi]) {
+            return;
+        }
+        self.last_restir_params = Some([di, gi]);
         for mode in 0..2u32 {
-            let di_params = RestirParams {
-                mode,
-                spatial_taps,
-                reservoir_stride: di_stride,
-                light_table_changed: changed_u32,
-                max_temporal_m: DEFAULT_DI_MAX_TEMPORAL_M,
-                initial_candidates: DEFAULT_DI_INITIAL_CANDIDATES,
-                light_table_truncated: truncated,
-                pad0: 0,
-            };
-            queue.write_buffer(
-                &self.restir_di_params[mode as usize],
-                0,
-                bytemuck::bytes_of(&di_params),
-            );
-            let gi_params = RestirParams {
-                mode,
-                spatial_taps,
-                reservoir_stride: gi_stride,
-                light_table_changed: changed_u32,
-                max_temporal_m: DEFAULT_GI_MAX_TEMPORAL_M,
-                initial_candidates: 1,
-                light_table_truncated: truncated,
-                pad0: 0,
-            };
-            queue.write_buffer(
-                &self.restir_gi_params[mode as usize],
-                0,
-                bytemuck::bytes_of(&gi_params),
-            );
+            for (buffers, params) in [(&self.restir_di_params, di), (&self.restir_gi_params, gi)] {
+                queue.write_buffer(
+                    &buffers[mode as usize],
+                    0,
+                    bytemuck::bytes_of(&RestirParams { mode, ..params }),
+                );
+            }
         }
     }
 
@@ -3122,11 +3126,11 @@ impl ComputePresenter {
         self.preset = preset;
         let taau_active = self.should_use_taau(preset);
         let curr_jitter = self.current_jitter(preset);
-        self.write_overlay_params(Some(queue));
-        self.write_upscale_params(Some(queue), taau_active);
+        let solar = self.write_overlay_params(queue);
+        self.write_upscale_params(queue, taau_active);
 
         if is_scene_preset(preset) {
-            self.sync_restir_uniforms(device, queue);
+            self.sync_restir_uniforms(device, queue, solar);
         }
 
         let ts_span: Option<FrameTimestampSpan> = self.gpu_timer.begin_frame();
@@ -3236,9 +3240,10 @@ impl ComputePresenter {
             update_froxels,
         );
 
+        self.prepare_scene_bindings(device);
         let begin_ts =
             ts_span.and_then(|span| self.gpu_timer.query_set().map(|qs| (qs, span.begin_index)));
-        self.encode_scene_and_env_passes(device, encoder, extents, begin_ts, None);
+        self.encode_scene_and_env_passes(encoder, extents, begin_ts, None);
 
         // Particle emit -> S64/radial-gravity/wind update -> 16x16 tile bin ->
         // depth-sorted HDR composite (`hdr_c` -> `hdr_b`, preserving `hdr_a`
@@ -3292,10 +3297,10 @@ impl ComputePresenter {
         self.preset = preset;
         let taau_active = self.should_use_taau(preset);
         let curr_jitter = self.current_jitter(preset);
-        self.write_overlay_params(Some(queue));
-        self.write_upscale_params(Some(queue), taau_active);
+        let solar = self.write_overlay_params(queue);
+        self.write_upscale_params(queue, taau_active);
         if is_scene_preset(preset) {
-            self.sync_restir_uniforms(device, queue);
+            self.sync_restir_uniforms(device, queue, solar);
             let cam_origin = self.camera_origin_i64();
             let cam_offset = self.camera_offset;
             if self
@@ -3323,13 +3328,8 @@ impl ComputePresenter {
                 &self.overlay_params,
                 update_froxels,
             );
-            self.encode_scene_and_env_passes(
-                device,
-                &mut encoder,
-                extents,
-                None,
-                Some(&mut recorder),
-            );
+            self.prepare_scene_bindings(device);
+            self.encode_scene_and_env_passes(&mut encoder, extents, None, Some(&mut recorder));
             let curr_hist = self.history_index;
             let scene_buffer = self
                 .legacy_scene_words
@@ -3406,78 +3406,16 @@ impl ComputePresenter {
     )]
     fn encode_scene_and_env_passes(
         &self,
-        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         extents: ActiveSubExtents,
         begin_timestamp: Option<(&wgpu::QuerySet, u32)>,
         mut profiler: Option<&mut PassTimestampRecorder>,
     ) {
         let curr_hist = self.history_index;
-        let prev_hist = 1 - curr_hist;
-        let curr_pd_view = &self.graph_textures.pos_depth_views[curr_hist];
-        let prev_pd_view = &self.graph_textures.pos_depth_views[prev_hist];
-        let curr_nm_view = &self.graph_textures.normal_material_views[curr_hist];
-        let prev_nm_view = &self.graph_textures.normal_material_views[prev_hist];
-        let curr_gi_hist = &self.graph_textures.gi_history_views[curr_hist];
-        let prev_gi_hist = &self.graph_textures.gi_history_views[prev_hist];
-        let curr_refl_hist = &self.graph_textures.reflect_history_views[curr_hist];
-        let prev_refl_hist = &self.graph_textures.reflect_history_views[prev_hist];
-
-        let scene_buffer = self.active_scene_buffer();
-        let dyn_bodies_buf = self.dynamic_bodies.bodies_buffer();
-        let dyn_bvh_buf = self.dynamic_bodies.bvh_buffer();
-        let dyn_s64_buf = self.dynamic_bodies.s64_buffer();
-        let raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph raymarch bg"),
-            layout: &self.graph_pipelines.raymarch_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.probe.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.graph_textures.motion_pack.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: self.body_motions.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-
+        let bindings = self.graph_textures.bindings.scene[curr_hist]
+            .as_ref()
+            .expect("prepared scene bindings");
+        let denoise_passes = self.effective_denoise_passes() as usize;
         {
             let timestamp_writes = profiler.as_deref_mut().map_or_else(
                 || {
@@ -3494,7 +3432,7 @@ impl ComputePresenter {
                 timestamp_writes,
             });
             cpass.set_pipeline(&self.graph_pipelines.raymarch);
-            cpass.set_bind_group(0, &raymarch_bg, &[]);
+            cpass.set_bind_group(0, &bindings.raymarch, &[]);
             self.dispatch_render_xy(&mut cpass);
         }
 
@@ -3520,938 +3458,6 @@ impl ComputePresenter {
             },
         );
 
-        let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph shadow bg"),
-            layout: &self.graph_pipelines.shadow_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.shadow_mask_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-        let restir_di_temporal_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph restir_di temporal bg"),
-            layout: &self.graph_pipelines.restir_di_temporal_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.shadow_mask_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.motion_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(prev_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(prev_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: self.restir_di_params[0].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: self.graph_textures.di_reservoirs[prev_hist].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: self.graph_textures.di_reservoirs[curr_hist].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.di_active_tiles_views[curr_hist],
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: self.light_table.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 20,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.di_active_tiles_views[prev_hist],
-                    ),
-                },
-            ],
-        });
-        let restir_di_spatial_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph restir_di spatial bg"),
-            layout: &self.graph_pipelines.restir_di_spatial_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.shadow_mask_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.motion_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(prev_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(prev_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: self.restir_di_params[1].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: self.graph_textures.di_reservoirs[curr_hist].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: self.graph_textures.di_reservoirs_temp.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.di_out_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: self.light_table.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 19,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.surface_cache_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 20,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.di_active_tiles_views[curr_hist],
-                    ),
-                },
-            ],
-        });
-
-        let curr_half_nd = &self.graph_textures.half_nd_views[curr_hist];
-        let prev_half_nd = &self.graph_textures.half_nd_views[prev_hist];
-
-        let gi_temporal_res_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph gi temporal bg"),
-            layout: &self.graph_pipelines.gi_temporal_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.gi_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.motion_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(prev_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(prev_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: self.restir_gi_params[0].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: self.graph_textures.gi_reservoirs[prev_hist].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: self.graph_textures.gi_reservoirs[curr_hist].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: wgpu::BindingResource::TextureView(curr_half_nd),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: wgpu::BindingResource::TextureView(prev_half_nd),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: self.light_table.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-        let gi_spatial_res_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph gi spatial bg"),
-            layout: &self.graph_pipelines.gi_spatial_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.gi_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.motion_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(prev_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(prev_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: self.restir_gi_params[1].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: self.graph_textures.gi_reservoirs[curr_hist].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: self.graph_textures.gi_reservoirs_temp.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: wgpu::BindingResource::TextureView(curr_half_nd),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: self.light_table.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let make_denoise_bg = |label: &str,
-                               signal_in: &wgpu::TextureView,
-                               signal_out: &wgpu::TextureView,
-                               history_in: &wgpu::TextureView,
-                               denoise_params: &wgpu::Buffer| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &self.graph_pipelines.denoise_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.overlay_params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(signal_in),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(signal_out),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: denoise_params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(history_in),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.graph_textures.motion_view,
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::TextureView(prev_pd_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 9,
-                        resource: wgpu::BindingResource::TextureView(prev_nm_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 10,
-                        resource: wgpu::BindingResource::TextureView(curr_half_nd),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 11,
-                        resource: wgpu::BindingResource::TextureView(prev_half_nd),
-                    },
-                ],
-            })
-        };
-
-        let gi_temporal_bg = make_denoise_bg(
-            "graph denoise gi temporal bg",
-            &self.graph_textures.gi_view,
-            curr_gi_hist,
-            prev_gi_hist,
-            &self.denoise_temporal_params,
-        );
-
-        let denoise_passes = self.effective_denoise_passes();
-        let gi_spatial_bgs = (0..denoise_passes)
-            .map(|pass| {
-                let (source, destination) = if pass == 0 {
-                    (curr_gi_hist, &self.graph_textures.gi_denoised_view)
-                } else if pass.is_multiple_of(2) {
-                    (
-                        &self.graph_textures.gi_view,
-                        &self.graph_textures.gi_denoised_view,
-                    )
-                } else {
-                    (
-                        &self.graph_textures.gi_denoised_view,
-                        &self.graph_textures.gi_view,
-                    )
-                };
-                make_denoise_bg(
-                    "graph denoise gi spatial bg",
-                    source,
-                    destination,
-                    prev_gi_hist,
-                    &self.denoise_strides[pass as usize],
-                )
-            })
-            .collect::<Vec<_>>();
-
-        let reflect_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph reflect bg"),
-            layout: &self.graph_pipelines.reflect_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.reflect_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.surface_cache_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 19,
-                    resource: wgpu::BindingResource::TextureView(self.kulla_conty.e_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 20,
-                    resource: wgpu::BindingResource::TextureView(self.kulla_conty.e_avg_view()),
-                },
-            ],
-        });
-
-        let reflect_temporal_bg = make_denoise_bg(
-            "graph denoise reflect temporal bg",
-            &self.graph_textures.reflect_view,
-            curr_refl_hist,
-            prev_refl_hist,
-            &self.denoise_temporal_params,
-        );
-        let reflect_spatial_bg = make_denoise_bg(
-            "graph denoise reflect spatial bg",
-            curr_refl_hist,
-            &self.graph_textures.reflect_denoised_view,
-            prev_refl_hist,
-            &self.denoise_strides[0],
-        );
-
-        let sss_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph sss bg"),
-            layout: &self.graph_pipelines.sss_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.sss_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.shadow_mask_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let shade_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph shade bg"),
-            layout: &self.graph_pipelines.shade_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.di_out_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.gi_denoised_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.reflect_denoised_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_a_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.sss_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::TextureView(curr_half_nd),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.surface_cache_view,
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let water_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph water bg"),
-            layout: &self.graph_pipelines.water_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(curr_nm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_a_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_c_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: self.atmosphere.params_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.atmosphere.transmittance_view(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::Sampler(
-                        self.atmosphere.linear_clamp_sampler(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let atmosphere_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph atmosphere bg"),
-            layout: &self.graph_pipelines.atmosphere_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_c_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_b_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.planet_impostors.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.atmosphere.params_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.atmosphere.transmittance_view(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.atmosphere.multiscatter_view(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.atmosphere.active_froxel_view(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::TextureView(self.atmosphere.starfield_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::Sampler(
-                        self.atmosphere.linear_clamp_sampler(),
-                    ),
-                },
-            ],
-        });
-
-        let clouds_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph clouds bg"),
-            layout: &self.graph_pipelines.clouds_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_b_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.hdr_c_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.atmosphere.params_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.atmosphere.transmittance_view(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(self.atmosphere.weather_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(self.atmosphere.cloud_base_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.atmosphere.cloud_detail_view(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::Sampler(
-                        self.atmosphere.linear_clamp_sampler(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::Sampler(
-                        self.atmosphere.linear_repeat_sampler(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-            ],
-        });
-
-        let volumetric_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph volumetric bg"),
-            layout: &self.graph_pipelines.volumetric_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(curr_pd_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.vol_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.atmosphere.params_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.atmosphere.transmittance_view(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::Sampler(
-                        self.atmosphere.linear_clamp_sampler(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(self.stbn.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: self.material_palette.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: dyn_bodies_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: dyn_bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 18,
-                    resource: dyn_s64_buf.as_entire_binding(),
-                },
-            ],
-        });
-
         let mut dispatch_step = |encoder: &mut wgpu::CommandEncoder,
                                  label: &str,
                                  pipeline: &wgpu::ComputePipeline,
@@ -4472,7 +3478,13 @@ impl ComputePresenter {
         } else {
             &self.graph_pipelines.shadow
         };
-        dispatch_step(encoder, "shadow", shadow_pipeline, &shadow_bg, extents.full);
+        dispatch_step(
+            encoder,
+            "shadow",
+            shadow_pipeline,
+            &bindings.shadow,
+            extents.full,
+        );
         #[expect(clippy::cast_precision_loss)]
         let cam_world_m = [
             self.camera_origin[0] as f32 + self.camera_offset[0],
@@ -4506,7 +3518,7 @@ impl ComputePresenter {
                 encoder,
                 "restir_di_temporal",
                 &self.graph_pipelines.restir_di_temporal,
-                &restir_di_temporal_bg,
+                &bindings.restir_di_temporal,
                 extents.full,
             );
         }
@@ -4514,7 +3526,7 @@ impl ComputePresenter {
             encoder,
             "restir_di_spatial",
             &self.graph_pipelines.restir_di_spatial,
-            &restir_di_spatial_bg,
+            &bindings.restir_di_spatial,
             extents.full,
         );
         if self.history_valid && !self.pending_history_reset {
@@ -4523,14 +3535,14 @@ impl ComputePresenter {
                 encoder,
                 "gi_temporal_checker",
                 &self.graph_pipelines.gi_temporal_checker,
-                &gi_temporal_res_bg,
+                &bindings.gi_temporal_res,
                 half_checker,
             );
             dispatch_step(
                 encoder,
                 "gi_temporal_reproject",
                 &self.graph_pipelines.gi_temporal_reproject,
-                &gi_temporal_res_bg,
+                &bindings.gi_temporal_res,
                 half_checker,
             );
         } else {
@@ -4538,7 +3550,7 @@ impl ComputePresenter {
                 encoder,
                 "gi_temporal",
                 &self.graph_pipelines.gi_temporal,
-                &gi_temporal_res_bg,
+                &bindings.gi_temporal_res,
                 extents.half,
             );
         }
@@ -4546,17 +3558,17 @@ impl ComputePresenter {
             encoder,
             "gi_spatial",
             &self.graph_pipelines.gi_spatial,
-            &gi_spatial_res_bg,
+            &bindings.gi_spatial_res,
             extents.half,
         );
         dispatch_step(
             encoder,
             "denoise_gi_temporal",
             &self.graph_pipelines.denoise_temporal,
-            &gi_temporal_bg,
+            &bindings.gi_temporal,
             extents.half,
         );
-        for bg in &gi_spatial_bgs {
+        for bg in &bindings.gi_spatial[..denoise_passes] {
             dispatch_step(
                 encoder,
                 "denoise_gi_spatial",
@@ -4580,42 +3592,42 @@ impl ComputePresenter {
             encoder,
             "reflect",
             &self.graph_pipelines.reflect,
-            &reflect_bg,
+            &bindings.reflect,
             extents.half,
         );
         dispatch_step(
             encoder,
             "denoise_reflect_temporal",
             &self.graph_pipelines.denoise_temporal,
-            &reflect_temporal_bg,
+            &bindings.reflect_temporal,
             extents.half,
         );
         dispatch_step(
             encoder,
             "denoise_reflect_spatial",
             &self.graph_pipelines.denoise_spatial,
-            &reflect_spatial_bg,
+            &bindings.reflect_spatial,
             extents.half,
         );
         dispatch_step(
             encoder,
             "sss",
             &self.graph_pipelines.sss,
-            &sss_bg,
+            &bindings.sss,
             extents.half,
         );
         dispatch_step(
             encoder,
             "shade",
             &self.graph_pipelines.shade,
-            &shade_bg,
+            &bindings.shade,
             extents.full,
         );
         dispatch_step(
             encoder,
             "water",
             &self.graph_pipelines.water,
-            &water_bg,
+            &bindings.water,
             // Each 16x8 water workgroup covers two adjacent 8x8 tiles.
             (extents.full.0.div_ceil(2), extents.full.1),
         );
@@ -4623,62 +3635,40 @@ impl ComputePresenter {
             encoder,
             "atmosphere",
             &self.graph_pipelines.atmosphere,
-            &atmosphere_bg,
+            &bindings.atmosphere[self.atmosphere.froxel_index()],
             extents.full,
         );
         dispatch_step(
             encoder,
             "clouds",
             &self.graph_pipelines.clouds,
-            &clouds_bg,
+            &bindings.clouds,
             extents.full,
         );
         dispatch_step(
             encoder,
             "volumetric",
             &self.graph_pipelines.volumetric,
-            &volumetric_bg,
+            &bindings.volumetric,
             extents.quarter,
         );
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "explicit bind-group wiring for 64-bin exposure histogram, multi-mip bloom pyramid, and composite"
-    )]
     fn encode_post_passes(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         extents: ActiveSubExtents,
         particles_rendered: bool,
         mut profiler: Option<&mut PassTimestampRecorder>,
     ) {
-        let final_hdr_view = if particles_rendered {
-            &self.graph_textures.hdr_b_view
-        } else {
-            &self.graph_textures.hdr_c_view
-        };
+        self.prepare_post_bindings(device, particles_rendered);
+        let bindings = self.graph_textures.bindings.post[self.history_index]
+            [usize::from(particles_rendered)]
+        .as_ref()
+        .expect("prepared post bindings");
         // 1. 64-bin parallel log-luminance histogram + dt-scaled asymmetric pupil adaptation.
         encoder.clear_buffer(&self.exposure_histogram, 0, None);
-        let exposure_hist_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph exposure histogram bg"),
-            layout: &self.graph_pipelines.exposure_histogram_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(final_hdr_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.exposure_histogram.as_entire_binding(),
-                },
-            ],
-        });
         {
             let timestamp_writes = profiler
                 .as_deref_mut()
@@ -4688,35 +3678,17 @@ impl ComputePresenter {
                 timestamp_writes,
             });
             cpass.set_pipeline(&self.graph_pipelines.exposure_histogram);
-            cpass.set_bind_group(0, &exposure_hist_bg, &[]);
+            cpass.set_bind_group(0, &bindings.exposure_hist, &[]);
             cpass.dispatch_workgroups(extents.full.0.div_ceil(32), extents.full.1.div_ceil(32), 1);
         }
 
-        let exposure_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph exposure bg"),
-            layout: &self.graph_pipelines.exposure_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.exposure_state.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.exposure_histogram.as_entire_binding(),
-                },
-            ],
-        });
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("exposure_adapt"),
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.graph_pipelines.exposure);
-            cpass.set_bind_group(0, &exposure_bg, &[]);
+            cpass.set_bind_group(0, &bindings.exposure, &[]);
             cpass.dispatch_workgroups(1, 1, 1);
         }
 
@@ -4736,175 +3708,41 @@ impl ComputePresenter {
         };
 
         // 2. Tier-scaled 4/6-mip 13-tap bloom pyramid (`Standard = 4`, `High = 6`).
-        let bloom_mips = (self.quality.bloom_mips as usize).clamp(2, MAX_BLOOM_MIPS);
-        let bloom_extract_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph bloom_extract bg"),
-            layout: &self.graph_pipelines.bloom_extract_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(final_hdr_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.bloom_down_views[0],
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.exposure_state.as_entire_binding(),
-                },
-            ],
-        });
+        let bloom_mips = bindings.down.len() + 1;
         dispatch_step(
             encoder,
             "bloom_extract",
             &self.graph_pipelines.bloom_extract,
-            &bloom_extract_bg,
+            &bindings.bloom_extract,
             extents.bloom_mips[0],
         );
 
         for level in 0..(bloom_mips - 1) {
-            let down_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("graph bloom_downsample bg"),
-                layout: &self.graph_pipelines.bloom_downsample_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.graph_textures.bloom_down_views[level],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.graph_textures.bloom_down_views[level + 1],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.bloom_down_params[level].as_entire_binding(),
-                    },
-                ],
-            });
             dispatch_step(
                 encoder,
                 "bloom_downsample",
                 &self.graph_pipelines.bloom_downsample,
-                &down_bg,
+                &bindings.down[level],
                 extents.bloom_mips[level + 1],
             );
         }
 
         for level in (0..(bloom_mips - 1)).rev() {
-            let small_view = if level == bloom_mips - 2 {
-                &self.graph_textures.bloom_down_views[level + 1]
-            } else {
-                &self.graph_textures.bloom_up_views[level + 1]
-            };
-            let up_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("graph bloom_upsample bg"),
-                layout: &self.graph_pipelines.bloom_upsample_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(small_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.graph_textures.bloom_down_views[level],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.graph_textures.bloom_up_views[level],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.bloom_up_params[level].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::Sampler(
-                            self.atmosphere.linear_clamp_sampler(),
-                        ),
-                    },
-                ],
-            });
             dispatch_step(
                 encoder,
                 "bloom_upsample",
                 &self.graph_pipelines.bloom_upsample,
-                &up_bg,
+                &bindings.up[level],
                 extents.bloom_mips[level],
             );
         }
 
         // 3. Final HDR/LDR composite.
-        let curr_hist = self.history_index;
-        let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graph composite bg"),
-            layout: &self.graph_pipelines.composite_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(final_hdr_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.bloom_up_views[0],
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.graph_textures.vol_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.exposure_state.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&self.render_target_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.pos_depth_views[curr_hist],
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.graph_textures.normal_material_views[curr_hist],
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::Sampler(
-                        self.atmosphere.linear_clamp_sampler(),
-                    ),
-                },
-            ],
-        });
         dispatch_step(
             encoder,
             "composite",
             &self.graph_pipelines.composite,
-            &composite_bg,
+            &bindings.composite,
             extents.full,
         );
     }

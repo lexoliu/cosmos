@@ -110,7 +110,7 @@ impl RenderBenchmarkContext {
 
             let mut presenter =
                 ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Bgra8UnormSrgb, 640, 360);
-            presenter.set_render_scale(&gpu.device, &gpu.queue, RenderScale::full());
+            presenter.set_render_scale(&gpu.device, RenderScale::full());
             presenter.set_frame_index(0);
             presenter.set_camera_origin(
                 i32::try_from(camera_origin.x).expect("camera x overflowed i32"),

@@ -77,12 +77,11 @@ fn load_gi_primary(half_coord: vec2<i32>, full_limit: vec2<i32>) -> GiPrimaryPoi
     }
     let nm = textureLoad(normal_material_in, read_coord, 0);
     let mat = unpack_gbuffer_material(nm.w);
-    if (mat == params.water_material_id && material_opacity_of(mat) < 0.95) {
+    if (is_liquid_water(mat)) {
         return GiPrimaryPoint(false, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.0, vec3<f32>(0.0));
     }
     let n_v = restir_safe_normal(nm.xyz);
-    let uv = jittered_screen_uv(vec2<u32>(read_coord));
-    let x_v = camera_origin() + view_ray(uv) * pd.w;
+    let x_v = camera_origin() + pd.xyz;
     return GiPrimaryPoint(true, x_v, n_v, pd.w, pd.xyz);
 }
 
@@ -193,7 +192,7 @@ fn eval_bounce_radiance(
     material: u32,
     rnd_emissive: vec4<f32>,
 ) -> vec3<f32> {
-    let hit_albedo = bounce_color(material, x_s);
+    let hit_albedo = bounce_color(material, x_s, n_s);
     let hit_metallic = material_metallic_of(material);
     let hit_diffuse = hit_albedo * (1.0 - hit_metallic) * (1.0 - fresnel_avg(surface_f0(material, hit_albedo)));
     let eps = max(2e-3, length(x_s - camera_origin()) * 2e-5);
@@ -415,15 +414,14 @@ fn run_gi_initial_temporal(
     }
     let nm = textureLoad(normal_material_in, read_full, 0);
     let mat = unpack_gbuffer_material(nm.w);
-    if (mat == params.water_material_id && material_opacity_of(mat) < 0.95) {
+    if (is_liquid_water(mat)) {
         textureStore(half_nd_out, coord, vec4<f32>(0.0));
         gi_reservoirs_out[out_idx] = restir_empty_gi_reservoir();
         return;
     }
     let n_v = restir_safe_normal(nm.xyz);
     textureStore(half_nd_out, coord, vec4<f32>(n_v, pd.w));
-    let uv_full = jittered_screen_uv(vec2<u32>(read_full));
-    let x_v = camera_origin() + view_ray(uv_full) * pd.w;
+    let x_v = camera_origin() + pd.xyz;
     let p = GiPrimaryPoint(true, x_v, n_v, pd.w, pd.xyz);
 
     var prev = restir_empty_gi_reservoir();
@@ -521,7 +519,7 @@ fn run_gi_reproject_only(
     }
     let nm = textureLoad(normal_material_in, read_full, 0);
     let mat = unpack_gbuffer_material(nm.w);
-    if (mat == params.water_material_id && material_opacity_of(mat) < 0.95) {
+    if (is_liquid_water(mat)) {
         textureStore(half_nd_out, coord, vec4<f32>(0.0));
         gi_reservoirs_out[out_idx] = restir_empty_gi_reservoir();
         return;

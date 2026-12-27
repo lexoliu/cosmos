@@ -27,12 +27,6 @@
 //!include "common/noise.wgsl"
 //!include "common/brdf.wgsl"
 
-fn is_liquid_water(material: u32) -> bool {
-    return material != 0u
-        && material == params.water_material_id
-        && material_opacity_of(material) < 0.95;
-}
-
 fn ao_occluder_weight(world: vec3<i32>, cache: ptr<function, ChunkCache>) -> f32 {
     let mat = sample_scene_cached_lod(world, cache, SCENE_LOD_L2).material;
     if (mat == 0u) {
@@ -113,6 +107,7 @@ fn upsample_half_lighting(
     coord: vec2<i32>,
     centre_depth: f32,
     centre_normal: vec3<f32>,
+    incidence: f32,
     need_reflect: bool,
     need_sss: bool,
 ) -> HalfLighting {
@@ -128,7 +123,10 @@ fn upsample_half_lighting(
     var refl_acc = vec3<f32>(0.0);
     var sss_acc = vec3<f32>(0.0);
     var weight_sum = 0.0;
-    let inv_depth = 1.0 / max(centre_depth, 0.25);
+    // Project the depth difference onto the surface normal. Neighbouring
+    // rays on the same plane differ by at most the pixel diagonal, plus
+    // half-float rounding of the stored ray length.
+    let tolerance = pixel_radius_m(centre_depth) * 3.0 + centre_depth * 0.0005;
 
     for (var i = 0; i < span.x * span.y; i += 1) {
         let half_tap = lo + vec2<i32>(i % span.x, i / span.x);
@@ -139,8 +137,8 @@ fn upsample_half_lighting(
         let n_dot = max(dot(centre_normal, tap_nd.xyz), 0.0);
         let n2 = n_dot * n_dot;
         let n4 = n2 * n2;
-        let depth_rel = abs(tap_nd.w - centre_depth) * inv_depth;
-        let w = (n4 * n4) * exp(-depth_rel * 12.0);
+        let separation = abs(tap_nd.w - centre_depth) * incidence;
+        let w = (n4 * n4) * (1.0 - smoothstep(tolerance, 2.0 * tolerance, separation));
         if (w > 1e-4) {
             gi_acc += textureLoad(gi_in, half_tap, 0).rgb * w;
             if (need_reflect) {
@@ -153,7 +151,9 @@ fn upsample_half_lighting(
         }
     }
     if (weight_sum > 1e-4) {
-        let inv_w = 1.0 / weight_sum;
+        // Fade the last incompatible tap instead of amplifying a sliver of
+        // background irradiance to full intensity at a silhouette.
+        let inv_w = 1.0 / max(weight_sum, 0.25);
         return HalfLighting(gi_acc * inv_w, refl_acc * inv_w, sss_acc * inv_w);
     }
     // No compatible neighbour on this surface. Do not leak light through it.
@@ -215,7 +215,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // and subsurface scattering (reads 8 B/texel `half_nd_in` once per tap).
     let need_reflect = metallic > 0.0 || material_roughness_of(material) < 0.5;
     let need_sss = material_subsurface_of(material) > 0.01;
-    let half_lit = upsample_half_lighting(coord, pos_depth.w, geometric, need_reflect, need_sss);
+    let half_lit = upsample_half_lighting(coord, pos_depth.w, geometric, abs(dot(geometric, v)), need_reflect, need_sss);
 
     // Half-resolution ReSTIR GI (denoised) — zero fake unoccluded sky ambient so
     // sealed underground caves with zero emitters remain genuinely dark.

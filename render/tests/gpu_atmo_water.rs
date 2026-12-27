@@ -152,7 +152,14 @@ fn water_and_scene_palette() -> Vec<MaterialGpu> {
     ]
 }
 
-fn mean_rgb(pixels: &[[f32; 4]], width: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> [f32; 3] {
+fn mean_rgb<const CHANNELS: usize>(
+    pixels: &[[f32; CHANNELS]],
+    width: u32,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> [f32; 3] {
     let mut sum = [0.0f64; 3];
     let mut n = 0u64;
     for y in y0..y1 {
@@ -286,6 +293,37 @@ fn atmosphere_noon_sunset_and_distinct_planet_luts() {
     assert!(
         far_col[2] > near_col[2] + 0.015,
         "160x90x64 froxel aerial perspective must add blue distance haze to far geometry: near={near_col:?}, far={far_col:?}"
+    );
+}
+
+#[test]
+fn daylight_masks_the_star_catalogue_but_night_keeps_it_visible() {
+    let gpu = shared_test_gpu();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 128, 96);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+    presenter.set_camera_origin(0, 20, 0);
+    presenter.set_camera_angles(0.0, 0.8);
+    let mut contrast = |sun_height| {
+        presenter.set_sun_direction(0.0, sun_height, 0.0);
+        presenter.set_starfield_seed(&gpu.queue, 7);
+        let (_, _, a) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+        presenter.set_starfield_seed(&gpu.queue, 23);
+        let (_, _, b) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| (a[2] - b[2]).abs())
+            .fold(0.0, f32::max)
+    };
+    assert!(
+        contrast(1.0) < 1e-4,
+        "stellar peaks leaked into the daytime sky"
+    );
+    assert!(
+        contrast(-1.0) > 0.05,
+        "the night sky lost its visible stars"
     );
 }
 
@@ -514,6 +552,32 @@ fn water_flat_waves_fresnel_depth_refraction_and_tir() {
         "deep water must exhibit characteristic blue-green tint, got {deep_col:?}"
     );
 
+    // Independently sample both dielectric lobes and multiple bed bounces.
+    // Compare mean radiance over a patch wider than the caustic pattern.
+    let path_tracer = cosmos_render::ReferenceRenderer::new(&gpu.device);
+    let config = cosmos_render::ReferenceConfig::default()
+        .with_resolution(w, h)
+        .with_spp(32)
+        .with_max_bounces(5);
+    let reference =
+        path_tracer.render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &config);
+    assert!(reference.all_finite());
+    let near = mean_rgb(&reference.pixels, w, 14, 24, 38, 48);
+    let far = mean_rgb(&reference.pixels, w, 58, 24, 82, 48);
+    assert!(
+        near[0] > 1.8 * far[0] && far[2] > 1.5 * far[0],
+        "reference water must expose the bed under shallow water and absorb red at depth: {near:?} {far:?}"
+    );
+    for (lit, traced) in [(shallow_col, near), (deep_col, far)] {
+        let ratio =
+            cosmos_render::reference::luminance(lit) / cosmos_render::reference::luminance(traced);
+        // A half stop allows for path noise and unresolved small-scale waves.
+        assert!(
+            ratio.log2().abs() < 0.5,
+            "tank radiance diverged: real-time={lit:?}, traced={traced:?}"
+        );
+    }
+
     // 2. water_flat vs windy radial Gerstner waves: adding strong wind + advancing time
     //    visibly perturbs wave slopes and surface reflection/refraction.
     presenter.set_wind_velocity([14.0, 0.0, 6.0]);
@@ -637,6 +701,26 @@ fn water_receives_shadows_and_underwater_snell_respects_overhead_geometry() {
         sky_lum > roof_lum * 2.0 && sky_lum > 0.25,
         "underwater Snell's window must refract overhead geometry occlusion instead of leaking open sky through roofs: roof={under_roof:?}, open_sky={under_sky:?}"
     );
+}
+
+#[test]
+fn open_sky_extinction_is_independent_of_the_occlusion_jitter() {
+    let gpu = shared_test_gpu();
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Bgra8UnormSrgb, 128, 96);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+    presenter.set_camera_angles(0.0, 0.2);
+    presenter.set_sun_direction(0.0, 0.2, -0.98);
+    let (_, _, before) = presenter.render_and_readback_volumetric(&gpu.device, &gpu.queue);
+    presenter.set_frame_index(7);
+    let (_, _, after) = presenter.render_and_readback_volumetric(&gpu.device, &gpu.queue);
+    assert!(before.iter().any(|p| p[0] > 0.01));
+    for (a, b) in before.iter().zip(after) {
+        for channel in 0..3 {
+            assert!((a[channel] - b[channel]).abs() < 1e-4, "{a:?} -> {b:?}");
+        }
+    }
 }
 
 #[test]
@@ -873,10 +957,10 @@ fn bloom_emission_tier_scaled_and_composite_hdr_without_shader_f16() {
     presenter.reset_exposure(&gpu.queue, 1.0);
 
     // High tier (6-mip 13-tap pyramid) vs Standard tier (4-mip 13-tap pyramid).
-    presenter.set_quality(QualityTier::STANDARD, &gpu.queue);
+    presenter.set_quality(QualityTier::STANDARD);
     let (bw, bh, bloom_std) = presenter.render_and_readback_bloom(&gpu.device, &gpu.queue);
 
-    presenter.set_quality(QualityTier::HIGH, &gpu.queue);
+    presenter.set_quality(QualityTier::HIGH);
     let (_, _, bloom_high) = presenter.render_and_readback_bloom(&gpu.device, &gpu.queue);
 
     // Core bloom is bright above threshold; halo ring outside the 2x2 beacon has non-zero glow.
@@ -1027,52 +1111,27 @@ fn night_sky_renders_lunar_phases_star_occultation_and_milky_way() {
         atmosphere_intensity: 0.0,
     };
     let moon = PlanetImpostorGpu::from_desc(&moon_desc, [0, 20, 0], [0.5, 1.62, 0.5]);
-    presenter.upload_planet_impostors(&gpu.device, &gpu.queue, &[moon]);
-
-    // Measure net lunar disc radiance above the local sky background so twilight
-    // atmospheric inscatter on the sunward horizon never skews phase comparisons.
-    let net_disc_energy = |hdr: &[[f32; 4]], w: u32, h: u32| -> f32 {
-        let mut bg_sum = 0.0f32;
-        let mut bg_n = 0u32;
-        for y in (h / 2 - 20)..(h / 2 + 20) {
-            for x in (w / 2 - 20)..(w / 2 + 20) {
-                if x.abs_diff(w / 2) < 14 && y.abs_diff(h / 2) < 14 {
-                    continue;
-                }
-                let p = hdr[(y * w + x) as usize];
-                let lum = p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722;
-                if lum < 0.08 {
-                    bg_sum += lum;
-                    bg_n += 1;
-                }
-            }
-        }
-        let bg_mean = bg_sum / (bg_n.max(1) as f32);
-        let mut sum = 0.0f32;
+    // Subtract the same sky pixel for pixel. An off-axis sky ring can
+    // include a directional twilight gradient or a bright star.
+    let mut phase = |[x, y, z]: [f32; 3]| {
+        presenter.set_sun_direction(x, y, z);
+        presenter.upload_planet_impostors(&gpu.device, &gpu.queue, &[]);
+        let (_, _, sky) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+        presenter.upload_planet_impostors(&gpu.device, &gpu.queue, &[moon]);
+        let (w, h, image) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+        let mut energy = 0.0;
         for y in (h / 2 - 12)..(h / 2 + 12) {
             for x in (w / 2 - 12)..(w / 2 + 12) {
-                let p = hdr[(y * w + x) as usize];
-                let lum = p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722;
-                sum += (lum - bg_mean).max(0.0);
+                let i = (y * w + x) as usize;
+                let excess = |c: usize| image[i][c] - sky[i][c];
+                energy += (0.2126 * excess(0) + 0.7152 * excess(1) + 0.0722 * excess(2)).max(0.0);
             }
         }
-        sum
+        (energy, w, h, image)
     };
-
-    // 1. Full Moon: sun directly behind viewer (below horizon, opposing the moon).
-    presenter.set_sun_direction(0.0, -pitch.sin(), pitch.cos());
-    let (w, h, full_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
-    let full_e = net_disc_energy(&full_hdr, w, h);
-
-    // 2. Quarter / Half Moon: sun 90 deg to the right (+X) and below horizon.
-    presenter.set_sun_direction(0.86, -0.51, 0.0);
-    let (_, _, half_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
-    let half_e = net_disc_energy(&half_hdr, w, h);
-
-    // 3. Crescent Moon: sun nearly behind the moon (just below horizon in -Z, slightly +X).
-    presenter.set_sun_direction(0.45, -0.45, -0.77);
-    let (_, _, crescent_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
-    let crescent_e = net_disc_energy(&crescent_hdr, w, h);
+    let (full_e, w, h, full_hdr) = phase([0.0, -pitch.sin(), pitch.cos()]);
+    let half_e = phase([0.86, -0.51, 0.0]).0;
+    let crescent_e = phase([0.45, -0.45, -0.77]).0;
 
     assert!(
         full_e > half_e * 1.35 && half_e > crescent_e * 1.35 && crescent_e > 0.4,
@@ -1108,7 +1167,7 @@ fn dump_night_sky_moon_phases() {
     let gpu = shared_test_gpu();
     let mut presenter =
         ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Bgra8UnormSrgb, 1280, 720);
-    presenter.set_quality(QualityTier::HIGH, &gpu.queue);
+    presenter.set_quality(QualityTier::HIGH);
     presenter.set_temporal_upscaling_enabled(false);
     presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
     presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());

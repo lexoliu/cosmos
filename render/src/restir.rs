@@ -84,7 +84,7 @@ const fn daylight(elevation: f32) -> f32 {
 
 /// Normalize a 3D vector with a safe zenith fallback for degenerate inputs.
 #[must_use]
-fn normalize_dir(v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn normalize_dir(v: [f32; 3]) -> [f32; 3] {
     let len = v[2].mul_add(v[2], v[1].mul_add(v[1], v[0] * v[0])).sqrt();
     if len <= 1e-6 {
         [0.0, 1.0, 0.0]
@@ -163,34 +163,27 @@ impl LightTableHeader {
         emissive_aabb_min_max_flux: [f32; 4],
         emissive_aabb_max_pad: [f32; 4],
     ) -> Self {
-        Self::at_elevation(
+        Self::for_irradiance(
             sun_dir,
             emissive_count,
             total_emissive_power,
             generation,
             emissive_aabb_min_max_flux,
             emissive_aabb_max_pad,
-            [0.0, 1.0, 0.0],
+            SUN_RADIANCE.map(|v| v * sun_strength_for_dir(sun_dir)),
         )
     }
 
-    fn at_elevation(
+    fn for_irradiance(
         sun_dir: [f32; 3],
         emissive_count: u32,
         total_emissive_power: f32,
         generation: u32,
         emissive_aabb_min_max_flux: [f32; 4],
         emissive_aabb_max_pad: [f32; 4],
-        up: [f32; 3],
+        rad: [f32; 3],
     ) -> Self {
         let dir = normalize_dir(sun_dir);
-        let elevation = dir[0].mul_add(up[0], dir[1].mul_add(up[1], dir[2] * up[2]));
-        let strength = daylight(elevation);
-        let rad = [
-            SUN_RADIANCE[0] * strength,
-            SUN_RADIANCE[1] * strength,
-            SUN_RADIANCE[2] * strength,
-        ];
         let power = luminance(rad);
         Self {
             emissive_count,
@@ -729,7 +722,13 @@ impl GpuLightTable {
         palette: &[MaterialGpu],
         sun_dir: [f32; 3],
     ) -> bool {
-        self.sync_local(device, queue, palette, sun_dir, [0.0, 1.0, 0.0])
+        self.sync_local(
+            device,
+            queue,
+            palette,
+            sun_dir,
+            SUN_RADIANCE.map(|v| v * sun_strength_for_dir(sun_dir)),
+        )
     }
 
     #[expect(
@@ -742,7 +741,7 @@ impl GpuLightTable {
         queue: &wgpu::Queue,
         palette: &[MaterialGpu],
         sun_dir: [f32; 3],
-        local_up: [f32; 3],
+        solar: [f32; 3],
     ) -> bool {
         if self.dirty {
             self.rebuild_packed_table(palette);
@@ -758,14 +757,14 @@ impl GpuLightTable {
                 self.buffer_capacity_lights = next_cap.max(required_lights);
             }
 
-            let header = LightTableHeader::at_elevation(
+            let header = LightTableHeader::for_irradiance(
                 sun_dir,
                 self.packed_lights.len() as u32,
                 self.total_emissive_power,
                 self.generation,
                 self.emissive_aabb_min_max_flux,
                 self.emissive_aabb_max_pad,
-                local_up,
+                solar,
             );
             queue.write_buffer(&self.buffer, 0, bytes_of(&header));
             self.last_uploaded_header = Some(header);
@@ -784,14 +783,14 @@ impl GpuLightTable {
                 );
             }
         } else {
-            let header = LightTableHeader::at_elevation(
+            let header = LightTableHeader::for_irradiance(
                 sun_dir,
                 self.packed_lights.len() as u32,
                 self.total_emissive_power,
                 self.generation,
                 self.emissive_aabb_min_max_flux,
                 self.emissive_aabb_max_pad,
-                local_up,
+                solar,
             );
             if self.last_uploaded_header != Some(header) {
                 queue.write_buffer(&self.buffer, 0, bytes_of(&header));
@@ -989,21 +988,24 @@ mod tests {
 
     #[test]
     fn sunlight_tracks_the_local_horizon_on_both_hemispheres() {
-        let light = |up| {
-            super::LightTableHeader::at_elevation(
+        let air = crate::PlanetAtmosphereConfig::earth_like().to_gpu([0; 3], [0.0; 3]);
+        let light = |up: [f32; 3]| {
+            super::LightTableHeader::for_irradiance(
                 [1.0, 0.0, 0.0],
                 0,
                 0.0,
                 0,
                 [0.0; 4],
                 [0.0; 4],
-                up,
+                air.sunlight(up[0]),
             )
         };
         let noon = light([1.0, 0.0, 0.0]);
         let midnight = light([-1.0, 0.0, 0.0]);
         assert_eq!(noon.directional_count, 1);
-        assert_eq!(noon.sun_radiance_power[..3], super::SUN_RADIANCE);
+        for (actual, expected) in noon.sun_radiance_power.iter().zip(super::SUN_RADIANCE) {
+            assert!((actual - expected).abs() < 0.05 * expected);
+        }
         assert_eq!(midnight.directional_count, 0);
         assert_eq!(midnight.sun_radiance_power, [0.0; 4]);
     }

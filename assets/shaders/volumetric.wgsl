@@ -1,4 +1,4 @@
-// Volumetric sun shafts at half resolution.
+// Volumetric sun shafts at quarter resolution.
 //
 // Marches the view ray through the air, testing sun visibility at each step
 // via S64 traversal and modulating the shaft spectrum with the planet's
@@ -72,7 +72,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let origin = camera_origin();
     let cam_mat = sample_scene(vec3<i32>(floor(origin))).material;
-    if (cam_mat != 0u && cam_mat == params.water_material_id && material_opacity_of(cam_mat) < 0.95) {
+    if (is_liquid_water(cam_mat)) {
         textureStore(vol_out, coord, vec4<f32>(0.0));
         return;
     }
@@ -95,20 +95,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // scaling down smoothly to 5 steps off-axis where phase intensity is low.
     let steps = u32(clamp(round(5.0 + phase * 6.0), 5.0, 10.0));
     let jitter = stbn_scalar(gid.xy, params.frame_index, 3u);
-    let dt = march_distance / f32(steps);
+    // Importance sample optical distance. Integrating the exponential
+    // exactly removes temporal noise in unoccluded air. Only occlusion varies.
+    let extinction = 0.018; // inverse metres, local haze
+    let mass = 1.0 - exp(-march_distance * extinction);
+    let stride = mass / f32(steps);
     var accum = vec3<f32>(0.0);
 
     for (var i = 0u; i < steps; i += 1u) {
         // Stratify inside each segment, including the segment at the wall.
-        let t = (f32(i) + jitter) * dt;
+        let t = -log(1.0 - (f32(i) + jitter) * stride) / extinction;
         let p = origin + view * t;
         // Sample points are in open air, so no surface offset is needed.
         // Quarter-resolution shafts use porosity-calibrated volumetric canopy extinction.
         let sun_vis = trace_shadow_transmittance_volumetric(p, sun, SHADOW_DISTANCE);
-        if (any(sun_vis > vec3<f32>(0.0))) {
-            accum += shaft_tint * sun_vis * phase * exp(-t * 0.018) * dt;
-        }
+        accum += sun_vis;
     }
-    accum *= daylight * contribution * 0.045;
+    accum *= shaft_tint * (phase * stride / extinction * daylight * contribution * 0.045);
     textureStore(vol_out, coord, vec4<f32>(accum, 1.0));
 }

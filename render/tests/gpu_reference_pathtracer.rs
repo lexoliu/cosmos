@@ -571,7 +571,7 @@ fn post_processing_eye_adaptation_and_upscaling_behave_cleanly() {
         RenderScale::new(0.5),
         RenderScale::new(2.0),
     ] {
-        upscale_presenter.set_render_scale(&gpu.device, &gpu.queue, scale);
+        upscale_presenter.set_render_scale(&gpu.device, scale);
         let frame = upscale_presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
         assert_eq!((frame.width, frame.height), (128, 72));
         let right_edge_idx = (36 * 128 + 127) * 3;

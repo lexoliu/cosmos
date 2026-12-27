@@ -216,10 +216,11 @@ fn main(
             }
             let normal = frame * (-sign(local_ray) * step(vec3<f32>(entry), near));
             let sky = 0.5 + 0.5 * dot(normal, params.local_up);
-            let sun = max(dot(normal, sun_dir()), 0.0) * sun_strength();
+            let sun = max(dot(normal, sun_dir()), 0.0);
             let visibility = unpack4x8unorm(p.kind_flags.w & 0xfffffffeu);
-            let light = vec3<f32>(0.14, 0.19, 0.25) * sky * visibility.w * sun_strength()
-                + vec3<f32>(3.44, 3.12, 2.61) * sun * visibility.rgb;
+            // Lambertian fragments receive the same incident beam as intact surfaces.
+            let light = vec3<f32>(0.14, 0.19, 0.25) * params.sky_filter * sky * visibility.w * sun_strength()
+                + params.solar * (sun / 3.14159265) * visibility.rgb;
             let fade = smoothstep(0.0, 0.18, p.vel_life.w / p.phys.x);
             hdr = mix(hdr, p.color.rgb * light, fade * p.color.a);
             continue;

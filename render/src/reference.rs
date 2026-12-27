@@ -329,24 +329,24 @@ pub fn agx_tonemap_rgb(color_in: [f32; 3]) -> [f32; 3] {
             .max(0.0),
     ];
 
-    // Column-major matrix product matching WGSL `AGX_OUTSET * color`.
+    // Rows of the inverse of AGX_INSET, matching the column-major WGSL product.
     [
         1.196_879_f32
             .mul_add(
                 looked[0],
-                (-0.052_896_85_f32).mul_add(looked[1], -0.052_971_635 * looked[2]),
+                (-0.098_020_88_f32).mul_add(looked[1], -0.099_029_74 * looked[2]),
             )
             .clamp(0.0, 1.0),
-        (-0.098_020_88_f32)
+        (-0.052_896_85_f32)
             .mul_add(
                 looked[0],
-                1.151_903_1_f32.mul_add(looked[1], -0.098_043_45 * looked[2]),
+                1.151_903_1_f32.mul_add(looked[1], -0.098_961_18 * looked[2]),
             )
             .clamp(0.0, 1.0),
-        (-0.099_029_74_f32)
+        (-0.052_971_635_f32)
             .mul_add(
                 looked[0],
-                (-0.098_961_18_f32).mul_add(looked[1], 1.151_073_7 * looked[2]),
+                (-0.098_043_45_f32).mul_add(looked[1], 1.151_073_7 * looked[2]),
             )
             .clamp(0.0, 1.0),
     ]
@@ -850,7 +850,8 @@ impl ReferenceRenderer {
         camera: &ReferenceCamera,
         buffers: ReferenceSceneBuffers<'_>,
     ) -> LinearHdrImage {
-        self.render_local(device, queue, config, camera, buffers, [0.0, 1.0, 0.0])
+        let params = Params::for_reference(config.width, config.height, camera, config.exposure);
+        self.render_local(device, queue, config, &params, buffers)
     }
 
     #[expect(
@@ -862,9 +863,8 @@ impl ReferenceRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         config: &ReferenceConfig,
-        camera: &ReferenceCamera,
+        params: &Params,
         buffers: ReferenceSceneBuffers<'_>,
-        local_up: [f32; 3],
     ) -> LinearHdrImage {
         assert!(
             config.width > 0 && config.height > 0,
@@ -873,10 +873,7 @@ impl ReferenceRenderer {
         let total_samples = config.spp.max(1);
         let batch_size = config.samples_per_dispatch.max(1);
 
-        let mut params =
-            Params::for_reference(config.width, config.height, camera, config.exposure);
-        params.local_up = local_up;
-        queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
+        queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(params));
 
         let pixel_count = (config.width as usize) * (config.height as usize);
         let accum_bytes = (pixel_count * std::mem::size_of::<[f32; 4]>()) as u64;
@@ -1034,7 +1031,7 @@ impl ReferenceRenderer {
             device,
             queue,
             config,
-            &presenter.reference_camera(),
+            &presenter.scene_params(config.width, config.height, config.exposure),
             ReferenceSceneBuffers {
                 scene_buffer: presenter.scene_storage_buffer(),
                 material_palette: presenter.material_palette_buffer(),
@@ -1044,7 +1041,6 @@ impl ReferenceRenderer {
                 dynamic_bvh_nodes: Some(presenter.dynamic_bodies().bvh_buffer()),
                 dynamic_s64_words: Some(presenter.dynamic_bodies().s64_buffer()),
             },
-            presenter.local_up(),
         )
     }
 
@@ -1292,6 +1288,15 @@ mod tests {
         LinearHdrImage, LinearHdrTolerance, ReferenceConfig, agx_tonemap_rgb, compare_linear_hdr,
         encode_rgb8_png, luminance,
     };
+
+    #[test]
+    fn agx_preserves_the_neutral_axis_across_exposures() {
+        for ev in -12..=4 {
+            let [r, g, b] = agx_tonemap_rgb([2.0_f32.powi(ev); 3]);
+            // Less than a single display code value even near the shoulder.
+            assert!(r.max(g).max(b) - r.min(g).min(b) < 1.0 / 255.0);
+        }
+    }
 
     #[test]
     fn agx_tonemap_is_monotonic_and_bounded() {

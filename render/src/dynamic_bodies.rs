@@ -261,7 +261,8 @@ pub struct DynamicBodyGpu {
     pub local_aabb_max: [f32; 4],
     /// `xyz` = minimum local `ChunkCoord`, `w` = low 32 bits of body ID.
     pub chunk_min_id: [i32; 4],
-    /// `xyz` = local chunk grid dimensions (`dx, dy, dz >= 1`), `w` = flags bitmask.
+    /// `xyz` = local chunk grid dimensions (`dx, dy, dz >= 1`). Low byte of `w` holds
+    /// flags, upper bytes hold optional signed-normalized RGB coat variation.
     pub grid_dims_flags: [u32; 4],
     /// `x` = `u64` word offset in `dynamic_s64_words`, `y` = GPU slot index, `z/w` = reserved.
     pub payload_meta: [u32; 4],

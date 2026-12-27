@@ -89,7 +89,7 @@ fn load_surface_fast(coord: vec2<i32>) -> SurfaceSample {
     }
     let nm = textureLoad(normal_material_in, coord, 0);
     let material = unpack_gbuffer_material(nm.w);
-    if (material == params.water_material_id && material_opacity_of(material) < 0.95) {
+    if (is_liquid_water(material)) {
         return SurfaceSample(
             false,
             vec3<f32>(0.0),
@@ -340,7 +340,7 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
     }
     let nm = textureLoad(normal_material_in, coord, 0);
     let material = unpack_gbuffer_material(nm.w);
-    if (material == params.water_material_id && material_opacity_of(material) < 0.95) {
+    if (is_liquid_water(material)) {
         textureStore(di_out, coord, vec4<f32>(0.0));
         textureStore(surface_out, coord, vec4<u32>(0u));
         return;

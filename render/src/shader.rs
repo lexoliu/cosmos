@@ -41,6 +41,8 @@ pub mod sources {
         pub const CAMERA_WGSL: &str = shader_source!("common/camera.wgsl");
         /// Analytical Rayleigh/Mie sky and aerial perspective functions.
         pub const SKY_WGSL: &str = shader_source!("common/sky.wgsl");
+        /// Dispersive water interfaces, surface waves and submerged scene traversal.
+        pub const WATER_WGSL: &str = shader_source!("common/water.wgsl");
         /// `AgX` tone-mapping matrices, curve, and vignette.
         pub const TONEMAP_WGSL: &str = shader_source!("common/tonemap.wgsl");
         /// Shared Cook-Torrance GGX BRDF, solar irradiance, and MIS helpers.
@@ -136,6 +138,7 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/material.wgsl", sources::common::MATERIAL_WGSL),
     ("common/camera.wgsl", sources::common::CAMERA_WGSL),
     ("common/sky.wgsl", sources::common::SKY_WGSL),
+    ("common/water.wgsl", sources::common::WATER_WGSL),
     ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
     ("common/brdf.wgsl", sources::common::BRDF_WGSL),
     ("common/kulla_conty.wgsl", sources::common::KULLA_CONTY_WGSL),

@@ -198,8 +198,8 @@ pub async fn render_present_shader_to_frame(
         width,
         height,
     );
-    presenter.set_render_scale(&gpu.device, &gpu.queue, render_scale);
-    presenter.set_quality(quality, &gpu.queue);
+    presenter.set_render_scale(&gpu.device, render_scale);
+    presenter.set_quality(quality);
     presenter.set_frame_index(0);
     presenter.set_camera_origin(
         i32::try_from(camera_origin.x).expect("camera x overflowed i32"),

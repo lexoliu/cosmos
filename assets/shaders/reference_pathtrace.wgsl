@@ -58,6 +58,7 @@ struct PlanetImpostor {
 //!include "common/noise.wgsl"
 //!include "common/brdf.wgsl"
 //!include "common/sss.wgsl"
+//!include "common/water.wgsl"
 //!include "procedural_tex.wgsl"
 
 const PRIMARY_MAX_DISTANCE: f32 = 4096.0;
@@ -335,7 +336,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
     );
 
     let sun = sun_dir();
-    let sun_irradiance = SUN_RADIANCE * sun_strength();
+    let sun_irradiance = params.solar;
     let cos_sun_max = cos(SUN_DISC_ANGULAR_RADIUS);
     let sun_solid_angle = max(TAU_BRDF * (1.0 - cos_sun_max), 1e-6);
     let pdf_sun = 1.0 / sun_solid_angle;
@@ -348,12 +349,30 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
     var radiance = vec3<f32>(0.0);
     var primary_distance = -1.0;
     var prev_bsdf_pdf = 0.0;
+    let submerged_camera = is_liquid_water(sample_scene(scene_camera_voxel()).material);
+    var submerged = submerged_camera;
+    var beam_visibility = vec3<f32>(0.0);
+    if (submerged_camera) {
+        beam_visibility = trace_shadow_transmittance(ray_origin, sun, MAX_WATER_TRACE_DIST);
+    }
 
     let max_bounces = select(0u, ref_params.max_bounces, REFERENCE_MODE);
 
     for (var bounce = 0u; bounce <= max_bounces; bounce += 1u) {
         let max_dist = select(SECONDARY_MAX_DISTANCE, PRIMARY_MAX_DISTANCE, bounce == 0u);
-        let hit = trace_scene(ray_origin, ray_dir, max_dist);
+        var hit: RayHit;
+        if (submerged) {
+            hit = trace_water_medium(ray_origin, ray_dir, min(MAX_WATER_TRACE_DIST, max_dist));
+            let up = radial_up_at(ray_origin);
+            let segment = water_segment(hit.distance, ray_dir, up, refracted_sun(up, sun), beam_visibility);
+            radiance += throughput * segment.scatter;
+            throughput *= segment.transmission;
+            if (!hit.hit) {
+                break;
+            }
+        } else {
+            hit = trace_scene(ray_origin, ray_dir, max_dist);
+        }
 
         if (!hit.hit) {
             if (bounce == 0u) {
@@ -393,6 +412,30 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
 
         let hit_pos = ray_origin + ray_dir * hit.distance;
         let material = hit.material;
+        if (is_liquid_water(material) || (submerged && material == 0u)) {
+            // Sample the two delta lobes in proportion to their Fresnel weights.
+            // Total internal reflection leaves the medium unchanged.
+            let up = radial_up_at(hit_pos);
+            let face = water_normal(hit_pos, geometric, up, ray_dir);
+            let n1 = select(IOR_AIR, IOR_WATER, submerged);
+            let n2 = select(IOR_WATER, IOR_AIR, submerged);
+            let f = fresnel_dielectric_exact(dot(-ray_dir, face), n1, n2);
+            let transmit = f < 1.0 && rand_f32(&rng) >= f;
+            var outgoing = reflect(ray_dir, face);
+            if (transmit) {
+                outgoing = refract(ray_dir, face, n1 / n2);
+                if (!submerged) {
+                    beam_visibility = trace_shadow_transmittance(hit_pos + geometric * 0.02, sun, MAX_WATER_TRACE_DIST);
+                }
+                submerged = !submerged;
+            }
+            // The geometric face locates the boundary even when the wave slope
+            // differs from the grid normal. Never start in the previous cell.
+            ray_origin = hit_pos + geometric * select(0.02, -0.02, transmit);
+            ray_dir = normalize(outgoing);
+            prev_bsdf_pdf = 0.0;
+            continue;
+        }
         let metallic = material_metallic_of(material);
         let v = -ray_dir;
         let surface = evaluate_hit(material, hit_pos - scene_camera_origin(), geometric, v, hit.distance, hit.body_index, true);
@@ -413,23 +456,31 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
 
         // Next Event Estimation (NEE) toward the solar disc with Veach MIS.
         let spec_prob = specular_lobe_probability(n, v, albedo, metallic, f0);
-        let sun_sample_dir = sample_sun_cone(sun, cos_sun_max, rand_vec2(&rng));
+        let air_sun = sample_sun_cone(sun, cos_sun_max, rand_vec2(&rng));
+        var sun_sample_dir = air_sun;
+        var irradiance = sun_irradiance;
+        if (submerged) {
+            let beam = refracted_sun(radial_up_at(hit_pos), air_sun);
+            sun_sample_dir = beam.direction;
+            irradiance = beam.irradiance;
+        }
         let n_dot_sun = max(dot(n, sun_sample_dir), 0.0);
         if (n_dot_sun > 0.0 && dot(geometric, sun_sample_dir) > 0.0 && any(sun_irradiance > vec3<f32>(0.0))) {
             let shadow_origin = hit_pos + geometric * 2e-3;
-            let sun_vis = trace_shadow_transmittance_impl(
-                shadow_origin,
-                sun_sample_dir,
-                SECONDARY_MAX_DISTANCE,
-                bounce == 0u,
-                bounce > 0u,
-            );
+            var sun_vis: vec3<f32>;
+            if (submerged) {
+                sun_vis = bed_sun_visibility(shadow_origin, sun_sample_dir, air_sun);
+            } else {
+                sun_vis = trace_shadow_transmittance_impl(
+                    shadow_origin, sun_sample_dir, SECONDARY_MAX_DISTANCE, bounce == 0u, bounce > 0u,
+                );
+            }
             if (any(sun_vis > vec3<f32>(0.0))) {
                 let brdf = cook_torrance_brdf(n, v, sun_sample_dir, albedo, roughness, metallic, f0);
                 let pdf_bsdf_sun = eval_bsdf_pdf(n, v, sun_sample_dir, roughness, spec_prob);
                 let mis_nee = power_heuristic(pdf_sun, pdf_bsdf_sun);
                 // sun_irradiance = L_sun * sun_solid_angle = L_sun / pdf_sun.
-                radiance += throughput * brdf * sun_irradiance * sun_vis * n_dot_sun * mis_nee;
+                radiance += throughput * brdf * irradiance * sun_vis * n_dot_sun * mis_nee;
             }
         }
 
@@ -480,7 +531,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
     }
 
     var result = sanitize_radiance(radiance);
-    if (ref_params.enable_aerial_perspective != 0u && primary_distance > 0.0) {
+    if (!submerged_camera && ref_params.enable_aerial_perspective != 0u && primary_distance > 0.0) {
         let attenuated = result * extinction_factor(primary_distance);
         let inscatter = aerial_perspective(primary_distance, primary_dir);
         result = sanitize_radiance(attenuated + inscatter);

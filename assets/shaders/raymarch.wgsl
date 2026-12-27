@@ -115,10 +115,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (hit.body_index != SCENE_NO_BODY) {
                 body_disp = dynamic_body_world_displacement(hit.body_index, surf_rel_curr);
             } else if (material_is_porous_foliage(hit.material) && params.time_s > 0.0 && params.wind_strength > 1e-4) {
-                let world_hit = origin + surf_rel_curr;
                 let prev_t = max(params.time_s - params.delta_time_s, 0.0);
-                body_disp = foliage_wind_offset_at(world_hit, params.time_s)
-                    - foliage_wind_offset_at(world_hit, prev_t);
+                body_disp = foliage_wind_offset_at(hit.voxel, params.time_s)
+                    - foliage_wind_offset_at(hit.voxel, prev_t);
+            } else if (material_surface_class(hit.material) == 3u && params.wind_strength > 0.0
+                       && params.time_s > 0.0 && hit.distance < MEADOW_RANGE) {
+                let up = growth_frame(voxel_radial(hit.voxel))[1];
+                let h = blade_height(dot(origin + surf_rel_curr, up));
+                if (h > 0.0 && dot(world_normal, up) > 0.5) {
+                    let prev_t = max(params.time_s - params.delta_time_s, 0.0);
+                    let delta = foliage_wind_offset_at(hit.voxel, params.time_s)
+                        - foliage_wind_offset_at(hit.voxel, prev_t);
+                    body_disp = (delta - up * dot(up, delta)) * meadow_flex(h);
+                }
             } else {
                 body_disp = body_displacement_at(origin + surf_rel_curr);
             }

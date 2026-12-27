@@ -39,7 +39,7 @@ const REFL_BOUNCE2_MAX_DISTANCE: f32 = 48.0;
 /// hit surface (for bounce 1 or bounce 2).
 fn shade_reflection_hit_diffuse(hit: RayHit, hit_world: vec3<f32>) -> vec3<f32> {
     let hit_n = normalize(vec3<f32>(hit.normal));
-    let albedo = bounce_color(hit.material, hit_world);
+    let albedo = bounce_color(hit.material, hit_world, hit_n);
     let metallic = material_metallic_of(hit.material);
     let emission = material_emission_of(hit.material);
 
@@ -51,7 +51,7 @@ fn shade_reflection_hit_diffuse(hit: RayHit, hit_world: vec3<f32>) -> vec3<f32> 
     }
 
     let diffuse_albedo = albedo * (1.0 - metallic) * (1.0 - fresnel_avg(surface_f0(hit.material, albedo)));
-    let direct = (diffuse_albedo * BRDF_INV_PI) * SUN_RADIANCE * sun_strength() * n_dot_l * sun_vis;
+    let direct = (diffuse_albedo * BRDF_INV_PI) * params.solar * n_dot_l * sun_vis;
 
     // Gate ambient sky fill on local outward sky visibility so reflective
     // surfaces inside sealed underground caves never leak outdoor daylight.
@@ -89,7 +89,7 @@ fn trace_reflection_radiance(
         if (hit_metal > 0.0 || hit_rough < 0.5) {
             let hit_n = normalize(vec3<f32>(hit.normal));
             let hit_v = -dir;
-            let hit_f0 = surface_f0(hit.material, bounce_color(hit.material, hit_world));
+            let hit_f0 = surface_f0(hit.material, bounce_color(hit.material, hit_world, hit_n));
             let u2 = stbn_vec2(pixel, params.frame_index, 3u);
             let s2 = sample_ggx_vndf(hit_n, hit_v, hit_rough, u2);
             let n2_dot_v2 = max(dot(hit_n, hit_v), 1e-4);
@@ -142,7 +142,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let metallic = material_metallic_of(surface_material);
 
     // The water pass traces its own wave-normal reflection.
-    if ((surface_material == params.water_material_id && material_opacity_of(surface_material) < 0.95)
+    if (is_liquid_water(surface_material)
         || !(metallic > 0.0 || roughness < 0.5)) {
         textureStore(reflect_out, coord, vec4<f32>(0.0));
         return;

@@ -32,8 +32,9 @@ use cosmos_render::shader::{resolved_source_for, sources};
 use cosmos_render::{
     ComputePresenter, ComputeShaderKind, KULLA_CONTY_LUT_SIZE, KullaContyLut, KullaContyLutData,
     MATERIAL_FLAG_GRANULAR_SOIL, MATERIAL_FLAG_GRASS_TURF, MATERIAL_FLAG_POROUS_FOLIAGE,
-    MATERIAL_FLAG_WOOD_BARK, MaterialGpu, QualityTier, RenderScale, S64, S64Builder,
-    build_material_palette, encode_rgb8_png, request_device_with_optional_features,
+    MATERIAL_FLAG_WOOD_BARK, MaterialGpu, QualityTier, ReferenceConfig, ReferenceRenderer,
+    RenderScale, S64, S64Builder, build_material_palette, encode_rgb8_png,
+    request_device_with_optional_features,
 };
 
 struct ThreadWaker(thread::Thread);
@@ -329,7 +330,7 @@ fn reflect_metal_ggx_gating_and_high_tier_second_bounce() {
     presenter.set_exposure(1.0);
 
     // 1. Standard quality (1 specular bounce):
-    presenter.set_quality(QualityTier::STANDARD, &gpu.queue);
+    presenter.set_quality(QualityTier::STANDARD);
     presenter.reset_temporal_history();
     let (rw, rh, std_raw) = presenter.render_and_readback_reflect_raw(&gpu.device, &gpu.queue);
     assert_eq!((rw, rh), (vp_w / 2, vp_h / 2));
@@ -357,7 +358,7 @@ fn reflect_metal_ggx_gating_and_high_tier_second_bounce() {
     }
 
     // 2. High quality (2 specular bounces):
-    presenter.set_quality(QualityTier::HIGH, &gpu.queue);
+    presenter.set_quality(QualityTier::HIGH);
     presenter.reset_temporal_history();
     let mut high_mirror = [0.0; 3];
     for f in 10..=(10 + warmup) {
@@ -429,7 +430,7 @@ fn reflect_rough_furnace_energy_preservation_with_kulla_conty_lut() {
         ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, vp_w, vp_h);
     presenter.set_temporal_upscaling_enabled(false);
     // Use 1 bounce so furnace walls emit exact Li = 1.0 without re-bouncing off themselves.
-    presenter.set_quality(QualityTier::STANDARD, &gpu.queue);
+    presenter.set_quality(QualityTier::STANDARD);
     presenter.upload_material_palette(&gpu.device, &gpu.queue, &palette);
     presenter
         .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &furnace_chunk)
@@ -579,10 +580,11 @@ fn sss_ice_backlit_transmission_proportional_to_thickness_and_absorption() {
         luminance(stone) < 1e-5,
         "opaque stone (subsurface=0) must emit zero SSS, got {stone:?}"
     );
-    // Thin backlit ice glows bright blue-white (B > G > R).
+    // A low sun loses blue light on its way through the atmosphere.
+    // Retain the atmospheric measurement for the thickness checks below.
     assert!(
-        thin_ice[2] > 0.5 && thin_ice[2] > thin_ice[1] && thin_ice[1] > thin_ice[0],
-        "thin backlit ice must glow blue-white (B > G > R), got {thin_ice:?}"
+        thin_ice[2] > 0.5 && thin_ice[1] > thin_ice[0] && thin_ice[2] > thin_ice[0],
+        "red must be absorbed most strongly at low sun: {thin_ice:?}"
     );
     // Thick 4 m ice must be strictly dimmer than 1 m thin ice.
     assert!(
@@ -623,6 +625,39 @@ fn sss_ice_backlit_transmission_proportional_to_thickness_and_absorption() {
         thin_hdr[2] > stone_hdr[2] + 0.5,
         "backlit thin ice HDR ({thin_hdr:?}) must shine brightly over backlit stone ({stone_hdr:?})"
     );
+
+    // Isolate the material transfer under equal-energy incident light.
+    presenter.set_atmosphere(cosmos_render::PlanetAtmosphereConfig {
+        solar_irradiance: [10.0; 3],
+        ..cosmos_render::PlanetAtmosphereConfig::airless()
+    });
+    let (_, _, neutral) = presenter.render_and_readback_sss(&gpu.device, &gpu.queue);
+    let [red, green, blue] = mean_rgb_region(
+        &neutral,
+        w,
+        (w * 17) / 64,
+        (w * 27) / 64,
+        h / 3,
+        (h * 2) / 3,
+    );
+    assert!(
+        blue > 0.5 && blue > green && green > red,
+        "ice transmitted {red} {green} {blue}"
+    );
+    assert!(
+        blue / red > thin_ice[2] / thin_ice[0],
+        "atmospheric reddening missing"
+    );
+    for (channel, absorption, tint) in [
+        (red, ice_absorption[0], 0.55),
+        (green, ice_absorption[1], 0.86),
+    ] {
+        let expected = tint * (ice_absorption[2] - absorption).exp();
+        assert!(
+            (channel / blue - expected).abs() < 0.01,
+            "spectral transfer {channel} / {blue}, expected {expected}"
+        );
+    }
 }
 
 /// `sss_leaves`: verifies backlit foliage transmission through thin vs thick leaf
@@ -892,7 +927,7 @@ fn zero_enable_f16_and_zero_allocation_drs_with_pbr_sss() {
 
     for (idx, scale) in [0.5f32, 1.0, 0.7, 0.5, 1.0].into_iter().enumerate() {
         presenter.set_frame_index(idx as u32);
-        presenter.set_render_scale(&gpu.device, &gpu.queue, RenderScale::new(scale));
+        presenter.set_render_scale(&gpu.device, RenderScale::new(scale));
         let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
     }
 
@@ -1069,6 +1104,142 @@ fn porous_foliage_transparency_dappled_shadows_and_wind_sway() {
         sky_frac > 0.05 && sky_frac < 0.70,
         "1-voxel porous leaf wall must reveal open sky gaps while keeping lush leaf coverage (sky_frac={sky_frac:.3}, sky={sky_pixels}, leaf={leaf_pixels})"
     );
+
+    // Compare identical ray seeds with and without motion. Both renders must
+    // sample the presenter's wind field, including its simulation time.
+    let reference = ReferenceRenderer::new(&gpu.device);
+    let config = ReferenceConfig::default()
+        .with_resolution(ww, wh)
+        .with_spp(2)
+        .with_max_bounces(0);
+    let snapshot = |p: &ComputePresenter| {
+        reference.render_presenter_scene(&gpu.device, &gpu.queue, p, &config)
+    };
+    let still = snapshot(&presenter);
+    presenter.set_time_s(1.35);
+    let calm = snapshot(&presenter);
+    presenter.set_wind_velocity([6.0, 0.0, 3.0]);
+    let wind = snapshot(&presenter);
+    let changed = |b: &cosmos_render::LinearHdrImage| {
+        still
+            .pixels
+            .iter()
+            .zip(&b.pixels)
+            .filter(|(a, b)| (luminance(**a) - luminance(**b)).abs() > 0.01)
+            .count()
+    };
+    assert_eq!(
+        changed(&calm),
+        0,
+        "calm leaf wall moved in the reference image"
+    );
+    assert!(
+        changed(&wind) > still.pixels.len() / 50,
+        "reference did not track leaf motion"
+    );
+}
+
+#[test]
+fn wind_moves_blades_above_turf_but_never_above_bare_ground() {
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut grass = opaque_material([0.135, 0.215, 0.071], 0.92, 0.0, 0.0, 1.45);
+    grass.subsurface_color_pad[3] = MATERIAL_FLAG_GRASS_TURF;
+    let dirt = opaque_material([0.34, 0.23, 0.14], 0.98, 0.0, 0.0, 1.48);
+    let mut presenter = ComputePresenter::new(device, wgpu::TextureFormat::Rgba16Float, 192, 128);
+    presenter.upload_material_palette(device, queue, &[MaterialGpu::empty(), grass, dirt]);
+    let floor = build_chunk_s64(&mut S64Builder::new(), |voxels| {
+        for x in 8..24 {
+            for z in 9..14 {
+                voxels[LocalPos::new(x, 7, z).to_index()] = if x < 16 { 1 } else { 2 };
+            }
+        }
+    });
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &floor)
+        .unwrap();
+    presenter.flush_scene_arena(device, queue);
+    // Look horizontally across the top of a 4 m S64 node. Every ray in
+    // the upper half passes strictly above the solid terrain.
+    presenter.set_camera_origin(16, 8, 15);
+    presenter.set_camera_offset(0.0, 0.04, 0.0);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_camera_fov_degrees(60.0);
+    presenter.set_sun_direction(0.2, 0.85, 0.48);
+    presenter.set_wind_velocity([0.0; 3]);
+    presenter.set_time_s(1.0);
+    presenter.set_delta_time_s(0.05);
+    let (w, h, image) = presenter.render_and_readback_hdr_shaded(device, queue);
+    let mut covered = 0;
+    for y in 0..h / 2 {
+        for x in 0..w {
+            if image[(y * w + x) as usize][3] > 0.5 {
+                assert!(x < w / 2, "blade rooted over bare ground at {x}, {y}");
+                covered += 1;
+            }
+        }
+    }
+    assert!(
+        covered > w / 2,
+        "missing above-ground blade silhouettes: {covered}"
+    );
+    presenter.set_frame_index(1);
+    let (_, _, still) = presenter.render_and_readback_motion(device, queue);
+    presenter.set_wind_velocity([6.0, 0.0, 3.0]);
+    presenter.set_frame_index(2);
+    presenter.set_time_s(1.05);
+    let (_, _, windy) = presenter.render_and_readback_motion(device, queue);
+    let motion_count = |frame: &[[f32; 2]]| {
+        frame[..(w * h / 2) as usize]
+            .iter()
+            .filter(|v| v[0].abs() > 1e-5)
+            .count()
+    };
+    assert_eq!(motion_count(&still), 0);
+    assert!(motion_count(&windy) > 10, "no motion at grass tips");
+}
+
+#[test]
+fn grass_grows_only_on_the_outward_face_across_both_z_poles() {
+    let gpu = shared_test_gpu();
+    // Unit emission isolates albedo even on the unlit underside.
+    let mut grass = opaque_material([0.18, 0.42, 0.14], 0.92, 0.0, 1.0, 1.45);
+    grass.subsurface_color_pad[3] = MATERIAL_FLAG_GRASS_TURF;
+    let chunk = build_chunk_s64(&mut S64Builder::new(), |voxels| {
+        for y in 8..24 {
+            for x in 8..24 {
+                voxels[LocalPos::new(x, y, 14).to_index()] = 1;
+            }
+        }
+    });
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 64, 64);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &[MaterialGpu::empty(), grass]);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &chunk)
+        .unwrap();
+    presenter.flush_scene_arena(&gpu.device, &gpu.queue);
+    presenter.set_camera_origin(16, 16, 17);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_sun_direction(0.0, 0.0, 1.0);
+
+    for outward in [true, false] {
+        let mut atmosphere = presenter.atmosphere_config();
+        atmosphere.planet_center_m = [16, 16, if outward { -5000 } else { 5000 }];
+        presenter.set_atmosphere(atmosphere);
+        let (w, h, hdr) = presenter.render_and_readback_hdr_shaded(&gpu.device, &gpu.queue);
+        let [r, g, _] = mean_rgb_region(&hdr, w, w / 4, 3 * w / 4, h / 4, 3 * h / 4);
+        if outward {
+            assert!(g > r * 1.2, "outer turf missing: {r}, {g}");
+        } else {
+            assert!(
+                r > g * 1.15,
+                "underside must expose roots and loam: {r}, {g}"
+            );
+        }
+    }
 }
 
 /// Verifies that woody trunk materials (`MATERIAL_FLAG_WOOD_BARK`) render
@@ -1103,37 +1274,51 @@ fn wood_bark_renders_anisotropic_vertical_furrows() {
     presenter.set_camera_origin(16, 16, 15);
     presenter.set_camera_offset(0.0, 0.5, 0.5);
     presenter.set_camera_angles(0.0, 0.0);
-    // Raking horizontal sunlight highlights vertical bark furrows clearly.
-    presenter.set_sun_direction(0.75, 0.35, 0.56);
-
-    let (w, h, hdr) = presenter.render_and_readback_hdr_shaded(&gpu.device, &gpu.queue);
-    let x0 = (w * 3) / 8;
-    let x1 = (w * 5) / 8;
-    let y0 = (h * 3) / 8;
-    let y1 = (h * 5) / 8;
-
-    let mut horiz_grad_sum = 0.0f32;
-    let mut vert_grad_sum = 0.0f32;
-    let mut count = 0u32;
-    for y in y0..(y1 - 1) {
-        for x in x0..(x1 - 1) {
-            let c = hdr[(y * w + x) as usize];
-            let right = hdr[(y * w + x + 1) as usize];
-            let down = hdr[((y + 1) * w + x) as usize];
-            let l_center = luminance([c[0], c[1], c[2]]);
-            let l_right = luminance([right[0], right[1], right[2]]);
-            let l_down = luminance([down[0], down[1], down[2]]);
-            horiz_grad_sum += (l_right - l_center).abs();
-            vert_grad_sum += (l_down - l_center).abs();
-            count += 1;
+    // Rotate both the growth axis and raking light through 90 degrees.
+    for horizontal in [false, true] {
+        if horizontal {
+            let mut atmosphere = presenter.atmosphere_config();
+            atmosphere.planet_center_m = [-5000, 16, 12];
+            presenter.set_atmosphere(atmosphere);
+            presenter.set_sun_direction(0.35, 0.75, 0.56);
+        } else {
+            presenter.set_sun_direction(0.75, 0.35, 0.56);
         }
+
+        let (w, h, hdr) = presenter.render_and_readback_hdr_shaded(&gpu.device, &gpu.queue);
+        let x0 = (w * 3) / 8;
+        let x1 = (w * 5) / 8;
+        let y0 = (h * 3) / 8;
+        let y1 = (h * 5) / 8;
+
+        let mut horiz_grad_sum = 0.0f32;
+        let mut vert_grad_sum = 0.0f32;
+        let mut count = 0u32;
+        for y in y0..(y1 - 1) {
+            for x in x0..(x1 - 1) {
+                let c = hdr[(y * w + x) as usize];
+                let right = hdr[(y * w + x + 1) as usize];
+                let down = hdr[((y + 1) * w + x) as usize];
+                let l_center = luminance([c[0], c[1], c[2]]);
+                let l_right = luminance([right[0], right[1], right[2]]);
+                let l_down = luminance([down[0], down[1], down[2]]);
+                horiz_grad_sum += (l_right - l_center).abs();
+                vert_grad_sum += (l_down - l_center).abs();
+                count += 1;
+            }
+        }
+        let mean_horiz = horiz_grad_sum / (count.max(1) as f32);
+        let mean_vert = vert_grad_sum / (count.max(1) as f32);
+        let (across, along) = if horizontal {
+            (mean_vert, mean_horiz)
+        } else {
+            (mean_horiz, mean_vert)
+        };
+        assert!(
+            across > 0.008 && across > along * 1.35,
+            "furrows should follow radial growth: horizontal={horizontal}, across={across}, along={along}"
+        );
     }
-    let mean_horiz = horiz_grad_sum / (count.max(1) as f32);
-    let mean_vert = vert_grad_sum / (count.max(1) as f32);
-    assert!(
-        mean_horiz > 0.008 && mean_horiz > mean_vert * 1.35,
-        "wood bark must exhibit strong vertical furrow anisotropy (mean_horiz={mean_horiz:.4}, mean_vert={mean_vert:.4})"
-    );
 }
 
 /// Depth-occluded 3D voxel selection outline in `composite.wgsl` must draw only
@@ -1443,7 +1628,7 @@ fn dump_all_block_textures_gallery() {
 
     let mut presenter =
         ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Bgra8UnormSrgb, 1280, 720);
-    presenter.set_quality(QualityTier::HIGH, &gpu.queue);
+    presenter.set_quality(QualityTier::HIGH);
     presenter.set_temporal_upscaling_enabled(false);
     presenter.upload_material_palette(&gpu.device, &gpu.queue, &palette);
     presenter

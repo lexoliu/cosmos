@@ -152,8 +152,10 @@ fn ridged_2d_grad(p: vec2<f32>) -> vec3<f32> {
     let n = value_noise_2d_grad(p);
     let s = n.x * 2.0 - 1.0;
     let ridge = abs(s);
-    let sign_s = select(-1.0, 1.0, s >= 0.0);
-    return vec3<f32>(smoothstep(0.0, 0.72, ridge), n.y * sign_s * 2.0, n.z * sign_s * 2.0);
+    let t = min(ridge / 0.72, 1.0);
+    // Differentiate both the absolute-value fold and the cubic smoothstep.
+    let slope = sign(s) * (12.0 / 0.72) * t * (1.0 - t);
+    return vec3<f32>(t * t * (3.0 - 2.0 * t), n.yz * slope);
 }
 
 /// Fast single-pass 3x3 2D Voronoi returning `f1`, crevice `edge = f2 - f1`,
@@ -395,61 +397,54 @@ fn procedural_normal_3d(
     return procedural_normal_from_height(pos, geom_n, material, hc, bump_strength, fine_w, crack_w);
 }
 
-/// Seamless 3D anisotropic tree-bark height field in `[0, 1]`.
-fn wood_bark_height_3d(world_pos: vec3<f32>, fine_w: f32) -> f32 {
-    let warp_a = (fbm_3d(world_pos * vec3<f32>(2.1, 0.55, 2.1) + vec3<f32>(3.7, 11.3, 7.9)) - 0.5) * 0.55;
-    let warp_b = (fbm_3d(world_pos * vec3<f32>(2.3, 0.60, 2.3) + vec3<f32>(19.1, 2.7, 13.5)) - 0.5) * 0.55;
-    let p_bark = vec3<f32>(
-        world_pos.x * 5.8 + warp_a * 2.4,
-        world_pos.y * 1.15,
-        world_pos.z * 5.8 + warp_b * 2.4,
-    );
-    let furrow_primary = ridged_3d(p_bark);
-    let furrow_sub = ridged_3d(p_bark * vec3<f32>(2.05, 1.45, 2.05) + vec3<f32>(11.2, 4.3, 8.7));
-    let plate_break = smoothstep(
-        0.16,
-        0.82,
-        value_noise_3d(vec3<f32>(world_pos.x * 6.5, world_pos.y * 4.4, world_pos.z * 6.5) + vec3<f32>(5.1, 17.3, 2.9)),
-    );
-    var fibers = 0.5;
-    if (fine_w > 1e-3) {
-        let grain = value_noise_3d(vec3<f32>(world_pos.x * 26.0, world_pos.y * 6.5, world_pos.z * 26.0));
-        fibers = mix(0.5, grain, fine_w);
+// Birch sheds its papery outer bark in horizontal strips, interrupted by
+// short, dark lenticels. The cut face shares the timber end-grain model.
+fn birch_surface(color: vec3<f32>, rough: f32, p: vec3<f32>, n: vec3<f32>,
+                 fine: f32, detail: f32, normals: bool) -> ProceduralSurface {
+    let ff = face_frame(p, n);
+    let plate = value_noise_2d_grad(ff.uv * vec2<f32>(2.0, 5.0) + ff.slice);
+    let uv = vec2<f32>(ff.uv.x, ff.uv.y + plate.x * 0.03);
+    let pores = value_noise_2d_grad(uv * vec2<f32>(7.0, 55.0));
+    let peel = value_noise_2d_grad(uv * vec2<f32>(1.8, 17.0));
+    let slit = smoothstep(0.72, 0.86, pores.x) * fine;
+    let seam = smoothstep(0.79, 0.92, peel.x) * detail;
+    let scar = max(slit, seam);
+    let paper = color * mix(0.80, 1.10, plate.x);
+    let albedo = mix(paper, vec3<f32>(0.064, 0.042, 0.029), scar);
+    var normal = n;
+    if (normals) {
+        let grad = -peel.yz * vec2<f32>(0.22, 1.0) - pores.yz * vec2<f32>(0.14, 1.0) * fine;
+        normal = apply_tangent_grad_normal(n, ff.t, ff.b, grad, 0.09 * detail, 0.30);
     }
-    let h = furrow_primary * 0.52 + furrow_sub * 0.22 + plate_break * 0.14 + fibers * 0.12;
-    return clamp(h, 0.0, 1.0);
+    return ProceduralSurface(albedo, mix(rough, 0.96, scar), normal, 1.0 - scar);
 }
 
-/// Isotropic 4-tap tetrahedral normal perturbation from `wood_bark_height_3d`.
-fn wood_bark_normal_3d(
-    pos: vec3<f32>,
-    geom_n: vec3<f32>,
-    bump_strength: f32,
-    fine_w: f32,
-) -> vec3<f32> {
-    if (bump_strength <= 1e-4) {
-        return geom_n;
+// Water-storing ribs meet in a radial rosette at the growing tip. Stagger
+// the areoles along the ridges and band-limit the spines to close views.
+fn cactus_surface(color: vec3<f32>, rough: f32, p: vec3<f32>, n: vec3<f32>,
+                  fine: f32, detail: f32, normals: bool) -> ProceduralSurface {
+    let ff = face_frame(p, n);
+    let bloom = value_noise_2d_grad(ff.uv * 3.0 + ff.slice);
+    let wax = color * mix(0.83, 1.13, bloom.x);
+    let across = fract(ff.uv.x) * 6.0 + bloom.x * 0.1;
+    let row = ff.uv.y * 9.0 + proc_hash2_1(vec2<i32>(i32(floor(across)), i32(ff.slice)));
+    let crown = abs(n.y) > 0.5;
+    let r = fract(ff.uv) - 0.5;
+    var phase = across * TAU_BRDF;
+    if (crown) {
+        phase = atan2(r.y, r.x) * 18.0;
     }
-    const K0: vec3<f32> = vec3<f32>(1.0, -1.0, -1.0);
-    const K1: vec3<f32> = vec3<f32>(-1.0, -1.0, 1.0);
-    const K2: vec3<f32> = vec3<f32>(-1.0, 1.0, -1.0);
-    const K3: vec3<f32> = vec3<f32>(1.0, 1.0, 1.0);
-    const EPS: f32 = 0.015;
-
-    let h0 = wood_bark_height_3d(pos + K0 * EPS, fine_w);
-    let h1 = wood_bark_height_3d(pos + K1 * EPS, fine_w);
-    let h2 = wood_bark_height_3d(pos + K2 * EPS, fine_w);
-    let h3 = wood_bark_height_3d(pos + K3 * EPS, fine_w);
-    let grad = (K0 * h0 + K1 * h1 + K2 * h2 + K3 * h3) / (4.0 * EPS);
-
-    let tangent_grad = grad - geom_n * dot(grad, geom_n);
-    var offset = tangent_grad * bump_strength;
-    let slope_len = length(offset);
-    if (slope_len > 0.48) {
-        offset *= 0.48 / slope_len;
+    let ridge = 0.5 + 0.5 * cos(phase);
+    let spot = vec2<f32>(fract(across + 0.5) - 0.5, fract(row) - 0.5);
+    let areole = select(1.0 - smoothstep(0.055, 0.14, length(spot)), 0.0, crown) * fine;
+    let albedo = mix(wax * mix(0.55, 1.12, ridge), vec3<f32>(0.64, 0.52, 0.29), areole);
+    var normal = n;
+    if (normals) {
+        let tangent = select(vec2<f32>(1.0, 0.0), vec2<f32>(-r.y, r.x) / max(length(r), 0.08), crown);
+        normal = apply_tangent_grad_normal(n, ff.t, ff.b, -sin(phase) * tangent,
+            0.44 * detail, 0.48);
     }
-    let perturbed = normalize(geom_n - offset);
-    return select(geom_n, perturbed, dot(perturbed, geom_n) > 0.15);
+    return ProceduralSurface(albedo, mix(rough, 0.88, areole), normal, ridge);
 }
 
 /// Evaluate realistic 3D tree-trunk bark (vertical furrows, scaly plates, moss
@@ -463,17 +458,22 @@ fn evaluate_wood_bark_surface(
     distance: f32,
     compute_normal: bool,
 ) -> ProceduralSurface {
-    let fine_fade = 1.0 - smoothstep(10.0, 26.0, distance);
+    let n_dot_v = max(dot(geom_n, view_dir), 0.05);
+    let footprint = 2.0 * pixel_radius_m(distance) / n_dot_v;
+    let fine_fade = 1.0 - smoothstep(0.008, 0.024, footprint);
     let bark_fade = 1.0 - smoothstep(22.0, 64.0, distance);
     let pom_fade = 1.0 - smoothstep(8.0, 22.0, distance);
 
     // Cut end-grain face (+Y / -Y): concentric growth rings + radial medullary rays.
-    if (abs(dot(geom_n, params.local_up)) >= 0.72) {
+    if (abs(geom_n.y) >= 0.72) {
         let local_xz = fract(world_pos.xz) - vec2<f32>(0.5, 0.5);
         let radius = length(local_xz);
         let ring_warp = (fbm_3d(world_pos * 3.6 + vec3<f32>(4.1, 8.3, 1.7)) - 0.5) * 0.085;
         let r_w = max(radius + ring_warp, 0.0);
-        let ring_wave = 0.5 + 0.5 * sin(r_w * 58.0);
+        // Finer earlywood and latewood bands sit over the broad growth rings.
+        let ring_phase = r_w * 58.0;
+        let ring_wave = 0.5 + 0.35 * sin(ring_phase)
+            + 0.15 * sin(4.0 * ring_phase + ring_warp * 25.0) * fine_fade;
         let ring_dark = smoothstep(0.10, 0.76, ring_wave);
         let radial_ray = value_noise_2d_grad(vec2<f32>(
             atan2(local_xz.y, local_xz.x) * 8.0,
@@ -492,7 +492,7 @@ fn evaluate_wood_bark_surface(
         if (compute_normal && bark_fade > 1e-3) {
             let ff = face_frame(world_pos, geom_n);
             let micro = fbm_2d_grad(ff.uv * 16.0, fine_fade, fine_fade);
-            let ring_slope = cos(r_w * 58.0) * normalize(local_xz + vec2<f32>(1e-4)) * 0.45;
+            let ring_slope = cos(ring_phase) * local_xz / max(radius, 1e-4) * 0.45;
             end_n = apply_tangent_grad_normal(
                 geom_n,
                 ff.t,
@@ -506,42 +506,51 @@ fn evaluate_wood_bark_surface(
         return ProceduralSurface(final_albedo, end_rough, end_n, mix(ring_dark, 0.2, outer_bark_mask));
     }
 
-    // Side trunk faces: tangent relief + deep furrowed bark.
-    let n_dot_v = clamp(dot(geom_n, view_dir), 0.0, 1.0);
-    let basis = procedural_tangent_basis(geom_n);
-    let v_t = dot(view_dir, basis[0]);
-    let v_b = dot(view_dir, basis[1]);
-    let v_z = max(n_dot_v, 0.35);
-    var sample_pos = world_pos;
-    var h = wood_bark_height_3d(sample_pos, fine_fade);
+    // Wrap the growth coordinate across adjoining faces. Low-frequency
+    // 3D warp separates parallel trunks without a seam per metre of height.
+    let ff = face_frame(world_pos, geom_n);
+    let u = world_pos.x + world_pos.z;
+    let warp = value_noise_3d(world_pos * vec3<f32>(2.3, 1.2, 2.3));
+    let uv = vec2<f32>(u + (warp - 0.5) * 0.095, world_pos.y);
+    let grain = value_noise_2d_grad(uv * vec2<f32>(4.2, 2.7));
+    var st = uv + vec2<f32>(grain.x * 0.038, grain.y * 0.012);
+    // The parallax displacement is bounded by a 14 mm bark layer.
+    let plate_scale = vec2<f32>(12.0, 2.8);
     if (pom_fade > 1e-3) {
-        let offset = (basis[0] * v_t + basis[1] * v_b) * ((1.0 - h) * 0.045 * pom_fade / v_z);
-        sample_pos = world_pos - offset;
-        h = wood_bark_height_3d(sample_pos, fine_fade);
+        let depth = 1.0 - ridged_2d_grad(st * plate_scale).x;
+        st -= vec2<f32>(dot(view_dir, ff.t), dot(view_dir, ff.b))
+            * (depth * 0.014 * pom_fade / max(n_dot_v, 0.35));
     }
-
+    let plate = ridged_2d_grad(st * plate_scale);
+    let segment = value_noise_2d_grad(st * vec2<f32>(7.4, 9.5) + 9.6);
+    let secondary = ridged_2d_grad(st * vec2<f32>(29.5, 5.1) + segment.x * 0.32);
+    // Filter guard fibres when a pixel spans more than half a strand.
+    let fibres_w = 1.0 - smoothstep(0.003, 0.008, footprint);
+    var fibres = vec3<f32>(0.5, 0.0, 0.0);
+    if (fibres_w > 0.0) {
+        fibres = value_noise_2d_grad(st * vec2<f32>(87.0, 13.0));
+    }
+    let ridges = mix(0.56, plate.x, 1.0 - smoothstep(0.025, 0.065, footprint));
+    let cracks = (1.0 - ridges) * (0.65 + 0.35 * segment.x);
+    let flakes = (secondary.x - 0.5) * fine_fade;
+    let threads = (fibres.x - 0.5) * fibres_w;
+    let h = clamp(0.72 - cracks * 0.62 + flakes * 0.25 + threads * 0.12, 0.0, 1.0);
     var bark_n = geom_n;
-    if (compute_normal && bark_fade > 1e-3) {
-        bark_n = wood_bark_normal_3d(sample_pos, geom_n, 0.10 * bark_fade, fine_fade);
+    if (compute_normal) {
+        let slope = plate.yz * vec2<f32>(0.19, 0.055) * (0.50 + cracks)
+            + secondary.yz * vec2<f32>(0.14, 0.027) * fine_fade
+            + fibres.yz * vec2<f32>(0.20, 0.044) * fibres_w
+            + segment.yz * 0.064;
+        bark_n = apply_tangent_grad_normal(geom_n, ff.t, ff.b, slope, bark_fade, 0.62);
     }
-
-    let fissure_mask = smoothstep(0.18, 0.56, h);
-    let ridge_highlight = smoothstep(0.66, 0.94, h);
-    let macro_var = fbm_3d(sample_pos * vec3<f32>(0.9, 0.45, 0.9) + vec3<f32>(13.3, 2.1, 6.7));
-    let moss_patch = smoothstep(0.66, 0.84, fbm_3d(sample_pos * 1.15 + vec3<f32>(29.4, 7.2, 41.8)))
-        * (1.0 - fissure_mask * 0.55)
-        * 0.32;
-
-    let crevice_col = base_albedo * vec3<f32>(0.32, 0.27, 0.22);
-    let plate_col = base_albedo * vec3<f32>(1.06, 0.98, 0.88) * mix(0.84, 1.18, macro_var);
-    let ridge_col = base_albedo * vec3<f32>(1.28, 1.20, 1.10);
-    var bark_albedo = mix(crevice_col, plate_col, fissure_mask);
-    bark_albedo = mix(bark_albedo, ridge_col, ridge_highlight * 0.48);
-    bark_albedo = mix(bark_albedo, vec3<f32>(0.18, 0.30, 0.14), moss_patch);
-    bark_albedo = mix(base_albedo * 0.85, bark_albedo, 0.35 + 0.65 * bark_fade);
-
-    let bark_rough = clamp(mix(0.98, max(base_roughness - 0.10, 0.72), fissure_mask), 0.65, 0.99);
-    return ProceduralSurface(bark_albedo, bark_rough, bark_n, h);
+    let sapwood = base_albedo * vec3<f32>(0.86, 0.94, 1.01);
+    let weathered = mix(sapwood, vec3<f32>(0.155, 0.136, 0.110), grain.x * 0.66);
+    let plates = weathered * (0.80 + 0.36 * segment.x + 0.46 * flakes + 0.58 * threads);
+    let bark = mix(plates, base_albedo * vec3<f32>(0.16, 0.17, 0.18), cracks);
+    let moss = smoothstep(0.70, 0.94, warp) * smoothstep(0.4, 0.9, grain.x);
+    let color = mix(bark, vec3<f32>(0.087, 0.105, 0.042), moss * 0.6);
+    let rough = clamp(base_roughness + 0.11 * cracks - 0.12 * threads, 0.60, 0.99);
+    return ProceduralSurface(mix(base_albedo, color, bark_fade), rough, bark_n, h);
 }
 
 /// Shared photorealistic organic soil / dirt / clay / farmland / ash shader.
@@ -549,6 +558,7 @@ fn evaluate_wood_bark_surface(
 /// organic humus moisture pockets, fine mineral grit speckles, and analytical
 /// granular micro-normals — completely free of artificial polygon cells or dots.
 fn evaluate_crumbly_soil(
+    kind: u32,
     base_albedo: vec3<f32>,
     base_roughness: f32,
     world_pos: vec3<f32>,
@@ -561,13 +571,6 @@ fn evaluate_crumbly_soil(
     let ff = face_frame(world_pos, geom_n);
     let slice_off = vec2<f32>(ff.slice * 7.3, ff.slice * 13.1);
     let macro_3d = value_noise_3d(world_pos * 0.32 + vec3<f32>(14.2, 3.1, 6.7));
-    let luma = dot(base_albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let max_c = max(base_albedo.r, max(base_albedo.g, base_albedo.b));
-    let min_c = min(base_albedo.r, min(base_albedo.g, base_albedo.b));
-    let is_ash = (max_c - min_c) < 0.04;
-    let is_farmland = !is_ash && luma < 0.19;
-    let is_clay = !is_ash && luma > 0.40;
-
     // Multi-scale organic domain warp for natural soil strata & lumpy earth.
     let warp_a = fbm_2d_grad(ff.uv * 2.6 + slice_off, fine_fade, 0.0);
     let uv_earth = ff.uv + warp_a.yz * 0.14;
@@ -614,20 +617,20 @@ fn evaluate_crumbly_soil(
         0.99,
     );
 
-    if (is_farmland && abs(dot(geom_n, params.local_up)) >= 0.5) {
+    if (kind == TILLED_SOIL && geom_n.y >= 0.5) {
         // Tilled farmland: deep parallel plow furrows with moist dark troughs.
         let furrow_phase = ff.uv.x * 18.85 + (warp_a.x - 0.5) * 0.75;
         let furrow = 0.5 + 0.5 * sin(furrow_phase);
         soil_albedo *= mix(0.56, 1.22, smoothstep(0.10, 0.90, furrow));
         soil_rough = clamp(mix(0.46, 0.96, furrow), 0.42, 0.99);
         grad_uv.x += cos(furrow_phase) * 2.1 * detail_fade;
-    } else if (is_clay) {
+    } else if (kind == CLAY) {
         // Dense smooth plastic clay with fine organic desiccation hairline cracks.
         let dry_crack = smoothstep(0.04, 0.22, crumb_crack.x);
         soil_albedo = base_albedo * mix(0.56, 1.10, dry_crack) * mix(0.88, 1.12, lumps.x) * mix(0.88, 1.12, macro_3d);
         soil_rough = clamp(mix(0.94, 0.68, dry_crack), 0.58, 0.98);
         grad_uv = lumps.yz * (0.45 * detail_fade) + crumb_crack.yz * (0.85 * fine_fade);
-    } else if (is_ash) {
+    } else if (kind == ASH) {
         // Powdery charcoal & soft wood-ash micro-speckles.
         let speck = smoothstep(0.62, 0.88, grit.x * 0.6 + micro_grain.x * 0.4);
         soil_albedo = base_albedo * mix(0.58, 1.52, speck) * mix(0.82, 1.14, lumps.x);
@@ -648,9 +651,7 @@ fn evaluate_crumbly_soil(
     return ProceduralSurface(soil_albedo, soil_rough, soil_n, height);
 }
 
-/// Evaluate photorealistic meadow grass turf on upward faces (dense overlapping
-/// fine grass blades, zero Voronoi hexagons!) and a shaggy overhanging grass
-/// skirt with dark overhang shadow over organic topsoil on side faces.
+/// The turf skirt hangs down the sides. Only soil is visible from below.
 fn evaluate_grass_turf_surface(
     base_albedo: vec3<f32>,
     base_roughness: f32,
@@ -660,20 +661,38 @@ fn evaluate_grass_turf_surface(
     fine_fade: f32,
     detail_fade: f32,
     compute_normal: bool,
+    bend: vec2<f32>,
 ) -> ProceduralSurface {
+    if (geom_n.y < -0.5 || (geom_n.y < 0.5 && fract(world_pos.y) < 0.48)) {
+        // Even the longest skirt and its contact shadow end above mid-height.
+        return evaluate_crumbly_soil(5u, ROOT_SOIL, 0.97, world_pos, geom_n,
+            micro_fade, fine_fade, detail_fade, compute_normal);
+    }
     let ff = face_frame(world_pos, geom_n);
     let meadow_macro = value_noise_3d(world_pos * 0.16 + vec3<f32>(3.7, 1.1, 8.3));
+    let h = blade_height(world_pos.y);
+    if (geom_n.y > 0.5 && h > 0.0) {
+        let tip = smoothstep(0.0, MEADOW_HEIGHT, h);
+        let fibre = value_noise_2d_grad((ff.uv - bend * meadow_flex(h)) * 32.0);
+        let green = base_albedo * mix(vec3<f32>(0.32, 0.42, 0.26), vec3<f32>(1.68, 1.57, 0.91), tip);
+        let gold = smoothstep(0.63, 0.94, meadow_macro) * smoothstep(0.25, 0.82, fibre.x);
+        let color = mix(green, vec3<f32>(0.31, 0.24, 0.08), gold) * (0.76 + 0.52 * fibre.x);
+        let normal = apply_tangent_grad_normal(geom_n, ff.t, ff.b, fibre.yz, 0.52, 0.85);
+        return ProceduralSurface(color, mix(0.89, 0.58, tip), normal, tip);
+    }
     let patch_var = fbm_2d_grad(ff.uv * 2.4 + vec2<f32>(11.2, 19.8), fine_fade, 0.0);
 
-    // Three criss-crossing anisotropic grass-blade strand layers (26x -> 96x)
-    // produce crisp, natural fine grass blades without any geometric polygons.
-    let uv_w = ff.uv + patch_var.yz * 0.06;
+    // A finer ground mat remains between the upright clumps.
+    // The root field is stationary. Only the finer blade layers bend, up to
+    // a tenth of the crown displacement for short meadow grasses.
+    let blade_uv = ff.uv - bend * (0.10 * patch_var.x * fine_fade);
+    let uv_w = blade_uv + patch_var.yz * 0.06;
     let blade_a = fbm_2d_grad(vec2<f32>(uv_w.x * 34.0, uv_w.y * 11.0) + vec2<f32>(3.1, 7.7), fine_fade, micro_fade);
     let uv_r1 = vec2<f32>(uv_w.x * 0.50 - uv_w.y * 0.866, uv_w.x * 0.866 + uv_w.y * 0.50);
     let blade_b = fbm_2d_grad(vec2<f32>(uv_r1.x * 38.0, uv_r1.y * 12.0) + vec2<f32>(19.4, 5.2), fine_fade, micro_fade);
     var micro_tuft = vec3<f32>(0.5, 0.0, 0.0);
     if (micro_fade > 1e-3) {
-        micro_tuft = value_noise_2d_grad(rot2_oct(ff.uv * 62.0) + vec2<f32>(41.3, 13.7));
+        micro_tuft = value_noise_2d_grad(rot2_oct(blade_uv * 62.0) + vec2<f32>(41.3, 13.7));
     }
 
     let blade_h = clamp(blade_a.x * 0.44 + blade_b.x * 0.40 + micro_tuft.x * 0.16, 0.0, 1.0);
@@ -701,8 +720,7 @@ fn evaluate_grass_turf_surface(
     );
     let blade_grad = blade_a.yz * 1.35 + grad_b * 1.25 + rot2_oct_inv(micro_tuft.yz) * (0.95 * micro_fade) + patch_var.yz * 0.5;
 
-    // Top (+Y) or bottom (-Y) face.
-    if (abs(dot(geom_n, params.local_up)) >= 0.5) {
+    if (geom_n.y >= 0.5) {
         var top_n = geom_n;
         if (compute_normal && detail_fade > 1e-3) {
             top_n = apply_tangent_grad_normal(
@@ -714,13 +732,16 @@ fn evaluate_grass_turf_surface(
                 0.44,
             );
         }
-        return ProceduralSurface(turf_albedo, turf_rough, top_n, blade_h);
+        // Deeper layers see less sky through the clumps overhead.
+        let shade = mix(0.48, 0.86, patch_var.x);
+        return ProceduralSurface(turf_albedo * shade, turf_rough, top_n, blade_h);
     }
 
     // Side faces: photorealistic organic topsoil underneath a shaggy overhanging
     // grass turf lip with vertical hanging blade fibers and real contact shadow.
     let dirt_surf = evaluate_crumbly_soil(
-        vec3<f32>(0.34, 0.23, 0.14),
+        5u,
+        ROOT_SOIL,
         0.97,
         world_pos,
         geom_n,
@@ -730,7 +751,7 @@ fn evaluate_grass_turf_surface(
         compute_normal,
     );
 
-    let local_y = dot(fract(world_pos) - 0.5, params.local_up) + 0.5;
+    let local_y = fract(world_pos.y);
     let wrap_u = world_pos.x + world_pos.z;
     let row_seed = floor(world_pos.y);
     let lip_wave = value_noise_2d_grad(vec2<f32>(wrap_u * 3.0, row_seed * 5.7)).x;
@@ -787,9 +808,6 @@ fn evaluate_rock_stone_surface(
     pom_fade: f32,
     compute_normal: bool,
 ) -> ProceduralSurface {
-    let luma = dot(base_albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let is_coal = luma < 0.11 && metallic < 0.2;
-
     let surface_relief = smoothstep(0.15, 0.85, base_roughness) * (1.0 - metallic * 0.75);
     let height_scale = 0.055 * surface_relief * pom_fade;
     let pom = parallax_occlusion_3d(
@@ -853,7 +871,7 @@ fn evaluate_rock_stone_surface(
         + grain.yz * (1.35 * fine_fade)
         + rot2_oct_inv(micro_crystal.yz) * (0.85 * micro_fade);
 
-    if (is_coal) {
+    if (material_surface_class(material) == COAL) {
         // Anthracite coal: glossy angular conchoidal cleavage planes with sharp edges.
         let blocks = voronoi_2d(uv_rock * 5.8 + mat_seed);
         let facet = smoothstep(0.03, 0.18, blocks.edge);
@@ -1250,6 +1268,7 @@ fn evaluate_masonry_brick_surface(
 /// optional normal perturbation for any voxel surface hit.
 fn evaluate_procedural_surface_ex(
     material: u32,
+    bend: vec2<f32>,
     world_pos: vec3<f32>,
     geom_n: vec3<f32>,
     view_dir: vec3<f32>,
@@ -1274,17 +1293,21 @@ fn evaluate_procedural_surface_ex(
 
     let surface_class = material_surface_class(material);
     if (detail_fade <= 1e-3 && surface_class != 6u) {
-        let macro_far = (value_noise_3d(world_pos * 0.14) - 0.5) * 2.0;
-        var far_albedo = bounce_color(material, world_pos);
-        if (surface_class == 3u && abs(dot(geom_n, params.local_up)) < 0.5) {
-            let local_y = dot(fract(world_pos) - 0.5, params.local_up) + 0.5;
-            let turf_mask = smoothstep(0.73, 0.80, local_y);
-            far_albedo = mix(vec3<f32>(0.34, 0.23, 0.14) * (1.0 + macro_far * 0.12), far_albedo, turf_mask);
-        }
+        let far_albedo = filtered_albedo(material, world_pos, geom_n);
         return ProceduralSurface(far_albedo, base_roughness, geom_n, 0.5);
     }
 
-    if (surface_class == 2u) {
+    if (surface_class == WET_TISSUE) {
+        // The tear film and nasal mucosa have smooth dielectric highlights.
+        return ProceduralSurface(base_albedo, base_roughness, geom_n, 0.5);
+    }
+    if (surface_class == CACTUS_STEM) {
+        return cactus_surface(base_albedo, base_roughness, world_pos, geom_n, fine_fade, detail_fade, compute_normal);
+    }
+    if (surface_class == BIRCH_BARK && abs(geom_n.y) < 0.5) {
+        return birch_surface(base_albedo, base_roughness, world_pos, geom_n, fine_fade, detail_fade, compute_normal);
+    }
+    if (material_is_wood_bark(material)) {
         return evaluate_wood_bark_surface(
             base_albedo,
             base_roughness,
@@ -1297,12 +1320,14 @@ fn evaluate_procedural_surface_ex(
     }
 
     // Class 1: Porous foliage with organic multi-scale leaf clusters & vein contrast.
-    if (surface_class == 1u) {
-        let p_sway = world_pos - foliage_wind_offset_at(world_pos, params.time_s);
-        let ff = face_frame(p_sway, geom_n);
-        let canopy_macro = fbm_3d(p_sway * 0.75);
+    if (material_is_porous_foliage(material)) {
+        let ff = face_frame(world_pos, geom_n);
+        let canopy_macro = fbm_3d(world_pos * 0.75);
         let leaf_clusters = fbm_2d_grad(ff.uv * 8.5 + vec2<f32>(ff.slice * 4.3, 7.1), fine_fade, micro_fade);
-        let leaf_vein = fbm_2d_grad(rot2_oct(ff.uv * 22.0) + vec2<f32>(13.1, 5.9), fine_fade, micro_fade);
+        // Frost pine needles run in narrow sprays along each shoot.
+        let needle = surface_class == PINE_NEEDLES;
+        let vein_scale = select(vec2<f32>(22.0), vec2<f32>(56.0, 8.0), needle);
+        let leaf_vein = fbm_2d_grad(rot2_oct(ff.uv) * vein_scale + vec2<f32>(13.1, 5.9), fine_fade, micro_fade);
 
         let tip_weight = smoothstep(0.24, 0.80, canopy_macro * 0.45 + leaf_clusters.x * 0.35 + leaf_vein.x * 0.20);
         let shade_tint = mix(
@@ -1314,7 +1339,7 @@ fn evaluate_procedural_surface_ex(
         let leaf_albedo = base_albedo * mix(vec3<f32>(1.0), shade_tint, 0.70 + 0.30 * detail_fade) * vein_mod;
         var leaf_n = geom_n;
         if (compute_normal && fine_fade > 1e-3) {
-            let grad_uv = leaf_clusters.yz * 1.1 + rot2_oct_inv(leaf_vein.yz) * 1.15;
+            let grad_uv = leaf_clusters.yz * 1.1 + rot2_oct_inv(leaf_vein.yz * (vein_scale / 22.0)) * 1.15;
             leaf_n = apply_tangent_grad_normal(geom_n, ff.t, ff.b, grad_uv, 0.075 * fine_fade, 0.38);
         }
         let leaf_rough = clamp(base_roughness + (0.5 - tip_weight) * 0.14, 0.32, 0.96);
@@ -1331,6 +1356,7 @@ fn evaluate_procedural_surface_ex(
             fine_fade,
             detail_fade,
             compute_normal,
+            bend,
         );
     }
 
@@ -1361,8 +1387,9 @@ fn evaluate_procedural_surface_ex(
         return ProceduralSurface(snow_albedo, snow_rough, snow_n, sastrugi.x);
     }
 
-    if (surface_class == 5u) {
+    if (surface_class == 5u || surface_class == TILLED_SOIL || surface_class == CLAY || surface_class == ASH) {
         return evaluate_crumbly_soil(
+            surface_class,
             base_albedo,
             base_roughness,
             world_pos,
@@ -1530,13 +1557,38 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
                 distance: f32, body_index: u32, need_normal: bool) -> ProceduralSurface {
     var surface: ProceduralSurface;
     if (body_index == SCENE_NO_BODY) {
-        surface = evaluate_procedural_surface_ex(material, scene_camera_origin() + pos_rel, geometric, v, distance, need_normal);
+        let frac = vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
+        let relative = pos_rel + frac;
+        // Move a millimetre inside the hit face before choosing the owner.
+        let cell = floor(relative - geometric * 0.001);
+        let voxel = scene_camera_voxel() + vec3<i32>(cell);
+        let r = voxel_radial(voxel);
+        let basis = growth_frame(r);
+        let pos = surface_origin() + pos_rel;
+        var sample_pos = pos;
+        var bend = vec2<f32>(0.0);
+        let kind = material_surface_class(material);
+        if (material_is_porous_foliage(material)) {
+            sample_pos = vec3<f32>(surface_voxel(voxel) & vec3<i32>(511)) + (relative - cell)
+                - foliage_wind_offset_at(voxel, params.time_s);
+        } else if (kind == 3u && dot(geometric, basis[1]) > 0.5
+                   && params.wind_strength > 1e-4 && params.time_s > 0.0 && distance < 32.0) {
+            let sway = wind_displacement(pos, normalize(r), params.time_s);
+            bend = (sway * basis).xz;
+        }
+        surface = evaluate_procedural_surface_ex(material, bend, sample_pos * basis,
+            geometric * basis, v * basis, distance, need_normal);
+        surface.normal = basis * surface.normal;
     } else {
         let body = dynamic_bodies[body_index];
         let pos = quat_rotate(body.inv_rotation, pos_rel - body.pos_rel_radius.xyz);
-        surface = evaluate_procedural_surface_ex(material, pos, quat_rotate(body.inv_rotation, geometric),
+        surface = evaluate_procedural_surface_ex(material, vec2<f32>(0.0), pos, quat_rotate(body.inv_rotation, geometric),
                                               quat_rotate(body.inv_rotation, v), distance, need_normal);
         surface.normal = normalize(quat_rotate(body.rotation, surface.normal));
+        // Coat colour stays with the individual across poses and BVH reordering.
+        if (material_surface_class(material) == 14u) {
+            surface.albedo *= vec3<f32>(1.0) + unpack4x8snorm(body.grid_dims_flags.w).yzw;
+        }
     }
     if (dot(surface.normal, v) <= 0.0) {
         surface.normal = geometric;

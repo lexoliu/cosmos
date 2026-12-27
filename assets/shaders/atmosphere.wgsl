@@ -224,7 +224,18 @@ fn evaluate_sun_disc(view: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
 /// Evaluate seeded starfield cubemap with altitude-dependent scintillation
 /// applied only to prominent stars so dim Milky Way dust stays smooth.
 fn sample_stars(view: vec3<f32>) -> vec3<f32> {
-    let raw = textureSampleLevel(starfield_cube, linear_sampler, view, 0.0).rgb;
+    // Surface observers adapt to daylight. Bright stars emerge through
+    // civil and astronomical twilight (solar elevation -6 to -18 degrees).
+    // Above the atmosphere the local daylight veil disappears.
+    let up = normalize(-atmo.planet_center_radius.xyz);
+    let sun_height = dot(up, sun_dir());
+    let density = atmo_density_at(atmo.solar_irradiance_alt.w, atmo).x;
+    let daylight = smoothstep(-0.309017, -0.104528, sun_height);
+    let veil = daylight * smoothstep(0.0, 0.1, density) * atmo.wind_and_flags.w;
+    if (veil >= 1.0) {
+        return vec3<f32>(0.0);
+    }
+    let raw = textureSampleLevel(starfield_cube, linear_sampler, view, 0.0).rgb * (1.0 - veil);
     let star_lum = dot(raw, vec3<f32>(0.2126, 0.7152, 0.0722));
     let scint_mask = smoothstep(0.08, 0.35, star_lum);
     // Scintillation amplitude decays exponentially with altitude (zero in space).
@@ -292,7 +303,7 @@ fn evaluate_atmosphere_sky(
         let dens = atmo_density_at(alt, atmo);
         let sigma_r = atmo.rayleigh_scattering.rgb * dens.x;
         let sigma_m = atmo.mie_scattering_extinction.rgb * dens.y;
-        let sigma_t = max(atmo_extinction_at(alt, atmo), vec3<f32>(1e-7));
+        let sigma_t = max(atmo_extinction_from_density(dens, atmo), vec3<f32>(1e-7));
 
         let t_uv = transmittance_lut_uv(r, sun_mu, bottom_r, top_r);
         let sun_trans = textureSampleLevel(transmittance_lut, linear_sampler, t_uv, 0.0).rgb;

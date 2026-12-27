@@ -349,10 +349,10 @@ fn sky_radiance_indirect_cpu(view_dir: [f32; 3], sun_dir: [f32; 3]) -> [f32; 3] 
             color[c] = color[c] * (1.0 - depth) + ground[c] * depth;
         }
     }
-    let day_factor = (sun[1] * 1.5 + 0.15).clamp(0.04, 1.0);
+    let day_factor = (sun[1] * 1.5 + 0.15).clamp(0.0, 1.0);
     let night = [0.012f32, 0.018, 0.04];
     for c in 0..3 {
-        color[c] = (night[c] * (1.0 - day_factor) + (color[c] * day_factor) * day_factor).max(0.0);
+        color[c] = (night[c] * (1.0 - day_factor) + color[c] * day_factor).max(0.0);
     }
     color
 }
@@ -1346,7 +1346,7 @@ fn gi_cornell_box_color_bleeding_matches_reference() {
         dim,
     );
     if gpu.is_cpu_adapter {
-        presenter.set_quality(QualityTier::STANDARD, &gpu.queue);
+        presenter.set_quality(QualityTier::STANDARD);
     }
     presenter.set_camera_origin(16, 13, 23);
     presenter.set_camera_offset(0.5, 0.5, 0.5);

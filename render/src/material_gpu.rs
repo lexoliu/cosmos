@@ -59,6 +59,15 @@ pub const MATERIAL_FLAG_ORGANIC_BIO: f32 = 12.0;
 /// Optical flag marking refractory masonry brickwork (`material.furnace`).
 pub const MATERIAL_FLAG_MASONRY_BRICK: f32 = 13.0;
 
+// Surface classes shared with common/material.wgsl. Class 14 is animal fur.
+const BIRCH_BARK: f32 = 15.0;
+const CACTUS_STEM: f32 = 16.0;
+const PINE_NEEDLES: f32 = 17.0;
+const COAL: f32 = 18.0;
+const TILLED_SOIL: f32 = 20.0;
+const CLAY: f32 = 21.0;
+const ASH: f32 = 22.0;
+
 /// One palette entry carrying every field of [`OpticalProps`].
 ///
 /// Field packing is dictated by WGSL alignment rules: four `vec4<f32>`s
@@ -149,13 +158,20 @@ pub fn build_material_palette(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
             "material.wood" | "material.workbench" | "material.bed_block" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_WOOD_BARK;
             }
+            "material.birch_wood" => gpu.subsurface_color_pad[3] = BIRCH_BARK,
+            "material.cactus" => gpu.subsurface_color_pad[3] = CACTUS_STEM,
+            "material.frost_needles" => gpu.subsurface_color_pad[3] = PINE_NEEDLES,
             "material.grass" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_GRASS_TURF;
             }
             "material.snow" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_SNOW_DRIFT;
             }
-            "material.dirt" | "material.clay" | "material.farmland" | "material.ash" => {
+            "material.coal" => gpu.subsurface_color_pad[3] = COAL,
+            "material.clay" => gpu.subsurface_color_pad[3] = CLAY,
+            "material.farmland" => gpu.subsurface_color_pad[3] = TILLED_SOIL,
+            "material.ash" => gpu.subsurface_color_pad[3] = ASH,
+            "material.dirt" => {
                 gpu.subsurface_color_pad[3] = MATERIAL_FLAG_GRANULAR_SOIL;
             }
             "material.lava" | "material.campfire" => {
@@ -271,7 +287,16 @@ mod tests {
         let registry = bundled();
         let palette = build_material_palette(&registry);
 
-        for name in ["stone", "iron", "water", "wood"] {
+        for name in [
+            "stone",
+            "iron",
+            "water",
+            "wood",
+            "birch_wood",
+            "cactus",
+            "frost_needles",
+            "mangrove_leaves",
+        ] {
             let id = registry.id_of(name).expect("bundled registry has material");
             let def = registry.get(id).expect("material id resolves");
             let entry = palette[usize::from(id)];
@@ -308,6 +333,10 @@ mod tests {
             );
             let expected_flag = match name {
                 "wood" => super::MATERIAL_FLAG_WOOD_BARK,
+                "birch_wood" => super::BIRCH_BARK,
+                "cactus" => super::CACTUS_STEM,
+                "frost_needles" => super::PINE_NEEDLES,
+                "mangrove_leaves" => super::MATERIAL_FLAG_POROUS_FOLIAGE,
                 "iron" => super::MATERIAL_FLAG_ENGINEERED_METAL,
                 _ => 0.0,
             };
@@ -391,6 +420,10 @@ mod tests {
         let registry = bundled();
         let palette = build_material_palette(&registry);
         for (name, expected_flag) in [
+            ("coal", super::COAL),
+            ("farmland", super::TILLED_SOIL),
+            ("clay", super::CLAY),
+            ("ash", super::ASH),
             ("workbench", super::MATERIAL_FLAG_WOOD_BARK),
             ("bed_block", super::MATERIAL_FLAG_WOOD_BARK),
             ("stone_mill", super::MATERIAL_FLAG_MASONRY_BRICK),

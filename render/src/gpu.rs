@@ -201,13 +201,12 @@ impl GpuContext {
 
     /// Update the internal render scale used by the compute presenter.
     pub fn set_render_scale(&mut self, render_scale: RenderScale) {
-        self.presenter
-            .set_render_scale(&self.device, &self.queue, render_scale);
+        self.presenter.set_render_scale(&self.device, render_scale);
     }
 
     /// Update the sampling quality tier used by the compute presenter.
-    pub fn set_quality(&mut self, quality: QualityTier) {
-        self.presenter.set_quality(quality, &self.queue);
+    pub const fn set_quality(&mut self, quality: QualityTier) {
+        self.presenter.set_quality(quality);
     }
 
     /// Reconfigure the surface and presenter for a new window extent.
@@ -217,8 +216,7 @@ impl GpuContext {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface.configure(&self.device, &self.surface_config);
-        self.presenter
-            .resize(&self.device, &self.queue, width, height);
+        self.presenter.resize(&self.device, width, height);
         self.capabilities.upscaler = self.presenter.upscaler_backend();
         self.render_ctx = RenderContext {
             surface: SurfaceConfig {

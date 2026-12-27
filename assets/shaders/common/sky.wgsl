@@ -131,7 +131,10 @@ fn atmo_density_at(altitude_m: f32, atmo: AtmosphereParams) -> vec3<f32> {
 
 /// Extinction coefficient (m^-1) at `altitude_m`.
 fn atmo_extinction_at(altitude_m: f32, atmo: AtmosphereParams) -> vec3<f32> {
-    let d = atmo_density_at(altitude_m, atmo);
+    return atmo_extinction_from_density(atmo_density_at(altitude_m, atmo), atmo);
+}
+
+fn atmo_extinction_from_density(d: vec3<f32>, atmo: AtmosphereParams) -> vec3<f32> {
     let beta_r = atmo.rayleigh_scattering.rgb * d.x;
     let beta_m = vec3<f32>(atmo.mie_scattering_extinction.w) * d.y;
     let beta_o = atmo.ozone_absorption_ground.rgb * d.z;
@@ -155,9 +158,9 @@ fn froxel_depth_to_slice(depth_m: f32) -> f32 {
 /// Analytical sky radiance along a view direction, including the sun disc.
 /// Used by secondary passes (`gi.wgsl`, `reflect.wgsl`, `shade.wgsl`) that do
 /// not bind the full Bruneton LUTs.
-fn sky_radiance_ex(view_dir: vec3<f32>, include_sun_disc: bool) -> vec3<f32> {
+fn sky_at(view_dir: vec3<f32>, up: vec3<f32>, include_sun_disc: bool) -> vec3<f32> {
     let sun = sun_dir();
-    let elevation = dot(view_dir, params.local_up);
+    let elevation = dot(view_dir, up);
     let height = clamp(elevation * 0.5 + 0.5, 0.0, 1.0);
     let zenith = mix(HORIZON_TINT, ZENITH_TINT, smoothstep(0.05, 0.85, height));
     let cos_theta = clamp(dot(view_dir, sun), -1.0, 1.0);
@@ -181,10 +184,14 @@ fn sky_radiance_ex(view_dir: vec3<f32>, include_sun_disc: bool) -> vec3<f32> {
         color = mix(color, GROUND_TINT, depth * 0.85);
     }
 
-    let day_factor = clamp(dot(sun, params.local_up) * 1.5 + 0.15, 0.04, 1.0);
-    color = mix(NIGHT_TINT, color * day_factor, day_factor);
+    let day_factor = clamp(dot(sun, up) * 1.5 + 0.15, 0.0, 1.0);
+    color = mix(NIGHT_TINT, color, day_factor) * params.sky_filter;
 
     return max(color, vec3<f32>(0.0));
+}
+
+fn sky_radiance_ex(view_dir: vec3<f32>, include_sun_disc: bool) -> vec3<f32> {
+    return sky_at(view_dir, params.local_up, include_sun_disc);
 }
 
 fn sky_radiance(view_dir: vec3<f32>) -> vec3<f32> {

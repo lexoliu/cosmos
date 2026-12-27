@@ -12,24 +12,35 @@ const TAU_BRDF: f32 = 6.28318530718;
 const INV_PI: f32 = 0.31830988618;
 const BRDF_INV_PI: f32 = 0.31830988618;
 
-/// Direct solar irradiance, in the same arbitrary units as the sky in
-/// `common/sky.wgsl`.
-///
-/// What matters is the ratio between this and `SKY_INTENSITY`, because eye
-/// adaptation normalises the absolute level away. A sunlit diffuse surface
-/// should out-radiate the zenith sky by a few times over.
-const SUN_RADIANCE: vec3<f32> = vec3<f32>(10.8, 9.8, 8.2);
-
 /// Angular radius of the sun's disc, in radians (~0.53 degrees diameter).
 const SUN_DISC_ANGULAR_RADIUS: f32 = 0.00465;
 
+const ROOT_SOIL = vec3<f32>(0.34, 0.23, 0.14);
+
 // Secondary rays integrate over a wider footprint. Retain the low-frequency
 // colour field without resolving individual pores or parallax.
-fn bounce_color(material: u32, pos: vec3<f32>) -> vec3<f32> {
+fn filtered_albedo(material: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let variation = value_noise_3d(pos * 0.14) * 2.0 - 1.0;
     let amplitude = mix(0.04, 0.16, material_roughness_of(material))
         * (1.0 - material_metallic_of(material) * 0.8);
-    return material_albedo_of(material) * (1.0 + variation * amplitude);
+    var color = material_albedo_of(material);
+    if (material_surface_class(material) == 3u) {
+        if (n.y < 0.5) {
+            let height = select(fract(pos.y), 0.0, n.y < -0.5);
+            color = mix(ROOT_SOIL, color, smoothstep(0.73, 0.80, height));
+        } else {
+            // Average the shaded root mat and scattered leaf tips over the
+            // bounce footprint. The underside is exposed soil, handled above.
+            color *= mix(0.59, 0.83, 0.5 + variation * 0.5);
+        }
+    }
+    return color * (1.0 + variation * amplitude);
+}
+
+fn bounce_color(material: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let voxel = vec3<i32>(floor(pos - n * 0.001));
+    let basis = growth_frame(voxel_radial(voxel));
+    return filtered_albedo(material, (surface_origin() + (pos - scene_camera_origin())) * basis, n * basis);
 }
 
 /// GGX / Trowbridge-Reitz normal distribution in terms of `alpha = roughness^2`.

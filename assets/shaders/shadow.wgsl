@@ -79,7 +79,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let body_slot = unpack_gbuffer_body_slot(normal_material.w);
 
     // Liquid water computes its own surface and submerged shadows inside `water.wgsl`.
-    if (material == params.water_material_id && material_opacity_of(material) < 0.95) {
+    if (is_liquid_water(material)) {
         textureStore(shadow_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
         return;
     }
@@ -226,7 +226,7 @@ fn main_1tap(@builtin(global_invocation_id) gid: vec3<u32>) {
     let normal_material = textureLoad(normal_material_in, coord, 0);
     let normal = normalize(decode_normal(normal_material.xyz));
     let material = unpack_gbuffer_material(normal_material.w);
-    if (material == params.water_material_id && material_opacity_of(material) < 0.95) {
+    if (is_liquid_water(material)) {
         textureStore(shadow_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
         return;
     }

@@ -175,7 +175,7 @@ fn zero_allocation_drs_across_repeated_scale_steps_and_sub_viewports() {
     let scales = [0.5f32, 1.0, 0.65, 0.85, 0.5, 0.72, 1.0, 0.65];
     for (frame_idx, &scale) in scales.iter().enumerate() {
         presenter.set_frame_index(u32::try_from(frame_idx).expect("frame_idx fits u32"));
-        presenter.set_render_scale(&gpu.device, &gpu.queue, RenderScale::new(scale));
+        presenter.set_render_scale(&gpu.device, RenderScale::new(scale));
         let (rw, rh) = presenter.render_extent();
         #[expect(
             clippy::cast_possible_truncation,
@@ -521,7 +521,7 @@ fn compute_taau_converges_drs_and_prevents_disocclusion_ghosting() {
     presenter.flush_scene_arena(&gpu.device, &gpu.queue);
 
     // Run at 0.5x DRS (64x36 internal -> 128x72 ComputeTAAU output).
-    presenter.set_render_scale(&gpu.device, &gpu.queue, RenderScale::new(0.5));
+    presenter.set_render_scale(&gpu.device, RenderScale::new(0.5));
     let allocs_before = presenter.total_texture_allocations();
 
     // Camera directly in front of the red pillar (x = 16, z = 4) looking along -Z.
@@ -611,9 +611,9 @@ fn metalfx_reconstructs_current_surface_across_scale_resize_and_camera_cut() {
         }
         assert!(controller.render_scale().get() <= 0.5);
         if material == 1 {
-            presenter.resize(d, q, 481, 271);
-            presenter.set_render_scale(d, q, RenderScale::new(1.5));
-            presenter.set_render_scale(d, q, controller.render_scale());
+            presenter.resize(d, 481, 271);
+            presenter.set_render_scale(d, RenderScale::new(1.5));
+            presenter.set_render_scale(d, controller.render_scale());
             let (w, h) = presenter.render_extent();
             assert!(w * 3 >= 481 && h * 3 >= 271);
         }

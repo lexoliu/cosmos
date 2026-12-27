@@ -85,16 +85,27 @@ fn material_surface_class(id: u32) -> u32 {
     return u32(max(round(material_of(id).subsurface_color_pad.w), 0.0));
 }
 
+const BIRCH_BARK = 15u;
+const CACTUS_STEM = 16u;
+const PINE_NEEDLES = 17u;
+const COAL = 18u;
+const WET_TISSUE = 19u;
+const TILLED_SOIL = 20u;
+const CLAY = 21u;
+const ASH = 22u;
+
 /// True for rough, translucent foliage materials (e.g. leaves) that trace a
 /// deterministic 3D porous sub-voxel cluster structure with open air gaps.
 fn material_is_porous_foliage(id: u32) -> bool {
-    return material_surface_class(id) == 1u;
+    let kind = material_surface_class(id);
+    return kind == 1u || kind == PINE_NEEDLES;
 }
 
 /// True for woody tree-trunk / timber materials that shade with anisotropic
 /// vertical bark ridges on side faces and concentric growth rings on end grain.
 fn material_is_wood_bark(id: u32) -> bool {
-    return material_surface_class(id) == 2u;
+    let kind = material_surface_class(id);
+    return kind == 2u || kind == BIRCH_BARK;
 }
 
 /// Normal-incidence reflectance. Dielectrics derive F0 from the index of
@@ -134,4 +145,10 @@ fn unpack_surface(bits: vec2<u32>) -> Surface {
     let z = 1.0 - abs(xy.x) - abs(xy.y);
     let correction = select(vec2<f32>(-1.0), vec2<f32>(1.0), xy >= vec2<f32>(0.0)) * min(z, 0.0);
     return Surface(ar.rgb * ar.rgb * 4.0, ar.a, normalize(vec3<f32>(xy + correction, z)));
+}
+
+fn is_liquid_water(material: u32) -> bool {
+    return material != 0u
+        && material == params.water_material_id
+        && material_opacity_of(material) < 0.95;
 }

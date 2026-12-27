@@ -38,6 +38,10 @@ struct AtmosphereParams {
     /// `x` = cloud base altitude (m), `y` = cloud top altitude (m),
     /// `z` = cloud coverage bias, `w` = cloud density multiplier.
     cloud_shell: vec4<f32>,
+    // Geographic spin pole and acceleration at the surface in m/s².
+    spin_gravity: vec4<f32>,
+    // Accumulated wind displacement for sub-grid cloud detail in metres.
+    cloud_drift: vec4<f32>,
 }
 
 fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {

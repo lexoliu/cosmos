@@ -102,6 +102,10 @@ pub struct PlanetAtmosphereConfig {
     pub ground_albedo: f32,
     /// Solar irradiance at top of atmosphere (RGB, linear HDR).
     pub solar_irradiance: [f32; 3],
+    /// Geographic north in world coordinates for spherical weather sampling.
+    pub spin_axis: [f32; 3],
+    /// Radial acceleration at the surface (m/s²).
+    pub surface_gravity_m_s2: f32,
     /// Authoritative wind velocity (m/s) from `cosmos-simulate`.
     pub wind_velocity_m_s: [f32; 3],
     /// Volumetric cloud shell lower altitude above surface (m).
@@ -141,6 +145,8 @@ impl PlanetAtmosphereConfig {
             composition: AtmosphereComposition::EarthLike,
             ground_albedo: 0.25,
             solar_irradiance: STELLAR_IRRADIANCE,
+            spin_axis: [0.0, 0.0, 1.0],
+            surface_gravity_m_s2: 9.806_65, // standard gravity for standalone test scenes
             wind_velocity_m_s: [4.5, 0.0, 2.0],
             cloud_base_altitude_m: 900.0,
             cloud_top_altitude_m: 2_200.0,
@@ -161,6 +167,8 @@ impl PlanetAtmosphereConfig {
             composition: AtmosphereComposition::Desert,
             ground_albedo: 0.35,
             solar_irradiance: STELLAR_IRRADIANCE,
+            spin_axis: [0.0, 0.0, 1.0],
+            surface_gravity_m_s2: 9.806_65, // standard gravity for standalone test scenes
             wind_velocity_m_s: [9.0, 0.0, 3.5],
             cloud_base_altitude_m: 1_200.0,
             cloud_top_altitude_m: 2_100.0,
@@ -181,6 +189,8 @@ impl PlanetAtmosphereConfig {
             composition: AtmosphereComposition::Frozen,
             ground_albedo: 0.55,
             solar_irradiance: STELLAR_IRRADIANCE,
+            spin_axis: [0.0, 0.0, 1.0],
+            surface_gravity_m_s2: 9.806_65, // standard gravity for standalone test scenes
             wind_velocity_m_s: [7.0, 0.0, -4.0],
             cloud_base_altitude_m: 700.0,
             cloud_top_altitude_m: 1_700.0,
@@ -201,6 +211,8 @@ impl PlanetAtmosphereConfig {
             composition: AtmosphereComposition::Volcanic,
             ground_albedo: 0.12,
             solar_irradiance: STELLAR_IRRADIANCE,
+            spin_axis: [0.0, 0.0, 1.0],
+            surface_gravity_m_s2: 9.806_65, // standard gravity for standalone test scenes
             wind_velocity_m_s: [11.0, 0.0, 6.0],
             cloud_base_altitude_m: 600.0,
             cloud_top_altitude_m: 2_400.0,
@@ -222,6 +234,8 @@ impl PlanetAtmosphereConfig {
             composition: AtmosphereComposition::Airless,
             ground_albedo: 0.15,
             solar_irradiance: STELLAR_IRRADIANCE,
+            spin_axis: [0.0, 0.0, 1.0],
+            surface_gravity_m_s2: 9.806_65, // standard gravity for standalone test scenes
             wind_velocity_m_s: [0.0, 0.0, 0.0],
             cloud_base_altitude_m: 0.0,
             cloud_top_altitude_m: 0.0,
@@ -321,6 +335,8 @@ impl PlanetAtmosphereConfig {
                     0.0,
                 ],
                 cloud_shell: [0.0, 0.0, -1.0, 0.0],
+                spin_gravity: self.spin_gravity(),
+                cloud_drift: [0.0; 4],
             };
         }
 
@@ -426,6 +442,8 @@ impl PlanetAtmosphereConfig {
                 self.wind_velocity_m_s[2],
                 1.0,
             ],
+            spin_gravity: self.spin_gravity(),
+            cloud_drift: [0.0; 4],
             cloud_shell: [
                 self.cloud_base_altitude_m.max(0.0),
                 self.cloud_top_altitude_m
@@ -434,6 +452,11 @@ impl PlanetAtmosphereConfig {
                 self.cloud_density_scale.max(0.0),
             ],
         }
+    }
+
+    const fn spin_gravity(&self) -> [f32; 4] {
+        let [x, y, z] = self.spin_axis;
+        [x, y, z, self.surface_gravity_m_s2]
     }
 
     /// True if LUTs need regeneration compared to another config (ignores
@@ -450,7 +473,7 @@ impl PlanetAtmosphereConfig {
 }
 
 /// GPU uniform layout mirroring `AtmosphereParams` in `assets/shaders/common/sky.wgsl`
-/// (128 bytes, 16-byte aligned).
+/// (ten 16-byte WGSL vectors).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct AtmosphereGpu {
@@ -472,6 +495,10 @@ pub struct AtmosphereGpu {
     /// `x` = cloud base altitude (m), `y` = cloud top altitude (m),
     /// `z` = coverage bias, `w` = density multiplier.
     pub cloud_shell: [f32; 4],
+    /// Unit spin axis and acceleration at mean radius (m/s²).
+    pub spin_gravity: [f32; 4],
+    /// Integral of wind velocity (m) for continuous advection through gusts.
+    pub cloud_drift: [f32; 4],
 }
 
 impl AtmosphereGpu {
@@ -648,6 +675,7 @@ pub struct AtmosphereSystem {
     weather_map: wgpu::Texture,
     weather_view: wgpu::TextureView,
     weather_size: (u32, u32),
+    cloud_drift_m: [f32; 3],
 
     linear_clamp_sampler: wgpu::Sampler,
     linear_repeat_sampler: wgpu::Sampler,
@@ -1010,6 +1038,7 @@ impl AtmosphereSystem {
             weather_map,
             weather_view,
             weather_size: (DEFAULT_WEATHER_MAP_SIZE, DEFAULT_WEATHER_MAP_SIZE),
+            cloud_drift_m: [0.0; 3],
             linear_clamp_sampler,
             linear_repeat_sampler,
             transmittance_pipeline,
@@ -1035,6 +1064,9 @@ impl AtmosphereSystem {
     /// Update the active planetary atmosphere configuration. Marks the
     /// transmittance and multi-scattering LUTs dirty if physical parameters changed.
     pub fn set_config(&mut self, config: PlanetAtmosphereConfig) {
+        if self.config.planet_center_m != config.planet_center_m {
+            self.cloud_drift_m = [0.0; 3];
+        }
         if !self.config.lut_parameters_equal(&config) {
             self.lut_dirty = true;
         }
@@ -1057,6 +1089,16 @@ impl AtmosphereSystem {
                 }),
             );
             self.static_generated = false;
+        }
+    }
+
+    pub(crate) fn advect_clouds(&mut self, elapsed_s: f32) {
+        for (drift, speed) in self
+            .cloud_drift_m
+            .iter_mut()
+            .zip(self.config.wind_velocity_m_s)
+        {
+            *drift = speed.mul_add(elapsed_s, *drift);
         }
     }
 
@@ -1136,7 +1178,8 @@ impl AtmosphereSystem {
                 cfg.planet_center_m = [0, 0, 0];
             }
         }
-        let gpu = cfg.to_gpu(camera_origin_m, camera_offset_m);
+        let mut gpu = cfg.to_gpu(camera_origin_m, camera_offset_m);
+        gpu.cloud_drift[..3].copy_from_slice(&self.cloud_drift_m);
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&gpu));
     }
 
@@ -1615,8 +1658,8 @@ mod tests {
     }
 
     #[test]
-    fn atmosphere_gpu_layout_is_128_bytes() {
-        assert_eq!(std::mem::size_of::<AtmosphereGpu>(), 128);
+    fn atmosphere_gpu_layout_is_ten_wgsl_vectors() {
+        assert_eq!(std::mem::size_of::<AtmosphereGpu>(), 160);
         assert_eq!(std::mem::align_of::<AtmosphereGpu>(), 4);
     }
 

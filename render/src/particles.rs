@@ -586,7 +586,7 @@ impl ParticleSystem {
             ],
             color: req.color,
             size_life_drag_grav: [
-                req.size_m.max(0.01),
+                req.size_m,
                 req.life_s.max(0.05),
                 req.drag.max(0.0),
                 req.gravity_scale,

@@ -42,7 +42,7 @@ fn cloud_height_gradient(h: f32, cloud_type: f32) -> f32 {
 }
 
 /// Sample cloud extinction density at planet-centered position `p_planet` (m).
-/// Uses trig-free local tangent-plane weather projection and skips 32^3 detail
+/// Uses the CPU circulation grid's spherical axes and skips 32^3 detail
 /// erosion during secondary sun-shadow marching (`include_detail = false`).
 fn sample_cloud_density_ex(
     p_planet: vec3<f32>,
@@ -58,16 +58,23 @@ fn sample_cloud_density_ex(
     }
     let h = clamp((alt - cloud_base) / max(cloud_top - cloud_base, 1.0), 0.0, 1.0);
 
-    // Wind-advected planetary horizontal coordinates (trig-free octahedral/tangent UVs).
-    let wind_offset = atmo.wind_and_flags.xyz * params.time_s;
-    let p_advected = p_planet + wind_offset;
-    let weather_uv = vec2<f32>(
-        p_advected.x * 0.000085 + 0.5,
-        p_advected.z * 0.000085 + 0.5,
-    );
+    // Coarse columns already advect on the CPU. Only unresolved detail
+    // travels with the integrated wind between weather updates.
+    let p_advected = p_planet - atmo.cloud_drift.xyz;
+    let pole = atmo.spin_gravity.xyz;
+    let meridian = normalize(cross(pole, vec3<f32>(1.0, 0.0, 0.0)));
+    let east = cross(pole, meridian);
+    let dir = p_planet / r;
+    let xy = vec2<f32>(dot(dir, meridian), dot(dir, east));
+    let lon = atan2(xy.y, select(1.0, xy.x, dot(xy, xy) > 1e-12));
+    let lat = asin(clamp(dot(dir, pole), -1.0, 1.0));
+    // Repeat in longitude, clamp to the polar row centres in latitude.
+    let edge = 0.5 / f32(textureDimensions(weather_map).y);
+    let weather_uv = vec2<f32>(0.5 + lon / 6.283185307,
+        clamp(0.5 + lat / 3.141592654, edge, 1.0 - edge));
     let weather = textureSampleLevel(weather_map, repeat_sampler, weather_uv, 0.0);
     let coverage = clamp(weather.r + atmo.cloud_shell.z, 0.0, 1.0);
-    let water_density = max(weather.g, coverage * 0.6);
+    let water_density = max(weather.g, coverage * 0.6) * (1.0 + weather.a);
     let cloud_type = weather.b;
 
     if (coverage <= 0.01 || water_density <= 0.01) {
@@ -79,7 +86,7 @@ fn sample_cloud_density_ex(
         return 0.0;
     }
 
-    let base_uvw = p_advected * 0.00038 + vec3<f32>(0.0, h * 0.12, 0.0);
+    let base_uvw = p_advected * 0.00038 + dir * (h * 0.12);
     let base_sample = textureSampleLevel(cloud_base_noise, repeat_sampler, base_uvw, 0.0);
     let low_freq_fbm = base_sample.g * 0.625 + base_sample.b * 0.25 + base_sample.a * 0.125;
     let base_shape = remap_cloud(base_sample.r, -(1.0 - low_freq_fbm) * 0.35, 1.0) * height_grad;
@@ -92,7 +99,7 @@ fn sample_cloud_density_ex(
     var final_density = shaped;
     if (include_detail) {
         // High-frequency 32^3 Worley detail erosion at cloud edges.
-        let detail_uvw = p_advected * 0.0024 + vec3<f32>(0.0, params.time_s * 0.004, 0.0);
+        let detail_uvw = p_advected * 0.0024 - dir * (params.time_s * 0.004);
         let detail_sample = textureSampleLevel(cloud_detail_noise, repeat_sampler, detail_uvw, 0.0);
         let detail_fbm = detail_sample.r * 0.625 + detail_sample.g * 0.25 + detail_sample.b * 0.125;
         let detail_mod = mix(detail_fbm, 1.0 - detail_fbm, clamp(h * 4.0, 0.0, 1.0));
@@ -178,6 +185,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Inside cloud shell.
         t_start = 0.0;
         t_end = select(hit_outer.y, min(hit_outer.y, hit_inner.x), hit_inner.x > 0.0);
+    }
+
+    // A below-horizon ray can otherwise reach the far cloud deck through
+    // the planet where streamed terrain ends.
+    let ground = atmo_intersect_sphere(origin_p, view, vec3<f32>(0.0), bottom_r);
+    if (ground.x > 0.0 || (cam_r <= bottom_r && dot(origin_p,view) < 0.0)) {
+        t_end = min(t_end, max(ground.x, 0.0));
     }
 
     // Terrain occlusion: never draw clouds in front of closer voxel geometry.

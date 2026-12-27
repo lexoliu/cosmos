@@ -34,7 +34,6 @@ struct ParticleCounters {
 //!include "common/camera.wgsl"
 //!include "common/sky.wgsl"
 
-const PLANET_GRAVITY_M_S2: f32 = 9.81;
 
 fn kill_particle(slot: u32) {
     particles[slot].kind_flags.y = 0u;
@@ -81,41 +80,41 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let wind = atmo.wind_and_flags.xyz;
 
     // Acceleration: radial gravity + aerodynamic wind coupling.
-    let accel = gravity_dir * (PLANET_GRAVITY_M_S2 * grav_scale)
+    let radius_ratio = atmo.planet_center_radius.w / max(dist_center, 1.0);
+    let gravity = atmo.spin_gravity.w * radius_ratio * radius_ratio;
+    let accel = gravity_dir * (gravity * grav_scale)
         + (wind - vel) * drag;
     vel += accel * dt;
+    // Leaves flutter across the wind as they roll, snow has a weaker drift.
+    if (p.kind_flags.x == 10u || p.kind_flags.x == 6u) {
+        let phase = f32(p.kind_flags.z & 65535u) * (6.2831853 / 65536.0);
+        let side = cross(gravity_dir, wind);
+        let flutter = select(0.45, 2.8, p.kind_flags.x == 10u);
+        vel += side / max(1.0, length(side)) * (flutter * dt * sin(phase + 5.0 * (p.phys.x - new_life)));
+    }
     let next_pos = pos + vel * dt;
 
-    // S64 voxel collision check.
-    let next_voxel = vec3<i32>(floor(next_pos));
-    let hit_mat = sample_scene(next_voxel).material;
+    // Sweep every crossed cell, including thin roofs at low frame rates.
     var final_pos = next_pos;
-
-    if (hit_mat != 0u) {
-        let bounce = p.phys.w;
-        if (bounce <= 0.01) {
-            kill_particle(slot);
-            return;
+    if (any(floor(pos) != floor(next_pos))) {
+        let travel = length(vel) * dt;
+        let direction = vel / length(vel);
+        let hit = trace_static_scene_solid(pos, direction, travel);
+        if (hit.hit) {
+            if (p.phys.w <= 0.01 || hit.distance <= 0.0) {
+                kill_particle(slot);
+                return;
+            }
+            vel -= hit.normal * ((1.0 + p.phys.w) * min(dot(vel, hit.normal), 0.0));
+            // Remain on the incident side of the face after the impact.
+            final_pos = pos + direction * hit.distance + hit.normal * 0.001;
         }
-        // Estimate collision face normal by testing axis-separated movement.
-        let prev_voxel = vec3<i32>(floor(pos));
-        let delta_v = next_voxel - prev_voxel;
-        if (delta_v.x != 0 && sample_scene(vec3<i32>(next_voxel.x, prev_voxel.y, prev_voxel.z)).material != 0u) {
-            vel.x = -vel.x * bounce;
-        }
-        if (delta_v.y != 0 && sample_scene(vec3<i32>(prev_voxel.x, next_voxel.y, prev_voxel.z)).material != 0u) {
-            vel.y = -vel.y * bounce;
-        }
-        if (delta_v.z != 0 && sample_scene(vec3<i32>(prev_voxel.x, prev_voxel.y, next_voxel.z)).material != 0u) {
-            vel.z = -vel.z * bounce;
-        }
-        if (delta_v.x == 0 && delta_v.y == 0 && delta_v.z == 0) {
-            vel = -vel * bounce;
-        }
-        final_pos = pos;
+    } else if (p.vel_life.w == p.phys.x && sample_scene(vec3<i32>(floor(pos))).material != 0u) {
+        kill_particle(slot);
+        return;
     }
 
-    if (p.kind_flags.x == 0u) {
+    if (p.kind_flags.x == 0u || p.kind_flags.x == 5u || p.kind_flags.x == 6u || p.kind_flags.x == 10u) {
         // Compute visibility once per fragment, not once per covered pixel.
         let sun = trace_shadow_transmittance_coarse(final_pos, sun_dir(), 64.0);
         let sky = trace_shadow_transmittance_coarse(final_pos, -gravity_dir, 32.0);

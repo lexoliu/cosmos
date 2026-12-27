@@ -2523,11 +2523,11 @@ impl ComputePresenter {
     ///
     /// # Panics
     ///
-    /// Panics if `delta_time_s` is not finite or not strictly positive.
+    /// Panics if `delta_time_s` is not finite or negative. Zero freezes the simulation.
     pub fn set_delta_time_s(&mut self, delta_time_s: f32) {
         assert!(
-            delta_time_s > 0.0 && delta_time_s.is_finite(),
-            "delta_time_s must be finite and positive, got {delta_time_s}"
+            delta_time_s >= 0.0 && delta_time_s.is_finite(),
+            "delta_time_s must be finite and nonnegative, got {delta_time_s}"
         );
         self.delta_time_s = delta_time_s;
     }
@@ -2540,6 +2540,7 @@ impl ComputePresenter {
     /// Panics if `time_s` is not finite.
     pub fn set_time_s(&mut self, time_s: f32) {
         assert!(time_s.is_finite(), "time_s must be finite, got {time_s}");
+        self.atmosphere.advect_clouds(time_s - self.time_s);
         self.time_s = time_s;
     }
 
@@ -3753,7 +3754,7 @@ impl ComputePresenter {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        frame: &wgpu::SurfaceTexture,
+        frame: &wgpu::Texture,
         preset: u32,
     ) {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3770,7 +3771,7 @@ impl ComputePresenter {
                 },
             },
             wgpu::TexelCopyTextureInfo {
-                texture: &frame.texture,
+                texture: frame,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -4734,7 +4735,7 @@ impl GpuContext {
         preset: u32,
     ) -> InteractionProbe {
         self.presenter
-            .encode_and_present(&self.device, &self.queue, frame, preset);
+            .encode_and_present(&self.device, &self.queue, &frame.texture, preset);
         self.presenter.collect_interaction_probe(&self.device)
     }
 

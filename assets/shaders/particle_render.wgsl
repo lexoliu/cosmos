@@ -65,6 +65,14 @@ fn particle_screen_radius_px(size_m: f32, depth_m: f32) -> f32 {
     return clamp((size_m * focal_px) / max(depth_m, 0.1), 1.0, 256.0);
 }
 
+// A 180-degree shutter at 60 Hz. Use the same swept footprint for
+// tile coverage and analytic pixel filtering, even at a tile boundary.
+fn rain_trail(p: Particle, head: vec2<f32>) -> vec2<f32> {
+    if (p.kind_flags.x != 5u) { return vec2<f32>(0.0); }
+    let tail = project_particle_curr(p.pos_size.xyz - p.vel_life.xyz / 120.0);
+    return select(vec2<f32>(0.0), tail.xy - head, tail.z > 0.05);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn bin_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let slot = gid.x;
@@ -81,16 +89,18 @@ fn bin_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let r_px = particle_screen_radius_px(p.pos_size.w, proj.z);
-    let w = f32(params.width);
-    let h = f32(params.height);
-    if (proj.x + r_px < 0.0 || proj.x - r_px >= w || proj.y + r_px < 0.0 || proj.y - r_px >= h) {
+    let end = proj.xy + rain_trail(p, proj.xy);
+    let lo = min(proj.xy, end) - vec2<f32>(r_px);
+    let hi = max(proj.xy, end) + vec2<f32>(r_px);
+    if (any(hi < vec2<f32>(0.0)) || any(lo >= vec2<f32>(f32(params.width), f32(params.height)))) {
         return;
     }
-
-    let min_x = u32(max(floor((proj.x - r_px) / f32(TILE_SIZE)), 0.0));
-    let max_x = min(u32(max(floor((proj.x + r_px) / f32(TILE_SIZE)), 0.0)), tile_meta.tiles_x - 1u);
-    let min_y = u32(max(floor((proj.y - r_px) / f32(TILE_SIZE)), 0.0));
-    let max_y = min(u32(max(floor((proj.y + r_px) / f32(TILE_SIZE)), 0.0)), tile_meta.tiles_y - 1u);
+    let first = vec2<u32>(max(floor(lo / f32(TILE_SIZE)), vec2<f32>(0.0)));
+    let last = min(vec2<u32>(floor(hi / f32(TILE_SIZE))), vec2<u32>(tile_meta.tiles_x, tile_meta.tiles_y) - 1u);
+    let min_x = first.x;
+    let max_x = last.x;
+    let min_y = first.y;
+    let max_y = last.y;
 
     for (var ty = min_y; ty <= max_y; ty += 1u) {
         for (var tx = min_x; tx <= max_x; tx += 1u) {
@@ -175,7 +185,11 @@ fn main(
         return;
     }
 
-    let scene_depth = textureLoad(pos_depth_in, coord, 0).w;
+    let geometry = textureLoad(pos_depth_in, coord, 0);
+    let scene_depth = geometry.w;
+    // Billboards are sorted along the forward axis. Cuboids intersect the
+    // actual ray and compare its length directly with geometry.w.
+    let forward_depth = dot(geometry.xyz, camera_basis()[2]);
     let pixel_center = vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5);
 
     for (var k = 0u; k < count; k += 1u) {
@@ -186,7 +200,10 @@ fn main(
         let p = particles[wg_indices[k]];
         let proj = project_particle_curr(p.pos_size.xyz);
         let r_px = particle_screen_radius_px(p.pos_size.w, proj.z);
-        let dist = length(pixel_center - proj.xy) / r_px;
+        let offset = pixel_center - proj.xy;
+        let trail = rain_trail(p, proj.xy);
+        let nearest = clamp(dot(offset, trail) / max(dot(trail, trail), 1e-6), 0.0, 1.0);
+        let dist = length(offset - nearest * trail) / r_px;
         if (dist >= 1.0) {
             continue;
         }
@@ -226,7 +243,28 @@ fn main(
             continue;
         }
 
-        if (scene_depth > 0.0 && p_depth > scene_depth) { continue; }
+        if (scene_depth > 0.0 && p_depth > forward_depth) { continue; }
+
+        if (p.kind_flags.x == 10u) {
+            // A thin, two-sided blade rotates about its midrib as it falls.
+            let age = p.phys.x - p.vel_life.w;
+            let phase = f32(p.kind_flags.z & 65535u) * (6.2831853 / 65536.0);
+            let azimuth = phase + age * 2.2;
+            let angle = phase + age * 5.0;
+            let axis = vec2<f32>(cos(azimuth),sin(azimuth));
+            let uv = vec2<f32>(dot(offset,axis),dot(offset,vec2<f32>(-axis.y,axis.x))) / r_px;
+            let width = 0.48 * abs(cos(angle)) * (1.0 - uv.x * uv.x);
+            let blade = clamp((width - abs(uv.y)) * r_px + 0.5, 0.0, 1.0);
+            let basis = camera_basis();
+            let normal = (basis[1] * axis.x - basis[0] * axis.y) * sin(angle) - basis[2] * cos(angle);
+            let visibility = unpack4x8unorm(p.kind_flags.w & 0xfffffffeu);
+            let beam = dot(normal,sun_dir());
+            let light = params.sky_filter * (0.22 * visibility.w * sun_strength())
+                + params.solar * visibility.rgb * ((max(beam,0.0) + 0.55 * max(-beam,0.0)) / 3.14159265);
+            let color = p.color.rgb * light * (1.0 + 0.3 * (1.0 - smoothstep(0.0,0.04,abs(uv.y))));
+            hdr = mix(hdr, color, blade * p.color.a * smoothstep(0.0,0.4,p.vel_life.w));
+            continue;
+        }
 
         // Smooth radial billboard kernel with crisp core and soft anti-aliased edge.
         let falloff = 1.0 - dist * dist;
@@ -239,7 +277,14 @@ fn main(
             hdr += p.color.rgb * alpha;
         } else {
             // Back-to-front Porter-Duff over for smoke, debris, rain, snow, splash.
-            hdr = mix(hdr, p.color.rgb, alpha);
+            var color = p.color.rgb;
+            if (p.kind_flags.x == 5u || p.kind_flags.x == 6u) {
+                let visibility = unpack4x8unorm(p.kind_flags.w & 0xfffffffeu);
+                // Diffuse scattering from a small sphere averages over 4π.
+                color *= params.sky_filter * (0.36 * visibility.w * sun_strength())
+                    + params.solar * visibility.rgb / (4.0 * 3.14159265);
+            }
+            hdr = mix(hdr, color, alpha);
         }
     }
 

@@ -233,7 +233,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
     var primary_distance = -1.0;
     var prev_bsdf_pdf = 0.0;
     let submerged_camera = is_liquid_water(material_at_point(ray_origin));
-    var submerged = submerged_camera;
+    var medium = select(0u, params.water_material_id, submerged_camera);
     var footprint_distance = 0.0;
     var spread = 1.0;
     var water_access: WaterLightAccess;
@@ -245,11 +245,20 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
 
     for (var bounce = 0u; bounce <= max_bounces; bounce += 1u) {
         let max_dist = select(SECONDARY_MAX_DISTANCE, PRIMARY_MAX_DISTANCE, bounce == 0u);
+        let submerged = is_liquid_water(medium);
         var hit: RayHit;
         if (submerged) {
             hit = trace_water_medium(ray_origin, ray_dir, min(MAX_WATER_TRACE_DIST, max_dist));
             let up = radial_up_at(ray_origin);
             let segment = water_segment(hit.distance, ray_dir, up, refracted_sun(up, sun), water_access);
+            radiance += throughput * segment.scatter;
+            throughput *= segment.transmission;
+            if (!hit.hit) {
+                break;
+            }
+        } else if (medium != 0u) {
+            hit = trace_medium(ray_origin, ray_dir, max_dist, medium);
+            let segment = crystal_segment(medium, ray_origin, hit.distance);
             radiance += throughput * segment.scatter;
             throughput *= segment.transmission;
             if (!hit.hit) {
@@ -303,26 +312,37 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         footprint_distance += spread * hit.distance;
         let hit_pos = ray_origin + ray_dir * hit.distance;
         let material = hit.material;
-        if (is_liquid_water(material) || (submerged && material == 0u)) {
+        let entering_crystal = is_crystal(material) && hit.body_index == SCENE_NO_BODY;
+        let entering_water = is_liquid_water(material);
+        if (entering_crystal || entering_water || (medium != 0u && material == 0u)) {
             // Sample the two delta lobes in proportion to their Fresnel weights.
-            // Total internal reflection leaves the medium unchanged.
+            // A solid boundary constrains the water underneath it to that face.
             let up = radial_up_at(hit_pos);
-            let interface_sample = water_interface(hit_pos - camera_origin(), geometric, up, ray_dir);
-            let face = interface_sample.normal;
-            if (!submerged) {
-                water_access = water_light_access(offset_interface(hit_pos, geometric), up, sun);
-                let disc = sample_sun_cone(sun, cos_sun_max, rand_vec2(&rng));
-                radiance += throughput * water_glint(interface_sample, ray_dir, disc, water_access.sun);
+            var face = geometric;
+            if (entering_crystal) {
+                let finish = evaluate_hit(material, hit_pos - camera_origin(), geometric, -ray_dir,
+                                          footprint_distance, hit.body_index, true, submerged);
+                face = crystal_normal(ray_dir, geometric, finish.normal);
+            } else if (submerged || medium == 0u) {
+                let wave = water_interface(hit_pos - camera_origin(), geometric, up, ray_dir);
+                face = wave.normal;
+                if (entering_water) {
+                    water_access = water_light_access(offset_interface(hit_pos, geometric), up, sun);
+                    let disc = sample_sun_cone(sun, cos_sun_max, rand_vec2(&rng));
+                    radiance += throughput * water_glint(wave, ray_dir, disc, water_access.sun);
+                }
+            } else if (entering_water) {
+                water_access = water_light_access(offset_interface(hit_pos, -geometric), up, sun);
             }
-            let n1 = select(IOR_AIR, IOR_WATER, submerged);
-            let n2 = select(IOR_WATER, IOR_AIR, submerged);
+            let n1 = medium_ior(medium);
+            let n2 = medium_ior(material);
             let f = fresnel_dielectric_exact(dot(-ray_dir, face), n1, n2);
             let transmit = f < 1.0 && rand_f32(&rng) >= f;
             var outgoing = reflect(ray_dir, face);
             if (transmit) {
                 outgoing = refract(ray_dir, face, n1 / n2);
                 spread *= n1 / n2;
-                submerged = !submerged;
+                medium = material;
             }
             // The geometric face locates the boundary even when the wave slope
             // differs from the grid normal. Never start in the previous cell.
@@ -337,7 +357,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         let albedo = surface.albedo;
         let roughness = surface.roughness;
         let n = surface.normal;
-        let f0 = interface_f0(material, albedo, select(IOR_AIR, IOR_WATER, submerged));
+        let f0 = interface_f0(material, albedo, medium_ior(medium));
 
         // Self-emission at every bounce illuminates neighbouring voxels via path transport.
         let emission = albedo * material_emission_of(material);

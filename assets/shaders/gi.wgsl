@@ -84,7 +84,7 @@ fn load_gi_primary(half_coord: vec2<i32>, full_limit: vec2<i32>) -> GiPrimaryPoi
     }
     let nm = textureLoad(normal_material_in, read_coord, 0);
     let mat = unpack_gbuffer_material(nm.w);
-    if (is_liquid_water(mat)) {
+    if (is_liquid_water(mat) || crystal_boundary(nm.w)) {
         return GiPrimaryPoint(false, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.0, vec3<f32>(0.0));
     }
     let n_v = restir_safe_normal(nm.xyz);
@@ -431,6 +431,11 @@ fn run_gi_initial_temporal(
     }
     let n_v = restir_safe_normal(nm.xyz);
     textureStore(half_nd_out, coord, vec4<f32>(n_v, pd.w));
+    if (crystal_boundary(nm.w)) {
+        // Reflections still need the boundary depth for reconstruction.
+        gi_reservoirs_out[out_idx] = restir_empty_gi_reservoir();
+        return;
+    }
     let x_v = camera_origin() + pd.xyz;
     let p = GiPrimaryPoint(true, x_v, n_v, pd.w, pd.xyz);
 
@@ -537,6 +542,11 @@ fn run_gi_reproject_only(
     }
     let n_v = restir_safe_normal(nm.xyz);
     textureStore(half_nd_out, coord, vec4<f32>(n_v, pd.w));
+    if (crystal_boundary(nm.w)) {
+        // Reflections still need the boundary depth for reconstruction.
+        gi_reservoirs_out[out_idx] = restir_empty_gi_reservoir();
+        return;
+    }
 
     var prev = restir_empty_gi_reservoir();
     let max_m = f32(max(restir.max_temporal_m, 1u));

@@ -1508,7 +1508,7 @@ fn evaluate_procedural_surface_ex(
         );
     }
 
-    if (surface_class == 10u) {
+    if (surface_class == CRYSTAL) {
         return evaluate_crystal_ice_surface(
             base_albedo,
             base_roughness,

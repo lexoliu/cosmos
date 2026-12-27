@@ -137,7 +137,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let roughness = surface.roughness;
     let n_dot_v = max(dot(surface.normal, v), 1e-4);
     let f0 = surface_f0(material, albedo);
-    let diffuse_albedo = albedo * (1.0 - metallic) * (1.0 - fresnel_avg(f0));
+    let diffuse_albedo = surface_diffuse(normal_material.w, albedo, metallic) * (1.0 - fresnel_avg(f0));
 
     // Direct illumination resolved by ReSTIR DI (both sun/celestial lights and
     // active emissive voxels, with Cook-Torrance GGX BRDF and S64 visibility).
@@ -148,7 +148,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Unified half-resolution bilateral upsample for GI, specular reflections,
     // and subsurface scattering (reads 8 B/texel `half_nd_in` once per tap).
     let need_reflect = metallic > 0.0 || material_roughness_of(material) < 0.5;
-    let need_sss = material_subsurface_of(material) > 0.01;
+    let need_sss = material_subsurface_of(material) > 0.01 && !crystal_boundary(normal_material.w);
     let half_lit = upsample_half_lighting(coord, pos_depth.w, geometric, abs(dot(geometric, v)), need_reflect, need_sss);
 
     // Half-resolution ReSTIR GI (denoised) — zero fake unoccluded sky ambient so

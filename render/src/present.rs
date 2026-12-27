@@ -913,6 +913,7 @@ struct GraphPipelines {
     sss: wgpu::ComputePipeline,
     sss_layout: wgpu::BindGroupLayout,
     water: [wgpu::ComputePipeline; 2],
+    crystal: wgpu::ComputePipeline,
     underwater_light: wgpu::ComputePipeline,
     water_layout: wgpu::BindGroupLayout,
     volumetric: wgpu::ComputePipeline,
@@ -1295,6 +1296,13 @@ impl GraphPipelines {
             ],
         });
         let water = make_medium_pipelines(device, "graph water", &water_layout, &water_shader);
+        let crystal = make_pipeline_entry(
+            device,
+            "graph crystal",
+            &water_layout,
+            &water_shader,
+            "crystal",
+        );
         let underwater_light = make_pipeline_entry(
             device,
             "graph underwater light",
@@ -1508,6 +1516,7 @@ impl GraphPipelines {
             sss,
             sss_layout,
             water,
+            crystal,
             underwater_light,
             water_layout,
             volumetric,
@@ -3899,6 +3908,13 @@ impl ComputePresenter {
             &bindings.water,
             // Each lane visits one 2x2 quad of the 16x8 water tile.
             (extents.full.0.div_ceil(2), extents.full.1),
+        );
+        dispatch_step(
+            encoder,
+            "crystal",
+            &self.graph_pipelines.crystal,
+            &bindings.water,
+            extents.full,
         );
         // Air and clouds ping-pong back to the same HDR image. A
         // submerged ray integrates its own medium all the way to the eye.

@@ -118,7 +118,7 @@ fn load_surface_fast(coord: vec2<i32>) -> SurfaceSample {
         geom_n,
         v,
         albedo,
-        albedo * (1.0 - metallic),
+        surface_diffuse(nm.w, albedo, metallic),
         roughness,
         f0,
         pd.w,
@@ -400,7 +400,7 @@ fn run_spatial_and_resolve(gid: vec2<u32>, coord: vec2<i32>) {
         return;
     }
     let s = SurfaceSample(true, surf_pos, geom_n, proc.normal, v, proc.albedo,
-        proc.albedo * (1.0 - material_metallic_of(material)), proc.roughness,
+        surface_diffuse(nm.w, proc.albedo, material_metallic_of(material)), proc.roughness,
         surface_f0(material, proc.albedo), pd.w);
 
     // 1. Directional sun/celestial direct illumination from unified light table

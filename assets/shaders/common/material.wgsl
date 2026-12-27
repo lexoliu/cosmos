@@ -86,6 +86,34 @@ fn material_surface_class(id: u32) -> u32 {
     return u32(max(round(material_of(id).subsurface_color_pad.w), 0.0));
 }
 
+const CRYSTAL = 10u;
+
+// A solar panel has the same polished finish but an opaque backing.
+fn is_crystal(id: u32) -> bool {
+    return material_surface_class(id) == CRYSTAL && material_opacity_of(id) < 0.99;
+}
+
+// Terrain voxels form connected optical volumes. The body slot denotes
+// an independent local grid, outside that volume.
+fn crystal_boundary(packed: u32) -> bool {
+    return unpack_gbuffer_body_slot(packed) == 0u && is_crystal(unpack_gbuffer_material(packed));
+}
+
+fn surface_diffuse(packed: u32, albedo: vec3<f32>, metallic: f32) -> vec3<f32> {
+    return select(albedo * (1.0 - metallic), vec3<f32>(0.0), crystal_boundary(packed));
+}
+
+// Treat opacity as the one-metre loss of unscattered light. The
+// subsurface fraction sets how much is redistributed by inclusions.
+// Clear glass has no inclusions and retains only its measured absorption.
+fn crystal_scattering(id: u32) -> f32 {
+    return -log(1.0 - material_opacity_of(id)) * material_subsurface_of(id);
+}
+
+fn crystal_extinction(id: u32) -> vec3<f32> {
+    return material_absorption_of(id) + crystal_scattering(id);
+}
+
 const COAT = 14u;
 const BIRCH_BARK = 15u;
 const CACTUS_STEM = 16u;

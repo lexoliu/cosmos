@@ -131,19 +131,30 @@ fn trace_water_above_surface(
         return water_sky_sample(ray_dir, r_hat, transmit_sun);
     }
     let hit_pos = start + ray_dir * hit.distance;
-    let hit_n = normalize(vec3<f32>(hit.normal));
-    let albedo = bounce_color(hit, hit_pos, hit_n);
-    let diffuse = diffuse_reflectance(hit.material, albedo);
+    let albedo = bounce_color(hit, hit_pos, hit.normal);
+    let background = Surface(albedo, material_roughness_of(hit.material), hit.normal);
+    return exterior_radiance(hit, hit_pos, ray_dir, background, IOR_AIR);
+}
+
+// The geometric normal locates the air-side shadow origin. A normal map
+// may rotate the highlight but cannot move the ray into the solid.
+fn exterior_radiance(hit: RayHit, pos: vec3<f32>, dir: vec3<f32>, surface: Surface,
+                     incident_ior: f32) -> vec3<f32> {
+    let n = surface.normal;
+    let albedo = surface.color;
+    let body_color = albedo * (1.0 - material_metallic_of(hit.material));
+    let f0 = interface_f0(hit.material, albedo, incident_ior);
     let emission = albedo * material_emission_of(hit.material);
     let sun = sun_dir();
-    let n_dot_l = max(dot(hit_n, sun), 0.0);
+    let start = offset_interface(pos, hit.normal);
+    let n_dot_l = max(dot(n, sun), 0.0);
     var direct = vec3<f32>(0.0);
-    if (n_dot_l > 0.0 && any(params.solar > vec3<f32>(0.0))) {
-        let vis = trace_shadow_transmittance(hit_pos + hit_n * 0.02, sun, 64.0) * cloud_visibility(hit_pos, sun);
-        direct = surface_brdf(hit_n, -ray_dir, sun, diffuse, material_roughness_of(hit.material),
-            surface_f0(hit.material, albedo)) * params.solar * vis * n_dot_l;
+    if (n_dot_l > 0.0 && dot(hit.normal, sun) > 0.0 && any(params.solar > vec3<f32>(0.0))) {
+        let vis = trace_shadow_transmittance(start, sun, 64.0) * cloud_visibility(pos, sun);
+        direct = surface_brdf(n, -dir, sun, body_color, surface.roughness, f0) * params.solar * vis * n_dot_l;
     }
-    let amb = diffuse * sky_radiance_indirect(hit_n) * 0.55;
+    let sky_vis = trace_shadow_transmittance_coarse(start, hit.normal, 16.0);
+    let amb = body_color * (1.0 - fresnel_avg(f0)) * sky_radiance_indirect(n) * sky_vis * 0.55;
     return max(direct + amb + emission, vec3<f32>(0.0));
 }
 
@@ -488,6 +499,132 @@ fn surface_radiance(q: Quad) -> vec3<f32> {
     return water_col;
 }
 
+// Trace a connected sequence of panes, water and air gaps, integrating
+// the length inside each medium. Reflection in air is resolved by the
+// GGX pass. A submerged eye has no opaque lighting pass, so trace both
+// outgoing lobes there. Total internal reflection always stays inside.
+fn crystal_radiance(coord: vec2<i32>, nm: vec4<u32>) -> vec3<f32> {
+    let pd = textureLoad(pos_depth_in, coord, 0);
+    let first = unpack_gbuffer_material(nm.w);
+    let surface = unpack_surface(textureLoad(surface_in, coord, 0).xy);
+    let origin = camera_origin();
+    let up = radial_up_at(origin + pd.xyz);
+    let view = pd.xyz / pd.w;
+    let submerged = (params.scene_flags & SCENE_SUBMERGED) != 0u;
+    let entry = select(0u, params.water_material_id, submerged);
+    let beam = refracted_sun(up, sun_dir());
+    var radiance = vec3<f32>(0.0);
+    var eye_tr = vec3<f32>(1.0);
+    if (submerged) {
+        let volume = water_segment(pd.w, view, up, beam, eye_light);
+        eye_tr = volume.transmission;
+        radiance = volume.scatter;
+    } else {
+        radiance = textureLoad(hdr_in, coord, 0).rgb;
+    }
+
+    // Two boundaries per pane and a further pair for internal reflection.
+    let crossings = 2u * (1u + params.reflection_bounces);
+    for (var lobe = 0u; lobe < select(1u, 2u, submerged); lobe++) {
+        var weight = eye_tr;
+        var pos = origin + pd.xyz;
+        var dir = view;
+        var geom = decode_normal(nm.xyz);
+        var face = crystal_normal(view, geom, surface.normal);
+        var medium = entry;
+        var next = first;
+        var footprint = pd.w;
+        for (var i = 0u; i < crossings; i++) {
+            let n1 = medium_ior(medium);
+            let n2 = medium_ior(next);
+            let f = fresnel_dielectric_exact(dot(-dir, face), n1, n2);
+            if ((i == 0u && lobe == 1u) || (i != 0u && f >= 1.0)) {
+                weight *= f;
+                dir = reflect(dir, face);
+                pos = offset_interface(pos, geom);
+            } else {
+                if (f >= 1.0) {
+                    break;
+                }
+                weight *= 1.0 - f;
+                dir = normalize(refract(dir, face, n1 / n2));
+                pos = offset_interface(pos, -geom);
+                medium = next;
+            }
+            var hit: RayHit;
+            var access: WaterLightAccess;
+            let water = is_liquid_water(medium);
+            let start = pos;
+            if (medium == 0u) {
+                hit = trace_scene(pos, dir, 96.0);
+                if (!hit.hit) {
+                    radiance += weight * water_sky_sample(dir, up, true);
+                    break;
+                }
+            } else {
+                hit = trace_medium(pos, dir, MAX_WATER_TRACE_DIST, medium);
+                if (water) {
+                    access = water_light_access(pos, up, sun_dir());
+                }
+                // A solid bed integrates its water segment with the caustic
+                // lighting below. Boundary paths instead carry it forward.
+                if (!water || !hit.hit || hit.material == 0u || is_crystal(hit.material)) {
+                    var volume: MediumSegment;
+                    if (water) {
+                        volume = water_segment(hit.distance, dir, up, beam, access);
+                    } else {
+                        volume = crystal_segment(medium, pos, hit.distance);
+                    }
+                    radiance += weight * volume.scatter;
+                    weight *= volume.transmission;
+                }
+                if (!hit.hit) {
+                    break;
+                }
+            }
+            pos += dir * hit.distance;
+            footprint += hit.distance * medium_ior(entry) / medium_ior(medium);
+            geom = hit.normal;
+            face = geom;
+            next = hit.material;
+            if (next == 0u || is_liquid_water(next)) {
+                if (water || medium == 0u) {
+                    face = water_interface(pos - origin, geom, up, dir).normal;
+                }
+                continue;
+            }
+            let finish = evaluate_hit(next, pos - origin, geom, -dir, footprint, hit.body_index, true, water);
+            if (is_crystal(next) && hit.body_index == SCENE_NO_BODY) {
+                face = crystal_normal(dir, geom, finish.normal);
+                continue;
+            }
+            let background = Surface(finish.albedo, finish.roughness, finish.normal);
+            if (water) {
+                let vis = bed_visibility(hit, start, dir, beam);
+                radiance += weight * shade_water_bed(hit, start, dir, up, access, beam, vis, background);
+            } else {
+                radiance += weight * exterior_radiance(hit, pos, dir, background, medium_ior(medium));
+            }
+            break;
+        }
+    }
+    return radiance;
+}
+
+// Keep the register footprint of multi-interface paths out of both
+// regular water pipelines. Only pixels with a solid boundary write here.
+@compute @workgroup_size(8, 8, 1)
+fn crystal(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= params.width || id.y >= params.height) {
+        return;
+    }
+    let coord = vec2<i32>(id.xy);
+    let nm = textureLoad(normal_material_in, coord, 0);
+    if (crystal_boundary(nm.w)) {
+        textureStore(hdr_out, coord, vec4<f32>(half_radiance(crystal_radiance(coord, nm)), 1.0));
+    }
+}
+
 @compute @workgroup_size(32, 1, 1)
 fn main(
     @builtin(workgroup_id) tile: vec3<u32>,
@@ -531,10 +668,14 @@ fn main(
         }
         let coord = vec2<i32>(gid);
         let q = Quad(gid, leader, thread, phase, cohort, paired);
+        let nm = textureLoad(normal_material_in, coord, 0);
         if (camera_underwater) {
+            if (crystal_boundary(nm.w)) {
+                continue;
+            }
             let rgb = submerged_radiance(q, origin);
             textureStore(hdr_out, coord, vec4<f32>(half_radiance(rgb), 1.0));
-        } else if (is_liquid_water(unpack_gbuffer_material(textureLoad(normal_material_in, coord, 0).w))) {
+        } else if (is_liquid_water(unpack_gbuffer_material(nm.w))) {
             let color = surface_radiance(q);
             textureStore(hdr_out, coord, vec4<f32>(half_radiance(color), 1.0));
         } else {

@@ -1281,11 +1281,10 @@ fn occupied_distance(fill: f32, voxel: vec3<i32>, from_corner: vec3<f32>, dir: v
 }
 
 const MAX_WATER_TRACE_DIST: f32 = 64.0;
-const MAX_WATER_STEPS: u32 = 128u;
-
-// A hit with material zero is an actual water/air interface. A miss
-// means the ray exhausted its optical range without seeing an interface.
-fn trace_water_static(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> RayHit {
+// A hit with material zero is an exit into air. A miss means the ray
+// exhausted its optical range inside the starting medium. Contiguous
+// voxels of a single medium have no internal optical boundaries.
+fn trace_medium_static(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32, medium: u32) -> RayHit {
     let base = vec3<i32>(floor(origin));
     let frac = fract(origin);
     let inv = 1.0 / select(vec3<f32>(1.0), dir, abs(dir) > vec3<f32>(1e-6));
@@ -1293,7 +1292,9 @@ fn trace_water_static(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> RayHi
     var voxel = base;
     var normal = default_face_normal(dir, vec3<i32>(sign(dir)));
     var cache = empty_chunk_cache();
-    for (var i = 0u; i < MAX_WATER_STEPS; i += 1u) {
+    // The projected ray length plus a possible fractional cell per axis.
+    let steps = u32(dot(abs(dir), vec3<f32>(max_dist))) + 4u;
+    for (var i = 0u; i < steps; i += 1u) {
         let sample = sample_scene_cached_lod(voxel, &cache, SCENE_LOD_L2);
         if (sample.fill < 1.0) {
             let up = growth_frame(voxel_radial(voxel))[1];
@@ -1303,11 +1304,11 @@ fn trace_water_static(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> RayHi
                 // A neighbouring column ends below the ray.
                 return RayHit(true, voxel, normal, vec3<f32>(normal), t, 0u, SCENE_NO_BODY);
             }
-            if (is_liquid_water(sample.material) && segment.y < exit && segment.y <= max_dist) {
+            if (sample.material == medium && segment.y < exit && segment.y <= max_dist) {
                 return RayHit(true, voxel, vec3<i32>(-up), -up, segment.y, 0u, SCENE_NO_BODY);
             }
         }
-        if (!is_liquid_water(sample.material)) {
+        if (sample.material != medium) {
             return RayHit(true, voxel, normal, vec3<f32>(normal), t, sample.material, SCENE_NO_BODY);
         }
         // Resolve edges in the same order as primary and shadow rays. Stepping
@@ -1326,13 +1327,17 @@ fn trace_water_static(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> RayHi
     return miss;
 }
 
-fn trace_water_medium(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> RayHit {
-    let terrain = trace_water_static(origin, dir, max_dist);
+fn trace_medium(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32, medium: u32) -> RayHit {
+    let terrain = trace_medium_static(origin, dir, max_dist, medium);
     let body = trace_dynamic_bodies(origin, dir, terrain.distance, DYNAMIC_BODY_FLAG_ACTIVE, false);
     if (body.hit) {
         return body;
     }
     return terrain;
+}
+
+fn trace_water_medium(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> RayHit {
+    return trace_medium(origin, dir, max_dist, params.water_material_id);
 }
 
 /// Hierarchical visual march. Secondary diffuse rays use trace_static_scene_gi.
@@ -1692,6 +1697,18 @@ fn trace_scene_solid(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32, throu
     return static_hit;
 }
 
+// Use the same optical depth for local emitters, the sun and sky.
+fn shadow_extinction(material: u32, opacity: f32, canopy_scale: f32) -> vec3<f32> {
+    if (is_crystal(material)) {
+        return crystal_extinction(material);
+    }
+    let absorption = material_absorption_of(material);
+    if (material_is_porous_foliage(material)) {
+        return canopy_extinction(absorption, opacity) * canopy_scale;
+    }
+    return select(vec3<f32>(opacity * 0.85), absorption, any(absorption > vec3<f32>(1e-5)));
+}
+
 /// Physical RGB shadow transmittance through static terrain, porous 3D foliage
 /// clusters, translucent media (glass/ice/water), and shadow-casting dynamic bodies.
 /// When `detailed_foliage` is false (e.g. half-res volumetric shafts or diffuse sky
@@ -1791,11 +1808,7 @@ fn trace_shadow_transmittance_impl(
                     sample.material,
                 );
             } else {
-                let abs_coeff = material_absorption_of(sample.material);
-                let has_abs = any(abs_coeff > vec3<f32>(1e-5));
-                let base_sigma = select(vec3<f32>(opacity * 0.85), abs_coeff, has_abs);
-                let sigma = select(base_sigma, canopy_extinction(abs_coeff, opacity), is_foliage);
-                optical_depth += step_m * sigma;
+                optical_depth += step_m * shadow_extinction(sample.material, opacity, 1.0);
             }
             // Beer-Lambert: defer the exponential until the entire path is known.
             if (all(optical_depth > vec3<f32>(-log(select(0.005, 0.02, coarse_lod))))) {
@@ -1902,13 +1915,8 @@ fn trace_static_optics(
             if (opacity >= 0.99 && step_m > 0.0) {
                 return vec3<f32>(0.0);
             }
-            let is_foliage = material_is_porous_foliage(sample.material);
-            let abs_coeff = material_absorption_of(sample.material);
-            let has_abs = any(abs_coeff > vec3<f32>(1e-5));
-            let base_sigma = select(vec3<f32>(opacity * 0.85), abs_coeff, has_abs);
             let foliage_scale = select(1.0, 0.38, min_lod == SCENE_LOD_L1);
-            let sigma = select(base_sigma, (canopy_extinction(abs_coeff, opacity)) * foliage_scale, is_foliage);
-            optical_depth += step_m * sigma;
+            optical_depth += step_m * shadow_extinction(sample.material, opacity, foliage_scale);
             if (all(optical_depth > vec3<f32>(opaque_depth))) {
                 return vec3<f32>(0.0);
             }

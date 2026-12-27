@@ -248,12 +248,34 @@ fn refracted_sun(up: vec3<f32>, sun: vec3<f32>) -> WaterBeam {
 // follows the solar beam through the air to allow real overhead occluders.
 fn bed_sun_visibility(pos: vec3<f32>, beam: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let exit = trace_water_medium(pos, beam, MAX_WATER_TRACE_DIST);
-    if (!exit.hit || exit.material != 0u) {
+    if (!exit.hit || (exit.material != 0u && !is_crystal(exit.material))) {
         return vec3<f32>(0.0);
     }
-    let air = offset_interface(pos + beam * exit.distance, -exit.normal);
-    return exp(-water_extinction() * exit.distance)
-        * trace_shadow_transmittance(air, sun, MAX_WATER_TRACE_DIST) * cloud_visibility(air, sun);
+    let boundary = pos + beam * exit.distance;
+    var air = offset_interface(boundary, -exit.normal);
+    var tr = exp(-water_extinction() * exit.distance);
+    if (exit.material != 0u) {
+        // An ice lid replaces the free surface. Use the refracted solar
+        // beam in the ice and replace the air/water Fresnel factor already
+        // included in refracted_sun by the two actual interfaces.
+        let n = -exit.normal;
+        let mu = dot(n, sun);
+        if (mu <= 0.0) {
+            return vec3<f32>(0.0);
+        }
+        let ior = material_ior_of(exit.material);
+        let ice_dir = -refract(-sun, n, IOR_AIR / ior);
+        let lid = trace_medium(air, ice_dir, MAX_WATER_TRACE_DIST, exit.material);
+        if (!lid.hit || lid.material != 0u) {
+            return vec3<f32>(0.0);
+        }
+        let entry = 1.0 - fresnel_dielectric_exact(mu, IOR_AIR, ior);
+        let leave = 1.0 - fresnel_dielectric_exact(dot(ice_dir, n), ior, IOR_WATER);
+        let free = 1.0 - fresnel_dielectric_exact(mu, IOR_AIR, IOR_WATER);
+        tr *= exp(-crystal_extinction(exit.material) * lid.distance) * (entry * leave / max(free, 1e-5));
+        air = offset_interface(air + ice_dir * lid.distance, -lid.normal);
+    }
+    return tr * trace_shadow_transmittance(air, sun, MAX_WATER_TRACE_DIST) * cloud_visibility(air, sun);
 }
 
 // Keep collimated sunlight separate from the diffuse sky. A tree can
@@ -273,7 +295,7 @@ fn water_light_access(pos: vec3<f32>, up: vec3<f32>, sun: vec3<f32>) -> WaterLig
     return WaterLightAccess(sunlight, skylight);
 }
 
-struct WaterSegment {
+struct MediumSegment {
     transmission: vec3<f32>,
     scatter: vec3<f32>,
 }
@@ -281,12 +303,43 @@ struct WaterSegment {
 // Integrate the single-scatter source along the view ray. A sample farther
 // below the surface receives proportionally less light along the sun path too.
 fn water_segment(d: f32, view: vec3<f32>, up: vec3<f32>, beam: WaterBeam,
-                 visibility: WaterLightAccess) -> WaterSegment {
+                 visibility: WaterLightAccess) -> MediumSegment {
     let sigma = water_extinction();
     let path = 1.0 + max(-dot(view, up), 0.0) / max(dot(beam.direction, up), 1e-4);
     let integral = (1.0 - exp(-d * path * sigma)) / (sigma * path);
     let phase = henyey_greenstein(clamp(dot(view, beam.direction), -1.0, 1.0), 0.72);
     let sky = sky_at(up, up);
     let source = (beam.irradiance * phase * visibility.sun + sky * visibility.sky) * WATER_SCATTERING;
-    return WaterSegment(exp(-d * sigma), source * integral);
+    return MediumSegment(exp(-d * sigma), source * integral);
+}
+
+fn medium_ior(medium: u32) -> f32 {
+    if (medium == 0u) {
+        return IOR_AIR;
+    }
+    return select(material_ior_of(medium), IOR_WATER, is_liquid_water(medium));
+}
+
+// The procedural micro-normal shapes the entry lobe, but cannot send a
+// reflected ray into the solid or turn the face away at grazing incidence.
+fn crystal_normal(view: vec3<f32>, geometric: vec3<f32>, finish: vec3<f32>) -> vec3<f32> {
+    return select(geometric, finish, dot(view, finish) < 0.0
+        && dot(reflect(view, finish), geometric) > 0.0);
+}
+
+// Integrate single scattering from inclusions in ice. The isotropic
+// phase function spreads a solar beam over 4 pi sr and a diffuse sky
+// covers the upper hemisphere. Pure glass has no in-scattering.
+fn crystal_segment(material: u32, origin: vec3<f32>, length_m: f32) -> MediumSegment {
+    let sigma = crystal_extinction(material);
+    let tr = exp(-sigma * length_m);
+    let scatter = crystal_scattering(material);
+    if (scatter == 0.0) {
+        return MediumSegment(tr, vec3<f32>(0.0));
+    }
+    let up = radial_up_at(origin);
+    let access = water_light_access(origin, up, sun_dir());
+    let incoming = params.solar * access.sun / (4.0 * SKY_PI) + sky_at(up, up) * access.sky * 0.5;
+    let tint = material_subsurface_color_of(material);
+    return MediumSegment(tr, incoming * tint * scatter * ((1.0 - tr) / sigma));
 }

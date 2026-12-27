@@ -44,7 +44,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let material = unpack_gbuffer_material(normal_material.w);
     if (
         material_subsurface_of(material) <= 1e-4
-            || is_liquid_water(material)
+            || is_liquid_water(material) || crystal_boundary(normal_material.w)
     ) {
         textureStore(sss_out, out_coord, vec4<f32>(0.0));
         return;

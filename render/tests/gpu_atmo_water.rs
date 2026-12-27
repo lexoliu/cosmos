@@ -1088,6 +1088,166 @@ fn partial_liquids_preserve_radial_surfaces_and_only_water_allows_mining_through
     }
 }
 
+fn crystal_palette() -> (
+    cosmos_core::material::MaterialRegistry,
+    Vec<MaterialGpu>,
+    u16,
+) {
+    let registry = cosmos_core::material::MaterialRegistry::from_toml_str(include_str!(
+        "../../assets/materials.toml"
+    ))
+    .unwrap();
+    let mut palette = cosmos_render::material_gpu::build_material_palette(&registry);
+    let emitter = u16::try_from(palette.len()).unwrap();
+    palette.push(MaterialGpu {
+        albedo_roughness: [1.0, 1.0, 1.0, 0.95],
+        metallic_emission_opacity_ior: [0.0, 8.0, 1.0, 1.5],
+        absorption_subsurface: [0.0; 4],
+        subsurface_color_pad: [0.0; 4],
+    });
+    (registry, palette, emitter)
+}
+
+fn crystal_presenter(gpu: &TestGpu, palette: &[MaterialGpu]) -> ComputePresenter {
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 48, 24);
+    presenter.upload_material_palette(d, q, palette);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_camera_origin(16, 16, 17);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_camera_fov_degrees(60.0);
+    presenter.set_sun_direction(0.0, -1.0, 0.0);
+    presenter
+}
+
+fn assert_glass_attenuation(
+    light: [f32; 3],
+    thin: [f32; 3],
+    thick: [f32; 3],
+    opaque: [f32; 3],
+    glass: MaterialGpu,
+) {
+    for c in 0..3 {
+        let attenuation = (-2.0 * glass.absorption_subsurface[c]).exp();
+        assert!(
+            light[c] > 1.0 && thin[c] / light[c] > 0.75 && thin[c] / light[c] < 0.99,
+            "glass entry and exit: {thin:?} vs {light:?}"
+        );
+        assert!(
+            (thick[c] / thin[c] - attenuation).abs() < 0.05,
+            "two extra metres: {thick:?} vs {thin:?}"
+        );
+        assert!(opaque[c] < 0.1 * light[c], "opaque panel: {opaque:?}");
+    }
+}
+
+#[test]
+fn glass_and_ice_transmit_a_displaced_image_but_remain_solid_to_the_probe() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (registry, palette, emitter) = crystal_palette();
+    let glass = registry.id_of("glass").unwrap();
+    let ice = registry.id_of("ice").unwrap();
+    let panel = registry.id_of("solar_panel").unwrap();
+    let backing = registry.id_of("coal").unwrap();
+    let liquid = registry.id_of("water").unwrap();
+    let mut presenter = crystal_presenter(&gpu, &palette);
+    let renderer = ReferenceRenderer::new(d);
+    let config = ReferenceConfig::default()
+        .with_resolution(48, 24)
+        .with_spp(8)
+        .with_max_bounces(5);
+    let mut builder = S64Builder::new();
+    let mut cells = [0; CHUNK_VOLUME];
+    let mut sample = |material, start: u8, end_x: u8, water: std::ops::Range<u8>| {
+        for (i, cell) in cells.iter_mut().enumerate() {
+            let p = LocalPos::from_index(i);
+            *cell = if p.z == 8 {
+                if p.x < 21 { emitter } else { backing }
+            } else if water.contains(&p.z) {
+                liquid
+            } else if (start..=14).contains(&p.z) && p.x < end_x {
+                material
+            } else {
+                0
+            };
+        }
+        presenter
+            .upsert_chunk_s64(
+                ChunkCoord { x: 0, y: 0, z: 0 },
+                &builder.build_for_chunk_material(&cells),
+            )
+            .unwrap();
+        presenter.flush_scene_arena(d, q);
+        presenter.reset_temporal_history();
+        let (w, _, live) = presenter.render_and_readback_hdr_buffer(d, q);
+        if material != 0 {
+            let probe = read_probe(&mut presenter, &gpu);
+            assert_eq!(
+                (probe.hit_z, probe.place_z, probe.material),
+                (14, 15, u32::from(material))
+            );
+        }
+        let traced = renderer
+            .render_presenter_scene(d, q, &presenter, &config)
+            .unwrap();
+        assert!(traced.all_finite());
+        [20..28, 35..36, 38..39].map(|x| {
+            [
+                mean_rgb(&live, w, x.start, 9, x.end, 15),
+                mean_rgb(&traced.pixels, w, x.start, 9, x.end, 15),
+            ]
+        })
+    };
+    let [clear, edge, _] = sample(0, 14, 32, 0..0);
+    let [pane, _, _] = sample(glass, 14, 32, 0..0);
+    let [slab, shifted, beyond] = sample(glass, 12, 32, 0..0);
+    let [_, _, internal] = sample(glass, 12, 19, 0..0);
+    let [frozen, _, _] = sample(ice, 14, 32, 0..0);
+    let [opaque, _, _] = sample(panel, 14, 32, 0..0);
+    let [below, _, _] = sample(ice, 14, 32, 12..14);
+    let [above, _, _] = sample(ice, 14, 32, 15..20);
+    for i in 0..2 {
+        let light = clear[i];
+        let thin = pane[i];
+        let thick = slab[i];
+        let blue_ice = frozen[i];
+        assert_glass_attenuation(light, thin, thick, opaque[i], palette[usize::from(glass)]);
+        assert!(
+            blue_ice[0] > 0.1 * light[0]
+                && blue_ice[2] > blue_ice[0] * 1.1
+                && blue_ice[2] < thin[2],
+            "ice, renderer {i}: {blue_ice:?}"
+        );
+        for mixed in [below[i], above[i]] {
+            assert!(
+                mixed[2] > 0.1 * light[2]
+                    && mixed[0] < blue_ice[0] * 0.65
+                    && mixed[2] > 2.0 * mixed[0],
+                "water/ice, renderer {i}: {mixed:?} vs {blue_ice:?}"
+            );
+        }
+        // Terminating the slab at x=19 sends the x=38 ray into its side
+        // above the critical angle. It must turn back to the bright half.
+        assert!(
+            internal[i][0] > 0.5 * light[0],
+            "internal reflection: {internal:?}"
+        );
+        // At x=35 the unbent ray lands at x=21.2. Refraction through
+        // three metres of glass shifts it to x=20.6 on the bright side.
+        assert!(
+            edge[i][0] < 0.2 * light[0]
+                && shifted[i][0] > 0.5 * light[0]
+                && beyond[i][0] < 0.2 * light[0],
+            "edge: {:?} -> {:?} -> {:?}",
+            edge[i],
+            shifted[i],
+            beyond[i]
+        );
+    }
+}
+
 #[test]
 fn partial_water_refracts_only_below_the_free_surface() {
     let gpu = shared_test_gpu();

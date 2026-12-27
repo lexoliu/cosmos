@@ -204,16 +204,22 @@ Reproject each reservoir with the motion vector and validate the previous surfac
 - Reflection hits on emissive surfaces contribute indirect lighting (unified with the ReSTIR reservoir).
 - Shared utilities: `assets/shaders/common/importance_sample.wgsl` (GGX importance sampling + PDF).
 
+### Glass and ice — `water.wgsl`
+
+Keep the front face in the primary depth, motion and interaction buffers. For transparent crystal terrain, resolve the specular surface separately from transmission. An opaque backing such as a solar panel retains its ordinary surface response. Follow the refracted ray through connected cells to the next material change, bending at each interface by Snell’s law. Compute unpolarized Fresnel weights and retain the incident medium on total internal reflection. The real-time pass allows two crossings per reflection bounce plus a pair for internal reflection. The reference renderer independently samples the two lobes up to its path depth.
+
+Integrate RGB absorption over the actual distance in each medium. Model ice inclusions with scattering coefficient `-ln(1 - opacity) × subsurface` per metre and a tinted, isotropic single-scattering source. Clear glass has no such scattering. For a water column under ice, transmit the solar beam through both interfaces and account for the lid’s extinction. Use the crystal volume integral in place of the surface scattering approximation.
+
 ### Subsurface scattering — `sss.wgsl`
 
-For ice, wax, leaves, thin stone, and other translucent materials:
+For wax, leaves, thin stone, and other diffusely scattering materials:
 
 - Triggered when `OpticalProps.subsurface > 0`.
 - Cast short ray along `-N` (inward) using S64 traversal, count same-material voxels traversed → thickness estimate.
 - `sss = subsurface_color · exp(-thickness · absorption) · wrap_diffuse(N, L, subsurface)`.
 - `wrap_diffuse(N, L, w) = max(0, (dot(N,L) + w) / (1 + w))²` — light wrapping around object edges.
 - Additive to shade pass output.
-- Visual effect: ice glows blue-white when backlit, leaves transmit sunlight, thin stone subtly translucent.
+- Leaves transmit sunlight and thin stone appears subtly translucent.
 
 ### Atmosphere — Bruneton/Hillaire precomputed LUT model
 

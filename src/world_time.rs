@@ -52,9 +52,10 @@ pub fn moon_phase(satellite: &SatelliteDef, tick: u64) -> MoonPhase {
     }
 }
 
-/// Unit direction in the rotating frame of the parent. The line of nodes
-/// passes through the midnight meridian. Positive inclination lifts a waxing
-/// moon north of the equator and retrograde orbits reverse at π radians.
+/// Unit direction in the rotating frame of the parent.
+///
+/// The line of nodes passes through the midnight meridian. A positive
+/// inclination lifts a waxing moon north of the equator.
 #[must_use]
 pub fn moon_direction(parent: &PlanetDef, satellite: &SatelliteDef, tick: u64) -> DVec3 {
     let pole = DVec3::from_array(parent.spin_axis());
@@ -67,10 +68,8 @@ pub fn moon_direction(parent: &PlanetDef, satellite: &SatelliteDef, tick: u64) -
 }
 
 /// Project natural satellites from parent-centred orbits into the camera frame.
-#[must_use]
 #[expect(
     clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
     reason = "only relative distances and body radii are converted for the GPU"
 )]
 pub fn satellite_impostors<'a>(
@@ -149,17 +148,18 @@ mod tests {
         let planets = cosmos_compiled_assets::planets();
         let materials = cosmos_compiled_assets::materials();
         for parent in planets.iter() {
-            let c = parent.center;
-            let origin = [c.x, c.y, c.z];
+            let center = parent.center;
+            let origin = [center.x, center.y, center.z];
             let bodies: Vec<_> =
                 satellite_impostors(parent, &materials, 0, origin, [0.0; 3]).collect();
             assert_eq!(bodies.len(), parent.satellites.len());
             for (body, sat) in bodies.iter().zip(&parent.satellites) {
-                let [x, y, z, r] = body.rel_center_radius;
+                let [x, y, z, radius] = body.rel_center_radius;
                 let distance = glam::Vec3::new(x, y, z).length();
                 assert!((f64::from(distance) - sat.orbit_radius_m).abs() < 0.01);
                 assert!(
-                    (f64::from(r) - f64::from(i32::try_from(sat.radius_m).unwrap())).abs() < 0.01
+                    (f64::from(radius) - f64::from(i32::try_from(sat.radius_m).unwrap())).abs()
+                        < 0.01
                 );
                 assert_eq!(
                     body.albedo_atmosphere[..3],
@@ -170,7 +170,7 @@ mod tests {
                 parent,
                 &materials,
                 0,
-                [c.x + 12, c.y, c.z],
+                [center.x + 12, center.y, center.z],
                 [0.25, 0.0, 0.0],
             );
             for (old, new) in bodies.iter().zip(moved) {

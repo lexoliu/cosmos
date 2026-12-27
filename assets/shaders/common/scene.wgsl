@@ -306,7 +306,13 @@ fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample 
     let voxel_index = (lx & 3u) | ((ly & 3u) << 2u) | ((lz & 3u) << 4u);
     let u32_word = scene_words[pbase + (payload_start + desc_lo + (voxel_index >> 2u)) * 2u + ((voxel_index >> 1u) & 1u)];
     let material = (u32_word >> ((voxel_index & 1u) * 16u)) & 0xFFFFu;
-    return SceneSample(material, 1, 1.0);
+    // The upper half of the descriptor records x,y,z uniform octants.
+    // Only vacuum and continuous water can skip voxel-local evaluation.
+    // Partial liquids are palette indirections, never the raw water ID.
+    let octant = ((lx >> 1u) & 1u) | (ly & 2u) | ((lz & 2u) << 1u);
+    let uniform_block = (desc_hi & (0x10000u << octant)) != 0u;
+    let skip = uniform_block && (material == 0u || material == params.water_material_id);
+    return SceneSample(material, select(1, 2, skip), 1.0);
 }
 
 /// Decode one voxel of a resident chunk at its finest stored detail.

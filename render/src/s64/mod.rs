@@ -30,6 +30,8 @@ const HEADER_BRANCH_COUNT_MASK: u64 = (1u64 << HEADER_BRANCH_COUNT_BITS) - 1;
 const HEADER_LEAF_COUNT_MASK: u64 = (1u64 << HEADER_LEAF_COUNT_BITS) - 1;
 const HEADER_LOD_MASK: u64 = (1u64 << HEADER_LOD_BITS) - 1;
 const DOMINANT_MATERIAL_SHIFT: u32 = 32;
+/// Bits 48..56 of a mixed L2 descriptor mark the eight uniform 2 m octants.
+pub(crate) const UNIFORM_OCTANTS_SHIFT: u32 = 48;
 const DOMINANT_MATERIAL_MASK: u64 = 0xFFFF;
 
 const ROOT_CHILD_AXIS: usize = 16;
@@ -629,8 +631,10 @@ impl S64Builder {
                     .push(LeafDescriptor::Uniform { material: uniform });
             } else {
                 let payload_offset = self.payload.len();
-                self.payload.extend(pack_materials(&leaf_materials));
+                let rows = pack_materials(&leaf_materials);
+                self.payload.extend(rows);
                 self.leaves.push(LeafDescriptor::Mixed {
+                    uniform_octants: uniform_octants(&rows),
                     payload_offset,
                     dominant_material: dominant,
                 });
@@ -673,10 +677,13 @@ impl S64Builder {
                         | (u64::from(*material) << DOMINANT_MATERIAL_SHIFT)
                 }
                 LeafDescriptor::Mixed {
+                    uniform_octants,
                     payload_offset,
                     dominant_material,
                 } => {
-                    u64::try_from(*payload_offset).expect("leaf payload offset overflowed u64")
+                    (u64::from(*uniform_octants) << UNIFORM_OCTANTS_SHIFT)
+                        | u64::try_from(*payload_offset)
+                            .expect("leaf payload offset overflowed u64")
                         | (u64::from(*dominant_material) << DOMINANT_MATERIAL_SHIFT)
                 }
             });
@@ -703,6 +710,7 @@ impl S64Builder {
             self.payload
                 .extend_from_slice(&layout.words[src_offset..src_offset + MIXED_LEAF_WORDS]);
             self.leaves.push(LeafDescriptor::Mixed {
+                uniform_octants: (descriptor >> UNIFORM_OCTANTS_SHIFT).to_le_bytes()[0],
                 payload_offset: dst_offset,
                 dominant_material: dominant,
             });
@@ -836,6 +844,7 @@ enum LeafDescriptor {
         material: MaterialId,
     },
     Mixed {
+        uniform_octants: u8,
         payload_offset: usize,
         dominant_material: MaterialId,
     },
@@ -1061,6 +1070,21 @@ fn uniform_material(materials: &[MaterialId; LEAF_VOLUME]) -> Option<MaterialId>
         .then_some(candidate)
 }
 
+/// A row packs four adjacent x values. Each pair of x lanes spans
+/// half a row and an octant takes the same half of four rows in y,z.
+fn uniform_octants(rows: &[u64; MIXED_LEAF_WORDS]) -> u8 {
+    let mut mask = 0;
+    for base in [0, 2, 8, 10] {
+        let row = rows[base];
+        let other = (row ^ rows[base + 1]) | (row ^ rows[base + 4]) | (row ^ rows[base + 5]);
+        let unequal = other | ((row ^ (row >> 16)) & 0x0000_ffff_0000_ffff);
+        let index = (base & 2) | ((base & 8) >> 1);
+        mask |= u8::from(unequal.trailing_zeros() >= 32) << index;
+        mask |= u8::from(unequal.leading_zeros() >= 32) << (index + 1);
+    }
+    mask
+}
+
 fn pack_materials(materials: &[MaterialId; LEAF_VOLUME]) -> [u64; MIXED_LEAF_WORDS] {
     let mut words = [0u64; MIXED_LEAF_WORDS];
     for (index, material) in materials.iter().copied().enumerate() {
@@ -1149,6 +1173,23 @@ mod tests {
         }
         assert_eq!(s64.query(LocalPos::new(0, 0, 0)), 7);
         assert_eq!(s64.query(LocalPos::new(31, 31, 31)), 7);
+    }
+
+    #[test]
+    fn a_changed_voxel_breaks_only_its_two_metre_octant() {
+        // Distinct material per octant, including both bytes of the id.
+        let octant = |i: usize| (i / 2 % 2) | ((i / 8 % 2) << 1) | ((i / 32) << 2);
+        let uniform = std::array::from_fn(|i| u16::try_from(octant(i)).unwrap() * 0x101);
+        let mask =
+            |cells: &[u16; LEAF_VOLUME]| super::uniform_octants(&super::pack_materials(cells));
+        assert_eq!(mask(&uniform), u8::MAX);
+        for i in 0..LEAF_VOLUME {
+            for bit in [0x0001, 0x8000] {
+                let mut changed = uniform;
+                changed[i] ^= bit;
+                assert_eq!(mask(&changed), u8::MAX ^ (1 << octant(i)), "voxel {i}");
+            }
+        }
     }
 
     #[test]

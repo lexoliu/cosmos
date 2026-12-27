@@ -188,9 +188,9 @@ jobs:
       - name: Run Nextest on affected member crates
         env:
           NEXTEST_CMDS: ${{ toJson(matrix.commands) }}
-          # Each Lavapipe device can use all the runner's CPUs. Avoid
-          # compiling the same graph concurrently in several processes.
-          NEXTEST_TEST_THREADS: ${{ matrix.needs_vulkan && '1' || 'num-cpus' }}
+          # Nextest already runs one process per available CPU. Keep
+          # Lavapipe from creating another full worker pool in each one.
+          LP_NUM_THREADS: "1"
           WGPU_BACKEND: vulkan
           RAYON_NUM_THREADS: "1"
         run: |

@@ -247,6 +247,7 @@ PlanetDef {
     surface_temperature_k: f32,         // mean equatorial surface temperature (K)
     sea_level_voxels: Option<i64>,      // radial distance from planet.center (None = dry planet)
     sea_material: MaterialId,
+    sea_ice_material: Option<MaterialId>,
     axial_tilt_rad: f32,
     rotation_period_seconds: f32,
     noise_params: NoiseParams,
@@ -284,9 +285,9 @@ For each voxel:
 2. Evaluate 3D domain-warped simplex noise on the radial unit sphere `r_hat * planet.radius_voxels` → terrain height offset `h` (`surface_radius = radius + h`).
 3. Fill solid and fluid layers solely from radial distance `d`:
    - `d < 0.30 · radius + h_core` → `material = core_material`
-   - `d < surface_radius − 5.0` → `material = biome.subsurface_material`
-   - `d <= surface_radius` → `material = biome.surface_material`
-   - `sea_level_voxels.is_some_and(|sea_r| d <= sea_r as f64 && d > surface_radius)` → `material = 0`, `fluid_type = sea_material`, `fluid_level = 255`
+   - Below the outer metre, use the local subsoil and the seeded ore distribution.
+   - The outer metre uses the biome surface cover. From one metre above sea level through three metres below it, use the local shore deposit. Deeper basins use the seabed deposit.
+   - Between the terrain and sea level, fill liquid cells with `sea_material` at full capacity. Solid ice occupies its own material slot and carries no liquid fill on planets with `sea_ice_material`.
    - `has_atmosphere && d < (radius + atmosphere_height_voxels) as f64` → `material = 0`, `fluid_type = atmosphere_gas`, `pressure` from step 4, `fluid_level` from ideal-gas density
    - else → true vacuum (`material = 0, fluid_type = 0, fluid_level = 0, pressure = 0`)
 4. Set atmospheric pressure via radial barometric formula: `P = surface_pressure_pa · exp(-max(d - radius, 0) / scale_height_m)`.
@@ -317,19 +318,18 @@ BiomeDef {
     name: String,
     surface_material: MaterialId,
     subsurface_material: MaterialId,
+    shore_material: MaterialId,
+    seabed_material: MaterialId,
     vegetation_density: f32,            // 0..1
     tree_species: Vec<String>,
     creature_species: Vec<String>,
     ore_weights: Vec<(MaterialId, f32)>,
-    base_temperature_k: f32,
+    base_temperature: f32,              // K
     precipitation: f32,                 // 0 (arid) .. 1 (rain forest)
 }
 ```
 
-**Biome noise**: two independent 2D noise layers evaluated at the surface position:
-
-1. **Temperature noise** (`fastnoise_lite::Simplex`, scale ≈ 500 m), combined with latitude gradient
-2. **Moisture noise** (`fastnoise_lite::Simplex`, scale ≈ 300 m), combined with distance-to-ocean
+Sample the 3D temperature and moisture fields on the radial unit sphere scaled to the planetary radius. Latitude uses the same spin pole as circulation. Insolation, coastal humidity, the subtropical dry belt and the lapse rate shape local conditions. `surface_habitat` and the batch surface sampler resolve these fields with the same noise seeds and biome table as chunk generation.
 
 The (temperature, moisture) pair maps to a biome via a Whittaker-style classification grid:
 
@@ -340,7 +340,7 @@ The (temperature, moisture) pair maps to a biome via a Whittaker-style classific
 | **Cold** | Tundra | Boreal forest | Snow forest |
 | **Frozen** | Ice desert | Taiga | Glacier |
 
-Each planet type overrides the biome table. A frozen planet has only cold/frozen rows. A desert planet has only hot/dry cells. The starter planet uses the full grid.
+Each planet resolves classes against its own biome table. Relief changes continuously with the geological province. Sand settles in asymmetric dunes in desert basins, ice sheets smooth lowlands around exposed peaks, and rocky worlds distinguish collapsed vents, eroded caps and impact rims. Mineral biomes have their own deposits and no unregistered vegetation or animals.
 
 `assets/biomes.toml` defines all biome types.
 

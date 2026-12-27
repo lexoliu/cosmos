@@ -154,12 +154,13 @@ Traverses active chunks and evaluates each 6-connected interface pair **once** (
 
 - **Wind field**: per-chunk 3D tangent wind vector (`FxHashMap<ChunkCoord, Vec3>`, in m/s).
 - **Planetary + thermal forcing**: combines Coriolis/latitudinal circulation derived from `PlanetDef.axial_tilt_rad` and `rotation_period_seconds` with local inter-chunk thermal pressure gradients (`-gradient(T_field) · convection_gain`), updated every 20 ticks (1 s at 20 Hz).
-- **Authoritative CPU cloud water column & precipitation**: `WeatherState` maintains a deterministic CPU 2D spherical-shell moisture/cloud water-column map advected by the wind field (never read back from GPU shaders, keeping headless servers and clients bitwise-identical). When a column exceeds saturation above freezing, the weather pass injects liquid `water` into the top atmosphere cell (`rain`); below `273.15 K` it deposits `snow`; strong convective updraft injects `ice` hail. Client `clouds.wgsl` and GPU precipitation particles read snapshots of this same CPU weather field.
+- Seed the spherical cloud grid from the mean of biome precipitation and local humidity on worlds with water seas and atmospheres. Advect it in the planet's spin frame. Evaporation scales with exposed liquid area and elapsed simulation seconds. Water depth, solid ice and sheltered water contribute no additional flux.
+- Resolve each precipitation column from the outermost resident layer toward the ground. Deposit rain, snow or hail immediately above the first surface, including a roof or canopy across a chunk boundary. Replace the gas fill with the deposited amount. Wake the affected thermal and flow or granular cells. Keep the deposit positions and kinds alongside the weather tick for particle emission.
 - **Gameplay coupling**:
   - Particle trajectories drift with wind.
   - Water surface: wind speed modulates Gerstner wave amplitude in `water.wgsl`.
   - Fire spread: wind direction biases combustion propagation.
-  - Cloud movement: wind offsets weather map UV in `clouds.wgsl`.
+  - The weather map wraps in longitude and clamps at the poles. Integrate wind velocity to advect the fine cloud noise between updates.
   - Sound: wind noise volume scales with wind speed.
 
 ## Simulation scheduling

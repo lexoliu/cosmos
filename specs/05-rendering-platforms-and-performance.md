@@ -248,7 +248,7 @@ For ice, wax, leaves, thin stone, and other translucent materials:
 
 ### Water rendering — `water.wgsl`
 
-Water surface height + radial Gerstner wave normals (oriented tangent to `r_hat`) + Fresnel + secondary Snell refraction ray march (`trace_scene` from water entry point to submerged seabed geometry, shading the refracted hit and attenuating along water path length via Beer-Lambert `exp(-d_water · OpticalProps.absorption)`). Wind speed from `cosmos-simulate` modulates Gerstner wave amplitude, while spherical radial equipotentials keep planetary oceans curved smoothly without flat-plane horizon seams.
+Real-time and reference rendering share the wave field, dielectric interface, absorption coefficients and submerged light path. Six wind-driven wave bands perturb the surface and focus sunlight onto the bed. Refraction follows the water volume until a solid, a dynamic body or another interface. Integrate wavelength-dependent extinction and in-scattering over the actual distance in water. The reference renderer samples reflection and transmission over multiple bounces. Compare shallow and deep pools in linear light before display mapping.
 
 **Underwater rendering**: when the camera is submerged, the pipeline switches to an underwater mode:
 
@@ -258,6 +258,8 @@ Water surface height + radial Gerstner wave normals (oriented tangent to `r_hat`
 - **Surface seen from below**: total internal reflection at steep angles (Snell's law, IOR 1.33), Fresnel-weighted sky visibility at shallow angles.
 
 ### Procedural material textures — `procedural_tex.wgsl`
+
+Resolve the face against radial gravity. Turf grows on the outer face, roots transition into soil on the sides and the underside exposes earth. Wood grain follows the trunk, with transverse markings on birch and growth rings on cut ends. The camera, shadow and reference rays share moving leaf clusters and near-field grass blades. Their previous position contributes to the motion vector.
 
 - GPU-side 3D noise with triplanar projection → albedo/roughness modulation.
 - **Normal mapping**: noise function partial derivatives (finite differences or analytical) generate surface normal perturbation, adding micro-detail to flat voxel faces.
@@ -318,12 +320,12 @@ Particle {
 | Fire | Orange-yellow flickering points, upward drift, fade | Burning voxels |
 | Smoke | Gray-dark billowing, upward drift, slow fade | Fire, furnace, exhaust |
 | Sparks | Bright points, ballistic + bounce | Welding, metal impact |
-| Rain | Vertical streaks, wind-drifted | Weather system precipitation event |
+| Rain | Projected velocity streaks, radial gravity and wind drag | Weather system precipitation event |
 | Snow | Slow-falling white flakes, wind-drifted | Weather system precipitation event |
 | Thruster exhaust | Bright cone, high velocity | Ship thruster active |
 | Explosion | Radial burst + debris + smoke | TNT, projectile impact |
 | Water splash | Upward spray, short life | Entity enters water |
-| Leaf rustle | Green specks drifting downward | Wind through tree canopy |
+| Leaf rustle | Two-sided tumbling leaves with local foliage albedo | Wind through exposed canopy |
 | Lava bubble | Orange-red, upward pop, short life | Lava surface |
 
 **Performance**: particle update and render are compute dispatches — no CPU per-particle work after emission. The fixed buffer size caps GPU cost. DRS reduces particle render resolution along with the main pipeline.
@@ -340,14 +342,7 @@ The sky beyond the atmosphere contains stars, distant planets, and the sun disk:
 
 The star cubemap is sampled for rays that miss all geometry and atmosphere. Stars are visible through the atmosphere with atmospheric extinction applied (dimming near horizon).
 
-**Sun**: the sun is a directional light source. Its position is determined by world time:
-
-```
-Day/night cycle:
-- One full cycle = 24 000 ticks (20 minutes real time at 20 Hz)
-- Sun angle = 2π · (world_tick mod 24 000) / 24 000
-- Sun direction = (cos(angle), sin(angle), 0) rotated by planet axial tilt
-```
+The sun, power grid and animal light probes share the planet's rotation period and spin pole. Resolve the day length in simulation ticks and reduce whole days before conversion to floating point. At the prime meridian phase zero is midnight, one quarter is sunrise and one half is noon. A fresh local world starts at 35% of a rotation.
 
 The sun disk is rendered in the atmosphere shader with limb darkening and transmittance-based reddening at sunset. Bloom produces the sun's visible corona.
 
@@ -358,7 +353,7 @@ The sun disk is rendered in the atmosphere shader with limb darkening and transm
 - Phase illumination (crescent/gibbous based on sun-planet-viewer angle).
 - Angular size computed from actual distance and radius.
 
-**Moon/satellite rendering**: planets can define satellites in `planets.toml`. Satellites orbit their parent and are rendered as smaller planetary spheres with the same pipeline.
+Each satellite follows its parent-centred orbit with the registered period, inclination and initial phase. Rotate the orbit into the planet frame before subtracting the camera position. The satellite's radius and surface material determine apparent size and reflectance. Illumination follows the actual sun, surface normal and viewing direction.
 
 **Space background**: in deep space (no nearby planet), the full star cubemap is visible in all directions. The atmospheric layer only applies when within a planet's `atmosphere_height_voxels`.
 

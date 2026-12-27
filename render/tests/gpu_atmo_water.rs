@@ -450,7 +450,8 @@ fn interaction_probe_picks_solid_through_water_and_stops_at_a_wall() {
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
-                timeout: Some(std::time::Duration::from_secs(20)),
+                // Cold Vulkan tests in this group ran for up to 32.2 s.
+                timeout: Some(std::time::Duration::from_secs(33)),
             })
             .unwrap();
         let hit = presenter.collect_interaction_probe(device);

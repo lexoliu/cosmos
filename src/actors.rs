@@ -123,7 +123,7 @@ impl PlayerActorState {
             pose: ActorPose {
                 position,
                 facing: Direction::PosZ,
-                eye_height: 1.6,
+                eye_height: crate::player::EYE_HEIGHT,
             },
             profile: player_profile(),
             body: PlayerBodyParts {

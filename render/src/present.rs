@@ -4915,7 +4915,7 @@ impl ComputePresenter {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        frame: &wgpu::SurfaceTexture,
+        frame: &wgpu::Texture,
         preset: u32,
     ) {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -4932,7 +4932,7 @@ impl ComputePresenter {
                 },
             },
             wgpu::TexelCopyTextureInfo {
-                texture: &frame.texture,
+                texture: frame,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -5896,7 +5896,7 @@ impl GpuContext {
         preset: u32,
     ) -> InteractionProbe {
         self.presenter
-            .encode_and_present(&self.device, &self.queue, frame, preset);
+            .encode_and_present(&self.device, &self.queue, &frame.texture, preset);
         self.presenter.collect_interaction_probe(&self.device)
     }
 

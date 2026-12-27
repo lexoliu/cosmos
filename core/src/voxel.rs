@@ -6,6 +6,13 @@ pub type MaterialId = u16;
 /// Reserved material ID representing the absence of solid or fluid material.
 pub const VACUUM_MATERIAL_ID: MaterialId = 0;
 
+/// Decode the occupied fraction of a one-metre liquid cell. A gas level
+/// represents density instead and does not define a free surface.
+#[must_use]
+pub fn decode_liquid_fraction(level: u8) -> f64 {
+    f64::from(level) / f64::from(u8::MAX)
+}
+
 /// Reserved material ID for standard planetary air (`Phase::Gas`).
 pub const AIR_MATERIAL_ID: MaterialId = 1;
 

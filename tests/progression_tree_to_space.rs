@@ -303,7 +303,15 @@ fn full_progression_tree_to_space_and_second_planet() {
             Voxel::solid(sand_mat),
         );
     }
-    probe_at(&mut session, support_pos);
+    // The sand covers the top of the support. Aim at the exposed side.
+    session.apply_probe(InteractionProbeResult {
+        hit: Some(InteractionTarget {
+            hit: support_pos,
+            place: origin,
+            face: Direction::PosX,
+            material: stone_mat,
+        }),
+    });
     assert!(session.break_target(), "break supporting stone under sand");
     assert_eq!(
         session.falling_blocks().len(),
@@ -743,6 +751,7 @@ fn full_progression_tree_to_space_and_second_planet() {
     });
     eva_body.step_with_gravity_and_pitch(
         session.world().voxels(),
+        session.materials(),
         MoveIntent {
             forward: 1.0,
             ..MoveIntent::default()

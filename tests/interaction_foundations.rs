@@ -484,8 +484,8 @@ fn hud_target_prompt_reports_break_and_place_actions() {
 
     assert!(hud.target.visible);
     assert_eq!(hud.target.subtitle, None);
-    assert_eq!(hud.target.left_click_hint.as_deref(), Some("LMB Break"));
-    assert_eq!(hud.target.right_click_hint.as_deref(), Some("RMB Place"));
+    assert_eq!(hud.target.left_click_hint.as_deref(), Some("Hold to mine"));
+    assert_eq!(hud.target.right_click_hint.as_deref(), Some("Place"));
 }
 
 #[test]
@@ -531,8 +531,8 @@ fn hud_target_prompt_reports_open_for_machine_targets() {
 
     assert!(hud.target.visible);
     assert_eq!(hud.target.subtitle, None);
-    assert_eq!(hud.target.left_click_hint.as_deref(), Some("LMB Break"));
-    assert_eq!(hud.target.right_click_hint.as_deref(), Some("RMB Open"));
+    assert_eq!(hud.target.left_click_hint.as_deref(), Some("Hold to mine"));
+    assert_eq!(hud.target.right_click_hint.as_deref(), Some("Open"));
 }
 
 #[test]

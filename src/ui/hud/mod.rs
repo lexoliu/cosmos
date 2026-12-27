@@ -58,6 +58,8 @@ pub use toasts::VisibleToast;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[expect(clippy::struct_excessive_bools)]
 pub struct HudOverlayState {
+    /// The last button press came from a gamepad.
+    pub gamepad_prompts: bool,
     /// Hide non-essential HUD chrome (F1).
     pub minimal_hud: bool,
     /// Show build tools & blueprint panel (F2).
@@ -135,6 +137,10 @@ pub struct InGameHudContext<'a> {
     pub local_identity_code: cosmos_core::identity::IdentityCode,
     /// Local player Ed25519 public key bytes.
     pub local_pubkey: [u8; 32],
+    /// Bindings shown alongside contextual interaction prompts.
+    pub controls: crate::settings::InputBindings,
+    /// Bindings for the gamepad action chips.
+    pub gamepad: crate::settings::GamepadBindings,
     /// Active crosshair style.
     pub crosshair_style: CrosshairStyle,
     /// Active gameplay settings.
@@ -221,10 +227,20 @@ fn draw_hud_primary_layers(
     if !hud_ctx.pause_menu_visible
         && !hud_ctx.hud_overlay.show_inventory
         && session.crafting_station().is_none()
+        && !session.chat().is_open()
+        && session.machine_panel().is_none()
+        && session.script_editor().is_none()
         && !session.is_dead()
         && !piloting
     {
-        crosshair::draw_crosshair(ctx, hud_ctx.crosshair_style);
+        crosshair::draw_crosshair(
+            ctx,
+            hud_ctx.crosshair_style,
+            session.mining_session().progress_fraction(),
+        );
+        if !minimal {
+            target::draw_target(ctx, hud, hud_ctx);
+        }
     }
 
     if !minimal {
@@ -243,7 +259,6 @@ fn draw_hud_primary_layers(
                 pilot::draw_pilot_hud(ctx, &bundle.view_model, nav, InputFocus::FlightControl);
             }
         } else {
-            target::draw_target_diagnostics(ctx, hud);
             compass::draw_compass_strip(ctx, hud, layout.compass_max_width);
             hint::draw_hint(ctx, hud);
             if !hud_ctx.hud_overlay.show_inventory {

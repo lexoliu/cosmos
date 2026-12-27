@@ -327,6 +327,17 @@ impl ItemRegistry {
         self.by_material.get(&material).copied()
     }
 
+    /// A harvest stack for a voxel or creature drop, including registered aliases.
+    #[must_use]
+    pub fn stack_for_material(&self, material: MaterialId, count: u16) -> Option<ItemStack> {
+        let item = self.item_for_material(material)?;
+        Some(ItemStack {
+            item,
+            count,
+            durability: self[item].default_durability(),
+        })
+    }
+
     /// Returns the voxel [`MaterialId`] linked to `item`, if any.
     #[must_use]
     pub fn material_of(&self, item: ItemId) -> Option<MaterialId> {

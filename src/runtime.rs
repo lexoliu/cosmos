@@ -43,6 +43,60 @@ use cosmos_render::{
 };
 use glam::DVec3;
 
+fn apply_camera(
+    presenter: &mut cosmos_render::ComputePresenter,
+    camera: CameraState,
+) -> Result<(), std::num::TryFromIntError> {
+    presenter.set_camera_origin(
+        i32::try_from(camera.position.x)?,
+        i32::try_from(camera.position.y)?,
+        i32::try_from(camera.position.z)?,
+    );
+    let [x, y, z] = camera.eye_offset;
+    presenter.set_camera_offset(x, y, z);
+    presenter.set_camera_angles(camera.yaw_radians, camera.pitch_radians);
+    Ok(())
+}
+
+fn local_body(session: &crate::ingame::InGameSession, spawn: WorldPos) -> PlayerBody {
+    let pos = PlayerBody::spawn_at(spawn).world_position_dvec3();
+    let gravity = GravityContext::from_planets(session.planets().iter(), pos);
+    PlayerBody::spawn_on_surface_with_gravity(
+        session.world().voxels(),
+        session.materials(),
+        spawn,
+        &gravity,
+    )
+}
+
+fn publish_body(
+    session: &mut crate::ingame::InGameSession,
+    camera: &mut Option<CameraState>,
+    body: &PlayerBody,
+) {
+    session.sync_player_body(body);
+    let (voxel, eye) = body.eye();
+    let view = camera.get_or_insert_with(|| CameraState::from_spawn(voxel));
+    view.set_position(voxel);
+    view.set_eye_offset(eye.x, eye.y, eye.z);
+}
+
+fn apply_respawn(
+    session: &mut crate::ingame::InGameSession,
+    camera: &mut Option<CameraState>,
+    body: &mut Option<PlayerBody>,
+) -> bool {
+    if session.is_remote() {
+        return false;
+    }
+    let Some(spawn) = session.take_respawn_position() else {
+        return false;
+    };
+    *camera = None;
+    publish_body(session, camera, body.insert(local_body(session, spawn)));
+    true
+}
+
 struct ActiveToast {
     toast: AchievementToastViewModel,
     created_at: Instant,
@@ -163,9 +217,10 @@ pub struct ClientRuntime {
 /// Movement used to be driven from key-press *events*, so walking ran at the
 /// operating system's key-repeat rate: a step, a pause, then a stutter. A body
 /// integrated once per frame needs to know what is held, not what was pressed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[allow(clippy::struct_excessive_bools)]
 struct HeldMovement {
+    stick: glam::Vec2,
     forward: bool,
     backward: bool,
     left: bool,
@@ -188,10 +243,20 @@ impl HeldMovement {
         }
     }
 
+    fn set_stick(&mut self, x: f32, y: f32) {
+        // Match the look stick's neutral zone, keeping full analogue travel outside it.
+        const DEAD_ZONE: f32 = 0.2;
+        let axes = glam::Vec2::new(x, y);
+        let throttle = (axes.length().min(1.0) - DEAD_ZONE).max(0.0) / (1.0 - DEAD_ZONE);
+        self.stick = axes.normalize_or_zero() * throttle;
+    }
+
     fn intent(self, yaw: f32) -> MoveIntent {
+        let forward = f32::from(u8::from(self.forward)) - f32::from(u8::from(self.backward));
+        let right = f32::from(u8::from(self.right)) - f32::from(u8::from(self.left));
         MoveIntent {
-            forward: f32::from(u8::from(self.forward)) - f32::from(u8::from(self.backward)),
-            right: f32::from(u8::from(self.right)) - f32::from(u8::from(self.left)),
+            forward: (forward + self.stick.y).clamp(-1.0, 1.0),
+            right: (right + self.stick.x).clamp(-1.0, 1.0),
             jump: self.jump,
             crouch: self.crouch,
             sprint: self.sprint,
@@ -588,9 +653,9 @@ impl ClientRuntime {
         if session.game_mode() != GameMode::Creative || session.is_remote() {
             return;
         }
-        let body = self.player_body.get_or_insert_with(|| {
-            PlayerBody::spawn_on_surface(session.world().voxels(), session.player_position())
-        });
+        let body = self
+            .player_body
+            .get_or_insert_with(|| local_body(session, session.player_position()));
         body.toggle_flying();
     }
 
@@ -701,6 +766,7 @@ impl ClientRuntime {
     }
 
     fn apply_gamepad_axes(&mut self) {
+        self.held_movement.stick = glam::Vec2::ZERO;
         let Some(gamepad_id) = self.active_gamepad else {
             return;
         };
@@ -720,32 +786,32 @@ impl ClientRuntime {
         let turn_x = gamepad.value(Axis::RightStickX);
         let turn_y = gamepad.value(Axis::RightStickY);
         if turn_x.abs() >= 0.2 || turn_y.abs() >= 0.2 {
-            camera.turn(f64::from(turn_x) * 6.0, f64::from(turn_y) * 6.0);
+            // Preserve six pointer units per 60 Hz frame at any display refresh.
+            let scale = f64::from(self.last_frame_seconds) * 360.0;
+            camera.turn(f64::from(turn_x) * scale, -f64::from(turn_y) * scale);
         }
 
-        let move_x = gamepad.value(Axis::LeftStickX);
-        let move_y = gamepad.value(Axis::LeftStickY);
-        let movement = if move_y <= -0.6 {
-            Some(CameraMove::Forward)
-        } else if move_y >= 0.6 {
-            Some(CameraMove::Backward)
-        } else if move_x <= -0.6 {
-            Some(CameraMove::Left)
-        } else if move_x >= 0.6 {
-            Some(CameraMove::Right)
-        } else {
-            None
-        };
-        let Some(movement) = movement else {
-            return;
-        };
-        if !self.frame_index.is_multiple_of(8) {
+        let x = gamepad.value(Axis::LeftStickX);
+        let y = gamepad.value(Axis::LeftStickY);
+        if !session.is_remote() {
+            self.held_movement.set_stick(x, y);
             return;
         }
-        let direction = camera.direction(movement);
-        let _ = session.move_player(direction);
-        self.render_bridge.sync_session(session);
-        camera.set_position(session.player_position());
+        // The network transports whole cardinal steps.
+        if self.frame_index.is_multiple_of(8) {
+            let movement = if y >= 0.6 {
+                CameraMove::Forward
+            } else if y <= -0.6 {
+                CameraMove::Backward
+            } else if x <= -0.6 {
+                CameraMove::Left
+            } else if x >= 0.6 {
+                CameraMove::Right
+            } else {
+                return;
+            };
+            self.move_remote_player(movement);
+        }
     }
 
     fn apply_pause_menu_action(&mut self, event_loop: &ActiveEventLoop, action: PauseMenuAction) {
@@ -1301,8 +1367,7 @@ impl ClientRuntime {
             180,
         );
         presenter.set_frame_index(self.frame_index);
-        let [x, y, z] = camera.eye_offset;
-        presenter.set_camera_offset(x, y, z);
+        apply_camera(&mut presenter, camera).ok()?;
         self.weather
             .sync_thumbnail(session, &gpu.device, &gpu.queue, &mut presenter);
         presenter.set_time_s(self.render_time_s);
@@ -1319,12 +1384,6 @@ impl ClientRuntime {
             &gpu.queue,
             self.render_bridge.material_palette(),
         );
-        presenter.set_camera_origin(
-            i32::try_from(camera.position.x).expect("camera x overflowed i32"),
-            i32::try_from(camera.position.y).expect("camera y overflowed i32"),
-            i32::try_from(camera.position.z).expect("camera z overflowed i32"),
-        );
-        presenter.set_camera_angles(camera.yaw_radians, camera.pitch_radians);
         presenter.set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
         presenter.upload_scene_words(&gpu.device, &gpu.queue, self.render_bridge.payload_words());
         let preset = u32::from(
@@ -1374,12 +1433,7 @@ impl ClientRuntime {
             return Err("camera unavailable".to_owned());
         };
         let presenter = &mut gpu.presenter;
-        presenter.set_camera_origin(
-            i32::try_from(camera.position.x).map_err(|e| e.to_string())?,
-            i32::try_from(camera.position.y).map_err(|e| e.to_string())?,
-            i32::try_from(camera.position.z).map_err(|e| e.to_string())?,
-        );
-        presenter.set_camera_angles(camera.yaw_radians, camera.pitch_radians);
+        apply_camera(presenter, camera).map_err(|e| e.to_string())?;
         presenter.set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
         presenter.upload_scene_words(&gpu.device, &gpu.queue, self.render_bridge.payload_words());
         let (width, height) = self.window.as_ref().map_or((640, 360), |window| {
@@ -1631,17 +1685,9 @@ impl ClientRuntime {
                     y: exit_pos.y.floor() as i64,
                     z: exit_pos.z.floor() as i64,
                 };
-                let planets = self
-                    .chunk_streamer
-                    .as_ref()
-                    .map_or_else(|| session.all_planets(), |s| s.planets().to_vec());
-                let gravity = GravityContext::from_planets(&planets, exit_pos);
-                let mut body = PlayerBody::spawn_on_surface_with_gravity(
-                    session.world().voxels(),
-                    exit_voxel,
-                    &gravity,
-                );
+                let mut body = local_body(session, exit_voxel);
                 body.set_velocity(exit_vel.as_vec3());
+                publish_body(session, &mut self.camera, &body);
                 self.player_body = Some(body);
                 self.held_flight = HeldFlightInput::default();
                 self.render_bridge.sync_session(session);
@@ -1770,13 +1816,7 @@ impl ClientRuntime {
             return;
         };
         session.advance_death_animation(frame_seconds);
-        if let Some(spawn_pos) = session.take_respawn_position() {
-            let body = PlayerBody::spawn_on_surface(session.world().voxels(), spawn_pos);
-            let (voxel, eye) = body.eye();
-            self.player_body = Some(body);
-            let mut cam = CameraState::from_spawn(voxel);
-            cam.set_eye_offset(eye.x, eye.y, eye.z);
-            self.camera = Some(cam);
+        if apply_respawn(session, &mut self.camera, &mut self.player_body) {
             return;
         }
         if session.is_remote() {
@@ -1826,17 +1866,9 @@ impl ClientRuntime {
         // Advance any unboarded live ships passively under gravity/aerodynamics.
         let _ = session.step_active_ships(&FlightControlInput::default(), f64::from(frame_seconds));
 
-        let planets = self
-            .chunk_streamer
-            .as_ref()
-            .map_or_else(|| session.all_planets(), |s| s.planets().to_vec());
-        let body = self.player_body.get_or_insert_with(|| {
-            let spawn = session.player_position();
-            #[allow(clippy::cast_precision_loss)]
-            let spawn_d = DVec3::new(spawn.x as f64, spawn.y as f64, spawn.z as f64);
-            let gravity = GravityContext::from_planets(&planets, spawn_d);
-            PlayerBody::spawn_on_surface_with_gravity(session.world().voxels(), spawn, &gravity)
-        });
+        let body = self
+            .player_body
+            .get_or_insert_with(|| local_body(session, session.player_position()));
         if session.game_mode() != GameMode::Creative && body.is_flying() {
             body.set_flying(false);
         }
@@ -1845,12 +1877,13 @@ impl ClientRuntime {
             let (voxel, eye) = body.eye();
             let t = (death.elapsed_seconds / 1.15).clamp(0.0, 1.0);
             let ease_out = 1.0 - (1.0 - t).powi(3);
-            let collapsed_y = ease_out.mul_add(0.32 - eye.y, eye.y);
+            // Keep the collapse on the same radial as the standing eye.
+            let collapsed = eye - body.local_up() * ((crate::player::EYE_HEIGHT - 0.32) * ease_out);
             let camera = self
                 .camera
                 .get_or_insert_with(|| CameraState::from_spawn(voxel));
             camera.set_position(voxel);
-            camera.set_eye_offset(eye.x, collapsed_y, eye.z);
+            camera.set_eye_offset(collapsed.x, collapsed.y, collapsed.z);
             camera.pitch_radians = (frame_seconds * 0.42)
                 .mul_add(1.0 - t, camera.pitch_radians)
                 .clamp(-1.45, 0.55);
@@ -1869,7 +1902,8 @@ impl ClientRuntime {
         } else {
             self.held_movement.intent(yaw)
         };
-        let gravity = GravityContext::from_planets(&planets, body.world_position_dvec3());
+        let gravity =
+            GravityContext::from_planets(session.planets().iter(), body.world_position_dvec3());
         body.step_with_gravity_and_pitch(
             session.world().voxels(),
             session.materials(),
@@ -1878,16 +1912,8 @@ impl ClientRuntime {
             &gravity,
             frame_seconds,
         );
-        let world_pos = body.world_position_dvec3();
-        session.sync_player_body(body);
-        session.update_space_progression(world_pos);
-
-        let (voxel, eye) = body.eye();
-        let camera = self
-            .camera
-            .get_or_insert_with(|| CameraState::from_spawn(voxel));
-        camera.set_position(voxel);
-        camera.set_eye_offset(eye.x, eye.y, eye.z);
+        publish_body(session, &mut self.camera, body);
+        session.update_space_progression(body.world_position_dvec3());
     }
 
     /// Internal resolution for this frame.
@@ -2009,12 +2035,7 @@ impl ClientRuntime {
         for _ in 0..ticks {
             session.tick_world();
         }
-        if let Some(spawn_pos) = session.take_respawn_position() {
-            self.player_body = Some(PlayerBody::spawn_on_surface(
-                session.world().voxels(),
-                spawn_pos,
-            ));
-        }
+        apply_respawn(session, &mut self.camera, &mut self.player_body);
         // Drain unconsumed outbound server packets in local singleplayer so
         // `pending_packets` never grows unboundedly over long sessions.
         if !session.is_remote() {
@@ -2176,18 +2197,8 @@ impl ClientRuntime {
             }
         }
         if let Some(camera) = self.camera {
-            gpu.presenter.set_camera_origin(
-                i32::try_from(camera.position.x).expect("camera x overflowed i32"),
-                i32::try_from(camera.position.y).expect("camera y overflowed i32"),
-                i32::try_from(camera.position.z).expect("camera z overflowed i32"),
-            );
-            gpu.presenter.set_camera_offset(
-                camera.eye_offset[0],
-                camera.eye_offset[1],
-                camera.eye_offset[2],
-            );
-            gpu.presenter
-                .set_camera_angles(camera.yaw_radians, camera.pitch_radians);
+            apply_camera(&mut gpu.presenter, camera)
+                .expect("camera coordinates exceed the GPU address space");
         }
         gpu.presenter
             .set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
@@ -2893,6 +2904,62 @@ mod tests {
     use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
     #[test]
+    fn walking_and_jumping_publish_one_eye_across_world_ticks() {
+        use crate::app::{
+            AppScreen,
+            tests::{test_app, test_session},
+        };
+        use glam::Vec3;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(tmp.path());
+        let session = test_session(&app);
+        let spawn = session.player_position();
+        app.screen = AppScreen::InGame(session);
+        let mut client = super::ClientRuntime::new(app);
+        client.sync_ingame_state();
+        let mut clock = Instant::now();
+        let mut last = None;
+        let mut jumped = false;
+        let mut landed = false;
+        let mut crossed = false;
+        for frame in 0..150 {
+            let dt = [1.0 / 120.0, 1.0 / 40.0][frame % 2];
+            client.held_movement.forward = frame >= 10;
+            client.held_movement.jump = frame >= 20;
+            client.advance_player_body(dt);
+            clock += Duration::from_secs_f32(dt);
+            client.advance_world_simulation(clock);
+            let body = client.player_body.unwrap();
+            let camera = client.camera.unwrap();
+            let (voxel, offset) = body.eye();
+            let AppScreen::InGame(session) = &client.app.screen else {
+                panic!()
+            };
+            assert_eq!(voxel, session.player_position());
+            assert_eq!(camera.position, voxel);
+            assert!(Vec3::from_array(camera.eye_offset).abs_diff_eq(offset, f32::EPSILON));
+            assert!(session.eye_offset().abs_diff_eq(offset, f32::EPSILON));
+            crossed |= voxel.to_chunk_and_local().0 != spawn.to_chunk_and_local().0;
+            jumped |= frame >= 20 && body.velocity().dot(body.local_up()) > 4.0;
+            landed |= jumped && body.is_on_ground();
+            let eye = cosmos_engine::player_sim::relative_position_m(voxel, offset, spawn);
+            if let Some(prev) = last {
+                // Bound the distance by the fastest walk/jump component pair.
+                assert!(
+                    eye.distance(prev) < 10.0 * f64::from(dt),
+                    "frame {frame}: {prev:?} -> {eye:?}"
+                );
+            }
+            last = Some(eye);
+        }
+        assert!(
+            jumped && landed && crossed,
+            "jump={jumped}, landing={landed}, crossed={crossed}"
+        );
+    }
+
+    #[test]
     fn held_jump_swims_to_breathable_air_and_crouch_dives() {
         use crate::app::{
             AppScreen,
@@ -3291,6 +3358,21 @@ mod tests {
         assert!(!detector.record_press(
             t0 + Duration::from_millis(260) + DOUBLE_TAP_FLIGHT_WINDOW + Duration::from_millis(50)
         ));
+    }
+
+    #[test]
+    fn stick_motion_remains_continuous_and_releasing_it_preserves_held_keys() {
+        let mut held = HeldMovement::default();
+        held.set_stick(0.0, 0.1);
+        assert_eq!(held.intent(0.0), super::MoveIntent::default());
+        held.set_stick(0.3, 0.4);
+        let motion = held.intent(0.0);
+        assert!(motion.right > 0.0 && motion.right < motion.forward && motion.forward < 1.0);
+        *held.slot(MovementSlot::Forward) = true;
+        held.set_stick(0.0, 0.0);
+        let keys = held.intent(0.0);
+        assert_eq!(keys.right, 0.0);
+        assert_eq!(keys.forward, 1.0);
     }
 
     #[test]

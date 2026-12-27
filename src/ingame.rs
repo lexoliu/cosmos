@@ -1926,7 +1926,7 @@ impl InGameSession {
         clippy::cast_sign_loss
     )]
     pub fn update_space_progression(&mut self, world_pos: DVec3) {
-        let Some(dominant) = self.dominant_planet_at(world_pos).cloned() else {
+        let Some(dominant) = self.dominant_planet_at(world_pos) else {
             return;
         };
         if self.active_planet.name != dominant.name {
@@ -1934,6 +1934,7 @@ impl InGameSession {
             self.simulation
                 .enter_atmosphere(&dominant, self.world.biomes(), &self.materials);
         }
+        let dominant = &self.active_planet;
         let center = world_pos_to_dvec3(dominant.center);
         let altitude = (world_pos - center).length() - dominant.radius as f64;
         let in_space = if dominant.has_atmosphere {
@@ -1962,8 +1963,12 @@ impl InGameSession {
             self.last_space_pos = None;
             let on_surface = altitude <= f64::from(dominant.noise_params.amplitude) + 128.0;
             if on_surface && dominant.name != self.starter_planet_name {
+                let first_visit = !self.visited_planets.contains(&dominant.name);
+                if first_visit {
+                    self.visited_planets.insert(dominant.name.clone());
+                }
                 self.apply_event("land_on_second_planet", 1);
-                if self.visited_planets.insert(dominant.name) {
+                if first_visit {
                     self.apply_event("visit_planet", 1);
                 }
             }
@@ -6396,13 +6401,12 @@ impl InGameSession {
         let body_voxel = self.world.get_voxel_lazy(pos);
         let mut head_voxel = self.world.get_voxel_lazy(head_pos);
         let mut head_submerged = false;
-        if head_voxel.fluid_level > 0
-            && self.materials[head_voxel.fluid_type].phase_at_293k == Phase::Liquid
+        if let Some(fill) =
+            cosmos_engine::player_sim::body::Immersion::liquid_height(&head_voxel, &self.materials)
         {
             let vertical = glam::I64Vec3::from_array(up).as_dvec3();
             let height = (offset.as_dvec3() - 0.5).dot(vertical) + 0.5;
-            head_submerged =
-                height < cosmos_core::voxel::decode_liquid_fraction(head_voxel.fluid_level);
+            head_submerged = height < fill;
             if !head_submerged {
                 // A partly filled cell only stores one phase. Sample the gas
                 // immediately above the free surface for oxygen and pressure.
@@ -8429,10 +8433,16 @@ mod tests {
             .world
             .set_voxel_lazy(offset(head, 0, 1, 0), atmosphere);
         session.sync_player_body(&crate::player::PlayerBody::spawn_at(feet));
-        for (level, submerged) in [(159, true), (157, false)] {
+        let ice = session.materials.id_of("ice").unwrap();
+        for (species, level, submerged) in [
+            (water, 159, true),
+            (water, 157, false),
+            (ice, 159, true),
+            (ice, 157, false),
+        ] {
             session
                 .world
-                .set_voxel_lazy(head, Voxel::new(0, water, level, 293.0, 110_000.0));
+                .set_voxel_lazy(head, Voxel::new(0, species, level, 293.0, 110_000.0));
             let env = session.survival_environment();
             assert_eq!(env.head_submerged, submerged);
             assert_eq!(env.breathable_gas, !submerged);
@@ -11192,8 +11202,11 @@ mod tests {
             achievements(),
         );
         let start_pos = session.player_position();
-        let mut body =
-            crate::player::PlayerBody::spawn_on_surface(session.world().voxels(), start_pos);
+        let mut body = crate::player::PlayerBody::spawn_on_surface(
+            session.world().voxels(),
+            session.materials(),
+            start_pos,
+        );
         let settled_y = body.voxel().y;
 
         for _ in 0..80 {

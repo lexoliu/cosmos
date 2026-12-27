@@ -2082,6 +2082,7 @@ impl ClientRuntime {
                     &self.app.biomes,
                     &self.app.vegetation,
                     &self.app.materials,
+                    loading.active_planet.spawn_point,
                 );
             }
             let _ = self.app.render_preset();

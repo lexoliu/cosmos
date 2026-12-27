@@ -7,20 +7,117 @@ use cosmos_core::sim::{SimSalt, chunk_rng, rand_core::Rng};
 use cosmos_engine::{AuthoritativeSimulation, config::TICK_RATE, sun_direction_for_planet};
 use cosmos_planet::{PlanetDef, VegetationRegistry};
 use cosmos_render::{
-    ComputePresenter, ParticleEmitterRequest, ParticleEmitterType, PlanetSurfaceMap, WeatherTexel,
+    ComputePresenter, ParticleEmitterRequest, ParticleEmitterType, PlanetSurfaceMap,
+    PlanetSurfaceRegion, WeatherTexel,
 };
 use cosmos_simulate::{PrecipitationEvent, PrecipitationKind};
 use glam::Vec3;
 
 use crate::ingame::InGameSession;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SurfaceKey {
+    center: WorldPos,
+    radius: i64,
+    seed: u64,
+}
+
+impl From<&PlanetDef> for SurfaceKey {
+    fn from(planet: &PlanetDef) -> Self {
+        Self {
+            center: planet.center,
+            radius: planet.radius,
+            seed: planet.seed,
+        }
+    }
+}
+
+// A map stays visible until a complete replacement is available. Leaving
+// a world drops the receiver so late results cannot land on another planet.
+struct SurfaceLayer<T> {
+    current: Option<T>,
+    pending: Option<flume::Receiver<T>>,
+}
+
+impl<T: Send + 'static> SurfaceLayer<T> {
+    const fn empty() -> Self {
+        Self {
+            current: None,
+            pending: None,
+        }
+    }
+
+    fn start(&mut self, build: impl FnOnce() -> T + Send + 'static) {
+        let (tx, rx) = flume::bounded(1);
+        self.pending = Some(rx);
+        rayon::spawn(move || {
+            if !tx.is_disconnected() {
+                let _ = tx.try_send(build());
+            }
+        });
+    }
+
+    fn update(&mut self) -> Option<&T> {
+        match self.pending.as_ref()?.try_recv() {
+            Ok(result) => {
+                self.pending = None;
+                Some(self.current.insert(result))
+            }
+            Err(flume::TryRecvError::Empty) => None,
+            Err(flume::TryRecvError::Disconnected) => {
+                self.pending = None;
+                tracing::error!("planet surface worker exited without a result");
+                debug_assert!(false, "planet surface worker exited without a result");
+                None
+            }
+        }
+    }
+}
+
+struct SurfaceMaps {
+    planet: SurfaceKey,
+    globe: SurfaceLayer<PlanetSurfaceMap>,
+    region: SurfaceLayer<(Vec3, PlanetSurfaceRegion)>,
+}
+
+impl SurfaceMaps {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "planet radii fit exactly in f64"
+    )]
+    fn region_center(&self, observer: WorldPos) -> Option<Vec3> {
+        if self.region.pending.is_some() {
+            return None;
+        }
+        let relative = cosmos_engine::player_sim::relative_position_m(
+            observer,
+            Vec3::ZERO,
+            self.planet.center,
+        );
+        let radius = self.planet.radius as f64;
+        let width = f64::from(PlanetSurfaceRegion::WIDTH_M);
+        // From orbit the whole-planet map already covers the visible limb.
+        if (relative.length() - radius).abs() > width * 0.5 {
+            return None;
+        }
+        let up = relative.normalize().as_vec3();
+        // Move the map by one eighth of its width. The loaded chunks
+        // stay inside the full-resolution interior during a refresh.
+        if let Some((center, _)) = &self.region.current
+            && f64::from(center.distance(up)) * radius < width * 0.125
+        {
+            return None;
+        }
+        Some(up)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct WeatherVisuals {
     uploaded: Option<(WorldPos, u64)>,
     has_clouds: bool,
     texels: Vec<WeatherTexel>,
-    surface: Option<(WorldPos, PlanetSurfaceMap)>,
-    pending: Option<(WorldPos, flume::Receiver<PlanetSurfaceMap>)>,
+    surface: Option<SurfaceMaps>,
 }
 
 impl WeatherVisuals {
@@ -32,40 +129,57 @@ impl WeatherVisuals {
         biomes: &BiomeRegistry,
         vegetation: &VegetationRegistry,
         materials: &MaterialRegistry,
+        observer: Option<WorldPos>,
     ) {
-        if self
-            .surface
-            .as_ref()
-            .is_some_and(|(center, _)| *center == planet.center)
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|(center, _)| *center == planet.center)
-        {
-            return;
+        let key = SurfaceKey::from(planet);
+        if self.surface.as_ref().is_some_and(|maps| maps.planet != key) {
+            self.surface = None;
         }
-        self.surface = None;
-        let (tx, rx) = flume::bounded(1);
-        self.pending = Some((planet.center, rx));
-        let planet = planet.clone();
-        let biomes = biomes.clone();
-        let vegetation = vegetation.clone();
-        let palette = materials.clone();
-        rayon::spawn(move || {
-            let sample =
-                cosmos_planet::generator::surface_cover_sampler(&planet, &biomes, &vegetation);
-            let color = |material: u16| Vec3::from_array(palette[material].optical.albedo);
-            let map = PlanetSurfaceMap::from_sampler(|direction| {
-                let cover = sample(direction);
-                let ground = color(cover.material);
-                let albedo = cover.canopy.map_or(ground, |(material, fraction)| {
-                    ground.lerp(color(material), fraction)
-                });
-                (albedo.to_array(), cover.elevation_m)
-            });
-            // The player can leave the world while the job is running.
-            let _ = tx.try_send(map);
+        let maps = self.surface.get_or_insert_with(|| SurfaceMaps {
+            planet: key,
+            globe: SurfaceLayer::empty(),
+            region: SurfaceLayer::empty(),
         });
+        if maps.globe.current.is_none() && maps.globe.pending.is_none() {
+            let planet = planet.clone();
+            let biomes = biomes.clone();
+            let vegetation = vegetation.clone();
+            let palette = materials.clone();
+            maps.globe.start(move || {
+                let sample =
+                    cosmos_planet::generator::surface_cover_sampler(&planet, &biomes, &vegetation);
+                let color = |material: u16| Vec3::from_array(palette[material].optical.albedo);
+                PlanetSurfaceMap::from_sampler(|direction| {
+                    let cover = sample(direction);
+                    let ground = color(cover.material);
+                    let albedo = cover.canopy.map_or(ground, |(material, fraction)| {
+                        ground.lerp(color(material), fraction)
+                    });
+                    (albedo.to_array(), cover.elevation_m)
+                })
+            });
+        }
+        if let Some(observer) = observer
+            && let Some(center) = maps.region_center(observer)
+        {
+            let planet = planet.clone();
+            let biomes = biomes.clone();
+            let vegetation = vegetation.clone();
+            maps.region.start(move || {
+                let region = cosmos_planet::generator::surface_region(
+                    &planet,
+                    &biomes,
+                    &vegetation,
+                    observer,
+                    PlanetSurfaceRegion::EDGE as usize,
+                    f64::from(PlanetSurfaceRegion::SPACING_M),
+                );
+                (
+                    center,
+                    PlanetSurfaceRegion::new(region.axes, &region.samples),
+                )
+            });
+        }
     }
 
     pub(super) fn sync(
@@ -81,20 +195,14 @@ impl WeatherVisuals {
             session.world().biomes(),
             session.world().vegetation(),
             session.materials(),
+            Some(session.player_position()),
         );
-        if let Some((center, rx)) = &self.pending {
-            match rx.try_recv() {
-                Ok(surface) => {
-                    presenter.upload_planet_surface(queue, &surface);
-                    self.surface = Some((*center, surface));
-                    self.pending = None;
-                }
-                Err(flume::TryRecvError::Empty) => {}
-                Err(flume::TryRecvError::Disconnected) => {
-                    tracing::error!(?center, "planet surface worker exited without a result");
-                    debug_assert!(false, "planet surface worker exited without a result");
-                    self.pending = None;
-                }
+        if let Some(maps) = &mut self.surface {
+            if let Some(surface) = maps.globe.update() {
+                presenter.upload_planet_surface(queue, surface);
+            }
+            if let Some((_, region)) = maps.region.update() {
+                presenter.upload_surface_region(queue, region);
             }
         }
     }
@@ -107,10 +215,15 @@ impl WeatherVisuals {
         presenter: &mut ComputePresenter,
     ) {
         Self::default().sync_weather(session, device, queue, presenter);
-        if let Some((center, surface)) = &self.surface
-            && *center == session.active_planet().center
+        if let Some(maps) = &self.surface
+            && maps.planet == SurfaceKey::from(session.active_planet())
         {
-            presenter.upload_planet_surface(queue, surface);
+            if let Some(surface) = &maps.globe.current {
+                presenter.upload_planet_surface(queue, surface);
+            }
+            if let Some((_, region)) = &maps.region.current {
+                presenter.upload_surface_region(queue, region);
+            }
         }
     }
 

@@ -261,6 +261,8 @@ Share rays only across matching interface orientations, heights and optical path
 
 Resolve the face against radial gravity. Turf grows on the outer face, roots transition into soil on the sides and the underside exposes earth. Wood grain follows the trunk, with transverse markings on birch and growth rings on cut ends. The camera, shadow and reference rays share moving leaf clusters and near-field grass blades. Their previous position contributes to the motion vector.
 
+Articulated animals carry a local coat direction. Guard hairs follow the back towards the tail and lie down the limbs. Filter clumps and finer bundles by their projected size, round normals only at exposed edges and shade tear film and the moist snout as aqueous interfaces. Primary and reflected light share each animal’s colour variation.
+
 - GPU-side 3D noise with triplanar projection → albedo/roughness modulation.
 - **Normal mapping**: noise function partial derivatives (finite differences or analytical) generate surface normal perturbation, adding micro-detail to flat voxel faces.
 - **Parallax occlusion mapping**: height-field noise → parallax UV offset, simulating bumps and grooves on voxel surfaces (stone cracks, brick grooves).

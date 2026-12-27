@@ -1334,10 +1334,6 @@ fn evaluate_procedural_surface_ex(
         return ProceduralSurface(far_albedo, base_roughness, geom_n, 0.5);
     }
 
-    if (surface_class == WET_TISSUE) {
-        // The tear film and nasal mucosa have smooth dielectric highlights.
-        return ProceduralSurface(base_albedo, base_roughness, geom_n, 0.5);
-    }
     if (surface_class == CACTUS_STEM) {
         return cactus_surface(base_albedo, base_roughness, world_pos, geom_n, fine_fade, detail_fade, compute_normal);
     }
@@ -1546,21 +1542,6 @@ fn evaluate_procedural_surface_ex(
         );
     }
 
-    if (surface_class == COAT) {
-        // Short guard hairs follow the body-local coat. A wider undercoat
-        // pattern remains when the projected fibre spacing is subpixel.
-        let ff = face_frame(world_pos, geom_n);
-        let undercoat = value_noise_3d(world_pos * vec3<f32>(8.0, 5.0, 3.0));
-        let hairs = value_noise_2d_grad(vec2<f32>(ff.uv.x * 96.0 + undercoat, ff.uv.y * 14.0));
-        let grain = (hairs.x - 0.5) * micro_fade;
-        let color = base_albedo * (0.79 + undercoat * 0.42 + grain * 0.35);
-        var normal = geom_n;
-        if (compute_normal) {
-            normal = apply_tangent_grad_normal(geom_n, ff.t, ff.b, hairs.yz, 0.08 * micro_fade, 0.28);
-        }
-        return ProceduralSurface(color, base_roughness - grain * 0.12, normal, undercoat);
-    }
-
     if (surface_class == 13u) {
         return evaluate_masonry_brick_surface(
             base_albedo,
@@ -1654,6 +1635,67 @@ fn sediment_saturation(voxel: vec3<i32>, face: vec3<i32>, frame: mat3x3<f32>,
     return 0.0;
 }
 
+// Round only exposed edges of the articulated part. A neighbour in the
+// same layer continues the face, one above it makes a concave crease.
+fn contour_slope(body: DynamicBodyGpu, cell: vec3<i32>, n: vec3<i32>, axis: vec3<f32>,
+                 offset: f32) -> f32 {
+    let edge = sign(offset) * smoothstep(0.0, 0.5, abs(offset));
+    let adjacent = cell + vec3<i32>(axis * sign(offset));
+    if (sample_dynamic_body_voxel(body, adjacent).material == 0u) {
+        return edge;
+    }
+    return select(0.0, -edge, sample_dynamic_body_voxel(body, adjacent + n).material != 0u);
+}
+
+fn animal_surface(body: DynamicBodyGpu, material: u32, pos: vec3<f32>, face: vec3<f32>,
+                  view: vec3<f32>, distance: f32, compute_normal: bool) -> ProceduralSurface {
+    let n = round(face);
+    let step_m = body.local_aabb_min.w;
+    let footprint = 2.0 * pixel_radius_m(distance) / max(abs(dot(n, view)), 0.05);
+    let detail = 1.0 - smoothstep(0.5, 1.0, footprint / step_m);
+    var normal = n;
+    if (compute_normal && detail > 0.0) {
+        let grid = pos / step_m;
+        let cell = vec3<i32>(floor(grid - n * 0.01));
+        let ff = face_frame(grid - vec3<f32>(cell) - 0.5, n);
+        let a = contour_slope(body, cell, vec3<i32>(n), ff.t, ff.uv.x);
+        let b = contour_slope(body, cell, vec3<i32>(n), ff.b, ff.uv.y);
+        normal = normalize(n + (a * ff.t + b * ff.b) * detail);
+    }
+    let base = material_albedo_of(material);
+    let roughness = material_roughness_of(material);
+    if (material_surface_class(material) == WET_TISSUE) {
+        return ProceduralSurface(base, roughness, normal, 0.5);
+    }
+
+    // +Z points towards the muzzle. Hair sweeps back along the spine,
+    // down the flanks and towards the paw on tall, narrow limb segments.
+    let span = body.local_aabb_max.xyz - body.local_aabb_min.xyz;
+    let leg = smoothstep(1.0, 1.5, span.y / span.z);
+    let lay = vec3<f32>(0.0, -mix(0.45, 1.0, leg), -mix(1.0, 0.16, leg));
+    let across = normalize(cross(n, lay));
+    let along = cross(across, n);
+    let uv = vec2<f32>(dot(pos, across), dot(pos, along));
+    let undercoat = value_noise_3d(pos * vec3<f32>(8.0, 5.0, 3.0));
+    // Clumps bend together over a hand span. Resolve 32 mm tufts and
+    // 8 mm bundles of guard hairs down to two pixels across each feature.
+    let bend = value_noise_2d_grad(uv * vec2<f32>(9.0, 6.0));
+    let warped = uv + vec2<f32>(0.025 * (bend.x - 0.5), 0.02 * undercoat);
+    let tufts = value_noise_2d_grad(warped * vec2<f32>(31.25, 9.0));
+    let tuft_weight = 1.0 - smoothstep(0.008, 0.016, footprint);
+    let hair_weight = 1.0 - smoothstep(0.002, 0.004, footprint);
+    let hair = value_noise_2d_grad(warped * vec2<f32>(125.0, 23.0) + vec2<f32>(tufts.x, 0.0));
+    let grain = (tufts.x - 0.5) * tuft_weight + (hair.x - 0.5) * hair_weight;
+    let color = base * (1.0 + 0.28 * (undercoat - 0.5) * detail + 0.26 * grain);
+    if (compute_normal && tuft_weight > 0.0) {
+        let slope = tufts.yz * vec2<f32>(1.0, 9.0 / 31.25) * tuft_weight
+            + hair.yz * vec2<f32>(1.0, 23.0 / 125.0) * hair_weight;
+        normal = apply_tangent_grad_normal(normal, across, along, slope, 0.11, 0.28);
+    }
+    return ProceduralSurface(coat_color(material, color, body.grid_dims_flags.w),
+                             roughness - grain * 0.08, normal, undercoat);
+}
+
 // All transport paths use body-local coordinates for moving surfaces.
 fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3<f32>,
                 distance: f32, body_index: u32, need_normal: bool) -> ProceduralSurface {
@@ -1699,10 +1741,15 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
     } else {
         let body = dynamic_bodies[body_index];
         let pos = quat_rotate(body.inv_rotation, pos_rel - body.pos_rel_radius.xyz);
-        surface = evaluate_procedural_surface_ex(material, vec2<f32>(0.0), pos, quat_rotate(body.inv_rotation, geometric),
-                                              quat_rotate(body.inv_rotation, v), distance, need_normal);
+        let n = quat_rotate(body.inv_rotation, geometric);
+        let view = quat_rotate(body.inv_rotation, v);
+        let kind = material_surface_class(material);
+        if (kind == COAT || kind == WET_TISSUE) {
+            surface = animal_surface(body, material, pos, n, view, distance, need_normal);
+        } else {
+            surface = evaluate_procedural_surface_ex(material, vec2<f32>(0.0), pos, n, view, distance, need_normal);
+        }
         surface.normal = normalize(quat_rotate(body.rotation, surface.normal));
-        surface.albedo = coat_color(material, surface.albedo, body.grid_dims_flags.w);
     }
     if (dot(surface.normal, v) <= 0.0) {
         surface.normal = geometric;

@@ -488,34 +488,43 @@ pub fn client_palette(materials: &MaterialRegistry) -> Vec<MaterialGpu> {
 
 impl CreaturePalette {
     fn build(materials: &MaterialRegistry, mut emit: impl FnMut(MaterialGpu)) -> Self {
+        // Shared surface tags in common/material.wgsl.
+        const ORGANIC: u8 = 12;
+        const COAT: u8 = 14;
+        const WET_TISSUE: u8 = 19;
         let mut next = materials.len();
         let id = |name: &str| materials.id_of(name).expect("registered animal tissue");
-        let mut coat = |color: [f32; 3], roughness: f32, class: f32| {
+        let mut coat = |color: [f32; 3], roughness: f32, class: u8| {
             let index =
                 MaterialId::try_from(next).expect("animal palette exceeds material capacity");
             let [r, g, b] = color;
             next += 1;
             emit(MaterialGpu {
                 albedo_roughness: [r, g, b, roughness],
-                // Keratin refractive index in visible light.
-                metallic_emission_opacity_ior: [0.0, 0.0, 1.0, 1.55],
+                // The aqueous film on the eye and snout has a lower
+                // refractive index than the dry keratin of hair and horn.
+                metallic_emission_opacity_ior: [
+                    0.0,
+                    0.0,
+                    1.0,
+                    if class == WET_TISSUE { 1.336 } else { 1.55 },
+                ],
                 absorption_subsurface: [0.0; 4],
-                subsurface_color_pad: [r, g, b, class],
+                subsurface_color_pad: [r, g, b, f32::from(class)],
             });
             index
         };
-        // Classes 12, 14 and 19 denote shell, oriented coat and wet tissue.
         Self {
             // Moist mucosa and cornea retain a tighter specular lobe than dry keratin.
-            eye: coat([0.011, 0.006, 0.003], 0.12, 19.0),
-            nose: coat([0.015, 0.010, 0.007], 0.27, 19.0),
-            snout: coat([0.21, 0.088, 0.065], 0.42, 19.0),
-            gray: coat([0.19, 0.172, 0.15], 0.81, 14.0),
-            umber: coat([0.08, 0.045, 0.024], 0.84, 14.0),
-            russet: coat([0.16, 0.086, 0.042], 0.75, 14.0),
-            white: coat([0.79, 0.74, 0.61], 0.82, 14.0),
-            cream: coat([0.46, 0.385, 0.28], 0.84, 14.0),
-            horn: coat([0.024, 0.019, 0.013], 0.34, 12.0),
+            eye: coat([0.011, 0.006, 0.003], 0.12, WET_TISSUE),
+            nose: coat([0.015, 0.010, 0.007], 0.27, WET_TISSUE),
+            snout: coat([0.21, 0.088, 0.065], 0.42, WET_TISSUE),
+            gray: coat([0.19, 0.172, 0.15], 0.81, COAT),
+            umber: coat([0.08, 0.045, 0.024], 0.84, COAT),
+            russet: coat([0.16, 0.086, 0.042], 0.75, COAT),
+            white: coat([0.79, 0.74, 0.61], 0.82, COAT),
+            cream: coat([0.46, 0.385, 0.28], 0.84, COAT),
+            horn: coat([0.024, 0.019, 0.013], 0.34, ORGANIC),
             scales: id("scale"),
             bone: id("bone"),
             chitin: id("chitin"),

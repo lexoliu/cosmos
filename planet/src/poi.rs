@@ -2063,7 +2063,6 @@ mod tests {
     use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos, WorldPos};
     use cosmos_core::creature::CreatureRegistry;
     use cosmos_core::item::ItemRegistry;
-    use cosmos_core::material::MaterialRegistry;
     use cosmos_core::poi::{AnomalyEffect, PoiRegistry, PoiStructure};
 
     use super::{
@@ -2071,16 +2070,8 @@ mod tests {
         evaluate_anomaly_regions, generate_bsp_ruin_plan, generate_poi, orbital_wrecks_for_planet,
         poi_instances_for_chunk, validate_poi_registry,
     };
-    use crate::PlanetRegistry;
     use crate::planet::GRAVITATIONAL_CONSTANT;
-
-    fn planets() -> PlanetRegistry {
-        PlanetRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/planets.toml"
-        )))
-        .expect("parse planets.toml")
-    }
+    use crate::planet::{test_materials as materials, test_planets as planets};
 
     fn pois() -> PoiRegistry {
         PoiRegistry::from_toml_str(include_str!(concat!(
@@ -2088,14 +2079,6 @@ mod tests {
             "/../assets/pois.toml"
         )))
         .expect("parse pois.toml")
-    }
-
-    fn materials() -> MaterialRegistry {
-        MaterialRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/materials.toml"
-        )))
-        .expect("parse materials.toml")
     }
 
     fn items() -> ItemRegistry {

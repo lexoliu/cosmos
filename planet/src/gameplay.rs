@@ -375,10 +375,18 @@ mod tests {
 
         use crate::{GameWorld, PlanetRegistry, VegetationRegistry};
 
-        let planets = PlanetRegistry::from_toml_str(include_str!(concat!(
+        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../assets/planets.toml"
+            "/../assets/materials.toml"
         )))
+        .expect("parse materials");
+        let planets = PlanetRegistry::from_toml_str(
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/planets.toml"
+            )),
+            &materials,
+        )
         .expect("parse planets");
         let start = planets.get_by_name("start").expect("start planet").clone();
         let biomes = BiomeRegistry::from_toml_str(include_str!(concat!(
@@ -406,11 +414,6 @@ mod tests {
             "/../assets/behavior_trees.toml"
         )))
         .expect("parse behaviors");
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/materials.toml"
-        )))
-        .expect("parse materials");
 
         let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
         let spawn = start.spawn_point.expect("start spawn point");

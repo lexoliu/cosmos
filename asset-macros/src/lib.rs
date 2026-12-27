@@ -390,7 +390,8 @@ fn expand_planets(
     biomes: &BiomeRegistry,
     materials: &MaterialRegistry,
 ) -> Result<proc_macro2::TokenStream, String> {
-    let registry = PlanetRegistry::from_toml_str(source).map_err(|error| error.to_string())?;
+    let registry =
+        PlanetRegistry::from_toml_str(source, materials).map_err(|error| error.to_string())?;
     registry
         .validate_references(biomes, materials)
         .map_err(|error| error.to_string())?;
@@ -550,7 +551,17 @@ fn expand_static_planet(planet: &cosmos_planet::PlanetDef) -> proc_macro2::Token
     let surface_temperature_k = f32_const(planet.surface_temperature_k);
     let sea_level = option_i64(planet.sea_level);
     let sea_material = planet.sea_material;
-    let sea_ice_material = option_u16(planet.sea_ice_material);
+    let sea_ice = planet.sea_ice.map_or_else(
+        || quote! { None },
+        |ice| {
+            let material = ice.material;
+            let coefficient = f32_const(ice.depth_squared_per_kelvin);
+            quote! { Some(cosmos_planet::SeaIce {
+                material: #material,
+                depth_squared_per_kelvin: #coefficient,
+            }) }
+        },
+    );
     let axial_tilt_rad = f32_const(planet.axial_tilt_rad);
     let rotation_period_seconds = f32_const(planet.rotation_period_seconds);
     let noise_params = expand_noise_params(planet.noise_params);
@@ -577,7 +588,7 @@ fn expand_static_planet(planet: &cosmos_planet::PlanetDef) -> proc_macro2::Token
             surface_temperature_k: #surface_temperature_k,
             sea_level: #sea_level,
             sea_material: #sea_material,
-            sea_ice_material: #sea_ice_material,
+            sea_ice: #sea_ice,
             axial_tilt_rad: #axial_tilt_rad,
             rotation_period_seconds: #rotation_period_seconds,
             noise_params: #noise_params,

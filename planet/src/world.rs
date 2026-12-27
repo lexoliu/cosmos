@@ -416,7 +416,8 @@ mod tests {
     use cosmos_core::poi::PoiRegistry;
 
     use super::GameWorld;
-    use crate::{PlanetRegistry, VegetationRegistry};
+    use crate::VegetationRegistry;
+    use crate::planet::test_planets;
 
     fn biomes() -> BiomeRegistry {
         BiomeRegistry::from_toml_str(include_str!(concat!(
@@ -460,11 +461,7 @@ mod tests {
 
     #[test]
     fn prewarm_populates_spawn_region() {
-        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/planets.toml"
-        )))
-        .expect("parse planets");
+        let registry = test_planets();
         let planet = registry.get_by_name("start").expect("start planet").clone();
         let mut world = GameWorld::new(
             registry,
@@ -480,11 +477,7 @@ mod tests {
 
     #[test]
     fn active_planet_lookup_matches_spawn_chunk() {
-        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/planets.toml"
-        )))
-        .expect("parse planets");
+        let registry = test_planets();
         let planet = registry.get_by_name("start").expect("start planet").clone();
         let spawn = planet.spawn_point.expect("spawn");
         let (coord, _) = spawn.to_chunk_and_local();
@@ -504,16 +497,8 @@ mod tests {
 
     #[test]
     fn lazy_voxel_query_is_stable_across_bootstraps() {
-        let registry_a = PlanetRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/planets.toml"
-        )))
-        .expect("parse planets");
-        let registry_b = PlanetRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/planets.toml"
-        )))
-        .expect("parse planets");
+        let registry_a = test_planets();
+        let registry_b = test_planets();
         let planet_a = registry_a
             .get_by_name("start")
             .expect("start planet")
@@ -551,11 +536,7 @@ mod tests {
 
     #[test]
     fn fauna_registries_are_exposed() {
-        let registry = PlanetRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/planets.toml"
-        )))
-        .expect("parse planets");
+        let registry = test_planets();
         let world = GameWorld::new(
             registry,
             biomes(),

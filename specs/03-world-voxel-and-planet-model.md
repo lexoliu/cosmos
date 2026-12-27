@@ -247,7 +247,7 @@ PlanetDef {
     surface_temperature_k: f32,         // mean equatorial surface temperature (K)
     sea_level_voxels: Option<i64>,      // radial distance from planet.center (None = dry planet)
     sea_material: MaterialId,
-    sea_ice_material: Option<MaterialId>,
+    sea_ice: Option<SeaIce>,            // ice material and m²/K growth coefficient
     axial_tilt_rad: f32,
     rotation_period_seconds: f32,
     noise_params: NoiseParams,
@@ -258,7 +258,7 @@ PlanetDef {
 }
 ```
 
-`PlanetRegistry` loads definitions from `assets/planets.toml`.
+`PlanetRegistry` resolves `assets/planets.toml` against the loaded materials. A freshwater planet can specify `initial_ice` with a solid material and a positive cold-season duration in seconds. The compiled asset and runtime loaders use the same thermal conductivity `k`, solid density `ρ` and specific latent heat of fusion `L`. Resolve `2 k t / (ρ L)` once per planet.
 
 The world model is a **single shared voxel space**. A planet is not a special scene type — it is a region with particular density, terrain, atmosphere, ocean, and resource parameters. Travelling between planets means flying through the same coordinate space.
 
@@ -287,7 +287,7 @@ For each voxel:
    - `d < 0.30 · radius + h_core` → `material = core_material`
    - Below the outer metre, use the local subsoil and the seeded ore distribution.
    - The outer metre uses the biome surface cover. From one metre above sea level through three metres below it, use the local shore deposit. Deeper basins use the seabed deposit.
-   - Between the terrain and sea level, fill liquid cells with `sea_material` at full capacity. Solid ice occupies its own material slot and carries no liquid fill on planets with `sea_ice_material`.
+   - Between the terrain and sea level, fill liquid cells with `sea_material` at full capacity. At generation, conductively grown ice reaches a radial depth `h = sqrt(2 k t max(Tm − T, 0) / (ρ L))`. Solid ice has zero liquid fill and a linear temperature profile from the surface to its melting point. Below the ice, fresh water warms toward its maximum density at 277.13 K at the bed. Shallow basins can freeze through. Use the same surface phase in the distant map. The phase solver takes over after generation.
    - `has_atmosphere && d < (radius + atmosphere_height_voxels) as f64` → `material = 0`, `fluid_type = atmosphere_gas`, `pressure` from step 4, `fluid_level` from ideal-gas density
    - else → true vacuum (`material = 0, fluid_type = 0, fluid_level = 0, pressure = 0`)
 4. Set atmospheric pressure via radial barometric formula: `P = surface_pressure_pa · exp(-max(d - radius, 0) / scale_height_m)`.

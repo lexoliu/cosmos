@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::WorldPos;
-use cosmos_core::material::MaterialRegistry;
+use cosmos_core::material::{MaterialDef, MaterialRegistry, Phase};
 use cosmos_core::voxel::{MAX_ENCODABLE_TEMPERATURE_KELVIN, MaterialId};
 
 /// Newtonian gravitational constant `G` in SI units (`m^3 / (kg * s^2)`).
@@ -184,6 +184,76 @@ pub struct SpawnColumn {
     pub z: i64,
 }
 
+/// Conductive growth of a freshwater ice cover before the first simulation tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeaIce {
+    /// Solid phase in the material registry.
+    pub material: MaterialId,
+    /// Stefan coefficient 2 k t / (ρ L) in m²/K for the initial cold season.
+    pub depth_squared_per_kelvin: f32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ColdSeason {
+    material: MaterialId,
+    freezing_seconds: f32,
+}
+
+fn ice_properties<'a>(
+    planet: &PlanetDef,
+    material: MaterialId,
+    materials: &'a MaterialRegistry,
+) -> Result<&'a MaterialDef, PlanetLoadError> {
+    let ice = materials
+        .get(material)
+        .ok_or_else(|| PlanetLoadError::UnknownMaterial {
+            planet: planet.name.clone(),
+            field: "initial_ice.material",
+            material,
+        })?;
+    if planet.sea_level.is_none()
+        || materials.id_of("water") != Some(planet.sea_material)
+        || !materials.get(planet.sea_material).is_some_and(|water| {
+            water.phase_at_293k == Phase::Liquid
+                && (water.melting_point - ice.melting_point).abs() <= f32::EPSILON
+        })
+        || ice.phase_at_293k != Phase::Solid
+        || (ice.melting_point - cosmos_simulate::FREEZING_POINT_WATER_K).abs() > f32::EPSILON
+        || ice.thermal_conductivity <= 0.0
+        || ice.latent_heat_fusion <= 0.0
+    {
+        return Err(invalid_field(
+            &planet.name,
+            "initial_ice.material",
+            "requires a water ocean and conductive solid ice with positive latent heat and the water melting point",
+        ));
+    }
+    Ok(ice)
+}
+
+impl ColdSeason {
+    fn resolve(
+        self,
+        planet: &PlanetDef,
+        materials: &MaterialRegistry,
+    ) -> Result<SeaIce, PlanetLoadError> {
+        if !self.freezing_seconds.is_finite() || self.freezing_seconds <= 0.0 {
+            return Err(invalid_field(
+                &planet.name,
+                "initial_ice.freezing_seconds",
+                "must be finite and positive",
+            ));
+        }
+        let ice = ice_properties(planet, self.material, materials)?;
+        Ok(SeaIce {
+            material: self.material,
+            depth_squared_per_kelvin: 2.0 * ice.thermal_conductivity * self.freezing_seconds
+                / (ice.density * ice.latent_heat_fusion),
+        })
+    }
+}
+
 /// Complete physical, climatic, terrain, and orbital specification of a planet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlanetDef {
@@ -221,8 +291,9 @@ pub struct PlanetDef {
     pub sea_level: Option<i64>,
     /// Liquid material ID filling basins below `sea_level` (`0` when dry).
     pub sea_material: MaterialId,
-    /// Solid ice covering a water sea below the freezing point, if present.
-    pub sea_ice_material: Option<MaterialId>,
+    /// Initial ice growth resolved from the cold season and ice material.
+    #[serde(skip)]
+    pub sea_ice: Option<SeaIce>,
     /// Axial obliquity in radians (`0..=pi`).
     pub axial_tilt_rad: f32,
     /// Sidereal rotation period in seconds.
@@ -325,8 +396,8 @@ pub struct StaticPlanetDef {
     pub sea_level: Option<i64>,
     /// Liquid material ID filling basins below `sea_level`.
     pub sea_material: MaterialId,
-    /// Solid ice covering a water sea below the freezing point, if present.
-    pub sea_ice_material: Option<MaterialId>,
+    /// Initial ice growth resolved from the cold season and ice material.
+    pub sea_ice: Option<SeaIce>,
     /// Axial obliquity in radians (`0..=pi`).
     pub axial_tilt_rad: f32,
     /// Sidereal rotation period in seconds.
@@ -537,14 +608,16 @@ fn validate_climate_and_sea(planet: &PlanetDef, name: &str) -> Result<(), Planet
         ));
     }
 
-    if planet
-        .sea_ice_material
-        .is_some_and(|ice| ice == 0 || planet.sea_level.is_none())
+    if let Some(ice) = planet.sea_ice
+        && (ice.material == 0
+            || planet.sea_level.is_none()
+            || !ice.depth_squared_per_kelvin.is_finite()
+            || ice.depth_squared_per_kelvin <= 0.0)
     {
         return Err(invalid_field(
             name,
-            "sea_ice_material",
-            "requires a nonzero ice material and a sea",
+            "initial_ice",
+            "requires a sea, nonzero material and a finite positive growth coefficient",
         ));
     }
     match planet.sea_level {
@@ -809,7 +882,7 @@ impl PlanetRegistry {
                 surface_temperature_k: planet.surface_temperature_k,
                 sea_level: planet.sea_level,
                 sea_material: planet.sea_material,
-                sea_ice_material: planet.sea_ice_material,
+                sea_ice: planet.sea_ice,
                 axial_tilt_rad: planet.axial_tilt_rad,
                 rotation_period_seconds: planet.rotation_period_seconds,
                 noise_params: planet.noise_params,
@@ -875,16 +948,25 @@ impl PlanetRegistry {
         Ok(())
     }
 
-    /// Parse and validate planets from a TOML string and resolve spawn points.
+    /// Parse planets, resolve cold-season heat transfer from the materials and locate spawn points.
     ///
     /// # Errors
     ///
     /// Returns [`PlanetLoadError`] on TOML syntax errors, invalid planet or
     /// satellite bounds, or unresolvable spawn columns.
-    pub fn from_toml_str(input: &str) -> Result<Self, PlanetLoadError> {
+    pub fn from_toml_str(
+        input: &str,
+        materials: &MaterialRegistry,
+    ) -> Result<Self, PlanetLoadError> {
+        #[derive(Deserialize)]
+        struct PlanetAsset {
+            #[serde(flatten)]
+            planet: PlanetDef,
+            initial_ice: Option<ColdSeason>,
+        }
         #[derive(Deserialize)]
         struct PlanetTable {
-            planets: FxHashMap<String, PlanetDef>,
+            planets: FxHashMap<String, PlanetAsset>,
         }
 
         let parsed: PlanetTable = toml::from_str(input)?;
@@ -893,8 +975,13 @@ impl PlanetRegistry {
 
         let mut planets = Vec::with_capacity(ordered.len());
         let mut by_name = FxHashMap::default();
-        for (index, (name, mut def)) in ordered.into_iter().enumerate() {
+        for (index, (name, asset)) in ordered.into_iter().enumerate() {
+            let mut def = asset.planet;
             def.name.clone_from(&name);
+            def.sea_ice = asset
+                .initial_ice
+                .map(|season| season.resolve(&def, materials))
+                .transpose()?;
             validate_planet_def(&def)?;
             by_name.insert(name, index);
             planets.push(def);
@@ -952,25 +1039,8 @@ impl PlanetRegistry {
                     material: planet.sea_material,
                 });
             }
-            if let Some(ice) = planet.sea_ice_material {
-                let Some(def) = materials.get(ice) else {
-                    return Err(PlanetLoadError::UnknownMaterial {
-                        planet: planet.name.clone(),
-                        field: "sea_ice_material",
-                        material: ice,
-                    });
-                };
-                if materials.id_of("water") != Some(planet.sea_material)
-                    || def.phase_at_293k != cosmos_core::material::Phase::Solid
-                    || (def.melting_point - cosmos_simulate::weather::FREEZING_POINT_WATER_K).abs()
-                        > f32::EPSILON
-                {
-                    return Err(invalid_field(
-                        &planet.name,
-                        "sea_ice_material",
-                        "requires a water ocean and solid ice with the same melting point",
-                    ));
-                }
+            if let Some(ice) = planet.sea_ice {
+                ice_properties(planet, ice.material, materials)?;
             }
             for sat in &planet.satellites {
                 if materials.get(sat.surface_material).is_none() {
@@ -1018,19 +1088,23 @@ impl PlanetRegistry {
 }
 
 #[cfg(test)]
+pub(crate) fn test_materials() -> MaterialRegistry {
+    MaterialRegistry::from_toml_str(include_str!("../../assets/materials.toml"))
+        .expect("parse materials.toml")
+}
+
+#[cfg(test)]
+pub(crate) fn test_planets() -> PlanetRegistry {
+    PlanetRegistry::from_toml_str(include_str!("../../assets/planets.toml"), &test_materials())
+        .expect("parse planets.toml")
+}
+
+#[cfg(test)]
 mod tests {
+    use super::{test_materials, test_planets as load_planets};
     use cosmos_core::biome::BiomeRegistry;
-    use cosmos_core::material::MaterialRegistry;
 
     use super::{PlanetKind, PlanetLoadError, PlanetRegistry};
-
-    fn load_planets() -> PlanetRegistry {
-        PlanetRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/planets.toml"
-        )))
-        .expect("parse planets.toml")
-    }
 
     #[test]
     fn loads_all_seven_archetypes_from_assets() {
@@ -1116,11 +1190,7 @@ mod tests {
             "/../assets/biomes.toml"
         )))
         .expect("parse biomes.toml");
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/materials.toml"
-        )))
-        .expect("parse materials.toml");
+        let materials = test_materials();
         planets
             .validate_references(&biomes, &materials)
             .expect("all planet biome/material references must be valid");
@@ -1133,9 +1203,34 @@ mod tests {
             "/../assets/planets.toml"
         ));
 
+        let materials = test_materials();
+        for (from, to, field) in [
+            (
+                "freezing_seconds = 10368000",
+                "freezing_seconds = 0",
+                "initial_ice.freezing_seconds",
+            ),
+            (
+                "initial_ice = { material = 16",
+                "initial_ice = { material = 2",
+                "initial_ice.material",
+            ),
+            (
+                "sea_material = 5",
+                "sea_material = 3",
+                "initial_ice.material",
+            ),
+        ] {
+            let invalid = base.replacen(from, to, 1);
+            assert!(matches!(
+                PlanetRegistry::from_toml_str(&invalid, &materials),
+                Err(PlanetLoadError::InvalidField { field: actual, .. }) if actual == field
+            ));
+        }
+
         let bad_mass = base.replacen("mass_kg = 3.6745e18", "mass_kg = -1.0", 1);
         assert!(matches!(
-            PlanetRegistry::from_toml_str(&bad_mass),
+            PlanetRegistry::from_toml_str(&bad_mass, &materials),
             Err(PlanetLoadError::InvalidField {
                 field: "mass_kg",
                 ..
@@ -1144,7 +1239,7 @@ mod tests {
 
         let bad_scale = base.replacen("scale_height_m = 1200.0", "scale_height_m = 0.0", 1);
         assert!(matches!(
-            PlanetRegistry::from_toml_str(&bad_scale),
+            PlanetRegistry::from_toml_str(&bad_scale, &materials),
             Err(PlanetLoadError::InvalidField {
                 field: "scale_height_m",
                 ..
@@ -1153,7 +1248,7 @@ mod tests {
 
         let bad_tilt = base.replacen("axial_tilt_rad = 0.4091", "axial_tilt_rad = 4.5", 1);
         assert!(matches!(
-            PlanetRegistry::from_toml_str(&bad_tilt),
+            PlanetRegistry::from_toml_str(&bad_tilt, &materials),
             Err(PlanetLoadError::InvalidField {
                 field: "axial_tilt_rad",
                 ..
@@ -1162,7 +1257,7 @@ mod tests {
 
         let bad_orbit = base.replacen("orbit_radius_m = 22000.0", "orbit_radius_m = 100.0", 1);
         assert!(matches!(
-            PlanetRegistry::from_toml_str(&bad_orbit),
+            PlanetRegistry::from_toml_str(&bad_orbit, &materials),
             Err(PlanetLoadError::InvalidSatelliteField {
                 field: "orbit_radius_m",
                 ..

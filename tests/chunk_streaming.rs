@@ -25,7 +25,7 @@ fn registries() -> (
     BehaviorTreeRegistry,
 ) {
     (
-        PlanetRegistry::from_toml_str(include_str!("../assets/planets.toml")).expect("planets"),
+        cosmos_compiled_assets::planets(),
         BiomeRegistry::from_toml_str(include_str!("../assets/biomes.toml")).expect("biomes"),
         VegetationRegistry::from_toml_str(include_str!("../assets/vegetation.toml"))
             .expect("vegetation"),

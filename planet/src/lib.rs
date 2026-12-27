@@ -24,7 +24,7 @@ pub use generator::{
 };
 pub use planet::{
     CaveParams, GRAVITATIONAL_CONSTANT, NoiseParams, PlanetDef, PlanetKind, PlanetLoadError,
-    PlanetRegistry, SatelliteDef, SpawnColumn, StaticPlanetDef, StaticSatelliteDef,
+    PlanetRegistry, SatelliteDef, SeaIce, SpawnColumn, StaticPlanetDef, StaticSatelliteDef,
     validate_planet_def,
 };
 pub use poi::{

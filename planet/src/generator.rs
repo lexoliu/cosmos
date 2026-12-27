@@ -33,6 +33,9 @@ use crate::vegetation::{
 pub const REFERENCE_PRESSURE_PA: f32 = STANDARD_ATMOSPHERE_PASCAL;
 /// Reference temperature (20 °C) in kelvin for ideal-gas density scaling.
 pub const REFERENCE_TEMPERATURE_K: f32 = 293.15;
+/// Maximum density of fresh water at 3.98 °C under one atmosphere.
+const DENSITY_MAXIMUM_K: f32 = 277.13;
+
 /// Standard tropospheric lapse rate (`-6.5 K/km` = `-0.0065 K/m`).
 pub const TROPOSPHERIC_LAPSE_RATE_K_PER_M: f32 = 0.0065;
 /// Equator-to-pole `cos^2(latitude)` insolation temperature span in kelvin.
@@ -192,19 +195,40 @@ fn surface_cover(planet: &PlanetDef, biome: &BiomeDef, surface_radius: f64) -> M
     }
 }
 
-fn sea_voxel(planet: &PlanetDef, sample: &SurfaceSample<'_>) -> Voxel {
-    let (solid, fluid, level) = if let Some(ice) = planet.sea_ice_material
-        && sample.temperature_k < cosmos_simulate::weather::FREEZING_POINT_WATER_K
-    {
-        (ice, VACUUM_MATERIAL_ID, 0)
-    } else {
-        (VACUUM_MATERIAL_ID, planet.sea_material, u8::MAX)
-    };
+fn sea_voxel(planet: &PlanetDef, sample: &SurfaceSample<'_>, depth_m: f32, basin_m: f32) -> Voxel {
+    let mut temperature = sample.temperature_k;
+    if let Some(ice) = planet.sea_ice {
+        let melting = cosmos_simulate::FREEZING_POINT_WATER_K;
+        // One-phase Stefan solution for conductive growth. A shallow basin can
+        // freeze to the bed while a deeper one retains water under the same sky.
+        let cooling = (melting - temperature).max(0.0);
+        let thickness = (ice.depth_squared_per_kelvin * cooling).sqrt();
+        if depth_m < thickness {
+            let kelvin = cooling.mul_add(depth_m / thickness, temperature);
+            return Voxel::new(
+                ice.material,
+                VACUUM_MATERIAL_ID,
+                0,
+                kelvin,
+                sample.pressure_pa,
+            );
+        }
+        // Inverse winter stratification over the liquid column.
+        if temperature < DENSITY_MAXIMUM_K {
+            let top = temperature.max(melting);
+            let fraction = (depth_m - thickness) / (basin_m - thickness);
+            temperature = (DENSITY_MAXIMUM_K - top).mul_add(fraction, top);
+            // Rounding to the nearest stored temperature must not leave the
+            // first liquid cell below the melting point on the first tick.
+            temperature =
+                temperature.max(melting + 0.5 / cosmos_core::voxel::TEMPERATURE_UNITS_PER_KELVIN);
+        }
+    }
     Voxel::new(
-        solid,
-        fluid,
-        level,
-        sample.temperature_k,
+        VACUUM_MATERIAL_ID,
+        planet.sea_material,
+        u8::MAX,
+        temperature,
         sample.pressure_pa,
     )
 }
@@ -248,12 +272,12 @@ fn fill_chunk_terrain_and_atmosphere(
             clippy::cast_precision_loss,
             reason = "sea level radius fits within f64 52-bit mantissa"
         )]
-        let in_sea = distance > surface_radius
-            && planet
-                .sea_level
-                .is_some_and(|sea_r| distance <= sea_r as f64 && planet.sea_material != 0);
+        let sea = planet
+            .sea_level
+            .map(|r| r as f64)
+            .filter(|&r| distance > surface_radius && distance <= r);
         let in_atmo = planet.has_atmosphere && distance < outer_atmosphere_r;
-        if distance > surface_radius && !in_sea && !in_atmo {
+        if distance > surface_radius && sea.is_none() && !in_atmo {
             chunk.set_bulk_at(
                 index,
                 Voxel::VACUUM.with_temperature_kelvin(DEEP_SPACE_TEMP_K),
@@ -301,8 +325,13 @@ fn fill_chunk_terrain_and_atmosphere(
                     sample.pressure_pa,
                 )
             }
-        } else if in_sea {
-            sea_voxel(planet, &sample)
+        } else if let Some(level) = sea {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "local depths fit in f32 metres"
+            )]
+            let (depth, basin) = ((level - distance) as f32, (level - surface_radius) as f32);
+            sea_voxel(planet, &sample, depth, basin)
         } else {
             make_open_air_or_vacuum(planet, distance, sample.temperature_k)
         };
@@ -519,7 +548,7 @@ pub fn surface_cover_sampler(
         if let Some(sea) = planet.sea_level
             && radius < sea as f64
         {
-            let surface = sea_voxel(planet, &sample);
+            let surface = sea_voxel(planet, &sample, 0.0, (sea as f64 - radius) as f32);
             return SurfaceCover {
                 material: if surface.material == VACUUM_MATERIAL_ID {
                     surface.fluid_type
@@ -2717,9 +2746,9 @@ pub fn resolve_spawn_point(planet: &PlanetDef, column: SpawnColumn) -> Option<Wo
 mod tests {
     use std::collections::VecDeque;
 
+    use crate::planet::{test_materials, test_planets as planets};
     use cosmos_core::biome::{BiomeDef, BiomeOreWeight, BiomeRegistry};
     use cosmos_core::coord::{CHUNK_VOLUME, ChunkCoord, LocalPos, WorldPos};
-    use cosmos_core::material::MaterialRegistry;
     use cosmos_core::poi::PoiRegistry;
     use cosmos_core::voxel::{DEFAULT_TEMPERATURE_KELVIN, PASCALS_PER_PRESSURE_UNIT};
     use cosmos_voxel::ChunkData;
@@ -2732,17 +2761,8 @@ mod tests {
         radial_cardinal_up, radial_distance_and_unit, sample_cave_noise, surface_radius_from_unit,
     };
     use crate::{
-        PlanetDef, PlanetRegistry, VegetationRegistry, generate_chunk, generate_chunks_parallel,
-        poi::generate_poi,
+        PlanetDef, VegetationRegistry, generate_chunk, generate_chunks_parallel, poi::generate_poi,
     };
-
-    fn planets() -> PlanetRegistry {
-        PlanetRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/planets.toml"
-        )))
-        .expect("parse planets.toml")
-    }
 
     fn biomes() -> BiomeRegistry {
         BiomeRegistry::from_toml_str(include_str!(concat!(
@@ -2912,9 +2932,89 @@ mod tests {
             .expect("frozen sea basin");
         let (coord, local) = pos.to_chunk_and_local();
         let chunk = generate_chunk(planet, &biomes(), &vegetation(), &pois(), coord);
-        assert_eq!(chunk.material(local), planet.sea_ice_material.expect("ice"));
+        assert_eq!(chunk.material(local), planet.sea_ice.expect("ice").material);
         assert_eq!(chunk.fluid_level(local), 0);
         assert!(chunk.temperature_kelvin(local) < cosmos_simulate::weather::FREEZING_POINT_WATER_K);
+    }
+
+    #[test]
+    #[expect(clippy::cast_precision_loss, reason = "sea radius in metres")]
+    fn deep_frozen_sea_retains_fresh_water_under_ice() {
+        let registry = planets();
+        let planet = registry.get_by_name("frozen").unwrap();
+        let biomes = biomes();
+        let vegetation = vegetation();
+        let structures = pois();
+        let habitat = super::surface_sampler(planet, &biomes);
+        let cover = super::surface_cover_sampler(planet, &biomes, &vegetation);
+        let sea = planet.sea_level.unwrap() as f64;
+        // Select a real basin with at least a metre of liquid on both
+        // sides of the sampled depth, allowing for voxel rounding.
+        let sample_point = sphere_directions(16_384)
+            .map(|dir| world_along(planet, dir, sea - 6.0))
+            .find(|&pos| {
+                let (radius, dir) = radial_distance_and_unit(planet, pos);
+                radius - habitat(dir).radius_m > 1.0
+            })
+            .expect("deep polar sea");
+        let (_, direction) = radial_distance_and_unit(planet, sample_point);
+        assert_eq!(cover(direction).material, planet.sea_ice.unwrap().material);
+        let (coord, local) = sample_point.to_chunk_and_local();
+        let deep = generate_chunk(planet, &biomes, &vegetation, &structures, coord).get(local);
+        assert_eq!(deep.material, super::VACUUM_MATERIAL_ID);
+        assert_eq!(deep.fluid_type, planet.sea_material);
+        assert_eq!(deep.fluid_level, u8::MAX);
+        assert!(deep.temperature_kelvin() > cosmos_simulate::FREEZING_POINT_WATER_K);
+        assert!(deep.temperature_kelvin() <= super::DENSITY_MAXIMUM_K);
+    }
+
+    #[test]
+    fn initial_ice_tracks_heat_transport_and_liquid_stratification() {
+        let registry = planets();
+        let planet = registry.get_by_name("start").unwrap();
+        let biomes = biomes();
+        let materials = test_materials();
+        let ice = planet.sea_ice.unwrap();
+        let properties = materials.get(ice.material).unwrap();
+        let melting = properties.melting_point;
+        let cold = super::SurfaceSample {
+            biome: biomes.get_by_name("tundra").unwrap(),
+            temperature_k: melting - 20.0,
+            pressure_pa: planet.surface_pressure_pa,
+            insolation: 0.0,
+            moisture: 1.0,
+        };
+        // Independently balance conductive heat loss against latent heat
+        // removed over the 120-day initial winter in the starter assets.
+        let seconds = 120.0 * 86_400.0;
+        let thickness = (2.0 * properties.thermal_conductivity * seconds * 20.0
+            / (properties.density * properties.latent_heat_fusion))
+            .sqrt();
+        let at = |depth, basin| super::sea_voxel(planet, &cold, depth, basin);
+        let shallow = at(0.9, 1.0);
+        assert_eq!(shallow.material, ice.material);
+        assert_eq!(shallow.fluid_level, 0);
+        let top = at(0.0, 10.0);
+        let base = at(thickness - 0.01, 10.0);
+        let water = at(thickness + 0.01, 10.0);
+        let bed = at(9.9, 10.0);
+        assert_eq!(top.material, ice.material);
+        assert_eq!(base.material, ice.material);
+        assert!(top.temperature_kelvin() < base.temperature_kelvin());
+        assert!(base.temperature_kelvin() < melting);
+        for liquid in [water, bed] {
+            assert_eq!(liquid.fluid_type, planet.sea_material);
+            assert_eq!(liquid.fluid_level, u8::MAX);
+            assert!(liquid.temperature_kelvin() >= melting);
+        }
+        assert!(bed.temperature_kelvin() > water.temperature_kelvin());
+        let warm = super::SurfaceSample {
+            temperature_k: 292.0,
+            ..cold
+        };
+        let ocean = super::sea_voxel(planet, &warm, 0.0, 10.0);
+        assert_eq!(ocean.fluid_type, planet.sea_material);
+        assert!((ocean.temperature_kelvin() - warm.temperature_k).abs() < 0.05);
     }
 
     #[test]
@@ -2942,10 +3042,10 @@ mod tests {
                 {
                     assert_eq!(visible.canopy, None);
                     assert!((visible.elevation_m - (sea - planet.radius) as f32).abs() < 0.001);
-                    if let Some(ice) = planet.sea_ice_material
+                    if let Some(ice) = planet.sea_ice
                         && habitat.temperature_k < cosmos_simulate::FREEZING_POINT_WATER_K
                     {
-                        assert_eq!(visible.material, ice);
+                        assert_eq!(visible.material, ice.material);
                         ice_fields += 1;
                     } else {
                         assert_eq!(visible.material, planet.sea_material);
@@ -3543,11 +3643,7 @@ mod tests {
         let terrain_noise = TerrainNoise::new(planet.seed, planet.noise_params);
         let cave_noise = build_cave_noise(planet.seed.wrapping_add(17), planet.cave_params);
 
-        let materials = MaterialRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/materials.toml"
-        )))
-        .expect("parse materials.toml");
+        let materials = test_materials();
         assert_eq!(
             materials.id_of("bioluminescent_fungi"),
             Some(BIOLUMINESCENT_FUNGI_MATERIAL_ID)

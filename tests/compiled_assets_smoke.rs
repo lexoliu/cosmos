@@ -68,6 +68,17 @@ fn compiled_asset_bundle_covers_default_runtime_registries() {
     let achievements = compiled_assets::achievements();
     let biomes = compiled_assets::biomes();
     let planets = compiled_assets::planets();
+    let authored = cosmos_planet::PlanetRegistry::from_toml_str(
+        include_str!("../assets/planets.toml"),
+        &materials,
+    )
+    .expect("load planetary cold seasons");
+    for planet in planets.iter() {
+        assert_eq!(
+            planet.sea_ice,
+            authored.get_by_name(&planet.name).unwrap().sea_ice
+        );
+    }
     let vegetation = compiled_assets::vegetation();
     let pois = compiled_assets::pois();
     let creatures = compiled_assets::creatures();

@@ -825,7 +825,7 @@ mod tests {
     use cosmos_core::biome::BiomeRegistry;
     use cosmos_core::coord::{ChunkCoord, WorldPos};
     use cosmos_core::poi::PoiRegistry;
-    use cosmos_planet::{PlanetRegistry, SpawnArea, VegetationRegistry};
+    use cosmos_planet::{SpawnArea, VegetationRegistry};
     use glam::DVec3;
 
     const ORIGIN: ChunkCoord = ChunkCoord { x: 0, y: 0, z: 0 };
@@ -838,8 +838,7 @@ mod tests {
                 .expect("load vegetation");
         let pois =
             PoiRegistry::from_toml_str(include_str!("../assets/pois.toml")).expect("load pois");
-        let planet_reg = PlanetRegistry::from_toml_str(include_str!("../assets/planets.toml"))
-            .expect("load planets");
+        let planet_reg = cosmos_compiled_assets::planets();
         let planets = planet_reg.iter().cloned().collect();
         ChunkStreamer::new_solar_system(planets, biomes, vegetation, pois, SpawnArea::new(2, 1))
     }

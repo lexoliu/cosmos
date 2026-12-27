@@ -5,6 +5,32 @@ use crate::voxel::MaterialId;
 /// Registry index identifying a planetary biome.
 pub type BiomeId = u16;
 
+/// Per-metre vertical coverage of one type of plant tissue. Bit zero
+/// marks the uppermost voxel. A generated tree spans at most 28 metres.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlantLayer {
+    /// Material of the highest occupied voxel. Empty layers have mask zero.
+    pub material: MaterialId,
+    /// Elevation of the uppermost voxel centre relative to mean radius.
+    pub top_m: i32,
+    /// Bit n marks the voxel n metres below the uppermost voxel.
+    pub mask: u32,
+}
+
+/// Ground and vegetation for one radial column. Retaining empty levels
+/// lets an observer see shafts of daylight under distant tree crowns.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceColumn {
+    /// Material exposed at the ground or sea surface.
+    pub material: MaterialId,
+    /// Ground or sea surface elevation relative to mean radius.
+    pub elevation_m: f32,
+    /// Woody stems and branches.
+    pub wood: PlantLayer,
+    /// Leaf clusters.
+    pub leaves: PlantLayer,
+}
+
 /// Ecological, geological, and climatic parameters for a biome.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BiomeDef {

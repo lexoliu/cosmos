@@ -580,51 +580,31 @@ fn evaluate_crumbly_soil(
     let ff = face_frame(world_pos, geom_n);
     let slice_off = vec2<f32>(ff.slice * 7.3, ff.slice * 13.1);
     let macro_3d = value_noise_3d(world_pos * 0.32 + vec3<f32>(14.2, 3.1, 6.7));
-    // Multi-scale organic domain warp for natural soil strata & lumpy earth.
-    let warp_a = fbm_2d_grad(ff.uv * 2.6 + slice_off, fine_fade, 0.0);
-    let uv_earth = ff.uv + warp_a.yz * 0.14;
-
-    // Coarse earthy lumps & moisture pockets (~4.5x..18x) + fine crumbly grit (~16x..96x).
-    let lumps = fbm_2d_grad(uv_earth * 5.5 + vec2<f32>(11.4, 3.7) + slice_off, fine_fade, micro_fade);
+    // The aggregate layer is about 15 cm across. Keep the warp smaller
+    // than a clod so the fine grains never stretch into stone-like veins.
+    let warp_a = value_noise_2d_grad(ff.uv * 2.6 + slice_off);
+    let uv_earth = ff.uv + warp_a.yz * 0.012;
+    let lumps = fbm_2d_grad(uv_earth * 6.5 + vec2<f32>(11.4, 3.7) + slice_off, fine_fade, micro_fade);
     let grit = fbm_2d_grad(ff.uv * 18.0 + vec2<f32>(29.1, 17.3) + slice_off * 0.5, fine_fade, micro_fade);
-    // Fine irregular micro-crevices between soil crumbs (warped ridged noise, never polygons).
-    let crumb_crack = ridged_2d_grad(uv_earth * 11.5 + vec2<f32>(5.3, 19.7) + slice_off);
-    // Ultra-fine granular sand/silt speckle (42x) for photographic close-up crispness.
-    var micro_grain = vec3<f32>(0.5, 0.0, 0.0);
+    // Filter the centimetre-scale pores before they become subpixel.
+    var pores = vec3<f32>(0.5, 0.0, 0.0);
     if (micro_fade > 1e-3) {
-        micro_grain = value_noise_2d_grad(rot2_oct(ff.uv * 46.0) + vec2<f32>(37.2, 9.8));
+        pores = value_noise_2d_grad(rot2_oct(ff.uv * 62.0) + vec2<f32>(37.2, 9.8));
     }
 
-    // Irregular angular mineral flecks (sub-cm quartz/pebble grit, NOT circles).
-    let grit_speck = smoothstep(0.76, 0.90, grit.x * 0.65 + micro_grain.x * 0.35) * fine_fade;
-    // Rich dark organic humus pockets & tiny root-soil cavities.
-    let humus_pocket = 1.0 - smoothstep(0.18, 0.46, lumps.x * 0.62 + crumb_crack.x * 0.38);
-
-    // Rich earthy palette: deep damp dark loam -> warm sienna soil -> dusty dry ochre crumbs.
-    let dark_humus = base_albedo * vec3<f32>(0.42, 0.36, 0.32);
-    let warm_loam = base_albedo * mix(
-        vec3<f32>(0.84, 0.78, 0.72),
-        vec3<f32>(1.24, 1.14, 1.02),
-        lumps.x,
-    );
-    let dry_crest = base_albedo * vec3<f32>(1.36, 1.24, 1.08);
-    let mineral_fleck = vec3<f32>(0.52, 0.48, 0.42);
-
-    var soil_albedo = mix(warm_loam, dark_humus, humus_pocket * (0.65 * detail_fade + 0.20));
-    soil_albedo = mix(soil_albedo, dry_crest, smoothstep(0.64, 0.88, grit.x) * 0.42 * fine_fade);
-    soil_albedo = mix(soil_albedo, mineral_fleck, grit_speck * 0.48);
-    soil_albedo *= mix(0.86, 1.14, macro_3d) * (1.0 + (micro_grain.x - 0.5) * 0.24 * micro_fade);
-
-    let height = clamp(lumps.x * 0.42 + crumb_crack.x * 0.24 + grit.x * 0.24 + micro_grain.x * 0.10, 0.0, 1.0);
-    var grad_uv = lumps.yz * (1.25 * detail_fade)
-        + crumb_crack.yz * (0.55 * detail_fade)
-        + grit.yz * (1.55 * fine_fade)
-        + rot2_oct_inv(micro_grain.yz) * (0.95 * micro_fade);
-    var soil_rough = clamp(
-        base_roughness + humus_pocket * 0.04 - grit_speck * 0.18 - (lumps.x - 0.5) * 0.08,
-        0.58,
-        0.99,
-    );
+    // Organic matter collects between the larger clods. Silica chips
+    // stand proud of the soil and have a lower local roughness.
+    let aggregate = mix(lumps.x, grit.x, 0.35 * fine_fade);
+    let humus = (1.0 - smoothstep(0.25, 0.53, aggregate)) * detail_fade;
+    let grain = (grit.x - 0.5) * fine_fade + (pores.x - 0.5) * micro_fade;
+    let fleck = smoothstep(0.47, 0.66, grain);
+    let compact = mix(vec3<f32>(1.18, 1.12, 0.99), vec3<f32>(0.44, 0.34, 0.27), humus);
+    let variation = mix(0.78, 1.22, macro_3d) * (1.0 + (aggregate - 0.5) * 0.55 + grain * 0.64);
+    var soil_albedo = mix(base_albedo * compact * variation, vec3<f32>(0.58, 0.52, 0.43), fleck);
+    let height = clamp(aggregate + grain * 0.18 - humus * 0.10, 0.0, 1.0);
+    var grad_uv = lumps.yz * (1.65 * detail_fade) + grit.yz * (1.85 * fine_fade)
+        + rot2_oct_inv(pores.yz) * (1.25 * micro_fade);
+    var soil_rough = clamp(base_roughness + humus * 0.04 - fleck * 0.22 - grain * 0.10, 0.58, 0.99);
 
     if (kind == TILLED_SOIL && geom_n.y >= 0.5) {
         // Tilled farmland: deep parallel plow furrows with moist dark troughs.
@@ -636,6 +616,7 @@ fn evaluate_crumbly_soil(
     } else if (kind == CLAY) {
         // Swelling closes shrinkage cracks as clay saturates. Fine silt
         // laminae remain visible on a bank cut across the bedding plane.
+        let crumb_crack = ridged_2d_grad(uv_earth * 11.5 + vec2<f32>(5.3, 19.7) + slice_off);
         let open = (1.0 - smoothstep(0.04, 0.22, crumb_crack.x)) * (1.0 - saturation) * detail_fade;
         let lamina = value_noise_3d(world_pos * vec3<f32>(0.65, 14.0, 0.65) + (macro_3d - 0.5));
         let deposit = (lamina - 0.5) * fine_fade + (grit.x - 0.5) * micro_fade;
@@ -646,7 +627,7 @@ fn evaluate_crumbly_soil(
             + mix(crumb_crack.yz * 0.85, grit.yz * 0.32, saturation) * fine_fade;
     } else if (kind == ASH) {
         // Powdery charcoal & soft wood-ash micro-speckles.
-        let speck = smoothstep(0.62, 0.88, grit.x * 0.6 + micro_grain.x * 0.4);
+        let speck = smoothstep(0.62, 0.88, grit.x * 0.6 + pores.x * 0.4);
         soil_albedo = base_albedo * mix(0.58, 1.52, speck) * mix(0.82, 1.14, lumps.x);
         grad_uv *= 0.60;
     }
@@ -676,9 +657,10 @@ fn evaluate_grass_turf_surface(
     detail_fade: f32,
     bend: vec2<f32>,
 ) -> ProceduralSurface {
-    if (geom_n.y < -0.5 || (geom_n.y < 0.5 && fract(world_pos.y) < 0.48)) {
+    let local_y = select(fract(world_pos.y), 0.0, geom_n.y < -0.5);
+    if (geom_n.y < 0.5 && local_y < 0.48) {
         // Even the longest skirt and its contact shadow end above mid-height.
-        return evaluate_crumbly_soil(5u, 0.0, ROOT_SOIL, 0.97, world_pos, geom_n,
+        return evaluate_crumbly_soil(5u, 0.0, rooted_soil(local_y), 0.97, world_pos, geom_n,
             micro_fade, fine_fade, detail_fade);
     }
     let ff = face_frame(world_pos, geom_n);
@@ -754,7 +736,7 @@ fn evaluate_grass_turf_surface(
     // grass turf lip with vertical hanging blade fibers and real contact shadow.
     let dirt_surf = evaluate_crumbly_soil(
         5u, 0.0,
-        ROOT_SOIL,
+        rooted_soil(local_y),
         0.97,
         world_pos,
         geom_n,
@@ -763,16 +745,16 @@ fn evaluate_grass_turf_surface(
         detail_fade,
     );
 
-    let local_y = fract(world_pos.y);
     let wrap_u = world_pos.x + world_pos.z;
     let row_seed = floor(world_pos.y);
     let lip_wave = value_noise_2d_grad(vec2<f32>(wrap_u * 3.0, row_seed * 5.7)).x;
     let lip_tufts = value_noise_2d_grad(vec2<f32>(wrap_u * 12.5, row_seed * 13.1)).x;
     let lip_blades = value_noise_2d_grad(vec2<f32>(wrap_u * 34.0, row_seed * 23.3)).x;
-    let lip_edge = 0.77
+    // Longer bunches expose a ragged mat of finer roots at the lip.
+    let lip_edge = 0.80
         + (lip_wave - 0.5) * 0.14
-        + (lip_tufts - 0.5) * 0.11
-        + (lip_blades - 0.5) * 0.08 * fine_fade;
+        + (lip_tufts - 0.5) * 0.13
+        + (lip_blades - 0.5) * 0.11 * fine_fade;
 
     // Crisp overhanging turf edge (~2.4cm ragged blade fringe).
     let turf_mask = smoothstep(lip_edge - 0.014, lip_edge + 0.010, local_y);
@@ -781,8 +763,10 @@ fn evaluate_grass_turf_surface(
     let overhang_ao = mix(0.58, 1.0, smoothstep(0.0, 1.0, under_lip));
     // Vertical hanging grass-blade strands along the overhang skirt.
     let hang_blades = fbm_2d_grad(vec2<f32>(wrap_u * 36.0, local_y * 6.5), fine_fade, micro_fade);
-    let skirt_shade = mix(0.62, 1.24, hang_blades.x) * mix(0.74, 1.08, smoothstep(lip_edge, 1.0, local_y));
-    let skirt_albedo = mid_turf * skirt_shade;
+    let green = smoothstep(lip_edge, 1.0, local_y);
+    let roots = (1.0 - green) * smoothstep(0.46, 0.72, hang_blades.x) * fine_fade;
+    let skirt_shade = mix(0.42, 1.44, hang_blades.x) * mix(0.58, 1.04, green);
+    let skirt_albedo = mix(mid_turf, ROOT_SOIL, roots) * skirt_shade;
 
     let side_albedo = mix(dirt_surf.albedo * overhang_ao, skirt_albedo, turf_mask);
     let side_rough = mix(dirt_surf.roughness, turf_rough, turf_mask);
@@ -1185,27 +1169,34 @@ fn evaluate_engineered_metal_surface(
 ) -> ProceduralSurface {
     let ff = face_frame(world_pos, geom_n);
     let local_uv = fract(ff.uv);
-    let edge_d = min(min(local_uv.x, 1.0 - local_uv.x), min(local_uv.y, 1.0 - local_uv.y));
+    // A four-millimetre recess spans a two-centimetre bevel. Work in
+    // metres so the derivative of the profile also sets the highlight.
+    let edge = min(local_uv, 1.0 - local_uv);
+    let inward = sign(0.5 - local_uv);
+    let ramp = clamp((edge - 0.006) / 0.020, vec2<f32>(0.0), vec2<f32>(1.0));
+    let profile = ramp * ramp * (3.0 - 2.0 * ramp);
+    let bevel = inward * (6.0 * 0.004 / 0.020) * ramp * (1.0 - ramp) * profile.yx;
+    let seam_groove = (1.0 - profile.x * profile.y) * detail_fade;
 
-    let seam_groove = 1.0 - smoothstep(0.014, 0.034, edge_d);
-    let corner_dist = length(min(local_uv, vec2<f32>(1.0) - local_uv) - vec2<f32>(0.085, 0.085));
-    let rivet = (1.0 - smoothstep(0.016, 0.026, corner_dist)) * fine_fade;
+    // A shallow domed head, 44 mm across and 5 mm proud of the plate.
+    let radial = (edge - 0.085) / 0.022;
+    let cap = max(1.0 - dot(radial, radial), 0.0);
+    let rivet = cap * cap * fine_fade;
+    let dome = -(4.0 * 0.005 / 0.022) * cap * radial * inward * fine_fade;
 
-    // Fine directional brushed-metal streaks (54x cross, 6.5x along).
-    let brush = fbm_2d_grad(vec2<f32>(ff.uv.x * 6.5, ff.uv.y * 54.0), fine_fade, micro_fade);
+    // The brush follows the rolling direction. The scratch pattern changes
+    // the slope and width of reflected highlights across the grain.
+    let brush = fbm_2d_grad(ff.uv * vec2<f32>(6.5, 54.0), fine_fade, micro_fade);
     let patina = value_noise_2d_grad(ff.uv * 2.8 + vec2<f32>(11.7, 3.3)).x;
-
-    let seam_ao = mix(1.0, 0.45, seam_groove * detail_fade);
-    let brush_mod = 1.0 + (brush.x - 0.5) * 0.16 * fine_fade + (patina - 0.5) * 0.10 * detail_fade;
-    var metal_albedo = base_albedo * seam_ao * brush_mod;
-    metal_albedo = mix(metal_albedo, base_albedo * 1.24, rivet * 0.65);
-
+    let wear = (patina - 0.5) * detail_fade;
+    let scratch = (brush.x - 0.5) * fine_fade;
+    let finish = 1.0 - 0.58 * seam_groove + 0.12 * scratch + 0.16 * wear;
+    var metal_albedo = base_albedo * finish;
     var metal_rough = clamp(
-        base_roughness + seam_groove * 0.24 + (patina - 0.5) * 0.12 - rivet * 0.08,
-        0.06,
-        0.88,
+        base_roughness + seam_groove * 0.24 + wear * 0.18 - rivet * 0.08 + scratch * 0.16,
+        0.06, 0.88,
     );
-    var grad_uv = brush.yz * vec2<f32>(0.15, 0.65) * fine_fade;
+    let grain = brush.yz * vec2<f32>(0.009, 0.075) * fine_fade;
     if (emission > 0.04) {
         let grid = min(abs(fract(local_uv.x * 8.0) - 0.5), abs(fract(local_uv.y * 8.0) - 0.5));
         let trace_line = (1.0 - smoothstep(0.03, 0.08, grid)) * fine_fade;
@@ -1213,21 +1204,11 @@ fn evaluate_engineered_metal_surface(
         metal_rough = clamp(metal_rough - trace_line * 0.12, 0.08, 0.85);
     }
 
-    var metal_n = geom_n;
-    if (detail_fade > 1e-3) {
-        let bevel_x = select(-1.0, 1.0, local_uv.x > 0.5) * f32(min(local_uv.x, 1.0 - local_uv.x) < 0.038);
-        let bevel_y = select(-1.0, 1.0, local_uv.y > 0.5) * f32(min(local_uv.y, 1.0 - local_uv.y) < 0.038);
-        let seam_grad = vec2<f32>(bevel_x, bevel_y) * (seam_groove * 2.2);
-        metal_n = apply_tangent_grad_normal(
-            geom_n,
-            ff.t,
-            ff.b,
-            grad_uv + seam_grad,
-            0.070 * detail_fade,
-            0.34,
-        );
-    }
-    return ProceduralSurface(metal_albedo, metal_rough, metal_n, 1.0 - seam_groove * 0.6);
+    let metal_n = apply_tangent_grad_normal(
+        geom_n, ff.t, ff.b, grain + bevel + dome, detail_fade, 0.50,
+    );
+    return ProceduralSurface(min(metal_albedo, vec3<f32>(1.0)), metal_rough, metal_n,
+                             0.5 + rivet * 0.5 - seam_groove * 0.4);
 }
 
 /// Evaluate organic biological surfaces (`surface_class == 12`).

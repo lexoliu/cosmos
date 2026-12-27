@@ -14,6 +14,13 @@ const BRDF_INV_PI: f32 = 0.31830988618;
 
 const ROOT_SOIL = vec3<f32>(0.34, 0.23, 0.14);
 
+// Humus darkens the upper half metre beneath turf. Use the same
+// vertical profile for resolved clods and the footprint of a bounce.
+fn rooted_soil(height: f32) -> vec3<f32> {
+    return ROOT_SOIL * mix(vec3<f32>(1.0), vec3<f32>(0.29, 0.24, 0.21),
+                           smoothstep(0.26, 0.80, height));
+}
+
 // Secondary rays integrate over a wider footprint. Retain the low-frequency
 // colour field without resolving individual pores or parallax.
 fn filtered_albedo(material: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
@@ -24,7 +31,7 @@ fn filtered_albedo(material: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     if (material_surface_class(material) == 3u) {
         if (n.y < 0.5) {
             let height = select(fract(pos.y), 0.0, n.y < -0.5);
-            color = mix(ROOT_SOIL, color, smoothstep(0.73, 0.80, height));
+            color = mix(rooted_soil(height), color, smoothstep(0.72, 0.88, height));
         } else {
             // Average the shaded root mat and scattered leaf tips over the
             // bounce footprint. The underside is exposed soil, handled above.

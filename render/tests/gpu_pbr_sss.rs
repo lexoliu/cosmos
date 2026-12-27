@@ -148,8 +148,8 @@ const fn translucent_material(
     })
 }
 
-fn mean_rgb_region(
-    pixels: &[[f32; 4]],
+fn mean_rgb_region<const N: usize>(
+    pixels: &[[f32; N]],
     width: u32,
     x0: u32,
     x1: u32,
@@ -1606,6 +1606,63 @@ fn photoreal_dirt_and_grass_exhibit_crisp_micro_detail_and_sharp_turf_skirt() {
     );
 }
 
+#[test]
+fn panel_bevels_face_the_recess_in_direct_light_and_the_reference() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut plate = opaque_material([0.56, 0.57, 0.58], 0.35, 1.0, 0.0, 2.5);
+    plate.subsurface_color_pad[3] = cosmos_render::MATERIAL_FLAG_ENGINEERED_METAL;
+    let chunk = build_chunk_s64(&mut S64Builder::new(), |voxels| {
+        for x in [15, 16] {
+            voxels[LocalPos::new(x, 16, 12).to_index()] = 1;
+        }
+    });
+    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 96, 96);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.upload_material_palette(d, q, &[MaterialGpu::empty(), plate]);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &chunk)
+        .unwrap();
+    presenter.flush_scene_arena(d, q);
+    presenter.set_camera_origin(16, 16, 13);
+    presenter.set_camera_offset(0.0, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_camera_fov_degrees(60.0);
+    let tracer = ReferenceRenderer::new(d);
+    let config = ReferenceConfig::default()
+        .with_resolution(96, 96)
+        .with_spp(8)
+        .with_max_bounces(1);
+    for side in [-1.0_f32, 1.0] {
+        // At half a metre, one pixel spans 6 mm. Sample the middle
+        // of the two 20 mm bevels under light at twice the slope angle.
+        presenter.set_sun_direction(side * 0.54, 0.1, 0.84);
+        presenter.reset_temporal_history();
+        let (w, _, live) = presenter.render_and_readback_di(d, q);
+        let reference = tracer
+            .render_presenter_scene(d, q, &presenter, &config)
+            .unwrap();
+        for (name, l, r) in [
+            (
+                "direct",
+                mean_rgb_region(&live, w, 44, 47, 40, 56),
+                mean_rgb_region(&live, w, 49, 52, 40, 56),
+            ),
+            (
+                "reference",
+                mean_rgb_region(&reference.pixels, w, 44, 47, 40, 56),
+                mean_rgb_region(&reference.pixels, w, 49, 52, 40, 56),
+            ),
+        ] {
+            let (lit, back) = if side > 0.0 { (l, r) } else { (r, l) };
+            assert!(
+                luminance(lit) > 2.0 * luminance(back),
+                "{name} light from {side}: left {l:?}, right {r:?}"
+            );
+        }
+    }
+}
+
 /// Renders a high-resolution visual showcase of every major solid material in
 /// `assets/materials.toml` when `COSMOS_TEXTURE_GALLERY_DIR` is set.
 #[test]
@@ -1670,7 +1727,7 @@ fn dump_all_block_textures_gallery() {
                 }
             }
         }
-        // Outcrop of all showcase materials on an unobstructed front row at z=6.
+        // Outcrop of all showcase materials on an unobstructed front row at z=4.
         let showcase = [
             "grass",
             "dirt",
@@ -1689,8 +1746,8 @@ fn dump_all_block_textures_gallery() {
         ];
         for (i, name) in showcase.iter().enumerate() {
             let x = 6 + (i as u8);
-            voxels[LocalPos::new(x, 8, 6).to_index()] = mat(name);
-            voxels[LocalPos::new(x, 9, 6).to_index()] = mat(name);
+            voxels[LocalPos::new(x, 8, 4).to_index()] = mat(name);
+            voxels[LocalPos::new(x, 9, 4).to_index()] = mat(name);
         }
     });
 
@@ -1716,7 +1773,7 @@ fn dump_all_block_textures_gallery() {
     let png1 = encode_rgb8_png(shot1.width, shot1.height, &shot1.rgb);
     std::fs::write(format!("{out_dir}/gallery_terrain_closeup.png"), png1).expect("write shot 1");
 
-    // Shot 2: Unobstructed close-up of all 14 materials at z=6 (viewed from z=10.5 looking -Z).
+    // The entire fourteen-metre row fits between the terrace and the frustum edges.
     presenter.set_camera_origin(13, 9, 10);
     presenter.set_camera_offset(0.0, 0.8, 0.8);
     presenter.set_camera_angles(0.0, -0.14);

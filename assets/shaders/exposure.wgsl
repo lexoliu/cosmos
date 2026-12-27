@@ -1,6 +1,6 @@
 // Eye adaptation via 64-bin parallel log-luminance histogram reduction and
 // dt-scaled asymmetric pupil dynamics (Spec 05):
-//   - `histogram_main`: 16x16 workgroups accumulate every active render pixel
+//   - `histogram_main`: 16x16 workgroups pool 2x2 squares of scene radiance
 //     into a workgroup-shared 64-bin log2-luminance histogram, then flush to
 //     global `histogram` atomically.
 //   - `main`: 64-thread parallel reduction computes the trimmed geometric-mean
@@ -21,7 +21,12 @@ struct ExposureState {
 @group(0) @binding(2) var<storage, read_write> state: ExposureState;
 @group(0) @binding(3) var<storage, read_write> histogram: array<atomic<u32>, 64>;
 
+@group(0) @binding(4) var linear_clamp: sampler;
+
 const HISTOGRAM_BINS: u32 = 64u;
+// Zero is reserved for black. Quantization and reconstruction use
+// the same 63 equal intervals over the remaining luminance range.
+const LOG_BINS = f32(HISTOGRAM_BINS - 1u);
 const MIN_LOG_LUM: f32 = -8.0;
 const MAX_LOG_LUM: f32 = 6.0;
 const LOG_LUM_RANGE: f32 = 14.0;
@@ -42,14 +47,14 @@ fn lum_to_bin(lum: f32) -> u32 {
         return 0u;
     }
     let log_lum = clamp((log2(lum) - MIN_LOG_LUM) / LOG_LUM_RANGE, 0.0, 1.0);
-    return min(u32(log_lum * 62.0) + 1u, HISTOGRAM_BINS - 1u);
+    return min(u32(log_lum * LOG_BINS) + 1u, HISTOGRAM_BINS - 1u);
 }
 
 fn bin_to_log_lum(bin: u32) -> f32 {
     if (bin == 0u) {
         return MIN_LOG_LUM;
     }
-    return MIN_LOG_LUM + ((f32(bin) - 0.5) / 63.0) * LOG_LUM_RANGE;
+    return MIN_LOG_LUM + ((f32(bin) - 0.5) / LOG_BINS) * LOG_LUM_RANGE;
 }
 
 var<workgroup> local_hist: array<atomic<u32>, 64>;
@@ -66,14 +71,20 @@ fn histogram_main(
 
     let px = gid.xy * 2u;
     if (px.x < params.width && px.y < params.height) {
-        let coord = vec2<i32>(i32(px.x), i32(px.y));
-        let lum = luminance(textureLoad(hdr_in, coord, 0).rgb);
+        // A bilinear fetch integrates all four radiances before binning.
+        // At odd extents the last footprint is a single row or column.
+        // Its centre stays inside the active viewport of the DRS pool.
+        let extent = vec2<u32>(params.width, params.height);
+        let area = min(extent - px, vec2<u32>(2u));
+        let center = vec2<f32>(px) + 0.5 * vec2<f32>(area);
+        let uv = center / vec2<f32>(textureDimensions(hdr_in));
+        let lum = luminance(textureSampleLevel(hdr_in, linear_clamp, uv, 0.0).rgb);
         let bin = lum_to_bin(lum);
         // Gentle center-weighted metering (1 at corners -> 3 in center) so
         // glancing toward bright sky does not crush foreground terrain.
-        let norm = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(f32(params.width), f32(params.height)) - vec2<f32>(0.5);
+        let norm = center / vec2<f32>(extent) - vec2<f32>(0.5);
         let center_w = 1u + u32(clamp((1.0 - dot(norm, norm) * 3.0) * 2.5, 0.0, 2.0));
-        atomicAdd(&local_hist[bin], center_w);
+        atomicAdd(&local_hist[bin], center_w * area.x * area.y);
     }
     workgroupBarrier();
 
@@ -124,13 +135,13 @@ fn main(@builtin(local_invocation_index) bin: u32) {
                 }
             }
             target_log_lum = clamp(
-                weighted_log / max(kept, 1.0),
+                weighted_log / kept,
                 MIN_LOG_LUM,
                 MAX_LOG_LUM,
             );
         }
 
-        let dt = clamp(params.delta_time_s, 1e-4, 2.0);
+        let dt = params.delta_time_s;
         let prev_log_lum = state.adapted_log_lum;
         // Brightening (target > prev): fast 1 s pupil contraction.
         // Darkening (target < prev): slow 5 s pupil dilation + rhodopsin resynthesis.

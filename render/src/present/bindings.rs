@@ -794,6 +794,10 @@ impl ComputePresenter {
                 (0, self.overlay_params.as_entire_binding()),
                 (1, wgpu::BindingResource::TextureView(final_hdr_view)),
                 (3, self.exposure_histogram.as_entire_binding()),
+                (
+                    4,
+                    wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
+                ),
             ],
         );
         let exposure_bg = bind(

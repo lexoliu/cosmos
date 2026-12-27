@@ -388,7 +388,8 @@ shade (direct light + ReSTIR DI, BRDF) → HDR buffer
 
 Not camera exposure — a pupil model:
 
-- Compute current frame luminance histogram (64 bins, compute parallel reduction).
+- Pool each 2×2 area in linear radiance, weight by its actual pixel count and position, then reduce a 64-bin histogram. Reserve bin zero for black and use 63 equal intervals in log luminance. Odd edges stop at the active resolution.
+- Pause retains the adapted state. A reference screenshot uses the displayed frame’s adaptation when exporting to PNG. The reference radiance stays linear.
 - Pupil contraction model: `target_adaptation = log2(avg_luminance)`.
   - Bright → dark: slow (~5 s), modelling pupil dilation + rhodopsin resynthesis.
   - Dark → bright: fast (~1 s), modelling pupil contraction.

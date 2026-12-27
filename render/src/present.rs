@@ -29,7 +29,9 @@ use crate::material_gpu::MaterialGpu;
 use crate::particles::{ParticleEmitterRequest, ParticleSystem};
 use crate::platform::UpscalerBackend;
 use crate::probe::{InteractionProbe, ProbeReadback};
-use crate::reference::{LinearHdrImage, ReferenceCamera, ReferenceConfig, ReferenceRenderer};
+use crate::reference::{
+    LinearHdrImage, ReferenceCamera, ReferenceConfig, ReferenceRenderer, ReferenceScreenshot,
+};
 use crate::restir::{
     DEFAULT_DI_INITIAL_CANDIDATES, DEFAULT_DI_MAX_TEMPORAL_M, DEFAULT_GI_MAX_TEMPORAL_M,
     DiReservoirGpu, GiReservoirGpu, GpuLightTable, RestirParams,
@@ -1440,8 +1442,9 @@ impl GraphPipelines {
                 label: Some("graph exposure histogram bgl"),
                 entries: &[
                     uniform_buffer_entry(0),
-                    texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
+                    texture_entry(1, wgpu::TextureSampleType::Float { filterable: true }),
                     storage_buffer_entry(3, false),
+                    sampler_entry(4),
                 ],
             });
         let exposure_histogram = make_pipeline_entry(
@@ -3977,28 +3980,34 @@ impl ComputePresenter {
         .as_ref()
         .expect("prepared post bindings");
         // 1. 64-bin parallel log-luminance histogram + dt-scaled asymmetric pupil adaptation.
-        encoder.clear_buffer(&self.exposure_histogram, 0, None);
-        {
-            let timestamp_writes = profiler
-                .as_deref_mut()
-                .and_then(|p| p.next_writes("exposure_histogram"));
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("exposure_histogram"),
-                timestamp_writes,
-            });
-            cpass.set_pipeline(&self.graph_pipelines.exposure_histogram);
-            cpass.set_bind_group(0, &bindings.exposure_hist, &[]);
-            cpass.dispatch_workgroups(extents.full.0.div_ceil(32), extents.full.1.div_ceil(32), 1);
-        }
+        if self.delta_time_s > 0.0 {
+            encoder.clear_buffer(&self.exposure_histogram, 0, None);
+            {
+                let timestamp_writes = profiler
+                    .as_deref_mut()
+                    .and_then(|p| p.next_writes("exposure_histogram"));
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("exposure_histogram"),
+                    timestamp_writes,
+                });
+                cpass.set_pipeline(&self.graph_pipelines.exposure_histogram);
+                cpass.set_bind_group(0, &bindings.exposure_hist, &[]);
+                cpass.dispatch_workgroups(
+                    extents.full.0.div_ceil(32),
+                    extents.full.1.div_ceil(32),
+                    1,
+                );
+            }
 
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("exposure_adapt"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.graph_pipelines.exposure);
-            cpass.set_bind_group(0, &bindings.exposure, &[]);
-            cpass.dispatch_workgroups(1, 1, 1);
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("exposure_adapt"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.graph_pipelines.exposure);
+                cpass.set_bind_group(0, &bindings.exposure, &[]);
+                cpass.dispatch_workgroups(1, 1, 1);
+            }
         }
 
         let mut dispatch_step = |encoder: &mut wgpu::CommandEncoder,
@@ -4730,40 +4739,7 @@ impl ComputePresenter {
     /// Panics if GPU staging buffer mapping fails.
     #[must_use]
     pub fn read_exposure_state(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> f32 {
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("exposure state readback"),
-            size: 16,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("exposure readback encoder"),
-        });
-        encoder.copy_buffer_to_buffer(&self.exposure_state, 0, &readback, 0, 16);
-        queue.submit(Some(encoder.finish()));
-
-        let slice = readback.slice(..);
-        let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let mapped_clone = mapped.clone();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            *mapped_clone
-                .lock()
-                .expect("exposure readback callback lock poisoned") = Some(result);
-        });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        mapped
-            .lock()
-            .expect("exposure readback result lock poisoned")
-            .take()
-            .expect("exposure readback callback did not run")
-            .expect("exposure readback failed");
-
-        let bytes = slice.get_mapped_range();
-        let state: &[f32] = cast_slice(&bytes);
-        let value = state[0];
-        drop(bytes);
-        readback.unmap();
-        value
+        self.readback_exposure_state(device, queue)[0]
     }
 
     /// Reset the persisted eye-adaptation state (useful for deterministic step
@@ -4794,9 +4770,13 @@ impl ComputePresenter {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         config: &ReferenceConfig,
-    ) -> Result<LinearHdrImage, crate::reference::ReferenceError> {
+    ) -> Result<ReferenceScreenshot, crate::reference::ReferenceError> {
         let renderer = ReferenceRenderer::new(device);
-        renderer.render_presenter_scene(device, queue, self, config)
+        let export = ReferenceConfig {
+            exposure: config.exposure * self.exposure,
+            ..*config
+        };
+        renderer.render_presenter(device, queue, self, &export, Some(&self.exposure_state))
     }
 
     /// The freshest interaction probe the GPU has handed back, without waiting
@@ -5053,7 +5033,7 @@ impl GpuContext {
     pub fn capture_reference_screenshot(
         &self,
         config: &ReferenceConfig,
-    ) -> Result<LinearHdrImage, crate::reference::ReferenceError> {
+    ) -> Result<ReferenceScreenshot, crate::reference::ReferenceError> {
         self.presenter
             .capture_reference_screenshot(&self.device, &self.queue, config)
     }

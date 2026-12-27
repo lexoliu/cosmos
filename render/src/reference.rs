@@ -147,6 +147,16 @@ pub struct LinearHdrImage {
     pub pixels: Vec<[f32; 3]>,
 }
 
+/// A path-traced frame and its display settings at capture time.
+/// Only apply the exposure when exporting the image for display.
+#[derive(Debug)]
+pub struct ReferenceScreenshot {
+    /// Scene-linear radiance before eye adaptation or display mapping.
+    pub image: LinearHdrImage,
+    /// Product of the export multiplier, manual exposure and pupil response.
+    pub exposure: f32,
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -745,7 +755,8 @@ fn readback_accum_buffer(
     device: &wgpu::Device,
     readback: &wgpu::Buffer,
     config: &ReferenceConfig,
-) -> Result<LinearHdrImage, ReferenceError> {
+    accum_bytes: usize,
+) -> Result<ReferenceScreenshot, ReferenceError> {
     let slice = readback.slice(..);
     let (send, recv) = flume::bounded(1);
     slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -757,9 +768,20 @@ fn readback_accum_buffer(
         timeout: Some(std::time::Duration::from_mins(25)),
     })?;
     recv.try_recv()??;
-    let pixels = resolve_pixels(cast_slice(&slice.get_mapped_range()), config.spp.max(1));
+    let mapped = slice.get_mapped_range();
+    let (sums, pupil) = mapped.split_at(accum_bytes);
+    let pixels = resolve_pixels(cast_slice(sums), config.spp.max(1));
+    let exposure = if pupil.is_empty() {
+        config.exposure
+    } else {
+        config.exposure * bytemuck::pod_read_unaligned::<f32>(pupil)
+    };
+    drop(mapped);
     readback.unmap();
-    Ok(LinearHdrImage::new(config.width, config.height, pixels?))
+    Ok(ReferenceScreenshot {
+        image: LinearHdrImage::new(config.width, config.height, pixels?),
+        exposure,
+    })
 }
 
 fn create_empty_atmosphere_fallbacks(
@@ -941,7 +963,8 @@ impl ReferenceRenderer {
         buffers: ReferenceSceneBuffers<'_>,
     ) -> Result<LinearHdrImage, ReferenceError> {
         let params = Params::for_reference(config.width, config.height, camera, config.exposure);
-        self.render_local(device, queue, config, &params, buffers)
+        self.render_local(device, queue, config, &params, buffers, None)
+            .map(|frame| frame.image)
     }
 
     #[expect(
@@ -955,7 +978,8 @@ impl ReferenceRenderer {
         config: &ReferenceConfig,
         params: &Params,
         buffers: ReferenceSceneBuffers<'_>,
-    ) -> Result<LinearHdrImage, ReferenceError> {
+        pupil: Option<&wgpu::Buffer>,
+    ) -> Result<ReferenceScreenshot, ReferenceError> {
         // Each 8x8 workgroup traces 64 paths per sample. At 128K paths,
         // long diffuse chains in the ice habitat left incomplete tiles on
         // M2 Max. Keep half that load, filling the GPU with independent
@@ -971,7 +995,11 @@ impl ReferenceRenderer {
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(params));
 
         let pixel_count = (config.width as usize) * (config.height as usize);
-        let accum_bytes = (pixel_count * std::mem::size_of::<PixelSum>()) as u64;
+        let accum_len = pixel_count * std::mem::size_of::<PixelSum>();
+        let accum_bytes = accum_len as u64;
+        // Screenshots append the first float of ExposureState to the same
+        // transfer. Raw lighting comparisons need only the radiance sums.
+        let pupil_bytes = pupil.map_or(0, |_| size_of::<f32>() as u64);
 
         let accum_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("reference accum radiance"),
@@ -981,7 +1009,7 @@ impl ReferenceRenderer {
         });
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("reference radiance readback"),
-            size: accum_bytes,
+            size: accum_bytes + pupil_bytes,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1129,13 +1157,22 @@ impl ReferenceRenderer {
                 first_group += count;
                 if sample_index + batch == total_samples && first_group == total_groups {
                     encoder.copy_buffer_to_buffer(&accum_buffer, 0, &readback, 0, accum_bytes);
+                    if let Some(pupil) = pupil {
+                        encoder.copy_buffer_to_buffer(
+                            pupil,
+                            0,
+                            &readback,
+                            accum_bytes,
+                            pupil_bytes,
+                        );
+                    }
                 }
                 queue.submit(Some(encoder.finish()));
             }
             sample_index += batch;
         }
 
-        readback_accum_buffer(device, &readback, config)
+        readback_accum_buffer(device, &readback, config, accum_len)
     }
 
     /// Render the exact scene, camera, material palette, and planet impostors
@@ -1151,6 +1188,18 @@ impl ReferenceRenderer {
         presenter: &ComputePresenter,
         config: &ReferenceConfig,
     ) -> Result<LinearHdrImage, ReferenceError> {
+        self.render_presenter(device, queue, presenter, config, None)
+            .map(|frame| frame.image)
+    }
+
+    pub(crate) fn render_presenter(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        presenter: &ComputePresenter,
+        config: &ReferenceConfig,
+        pupil: Option<&wgpu::Buffer>,
+    ) -> Result<ReferenceScreenshot, ReferenceError> {
         let atmo = presenter.atmosphere_system();
         let atmosphere = (!atmo.is_lut_dirty()).then(|| ReferenceAtmosphereBuffers {
             params_buffer: atmo.params_buffer(),
@@ -1179,6 +1228,7 @@ impl ReferenceRenderer {
                 dynamic_bvh_nodes: Some(presenter.dynamic_bodies().bvh_buffer()),
                 dynamic_s64_words: Some(presenter.dynamic_bodies().s64_buffer()),
             },
+            pupil,
         )
     }
 

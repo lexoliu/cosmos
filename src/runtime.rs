@@ -1450,7 +1450,7 @@ impl ClientRuntime {
         });
         let config = cosmos_render::reference::ReferenceConfig::default()
             .with_resolution(width.min(1280), height.min(720));
-        let linear_hdr = gpu
+        let capture = gpu
             .capture_reference_screenshot(&config)
             .map_err(|e| e.to_string())?;
         let dir = dirs::data_dir()
@@ -1462,8 +1462,9 @@ impl ClientRuntime {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let path = dir.join(format!("cosmos_ref_{ts}.png"));
-        linear_hdr
-            .write_agx_png(&path, config.exposure)
+        capture
+            .image
+            .write_agx_png(&path, capture.exposure)
             .map_err(|e| e.to_string())?;
         Ok(path)
     }

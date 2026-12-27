@@ -2420,6 +2420,56 @@ fn bloom_emission_tier_scaled_and_composite_hdr_without_shader_f16() {
 }
 
 #[test]
+fn reference_screenshot_carries_the_display_exposure_without_scaling_radiance() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba8UnormSrgb, 96, 64);
+    presenter.upload_material_palette(d, q, &water_and_scene_palette());
+    presenter.set_atmosphere(PlanetAtmosphereConfig::airless());
+    presenter.set_temporal_upscaling_enabled(false);
+    let beacon = S64Builder::new().build_for_chunk_material(&[3; CHUNK_VOLUME]);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &beacon)
+        .unwrap();
+    presenter.flush_scene_arena(d, q);
+    presenter.set_camera_origin(16, 16, 4);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_delta_time_s(0.0);
+    presenter.set_exposure(0.75);
+    presenter.reset_exposure(q, 0.5);
+    let _ = presenter.render_to_rgb(d, q, 1);
+    // Odd image dimensions exercise the trailer after a partial path tile.
+    let config = ReferenceConfig {
+        exposure: 0.25,
+        ..ReferenceConfig::default()
+            .with_resolution(35, 23)
+            .with_spp(2)
+    };
+    let raw = ReferenceRenderer::new(d)
+        .render_presenter_scene(d, q, &presenter, &config)
+        .unwrap();
+    let shot = presenter
+        .capture_reference_screenshot(d, q, &config)
+        .unwrap();
+    assert_eq!(shot.exposure, 0.25 * 0.75 * 0.5);
+    assert_eq!(presenter.read_exposure_state(d, q), 0.5);
+    assert!(raw.pixels.iter().any(|p| p[0] > 1.0));
+    assert_eq!(raw.pixels.len(), shot.image.pixels.len());
+    for (a, b) in raw
+        .pixels
+        .iter()
+        .flatten()
+        .zip(shot.image.pixels.iter().flatten())
+    {
+        assert!((a - b).abs() < 1e-5);
+    }
+    assert_ne!(
+        raw.encode_agx_png(config.exposure),
+        shot.image.encode_agx_png(shot.exposure)
+    );
+}
+
+#[test]
 fn eye_adapt_cave_64bin_histogram_and_asymmetric_dt_pupil() {
     let gpu = shared_test_gpu();
     let mut presenter =
@@ -2437,13 +2487,30 @@ fn eye_adapt_cave_64bin_histogram_and_asymmetric_dt_pupil() {
     presenter.set_camera_angles(0.0, 0.0);
     presenter.set_sun_direction(0.0, 0.0, -1.0); // Sun behind wall so cave wall is unlit dark
 
+    // A 67×45 viewport leaves a partial footprint on each axis.
+    presenter.set_render_scale(&gpu.device, cosmos_render::RenderScale::new(0.7));
     // 1. Dark -> Bright pupil contraction (TAU_BRIGHT = 1.0 s):
     presenter
         .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: -1 }, &bright_wall)
         .expect("insert bright wall");
     presenter.flush_scene_arena(&gpu.device, &gpu.queue);
     presenter.reset_exposure(&gpu.queue, 1.0); // initial adapted_log_lum = log2(0.18) ~ -2.474
-    let init_log = presenter.readback_exposure_state(&gpu.device, &gpu.queue)[1];
+    let initial = presenter.readback_exposure_state(&gpu.device, &gpu.queue);
+    let init_log = initial[1];
+    // A paused frame should not change the pupil, even in front of a beacon.
+    presenter.set_delta_time_s(0.0);
+    let (w, h, hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    assert_eq!(
+        presenter.readback_exposure_state(&gpu.device, &gpu.queue),
+        initial
+    );
+    assert_eq!((w, h), (67, 45));
+    let mut luminance = hdr
+        .iter()
+        .map(|[r, g, b, _]| r.mul_add(0.2126, g.mul_add(0.7152, b * 0.0722)))
+        .collect::<Vec<_>>();
+    luminance.sort_unstable_by(f32::total_cmp);
+    let measured = luminance[luminance.len() / 2].log2();
 
     presenter.set_delta_time_s(0.5);
     let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
@@ -2452,6 +2519,16 @@ fn eye_adapt_cave_64bin_histogram_and_asymmetric_dt_pupil() {
     assert!(
         after_bright_single[0] < 0.7 && bright_delta_single > 1.0,
         "64-bin histogram must contract exposure rapidly on bright scene: {after_bright_single:?}"
+    );
+
+    // The uniform emissive wall fills the field of view. Undo the one-second
+    // pupil response. Its target must lie within half a histogram bin of the
+    // HDR luminance, with one of the 64 slots reserved for black.
+    let target = init_log + bright_delta_single / -(-0.5_f32).exp_m1();
+    let half_bin = (6.0 + 8.0) / 63.0 / 2.0;
+    assert!(
+        (target - measured).abs() <= half_bin,
+        "meter {target}, HDR {measured}"
     );
 
     // Frame-rate independence check: 10 steps of dt = 0.05 s must match 1 step of dt = 0.5 s!

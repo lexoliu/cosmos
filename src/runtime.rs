@@ -2987,7 +2987,7 @@ mod tests {
         let mut client = super::ClientRuntime::new(app);
         client.sync_ingame_state();
         let mut clock = Instant::now();
-        let mut last = None;
+        let mut last: Option<(glam::DVec3, super::PlayerBody)> = None;
         let mut jumped = false;
         let mut landed = false;
         let mut crossed = false;
@@ -3017,14 +3017,45 @@ mod tests {
             jumped |= frame >= 20 && body.velocity().dot(body.local_up()) > 4.0;
             landed |= jumped && body.is_on_ground();
             let eye = cosmos_engine::player_sim::relative_position_m(voxel, offset, spawn);
-            if let Some(prev) = last {
-                // Bound the distance by the fastest walk/jump component pair.
-                assert!(
-                    eye.distance(prev) < 10.0 * f64::from(dt),
-                    "frame {frame}: {prev:?} -> {eye:?}"
-                );
+            if let Some((prev, before)) = last {
+                let t = f64::from(dt);
+                let delta = eye - prev;
+                if before.is_on_ground() {
+                    // Walking, steps and takeoff stay within the original stride bound.
+                    assert!(
+                        delta.length() < 10.0 * t,
+                        "frame {frame}: {prev:?} -> {eye:?}"
+                    );
+                } else {
+                    // A lower landing can make the fall faster than the launch.
+                    // Check the arc in the local gravity frame to within a
+                    // millimetre, including the change in eye orientation.
+                    let up = before.local_up().as_dvec3();
+                    let start = before.world_position_dvec3();
+                    let gravity =
+                        super::GravityContext::from_planets(session.planets().iter(), start);
+                    let v = before.velocity().as_dvec3();
+                    let expected = (v + gravity.acceleration_at(start) * (0.5 * t)).dot(up) * t;
+                    let rise = delta.dot(up);
+                    let tolerance = 0.001;
+                    if body.is_on_ground() {
+                        // Support can only shorten the last downward step.
+                        assert!((expected - tolerance..=tolerance).contains(&rise));
+                    } else {
+                        assert!(
+                            (rise - expected).abs() < tolerance,
+                            "frame {frame}: rose {rise} m, expected {expected} m"
+                        );
+                    }
+                    let tangent_length = |vector: glam::DVec3| vector.reject_from(up).length();
+                    let speed = tangent_length(v).max(tangent_length(body.velocity().as_dvec3()));
+                    assert!(
+                        tangent_length(delta) <= f64::mul_add(speed, t, tolerance),
+                        "frame {frame}: {prev:?} -> {eye:?}"
+                    );
+                }
             }
-            last = Some(eye);
+            last = Some((eye, body));
         }
         assert!(
             jumped && landed && crossed,

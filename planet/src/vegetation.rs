@@ -797,6 +797,50 @@ fn taper_whorls(
     );
 }
 
+fn terminal_foliage(
+    mut colonized_tips: Vec<[f32; 3]>,
+    effective_leaf_r: f32,
+    conifer: bool,
+    canopy_rng: &mut DeterministicRng,
+) -> Vec<LeafCluster> {
+    // A one-metre exclusion distance can erase every lateral tuft on
+    // a sapling. Thin clusters in proportion to their own radius and
+    // let the highest shoot retain its terminal foliage first.
+    let min_cluster_dist_sq = (effective_leaf_r * 0.55).powi(2);
+    if let Some((leader, _)) = colonized_tips
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a[1].total_cmp(&b[1]))
+    {
+        colonized_tips.swap(0, leader);
+    }
+
+    let mut leaves = Vec::with_capacity(colonized_tips.len());
+    // Reach a lateral voxel centre one metre from the leader even
+    // if the bud sits halfway between two voxel layers.
+    let min_radius = 1.0_f32.hypot(0.5);
+    for mut tip in colonized_tips {
+        // A terminal bud projects half a voxel beyond its woody shoot.
+        // Without that offset, a small leaf tuft can rasterise entirely
+        // inside the wood at the end of the branch.
+        if !conifer || effective_leaf_r <= 1.0 {
+            tip[1] += 0.5;
+        }
+        if leaves
+            .iter()
+            .any(|existing: &LeafCluster| vec3_dist_sq(existing.center, tip) < min_cluster_dist_sq)
+        {
+            continue;
+        }
+        leaves.push(LeafCluster {
+            center: tip,
+            radius_m: (effective_leaf_r * canopy_rng.next_f32().mul_add(0.35, 0.65))
+                .max(min_radius),
+        });
+    }
+    leaves
+}
+
 /// Evaluate a deterministic L-system + space-colonization tree skeleton in the
 /// local tangent frame (`+Y = r_hat`, origin `[0, 0, 0]` at `anchor`).
 ///
@@ -842,7 +886,14 @@ pub fn generate_tree_skeleton(
     let base_trunk_h = (target_trunk_h * 0.40).max(1.0);
     let step_len = ((target_trunk_h - base_trunk_h) / max_f_chain)
         .min(f32::from(species.lsystem.segment_length));
-    let base_radius = (f32::from(species.lsystem.trunk_radius.max(1)) * 0.45).clamp(0.45, 1.35);
+    // A sapling supports less foliage than an adult. Limit its stem to
+    // the current crown radius in the same units as the grammar's trunk
+    // parameter before converting to the radius of the voxel cylinder.
+    let mut thickness = species.lsystem.trunk_radius;
+    if has_canopy {
+        thickness = thickness.min(stage.canopy_radius);
+    }
+    let base_radius = (f32::from(thickness) * 0.45).clamp(0.45, 1.35);
 
     let mut segments = Vec::new();
     let trunk_top = [0.0_f32, base_trunk_h, 0.0_f32];
@@ -867,8 +918,7 @@ pub fn generate_tree_skeleton(
 
     // Stage 3: Runions space colonization refines canopy branch tips toward
     // attraction points inside the crown envelope.
-    let mut leaves = Vec::new();
-    if has_canopy {
+    let leaves = if has_canopy {
         let mut canopy_rng =
             DeterministicRng::from_anchor(seed, anchor, &species.name, SALT_CANOPY_RNG);
         let mut colonized_tips = run_space_colonization(
@@ -881,7 +931,7 @@ pub fn generate_tree_skeleton(
             &mut canopy_rng,
         );
 
-        let conifer = species.name == "frost_pine";
+        let conifer = has_whorls(species);
         if conifer {
             taper_whorls(
                 &mut segments,
@@ -901,21 +951,10 @@ pub fn generate_tree_skeleton(
             leaf_radius * 0.65
         };
         let effective_leaf_r = shoot_radius.min(f32::from(stage.canopy_radius)).max(1.0);
-        let min_cluster_dist_sq = (effective_leaf_r * 0.55).max(1.0).powi(2);
-
-        for tip in colonized_tips {
-            if leaves.iter().any(|existing: &LeafCluster| {
-                vec3_dist_sq(existing.center, tip) < min_cluster_dist_sq
-            }) {
-                continue;
-            }
-            leaves.push(LeafCluster {
-                center: tip,
-                // Uneven terminal clusters open gaps for shafts of sunlight.
-                radius_m: effective_leaf_r * canopy_rng.next_f32().mul_add(0.35, 0.65),
-            });
-        }
-    }
+        terminal_foliage(colonized_tips, effective_leaf_r, conifer, &mut canopy_rng)
+    } else {
+        Vec::new()
+    };
 
     let mut bounding_radius_m = 0.0_f32;
     for seg in &segments {
@@ -1051,6 +1090,10 @@ fn interpret_lsystem_turtle(
     tips
 }
 
+fn has_whorls(species: &VegetationSpeciesDef) -> bool {
+    species.name == "frost_pine"
+}
+
 fn run_space_colonization(
     species: &VegetationSpeciesDef,
     stage: &TreeGrowthStage,
@@ -1068,7 +1111,7 @@ fn run_space_colonization(
     let step_m = kill_r.clamp(0.75, 2.25);
 
     let mut attractors = sample_crown_attractors(
-        algo.attraction_points,
+        species,
         f32::from(stage.canopy_radius.max(1)),
         initial_tips,
         base_trunk_h,
@@ -1078,6 +1121,24 @@ fn run_space_colonization(
 
     let mut nodes: Vec<[f32; 3]> = initial_tips.to_vec();
     let mut has_children = vec![false; nodes.len()];
+    if !has_whorls(species) {
+        // Axillary buds on the leader can reach the lower crown without
+        // bending the highest branches back down the trunk. These are
+        // existing joints, so only new shoots can become terminal foliage.
+        for branch in &*segments {
+            let [x, height, z] = branch.end;
+            if x == 0.0
+                && z == 0.0
+                && height > base_trunk_h
+                && nodes
+                    .iter()
+                    .all(|&bud| vec3_dist_sq(bud, branch.end) >= kill_sq)
+            {
+                nodes.push(branch.end);
+                has_children.push(true);
+            }
+        }
+    }
 
     for _ in 0..MAX_COLONIZATION_ITERS {
         if attractors.is_empty() || nodes.len() >= MAX_COLONIZATION_NODES {
@@ -1201,7 +1262,7 @@ fn step_space_colonization(
 }
 
 fn sample_crown_attractors(
-    attraction_points: u16,
+    species: &VegetationSpeciesDef,
     canopy_radius: f32,
     initial_tips: &[[f32; 3]],
     base_trunk_h: f32,
@@ -1213,28 +1274,42 @@ fn sample_crown_attractors(
         .map(|tip| tip[1])
         .fold(base_trunk_h, f32::max);
     let depth = (top - base_trunk_h).max(1.0);
-    let attractor_count = usize::from(attraction_points).min(MAX_COLONIZATION_ATTRACTORS);
+    let whorls = has_whorls(species);
+    let attractor_count =
+        usize::from(species.canopy_algorithm.attraction_points).min(MAX_COLONIZATION_ATTRACTORS);
     let mut attractors: Vec<[f32; 3]> = Vec::with_capacity(attractor_count);
     for i in 0..attractor_count {
-        // Grow around the grammar's branch tips. Lower, older pine whorls
-        // reach further than the leader, while broadleaf shoots share an
-        // ellipsoidal crown. Influence distance only selects nearby buds.
-        let tip = initial_tips[i % initial_tips.len()];
-        let spread = tip[0].hypot(tip[2]);
         let azimuth = rng.next_f32() * TAU;
         let z = rng.next_signed();
+        // Uniform volume in a unit sphere, then scale to the crown envelope.
         let radial = rng.next_f32().cbrt();
         let horizontal = radial * z.mul_add(-z, 1.0).max(0.0).sqrt();
-        // A bud near the leader has had less time to extend laterally.
-        // Use its remaining height to bound expansion in both directions.
-        let headroom = top - tip[1];
-        let patch = (canopy_radius - spread).max(0.0).min(headroom);
-        let px = (horizontal * azimuth.cos()).mul_add(patch, tip[0]);
-        let pz = (horizontal * azimuth.sin()).mul_add(patch, tip[2]);
-        let py = (radial * z)
-            .mul_add(depth.min(canopy_radius).min(headroom * 0.5), tip[1])
-            .clamp(base_trunk_h, top + 1.0);
-        let mut p = [px, py, pz];
+        let (center, width, half_height) = if whorls {
+            // Older pine whorls reach farther than the leading shoot.
+            let tip = initial_tips[i % initial_tips.len()];
+            let headroom = top - tip[1];
+            let spread = tip[0].hypot(tip[2]);
+            (
+                tip,
+                (canopy_radius - spread).max(0.0).min(headroom),
+                depth.min(canopy_radius).min(headroom * 0.5),
+            )
+        } else {
+            // Broadleaf shoots compete for the same light. Stage height
+            // and spread yield a tall birch or a wider oak and mangrove.
+            (
+                [0.0, depth.mul_add(-0.5, top), 0.0],
+                canopy_radius,
+                depth * 0.5,
+            )
+        };
+        let mut p = [
+            (horizontal * azimuth.cos()).mul_add(width, center[0]),
+            (radial * z)
+                .mul_add(half_height, center[1])
+                .clamp(base_trunk_h, top + 1.0),
+            (horizontal * azimuth.sin()).mul_add(width, center[2]),
+        ];
         let len = vec3_len(p);
         if len > max_skeleton_reach {
             let s = max_skeleton_reach / len;
@@ -1876,67 +1951,125 @@ mod tests {
         }
     }
 
-    #[test]
-    fn full_trees_stay_face_connected_across_eight_chunks() {
-        use cosmos_core::coord::ChunkCoord;
-        use std::f64::consts::FRAC_1_SQRT_2;
+    const TREE_CORNER: WorldPos = WorldPos {
+        x: 0,
+        y: 32,
+        z: -32,
+    };
+    type Cells = super::FxHashSet<[i64; 3]>;
 
-        let registry = VegetationRegistry::from_toml_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/vegetation.toml"
-        )))
-        .expect("bundled trees");
-        // An inclined trunk growing exactly through cell corners.
+    fn inclined_frame() -> ([f64; 3], [f64; 3], [f64; 3]) {
+        use std::f64::consts::FRAC_1_SQRT_2;
         let u = FRAC_1_SQRT_2;
         let v = 1.0 / 6.0_f64.sqrt();
-        let frame = ([u, -u, 0.0], [1.0 / 3.0_f64.sqrt(); 3], [-v, -v, 2.0 * v]);
-        let anchor = WorldPos {
-            x: 0,
-            y: 32,
-            z: -32,
-        };
-        for species in registry.iter() {
-            for seed in 0..8 {
-                let skeleton = generate_tree_skeleton(species, seed, anchor);
-                let mut wood = rustc_hash::FxHashSet::default();
-                for x in -1..=0 {
-                    for y in 0..=1 {
-                        for z in -2..=-1 {
-                            let chunk = ChunkCoord { x, y, z };
-                            super::rasterise_tree_in_chunk(
-                                &skeleton,
-                                anchor,
-                                frame,
-                                species.trunk_material,
-                                0,
-                                chunk,
-                                |local, world, _, _| {
-                                    assert_eq!(chunk.to_world_pos(local), world);
-                                    wood.insert([world.x, world.y, world.z]);
-                                },
-                            );
-                        }
-                    }
+        ([u, -u, 0.0], [1.0 / 3.0_f64.sqrt(); 3], [-v, -v, 2.0 * v])
+    }
+
+    // A tree straddling the common corner of eight chunks. Wood takes
+    // precedence over foliage, as it does during terrain generation.
+    fn tree_cells(
+        tree: &super::TreeSkeleton,
+        species: &super::VegetationSpeciesDef,
+        frame: ([f64; 3], [f64; 3], [f64; 3]),
+    ) -> (Cells, Cells) {
+        let mut wood = Cells::default();
+        let mut leaves = Cells::default();
+        for x in -1..=0 {
+            for y in 0..=1 {
+                for z in -2..=-1 {
+                    let chunk = super::ChunkCoord { x, y, z };
+                    super::rasterise_tree_in_chunk(
+                        tree,
+                        TREE_CORNER,
+                        frame,
+                        species.trunk_material,
+                        species.leaf_material,
+                        chunk,
+                        |local, world, _, trunk| {
+                            assert_eq!(chunk.to_world_pos(local), world);
+                            let p = [world.x, world.y, world.z];
+                            if trunk {
+                                wood.insert(p);
+                            } else if !wood.contains(&p) {
+                                leaves.insert(p);
+                            }
+                        },
+                    );
                 }
-                let root = [anchor.x, anchor.y, anchor.z];
-                assert!(wood.remove(&root));
-                let mut stack = vec![root];
-                while let Some(point) = stack.pop() {
-                    for axis in 0..3 {
-                        for step in [-1, 1] {
-                            let mut next = point;
-                            next[axis] += step;
-                            if wood.remove(&next) {
-                                stack.push(next);
+            }
+        }
+        (wood, leaves)
+    }
+
+    #[test]
+    fn living_crowns_survive_voxelisation_at_every_stage() {
+        let registry =
+            VegetationRegistry::from_toml_str(include_str!("../../assets/vegetation.toml"))
+                .unwrap();
+        let upright = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        for species in registry.iter().filter(|s| s.leaf_material != 0) {
+            let mut specimen = species.clone();
+            let mut mature_span = [0; 3];
+            for stage in &species.growth_stages {
+                specimen.growth_stages = vec![stage.clone()];
+                for seed in 0..32 {
+                    let tree = generate_tree_skeleton(&specimen, seed, TREE_CORNER);
+                    for frame in [upright, inclined_frame()] {
+                        let (_, leaves) = tree_cells(&tree, species, frame);
+                        assert!(
+                            leaves.len() > 1,
+                            "{} seed {seed} has only {leaves:?}",
+                            species.name
+                        );
+                        if Some(stage) == species.growth_stages.last() && frame == upright {
+                            for (axis, span) in mature_span.iter_mut().enumerate() {
+                                let coords = leaves.iter().map(|p| p[axis]);
+                                *span += coords.clone().max().unwrap() - coords.min().unwrap() + 1;
                             }
                         }
                     }
                 }
-                assert!(
-                    wood.is_empty(),
-                    "{} seed {seed} detached {wood:?}",
-                    species.name
-                );
+            }
+            // Compare populations rather than demanding identical proportions
+            // on each seed. The pine's taper is measured separately.
+            let [width, height, depth] = mature_span;
+            match species.name.as_str() {
+                "oak" | "mangrove" => assert!(width.min(depth) > height, "{mature_span:?}"),
+                "birch" => assert!(height > width.max(depth), "{mature_span:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    fn assert_connected(mut cells: Cells) {
+        let root = [TREE_CORNER.x, TREE_CORNER.y, TREE_CORNER.z];
+        assert!(cells.remove(&root));
+        let mut stack = vec![root];
+        while let Some(point) = stack.pop() {
+            for axis in 0..3 {
+                for step in [-1, 1] {
+                    let mut next = point;
+                    next[axis] += step;
+                    if cells.remove(&next) {
+                        stack.push(next);
+                    }
+                }
+            }
+        }
+        assert!(cells.is_empty(), "detached cells: {cells:?}");
+    }
+
+    #[test]
+    fn full_trees_stay_face_connected_across_eight_chunks() {
+        let registry =
+            VegetationRegistry::from_toml_str(include_str!("../../assets/vegetation.toml"))
+                .unwrap();
+        for species in registry.iter() {
+            for seed in 0..8 {
+                let skeleton = generate_tree_skeleton(species, seed, TREE_CORNER);
+                let (wood, leaves) = tree_cells(&skeleton, species, inclined_frame());
+                assert_connected(wood.clone());
+                assert_connected(wood.into_iter().chain(leaves).collect());
             }
         }
     }

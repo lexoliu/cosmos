@@ -117,7 +117,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let uv = jittered_screen_uv(gid.xy);
     let ray_dir = view_ray(uv);
     let origin = camera_origin();
-    let hit = trace_scene(origin, ray_dir, RAY_MAX_DISTANCE);
+    // An eye inside a liquid sees the bed, a moving body or the exit
+    // interface. A zero-length hit on the eye's own water voxel would
+    // give every pixel sky depth and invalidate translational motion.
+    var hit: RayHit;
+    if ((params.scene_flags & SCENE_SUBMERGED) != 0u) {
+        hit = trace_water_medium(origin, ray_dir, MAX_WATER_TRACE_DIST);
+    } else {
+        hit = trace_scene(origin, ray_dir, RAY_MAX_DISTANCE);
+    }
 
     var motion = vec2<f32>(0.0, 0.0);
     if (hit.hit) {

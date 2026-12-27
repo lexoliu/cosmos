@@ -33,7 +33,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Vacuum / airless worlds have no atmospheric medium to scatter god rays,
     // and underwater cameras render refracted underwater shafts inside `water.wgsl`.
-    if (atmo.wind_and_flags.w < 0.5 || atmo.rayleigh_scattering.w <= 1e-6) {
+    if ((params.scene_flags & SCENE_SUBMERGED) != 0u ||
+        atmo.wind_and_flags.w < 0.5 || atmo.rayleigh_scattering.w <= 1e-6) {
         textureStore(vol_out, coord, vec4<f32>(0.0));
         return;
     }
@@ -63,12 +64,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let origin = camera_origin();
-    let cam_mat = material_at_point(origin);
-    if (is_liquid_water(cam_mat)) {
-        textureStore(vol_out, coord, vec4<f32>(0.0));
-        return;
-    }
-
     let pos_depth = textureLoad(pos_depth_in, read, 0);
     var march_distance = SHAFT_RANGE_M;
     if (pos_depth.w > 0.0) {

@@ -48,11 +48,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
     let hdr_sample = textureLoad(hdr_in, coord, 0);
-    // Preserve pixels already shaded in underwater camera mode.
-    if (hdr_sample.a > 1.5) {
-        textureStore(hdr_out, coord, hdr_sample);
-        return;
-    }
     let pos_depth = textureLoad(pos_depth_in, coord, 0);
     let uv = jittered_screen_uv(gid.xy);
     let view = view_ray(uv);

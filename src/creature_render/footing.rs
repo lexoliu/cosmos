@@ -21,17 +21,11 @@ pub struct Terrain<'a> {
 
 impl Terrain<'_> {
     pub fn water_level_m(&self, pos: cosmos_core::coord::WorldPos) -> f64 {
-        let id = self.scene.sample([pos.x, pos.y, pos.z]).material;
-        if id == self.water {
-            return 1.0;
-        }
-        let [base, _, _, layer] = self.palette[usize::from(id)].subsurface_color_pad;
-        // LiquidLayers stores the species id and negative fill in metres.
-        if layer < 0.0 && base.to_bits() == f32::from(self.water).to_bits() {
-            -f64::from(layer)
-        } else {
-            0.0
-        }
+        f64::from(
+            self.scene
+                .sample([pos.x, pos.y, pos.z])
+                .liquid_height_m(self.palette, self.water),
+        )
     }
 }
 

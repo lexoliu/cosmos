@@ -67,11 +67,11 @@ struct Params {
     /// Normalized foliage wind sway amplitude (`0.0` in vacuum or zero wind).
     wind_strength: f32,
     /// World voxel coordinates of the targeted block for depth-occluded selection
-    /// outline rendering (`target_voxel_active != 0u` when active).
+    /// outline rendering (`SCENE_SELECTION` when active).
     target_voxel_x: i32,
     target_voxel_y: i32,
     target_voxel_z: i32,
-    target_voxel_active: u32,
+    scene_flags: u32,
     local_up: vec3<f32>,
     wind_y: f32,
     camera_voxel_from_center: vec3<f32>,
@@ -82,6 +82,11 @@ struct Params {
     sky_filter: vec3<f32>,
     surface_gravity_m_s2: f32,
 }
+
+// Shared with the host's Params.
+const SCENE_SELECTION = 1u;
+const SCENE_DYNAMIC_BODIES = 2u;
+const SCENE_SUBMERGED = 4u;
 
 /// Dynamic `VoxelBody` motion region for body-relative motion vector emission.
 /// Mirrors `BodyMotionRegion` in `render/src/drs.rs`.

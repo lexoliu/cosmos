@@ -16,9 +16,6 @@ const WATER_ABSORPTION: vec3<f32> = vec3<f32>(0.38, 0.13, 0.055);
 // The particulate power law b(lambda) = b(532) * 532/lambda uses
 // the same three wavelengths as dispersion above.
 const WATER_SCATTERING = (0.02 * 532.0) / vec3<f32>(656.0, 532.0, 450.0);
-const MAX_WATER_TRACE_DIST: f32 = 64.0;
-const MAX_WATER_STEPS: u32 = 128u;
-
 /// Local planetary radial up vector `r_hat` at `world_pos`.
 fn radial_up_at(world_pos: vec3<f32>) -> vec3<f32> {
     let delta = (world_pos - camera_origin()) - atmo.planet_center_radius.xyz;
@@ -182,58 +179,6 @@ fn fresnel_dielectric_exact(cos_i_raw: f32, n1: f32, n2: f32) -> f32 {
     let rs = (n1 * cos_i - n2 * cos_t) / max(n1 * cos_i + n2 * cos_t, 1e-5);
     let rp = (n2 * cos_i - n1 * cos_t) / max(n2 * cos_i + n1 * cos_t, 1e-5);
     return clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
-}
-
-// A hit with material zero is an actual water/air interface. A miss
-// means the ray exhausted its optical range without seeing an interface.
-fn trace_water_static(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> RayHit {
-    let base = vec3<i32>(floor(origin));
-    let frac = fract(origin);
-    let inv = 1.0 / select(vec3<f32>(1.0), dir, abs(dir) > vec3<f32>(1e-6));
-    var t = 0.0;
-    var voxel = base;
-    var normal = default_face_normal(dir, vec3<i32>(sign(dir)));
-    var cache = empty_chunk_cache();
-    for (var i = 0u; i < MAX_WATER_STEPS; i += 1u) {
-        let sample = sample_scene_cached_lod(voxel, &cache, SCENE_LOD_L2);
-        if (sample.fill < 1.0) {
-            let up = growth_frame(voxel_radial(voxel))[1];
-            let exit = cell_exit(voxel, 1, base, frac, dir, inv).distance;
-            let segment = liquid_interval(sample.fill, up, vec3<f32>(base - voxel) + frac, dir, t, exit);
-            if (segment.x > t || segment.y <= t) {
-                // A neighbouring column ends below the ray.
-                return RayHit(true, voxel, normal, vec3<f32>(normal), t, 0u, SCENE_NO_BODY);
-            }
-            if (is_liquid_water(sample.material) && segment.y < exit && segment.y <= max_dist) {
-                return RayHit(true, voxel, vec3<i32>(-up), -up, segment.y, 0u, SCENE_NO_BODY);
-            }
-        }
-        if (!is_liquid_water(sample.material)) {
-            return RayHit(true, voxel, normal, vec3<f32>(normal), t, sample.material, SCENE_NO_BODY);
-        }
-        // Resolve edges in the same order as primary and shadow rays. Stepping
-        // by a fixed epsilon could skip a narrow cell near a grazing corner.
-        let cell = voxel & vec3<i32>(~(sample.skip - 1));
-        let crossing = cell_exit(cell, sample.skip, base, frac, dir, inv);
-        t = max(t, crossing.distance);
-        if (t > max_dist) {
-            break;
-        }
-        normal = crossing.normal;
-        voxel = adjacent_voxel(cell, sample.skip, frac + dir * t, base, normal);
-    }
-    var miss = scene_ray_miss();
-    miss.distance = max_dist;
-    return miss;
-}
-
-fn trace_water_medium(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> RayHit {
-    let terrain = trace_water_static(origin, dir, max_dist);
-    let body = trace_dynamic_bodies(origin, dir, terrain.distance, DYNAMIC_BODY_FLAG_ACTIVE, false);
-    if (body.hit) {
-        return body;
-    }
-    return terrain;
 }
 
 // First-order Snell mapping from the free surface to the bed. Its Jacobian

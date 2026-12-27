@@ -1176,6 +1176,79 @@ fn central_luminance<const N: usize>(hdr: &[[f32; N]], w: u32, h: u32) -> f32 {
 }
 
 #[test]
+fn submerged_motion_tracks_both_beds_and_the_exit_interface() {
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut presenter = stepped_water_tank(&gpu);
+    presenter.set_camera_fov_degrees(90.0);
+    // Horizontal translation projects to dx / (2 * aspect * z) at 90°.
+    // The offset spans a voxel from the feet to the eye at y = 14.5.
+    for (x, direction, depth) in [(8, -1.0, 0.5), (24, -1.0, 11.5), (24, 1.0, 1.5)] {
+        presenter.set_camera_origin(x, 13, -16);
+        presenter.set_camera_offset(0.0, 1.5, 0.5);
+        presenter.set_camera_angles(0.0, direction * std::f32::consts::FRAC_PI_2);
+        presenter.reset_temporal_history();
+        let _ = presenter.render_and_readback_motion(device, queue);
+        presenter.set_camera_offset(0.25, 1.5, 0.5);
+        let (w, h, motion) = presenter.render_and_readback_motion(device, queue);
+        let [u, v] = motion[(h / 2 * w + w / 2) as usize];
+        let expected = 0.25 * h as f32 / (2.0 * w as f32 * depth);
+        assert!(
+            (u - expected).abs() < 0.0005 && v.abs() < 0.0005,
+            "depth {depth} m, expected {expected}, got {u} {v}"
+        );
+    }
+}
+
+#[test]
+fn submerged_motion_follows_a_swimmer_and_resets_on_surface_crossing() {
+    let gpu = shared_test_gpu();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut presenter = stepped_water_tank(&gpu);
+    presenter.set_camera_origin(24, 10, -10);
+    presenter.set_camera_offset(0.0, 1.5, 0.0);
+    presenter.set_camera_fov_degrees(90.0);
+    presenter.set_camera_angles(0.0, 0.0);
+    // A 1 m body spanning z = -13..-12, moving 25 cm to the right.
+    let pose = |x| {
+        cosmos_render::DynamicBodyTransform::new([x, 11.0, -13.0], [0.0, 0.0, 0.0, 1.0])
+            .with_scale(1.0 / 32.0)
+    };
+    presenter
+        .upsert_dynamic_body_chunks(
+            1,
+            pose(23.5),
+            cosmos_render::DYNAMIC_BODY_DEFAULT_FLAGS,
+            [(ChunkCoord { x: 0, y: 0, z: 0 }, &[3; CHUNK_VOLUME])],
+        )
+        .unwrap();
+    let _ = presenter.render_and_readback_motion(device, queue);
+    presenter
+        .set_dynamic_body_transform(1, pose(23.75))
+        .unwrap();
+    let (w, h, motion) = presenter.render_and_readback_motion(device, queue);
+    let centre = (h / 2 * w + w / 2) as usize;
+    let shift = -0.25 * h as f32 / (2.0 * w as f32 * 2.0);
+    assert!(
+        (motion[centre][0] - shift).abs() < 0.0005,
+        "body {:?}",
+        motion[centre]
+    );
+    assert!(motion[centre + 16][0].abs() < 0.0005);
+
+    // A newly exposed camera cannot reproject the previous water volume.
+    for y in [15, 10] {
+        presenter.set_camera_origin(24, y, -10);
+        let (_, _, crossing) = presenter.render_and_readback_motion(device, queue);
+        assert!(
+            crossing
+                .iter()
+                .all(|m| m.iter().all(|v| v.abs() < f32::EPSILON))
+        );
+    }
+}
+
+#[test]
 fn temporal_water_resolves_partial_tiles_without_crossing_the_bed_step() {
     use cosmos_render::{QualityTier, RenderScale};
 
@@ -1208,8 +1281,8 @@ fn temporal_water_resolves_partial_tiles_without_crossing_the_bed_step() {
         for quality in [QualityTier::STANDARD, QualityTier::HIGH] {
             presenter.set_quality(quality);
             presenter.reset_temporal_history();
-            presenter.set_frame_index(0);
-            read(&mut presenter);
+            // Start with a jittered frame and no temporal data to
+            // exercise the spatial path on a surface crossing.
             for frame in 1..=4 {
                 presenter.set_frame_index(frame);
                 let sampled = read(&mut presenter);

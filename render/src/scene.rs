@@ -82,6 +82,26 @@ impl SceneSample {
         Self { material, skip: 1 }
     }
 
+    /// Depth of a liquid in this voxel along the outward radial face, in metres.
+    /// Resolve partial cells through the same optical palette as the ray marcher.
+    #[must_use]
+    pub fn liquid_height_m(self, palette: &[crate::MaterialGpu], liquid: MaterialId) -> f32 {
+        if liquid == 0 {
+            return 0.0;
+        }
+        if self.material == liquid {
+            return 1.0;
+        }
+        // As in material_of, a sparse palette has no optics for unknown ids.
+        if let Some(entry) = palette.get(usize::from(self.material)) {
+            let [base, _, _, layer] = entry.subsurface_color_pad;
+            if layer < 0.0 && base.to_bits() == f32::from(liquid).to_bits() {
+                return -layer;
+            }
+        }
+        0.0
+    }
+
     /// Whether this sample hit a non-empty voxel (`material != 0`).
     #[must_use]
     pub const fn is_solid(self) -> bool {

@@ -177,12 +177,11 @@ fn shade_submerged(hit: RayHit, origin: vec3<f32>, view: vec3<f32>,
     return radiance + weight * shade_water_bed(current, point, dir, up, visibility, beam, transmission);
 }
 
-var<workgroup> wg_cam_underwater: u32;
 var<workgroup> wg_cam_light: WaterLightAccess;
 
 // Each lane group covers one position in all 32 quads of a 16x8 tile.
-// Rotate one or two path pairs through each quad. Camera cuts, unmatched
-// water levels and unjittered frames trace fully. Every pixel retains its
+// Rotate one or two path pairs through each quad. Unmatched water
+// levels and unjittered frames trace fully. Every pixel retains its
 // own wave slope, wavelength-dependent critical angle and volume integral.
 struct WaterLight {
     reflected: vec3<f32>,
@@ -226,7 +225,9 @@ fn compatible(other: WaterLight, pos: vec3<f32>, face: vec3<f32>, kind: u32) -> 
 }
 
 fn reuse_path(q: Quad, pos: vec3<f32>, face: vec3<f32>, kind: u32) -> bool {
-    if (primary_path(q) || params.history_valid == 0u ||
+    // All candidates come from this workgroup in the current frame.
+    // Crossing the surface invalidates temporal data only.
+    if (primary_path(q) ||
         (params.jitter_x == 0.0 && params.jitter_y == 0.0) ||
         q.leader.x >= params.width || q.leader.y >= params.height) {
         return false;
@@ -249,10 +250,22 @@ fn publish_path(q: Quad, pos: vec3<f32>, face: vec3<f32>, kind: u32,
 fn submerged_radiance(q: Quad, origin: vec3<f32>) -> vec3<f32> {
     let view = view_ray(jittered_screen_uv(q.pixel));
     let r_hat = radial_up_at(origin);
-    let hit = trace_water_medium(origin, view, MAX_WATER_TRACE_DIST);
     let sun = sun_dir();
     let cam_light = wg_cam_light;
-    let pos = view * hit.distance;
+    let pd = textureLoad(pos_depth_in, q.pixel, 0);
+    if (pd.w < 0.0) {
+        return water_segment(MAX_WATER_TRACE_DIST, view, r_hat, refracted_sun(r_hat, sun), cam_light).scatter;
+    }
+    // The primary pass already found the first boundary, including its
+    // body slot. Reconstruct the terrain cell in camera-relative metres.
+    let nm = textureLoad(normal_material_in, q.pixel, 0);
+    let n = decode_normal(nm.xyz);
+    let eye = vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
+    let voxel = scene_camera_voxel() + vec3<i32>(floor(eye + pd.xyz - n * 0.0005));
+    let slot = unpack_gbuffer_body_slot(nm.w);
+    let hit = RayHit(true, voxel, vec3<i32>(n), n, pd.w, unpack_gbuffer_material(nm.w),
+                     select(SCENE_NO_BODY, slot - 1u, slot != 0u));
+    let pos = pd.xyz;
     if (hit.hit && hit.material == 0u) {
         let exit_pos = origin + pos;
         let surf_up = radial_up_at(exit_pos);
@@ -450,14 +463,13 @@ fn main(
     @builtin(local_invocation_index) thread: u32,
 ) {
     let origin = camera_origin();
-    if (thread == 0u) {
-        let cam_mat = material_at_point(origin);
-        if (is_liquid_water(cam_mat)) {
+    let camera_underwater = (params.scene_flags & SCENE_SUBMERGED) != 0u;
+    if (camera_underwater) {
+        if (thread == 0u) {
             wg_cam_light = water_light_access(origin, radial_up_at(origin), sun_dir());
         }
-        wg_cam_underwater = select(0u, 1u, is_liquid_water(cam_mat));
+        workgroupBarrier();
     }
-    let camera_underwater = workgroupUniformLoad(&wg_cam_underwater) != 0u;
     let root = tile.xy * vec2<u32>(16, 8) + vec2<u32>(thread % 8u, thread / 8u) * 2u;
     let phase = params.frame_index % 4u;
     // R2 tile sequence with a golden-ratio shift per frame, in fixed point.
@@ -479,9 +491,8 @@ fn main(
         let coord = vec2<i32>(gid);
         let q = Quad(gid, leader, thread, phase, cohort, paired);
         if (camera_underwater) {
-            // Alpha 2 bypasses the atmospheric and cloud passes.
             let rgb = submerged_radiance(q, origin);
-            textureStore(hdr_out, coord, vec4<f32>(half_radiance(rgb), 2.0));
+            textureStore(hdr_out, coord, vec4<f32>(half_radiance(rgb), 1.0));
         } else if (is_liquid_water(unpack_gbuffer_material(textureLoad(normal_material_in, coord, 0).w))) {
             let color = surface_radiance(q);
             textureStore(hdr_out, coord, vec4<f32>(half_radiance(color), 1.0));

@@ -674,7 +674,7 @@ fn run_gi_spatial_and_resolve(
 
     // A moving part may now mask the sky or an older bounce. Test the
     // winning segment against the current BVH even when the primary is static.
-    if ((params.target_voxel_active & 2u) != 0u && final_r.radiance_w.w > 0.0) {
+    if ((params.scene_flags & SCENE_DYNAMIC_BODIES) != 0u && final_r.radiance_w.w > 0.0) {
         let wi = gi_sample_dir(p.x_v, final_r);
         let eps = max(2e-3, p.depth * 2e-5);
         let limit = select(distance(final_r.sample_pos_kind.xyz, p.x_v) - 2.0 * eps,

@@ -40,7 +40,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let coord = vec2<i32>(gid.xy);
     let hdr = textureLoad(hdr_in, coord, 0);
     var color = hdr.rgb;
-    if (hdr.a <= 1.5 && atmo.cloud_shell.w > 1e-4) {
+    if (atmo.cloud_shell.w > 1e-4) {
         let depth = textureLoad(pos_depth_in, coord, 0).w;
         let view = view_ray(jittered_screen_uv(gid.xy));
         let jitter = stbn_scalar(gid.xy, params.frame_index, 7u);

@@ -27,66 +27,7 @@
 //!include "common/noise.wgsl"
 //!include "common/brdf.wgsl"
 
-fn ao_occluder_weight(world: vec3<i32>, cache: ptr<function, ChunkCache>) -> f32 {
-    let mat = sample_scene_cached_lod(world, cache, SCENE_LOD_L2).material;
-    if (mat == 0u) {
-        return 0.0;
-    }
-    let op = material_opacity_of(mat);
-    if (op < 0.95) {
-        return op * 0.35;
-    }
-    return 1.0;
-}
-
-fn corner_ao_term(side_a: f32, side_b: f32, corner: f32) -> f32 {
-    let occ = select(side_a + side_b + corner, 3.0, side_a >= 0.99 && side_b >= 0.99);
-    return mix(1.0, 0.72, occ / 3.0);
-}
-
-/// Smooth bilinear 4-corner voxel ambient occlusion using a single shared
-/// `ChunkCache` across all eight face-plane neighbours. Transparent and porous
-/// materials contribute reduced occlusion so foliage and glass never darken
-/// adjacent ground like solid bricks.
-fn voxel_ao(hit_voxel: vec3<i32>, surface_world: vec3<f32>, normal: vec3<f32>) -> f32 {
-    let face_axis = vec3<i32>(
-        i32(round(normal.x)),
-        i32(round(normal.y)),
-        i32(round(normal.z)),
-    );
-    var tangent_a = vec3<i32>(1, 0, 0);
-    var tangent_b = vec3<i32>(0, 1, 0);
-    var u = fract(surface_world.x);
-    var v = fract(surface_world.y);
-    if (face_axis.y != 0) {
-        tangent_a = vec3<i32>(1, 0, 0);
-        tangent_b = vec3<i32>(0, 0, 1);
-        u = fract(surface_world.x);
-        v = fract(surface_world.z);
-    } else if (face_axis.x != 0) {
-        tangent_a = vec3<i32>(0, 1, 0);
-        tangent_b = vec3<i32>(0, 0, 1);
-        u = fract(surface_world.y);
-        v = fract(surface_world.z);
-    }
-
-    let root = hit_voxel + face_axis;
-    var cache = empty_chunk_cache();
-    let pa = ao_occluder_weight(root + tangent_a, &cache);
-    let na = ao_occluder_weight(root - tangent_a, &cache);
-    let pb = ao_occluder_weight(root + tangent_b, &cache);
-    let nb = ao_occluder_weight(root - tangent_b, &cache);
-    let pp = ao_occluder_weight(root + tangent_a + tangent_b, &cache);
-    let pn = ao_occluder_weight(root + tangent_a - tangent_b, &cache);
-    let np = ao_occluder_weight(root - tangent_a + tangent_b, &cache);
-    let nn = ao_occluder_weight(root - tangent_a - tangent_b, &cache);
-
-    let c00 = corner_ao_term(na, nb, nn);
-    let c10 = corner_ao_term(pa, nb, pn);
-    let c01 = corner_ao_term(na, pb, np);
-    let c11 = corner_ao_term(pa, pb, pp);
-    return mix(mix(c00, c10, u), mix(c01, c11, u), v);
-}
+//!include "common/voxel_ao.wgsl"
 
 fn safe_decode_normal(encoded: vec3<u32>) -> vec3<f32> {
     let n = decode_normal(encoded);
@@ -202,14 +143,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // active emissive voxels, with Cook-Torrance GGX BRDF and S64 visibility).
     let direct = textureLoad(di_in, coord, 0).rgb;
 
-    // Voxel corner AO applies to near-field opaque static L2 geometry only;
-    // porous foliage already resolves 3D micro-voxel self-shadowing, and
-    // dynamic bodies / distant L1/L0 macro-voxels shade cleanly without it.
-    var ao = 1.0;
-    if (!is_dynamic && pos_depth.w <= 24.0 && !material_is_porous_foliage(material)) {
-        let ao_fade = 1.0 - smoothstep(18.0, 24.0, pos_depth.w);
-        ao = mix(1.0, voxel_ao(voxel_pos, surface_world, geometric), ao_fade);
-    }
+    let ao = contact_visibility(voxel_pos, surface_world, geometric, pos_depth.w, material, is_dynamic);
 
     // Unified half-resolution bilateral upsample for GI, specular reflections,
     // and subsurface scattering (reads 8 B/texel `half_nd_in` once per tap).

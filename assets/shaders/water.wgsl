@@ -23,6 +23,7 @@ override SUBMERGED: bool = false;
 @group(0) @binding(6) var<uniform> atmo: AtmosphereParams;
 @group(0) @binding(7) var transmittance_lut: texture_2d<f32>;
 @group(0) @binding(8) var linear_sampler: sampler;
+@group(0) @binding(9) var surface_in: texture_2d<u32>;
 
 //!include "common/camera.wgsl"
 //!include "common/cloud_projection.wgsl"
@@ -31,6 +32,8 @@ override SUBMERGED: bool = false;
 //!include "common/sky.wgsl"
 //!include "common/material.wgsl"
 //!include "common/brdf.wgsl"
+//!include "procedural_tex.wgsl"
+//!include "common/voxel_ao.wgsl"
 
 //!include "common/water.wgsl"
 
@@ -72,6 +75,7 @@ fn shade_water_bed(
     access: WaterLightAccess,
     beam: WaterBeam,
     sun_vis: vec3<f32>,
+    surface: Surface,
 ) -> vec3<f32> {
     let sun = sun_dir();
     let d = max(hit.distance, 0.0);
@@ -81,19 +85,19 @@ fn shade_water_bed(
     }
 
     let hit_pos = ray_origin + ray_dir * d;
-    let n = normalize(vec3<f32>(hit.normal));
-    var albedo = bounce_color(hit, hit_pos, n);
-    if (granular_surface(material_surface_class(hit.material))) {
-        albedo = saturated_albedo(albedo);
-    }
-    let diffuse = diffuse_reflectance(hit.material, albedo);
+    let n = surface.normal;
+    let albedo = surface.color;
+    let f0 = interface_f0(hit.material, albedo, IOR_WATER);
+    let body_color = albedo * (1.0 - material_metallic_of(hit.material));
+    let diffuse = body_color * (1.0 - fresnel_avg(f0));
     let emission = albedo * material_emission_of(hit.material);
     let n_dot_l = max(dot(n, beam.direction), 0.0);
     let depth = max(0.0, -dot(ray_dir, r_hat) * d);
     var direct = vec3<f32>(0.0);
     if (any(sun_vis > vec3<f32>(0.0))) {
         let gain = caustic_gain(hit_pos, r_hat, sun, depth);
-        direct = (diffuse / SKY_PI) * beam.irradiance * sun_vis * (n_dot_l * gain);
+        let brdf = surface_brdf(n, -ray_dir, beam.direction, body_color, surface.roughness, f0);
+        direct = brdf * beam.irradiance * sun_vis * (n_dot_l * gain);
     }
 
     // Projected solid angle of the sky hemisphere for this face. A vertical
@@ -104,7 +108,9 @@ fn shade_water_bed(
     let sky = sky_at(r_hat, r_hat);
     let floor_light = beam.irradiance * (max(dot(beam.direction, r_hat), 0.0) / SKY_PI);
     let bed = diffuse * (sky + floor_light * access.sun);
-    let ambient = diffuse * downwelling * mix(bed, sky, sky_weight);
+    let ao = contact_visibility(hit.voxel, hit_pos, hit.normal, distance(hit_pos, camera_origin()),
+                                hit.material, hit.body_index != SCENE_NO_BODY);
+    let ambient = diffuse * downwelling * mix(bed, sky, sky_weight) * ao;
     return (direct + ambient + emission) * volume.transmission + volume.scatter;
 }
 
@@ -149,6 +155,10 @@ fn shade_submerged(hit: RayHit, origin: vec3<f32>, view: vec3<f32>,
     var point = origin;
     var dir = view;
     var current = hit;
+    // Paraxial ray cone. Across a flat interface Snell's law scales
+    // angular separation by n1 / n2. Reflection preserves it.
+    var footprint_distance = distance(origin, camera_origin());
+    let spread = select(IOR_AIR / IOR_WATER, 1.0, SUBMERGED);
     var weight = vec3<f32>(1.0);
     var radiance = vec3<f32>(0.0);
     // Two internal reflections span both sides of a single water column.
@@ -159,6 +169,7 @@ fn shade_submerged(hit: RayHit, origin: vec3<f32>, view: vec3<f32>,
         let volume = water_segment(current.distance, dir, up, refracted_sun(up, sun_dir()), visibility);
         radiance += weight * volume.scatter;
         weight *= volume.transmission;
+        footprint_distance += spread * current.distance;
         let boundary = point + dir * current.distance;
         let inward = water_interface(boundary - camera_origin(), current.normal, up, dir).normal;
         let f = fresnel_dielectric_exact(dot(-dir, inward), IOR_WATER, IOR_AIR);
@@ -176,10 +187,27 @@ fn shade_submerged(hit: RayHit, origin: vec3<f32>, view: vec3<f32>,
     }
     let beam = refracted_sun(up, sun_dir());
     let transmission = bed_visibility(current, point, dir, beam);
-    return radiance + weight * shade_water_bed(current, point, dir, up, visibility, beam, transmission);
+    // A reflected or refracted path has no primary surface cache.
+    var surface: Surface;
+    if (current.hit) {
+        let relative = (point - camera_origin()) + dir * current.distance;
+        let sample = evaluate_hit(current.material, relative, current.normal, -dir,
+                                  footprint_distance + spread * current.distance,
+                                  current.body_index, true, true);
+        surface = Surface(sample.albedo, sample.roughness, sample.normal);
+    }
+    return radiance + weight * shade_water_bed(current, point, dir, up, visibility, beam, transmission, surface);
 }
 
-var<workgroup> wg_cam_light: WaterLightAccess;
+// All submerged paths start at the same eye. Trace these two rays
+// once after the cloud map is ready, independently of tile count.
+@group(0) @binding(10) var<storage, read_write> eye_light: WaterLightAccess;
+
+@compute @workgroup_size(1)
+fn underwater_light() {
+    let origin = camera_origin();
+    eye_light = water_light_access(origin, radial_up_at(origin), sun_dir());
+}
 
 // Each lane group covers one position in all 32 quads of a 16x8 tile.
 // Rotate one or two path pairs through each quad. Unmatched water
@@ -253,7 +281,7 @@ fn submerged_radiance(q: Quad, origin: vec3<f32>) -> vec3<f32> {
     let view = view_ray(jittered_screen_uv(q.pixel));
     let r_hat = radial_up_at(origin);
     let sun = sun_dir();
-    let cam_light = wg_cam_light;
+    let cam_light = eye_light;
     let pd = textureLoad(pos_depth_in, q.pixel, 0);
     if (pd.w < 0.0) {
         return water_segment(MAX_WATER_TRACE_DIST, view, r_hat, refracted_sun(r_hat, sun), cam_light).scatter;
@@ -354,7 +382,8 @@ fn submerged_radiance(q: Quad, origin: vec3<f32>) -> vec3<f32> {
             publish_path(q, pos, hit.normal, kind, hit.normal, light);
         }
     }
-    return shade_water_bed(hit, origin, view, r_hat, cam_light, beam, light.visibility);
+    let surface = unpack_surface(textureLoad(surface_in, q.pixel, 0).xy);
+    return shade_water_bed(hit, origin, view, r_hat, cam_light, beam, light.visibility, surface);
 }
 
 fn trace_surface(pos: vec3<f32>, face: vec3<f32>, view: vec3<f32>, r_hat: vec3<f32>,
@@ -466,12 +495,6 @@ fn main(
 ) {
     let origin = camera_origin();
     let camera_underwater = SUBMERGED;
-    if (camera_underwater) {
-        if (thread == 0u) {
-            wg_cam_light = water_light_access(origin, radial_up_at(origin), sun_dir());
-        }
-        workgroupBarrier();
-    }
     let root = tile.xy * vec2<u32>(16, 8) + vec2<u32>(thread % 8u, thread / 8u) * 2u;
     let phase = params.frame_index % 4u;
     // R2 tile sequence with a golden-ratio shift per frame, in fixed point.

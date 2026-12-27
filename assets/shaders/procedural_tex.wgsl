@@ -578,6 +578,7 @@ fn evaluate_wood_bark_surface(
 /// granular micro-normals — completely free of artificial polygon cells or dots.
 fn evaluate_crumbly_soil(
     kind: u32,
+    saturation: f32,
     base_albedo: vec3<f32>,
     base_roughness: f32,
     world_pos: vec3<f32>,
@@ -644,11 +645,16 @@ fn evaluate_crumbly_soil(
         soil_rough = clamp(mix(0.46, 0.96, furrow), 0.42, 0.99);
         grad_uv.x += cos(furrow_phase) * 2.1 * detail_fade;
     } else if (kind == CLAY) {
-        // Dense smooth plastic clay with fine organic desiccation hairline cracks.
-        let dry_crack = smoothstep(0.04, 0.22, crumb_crack.x);
-        soil_albedo = base_albedo * mix(0.56, 1.10, dry_crack) * mix(0.88, 1.12, lumps.x) * mix(0.88, 1.12, macro_3d);
-        soil_rough = clamp(mix(0.94, 0.68, dry_crack), 0.58, 0.98);
-        grad_uv = lumps.yz * (0.45 * detail_fade) + crumb_crack.yz * (0.85 * fine_fade);
+        // Swelling closes shrinkage cracks as clay saturates. Fine silt
+        // laminae remain visible on a bank cut across the bedding plane.
+        let open = (1.0 - smoothstep(0.04, 0.22, crumb_crack.x)) * (1.0 - saturation) * detail_fade;
+        let lamina = value_noise_3d(world_pos * vec3<f32>(0.65, 14.0, 0.65) + (macro_3d - 0.5));
+        let deposit = (lamina - 0.5) * fine_fade + (grit.x - 0.5) * micro_fade;
+        let tone = mix(1.10, 1.0, saturation) - 0.54 * open + 0.16 * deposit;
+        soil_albedo = base_albedo * tone * mix(0.84, 1.16, lumps.x) * mix(0.88, 1.12, macro_3d);
+        soil_rough = 0.68 + 0.26 * open;
+        grad_uv = lumps.yz * (0.45 * detail_fade)
+            + mix(crumb_crack.yz * 0.85, grit.yz * 0.32, saturation) * fine_fade;
     } else if (kind == ASH) {
         // Powdery charcoal & soft wood-ash micro-speckles.
         let speck = smoothstep(0.62, 0.88, grit.x * 0.6 + micro_grain.x * 0.4);
@@ -684,7 +690,7 @@ fn evaluate_grass_turf_surface(
 ) -> ProceduralSurface {
     if (geom_n.y < -0.5 || (geom_n.y < 0.5 && fract(world_pos.y) < 0.48)) {
         // Even the longest skirt and its contact shadow end above mid-height.
-        return evaluate_crumbly_soil(5u, ROOT_SOIL, 0.97, world_pos, geom_n,
+        return evaluate_crumbly_soil(5u, 0.0, ROOT_SOIL, 0.97, world_pos, geom_n,
             micro_fade, fine_fade, detail_fade, compute_normal);
     }
     let ff = face_frame(world_pos, geom_n);
@@ -759,7 +765,7 @@ fn evaluate_grass_turf_surface(
     // Side faces: photorealistic organic topsoil underneath a shaggy overhanging
     // grass turf lip with vertical hanging blade fibers and real contact shadow.
     let dirt_surf = evaluate_crumbly_soil(
-        5u,
+        5u, 0.0,
         ROOT_SOIL,
         0.97,
         world_pos,
@@ -1305,6 +1311,7 @@ fn evaluate_masonry_brick_surface(
 /// optional normal perturbation for any voxel surface hit.
 fn evaluate_procedural_surface_ex(
     material: u32,
+    saturation: f32,
     bend: vec2<f32>,
     world_pos: vec3<f32>,
     geom_n: vec3<f32>,
@@ -1423,6 +1430,7 @@ fn evaluate_procedural_surface_ex(
     if (surface_class == 5u || surface_class == TILLED_SOIL || surface_class == CLAY || surface_class == ASH) {
         return evaluate_crumbly_soil(
             surface_class,
+            saturation,
             base_albedo,
             base_roughness,
             world_pos,
@@ -1707,7 +1715,7 @@ fn animal_surface(body: DynamicBodyGpu, material: u32, pos: vec3<f32>, face: vec
 
 // All transport paths use body-local coordinates for moving surfaces.
 fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3<f32>,
-                distance: f32, body_index: u32, need_normal: bool) -> ProceduralSurface {
+                distance: f32, body_index: u32, need_normal: bool, submerged: bool) -> ProceduralSurface {
     var surface: ProceduralSurface;
     if (body_index == SCENE_NO_BODY) {
         let frac = vec3<f32>(params.camera_frac_x, params.camera_frac_y, params.camera_frac_z);
@@ -1732,16 +1740,23 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
             let sway = wind_displacement(pos, normalize(r), params.time_s);
             bend = (sway * basis).xz;
         }
-        surface = evaluate_procedural_surface_ex(material, bend, sample_pos * basis,
+        var wet = 0.0;
+        if (granular_surface(kind)) {
+            if (submerged) {
+                wet = 1.0;
+            } else if (distance < 64.0) {
+                let local = (relative - cell - 0.5) * basis;
+                wet = sediment_saturation(voxel, vec3<i32>(geometric), basis, local, kind)
+                    * (1.0 - smoothstep(48.0, 64.0, distance));
+            }
+        }
+        surface = evaluate_procedural_surface_ex(material, wet, bend, sample_pos * basis,
             geometric * basis, v * basis, distance, need_normal);
-        if (granular_surface(kind) && distance < 64.0) {
-            let local = (relative - cell - 0.5) * basis;
-            let wet = sediment_saturation(voxel, vec3<i32>(geometric), basis, local, kind)
-                * (1.0 - smoothstep(48.0, 64.0, distance));
-            if (wet > 0.0) {
-                surface.albedo = mix(surface.albedo, saturated_albedo(surface.albedo), wet);
-                // A thin water film bridges fine pore relief while larger
-                // grooves and sediment layers still break up its reflection.
+        if (wet > 0.0) {
+            surface.albedo = mix(surface.albedo, saturated_albedo(surface.albedo), wet);
+            // A thin air-water film bridges pore relief on a damp bank.
+            // Fully immersed grains have no second interface above them.
+            if (!submerged) {
                 surface.roughness = mix(surface.roughness, 0.32, wet);
                 surface.normal = normalize(mix(surface.normal, geometric * basis, 0.55 * wet));
             }
@@ -1756,7 +1771,7 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
         if (kind == COAT || kind == WET_TISSUE) {
             surface = animal_surface(body, material, pos, n, view, distance, need_normal);
         } else {
-            surface = evaluate_procedural_surface_ex(material, vec2<f32>(0.0), pos, n, view, distance, need_normal);
+            surface = evaluate_procedural_surface_ex(material, 0.0, vec2<f32>(0.0), pos, n, view, distance, need_normal);
         }
         surface.normal = normalize(quat_rotate(body.rotation, surface.normal));
     }

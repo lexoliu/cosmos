@@ -505,6 +505,7 @@ struct GraphTextures {
     gi_reservoirs_temp: wgpu::Buffer,
     hdr_scratch_view: wgpu::TextureView,
     hdr_scene_view: wgpu::TextureView,
+    underwater_light: wgpu::Buffer,
     bloom_down_views: [wgpu::TextureView; MAX_BLOOM_MIPS],
     bloom_up_views: [wgpu::TextureView; MAX_BLOOM_MIPS - 1],
     gi_view: wgpu::TextureView,
@@ -844,6 +845,13 @@ impl GraphTextures {
             gi_reservoirs_temp,
             hdr_scratch_view,
             hdr_scene_view,
+            underwater_light: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("light reaching the submerged eye"),
+                // WaterLightAccess contains two 16-byte aligned RGB vectors.
+                size: size_of::<[[f32; 4]; 2]>() as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
             bloom_down_views,
             bloom_up_views,
             gi_view,
@@ -887,6 +895,7 @@ struct GraphPipelines {
     restir_di_temporal: wgpu::ComputePipeline,
     restir_di_temporal_layout: wgpu::BindGroupLayout,
     restir_di_spatial: wgpu::ComputePipeline,
+    submerged_material: wgpu::ComputePipeline,
     restir_di_spatial_layout: wgpu::BindGroupLayout,
     shade: wgpu::ComputePipeline,
     shade_layout: wgpu::BindGroupLayout,
@@ -904,6 +913,7 @@ struct GraphPipelines {
     sss: wgpu::ComputePipeline,
     sss_layout: wgpu::BindGroupLayout,
     water: [wgpu::ComputePipeline; 2],
+    underwater_light: wgpu::ComputePipeline,
     water_layout: wgpu::BindGroupLayout,
     volumetric: wgpu::ComputePipeline,
     volumetric_layout: wgpu::BindGroupLayout,
@@ -1072,6 +1082,14 @@ impl GraphPipelines {
             &restir_di_spatial_layout,
             &restir_di_shader,
             "main_spatial",
+        );
+
+        let submerged_material = make_pipeline_entry(
+            device,
+            "graph submerged material",
+            &restir_di_spatial_layout,
+            &restir_di_shader,
+            "submerged_material",
         );
 
         let denoise_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1267,6 +1285,8 @@ impl GraphPipelines {
                 uniform_buffer_entry(6),
                 texture_entry(7, wgpu::TextureSampleType::Float { filterable: true }),
                 sampler_entry(8),
+                texture_entry(9, wgpu::TextureSampleType::Uint),
+                storage_buffer_entry(10, false),
                 texture_entry(21, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_buffer_entry(15, true),
                 storage_buffer_entry(16, true),
@@ -1275,6 +1295,13 @@ impl GraphPipelines {
             ],
         });
         let water = make_medium_pipelines(device, "graph water", &water_layout, &water_shader);
+        let underwater_light = make_pipeline_entry(
+            device,
+            "graph underwater light",
+            &water_layout,
+            &water_shader,
+            "underwater_light",
+        );
         let volumetric_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("graph volumetric bgl"),
             entries: &[
@@ -1460,6 +1487,7 @@ impl GraphPipelines {
             restir_di_temporal,
             restir_di_temporal_layout,
             restir_di_spatial,
+            submerged_material,
             restir_di_spatial_layout,
             shade,
             shade_layout,
@@ -1477,6 +1505,7 @@ impl GraphPipelines {
             sss,
             sss_layout,
             water,
+            underwater_light,
             water_layout,
             volumetric,
             volumetric_layout,
@@ -3832,6 +3861,23 @@ impl ComputePresenter {
                     copy.extent,
                 );
             }
+        } else {
+            dispatch_step(
+                encoder,
+                "submerged_material",
+                &self.graph_pipelines.submerged_material,
+                &bindings.restir_di_spatial,
+                extents.full,
+            );
+        }
+        if self.submerged {
+            dispatch_step(
+                encoder,
+                "underwater_light",
+                &self.graph_pipelines.underwater_light,
+                &bindings.water,
+                (1, 1),
+            );
         }
         dispatch_step(
             encoder,

@@ -597,6 +597,11 @@ impl ComputePresenter {
                     wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
                 ),
                 (
+                    9,
+                    wgpu::BindingResource::TextureView(&self.graph_textures.surface_cache_view),
+                ),
+                (10, self.graph_textures.underwater_light.as_entire_binding()),
+                (
                     21,
                     wgpu::BindingResource::TextureView(self.atmosphere.cloud_light_view()),
                 ),

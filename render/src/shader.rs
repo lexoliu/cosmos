@@ -56,6 +56,8 @@ pub mod sources {
         pub const WATER_WGSL: &str = shader_source!("common/water.wgsl");
         /// `AgX` tone-mapping matrices, curve, and vignette.
         pub const TONEMAP_WGSL: &str = shader_source!("common/tonemap.wgsl");
+        /// Corner visibility for opaque and submerged surfaces.
+        pub(in crate::shader) const VOXEL_AO_WGSL: &str = shader_source!("common/voxel_ao.wgsl");
         /// Shared Cook-Torrance GGX BRDF, solar irradiance, and MIS helpers.
         pub const BRDF_WGSL: &str = shader_source!("common/brdf.wgsl");
         /// Kulla-Conty 32x32 `R16Float` multi-scattering LUT bindings and lookup helpers.
@@ -161,6 +163,7 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/water.wgsl", sources::common::WATER_WGSL),
     ("common/tonemap.wgsl", sources::common::TONEMAP_WGSL),
     ("common/brdf.wgsl", sources::common::BRDF_WGSL),
+    ("common/voxel_ao.wgsl", sources::common::VOXEL_AO_WGSL),
     ("common/kulla_conty.wgsl", sources::common::KULLA_CONTY_WGSL),
     (
         "common/importance_sample.wgsl",

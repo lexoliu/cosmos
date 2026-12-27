@@ -120,14 +120,19 @@ fn material_is_wood_bark(id: u32) -> bool {
 
 /// Normal-incidence reflectance. Dielectrics derive F0 from the index of
 /// refraction; metals reflect their albedo instead.
-fn surface_f0(id: u32, color: vec3<f32>) -> vec3<f32> {
+fn interface_f0(id: u32, color: vec3<f32>, incident_ior: f32) -> vec3<f32> {
     let ior = material_ior_of(id);
-    let dielectric = pow((ior - 1.0) / (ior + 1.0), 2.0);
+    let amplitude = (ior - incident_ior) / (ior + incident_ior);
+    let dielectric = amplitude * amplitude;
     // Bound conductor tint variation by the available reflectance range.
     // A lossless channel stays lossless under surface detail modulation.
     let base = material_albedo_of(id);
     let tint = base + (color - base) * (1.0 - base);
     return mix(vec3<f32>(dielectric), clamp(tint, vec3<f32>(0.0), vec3<f32>(1.0)), material_metallic_of(id));
+}
+
+fn surface_f0(id: u32, color: vec3<f32>) -> vec3<f32> {
+    return interface_f0(id, color, 1.0);
 }
 
 fn material_f0(id: u32) -> vec3<f32> {

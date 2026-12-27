@@ -1176,6 +1176,74 @@ fn central_luminance<const N: usize>(hdr: &[[f32; N]], w: u32, h: u32) -> f32 {
 }
 
 #[test]
+fn submerged_bed_detail_follows_the_reference_when_sand_changes_to_gravel() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut presenter = stepped_water_tank(&gpu);
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, -std::f32::consts::FRAC_PI_2);
+    presenter.set_sun_direction(0.7, 0.55, 0.45);
+    let tracer = ReferenceRenderer::new(d);
+    // Compare local green-channel contrast in a band where both the
+    // incident and returning rays still carry substantial energy.
+    let contrast = |width: u32, green: Vec<f32>| -> Vec<f32> {
+        green
+            .chunks_exact(width as usize)
+            .flat_map(|row| row.windows(3).map(|p| (p[2] - p[0]) / (p[2] + p[0])))
+            .collect()
+    };
+    // Match the on-axis footprint, 1.5 tan(37.5°) underwater and
+    // (0.5 + 2 / 1.333) tan(30°) above the pool, both about 1.15 m.
+    for (y, fov, bounces, spp) in [(15, 75.0, 0, 8), (16, 60.0, 1, 64)] {
+        presenter.set_camera_origin(8, y, -16);
+        presenter.set_camera_fov_degrees(fov);
+        let config = ReferenceConfig::default()
+            .with_resolution(96, 64)
+            .with_spp(spp)
+            .with_max_bounces(bounces);
+        let mut bed = |kind| {
+            let mut palette = water_and_scene_palette();
+            palette[1].albedo_roughness = [0.60, 0.47, 0.31, 0.93];
+            palette[1].subsurface_color_pad[3] = kind;
+            presenter.upload_material_palette(d, q, &palette);
+            // Check the steady path after initial reservoir allocation.
+            let _ = presenter.render_and_readback_hdr_buffer(d, q);
+            let (w, _, live) = presenter.render_and_readback_hdr_buffer(d, q);
+            let reference = tracer
+                .render_presenter_scene(d, q, &presenter, &config)
+                .unwrap();
+            [
+                contrast(w, live.iter().map(|p| p[1]).collect()),
+                contrast(w, reference.pixels.iter().map(|p| p[1]).collect()),
+            ]
+        };
+        let sand = bed(cosmos_render::MATERIAL_FLAG_SAND_RIPPLE);
+        let gravel = bed(cosmos_render::MATERIAL_FLAG_GRAVEL_COBBLE);
+        // Differencing the two materials removes the shared light field.
+        // The change must have structure and agree in position with the tracer.
+        let [actual, expected] = [0, 1].map(|i| {
+            gravel[i]
+                .iter()
+                .zip(&sand[i])
+                .map(|(a, b)| a - b)
+                .collect::<Vec<_>>()
+        });
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        let energy = dot(&actual, &actual);
+        let reference_energy = dot(&expected, &expected);
+        let similarity = dot(&actual, &expected) / (energy * reference_energy).sqrt();
+        assert!(
+            energy > reference_energy * 0.25 && energy < reference_energy * 4.0,
+            "y={y} material contrast energy {energy} vs {reference_energy}"
+        );
+        assert!(
+            similarity > 0.7,
+            "y={y} material contrast similarity {similarity}"
+        );
+    }
+}
+
+#[test]
 fn submerged_motion_tracks_both_beds_and_the_exit_interface() {
     let gpu = shared_test_gpu();
     let (device, queue) = (&gpu.device, &gpu.queue);

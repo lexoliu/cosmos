@@ -234,6 +234,8 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
     var prev_bsdf_pdf = 0.0;
     let submerged_camera = is_liquid_water(material_at_point(ray_origin));
     var submerged = submerged_camera;
+    var footprint_distance = 0.0;
+    var spread = 1.0;
     var water_access: WaterLightAccess;
     if (submerged_camera) {
         water_access = water_light_access(ray_origin, radial_up_at(ray_origin), sun);
@@ -298,6 +300,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             primary_distance = hit.distance;
         }
 
+        footprint_distance += spread * hit.distance;
         let hit_pos = ray_origin + ray_dir * hit.distance;
         let material = hit.material;
         if (is_liquid_water(material) || (submerged && material == 0u)) {
@@ -318,6 +321,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             var outgoing = reflect(ray_dir, face);
             if (transmit) {
                 outgoing = refract(ray_dir, face, n1 / n2);
+                spread *= n1 / n2;
                 submerged = !submerged;
             }
             // The geometric face locates the boundary even when the wave slope
@@ -329,11 +333,11 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
         }
         let metallic = material_metallic_of(material);
         let v = -ray_dir;
-        let surface = evaluate_hit(material, hit_pos - scene_camera_origin(), geometric, v, hit.distance, hit.body_index, true);
+        let surface = evaluate_hit(material, hit_pos - scene_camera_origin(), geometric, v, footprint_distance, hit.body_index, true, submerged);
         let albedo = surface.albedo;
         let roughness = surface.roughness;
         let n = surface.normal;
-        let f0 = surface_f0(material, albedo);
+        let f0 = interface_f0(material, albedo, select(IOR_AIR, IOR_WATER, submerged));
 
         // Self-emission at every bounce illuminates neighbouring voxels via path transport.
         let emission = albedo * material_emission_of(material);

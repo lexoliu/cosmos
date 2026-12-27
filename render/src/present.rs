@@ -4622,13 +4622,16 @@ impl ComputePresenter {
     /// Capture a high-quality path-traced reference frame of the currently
     /// loaded scene, camera, material palette, and planet impostors (used by
     /// Screenshot Mode and reference validation).
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the reference image could not be fully accumulated or read.
     pub fn capture_reference_screenshot(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         config: &ReferenceConfig,
-    ) -> LinearHdrImage {
+    ) -> Result<LinearHdrImage, crate::reference::ReferenceError> {
         let renderer = ReferenceRenderer::new(device);
         renderer.render_presenter_scene(device, queue, self, config)
     }
@@ -4880,8 +4883,14 @@ impl GpuContext {
     }
     /// Render the active world through the built-in `REFERENCE_MODE` compute
     /// path tracer for pause-menu Screenshot Mode.
-    #[must_use]
-    pub fn capture_reference_screenshot(&self, config: &ReferenceConfig) -> LinearHdrImage {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the reference image could not be fully accumulated or read.
+    pub fn capture_reference_screenshot(
+        &self,
+        config: &ReferenceConfig,
+    ) -> Result<LinearHdrImage, crate::reference::ReferenceError> {
         self.presenter
             .capture_reference_screenshot(&self.device, &self.queue, config)
     }

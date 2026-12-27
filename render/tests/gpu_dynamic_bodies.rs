@@ -905,7 +905,9 @@ fn reference_pathtracer_renders_rotated_dynamic_voxel_body_with_normals_and_shad
         enable_aerial_perspective: true,
         exposure: 1.0,
     };
-    let ref_img = reference.render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &cfg);
+    let ref_img = reference
+        .render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &cfg)
+        .expect("complete reference frame");
     drop(gpu);
     assert!(ref_img.all_finite());
 

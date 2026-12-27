@@ -434,8 +434,9 @@ fn relief_moves_the_horizon_and_surface_data_expires_when_the_planet_changes() {
         .with_resolution(w, h)
         .with_spp(1)
         .with_max_bounces(1);
-    let traced =
-        cosmos_render::ReferenceRenderer::new(d).render_presenter_scene(d, q, &presenter, &config);
+    let traced = cosmos_render::ReferenceRenderer::new(d)
+        .render_presenter_scene(d, q, &presenter, &config)
+        .expect("complete reference frame");
     let low = mean_rgb(&frame, w, 20, 42, 34, 50);
     let east = mean_rgb(&frame, w, 64, 30, 76, 34);
     let west = mean_rgb(&frame, w, 20, 30, 32, 34);
@@ -492,18 +493,20 @@ fn clouds_cumulus_weather_map_and_multi_scattering() {
     let clear_mean = beside_disc(&clear_hdr);
     let renderer = ReferenceRenderer::new(&gpu.device);
     let reference = |scene: &ComputePresenter| {
-        let sky = renderer.render_presenter_scene(
-            &gpu.device,
-            &gpu.queue,
-            scene,
-            &ReferenceConfig {
-                width: w,
-                height: 64,
-                spp: 1,
-                max_bounces: 0,
-                ..ReferenceConfig::default()
-            },
-        );
+        let sky = renderer
+            .render_presenter_scene(
+                &gpu.device,
+                &gpu.queue,
+                scene,
+                &ReferenceConfig {
+                    width: w,
+                    height: 64,
+                    spp: 1,
+                    max_bounces: 0,
+                    ..ReferenceConfig::default()
+                },
+            )
+            .expect("complete reference frame");
         sky.pixels
             .iter()
             .map(|&[r, g, b]| [r, g, b, 1.0])
@@ -583,18 +586,20 @@ fn passing_cloud_shades_the_ground_and_clears_without_stale_light() {
         scene.upload_weather_map(d, q, 8, 8, &[weather; 64]);
         scene.reset_temporal_history();
         let (w, h, pixels) = scene.render_and_readback_hdr_buffer(d, q);
-        let reference = renderer.render_presenter_scene(
-            d,
-            q,
-            scene,
-            &ReferenceConfig {
-                width: w,
-                height: h,
-                spp: 1,
-                max_bounces: 1,
-                ..ReferenceConfig::default()
-            },
-        );
+        let reference = renderer
+            .render_presenter_scene(
+                d,
+                q,
+                scene,
+                &ReferenceConfig {
+                    width: w,
+                    height: h,
+                    spp: 1,
+                    max_bounces: 1,
+                    ..ReferenceConfig::default()
+                },
+            )
+            .expect("complete reference frame");
         [
             mean_rgb(&pixels, w, 24, 16, 40, 32)[1],
             mean_rgb(&reference.pixels, w, 24, 16, 40, 32)[1],
@@ -652,15 +657,17 @@ fn rotated_camera_agrees_on_pick_primary_rays_history_and_reference() {
         (16, 20, 16, 19)
     );
     let (_, _, primary) = p.render_and_readback_hdr_shaded(d, q);
-    let reference = ReferenceRenderer::new(d).render_presenter_scene(
-        d,
-        q,
-        &p,
-        &ReferenceConfig::default()
-            .with_resolution(64, 64)
-            .with_spp(2)
-            .with_max_bounces(1),
-    );
+    let reference = ReferenceRenderer::new(d)
+        .render_presenter_scene(
+            d,
+            q,
+            &p,
+            &ReferenceConfig::default()
+                .with_resolution(64, 64)
+                .with_spp(2)
+                .with_max_bounces(1),
+        )
+        .expect("complete reference frame");
     for rgb in [
         mean_rgb(&primary, 64, 31, 31, 33, 33),
         mean_rgb(&reference.pixels, 64, 31, 31, 33, 33),
@@ -903,7 +910,9 @@ fn partial_water_refracts_only_below_the_free_surface() {
         presenter.set_camera_offset(0.5, height, 0.5);
         presenter.reset_temporal_history();
         let (w, h, live) = presenter.render_and_readback_hdr_buffer(d, q);
-        let traced = reference_renderer.render_presenter_scene(d, q, &presenter, &config);
+        let traced = reference_renderer
+            .render_presenter_scene(d, q, &presenter, &config)
+            .expect("complete reference frame");
         assert!(traced.all_finite());
         [
             central_luminance(&live, w, h),
@@ -955,7 +964,9 @@ fn water_wets_a_sand_bank_higher_than_gravel_and_rises_further_in_low_gravity() 
         });
         presenter.reset_temporal_history();
         let (w, h, live) = presenter.render_and_readback_hdr_shaded(d, q);
-        let traced = reference.render_presenter_scene(d, q, &presenter, &config);
+        let traced = reference
+            .render_presenter_scene(d, q, &presenter, &config)
+            .expect("complete reference frame");
         [
             central_luminance(&live, w, h),
             central_luminance(&traced.pixels, w, h),
@@ -1111,8 +1122,9 @@ fn water_flat_waves_fresnel_depth_refraction_and_tir() {
         .with_resolution(w, h)
         .with_spp(32)
         .with_max_bounces(5);
-    let reference =
-        path_tracer.render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &config);
+    let reference = path_tracer
+        .render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &config)
+        .expect("complete reference frame");
     assert!(reference.all_finite());
     let near = mean_rgb(&reference.pixels, w, 14, 24, 38, 48);
     let far = mean_rgb(&reference.pixels, w, 58, 24, 82, 48);
@@ -1137,8 +1149,9 @@ fn water_flat_waves_fresnel_depth_refraction_and_tir() {
     let glints = [(0.0, -horizontal), (horizontal, 0.0)].map(|(x, z)| {
         presenter.set_sun_direction(x, elevation, z);
         let (_, _, hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
-        let traced =
-            path_tracer.render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &config);
+        let traced = path_tracer
+            .render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &config)
+            .expect("complete reference frame");
         [
             central_luminance(&hdr, w, h),
             central_luminance(&traced.pixels, w, h),

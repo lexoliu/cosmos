@@ -1113,7 +1113,9 @@ fn porous_foliage_transparency_dappled_shadows_and_wind_sway() {
         .with_spp(2)
         .with_max_bounces(0);
     let snapshot = |p: &ComputePresenter| {
-        reference.render_presenter_scene(&gpu.device, &gpu.queue, p, &config)
+        reference
+            .render_presenter_scene(&gpu.device, &gpu.queue, p, &config)
+            .expect("complete reference frame")
     };
     let still = snapshot(&presenter);
     presenter.set_time_s(1.35);

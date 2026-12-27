@@ -31,15 +31,19 @@ struct ReferenceParams {
     seed: u32,
     /// Non-zero applies aerial perspective extinction + in-scatter on primary hits.
     enable_aerial_perspective: u32,
-    _pad0: u32,
-    _pad1: u32,
+    first_group: u32,
+    groups_per_row: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 //!include "common/scene.wgsl"
 @group(0) @binding(2) var<uniform> ref_params: ReferenceParams;
-/// Progressive linear-HDR accumulation buffer: rgb = radiance sum, a = sample count.
-@group(0) @binding(3) var<storage, read_write> accum_radiance: array<vec4<f32>>;
+struct PixelSum {
+    radiance: vec3<f32>,
+    samples: u32,
+}
+
+@group(0) @binding(3) var<storage, read_write> accum_radiance: array<PixelSum>;
 @group(0) @binding(4) var<storage, read> planet_impostors: array<PlanetImpostor>;
 
 //!include "common/camera.wgsl"
@@ -429,18 +433,26 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= params.width || gid.y >= params.height) {
+fn main(@builtin(workgroup_id) group_id: vec3<u32>,
+        @builtin(local_invocation_id) lane: vec3<u32>) {
+    // The RNG, projection and accumulation always use absolute pixel coordinates.
+    let index = ref_params.first_group + group_id.x;
+    let tile = vec2<u32>(index % ref_params.groups_per_row, index / ref_params.groups_per_row);
+    let pixel = 8u * tile + lane.xy;
+    if (pixel.x >= params.width || pixel.y >= params.height) {
         return;
     }
 
-    let pixel_idx = gid.y * params.width + gid.x;
-    var acc = select(accum_radiance[pixel_idx], vec4<f32>(0.0), ref_params.sample_index == 0u);
-
+    let pixel_idx = pixel.y * params.width + pixel.x;
+    var acc: PixelSum;
+    if (ref_params.sample_index != 0u) {
+        acc = accum_radiance[pixel_idx];
+    }
     let count = max(ref_params.samples_per_dispatch, 1u);
     for (var s = 0u; s < count; s += 1u) {
-        let sample_radiance = trace_path(gid.xy, ref_params.sample_index + s);
-        acc = vec4<f32>(acc.rgb + sample_radiance, acc.a + 1.0);
+        let sample_radiance = trace_path(pixel, ref_params.sample_index + s);
+        acc.radiance += sample_radiance;
+        acc.samples += 1u;
     }
 
     accum_radiance[pixel_idx] = acc;

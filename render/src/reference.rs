@@ -40,7 +40,7 @@ pub struct ReferenceConfig {
     pub spp: u32,
     /// Maximum indirect bounce depth (`0` = direct + emission only).
     pub max_bounces: u32,
-    /// Samples traced per GPU dispatch to bound individual command-buffer duration.
+    /// Maximum samples per pixel in a dispatch, subject to the total path budget.
     pub samples_per_dispatch: u32,
     /// Deterministic RNG seed.
     pub seed: u32,
@@ -598,8 +598,8 @@ struct ReferenceParams {
     total_samples: u32,
     seed: u32,
     enable_aerial_perspective: u32,
-    _pad0: u32,
-    _pad1: u32,
+    first_group: u32,
+    groups_per_row: u32,
 }
 
 /// Borrowed atmospheric, weather and celestial textures bound to [`ReferenceRenderer`].
@@ -677,41 +677,86 @@ pub struct ReferenceRenderer {
     empty_dynamic_s64: wgpu::Buffer,
 }
 
+/// A reference frame is usable only when every pixel completed the requested paths.
+#[derive(Debug, thiserror::Error)]
+pub enum ReferenceError {
+    /// The device did not complete the reference commands.
+    #[error("reference submission failed ({0})")]
+    Submission(#[from] wgpu::PollError),
+    /// The device could not map the accumulation buffer.
+    #[error("could not map reference radiance ({0})")]
+    Mapping(#[from] wgpu::BufferAsyncError),
+    /// The submission completed without delivering its mapping result.
+    #[error("reference readback did not complete ({0})")]
+    Readback(#[from] flume::TryRecvError),
+    /// At least one pixel did not receive the requested samples.
+    #[error("reference pixel {pixel} has {actual} of {expected} samples")]
+    SampleCount {
+        /// Row-major index of the first incomplete pixel.
+        pixel: usize,
+        /// Paths that reached the accumulation buffer.
+        actual: u32,
+        /// Paths requested per pixel.
+        expected: u32,
+    },
+    /// A path produced invalid radiance.
+    #[error("non-finite radiance at reference pixel {pixel}")]
+    NonFinite {
+        /// Row-major index of the first non-finite pixel.
+        pixel: usize,
+    },
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PixelSum {
+    radiance: [f32; 3],
+    samples: u32,
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "linear radiance is accumulated in f32"
+)]
+fn resolve_pixels(sums: &[PixelSum], expected: u32) -> Result<Vec<[f32; 3]>, ReferenceError> {
+    let inv = 1.0 / expected as f32;
+    sums.iter()
+        .enumerate()
+        .map(|(pixel, sum)| {
+            if sum.samples != expected {
+                return Err(ReferenceError::SampleCount {
+                    pixel,
+                    actual: sum.samples,
+                    expected,
+                });
+            }
+            if !sum.radiance.into_iter().all(f32::is_finite) {
+                return Err(ReferenceError::NonFinite { pixel });
+            }
+            Ok(sum.radiance.map(|channel| channel * inv))
+        })
+        .collect()
+}
+
 fn readback_accum_buffer(
     device: &wgpu::Device,
     readback: &wgpu::Buffer,
-    width: u32,
-    height: u32,
-) -> LinearHdrImage {
+    config: &ReferenceConfig,
+) -> Result<LinearHdrImage, ReferenceError> {
     let slice = readback.slice(..);
-    let mapped = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let mapped_clone = mapped.clone();
+    let (send, recv) = flume::bounded(1);
     slice.map_async(wgpu::MapMode::Read, move |result| {
-        *mapped_clone
-            .lock()
-            .expect("reference readback callback lock poisoned") = Some(result);
+        let _ = send.try_send(result);
     });
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    mapped
-        .lock()
-        .expect("reference readback result lock poisoned")
-        .take()
-        .expect("reference readback callback did not run")
-        .expect("reference readback failed");
-
-    let raw_bytes = slice.get_mapped_range();
-    let accum: &[[f32; 4]] = cast_slice(&raw_bytes);
-    let pixels = accum
-        .iter()
-        .map(|&v| {
-            let inv = 1.0 / v[3].max(1.0);
-            [v[0] * inv, v[1] * inv, v[2] * inv]
-        })
-        .collect();
-    drop(raw_bytes);
+    device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        // Offline screenshots can have hundreds of paths per output pixel.
+        timeout: Some(std::time::Duration::from_mins(25)),
+    })?;
+    recv.try_recv()??;
+    let pixels = resolve_pixels(cast_slice(&slice.get_mapped_range()), config.spp.max(1));
     readback.unmap();
-
-    LinearHdrImage::new(width, height, pixels)
+    Ok(LinearHdrImage::new(config.width, config.height, pixels?))
 }
 
 fn create_empty_atmosphere_fallbacks(
@@ -877,8 +922,11 @@ impl ReferenceRenderer {
     ///
     /// # Panics
     ///
-    /// Panics if `config.width == 0`, `config.height == 0`, or GPU readback fails.
-    #[must_use]
+    /// Panics if either output dimension is zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ReferenceError`] if readback fails or radiance is incomplete.
     pub fn render_buffers(
         &self,
         device: &wgpu::Device,
@@ -886,7 +934,7 @@ impl ReferenceRenderer {
         config: &ReferenceConfig,
         camera: &ReferenceCamera,
         buffers: ReferenceSceneBuffers<'_>,
-    ) -> LinearHdrImage {
+    ) -> Result<LinearHdrImage, ReferenceError> {
         let params = Params::for_reference(config.width, config.height, camera, config.exposure);
         self.render_local(device, queue, config, &params, buffers)
     }
@@ -902,18 +950,23 @@ impl ReferenceRenderer {
         config: &ReferenceConfig,
         params: &Params,
         buffers: ReferenceSceneBuffers<'_>,
-    ) -> LinearHdrImage {
+    ) -> Result<LinearHdrImage, ReferenceError> {
+        // Each 8x8 workgroup traces 64 paths per sample. At 128K paths,
+        // long diffuse chains in the ice habitat left incomplete tiles on
+        // M2 Max. Keep half that load, filling the GPU with independent
+        // pixels before running more than one path in a single invocation.
+        const GROUPS_PER_SUBMISSION: u32 = 256 * 256 / (8 * 8);
+
         assert!(
             config.width > 0 && config.height > 0,
             "resolution must be positive"
         );
         let total_samples = config.spp.max(1);
-        let batch_size = config.samples_per_dispatch.max(1);
 
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(params));
 
         let pixel_count = (config.width as usize) * (config.height as usize);
-        let accum_bytes = (pixel_count * std::mem::size_of::<[f32; 4]>()) as u64;
+        let accum_bytes = (pixel_count * std::mem::size_of::<PixelSum>()) as u64;
 
         let accum_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("reference accum radiance"),
@@ -1027,56 +1080,67 @@ impl ReferenceRenderer {
             ],
         });
 
-        let workgroups_x = config.width.div_ceil(8);
-        let workgroups_y = config.height.div_ceil(8);
+        let groups_per_row = config.width.div_ceil(8);
+        let total_groups = groups_per_row * config.height.div_ceil(8);
+        let batch_size = config
+            .samples_per_dispatch
+            .clamp(1, (GROUPS_PER_SUBMISSION / total_groups).max(1));
 
         let mut sample_index = 0u32;
         while sample_index < total_samples {
             let batch = batch_size.min(total_samples - sample_index);
-            let ref_params = ReferenceParams {
-                max_bounces: config.max_bounces,
-                sample_index,
-                samples_per_dispatch: batch,
-                total_samples,
-                seed: config.seed,
-                enable_aerial_perspective: u32::from(config.enable_aerial_perspective),
-                _pad0: 0,
-                _pad1: 0,
-            };
-            queue.write_buffer(&self.ref_params_buffer, 0, bytemuck::bytes_of(&ref_params));
+            let mut first_group = 0;
+            while first_group < total_groups {
+                let count = GROUPS_PER_SUBMISSION.min(total_groups - first_group);
+                let ref_params = ReferenceParams {
+                    max_bounces: config.max_bounces,
+                    sample_index,
+                    samples_per_dispatch: batch,
+                    total_samples,
+                    seed: config.seed,
+                    enable_aerial_perspective: u32::from(config.enable_aerial_perspective),
+                    first_group,
+                    groups_per_row,
+                };
+                queue.write_buffer(&self.ref_params_buffer, 0, bytemuck::bytes_of(&ref_params));
 
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("reference pathtrace encoder"),
-            });
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("reference pathtrace pass"),
-                    timestamp_writes: None,
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("reference pathtrace encoder"),
                 });
-                cpass.set_pipeline(&self.pipeline);
-                cpass.set_bind_group(0, &bind_group, &[]);
-                cpass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
+                {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("reference pathtrace pass"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_pipeline(&self.pipeline);
+                    cpass.set_bind_group(0, &bind_group, &[]);
+                    cpass.dispatch_workgroups(count, 1, 1);
+                }
+                first_group += count;
+                if sample_index + batch == total_samples && first_group == total_groups {
+                    encoder.copy_buffer_to_buffer(&accum_buffer, 0, &readback, 0, accum_bytes);
+                }
+                queue.submit(Some(encoder.finish()));
             }
-            if sample_index + batch >= total_samples {
-                encoder.copy_buffer_to_buffer(&accum_buffer, 0, &readback, 0, accum_bytes);
-            }
-            queue.submit(Some(encoder.finish()));
             sample_index += batch;
         }
 
-        readback_accum_buffer(device, &readback, config.width, config.height)
+        readback_accum_buffer(device, &readback, config)
     }
 
     /// Render the exact scene, camera, material palette, and planet impostors
     /// currently loaded in `presenter` through the path-traced reference mode.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ReferenceError`] if readback fails or radiance is incomplete.
     pub fn render_presenter_scene(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         presenter: &ComputePresenter,
         config: &ReferenceConfig,
-    ) -> LinearHdrImage {
+    ) -> Result<LinearHdrImage, ReferenceError> {
         let atmo = presenter.atmosphere_system();
         let atmosphere = (!atmo.is_lut_dirty()).then(|| ReferenceAtmosphereBuffers {
             params_buffer: atmo.params_buffer(),
@@ -1113,7 +1177,10 @@ impl ReferenceRenderer {
     /// # Panics
     ///
     /// Panics if `scene.palette` is empty or `config` dimensions are zero.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ReferenceError`] if readback fails or radiance is incomplete.
     pub fn render_scene_words(
         &self,
         device: &wgpu::Device,
@@ -1121,7 +1188,7 @@ impl ReferenceRenderer {
         config: &ReferenceConfig,
         camera: &ReferenceCamera,
         scene: ReferenceSceneData<'_>,
-    ) -> LinearHdrImage {
+    ) -> Result<LinearHdrImage, ReferenceError> {
         assert!(
             !scene.palette.is_empty(),
             "material palette must have at least the empty material"
@@ -1242,6 +1309,10 @@ impl SnapshotTest {
     ///
     /// When `UPDATE_GOLDEN=1` is set in the environment, also writes a lossless
     /// `AgX`-tonemapped PNG reference baseline under `tests/golden/{name}.png`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the reference frame cannot be read in full.
     #[must_use]
     pub fn run(
         &self,
@@ -1267,7 +1338,9 @@ impl SnapshotTest {
             enable_aerial_perspective: true,
             exposure: self.exposure,
         };
-        let reference_hdr = reference.render_presenter_scene(device, queue, presenter, &ref_config);
+        let reference_hdr = reference
+            .render_presenter_scene(device, queue, presenter, &ref_config)
+            .expect("complete reference frame");
 
         if std::env::var("UPDATE_GOLDEN").is_ok_and(|v| v == "1") {
             let golden_path = PathBuf::from("tests/golden").join(format!("{}.png", self.name));
@@ -1398,6 +1471,34 @@ mod tests {
         let png = encode_rgb8_png(300, 100, &rgb);
         assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    }
+
+    #[test]
+    fn a_missing_tile_is_distinct_from_a_black_surface() {
+        use super::{PixelSum, ReferenceError, resolve_pixels};
+        let black = PixelSum {
+            radiance: [0.0; 3],
+            samples: 8,
+        };
+        assert_eq!(
+            resolve_pixels(&[black], 8).unwrap()[0].map(f32::to_bits),
+            [0; 3]
+        );
+        for samples in [0, 4, 9] {
+            let missing = PixelSum { samples, ..black };
+            assert!(matches!(
+                resolve_pixels(&[black, missing], 8),
+                Err(ReferenceError::SampleCount { pixel: 1, expected: 8, actual }) if actual == samples
+            ));
+        }
+        let invalid = PixelSum {
+            radiance: [0.0, f32::NAN, 0.0],
+            ..black
+        };
+        assert!(matches!(
+            resolve_pixels(&[invalid], 8),
+            Err(ReferenceError::NonFinite { pixel: 0 })
+        ));
     }
 
     #[test]

@@ -1066,14 +1066,11 @@ fn senses_enforce_fov_wall_acoustic_attenuation_wind_rain_scent_photophobia_and_
     );
 
     for _ in 0..20 {
-        dry_trails.step_decay(0.01, ScentEnvironment::default());
-        rainy_trails.step_decay(
-            0.01,
-            ScentEnvironment {
-                wind_velocity_mps: Vec3::ZERO,
-                rain_intensity: 1.0,
-            },
-        );
+        dry_trails.step_decay(0.01, |_| ScentEnvironment::default());
+        rainy_trails.step_decay(0.01, |_| ScentEnvironment {
+            wind_velocity_mps: Vec3::ZERO,
+            rain_intensity: 1.0,
+        });
     }
     let dry_strength = dry_trails.samples().front().map_or(0.0, |s| s.strength);
     let rainy_strength = rainy_trails.samples().front().map_or(0.0, |s| s.strength);
@@ -1138,8 +1135,8 @@ fn melee_damage_mitigates_against_target_armor_never_attacker_armor() {
     let rep_a = manager.step_tick(
         1,
         0.05,
-        1.0,
-        ScentEnvironment::default(),
+        glam::Vec3::Y,
+        |_| ScentEnvironment::default(),
         &[unarmoured_player],
         &mut world,
         &mats,
@@ -1168,8 +1165,8 @@ fn melee_damage_mitigates_against_target_armor_never_attacker_armor() {
     let rep_b = manager.step_tick(
         2,
         0.05,
-        1.0,
-        ScentEnvironment::default(),
+        glam::Vec3::Y,
+        |_| ScentEnvironment::default(),
         &[armoured_player],
         &mut world,
         &mats,

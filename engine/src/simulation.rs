@@ -75,6 +75,24 @@ pub struct AuthoritativeSimulation {
     pub power_grid: PowerGridState,
 }
 
+/// Sample the same tangent flow for weather effects and olfactory range.
+pub(crate) fn surface_wind(
+    weather: &WeatherState,
+    planet: &PlanetDef,
+    position: WorldPos,
+) -> glam::Vec3 {
+    if !planet.has_atmosphere || planet.altitude_m(position) >= planet.atmosphere_height {
+        return glam::Vec3::ZERO;
+    }
+    let up = crate::power_net::local_radial_up(position, planet.center);
+    let coord = position.to_chunk_and_local().0;
+    let wind = weather.wind.get(&coord).copied().unwrap_or_else(|| {
+        let params = AuthoritativeSimulation::weather_planet_params(planet);
+        planetary_circulation_wind(up, params.spin_axis(), params)
+    });
+    wind - up * wind.dot(up)
+}
+
 impl AuthoritativeSimulation {
     /// Builds a fresh authoritative simulation state from compiled material definitions.
     ///
@@ -140,16 +158,7 @@ impl AuthoritativeSimulation {
     /// Local horizontal wind in m/s, including large-scale circulation before the first update.
     #[must_use]
     pub fn surface_wind(&self, planet: &PlanetDef, position: WorldPos) -> glam::Vec3 {
-        if !planet.has_atmosphere || planet.altitude_m(position) >= planet.atmosphere_height {
-            return glam::Vec3::ZERO;
-        }
-        let up = crate::power_net::local_radial_up(position, planet.center);
-        let coord = position.to_chunk_and_local().0;
-        let wind = self.weather.wind.get(&coord).copied().unwrap_or_else(|| {
-            let params = Self::weather_planet_params(planet);
-            planetary_circulation_wind(up, params.spin_axis(), params)
-        });
-        wind - up * wind.dot(up)
+        surface_wind(&self.weather, planet, position)
     }
 
     /// Wakes all local voxel simulation subsystems affected by a mutation inside `coord`.

@@ -6871,6 +6871,7 @@ impl InGameSession {
         let steps = self.fauna.step(
             &HabitatTick {
                 world: &self.world,
+                weather: &self.simulation.weather,
                 planet: &self.active_planet,
                 materials: &self.materials,
                 items: &self.items,

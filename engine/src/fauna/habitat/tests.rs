@@ -19,6 +19,7 @@ struct Habitat {
     materials: MaterialRegistry,
     items: ItemRegistry,
     behaviour: HabitatBehaviour,
+    weather: WeatherState,
 }
 
 impl Habitat {
@@ -40,6 +41,7 @@ impl Habitat {
             materials: assets::materials(),
             items: assets::items(),
             behaviour,
+            weather: WeatherState::new(),
         }
     }
 
@@ -53,6 +55,7 @@ impl Habitat {
         self.behaviour.step(
             &HabitatTick {
                 world: &self.world,
+                weather: &self.weather,
                 planet: &self.planet,
                 materials: &self.materials,
                 items: &self.items,
@@ -103,6 +106,49 @@ fn player(position: WorldPos) -> FaunaPlayerTarget {
         position,
         armor: 0.0,
     }
+}
+
+#[test]
+fn scent_washes_out_at_the_track_and_wind_is_tangent_at_the_animal() {
+    let mut env = Habitat::new("start");
+    let params = crate::AuthoritativeSimulation::weather_planet_params(&env.planet);
+    let dry = WorldPos {
+        x: 0,
+        y: env.planet.radius,
+        z: 0,
+    };
+    let wet = WorldPos {
+        x: env.planet.radius,
+        y: 0,
+        z: 0,
+    };
+    env.weather.set_cloud_water_at_dir(
+        glam::Vec3::X,
+        params.spin_axis(),
+        2.0 * params.saturation_threshold_kg_m2,
+    );
+    // The updraft over the storm cannot carry a scent along the ground.
+    env.weather
+        .wind
+        .insert(wet.to_chunk_and_local().0, glam::Vec3::new(9.0, 4.0, 0.0));
+    assert_eq!(
+        scent_field(&env.planet, &env.weather)(wet).wind_velocity_mps,
+        glam::Vec3::Y * 4.0
+    );
+    env.behaviour.tracks.deposit(1, dry, 0);
+    env.behaviour.tracks.deposit(2, wet, 0);
+    for tick in 1..=20 {
+        let _ = env.step(tick, 20, &[], &[]);
+    }
+    let tracks = env.behaviour.tracks.samples();
+    assert!((tracks[0].strength - 0.9).abs() < 1e-5);
+    assert!((tracks[1].strength - 0.5).abs() < 1e-5);
+    for tick in 21..=40 {
+        let _ = env.step(tick, 20, &[], &[]);
+    }
+    let tracks = env.behaviour.tracks.samples();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].pos, dry);
 }
 
 #[test]

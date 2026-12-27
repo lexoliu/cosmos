@@ -328,7 +328,9 @@ CreatureSenses {
 
 **Hearing**: the creature detects sound events (player footsteps, block breaking, explosions) within `hearing_range_m`. Range is attenuated by intervening solid voxels using `MaterialDef.sound_absorption` — a creature behind a thick stone wall hears far less than one in open air. Reuses the same acoustic data as spec 06.
 
-**Smell**: trail-based. Players leave an invisible "scent trail" (a sparse `VecDeque<WorldPos>` of recent positions, decaying over time). Creatures with `smell_range_m > 0` detect and follow this trail. Rain (fluid from above) accelerates trail decay. Wind direction biases smell detection range.
+**Smell** uses a sparse trail of player positions. Each sample fades according to precipitation at its own location, from the dry rate up to five times that rate in driving rain. Creatures with `smell_range_m > 0` follow the trail with their range biased by the local wind projected onto the tangent plane at the observer.
+
+**Daylight** follows the planet’s rotation and the Sun’s elevation above each animal’s local horizon. Animals on opposite sides of a planet can enter their nocturnal and diurnal routines at the same tick.
 
 **Light sensitivity**: creatures with high `light_sensitivity` avoid voxels with light level above a threshold. Light level is estimated by upward ray cast (same as agriculture light check) plus nearby emissive voxel detection. Torches and campfires repel photophobic creatures.
 

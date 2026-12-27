@@ -545,16 +545,19 @@ impl ScentTrailStore {
     }
 
     /// Advances scent decay by one tick; rain accelerates decay proportionally (`specs/04b`).
-    pub fn step_decay(&mut self, base_decay_per_tick: f32, env: ScentEnvironment) {
-        let rain_multiplier = env.rain_intensity.clamp(0.0, 1.0).mul_add(4.0, 1.0);
-        let delta = base_decay_per_tick.max(0.0) * rain_multiplier;
-        for sample in &mut self.samples {
-            sample.strength = (sample.strength - delta).max(0.0);
-        }
-        while self.samples.front().is_some_and(|s| s.strength <= 1e-4) {
-            self.samples.pop_front();
-        }
-        self.samples.retain(|s| s.strength > 1e-4);
+    pub fn step_decay(
+        &mut self,
+        base_decay_per_tick: f32,
+        scent_at: impl Fn(WorldPos) -> ScentEnvironment,
+    ) {
+        let base = base_decay_per_tick.max(0.0);
+        self.samples.retain_mut(|sample| {
+            let rain = scent_at(sample.pos).rain_intensity.clamp(0.0, 1.0);
+            // Driving rain erases tracks five times as fast as dry air.
+            let delta = base * rain.mul_add(4.0, 1.0);
+            sample.strength -= delta;
+            sample.strength > 1e-4
+        });
     }
 
     /// Returns read-only view of active scent samples.

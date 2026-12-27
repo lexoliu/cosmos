@@ -566,8 +566,8 @@ impl FaunaManager {
         &mut self,
         tick: u64,
         dt_seconds: f32,
-        ambient_sky_light: f32,
-        scent_env: ScentEnvironment,
+        sun_direction: Vec3,
+        scent_at: impl Fn(WorldPos) -> ScentEnvironment,
         players: &[FaunaPlayerTarget],
         world: &mut VoxelWorld,
         materials: &MaterialRegistry,
@@ -579,7 +579,7 @@ impl FaunaManager {
 
         // 2. Decay scent trails (accelerated by rain).
         self.scent_trails
-            .step_decay(habitat::SCENT_DECAY_PER_SECOND * dt_seconds, scent_env);
+            .step_decay(habitat::SCENT_DECAY_PER_SECOND * dt_seconds, &scent_at);
 
         // 3. Advance two-level JPS pathfinding within the strict round-robin global budget.
         let pathfinding = self.pathfinder.step_tick(world, materials, frame);
@@ -596,7 +596,6 @@ impl FaunaManager {
             .map(|c| (c.id, c.def.name.clone(), c.position))
             .collect();
         let sounds = std::mem::take(&mut self.pending_sounds);
-        let is_nighttime = ambient_sky_light <= 0.0;
 
         // 4. Evaluate LOD-scheduled creatures in deterministic sorted CreatureId order.
         let creature_ids: Vec<u64> = self.creatures.keys().copied().collect();
@@ -610,6 +609,11 @@ impl FaunaManager {
                 continue;
             }
             report.ai_evaluated_count += 1;
+            let ambient_sky_light = crate::power_net::local_solar_sky_light(
+                entity.position,
+                frame.planet_center,
+                sun_direction,
+            );
             let mut ctx = habitat::Observation {
                 tick,
                 world,
@@ -617,9 +621,9 @@ impl FaunaManager {
                 players,
                 sounds: &sounds,
                 scent_trails: &self.scent_trails,
-                scent_env,
+                scent_env: scent_at(entity.position),
                 ambient_sky_light,
-                is_nighttime,
+                is_nighttime: ambient_sky_light <= 0.0,
                 seed: self.world_seed,
                 hz: crate::TICK_RATE_HZ,
                 frame: *frame,

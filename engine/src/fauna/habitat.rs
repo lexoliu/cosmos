@@ -10,6 +10,7 @@ use cosmos_core::item::ItemRegistry;
 use cosmos_core::material::MaterialRegistry;
 use cosmos_core::voxel::Voxel;
 use cosmos_planet::{GameWorld, PlanetDef};
+use cosmos_simulate::WeatherState;
 use cosmos_voxel::VoxelWorld;
 
 use super::senses::{EyePoint, evaluate_sight_from};
@@ -309,6 +310,26 @@ impl HabitatState {
     }
 }
 
+/// Wind affects the observer. Precipitation washes each scent sample where
+/// it was left, even when the animal is tracking from a different climate.
+pub(crate) fn scent_field<'a>(
+    planet: &'a PlanetDef,
+    weather: &'a WeatherState,
+) -> impl Fn(WorldPos) -> ScentEnvironment + 'a {
+    let params = crate::AuthoritativeSimulation::weather_planet_params(planet);
+    let pole = params.spin_axis();
+    move |pos| {
+        let up = crate::power_net::local_radial_up(pos, planet.center);
+        let saturation = weather.cloud_water_at_dir(up, pole) / params.saturation_threshold_kg_m2;
+        ScentEnvironment {
+            wind_velocity_mps: crate::simulation::surface_wind(weather, planet, pos),
+            // The cloud field spans clear to saturated at 0..1. The next
+            // column of excess water spans drizzle to driving rain.
+            rain_intensity: (saturation - 1.0).clamp(0.0, 1.0),
+        }
+    }
+}
+
 /// The world and connected players at the beginning of an authoritative tick.
 #[derive(Debug)]
 pub struct HabitatTick<'a> {
@@ -316,6 +337,8 @@ pub struct HabitatTick<'a> {
     pub world: &'a GameWorld,
     /// Planet providing gravity, climate and daylight.
     pub planet: &'a PlanetDef,
+    /// Immutable local circulation and cloud field for the active planet.
+    pub weather: &'a WeatherState,
     /// Optical, acoustic and mechanical properties.
     pub materials: &'a MaterialRegistry,
     /// Harvest equivalence of local vegetation.
@@ -556,9 +579,14 @@ impl HabitatBehaviour {
         }
     }
 
-    fn track(&mut self, env: &HabitatTick<'_>, dt: f32) {
+    fn track(
+        &mut self,
+        env: &HabitatTick<'_>,
+        dt: f32,
+        scent_at: impl Fn(WorldPos) -> ScentEnvironment,
+    ) {
         self.tracks
-            .step_decay(SCENT_DECAY_PER_SECOND * dt, ScentEnvironment::default());
+            .step_decay(SCENT_DECAY_PER_SECOND * dt, scent_at);
         // Hold a footstep for a quarter second so it reaches the next scheduled observation.
         let lifetime = u64::from(env.rate.get().div_ceil(4));
         self.footsteps
@@ -601,7 +629,8 @@ impl HabitatBehaviour {
             reason = "simulation rate expressed in seconds"
         )]
         let dt = 1.0 / env.rate.get() as f32;
-        self.track(env, dt);
+        let scent_at = scent_field(env.planet, env.weather);
+        self.track(env, dt, &scent_at);
         let sounds: Vec<_> = self.footsteps.iter().map(|(_, sound)| *sound).collect();
         let sun = sun_direction_for_planet(env.tick, env.planet, env.rate);
         let mut steps = Vec::with_capacity(animals.len());
@@ -627,7 +656,7 @@ impl HabitatBehaviour {
                     players: env.players,
                     sounds: &sounds,
                     scent_trails: &self.tracks,
-                    scent_env: ScentEnvironment::default(),
+                    scent_env: scent_at(actor.pose.position),
                     ambient_sky_light,
                     is_nighttime: ambient_sky_light <= 0.0,
                     seed: env.planet.seed,

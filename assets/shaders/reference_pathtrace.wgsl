@@ -300,7 +300,13 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             // Sample the two delta lobes in proportion to their Fresnel weights.
             // Total internal reflection leaves the medium unchanged.
             let up = radial_up_at(hit_pos);
-            let face = water_normal(hit_pos, geometric, up, ray_dir);
+            let interface_sample = water_interface(hit_pos - camera_origin(), geometric, up, ray_dir);
+            let face = interface_sample.normal;
+            if (!submerged) {
+                water_access = water_light_access(hit_pos + geometric * 0.02, up, sun);
+                let disc = sample_sun_cone(sun, cos_sun_max, rand_vec2(&rng));
+                radiance += throughput * water_glint(interface_sample, ray_dir, disc, water_access.sun);
+            }
             let n1 = select(IOR_AIR, IOR_WATER, submerged);
             let n2 = select(IOR_WATER, IOR_AIR, submerged);
             let f = fresnel_dielectric_exact(dot(-ray_dir, face), n1, n2);
@@ -308,9 +314,6 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             var outgoing = reflect(ray_dir, face);
             if (transmit) {
                 outgoing = refract(ray_dir, face, n1 / n2);
-                if (!submerged) {
-                    water_access = water_light_access(hit_pos + geometric * 0.02, up, sun);
-                }
                 submerged = !submerged;
             }
             // The geometric face locates the boundary even when the wave slope

@@ -143,7 +143,7 @@ fn shade_submerged(hit: RayHit, origin: vec3<f32>, view: vec3<f32>,
         radiance += weight * volume.scatter;
         weight *= volume.transmission;
         let boundary = point + dir * current.distance;
-        let inward = water_normal(boundary, current.normal, up, dir);
+        let inward = water_interface(boundary - camera_origin(), current.normal, up, dir).normal;
         let f = fresnel_dielectric_exact(dot(-dir, inward), IOR_WATER, IOR_AIR);
         if (f < 1.0) {
             let outside = refract(dir, inward, IOR_WATER / IOR_AIR);
@@ -217,7 +217,7 @@ fn main(
             // (TIR) outside the critical angle.
             let exit_pos = origin + view * hit.distance;
             let surf_up = radial_up_at(exit_pos);
-            let n_down = water_normal(exit_pos, hit.normal, surf_up, view);
+            let n_down = water_interface(view * hit.distance, hit.normal, surf_up, view).normal;
             let n_out = -n_down;
 
             let cos_i = max(dot(-view, n_down), 0.0);
@@ -291,7 +291,7 @@ fn main(
     let water = valid && is_liquid_water(unpack_gbuffer_material(normal_material.w));
     var light: WaterLight;
     var reuse_light = false;
-    var n = vec3<f32>(0.0);
+    var surface: WaterInterface;
     var r_hat = vec3<f32>(0.0);
     var view = vec3<f32>(0.0);
     var pos_depth = vec4<f32>(0.0);
@@ -302,7 +302,8 @@ fn main(
         let entry_pos = origin + pos_depth.xyz;
         r_hat = radial_up_at(entry_pos);
         let face = decode_normal(normal_material.xyz);
-        n = water_normal(entry_pos, face, r_hat, view);
+        surface = water_interface(pos_depth.xyz, face, r_hat, view);
+        let n = surface.normal;
         let leader = root + vec2<u32>(phase & 1u, phase >> 1u);
         if (local_idx >= 32u && params.history_valid != 0u && params.reflection_bounces == 1u
             && (params.jitter_x != 0.0 || params.jitter_y != 0.0) && all(leader <= limit)) {
@@ -363,25 +364,22 @@ fn main(
         light.refracted /= count;
         light.visibility /= count;
     }
-    let fresnel = fresnel_dielectric_exact(max(dot(-view, n), 0.001), IOR_AIR, IOR_WATER);
+    let fresnel = fresnel_dielectric_exact(max(dot(-view, surface.normal), 0.001), IOR_AIR, IOR_WATER);
     let surf_sun_vis = light.visibility;
-    let half_vec = normalize(sun - view);
-    let n_dot_h = max(dot(n, half_vec), 0.0);
-    let n_dot_l = max(dot(n, sun), 0.0);
-    let n_dot_v = max(dot(-view, n), 0.001);
-    let sun_fresnel = fresnel_dielectric_exact(dot(sun, half_vec), IOR_AIR, IOR_WATER);
-    // Micro-slope variance contains the short waves below Gerstner scale.
-    let roughness = sqrt(0.045);
-    let glint = D_GGX(n_dot_h, roughness) * visibility_smith(n_dot_l, n_dot_v, roughness);
-    let sun_glint = params.solar * surf_sun_vis * (sun_fresnel * glint * n_dot_l);
+    let sun_glint = water_glint(surface, view, sun, surf_sun_vis);
     var water_col = mix(light.refracted, light.reflected, fresnel) + sun_glint;
 
     // Subtle organic shoreline contact foam where shallow water meets solid terrain.
     if (light.bed_distance < 0.55) {
         let shore_pos = pos_depth.xyz - atmo.planet_center_radius.xyz;
-        let foam_uv = shore_pos.xz + shore_pos.y * vec2<f32>(0.6, 0.8);
-        let foam_wave = 0.5 + 0.5 * sin(foam_uv.x * 5.2 + params.time_s * 1.9 + sin(foam_uv.y * 4.1 - params.time_s * 1.4));
-        let shore = (1.0 - smoothstep(0.04, 0.55, light.bed_distance)) * smoothstep(0.32, 0.82, foam_wave);
+        // Breakers move with surface drift (~3% of wind speed). Advect
+        // in the local tangent plane and use radial motion to renew bubbles.
+        let drift = atmo.cloud_drift.xyz;
+        let foam_position = shore_pos - 0.03 * (drift - r_hat * dot(drift, r_hat));
+        let crest = value_noise_3d(foam_position * 3.5 - r_hat * (params.time_s * 0.65));
+        let bubbles = value_noise_3d(foam_position * 17.0 + r_hat * (params.time_s * 1.2));
+        let shore = (1.0 - smoothstep(0.04, 0.55, light.bed_distance))
+            * smoothstep(0.32, 0.68, mix(crest, bubbles, 0.35));
         let foam_lit = (params.solar * surf_sun_vis * max(dot(sun, r_hat), 0.0) * 0.22
             + water_sky_sample(r_hat, r_hat, false) * 0.35);
         water_col = mix(water_col, foam_lit, shore * 0.58);

@@ -675,9 +675,7 @@ fn windy_water_keeps_its_phase_when_the_planet_moves_to_the_origin() {
     );
 }
 
-#[test]
-fn water_flat_waves_fresnel_depth_refraction_and_tir() {
-    let gpu = shared_test_gpu();
+fn stepped_water_tank(gpu: &TestGpu) -> ComputePresenter {
     let mut presenter =
         ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 96, 64);
     presenter.upload_material_palette(&gpu.device, &gpu.queue, &water_and_scene_palette());
@@ -715,6 +713,24 @@ fn water_flat_waves_fresnel_depth_refraction_and_tir() {
     presenter.set_wind_velocity([0.0, 0.0, 0.0]);
     presenter.set_time_s(0.0);
 
+    presenter
+}
+
+fn central_luminance<const N: usize>(hdr: &[[f32; N]], w: u32, h: u32) -> f32 {
+    cosmos_render::reference::luminance(mean_rgb(
+        hdr,
+        w,
+        w / 2 - 4,
+        h / 2 - 4,
+        w / 2 + 4,
+        h / 2 + 4,
+    ))
+}
+
+#[test]
+fn water_flat_waves_fresnel_depth_refraction_and_tir() {
+    let gpu = shared_test_gpu();
+    let mut presenter = stepped_water_tank(&gpu);
     let (w, h, flat_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
     let shallow_col = mean_rgb(&flat_hdr, w, 14, 24, 38, 48);
     let deep_col = mean_rgb(&flat_hdr, w, 58, 24, 82, 48);
@@ -758,22 +774,47 @@ fn water_flat_waves_fresnel_depth_refraction_and_tir() {
         );
     }
 
-    // 2. water_flat vs windy radial Gerstner waves: adding strong wind + advancing time
-    //    visibly perturbs wave slopes and surface reflection/refraction.
+    // Align the solar reflection with the camera axis, then rotate the sun
+    // around local vertical without changing incident flux. Bed illumination
+    // stays comparable while the surface highlight leaves the centre.
+    let (elevation, horizontal) = 0.75_f32.sin_cos();
+    let glints = [(0.0, -horizontal), (horizontal, 0.0)].map(|(x, z)| {
+        presenter.set_sun_direction(x, elevation, z);
+        let (_, _, hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+        let traced =
+            path_tracer.render_presenter_scene(&gpu.device, &gpu.queue, &presenter, &config);
+        [
+            central_luminance(&hdr, w, h),
+            central_luminance(&traced.pixels, w, h),
+        ]
+    });
+    for (aligned, off_axis) in glints[0].into_iter().zip(glints[1]) {
+        assert!(
+            aligned > 2.0 * off_axis,
+            "solar glint must follow the specular direction in both paths: {glints:?}"
+        );
+    }
+    presenter.set_sun_direction(0.0, 0.90, -0.44);
+
+    // 2. Both wind-driven slopes and time evolution at constant wind should
+    // perturb reflection and refraction.
     presenter.set_wind_velocity([14.0, 0.0, 6.0]);
     presenter.set_time_s(1.35);
     let (_, _, windy_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
-    let mut wave_diff = 0.0f32;
-    for i in 0..flat_hdr.len() {
-        wave_diff += (flat_hdr[i][0] - windy_hdr[i][0]).abs()
-            + (flat_hdr[i][1] - windy_hdr[i][1]).abs()
-            + (flat_hdr[i][2] - windy_hdr[i][2]).abs();
+    presenter.set_time_s(1.5);
+    let (_, _, later_hdr) = presenter.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+    for (condition, image) in [("wind", flat_hdr), ("time", later_hdr)] {
+        let difference = image
+            .iter()
+            .zip(&windy_hdr)
+            .map(|(a, b)| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs())
+            .sum::<f32>()
+            / windy_hdr.len() as f32;
+        assert!(
+            difference > 0.005,
+            "wave response to {condition} is too weak: {difference}"
+        );
     }
-    let avg_wave_diff = wave_diff / (flat_hdr.len() as f32);
-    assert!(
-        avg_wave_diff > 0.005,
-        "wind-modulated radial Gerstner waves must visibly perturb the water surface (avg_diff={avg_wave_diff})"
-    );
 
     // 3. Underwater camera mode: Snell's window (looking steep upward) vs
     //    Total Internal Reflection (TIR, looking upward at a shallow/grazing angle

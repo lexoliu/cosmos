@@ -62,19 +62,106 @@ fn wave_profile(wave: WaveBand, p: vec3<f32>, wind: vec3<f32>, axis: vec3<f32>) 
     );
 }
 
-fn radial_gerstner_normal(world_pos: vec3<f32>, r_hat: vec3<f32>) -> vec3<f32> {
-    let p = (world_pos - camera_origin()) - atmo.planet_center_radius.xyz;
-    let wind = atmo.wind_and_flags.xyz;
-    let tangent_wind = wind - r_hat * dot(wind, r_hat);
-    let fade = 1.0 - smoothstep(10.0, 38.0, length(world_pos - camera_origin()));
-    var grad = vec3<f32>(0.0);
-    for (var i = 0u; i < 6u; i += 1u) {
-        let wave = WAVES[i];
-        let axis = wave.axis * WAVE_AXIS_SCALE;
-        let slope = wave.k * wave_profile(wave, p, tangent_wind, axis).y;
-        grad += axis * (slope * select(1.0, fade, i >= 4u));
+// Four short gravity-capillary bands. Each axis has length sqrt(14)
+// before normalization, keeping the wave field fixed in planet space.
+const RIPPLE_AXES = mat4x3<f32>(
+    vec3<f32>( 3.0,  1.0,  2.0),
+    vec3<f32>(-2.0,  3.0,  1.0),
+    vec3<f32>( 1.0, -2.0,  3.0),
+    vec3<f32>(-3.0, -2.0,  1.0)
+);
+const RIPPLE_WAVELENGTH_M = vec4<f32>(0.24, 0.11, 0.052, 0.024);
+// Fresh water at 20 °C, 0.0728 N/m divided by 998.2 kg/m³.
+const CAPILLARY_DISPERSION = 0.0728 / 998.2;
+
+struct WaterInterface {
+    normal: vec3<f32>,
+    roughness: f32,
+}
+
+// Integer cycles per 128 m along each lattice axis keep the phase continuous
+// across tiles. Reduce the camera anchor before adding sub-pixel offsets.
+const RIPPLE_TILE_M = 128.0;
+const RIPPLE_CYCLES = RIPPLE_TILE_M / sqrt(14.0) / RIPPLE_WAVELENGTH_M;
+// Four log-spaced directions per octave, at ±1/8 and ±3/8 octave.
+const PACKET_CYCLES = array<vec4<f32>, 4>(
+    round(RIPPLE_CYCLES * 0.7711054), round(RIPPLE_CYCLES * 0.9170040),
+    round(RIPPLE_CYCLES * 1.0905077), round(RIPPLE_CYCLES * 1.2968396),
+);
+const AX = vec3<f32>(1.0, 0.0, 0.0);
+const AY = AX.zxy;
+const AZ = AX.yzx;
+const PACKET_FRAME = array<mat3x3<f32>, 4>(
+    mat3x3<f32>(AX, AY, AZ), mat3x3<f32>(AZ, AX, AY),
+    mat3x3<f32>(AY, AZ, AX), mat3x3<f32>(AY, -AX, AZ),
+);
+
+fn ripple_packet(p: vec3<f32>, wind: vec3<f32>, up: vec3<f32>, footprint: f32,
+                 cycles: vec4<f32>, offset: vec4<f32>) -> vec4<f32> {
+    let axes = RIPPLE_AXES * inverseSqrt(14.0);
+    let along = transpose(axes);
+    let projected = along * wind;
+    // Target steepnesses for a moderate breeze, divided by sqrt(4) so the
+    // four independent directions sum to the same mean-square slope.
+    let steepness = vec4<f32>(0.081, 0.069, 0.054, 0.039) * 0.5;
+    let driven = steepness * min(abs(projected) / 5.5, vec4<f32>(1.0));
+    let radial = along * up;
+    let tangent2 = max(vec4<f32>(1.0) - radial * radial, vec4<f32>(0.0));
+    let k = cycles * (6.283185307 * sqrt(14.0) / RIPPLE_TILE_M);
+    // Filter from four to two pixels per projected wavelength. Carry the
+    // lost mean-square slope into the glint instead of losing its energy.
+    let phase_span = k * sqrt(tangent2) * footprint;
+    let resolved = vec4<f32>(1.0) - smoothstep(vec4<f32>(1.570796327), vec4<f32>(3.141592654), phase_span);
+    let variance = 0.5 * dot(driven * driven, tangent2 * (vec4<f32>(1.0) - resolved * resolved));
+    let space = (transpose(RIPPLE_AXES) * p) * (cycles * (6.283185307 / RIPPLE_TILE_M));
+    let omega = sqrt(k * (vec4<f32>(atmo.spin_gravity.w) + CAPILLARY_DISPERSION * k * k));
+    let time = params.time_s * omega;
+    let phase = space + offset + select(time, -time, projected >= vec4<f32>(0.0));
+    return vec4<f32>(axes * (resolved * driven * cos(phase)), variance);
+}
+
+fn ripple_slope(relative: vec3<f32>, wind: vec3<f32>, up: vec3<f32>, footprint: f32) -> vec4<f32> {
+    let centre = atmo.planet_center_radius.xyz;
+    let p = relative - (centre - round(centre / RIPPLE_TILE_M) * RIPPLE_TILE_M);
+    // Advance phases by the golden angle to avoid a common crest at the pole.
+    var slope = vec4<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        let phase = (vec4<f32>(0.0, 1.0, 2.0, 3.0) + f32(i * 4u)) * 2.39996323;
+        let frame = PACKET_FRAME[i];
+        let packet = ripple_packet(frame * p, frame * wind, frame * up, footprint, PACKET_CYCLES[i], phase);
+        slope += vec4<f32>(packet.xyz * frame, packet.w);
     }
-    return normalize(r_hat - (grad - r_hat * dot(grad, r_hat)));
+    return slope;
+}
+
+fn water_interface(relative: vec3<f32>, face: vec3<f32>, up: vec3<f32>, incident: vec3<f32>) -> WaterInterface {
+    let roughness = material_roughness_of(params.water_material_id);
+    // The calm-water intercept of the Cox–Munk mean-square slope model.
+    var variance = 0.003;
+    var normal = face;
+    if (abs(dot(face, up)) > 0.5) {
+        let p = relative - atmo.planet_center_radius.xyz;
+        let wind = atmo.wind_and_flags.xyz;
+        let tangent_wind = wind - up * dot(wind, up);
+        let width = 2.0 * pixel_radius_m(abs(dot(relative, forward_dir())));
+        let footprint = width / max(abs(dot(incident, up)), 0.08);
+        let ripple = ripple_slope(relative, tangent_wind, up, footprint);
+        var grad = ripple.xyz;
+        variance += ripple.w;
+        for (var i = 0u; i < 6u; i += 1u) {
+            let wave = WAVES[i];
+            let axis = wave.axis * WAVE_AXIS_SCALE;
+            let slope = wave.k * wave_profile(wave, p, tangent_wind, axis).y;
+            let filter_weight = 1.0 - smoothstep(1.570796327, 3.141592654, wave.k * footprint);
+            grad += axis * (slope * filter_weight);
+        }
+        normal = normalize(up - (grad - up * dot(grad, up)));
+    }
+    // Match the median slope of the unresolved Gaussian field to GGX
+    // (alpha² = ln(2) * variance), then add the material's micro-roughness.
+    let alpha = roughness * roughness;
+    let filtered = sqrt(sqrt(alpha * alpha + 0.69314718 * variance));
+    return WaterInterface(select(normal, -normal, dot(normal, incident) > 0.0), filtered);
 }
 
 /// Exact unpolarized dielectric Fresnel reflectance for `n1 -> n2`.
@@ -165,15 +252,21 @@ fn water_absorption_coeff() -> vec3<f32> {
     return WATER_ABSORPTION;
 }
 
-// The incident-side normal must face the incoming ray even at a steep crest.
-fn water_normal(pos: vec3<f32>, face: vec3<f32>, up: vec3<f32>, incident: vec3<f32>) -> vec3<f32> {
-    var n = face;
-    if (abs(dot(face, up)) > 0.5) {
-        n = radial_gerstner_normal(pos, up);
+// Direct solar radiance is absent from the reflected sky lobe. Resolve
+// its narrow specular peak separately, including at the first reference hit.
+fn water_glint(surface: WaterInterface, view: vec3<f32>, sun: vec3<f32>, visibility: vec3<f32>) -> vec3<f32> {
+    let n = surface.normal;
+    let n_dot_l = dot(n, sun);
+    if (n_dot_l <= 0.0 || !any(visibility > vec3<f32>(0.0))) {
+        return vec3<f32>(0.0);
     }
-    return select(n, -n, dot(n, incident) > 0.0);
+    let half_vec = normalize(sun - view);
+    let n_dot_h = max(dot(n, half_vec), 0.0);
+    let n_dot_v = max(dot(-view, n), 0.001);
+    let f = fresnel_dielectric_exact(dot(sun, half_vec), IOR_AIR, IOR_WATER);
+    let glint = D_GGX(n_dot_h, surface.roughness) * visibility_smith(n_dot_l, n_dot_v, surface.roughness);
+    return params.solar * visibility * (f * glint * n_dot_l);
 }
-
 
 fn water_extinction() -> vec3<f32> {
     return water_absorption_coeff() + WATER_SCATTERING;

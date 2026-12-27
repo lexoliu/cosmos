@@ -28,7 +28,7 @@ use cosmos_core::script::{PythonSource, ScriptProgram, WasmComponent};
 use cosmos_core::voxel::{MaterialId, Voxel};
 use cosmos_engine::fauna::{
     FaunaPlayerTarget,
-    habitat::{HabitatActor, HabitatBehaviour, HabitatState, HabitatTick},
+    habitat::{HabitatActor, HabitatBehaviour, HabitatState, HabitatTick, creature_death},
     terrain::{self, HabitatTerrain},
 };
 use cosmos_engine::{
@@ -52,7 +52,7 @@ use cosmos_net::{
 };
 use cosmos_planet::{
     GameWorld, PlanetDef, SpawnArea, gather_event_for_material, place_voxel_for_player,
-    remove_voxel_for_player, starter_inventory,
+    starter_inventory,
 };
 use cosmos_script::{
     CellOffset, ComputeChip, ContainerItemSample, CreatureSensorSample, GlobalScriptBudget,
@@ -1735,20 +1735,7 @@ impl Server {
             ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material }).into_routed(),
         ];
         if built {
-            let unlocked = {
-                let registry = self.achievements.clone();
-                self.player_mut(player)
-                    .achievements
-                    .apply_event("build_shelter", 1, &registry)
-            };
-            for achievement in unlocked {
-                outgoing.push(
-                    ServerPacket::AchievementUnlock {
-                        achievement_id: achievement.as_str().to_owned(),
-                    }
-                    .into_routed(),
-                );
-            }
+            outgoing.extend(self.apply_player_event(player, "build_shelter", 1));
         }
         outgoing.push(
             ServerPacket::EntityUpdate {
@@ -1769,49 +1756,24 @@ impl Server {
         if !self.can_player_remove_voxel(player, pos) {
             return Vec::new();
         }
-        let Some(material) = self.remove_world_actor_or_voxel(pos) else {
-            return Vec::new();
-        };
-        let mut outgoing = vec![
-            ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material: 0 }).into_routed(),
-        ];
-        if let Some(item) = self.items.item_for_material(material) {
-            let durability = self.items[item].default_durability();
-            let items = self.items.clone();
-            let player_state = self.player_mut(player);
-            let _leftover = player_state.inventory.insert_stack(
-                &items,
-                ItemStack {
-                    item,
-                    count: 1,
-                    durability,
-                },
-            );
-        } else {
-            debug_assert!(
-                false,
-                "missing item definition for broken material {material}"
-            );
-            tracing::error!(
-                material,
-                "missing item definition for broken voxel material"
-            );
-        }
-        if let Some(event) = gather_event_for_material(&self.materials, material) {
-            let unlocked = {
-                let registry = self.achievements.clone();
-                self.player_mut(player)
-                    .achievements
-                    .apply_event(event, 1, &registry)
-            };
-            for achievement in unlocked {
-                outgoing.push(
-                    ServerPacket::AchievementUnlock {
-                        achievement_id: achievement.as_str().to_owned(),
-                    }
-                    .into_routed(),
-                );
+        let mut outgoing = Vec::new();
+        if let Some(creature) = self.creature_at(pos)
+            && self.world.voxels().get_voxel(pos).material == creature.material
+        {
+            let id = creature.id;
+            let creature = self.remove_creature_by_id(id).expect("present creature");
+            let death = self.creature_death_packet(&creature);
+            outgoing.push(self.voxel_change(pos));
+            for entry in &death.drops {
+                self.collect_material(player, entry.material, entry.count, &mut outgoing);
             }
+            outgoing.push(ServerPacket::CreatureDeath(death).into_routed());
+        } else {
+            let Some(material) = self.remove_world_actor_or_voxel(pos) else {
+                return Vec::new();
+            };
+            outgoing.push(self.voxel_change(pos));
+            self.collect_material(player, material, 1, &mut outgoing);
         }
         outgoing.push(
             ServerPacket::EntityUpdate {
@@ -1821,6 +1783,27 @@ impl Server {
             .into_routed(),
         );
         outgoing
+    }
+
+    fn collect_material(
+        &mut self,
+        player: PlayerId,
+        material: MaterialId,
+        count: u8,
+        outgoing: &mut Vec<RoutedPacket<ServerPacket>>,
+    ) {
+        let Some(stack) = self.items.stack_for_material(material, u16::from(count)) else {
+            debug_assert!(false, "missing item definition for material {material}");
+            tracing::error!(material, "missing item definition for harvested material");
+            return;
+        };
+        let index = self.player_index(player);
+        let _leftover = self.players[index]
+            .inventory
+            .insert_stack(&self.items, stack);
+        if let Some(event) = gather_event_for_material(&self.materials, material) {
+            outgoing.extend(self.apply_player_event(player, event, u64::from(count)));
+        }
     }
 
     fn handle_script_save(
@@ -1889,7 +1872,7 @@ impl Server {
                     }
                     .into_routed(),
                 ];
-                outgoing.extend(self.apply_script_event(
+                outgoing.extend(self.apply_player_event(
                     player,
                     "script_line_written",
                     line_count(&request.editor_buffer),
@@ -1936,7 +1919,7 @@ impl Server {
             }
             .into_routed(),
         ];
-        outgoing.extend(self.apply_script_event(player, "run_script", 1));
+        outgoing.extend(self.apply_player_event(player, "run_script", 1));
         outgoing
     }
 
@@ -2505,24 +2488,23 @@ impl Server {
             .find(|client| client.session == session)
             .expect("connected session missing client")
             .player;
+        self.player(player)
+    }
+
+    fn player_index(&self, player: PlayerId) -> usize {
         self.players
             .iter()
-            .find(|state| state.player == player)
-            .expect("connected client missing player state")
+            .position(|state| state.player == player)
+            .expect("player state missing")
     }
 
     fn player(&self, player: PlayerId) -> &PlayerState {
-        self.players
-            .iter()
-            .find(|state| state.player == player)
-            .expect("player state missing")
+        &self.players[self.player_index(player)]
     }
 
     fn player_mut(&mut self, player: PlayerId) -> &mut PlayerState {
-        self.players
-            .iter_mut()
-            .find(|state| state.player == player)
-            .expect("player state missing")
+        let index = self.player_index(player);
+        &mut self.players[index]
     }
 
     const fn player_actor(position: WorldPos, facing: Direction) -> ServerPlayerActor {
@@ -2609,6 +2591,18 @@ impl Server {
         self.next_robot_id += 1;
     }
 
+    fn creature_at(&self, pos: WorldPos) -> Option<&ServerCreatureState> {
+        self.creatures.iter().find(|c| c.pose.position == pos)
+    }
+
+    fn voxel_change(&self, pos: WorldPos) -> RoutedPacket<ServerPacket> {
+        ServerPacket::VoxelChange(cosmos_net::VoxelChange {
+            pos,
+            material: self.world.voxels().get_voxel(pos).material,
+        })
+        .into_routed()
+    }
+
     fn remove_world_actor_or_voxel(&mut self, pos: WorldPos) -> Option<MaterialId> {
         if let Some(index) = self.robot_at(pos) {
             let robot = self.robots.remove(index);
@@ -2618,7 +2612,8 @@ impl Server {
             self.placed_voxels.remove(&robot.pose.position);
             return Some(robot.material);
         }
-        let removed = remove_voxel_for_player(&mut self.world, pos);
+        let occupant = self.creature_at(pos).map(|c| c.material);
+        let removed = terrain::excavate(&mut self.world, &self.materials, pos, occupant);
         if removed.is_some() {
             self.placed_voxels.remove(&pos);
             self.machine_blocks.remove(&pos);
@@ -2864,18 +2859,17 @@ impl Server {
         pages
     }
 
-    fn apply_script_event(
+    fn apply_player_event(
         &mut self,
         player: PlayerId,
         event: &str,
         count: u64,
     ) -> Vec<RoutedPacket<ServerPacket>> {
-        let unlocked = {
-            let registry = self.achievements.clone();
-            self.player_mut(player)
+        let index = self.player_index(player);
+        let unlocked =
+            self.players[index]
                 .achievements
-                .apply_event(event, count, &registry)
-        };
+                .apply_event(event, count, &self.achievements);
         unlocked
             .into_iter()
             .map(|achievement| {
@@ -3012,15 +3006,19 @@ impl Server {
         }
     }
 
-    fn creature_death_packet(
-        creature: &ServerCreatureState,
-        def: &CreatureDef,
-    ) -> cosmos_net::CreatureDeath {
-        cosmos_net::CreatureDeath {
-            creature_id: creature.id,
-            pose: creature.pose,
-            drops: def.drops.clone(),
-        }
+    fn creature_death_packet(&self, creature: &ServerCreatureState) -> cosmos_net::CreatureDeath {
+        let def = self
+            .world
+            .creatures()
+            .get_by_name(&creature.species_name)
+            .expect("registered creature");
+        creature_death(
+            &self.active_planet,
+            self.tick.0,
+            creature.id,
+            creature.pose,
+            def,
+        )
     }
 
     fn remove_creature_by_id(&mut self, id: u64) -> Option<ServerCreatureState> {
@@ -3029,6 +3027,7 @@ impl Server {
             .iter()
             .position(|creature| creature.id == id)?;
         let creature = self.creatures.remove(index);
+        self.clear_creature_target_references(id);
         let _ = terrain::vacate(&mut self.world, creature.pose.position, creature.material);
         Some(creature)
     }
@@ -3362,22 +3361,9 @@ impl Server {
                 "script weapon target creature {target_id} is missing"
             ));
         };
-        let def = self.creature_def(&creature.species_name);
-        self.clear_creature_target_references(target_id);
-        outgoing.push(
-            ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                pos: creature.pose.position,
-                material: self
-                    .world
-                    .voxels()
-                    .get_voxel(creature.pose.position)
-                    .material,
-            })
-            .into_routed(),
-        );
-        outgoing.push(
-            ServerPacket::CreatureDeath(Self::creature_death_packet(&creature, &def)).into_routed(),
-        );
+        outgoing.push(self.voxel_change(creature.pose.position));
+        outgoing
+            .push(ServerPacket::CreatureDeath(self.creature_death_packet(&creature)).into_routed());
         Ok(())
     }
 
@@ -3643,15 +3629,9 @@ impl Server {
             ScriptEffect::RemoveVoxel { offset } => {
                 let target = offset_world_pos(pos, offset);
                 if self.remove_world_actor_or_voxel(target).is_none() {
-                    return Err(format!("script remove target {target:?} is empty"));
+                    return Err(format!("script remove target {target:?} has no terrain"));
                 }
-                outgoing.push(
-                    ServerPacket::VoxelChange(cosmos_net::VoxelChange {
-                        pos: target,
-                        material: 0,
-                    })
-                    .into_routed(),
-                );
+                outgoing.push(self.voxel_change(target));
             }
             ScriptEffect::TargetCreature { id } => {
                 if self.creatures.iter().all(|creature| creature.id != id) {
@@ -4728,6 +4708,68 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(distances.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
+    #[test]
+    fn mining_a_burrow_replicates_the_surface_then_harvests_the_animal_only_once() {
+        let dir = tempdir().unwrap();
+        let mut server = Server::with_config(dir.path().join("server.redb"), ServerConfig::new(1));
+        let session = SessionId(7);
+        let _ = server.handle_client_packet(session, test_hello(session));
+        let player = server.player_for_session(session).player;
+        let feet = server.player(player).position;
+        let pos = server.active_planet.habitat_offset(feet, 1, 0, 0);
+        let sand = server.materials.id_of("sand").unwrap();
+        let def = server.creature_def("sand_worm");
+        let _ = server.world.set_voxel_lazy(pos, Voxel::solid(sand));
+        server.spawn_creature(&def, pos);
+        let creature = server.creature_at(pos).unwrap().clone();
+        let count = |s: &Server, material| {
+            s.player(player)
+                .inventory
+                .count_material(&s.items, material)
+        };
+        let before = count(&server, sand);
+        let cover = server.handle_remove_voxel(session, pos);
+        assert!(
+            cover
+                .iter()
+                .any(|p| matches!(&p.packet, ServerPacket::VoxelChange(c)
+            if c.pos == pos && c.material == creature.material))
+        );
+        assert!(
+            !cover
+                .iter()
+                .any(|p| matches!(p.packet, ServerPacket::CreatureDeath(_)))
+        );
+        assert_eq!(count(&server, sand), before + 1);
+        assert_eq!(server.remove_world_actor_or_voxel(pos), None);
+        let before = count(&server, creature.material);
+        let harvest = server.handle_remove_voxel(session, pos);
+        let death = harvest
+            .iter()
+            .find_map(|p| match &p.packet {
+                ServerPacket::CreatureDeath(death) => Some(death),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(death.creature_id, creature.id);
+        let units: u32 = death
+            .drops
+            .iter()
+            .filter(|d| d.material == creature.material)
+            .map(|entry| u32::from(entry.count))
+            .sum();
+        assert_eq!(
+            u32::from(count(&server, creature.material)),
+            u32::from(before) + units
+        );
+        assert!(server.creature_at(pos).is_none());
+        assert_eq!(
+            server.handle_remove_voxel(session, pos),
+            [] as [cosmos_net::RoutedPacket<cosmos_net::ServerPacket>; 0]
+        );
+        assert_eq!(server.world.get_voxel_lazy(pos).material, 0);
     }
 
     #[test]

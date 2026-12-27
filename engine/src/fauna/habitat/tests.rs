@@ -106,6 +106,29 @@ fn player(position: WorldPos) -> FaunaPlayerTarget {
 }
 
 #[test]
+fn yield_rolls_are_independent_replayable_and_respect_probability_bounds() {
+    let env = Habitat::new("start");
+    let mut def = env.world.creatures().get_by_name("wolf").unwrap().clone();
+    let wolf = actor(&def, 1, ORIGIN);
+    let pose = wolf.pose;
+    let mut observed = [false; 4];
+    for tick in 1..=128 {
+        let roll = || creature_death(&env.planet, tick, 1, pose, &def);
+        let death = roll();
+        assert_eq!(death.drops, roll().drops);
+        let present = |i| usize::from(death.drops.contains(&def.drops[i]));
+        observed[present(0) + 2 * present(1)] = true;
+    }
+    assert!(observed.into_iter().all(|seen| seen));
+    def.drops[0].chance = 0.0;
+    def.drops[1].chance = 1.0;
+    for id in 1..=16 {
+        let death = creature_death(&env.planet, 1, id, pose, &def);
+        assert_eq!(death.drops, [def.drops[1]]);
+    }
+}
+
+#[test]
 fn physiology_and_step_counts_follow_elapsed_seconds() {
     let creatures = assets::creatures();
     let wolf = actor(creatures.get_by_name("wolf").unwrap(), 1, ORIGIN);

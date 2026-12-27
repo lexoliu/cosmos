@@ -49,6 +49,32 @@ pub fn initial_pose(
     }
 }
 
+/// Roll each registered yield once, in registry order. Both the inventory and
+/// the replicas consume this one result, including deaths with no drops.
+#[must_use]
+pub fn creature_death(
+    planet: &PlanetDef,
+    tick: u64,
+    id: u64,
+    pose: ActorPose,
+    species: &CreatureDef,
+) -> cosmos_net::CreatureDeath {
+    use cosmos_core::sim::{SimSalt, chunk_rng, next_unit_f32};
+    let (chunk, _) = pose.position.to_chunk_and_local();
+    let mut rng = chunk_rng(planet.seed ^ id, chunk, tick, SimSalt::CreatureDrops);
+    let drops = species
+        .drops
+        .iter()
+        .copied()
+        .filter(|entry| next_unit_f32(&mut rng) < entry.chance)
+        .collect();
+    cosmos_net::CreatureDeath {
+        creature_id: id,
+        pose,
+        drops,
+    }
+}
+
 /// Immutable pose and species data read by animals during one simulation tick.
 #[derive(Clone, Copy, Debug)]
 pub struct HabitatActor<'a> {

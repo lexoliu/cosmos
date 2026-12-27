@@ -309,6 +309,26 @@ pub fn occupy(
     cell.material
 }
 
+/// Remove the cover over a burrow without harvesting the animal.
+pub fn excavate(
+    world: &mut GameWorld,
+    materials: &MaterialRegistry,
+    pos: WorldPos,
+    occupant: Option<MaterialId>,
+) -> Option<MaterialId> {
+    let Some(marker) = occupant else {
+        return cosmos_planet::remove_voxel_or_liquid_for_player(world, materials, pos);
+    };
+    let mut cell = world.get_voxel_lazy(pos);
+    if cell.material == marker || cell.material == 0 {
+        return None;
+    }
+    let cover = cell.material;
+    cell.material = marker;
+    let _ = world.set_voxel_lazy(pos, cell);
+    Some(cover)
+}
+
 /// Lift only the actor's marker, preserving soil, gas, water, pressure and temperature.
 pub fn vacate(world: &mut GameWorld, pos: WorldPos, material: MaterialId) -> MaterialId {
     let mut cell = world.get_voxel_lazy(pos);

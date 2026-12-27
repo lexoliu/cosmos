@@ -597,6 +597,8 @@ pub struct ReferenceAtmosphereBuffers<'a> {
     pub multiscatter_view: &'a wgpu::TextureView,
     /// Clamped bilinear sampler for the LUTs (`@binding(8)`).
     pub linear_sampler: &'a wgpu::Sampler,
+    /// Distant planet albedo and relief in six WebGPU cube faces.
+    pub surface_view: &'a wgpu::TextureView,
 }
 
 /// Borrowed GPU scene storage buffers traced by [`ReferenceRenderer::render_buffers`].
@@ -642,6 +644,7 @@ pub struct ReferenceRenderer {
     empty_atmo_params: wgpu::Buffer,
     empty_lut_view: wgpu::TextureView,
     empty_lut_sampler: wgpu::Sampler,
+    empty_surface_view: wgpu::TextureView,
     empty_dynamic_bodies: wgpu::Buffer,
     empty_dynamic_bvh: wgpu::Buffer,
     empty_dynamic_s64: wgpu::Buffer,
@@ -738,6 +741,7 @@ impl ReferenceRenderer {
                 tex_2d_filterable_entry(6),
                 tex_2d_filterable_entry(7),
                 filtering_sampler_entry(8),
+                crate::present::texture_cube_entry(11),
                 storage_entry(15, true),
                 storage_entry(16, true),
                 storage_entry(17, true),
@@ -809,6 +813,7 @@ impl ReferenceRenderer {
             empty_atmo_params,
             empty_lut_view,
             empty_lut_sampler,
+            empty_surface_view: crate::atmosphere::surface_cube(device, 1).1,
             empty_dynamic_bodies,
             empty_dynamic_bvh,
             empty_dynamic_s64,
@@ -872,22 +877,25 @@ impl ReferenceRenderer {
         });
 
         let impostors_buf = buffers.planet_impostors.unwrap_or(&self.empty_impostors);
-        let (atmo_params_buf, trans_view, ms_view, atmo_sampler) = buffers.atmosphere.map_or(
-            (
-                &self.empty_atmo_params,
-                &self.empty_lut_view,
-                &self.empty_lut_view,
-                &self.empty_lut_sampler,
-            ),
-            |atmo| {
+        let (atmo_params_buf, trans_view, ms_view, atmo_sampler, surface) =
+            buffers.atmosphere.map_or(
                 (
-                    atmo.params_buffer,
-                    atmo.transmittance_view,
-                    atmo.multiscatter_view,
-                    atmo.linear_sampler,
-                )
-            },
-        );
+                    &self.empty_atmo_params,
+                    &self.empty_lut_view,
+                    &self.empty_lut_view,
+                    &self.empty_lut_sampler,
+                    &self.empty_surface_view,
+                ),
+                |atmo| {
+                    (
+                        atmo.params_buffer,
+                        atmo.transmittance_view,
+                        atmo.multiscatter_view,
+                        atmo.linear_sampler,
+                        atmo.surface_view,
+                    )
+                },
+            );
         let dyn_bodies_buf = buffers.dynamic_bodies.unwrap_or(&self.empty_dynamic_bodies);
         let dyn_bvh_buf = buffers.dynamic_bvh_nodes.unwrap_or(&self.empty_dynamic_bvh);
         let dyn_s64_buf = buffers.dynamic_s64_words.unwrap_or(&self.empty_dynamic_s64);
@@ -930,6 +938,10 @@ impl ReferenceRenderer {
                 wgpu::BindGroupEntry {
                     binding: 8,
                     resource: wgpu::BindingResource::Sampler(atmo_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(surface),
                 },
                 wgpu::BindGroupEntry {
                     binding: 15,
@@ -1006,6 +1018,7 @@ impl ReferenceRenderer {
             transmittance_view: atmo.transmittance_view(),
             multiscatter_view: atmo.multiscatter_view(),
             linear_sampler: atmo.linear_clamp_sampler(),
+            surface_view: atmo.surface_view(),
         });
         self.render_local(
             device,

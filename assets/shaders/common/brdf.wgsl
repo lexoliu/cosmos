@@ -12,9 +12,6 @@ const TAU_BRDF: f32 = 6.28318530718;
 const INV_PI: f32 = 0.31830988618;
 const BRDF_INV_PI: f32 = 0.31830988618;
 
-/// Angular radius of the sun's disc, in radians (~0.53 degrees diameter).
-const SUN_DISC_ANGULAR_RADIUS: f32 = 0.00465;
-
 const ROOT_SOIL = vec3<f32>(0.34, 0.23, 0.14);
 
 // Secondary rays integrate over a wider footprint. Retain the low-frequency

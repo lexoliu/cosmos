@@ -40,7 +40,7 @@ struct AtmosphereParams {
     cloud_shell: vec4<f32>,
     // Geographic spin pole and acceleration at the surface in m/s².
     spin_gravity: vec4<f32>,
-    // Accumulated wind displacement for sub-grid cloud detail in metres.
+    // Integrated wind displacement (xyz, m) and surface relief range (w, m).
     cloud_drift: vec4<f32>,
 }
 
@@ -162,6 +162,51 @@ fn froxel_depth_to_slice(depth_m: f32) -> f32 {
 /// Analytical sky radiance along a view direction, including the sun disc.
 /// Used by secondary passes (`gi.wgsl`, `reflect.wgsl`, `shade.wgsl`) that do
 /// not bind the full Bruneton LUTs.
+// Integrate a limb-darkened solar disc over the projected square pixel.
+// A sub-pixel sun can straddle four pixels without covering their centres.
+fn solar_disc(view: vec3<f32>, sun: vec3<f32>, irradiance: vec3<f32>) -> vec3<f32> {
+    let pixel = tan(0.5 * radians(params.camera_fov_degrees)) / f32(params.height);
+    let r = SUN_DISC_ANGULAR_RADIUS;
+    let separation = view - sun;
+    let outside = r + 1.41421356 * pixel;
+    if (dot(separation, separation) > outside * outside) {
+        return vec3<f32>(0.0);
+    }
+    let basis = camera_basis();
+    let f = dot(view, basis[2]);
+    // Reflected and transmitted rays can point behind the camera. Project
+    // those onto a local tangent plane with the same pixel solid angle.
+    var half_width = pixel;
+    var p = vec2<f32>(length(separation), 0.0);
+    if (f > r) {
+        let d = view - sun * (f / dot(sun, basis[2]));
+        p = vec2<f32>(dot(d, basis[0]), dot(d, basis[1]));
+        half_width *= f;
+    }
+    let lo = max(p - half_width, vec2<f32>(-r));
+    let hi = min(p + half_width, vec2<f32>(r));
+    if (any(hi <= lo)) {
+        return vec3<f32>(0.0);
+    }
+    // Integrate eight chords only for pixels touching the disc. Integrating
+    // in disc space keeps even a tiny sun visible. Mean limb factor = 0.8.
+    let dx = (hi.x - lo.x) * 0.125;
+    var flux = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        let x = lo.x + (f32(i) + 0.5) * dx;
+        let y = sqrt(max(r*r - x*x, 0.0));
+        let low = max(-y, lo.y);
+        let high = min(y, hi.y);
+        let mid = 0.5 * (low + high);
+        let mu = sqrt(max(y*y - mid*mid, 0.0)) / r;
+        let edge = (sqrt(max(y*y - low*low, 0.0)) + sqrt(max(y*y - high*high, 0.0))) / r;
+        flux += max(high - low, 0.0) * (0.4 + 0.1 * (4.0 * mu + edge));
+    }
+    let mean = flux * dx / (4.0 * half_width * half_width);
+    // Limit direct radiance to the largest representable half-float.
+    return min(irradiance * (mean / (0.8 * SKY_PI * r*r)), vec3<f32>(65504.0));
+}
+
 fn sky_at(view_dir: vec3<f32>, up: vec3<f32>, include_sun_disc: bool) -> vec3<f32> {
     let sun = sun_dir();
     let elevation = dot(view_dir, up);
@@ -174,15 +219,6 @@ fn sky_at(view_dir: vec3<f32>, up: vec3<f32>, include_sun_disc: bool) -> vec3<f3
     color += SUN_TINT * henyey_greenstein(cos_theta, 0.78) * MIE_BETA * 6.0;
     color *= SKY_INTENSITY;
 
-    if (include_sun_disc) {
-        if (cos_theta > 0.9995) {
-            color += SUN_TINT * 25.0;
-        } else if (cos_theta > 0.9985) {
-            let t = (cos_theta - 0.9985) / 0.0010;
-            color += SUN_TINT * (4.0 + t * 12.0);
-        }
-    }
-
     if (elevation < 0.0) {
         let depth = clamp(-elevation, 0.0, 1.0);
         color = mix(color, GROUND_TINT, depth * 0.85);
@@ -190,6 +226,9 @@ fn sky_at(view_dir: vec3<f32>, up: vec3<f32>, include_sun_disc: bool) -> vec3<f3
 
     let day_factor = clamp(dot(sun, up) * 1.5 + 0.15, 0.0, 1.0);
     color = mix(NIGHT_TINT, color, day_factor) * params.sky_filter;
+    if (include_sun_disc) {
+        color += solar_disc(view_dir, sun, params.solar);
+    }
 
     return max(color, vec3<f32>(0.0));
 }

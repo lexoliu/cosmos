@@ -31,8 +31,8 @@
 
 // Water shares the sky dome with other reflection rays. Filter the long
 // path near the horizon with the planetary transmittance LUT.
-fn water_sky_sample(dir: vec3<f32>, r_hat: vec3<f32>) -> vec3<f32> {
-    let sky = sky_at(dir, r_hat, true);
+fn water_sky_sample(dir: vec3<f32>, r_hat: vec3<f32>, transmit_sun: bool) -> vec3<f32> {
+    let sky = sky_at(dir, r_hat, transmit_sun);
     if (atmo.wind_and_flags.w < 0.5) {
         return sky;
     }
@@ -98,11 +98,12 @@ fn trace_water_above_surface(
     ray_dir: vec3<f32>,
     out_normal: vec3<f32>,
     r_hat: vec3<f32>,
+    transmit_sun: bool,
 ) -> vec3<f32> {
     let start = entry_pos + out_normal * 0.04;
     let hit = trace_scene(start, ray_dir, 96.0);
     if (!hit.hit) {
-        return water_sky_sample(ray_dir, r_hat);
+        return water_sky_sample(ray_dir, r_hat, transmit_sun);
     }
     let hit_pos = start + ray_dir * hit.distance;
     let hit_n = normalize(vec3<f32>(hit.normal));
@@ -144,7 +145,7 @@ fn shade_submerged(hit: RayHit, origin: vec3<f32>, view: vec3<f32>,
         let f = fresnel_dielectric_exact(dot(-dir, inward), IOR_WATER, IOR_AIR);
         if (f < 1.0) {
             let outside = refract(dir, inward, IOR_WATER / IOR_AIR);
-            radiance += weight * (1.0 - f) * trace_water_above_surface(boundary, outside, -current.normal, up);
+            radiance += weight * (1.0 - f) * trace_water_above_surface(boundary, outside, -current.normal, up, true);
         }
         weight *= f;
         dir = reflect(dir, inward);
@@ -244,21 +245,21 @@ fn main(
                 // traces overhead terrain/trees/cliffs as well as the physical radial sky.
                 let primary_eta = select(eta_r, eta_g, sin2_t_g < 1.0);
                 let refr_primary = normalize(refract(view, n_down, primary_eta));
-                let above_col = trace_water_above_surface(exit_pos, refr_primary, n_out, surf_up);
+                let above_col = trace_water_above_surface(exit_pos, refr_primary, n_out, surf_up, true);
 
                 // Near the critical boundary (`sin^2(theta_t) > 0.72`), evaluate distinct
                 // red and blue Snell directions for physical prismatic rim dispersion.
                 if (sin2_t_r > 0.72) {
                     let dir_r = normalize(refract(view, n_down, eta_r));
-                    let col_r = water_sky_sample(dir_r, surf_up).r;
+                    let col_r = water_sky_sample(dir_r, surf_up, true).r;
                     let col_g = select(internal_col.g, above_col.g, sin2_t_g < 1.0);
                     var col_b = internal_col.b;
                     if (sin2_t_b < 1.0) {
                         let dir_b = normalize(refract(view, n_down, eta_b));
-                        col_b = water_sky_sample(dir_b, surf_up).b;
+                        col_b = water_sky_sample(dir_b, surf_up, true).b;
                     }
                     // Blend dispersed sky with traced overhead geometry occlusion.
-                    let sky_lum = max(dot(water_sky_sample(refr_primary, surf_up), vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+                    let sky_lum = max(dot(water_sky_sample(refr_primary, surf_up, true), vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
                     let geo_ratio = clamp(dot(above_col, vec3<f32>(0.2126, 0.7152, 0.0722)) / sky_lum, 0.0, 1.0);
                     refr_rgb = mix(above_col, vec3<f32>(col_r, col_g, col_b), geo_ratio);
                 } else {
@@ -311,7 +312,7 @@ fn main(
                 && dot(delta, delta) < 0.0625;
         }
         if (!reuse_light) {
-            light.reflected = trace_water_above_surface(entry_pos, reflect(view, n), face, r_hat);
+            light.reflected = trace_water_above_surface(entry_pos, reflect(view, n), face, r_hat, false);
             let access = water_light_access(entry_pos + face * 0.02, r_hat, sun);
             light.visibility = access.sun;
             let refr_dir = normalize(refract(view, n, IOR_AIR / IOR_WATER));
@@ -380,7 +381,7 @@ fn main(
         let foam_wave = 0.5 + 0.5 * sin(foam_uv.x * 5.2 + params.time_s * 1.9 + sin(foam_uv.y * 4.1 - params.time_s * 1.4));
         let shore = (1.0 - smoothstep(0.04, 0.55, light.bed_distance)) * smoothstep(0.32, 0.82, foam_wave);
         let foam_lit = (params.solar * surf_sun_vis * max(dot(sun, r_hat), 0.0) * 0.22
-            + water_sky_sample(r_hat, r_hat) * 0.35);
+            + water_sky_sample(r_hat, r_hat, false) * 0.35);
         water_col = mix(water_col, foam_lit, shore * 0.58);
     }
 

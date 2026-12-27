@@ -39,11 +39,6 @@
 
 const SHADOW_MAX_DISTANCE: f32 = 96.0;
 
-/// Angular radius of the sun's disc, in radians. The real one: 0.53 degrees
-/// across as seen from the ground. Nothing is exaggerated -- the widening of
-/// the penumbra with distance falls out of the geometry on its own.
-const SUN_ANGULAR_RADIUS: f32 = 0.00465;
-
 /// Golden angle, in radians. Successive samples rotated by it spiral outward
 /// without ever repeating a direction, so a handful of taps still cover a disc
 /// evenly instead of clumping the way independent random pairs do.
@@ -163,16 +158,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let p_angle = f32(tap) * (TAU * 0.5) + jitter.y * TAU;
             let s_angle = f32(tap) * (TAU * 0.5) + jitter.z * TAU;
             across_pixel = vec2<f32>(cos(p_angle), sin(p_angle)) * (0.72 * pixel_radius);
-            across_sun = vec2<f32>(cos(s_angle), sin(s_angle)) * (0.72 * SUN_ANGULAR_RADIUS);
+            across_sun = vec2<f32>(cos(s_angle), sin(s_angle)) * (0.72 * SUN_DISC_ANGULAR_RADIUS);
         } else if (effective_taps >= 4u) {
             let rem_count = max(effective_count - 2.0, 1.0);
             let index = f32(tap - 2u) + jitter.x;
             across_pixel = disc_sample(index, rem_count, jitter.y) * pixel_radius;
-            across_sun = disc_sample(index, rem_count, jitter.z) * SUN_ANGULAR_RADIUS;
+            across_sun = disc_sample(index, rem_count, jitter.z) * SUN_DISC_ANGULAR_RADIUS;
         } else {
             let index = f32(tap) + jitter.x;
             across_pixel = disc_sample(index, effective_count, jitter.y) * pixel_radius;
-            across_sun = disc_sample(index, effective_count, jitter.z) * SUN_ANGULAR_RADIUS;
+            across_sun = disc_sample(index, effective_count, jitter.z) * SUN_DISC_ANGULAR_RADIUS;
         }
         let tap_dir = normalize(
             dir + sun_basis[0] * across_sun.x + sun_basis[1] * across_sun.y,
@@ -249,7 +244,7 @@ fn main_1tap(@builtin(global_invocation_id) gid: vec3<u32>) {
     let normal_bias = max(0.015, pos_depth.w * 1e-4);
     let jitter = stbn_vec3(gid.xy, params.frame_index, 0u);
     let sun_basis = basis_around(dir);
-    let across_sun = disc_sample(jitter.x, 1.0, jitter.z) * SUN_ANGULAR_RADIUS;
+    let across_sun = disc_sample(jitter.x, 1.0, jitter.z) * SUN_DISC_ANGULAR_RADIUS;
     let tap_dir = normalize(
         dir + sun_basis[0] * across_sun.x + sun_basis[1] * across_sun.y,
     );

@@ -592,6 +592,10 @@ impl ComputePresenter {
                         10,
                         wgpu::BindingResource::Sampler(self.atmosphere.linear_clamp_sampler()),
                     ),
+                    (
+                        11,
+                        wgpu::BindingResource::TextureView(self.atmosphere.surface_view()),
+                    ),
                 ],
             )
         });

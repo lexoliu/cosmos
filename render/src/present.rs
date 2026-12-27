@@ -1276,6 +1276,7 @@ impl GraphPipelines {
                 texture_3d_filterable_entry(8),
                 texture_cube_entry(9),
                 sampler_entry(10),
+                texture_cube_entry(11),
             ],
         });
         let atmosphere = make_pipeline(
@@ -1575,7 +1576,7 @@ const fn texture_3d_filterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry
     }
 }
 
-const fn texture_cube_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub(crate) const fn texture_cube_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -2552,6 +2553,17 @@ impl ComputePresenter {
         }
         self.atmosphere_configured_explicitly = true;
         self.atmosphere.set_config(config);
+    }
+
+    /// Supply albedo and relief beyond the active voxel scene. Upload once
+    /// after configuring the planet and again when switching worlds.
+    pub fn upload_planet_surface(
+        &mut self,
+        queue: &wgpu::Queue,
+        surface: &crate::PlanetSurfaceMap,
+    ) {
+        self.atmosphere.upload_surface(queue, surface);
+        self.pending_history_reset = true;
     }
 
     /// Current planetary atmosphere configuration.

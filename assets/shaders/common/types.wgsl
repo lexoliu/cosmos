@@ -144,3 +144,7 @@ fn unpack_gbuffer_body_slot(packed: u32) -> u32 {
 fn pack_gbuffer_material_body(material: u32, body_slot: u32) -> u32 {
     return (material & 0xFFFFu) | ((body_slot & 0xFFFFu) << 16u);
 }
+
+// Solar angular radius in radians (0.53 degrees across), shared by
+// visibility, the visible disc and the path tracer's light sampler.
+const SUN_DISC_ANGULAR_RADIUS: f32 = 0.00465;

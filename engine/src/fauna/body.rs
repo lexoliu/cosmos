@@ -48,7 +48,21 @@ impl CreatureVariationInstance {
         hasher.update(&spawn_chunk.z.to_le_bytes());
         hasher.update(&spawn_tick.to_le_bytes());
         hasher.update(salt.as_bytes());
-        let hash = hasher.finalize();
+        Self::from_hash(hasher.finalize(), variation)
+    }
+
+    /// Appearance keyed by a replicated actor ID, independent of the observer's
+    /// first visible chunk, render time and session re-entry.
+    #[must_use]
+    pub fn for_actor(id: u64, species: &str, variation: BodyVariation) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"creature_appearance");
+        hasher.update(&id.to_le_bytes());
+        hasher.update(species.as_bytes());
+        Self::from_hash(hasher.finalize(), variation)
+    }
+
+    fn from_hash(hash: blake3::Hash, variation: BodyVariation) -> Self {
         let bytes = hash.as_bytes();
 
         let seed_hash = u64::from_le_bytes([

@@ -1,0 +1,395 @@
+use cosmos_compiled_assets as assets;
+
+use super::*;
+use crate::fauna::terrain::{self, HabitatTerrain};
+
+const ORIGIN: WorldPos = WorldPos {
+    x: 8,
+    y: 5010,
+    z: 8,
+};
+
+fn offset(x: i64, z: i64) -> WorldPos {
+    Direction::PosY.surface_offset(ORIGIN, x, 0, z)
+}
+
+struct Habitat {
+    world: GameWorld,
+    planet: PlanetDef,
+    materials: MaterialRegistry,
+    items: ItemRegistry,
+    behaviour: HabitatBehaviour,
+}
+
+impl Habitat {
+    fn new(name: &str) -> Self {
+        let planets = assets::planets();
+        let planet = planets.get_by_name(name).unwrap().clone();
+        let world = GameWorld::new(
+            planets,
+            assets::biomes(),
+            assets::vegetation(),
+            assets::pois(),
+            assets::creatures(),
+            assets::behaviors(),
+        );
+        let behaviour = HabitatBehaviour::new(&world);
+        Self {
+            world,
+            planet,
+            materials: assets::materials(),
+            items: assets::items(),
+            behaviour,
+        }
+    }
+
+    fn step(
+        &mut self,
+        tick: u64,
+        hz: u32,
+        players: &[FaunaPlayerTarget],
+        animals: &[(HabitatActor<'_>, HabitatState)],
+    ) -> Vec<HabitatStep> {
+        self.behaviour.step(
+            &HabitatTick {
+                world: &self.world,
+                planet: &self.planet,
+                materials: &self.materials,
+                items: &self.items,
+                players,
+                tick,
+                rate: NonZeroU32::new(hz).unwrap(),
+            },
+            animals,
+        )
+    }
+
+    fn solid(&mut self, pos: WorldPos, name: &str) {
+        let material = self.materials.id_of(name).unwrap();
+        let _ = self
+            .world
+            .voxels_mut()
+            .set_voxel(pos, Voxel::solid(material));
+    }
+
+    fn terrain(&mut self) -> HabitatTerrain<'_, impl Fn(WorldPos) -> bool> {
+        HabitatTerrain {
+            rate: crate::config::TICK_RATE,
+            world: &mut self.world,
+            planet: &self.planet,
+            materials: &self.materials,
+            occupied: |_| false,
+        }
+    }
+}
+
+fn actor(def: &CreatureDef, id: u64, position: WorldPos) -> HabitatActor<'_> {
+    HabitatActor {
+        id,
+        def,
+        pose: ActorPose {
+            position,
+            facing: Direction::PosZ,
+            eye_height: def.senses.eye_height_m,
+        },
+        home: position,
+        health: def.stats.max_health,
+    }
+}
+
+fn player(position: WorldPos) -> FaunaPlayerTarget {
+    FaunaPlayerTarget {
+        id: 42,
+        position,
+        armor: 0.0,
+    }
+}
+
+#[test]
+fn physiology_and_step_counts_follow_elapsed_seconds() {
+    let creatures = assets::creatures();
+    let wolf = actor(creatures.get_by_name("wolf").unwrap(), 1, ORIGIN);
+    let boar = actor(creatures.get_by_name("boar").unwrap(), 2, offset(2, 0));
+    let simulate = |hz: u32| {
+        let mut env = Habitat::new("start");
+        let mut animals = [
+            (wolf, HabitatState::default()),
+            (boar, HabitatState::default()),
+        ];
+        let mut counts = [0_u32; 2];
+        for tick in 1..=2 * u64::from(hz) {
+            for (i, step) in env.step(tick, hz, &[], &animals).into_iter().enumerate() {
+                animals[i].1 = step.state;
+                counts[i] += u32::from(step.due);
+            }
+        }
+        assert_eq!(counts, [13, 10]);
+        animals.map(|(_, state)| state.needs)
+    };
+    for (a, b) in simulate(20).into_iter().zip(simulate(40)) {
+        assert!((a.hunger - b.hunger).abs() < 1e-5);
+        assert!((a.thirst - b.thirst).abs() < 1e-5);
+        assert!((a.fatigue - b.fatigue).abs() < 1e-5);
+        assert!((a.thirst - 0.205).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn browsers_share_one_meal_between_competing_intents_and_cannot_reach_through_rock() {
+    let creatures = assets::creatures();
+    let def = creatures.get_by_name("boar").unwrap();
+    let mut env = Habitat::new("start");
+    let mut hungry = HabitatState::default();
+    hungry.needs.hunger = 0.85;
+    let animals = [
+        (actor(def, 1, ORIGIN), hungry),
+        (actor(def, 5, offset(2, 0)), hungry),
+    ];
+    let meal = offset(1, 0);
+    for leaves in ["leaves", "mangrove_leaves", "frost_needles"] {
+        env.solid(meal, leaves);
+        let mut steps = env.step(1, 20, &[], &animals);
+        assert!(steps.iter().all(|step| step.food.is_some()));
+        assert_eq!(steps[0].consume(&mut env.world), Some(meal));
+        assert_eq!(steps[1].consume(&mut env.world), None);
+        assert!(steps[0].state.needs.hunger < 0.5);
+        assert!(steps[1].state.needs.hunger > 0.8);
+    }
+    env.solid(meal, "stone");
+    env.solid(offset(0, 1), "stone");
+    env.solid(offset(1, 1), "leaves");
+    let mut step = env.step(1, 20, &[], &animals[..1]).remove(0);
+    assert_eq!(step.consume(&mut env.world), None);
+    assert_eq!(step.destination, Some(offset(1, 1)));
+}
+
+#[test]
+fn rest_yields_to_danger_and_liquid_water_quenches_thirst() {
+    let creatures = assets::creatures();
+    let boar = actor(creatures.get_by_name("boar").unwrap(), 1, ORIGIN);
+    let mut env = Habitat::new("start");
+    let mut state = HabitatState::default();
+    state.needs.fatigue = 0.9;
+    let sleep = env.step(1, 20, &[], &[(boar, state)]).remove(0);
+    assert!(sleep.state.resting && sleep.destination.is_none());
+    let awake = env
+        .step(5, 20, &[player(offset(0, 3))], &[(boar, sleep.state)])
+        .remove(0);
+    assert!(awake.state.threatened && !awake.state.resting);
+    assert!(awake.destination.unwrap().z < ORIGIN.z);
+    state.needs.fatigue = 0.0;
+    state.needs.thirst = 0.85;
+    let pond = offset(1, 0);
+    env.solid(pond, "water");
+    assert!(env.step(9, 20, &[], &[(boar, state)])[0].state.needs.thirst > 0.8);
+    let water = env.materials.id_of("water").unwrap();
+    let _ = env
+        .world
+        .voxels_mut()
+        .set_voxel(pond, Voxel::new(0, water, u8::MAX, 285.0, 101_325.0));
+    let drink = env.step(13, 20, &[], &[(boar, state)]).remove(0);
+    assert!(drink.state.needs.thirst < 0.3);
+    assert!(drink.destination.is_none());
+}
+
+#[test]
+fn pack_hunts_when_hungry_and_cannot_bite_through_cover_or_on_every_stride() {
+    let creatures = assets::creatures();
+    let wolf = actor(creatures.get_by_name("wolf").unwrap(), 1, ORIGIN);
+    let mut env = Habitat::new("start");
+    let target = player(offset(0, 2));
+    let mut state = HabitatState::default();
+    let alert = env.step(1, 20, &[target], &[(wolf, state)]).remove(0);
+    assert!(alert.strike.is_none() && alert.destination.unwrap().z < ORIGIN.z);
+    state.needs.hunger = 0.8;
+    let mut strikes = Vec::new();
+    for tick in 1..=40 {
+        let step = env.step(tick, 20, &[target], &[(wolf, state)]).remove(0);
+        state = step.state;
+        if let Some((victim, damage)) = step.strike {
+            assert_eq!(victim, target.position);
+            assert!(damage > 0.0);
+            strikes.push(tick);
+        }
+    }
+    assert_eq!(strikes.len(), 2);
+    assert!(strikes[1] - strikes[0] >= 20);
+    env.solid(offset(0, 1), "stone");
+    let wounded = HabitatActor {
+        health: wolf.health * 0.9,
+        ..wolf
+    };
+    let tracked = env
+        .step(41, 20, &[target], &[(wounded, HabitatState::default())])
+        .remove(0);
+    assert!(tracked.strike.is_none());
+    assert_eq!(tracked.destination, Some(target.position));
+    let heard = env
+        .step(45, 20, &[player(offset(0, 3))], &[(wounded, tracked.state)])
+        .remove(0);
+    assert_eq!(heard.destination, Some(offset(0, 3)));
+    assert!(heard.state.threatened && heard.strike.is_none());
+}
+
+#[test]
+fn calls_reach_an_off_stride_pack_member_once_in_stable_order() {
+    let creatures = assets::creatures();
+    let def = creatures.get_by_name("wolf").unwrap();
+    let mut hunter = HabitatState::default();
+    hunter.needs.hunger = 0.9;
+    let mut ally = actor(def, 2, ORIGIN);
+    ally.pose.facing = Direction::NegZ;
+    let mut pack = [
+        (actor(def, 41, offset(2, 0)), hunter),
+        (actor(def, 1, offset(-2, 0)), hunter),
+        (ally, HabitatState::default()),
+    ];
+    for _ in 0..2 {
+        let mut env = Habitat::new("start");
+        let call = env.step(1, 20, &[player(offset(0, 4))], &pack).remove(2);
+        assert!(!call.due);
+        assert_eq!(call.state.rally, Some(offset(-2, 0)));
+        let follow = env.step(4, 20, &[], &[(ally, call.state)]).remove(0);
+        assert_eq!(follow.destination, Some(offset(-2, 0)));
+        assert_eq!(follow.state.rally, None);
+        pack.swap(0, 1);
+    }
+}
+
+#[test]
+fn buried_worm_waits_for_vibrations_and_emerges_without_consuming_the_dune() {
+    let creatures = assets::creatures();
+    let def = creatures.get_by_name("sand_worm").unwrap();
+    let mut env = Habitat::new("desert");
+    let home = WorldPos {
+        x: env.planet.center.x + env.planet.radius,
+        y: 0,
+        z: 0,
+    };
+    let up = env.planet.surface_up(home);
+    assert_eq!(up, Direction::PosX);
+    let sand = up.surface_offset(home, 0, -1, 0);
+    let branch = up.surface_offset(home, 0, -1, 1);
+    let air = Voxel::new(0, env.materials.id_of("air").unwrap(), 180, 318.0, 68_000.0);
+    let _ = env.world.voxels_mut().set_voxel(home, air);
+    env.solid(sand, "sand");
+    env.solid(branch, "wood");
+    let grain = env.world.voxels().get_voxel(sand);
+    let marker = def.drops[0].material;
+    assert_eq!(
+        terrain::occupy(&mut env.world, home, marker, def, &env.materials),
+        marker
+    );
+    let mut worm = actor(def, 1, home);
+    let hide = env
+        .step(1, 20, &[], &[(worm, HabitatState::default())])
+        .remove(0);
+    assert_eq!(hide.destination, Some(sand));
+    assert_eq!(env.terrain().next_step(def, home, sand), Some(sand));
+    assert_eq!(terrain::vacate(&mut env.world, home, marker), 0);
+    assert_eq!(env.world.voxels().get_voxel(home), air);
+    assert_eq!(
+        terrain::occupy(&mut env.world, sand, marker, def, &env.materials),
+        grain.material
+    );
+    assert_eq!(env.terrain().next_step(def, sand, branch), None);
+    worm.pose.position = sand;
+    let bystander = player(up.surface_offset(home, 0, 0, 2));
+    let wait = env
+        .step(6, 20, &[bystander], &[(worm, hide.state)])
+        .remove(0);
+    assert!(wait.due && wait.strike.is_none() && wait.destination.is_none());
+    let footfall = player(up.surface_offset(home, 0, 0, 1));
+    let rise = env
+        .step(10, 20, &[footfall], &[(worm, wait.state)])
+        .remove(0);
+    assert!(rise.due && rise.strike.is_none());
+    assert_eq!(rise.destination, Some(home));
+    assert_eq!(env.terrain().next_step(def, sand, home), Some(home));
+    assert_eq!(
+        terrain::vacate(&mut env.world, sand, marker),
+        grain.material
+    );
+    assert_eq!(env.world.voxels().get_voxel(sand), grain);
+    assert_eq!(
+        crate::fauna::step_facing(&env.planet, sand, home, worm.pose.facing),
+        Direction::PosZ
+    );
+    worm.pose.position = home;
+    assert!(
+        env.step(15, 20, &[footfall], &[(worm, rise.state)])[0]
+            .strike
+            .is_some()
+    );
+}
+
+#[test]
+fn natural_groups_need_local_climate_clearance_and_room_for_the_whole_minimum_group() {
+    let creatures = assets::creatures();
+    for (planet, species) in [
+        ("start", "wolf"),
+        ("start", "boar"),
+        ("desert", "sand_worm"),
+        ("frozen", "ice_bear"),
+    ] {
+        let mut env = Habitat::new(planet);
+        let def = creatures.get_by_name(species).unwrap();
+        let conditions = &def.spawn_conditions;
+        let [min, max] = conditions.group_size.map(usize::from);
+        let start = env.planet.spawn_point.unwrap();
+        let mut group = Vec::new();
+        let mut anchor = start;
+        // Check meridians from the spawn column toward the equator on the night side.
+        for i in 0..=16 {
+            anchor = Direction::PosY.surface_offset(start, 0, 0, -i * env.planet.radius / 24);
+            group = env.terrain().spawn_group(def, anchor, 0, Vec::new(), max);
+            if !group.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            (min..=max).contains(&group.len()),
+            "{species} missing on {planet}"
+        );
+        assert_eq!(
+            env.terrain().spawn_group(def, anchor, 0, Vec::new(), max),
+            group
+        );
+        assert_eq!(
+            env.terrain()
+                .spawn_group(def, anchor, 0, Vec::new(), min - 1),
+            [] as [cosmos_core::coord::WorldPos; 0]
+        );
+        let [cold, hot] = conditions.temperature_range;
+        for &pos in &group {
+            let site =
+                cosmos_planet::generator::surface_habitat(&env.planet, env.world.biomes(), pos);
+            assert!(site.biome.creature_species.contains(&def.name));
+            assert!((cold..=hot).contains(&site.temperature_k));
+            let same_chunk = group
+                .iter()
+                .filter(|p| p.to_chunk_and_local().0 == pos.to_chunk_and_local().0)
+                .count();
+            assert!(same_chunk <= usize::from(conditions.max_per_chunk));
+            let head = env.planet.habitat_offset(pos, 0, 1, 0);
+            let under = env.planet.habitat_offset(pos, 0, -1, 0);
+            assert_ne!(env.world.voxels().get_voxel(under).material, 0);
+            for cell in [pos, head] {
+                let voxel = env.world.voxels().get_voxel(cell);
+                assert_eq!(voxel.material, 0);
+                assert!(!terrain::submerged(voxel, &env.materials));
+            }
+        }
+        let pos = group[0];
+        let from = env.planet.habitat_offset(pos, -1, 0, 0);
+        let head = env.planet.habitat_offset(pos, 0, 1, 0);
+        env.solid(head, "wood");
+        assert_ne!(env.terrain().next_step(def, from, pos), Some(pos));
+        let water = env.materials.id_of("water").unwrap();
+        let _ = env
+            .world
+            .voxels_mut()
+            .set_voxel(head, Voxel::new(0, water, 255, 285.0, 101_325.0));
+        assert_ne!(env.terrain().next_step(def, from, pos), Some(pos));
+    }
+}

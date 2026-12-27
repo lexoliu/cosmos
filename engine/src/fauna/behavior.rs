@@ -179,6 +179,12 @@ pub struct BehaviourContext {
     pub creature_id: u64,
     /// Authoritative simulation tick.
     pub tick: u64,
+    /// Local up for actions at the actor and at its home.
+    pub up: Direction,
+    /// Local up at the anchor of the patrol and wandering area.
+    pub home_up: Direction,
+    /// Stable waypoint sample for the current roaming interval.
+    pub wander_seed: u64,
     /// Creature's current world position.
     pub position: WorldPos,
     /// Creature's home/nest world position.
@@ -226,6 +232,16 @@ pub struct BehaviourContext {
 }
 
 impl BehaviourContext {
+    pub(super) fn wander_goal(&self, radius: i64) -> WorldPos {
+        let sample = |bits: u64| bits.cast_signed().rem_euclid(2 * radius + 1) - radius;
+        self.home_up.surface_offset(
+            self.home,
+            sample(self.wander_seed),
+            0,
+            sample(self.wander_seed.rotate_left(32)),
+        )
+    }
+
     /// Euclidean distance in metres from the creature to `target_pos`, if a target exists.
     #[must_use]
     pub fn distance_to_target(&self) -> Option<f32> {
@@ -871,22 +887,10 @@ impl BehaviourAction for WanderAction {
         "Wander"
     }
     fn step(&self, ctx: &mut BehaviourContext, _dt: f32) -> ActionStatus {
-        let mut h = blake3::Hasher::new();
-        h.update(b"fauna_wander");
-        h.update(&ctx.creature_id.to_le_bytes());
-        h.update(&(ctx.tick / 40).to_le_bytes());
-        let bytes = h.finalize();
-        let b = bytes.as_bytes();
         #[allow(clippy::cast_possible_truncation)]
-        let r = self.radius.max(2.0).round() as i64;
-        let ox = (i64::from(b[0]) % (2 * r + 1)) - r;
-        let oz = (i64::from(b[1]) % (2 * r + 1)) - r;
+        let radius = self.radius.max(2.0).round() as i64;
         ctx.intents.push(BehaviourIntent::MoveTo {
-            destination: WorldPos {
-                x: ctx.home.x + ox,
-                y: ctx.home.y,
-                z: ctx.home.z + oz,
-            },
+            destination: ctx.wander_goal(radius),
             reason: "wander",
         });
         ActionStatus::Running
@@ -909,12 +913,11 @@ impl BehaviourAction for PatrolAction {
         }
         let idx = ctx.patrol_index % self.waypoints.len();
         let wp = self.waypoints[idx];
-        let dest = WorldPos {
-            x: ctx.home.x + wp.x,
-            y: ctx.home.y + wp.y,
-            z: ctx.home.z + wp.z,
-        };
-        if ctx.position == dest {
+        let dest = ctx.home_up.surface_offset(ctx.home, wp.x, wp.y, wp.z);
+        // Ground patrol points follow terrain even when the path crosses a slope.
+        if ctx.position == dest
+            || (wp.y == 0 && ctx.home_up.surface_delta(ctx.position, dest) == (0, 0))
+        {
             let next_index = (idx + 1) % self.waypoints.len();
             ctx.intents
                 .push(BehaviourIntent::AdvancePatrol { next_index });
@@ -938,10 +941,9 @@ impl BehaviourAction for ChaseTargetAction {
     fn step(&self, ctx: &mut BehaviourContext, _dt: f32) -> ActionStatus {
         let destination = if ctx.sight.visible {
             ctx.target_pos
-        } else if let Some(sample) = ctx.smell.strongest_sample {
-            Some(sample.pos)
         } else {
-            ctx.heard_origin.or(ctx.target_pos)
+            ctx.heard_origin
+                .or_else(|| ctx.smell.strongest_sample.map(|sample| sample.pos))
         };
         let Some(dest) = destination else {
             return ActionStatus::Failure;
@@ -966,13 +968,10 @@ impl BehaviourAction for FlankTargetAction {
             return ActionStatus::Failure;
         };
         let dest = ctx.nearest_ally_pos.map_or(target, |ally| {
-            let dx = (target.x - ally.x).signum();
-            let dz = (target.z - ally.z).signum();
-            WorldPos {
-                x: target.x - dz * 3,
-                y: target.y,
-                z: target.z + dx * 3,
-            }
+            let (east, north) = ctx.up.surface_delta(ally, target);
+            // Approach three metres to one side of the pack's line of attack.
+            ctx.up
+                .surface_offset(target, -north.signum() * 3, 0, east.signum() * 3)
         });
         ctx.intents.push(BehaviourIntent::MoveTo {
             destination: dest,
@@ -990,15 +989,21 @@ impl BehaviourAction for FleeFromTargetAction {
         "FleeFromTarget"
     }
     fn step(&self, ctx: &mut BehaviourContext, _dt: f32) -> ActionStatus {
-        let threat = ctx.target_pos.or(ctx.heard_origin).unwrap_or(ctx.home);
-        let dx = (ctx.position.x - threat.x).signum();
-        let dz = (ctx.position.z - threat.z).signum();
-        let step_x = if dx == 0 && dz == 0 { 1 } else { dx };
-        let destination = WorldPos {
-            x: ctx.position.x + step_x * 8,
-            y: ctx.position.y,
-            z: ctx.position.z + dz * 8,
+        let threat = ctx
+            .target_pos
+            .filter(|_| ctx.sight.visible)
+            .or(ctx.heard_origin)
+            .unwrap_or(ctx.home);
+        let (east, north) = ctx.up.surface_delta(threat, ctx.position);
+        let east = if east == 0 && north == 0 {
+            1
+        } else {
+            east.signum()
         };
+        // Put eight metres between the animal and the immediate threat.
+        let destination = ctx
+            .up
+            .surface_offset(ctx.position, east * 8, 0, north.signum() * 8);
         ctx.intents.push(BehaviourIntent::FleeFrom {
             threat,
             destination,
@@ -1160,7 +1165,7 @@ impl BehaviourAction for DigAction {
     }
     fn step(&self, ctx: &mut BehaviourContext, _dt: f32) -> ActionStatus {
         ctx.intents.push(BehaviourIntent::Dig {
-            direction: self.direction,
+            direction: ctx.up.surface_direction(self.direction),
         });
         ActionStatus::Success
     }
@@ -1285,16 +1290,20 @@ impl BehaviourDagRegistry {
     /// Creates a registry starting from all 8 canonical templates, then optionally overlaying
     /// compiled entries from a [`BehaviorTreeRegistry`] (`assets/behavior_trees.toml`) while
     /// keeping `ambush_predator` and `swarm` available.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a registered tree cannot be compiled into a valid DAG.
     #[must_use]
     pub fn from_asset_registry(asset_trees: &BehaviorTreeRegistry) -> Self {
         let mut reg = Self::with_default_templates();
         for tree in asset_trees.iter() {
-            // Only overwrite if the asset tree compiles cleanly; canonical 8 templates remain guaranteed.
             let mut builder = BehaviourDagBuilder::new();
             let root = builder.compile_legacy_node(&tree.root);
-            if let Ok(dag) = builder.build(tree.name.clone(), root) {
-                reg.register(dag);
-            }
+            let dag = builder
+                .build(tree.name.clone(), root)
+                .unwrap_or_else(|error| panic!("invalid behaviour tree {}: {error}", tree.name));
+            reg.register(dag);
         }
         reg
     }

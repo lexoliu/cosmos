@@ -13,6 +13,8 @@ use cosmos_core::creature::LocomotionType;
 use cosmos_core::direction::Direction;
 use cosmos_core::material::{MaterialRegistry, Phase};
 use cosmos_voxel::VoxelWorld;
+
+use super::terrain::{diggable, submerged};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Default per-tick global node expansion cap shared round-robin across all creatures (`specs/04b`).
@@ -59,32 +61,7 @@ impl PlanetaryFrame {
     /// Computes the dominant cardinal radial `up` direction at `pos` relative to `planet_center`.
     #[must_use]
     pub const fn radial_up_direction(&self, pos: WorldPos) -> Direction {
-        let dx = pos.x.saturating_sub(self.planet_center.x);
-        let dy = pos.y.saturating_sub(self.planet_center.y);
-        let dz = pos.z.saturating_sub(self.planet_center.z);
-        let ax = dx.unsigned_abs();
-        let ay = dy.unsigned_abs();
-        let az = dz.unsigned_abs();
-        if ax == 0 && ay == 0 && az == 0 {
-            return Direction::PosY;
-        }
-        if ay >= ax && ay >= az {
-            if dy >= 0 {
-                Direction::PosY
-            } else {
-                Direction::NegY
-            }
-        } else if ax >= az {
-            if dx >= 0 {
-                Direction::PosX
-            } else {
-                Direction::NegX
-            }
-        } else if dz >= 0 {
-            Direction::PosZ
-        } else {
-            Direction::NegZ
-        }
+        Direction::radial_up(self.planet_center, pos)
     }
 
     /// Computes radial altitude above `surface_radius_m` in metres.
@@ -469,78 +446,41 @@ fn compute_chunk_face_summary(
     frame: &PlanetaryFrame,
     revision: u64,
 ) -> ChunkFaceSummary {
-    // Fast path for completely uniform chunks.
-    if let Some(chunk_data) = world.get_chunk(chunk_coord) {
-        if chunk_data.is_uniform() {
-            let mat = chunk_data.material[0];
-            let is_gas_or_vacuum = mat == 0
-                || materials
-                    .get(mat)
-                    .is_some_and(|m| m.phase_at_293k == Phase::Gas);
-            if is_gas_or_vacuum {
-                if matches!(
-                    locomotion,
-                    LocomotionType::Flying { .. } | LocomotionType::Burrowing { .. }
-                ) {
-                    let center = LocalPos::new(16, 16, 16);
-                    let portals = [
-                        Some(LocalPos::new(31, 16, 16)),
-                        Some(LocalPos::new(0, 16, 16)),
-                        Some(LocalPos::new(16, 31, 16)),
-                        Some(LocalPos::new(16, 0, 16)),
-                        Some(LocalPos::new(16, 16, 31)),
-                        Some(LocalPos::new(16, 16, 0)),
-                    ];
-                    let _ = center;
-                    return ChunkFaceSummary {
-                        face_traversable: [true; 6],
-                        face_portal: portals,
-                        face_connected: [0b0011_1111; 6],
-                        revision,
-                    };
-                }
-            } else if let Some(mdef) = materials.get(mat)
-                && mdef.phase_at_293k == Phase::Solid
-            {
-                if let LocomotionType::Burrowing { max_hardness } = locomotion
-                    && mdef.hardness <= max_hardness
-                {
-                    return ChunkFaceSummary {
-                        face_traversable: [true; 6],
-                        face_portal: [
-                            Some(LocalPos::new(31, 16, 16)),
-                            Some(LocalPos::new(0, 16, 16)),
-                            Some(LocalPos::new(16, 31, 16)),
-                            Some(LocalPos::new(16, 0, 16)),
-                            Some(LocalPos::new(16, 16, 31)),
-                            Some(LocalPos::new(16, 16, 0)),
-                        ],
-                        face_connected: [0b0011_1111; 6],
-                        revision,
-                    };
-                }
-                return ChunkFaceSummary {
-                    face_traversable: [false; 6],
-                    face_portal: [None; 6],
-                    face_connected: [0; 6],
-                    revision,
-                };
-            }
-        }
-    } else if matches!(locomotion, LocomotionType::Flying { .. }) {
-        return ChunkFaceSummary {
-            face_traversable: [true; 6],
-            face_portal: [
-                Some(LocalPos::new(31, 16, 16)),
-                Some(LocalPos::new(0, 16, 16)),
-                Some(LocalPos::new(16, 31, 16)),
-                Some(LocalPos::new(16, 0, 16)),
-                Some(LocalPos::new(16, 16, 31)),
-                Some(LocalPos::new(16, 16, 0)),
-            ],
-            face_connected: [0b0011_1111; 6],
-            revision,
+    // A uniform chunk has no fluid or other non-default extensions.
+    let uniform = world.get_chunk(chunk_coord).map_or(Some(0), |chunk| {
+        chunk.is_uniform().then(|| chunk.material[0])
+    });
+    if let Some(mat) = uniform {
+        let air = mat == 0 || materials[mat].phase_at_293k == Phase::Gas;
+        let passable = if air {
+            matches!(locomotion, LocomotionType::Flying { max_altitude } if max_altitude <= 0.0)
+                || matches!(locomotion, LocomotionType::Burrowing { .. })
+        } else {
+            diggable(locomotion, materials, mat)
         };
+        if passable {
+            return ChunkFaceSummary {
+                face_traversable: [true; 6],
+                face_portal: [
+                    Some(LocalPos::new(31, 16, 16)),
+                    Some(LocalPos::new(0, 16, 16)),
+                    Some(LocalPos::new(16, 31, 16)),
+                    Some(LocalPos::new(16, 0, 16)),
+                    Some(LocalPos::new(16, 16, 31)),
+                    Some(LocalPos::new(16, 16, 0)),
+                ],
+                face_connected: [0b0011_1111; 6],
+                revision,
+            };
+        }
+        if !air {
+            return ChunkFaceSummary {
+                face_traversable: [false; 6],
+                face_portal: [None; 6],
+                face_connected: [0; 6],
+                revision,
+            };
+        }
     }
 
     recompute_dirty_faces(
@@ -740,31 +680,26 @@ fn bfs_reachable_faces_in_chunk(
     reached_faces
 }
 
-/// Checks whether a voxel is solid under `MaterialRegistry`.
+/// A structural voxel is solid even if its species melts at room temperature.
 #[must_use]
 pub fn is_solid_voxel(world: &VoxelWorld, materials: &MaterialRegistry, pos: WorldPos) -> bool {
     let v = world.get_voxel(pos);
-    v.material != 0
-        && materials
-            .get(v.material)
-            .is_some_and(|m| m.phase_at_293k == Phase::Solid)
+    v.material != 0 && materials[v.material].phase_at_293k != Phase::Gas
 }
 
-/// Checks whether a voxel contains liquid fluid.
+/// Mobile air also has a fill level. Only condensed fluid obstructs a land animal.
 #[must_use]
 pub fn is_fluid_voxel(world: &VoxelWorld, materials: &MaterialRegistry, pos: WorldPos) -> bool {
     let v = world.get_voxel(pos);
-    v.fluid_level > 0
-        || (v.material != 0
-            && materials
-                .get(v.material)
-                .is_some_and(|m| m.phase_at_293k == Phase::Liquid))
+    v.material == 0 && submerged(v, materials)
 }
 
 /// Checks whether a voxel is open air/gas (neither solid nor liquid).
 #[must_use]
 pub fn is_air_voxel(world: &VoxelWorld, materials: &MaterialRegistry, pos: WorldPos) -> bool {
-    !is_solid_voxel(world, materials, pos) && !is_fluid_voxel(world, materials, pos)
+    let cell = world.get_voxel(pos);
+    (cell.material == 0 || materials[cell.material].phase_at_293k == Phase::Gas)
+        && !submerged(cell, materials)
 }
 
 /// Evaluates whether a creature using `locomotion` may occupy `pos`.
@@ -798,14 +733,12 @@ pub fn is_voxel_traversable(
                 true
             }
         }
-        LocomotionType::Burrowing { max_hardness } => {
-            let v = world.get_voxel(pos);
-            if v.material == 0 || is_air_voxel(world, materials, pos) {
-                return true;
-            }
-            materials
-                .get(v.material)
-                .is_some_and(|m| m.phase_at_293k == Phase::Solid && m.hardness <= max_hardness)
+        LocomotionType::Burrowing { .. } => {
+            let cell = world.get_voxel(pos);
+            !submerged(cell, materials)
+                && (cell.material == 0
+                    || materials[cell.material].phase_at_293k == Phase::Gas
+                    || diggable(locomotion, materials, cell.material))
         }
         LocomotionType::Climbing { max_angle } => {
             if !is_air_voxel(world, materials, pos) {

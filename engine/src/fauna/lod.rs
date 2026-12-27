@@ -237,14 +237,31 @@ impl CreatureFreezeRecord {
             material: self.material,
             home: self.home,
             health: self.health,
-            needs: CreatureNeedsRecord {
-                hunger_milli: unit_to_milli(self.needs.hunger),
-                thirst_milli: unit_to_milli(self.needs.thirst),
-                fear_milli: unit_to_milli(self.needs.fear),
-                fatigue_milli: unit_to_milli(self.needs.fatigue),
-            },
+            needs: self.needs.into(),
             patrol_index: self.patrol_index,
             variation: variation_def,
+        }
+    }
+}
+
+impl From<CreatureNeeds> for CreatureNeedsRecord {
+    fn from(needs: CreatureNeeds) -> Self {
+        Self {
+            hunger_milli: unit_to_milli(needs.hunger),
+            thirst_milli: unit_to_milli(needs.thirst),
+            fear_milli: unit_to_milli(needs.fear),
+            fatigue_milli: unit_to_milli(needs.fatigue),
+        }
+    }
+}
+
+impl From<CreatureNeedsRecord> for CreatureNeeds {
+    fn from(record: CreatureNeedsRecord) -> Self {
+        Self {
+            hunger: f32::from(record.hunger_milli) / 1000.0,
+            thirst: f32::from(record.thirst_milli) / 1000.0,
+            fear: f32::from(record.fear_milli) / 1000.0,
+            fatigue: f32::from(record.fatigue_milli) / 1000.0,
         }
     }
 }

@@ -6,9 +6,11 @@
 
 pub mod behavior;
 pub mod body;
+pub mod habitat;
 pub mod lod;
 pub mod pathfinding;
 pub mod senses;
+pub mod terrain;
 pub mod vox;
 
 use std::collections::BTreeMap;
@@ -576,7 +578,8 @@ impl FaunaManager {
         let lod = self.sync_lod_and_freeze(tick, players, creature_registry, materials);
 
         // 2. Decay scent trails (accelerated by rain).
-        self.scent_trails.step_decay(0.005, scent_env);
+        self.scent_trails
+            .step_decay(habitat::SCENT_DECAY_PER_SECOND * dt_seconds, scent_env);
 
         // 3. Advance two-level JPS pathfinding within the strict round-robin global budget.
         let pathfinding = self.pathfinder.step_tick(world, materials, frame);
@@ -593,154 +596,64 @@ impl FaunaManager {
             .map(|c| (c.id, c.def.name.clone(), c.position))
             .collect();
         let sounds = std::mem::take(&mut self.pending_sounds);
-        let is_nighttime = (tick % 24_000) >= 18_000;
+        let is_nighttime = ambient_sky_light <= 0.0;
 
         // 4. Evaluate LOD-scheduled creatures in deterministic sorted CreatureId order.
         let creature_ids: Vec<u64> = self.creatures.keys().copied().collect();
         let mut ally_alerts: Vec<(String, WorldPos, f32)> = Vec::new();
 
         for id in creature_ids {
-            let Some(lod) = self.creatures.get(&id).map(|c| c.lod) else {
+            let Some(entity) = self.creatures.get_mut(&id) else {
                 continue;
             };
-            if !lod.should_tick_ai(id, tick) {
+            if !entity.lod.should_tick_ai(id, tick) {
                 continue;
             }
             report.ai_evaluated_count += 1;
-
-            let Some(entity) = self.creatures.get(&id) else {
-                continue;
-            };
-            let head = entity.body.head_world_pos();
-            let facing_vec = entity.facing_vec3();
-            let capabilities = entity.body.capabilities();
-            let senses = entity.def.senses;
-
-            // Find nearest player target.
-            let nearest_player = players.iter().copied().min_by(|a, b| {
-                let da = squared_dist_i64(entity.position, a.position);
-                let db = squared_dist_i64(entity.position, b.position);
-                da.cmp(&db).then_with(|| a.id.cmp(&b.id))
-            });
-
-            let sight = nearest_player.map_or(
-                SightResult {
-                    visible: false,
-                    in_fov: false,
-                    visibility_fraction: 0.0,
-                    distance_m: f32::INFINITY,
-                    obstructed_at: None,
-                },
-                |player| {
-                    evaluate_sight(
-                        head,
-                        facing_vec,
-                        player.position,
-                        &senses,
-                        capabilities.perception_multiplier,
-                        world,
-                        materials,
-                    )
-                },
-            );
-
-            // Evaluate acoustic stimuli with material sound_absorption attenuation.
-            let mut best_hearing = HearingResult {
-                heard: false,
-                perceived_intensity: 0.0,
-                wall_transmittance: 1.0,
-                solid_voxels_crossed: 0,
-                distance_m: f32::INFINITY,
-            };
-            let mut heard_origin = None;
-            for sound in &sounds {
-                if sound.source_id == id {
-                    continue;
-                }
-                let res = evaluate_hearing(
-                    head,
-                    sound,
-                    &senses,
-                    capabilities.perception_multiplier,
-                    world,
-                    materials,
-                );
-                if res.heard && res.perceived_intensity > best_hearing.perceived_intensity {
-                    best_hearing = res;
-                    heard_origin = Some(sound.origin);
-                }
-            }
-
-            let smell = evaluate_smell(
-                head,
-                &senses,
-                capabilities.perception_multiplier,
-                &self.scent_trails,
-                scent_env,
-            );
-            let light_level =
-                estimate_light_level(head, ambient_sky_light, world, materials, frame);
-            let photophobic_discomfort = is_photophobic_discomfort(light_level, &senses);
-            let thermal_comfort = evaluate_thermal_comfort(entity.position, &senses, world);
-
-            // Count same-species allies within 16 m.
-            let mut allies_nearby = 0_usize;
-            let mut nearest_ally_pos = None;
-            let mut nearest_ally_dist_sq = i128::MAX;
-            for (ally_id, ally_species, ally_pos) in &snapshot_allies {
-                if *ally_id == id || *ally_species != entity.def.name {
-                    continue;
-                }
-                let dsq = squared_dist_i64(entity.position, *ally_pos);
-                if dsq <= 16 * 16 {
-                    allies_nearby += 1;
-                    if dsq < nearest_ally_dist_sq {
-                        nearest_ally_dist_sq = dsq;
-                        nearest_ally_pos = Some(*ally_pos);
-                    }
-                }
-            }
-
-            // Update survival needs.
-            let threat_detected = sight.visible || best_hearing.heard;
-            if let Some(ent_mut) = self.creatures.get_mut(&id) {
-                ent_mut
-                    .needs
-                    .step(NeedsDecayRates::default(), dt_seconds, threat_detected);
-            }
-
-            let Some(entity) = self.creatures.get(&id) else {
-                continue;
-            };
-            let mut ctx = BehaviourContext {
-                creature_id: id,
+            let mut ctx = habitat::Observation {
                 tick,
-                position: entity.position,
-                home: entity.home,
-                health: entity.health,
-                max_health: entity.def.stats.max_health,
-                base_damage: entity.def.stats.damage,
-                needs: entity.needs,
-                capabilities,
-                sight,
-                hearing: best_hearing,
-                heard_origin,
-                smell,
-                light_level,
-                photophobic_discomfort,
-                thermal_comfort,
+                world,
+                materials,
+                players,
+                sounds: &sounds,
+                scent_trails: &self.scent_trails,
+                scent_env,
+                ambient_sky_light,
                 is_nighttime,
-                target_id: nearest_player.map(|p| p.id),
-                target_pos: nearest_player.map(|p| p.position),
-                target_armor: nearest_player.map_or(0.0, |p| p.armor),
-                allies_nearby,
-                nearest_ally_pos,
-                patrol_index: entity.patrol_index,
-                intents: Vec::new(),
-            };
-
-            let behavior_name = entity.def.behavior.clone();
-            if let Some(dag) = self.behaviors.get(&behavior_name) {
+                seed: self.world_seed,
+                hz: crate::TICK_RATE_HZ,
+                frame: *frame,
+            }
+            .sense(
+                &habitat::HabitatActor {
+                    id,
+                    def: &entity.def,
+                    pose: cosmos_core::actor::ActorPose {
+                        position: entity.position,
+                        facing: entity.facing,
+                        eye_height: entity.def.senses.eye_height_m
+                            * entity.body.variation.size_scale,
+                    },
+                    home: entity.home,
+                    health: entity.health,
+                },
+                senses::EyePoint::centre(entity.body.head_world_pos()),
+                entity.body.capabilities(),
+                entity.needs,
+                entity.patrol_index,
+                snapshot_allies
+                    .iter()
+                    .filter_map(|(ally_id, species, pos)| {
+                        (*ally_id != id && *species == entity.def.name).then_some((*ally_id, *pos))
+                    }),
+            );
+            ctx.needs.step(
+                NeedsDecayRates::default(),
+                dt_seconds,
+                ctx.sight.visible || ctx.hearing.heard,
+            );
+            entity.needs = ctx.needs;
+            if let Some(dag) = self.behaviors.get(&entity.def.behavior) {
                 let _status = dag.evaluate(&mut ctx, dt_seconds);
             }
 
@@ -1046,22 +959,19 @@ pub fn step_candidates(
 }
 
 /// Face the tangent component of a ground step, including on steep slopes.
-///
-/// # Panics
-///
-/// Panics if the two positions are identical.
+/// Purely vertical steps retain the previous heading.
 #[must_use]
 pub fn step_facing(
     planet: &cosmos_planet::PlanetDef,
     origin: WorldPos,
     next: WorldPos,
+    heading: Direction,
 ) -> Direction {
     let up = planet.radial_up_step(origin);
     let delta = [next.x - origin.x, next.y - origin.y, next.z - origin.z];
-    let axis = (0..3)
-        .find(|&i| delta[i] != 0 && up[i] == 0)
-        .or_else(|| (0..3).find(|&i| delta[i] != 0))
-        .expect("step moves one voxel");
+    let Some(axis) = (0..3).find(|&i| delta[i] != 0 && up[i] == 0) else {
+        return heading;
+    };
     [
         [Direction::NegX, Direction::PosX],
         [Direction::NegY, Direction::PosY],
@@ -1069,34 +979,8 @@ pub fn step_facing(
     ][axis][usize::from(delta[axis] > 0)]
 }
 
-/// Hold a seeded local waypoint for four seconds so an animal can complete a stride.
-#[must_use]
-pub fn wander_target(
-    planet: &cosmos_planet::PlanetDef,
-    def: &CreatureDef,
-    id: u64,
-    home: WorldPos,
-    tick: u64,
-    rate: std::num::NonZeroU32,
-    radius: f32,
-) -> WorldPos {
-    let epoch = tick / (u64::from(rate.get()) * 4);
-    let bits = chunk_spawn_rng_u64(
-        planet.seed ^ id,
-        home.to_chunk_and_local().0,
-        epoch,
-        &def.name,
-    );
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "local roaming radius rounded to voxel metres"
-    )]
-    let stride = radius.round().max(2.0) as i64;
-    let span = 2 * stride + 1;
-    planet.habitat_offset(
-        home,
-        bits.cast_signed().rem_euclid(span) - stride,
-        0,
-        bits.rotate_left(32).cast_signed().rem_euclid(span) - stride,
-    )
+// Hold a waypoint for four seconds so an animal can complete a stride.
+fn wander_seed(seed: u64, def: &CreatureDef, id: u64, home: WorldPos, tick: u64, hz: u32) -> u64 {
+    let epoch = tick / (u64::from(hz) * 4);
+    chunk_spawn_rng_u64(seed ^ id, home.to_chunk_and_local().0, epoch, &def.name)
 }

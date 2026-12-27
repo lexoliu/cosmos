@@ -53,6 +53,9 @@ fn default_context(position: WorldPos) -> BehaviourContext {
     BehaviourContext {
         creature_id: 1,
         tick: 100,
+        up: Direction::PosY,
+        home_up: Direction::PosY,
+        wander_seed: 1,
         position,
         home: position,
         health: 100.0,
@@ -612,10 +615,23 @@ fn pathfinding_supports_all_five_locomotion_modes_radial_up_and_round_robin_resu
 
     // 4. Aquatic swimming inside a water basin.
     let mut aqua_world = VoxelWorld::new();
+    let liquid = Voxel::new(0, WATER, u8::MAX, 293.15, 101_325.0);
+    let frozen = WorldPos { x: 6, y: 2, z: 4 };
+    let _ = aqua_world.set_voxel(frozen, Voxel::solid(WATER));
+    assert!(!cosmos_engine::fauna::pathfinding::is_fluid_voxel(
+        &aqua_world,
+        &mats,
+        frozen
+    ));
+    assert!(cosmos_engine::fauna::pathfinding::is_solid_voxel(
+        &aqua_world,
+        &mats,
+        frozen
+    ));
     for z in 0..=8 {
         for y in 1..=3 {
             for x in 0..=12 {
-                let _ = aqua_world.set_voxel(WorldPos { x, y, z }, Voxel::solid(WATER));
+                let _ = aqua_world.set_voxel(WorldPos { x, y, z }, liquid);
             }
         }
     }

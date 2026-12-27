@@ -468,7 +468,7 @@ impl AuthoritativeSimulation {
         active.sort_unstable_by_key(|c| (c.x, c.y, c.z));
         active.dedup();
 
-        let sun_dir = sun_direction_for_planet(solar_tick, planet);
+        let sun_dir = sun_direction_for_planet(solar_tick, planet, crate::config::TICK_RATE);
         let planet_center = planet.center;
         self.power_grid.step_with_solar_fn(
             voxels,

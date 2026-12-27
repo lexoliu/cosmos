@@ -1287,8 +1287,33 @@ pub fn rasterise_tree_in_chunk<F>(
     let max_x = min_x + CHUNK_SIZE_I64 - 1;
     let max_y = min_y + CHUNK_SIZE_I64 - 1;
     let max_z = min_z + CHUNK_SIZE_I64 - 1;
-    let bounds = (min_x, max_x, min_y, max_y, min_z, max_z);
+    let bounds = [(min_x, max_x), (min_y, max_y), (min_z, max_z)];
 
+    rasterise_tree(
+        skeleton,
+        anchor,
+        frame,
+        trunk_material,
+        leaf_material,
+        bounds,
+        |p, material, trunk| {
+            let local = local_pos_in_chunk(p.x, p.y, p.z, min_x, min_y, min_z);
+            stamp(local, p, material, trunk);
+        },
+    );
+}
+
+// The terrain map projects the entire tree in one traversal. Voxel chunks
+// use the same traversal clipped to their own world-space bounds.
+pub(crate) fn rasterise_tree(
+    skeleton: &TreeSkeleton,
+    anchor: WorldPos,
+    frame: ([f64; 3], [f64; 3], [f64; 3]),
+    trunk_material: MaterialId,
+    leaf_material: MaterialId,
+    bounds: [(i64, i64); 3],
+    mut stamp: impl FnMut(WorldPos, MaterialId, bool),
+) {
     rasterise_branch_segments(
         &skeleton.segments,
         anchor,
@@ -1347,10 +1372,10 @@ fn rasterise_branch_segments<F>(
     anchor: WorldPos,
     frame: ([f64; 3], [f64; 3], [f64; 3]),
     trunk_material: MaterialId,
-    (min_x, max_x, min_y, max_y, min_z, max_z): (i64, i64, i64, i64, i64, i64),
+    [(min_x, max_x), (min_y, max_y), (min_z, max_z)]: [(i64, i64); 3],
     stamp: &mut F,
 ) where
-    F: FnMut(LocalPos, WorldPos, MaterialId, bool),
+    F: FnMut(WorldPos, MaterialId, bool),
 {
     for seg in segments {
         let p0 = local_to_world_f64(anchor, frame, seg.start);
@@ -1380,12 +1405,7 @@ fn rasterise_branch_segments<F>(
         }
 
         let mut wood = |[x, y, z]: [i64; 3]| {
-            stamp(
-                local_pos_in_chunk(x, y, z, min_x, min_y, min_z),
-                WorldPos { x, y, z },
-                trunk_material,
-                true,
-            );
+            stamp(WorldPos { x, y, z }, trunk_material, true);
         };
         let r_sq = r * r;
         // An inscribed half-metre sphere cannot reach outside its cell.
@@ -1429,10 +1449,10 @@ fn rasterise_leaf_clusters<F>(
     anchor: WorldPos,
     frame: ([f64; 3], [f64; 3], [f64; 3]),
     leaf_material: MaterialId,
-    (min_x, max_x, min_y, max_y, min_z, max_z): (i64, i64, i64, i64, i64, i64),
+    [(min_x, max_x), (min_y, max_y), (min_z, max_z)]: [(i64, i64); 3],
     stamp: &mut F,
 ) where
-    F: FnMut(LocalPos, WorldPos, MaterialId, bool),
+    F: FnMut(WorldPos, MaterialId, bool),
 {
     for leaf in leaves {
         let c = local_to_world_f64(anchor, frame, leaf.center);
@@ -1463,7 +1483,6 @@ fn rasterise_leaf_clusters<F>(
                     let (dx, dy, dz) = (wx as f64 - c[0], wy as f64 - c[1], wz as f64 - c[2]);
                     if dx.mul_add(dx, dy.mul_add(dy, dz * dz)) <= r_sq {
                         stamp(
-                            local_pos_in_chunk(wx, wy, wz, min_x, min_y, min_z),
                             WorldPos {
                                 x: wx,
                                 y: wy,

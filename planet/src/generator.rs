@@ -1,3 +1,7 @@
+mod region;
+
+pub use region::{SurfaceRegion, surface_region};
+
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 
@@ -524,6 +528,35 @@ pub struct SurfaceCover {
     pub elevation_m: f32,
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "radii are exact in f64, local relief fits in f32 metres"
+)]
+fn exposed_ground(planet: &PlanetDef, sample: &SurfaceSample<'_>, radius: f64) -> SurfaceCover {
+    let mean = planet.radius as f64;
+    if let Some(sea) = planet.sea_level
+        && radius < sea as f64
+    {
+        let surface = sea_voxel(planet, sample, 0.0, (sea as f64 - radius) as f32);
+        return SurfaceCover {
+            material: if surface.material == VACUUM_MATERIAL_ID {
+                surface.fluid_type
+            } else {
+                surface.material
+            },
+            canopy: None,
+            elevation_m: (sea as f64 - mean) as f32,
+        };
+    }
+
+    SurfaceCover {
+        material: surface_cover(planet, sample.biome, radius),
+        canopy: None,
+        elevation_m: (radius - mean) as f32,
+    }
+}
+
 /// Sample visible cover without populating whole voxel chunks. Water and
 /// plant growth follow the same climate and species limits as generation.
 ///
@@ -532,7 +565,6 @@ pub struct SurfaceCover {
 /// Panics if the biome table names a missing plant or a species without growth stages.
 #[expect(
     clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
     reason = "radii are exact in f64, local relief fits in f32 metres"
 )]
 pub fn surface_cover_sampler(
@@ -544,27 +576,8 @@ pub fn surface_cover_sampler(
     let density = vegetation_noise(planet);
     move |direction| {
         let (radius, sample) = field(direction);
+        let mut cover = exposed_ground(planet, &sample, radius);
         let mean = planet.radius as f64;
-        if let Some(sea) = planet.sea_level
-            && radius < sea as f64
-        {
-            let surface = sea_voxel(planet, &sample, 0.0, (sea as f64 - radius) as f32);
-            return SurfaceCover {
-                material: if surface.material == VACUUM_MATERIAL_ID {
-                    surface.fluid_type
-                } else {
-                    surface.material
-                },
-                canopy: None,
-                elevation_m: (sea as f64 - mean) as f32,
-            };
-        }
-
-        let mut cover = SurfaceCover {
-            material: surface_cover(planet, sample.biome, radius),
-            canopy: None,
-            elevation_m: (radius - mean) as f32,
-        };
         if !planet.has_atmosphere
             || sample.biome.vegetation_density == 0.0
             || planet
@@ -1589,7 +1602,7 @@ pub fn sample_tree_anchors_for_chunk<'a>(
         &terrain_noise,
         &cave_noise,
         &biome_sampler,
-        coord,
+        TreeArea::overlapping(coord),
     )
 }
 
@@ -1628,6 +1641,23 @@ fn chunk_radial_bounds(planet: &PlanetDef, coord: ChunkCoord) -> (f64, f64) {
     (min_d, max_d)
 }
 
+// A voxel chunk needs overhanging branches. A region visits every
+// root chunk and projects the whole tree once, including its overhang.
+#[derive(Clone, Copy)]
+struct TreeArea {
+    coord: ChunkCoord,
+    reach_m: f32,
+}
+
+impl TreeArea {
+    const fn overlapping(coord: ChunkCoord) -> Self {
+        Self {
+            coord,
+            reach_m: MAX_TREE_EXTENT_M,
+        }
+    }
+}
+
 fn sample_tree_anchors_internal<'a>(
     planet: &PlanetDef,
     planet_biomes: &PlanetBiomes<'_>,
@@ -1635,7 +1665,7 @@ fn sample_tree_anchors_internal<'a>(
     terrain_noise: &TerrainNoise,
     cave_noise: &FastNoiseLite,
     biome_sampler: &BiomeSampler,
-    coord: ChunkCoord,
+    area: TreeArea,
 ) -> Vec<TreeAnchor<'a>> {
     if !planet.has_atmosphere || vegetation.is_empty() {
         return Vec::new();
@@ -1648,7 +1678,8 @@ fn sample_tree_anchors_internal<'a>(
     let radius_f64 = planet.radius as f64;
     let surface_min = radius_f64 - f64::from(planet.noise_params.amplitude) - 4.0;
     let surface_max = radius_f64 + f64::from(planet.noise_params.amplitude) + 4.0;
-    let halo_f = f64::from(MAX_TREE_EXTENT_M) + 2.0;
+    let coord = area.coord;
+    let halo_f = f64::from(area.reach_m) + 2.0;
     let (chunk_min_d, chunk_max_d) = chunk_radial_bounds(planet, coord);
     if chunk_max_d < surface_min - halo_f || chunk_min_d > surface_max + halo_f {
         return Vec::new();
@@ -1658,7 +1689,7 @@ fn sample_tree_anchors_internal<'a>(
         clippy::cast_possible_truncation,
         reason = "MAX_TREE_EXTENT_M is 28 m, well within i64"
     )]
-    let halo_m = MAX_TREE_EXTENT_M.ceil() as i64;
+    let halo_m = area.reach_m.ceil() as i64;
     let conflict_m = i64::from(vegetation.max_min_spacing().max(4));
     let total_pad = halo_m + conflict_m;
 
@@ -1675,7 +1706,7 @@ fn sample_tree_anchors_internal<'a>(
         surface_max,
     );
 
-    filter_surviving_tree_anchors(&candidates, conflict_m, coord)
+    filter_surviving_tree_anchors(&candidates, conflict_m, &area)
 }
 
 #[expect(
@@ -1855,7 +1886,7 @@ fn evaluate_tree_cell_candidate<'a>(
 fn filter_surviving_tree_anchors<'a>(
     candidates: &FxHashMap<(i64, i64, i64), CandidateTreeAnchor<'a>>,
     conflict_m: i64,
-    coord: ChunkCoord,
+    area: &TreeArea,
 ) -> Vec<TreeAnchor<'a>> {
     // Priority-dominance Poisson-disk conflict elimination: a candidate survives
     // iff no higher-priority candidate within `max(A.min_spacing, B.min_spacing)`
@@ -1866,7 +1897,7 @@ fn filter_surviving_tree_anchors<'a>(
     let search_cells = (conflict_m + cell_size - 1) / cell_size;
     let mut survivors = Vec::new();
     for (&cell, candidate) in candidates {
-        if !tree_may_intersect_chunk(candidate.world_pos, MAX_TREE_EXTENT_M, coord) {
+        if !tree_may_intersect_chunk(candidate.world_pos, area.reach_m, area.coord) {
             continue;
         }
         let mut suppressed = false;
@@ -2020,7 +2051,7 @@ fn stamp_surface_vegetation(
         terrain_noise,
         cave_noise,
         biome_sampler,
-        coord,
+        TreeArea::overlapping(coord),
     );
 
     for anchor in anchors {
@@ -3072,6 +3103,46 @@ mod tests {
             }
         }
         assert!(forests > 0 && oceans > 0 && ice_fields > 0);
+    }
+
+    #[test]
+    fn regional_relief_places_the_generated_forest_above_the_same_ground() {
+        let planets = planets();
+        let planet = planets.get_by_name("start").unwrap();
+        let observer = planet.spawn_point.expect("spawn");
+        let biomes = biomes();
+        let flora = vegetation();
+        let sample = |registry| super::surface_region(planet, &biomes, registry, observer, 48, 2.0);
+        let barren = VegetationRegistry::default();
+        let ground = sample(&barren);
+        let forest = sample(&flora);
+        assert_eq!(forest.samples.len(), 48 * 48);
+        let mut crowns = 0;
+        let mut branches = 0;
+        for (cell, bare) in forest.samples.iter().zip(&ground.samples) {
+            assert_eq!(cell.material, bare.material);
+            assert_eq!(cell.elevation_m, bare.elevation_m);
+            assert_eq!(bare.wood.mask | bare.leaves.mask, 0);
+            if cell.wood.mask != 0 {
+                assert!(flora.iter().any(|v| v.trunk_material == cell.wood.material));
+                branches += 1;
+            }
+            if cell.leaves.mask != 0 {
+                assert!(
+                    flora
+                        .iter()
+                        .any(|v| v.leaf_material == cell.leaves.material)
+                );
+                crowns += 1;
+            }
+        }
+        assert!(crowns > 0 && crowns < forest.samples.len() && branches > 0);
+        let serial = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| sample(&flora));
+        assert_eq!(serial.samples, forest.samples);
     }
 
     #[test]

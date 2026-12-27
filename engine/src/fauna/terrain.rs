@@ -145,6 +145,7 @@ impl<Occupied: Fn(WorldPos) -> bool> HabitatTerrain<'_, Occupied> {
                     .count();
                 if count >= usize::from(conditions.max_per_chunk)
                     || !self.can_occupy(def, pos, false)
+                    || !self.turning_room(def, pos, residents)
                 {
                     continue;
                 }
@@ -167,6 +168,41 @@ impl<Occupied: Fn(WorldPos) -> bool> HabitatTerrain<'_, Occupied> {
         None
     }
 
+    // A newly placed walker can face any cardinal direction. Its muzzle
+    // extends into the next cell even when its feet fit in the centre one.
+    // Tall walkers also plant their feet beyond the central support voxel.
+    fn turning_room(&mut self, def: &CreatureDef, pos: WorldPos, residents: &[WorldPos]) -> bool {
+        if !matches!(
+            def.locomotion,
+            LocomotionType::Walking { .. } | LocomotionType::Burrowing { .. }
+        ) {
+            return true;
+        }
+        let up = self.planet.surface_up(pos);
+        let tall = def.senses.eye_height_m * def.body_plan.variation.size_scale[1] > 1.0;
+        for (east, north) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let side = up.surface_offset(pos, east, 0, north);
+            if residents.contains(&side)
+                || (self.occupied)(side)
+                || self.world.get_voxel_lazy(side).material != 0
+            {
+                return false;
+            }
+            if tall {
+                let head = up.surface_offset(side, 0, 1, 0);
+                let foot = up.surface_offset(side, 0, -1, 0);
+                if (self.occupied)(head)
+                    || self.world.get_voxel_lazy(head).material != 0
+                    || (self.occupied)(foot)
+                    || self.world.get_voxel_lazy(foot).material == 0
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Choose a reachable one-metre step in the animal's local gravity frame.
     pub fn next_step(
         &mut self,
@@ -174,8 +210,30 @@ impl<Occupied: Fn(WorldPos) -> bool> HabitatTerrain<'_, Occupied> {
         origin: WorldPos,
         target: WorldPos,
     ) -> Option<WorldPos> {
-        step_candidates(self.planet, def, origin, target)
-            .find(|&pos| self.can_occupy(def, pos, true))
+        step_candidates(self.planet, def, origin, target).find(|&pos| {
+            if !self.can_occupy(def, pos, true) {
+                return false;
+            }
+            // Leave room for the leading shoulder on approach. A single
+            // ledge is a legal next step, a full wall intersects the head.
+            if !matches!(def.locomotion, LocomotionType::Walking { .. }) {
+                return true;
+            }
+            let up = self.planet.surface_up(origin);
+            let facing = super::step_facing(self.planet, origin, pos, up);
+            let (x, y, z) = facing.offset();
+            let ahead = WorldPos {
+                x: pos.x + i64::from(x),
+                y: pos.y + i64::from(y),
+                z: pos.z + i64::from(z),
+            };
+            self.world.get_voxel_lazy(ahead).material == 0
+                || self
+                    .world
+                    .get_voxel_lazy(up.surface_offset(ahead, 0, 1, 0))
+                    .material
+                    == 0
+        })
     }
 
     fn can_occupy(&mut self, def: &CreatureDef, pos: WorldPos, moving: bool) -> bool {

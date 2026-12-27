@@ -324,6 +324,32 @@ fn buried_worm_waits_for_vibrations_and_emerges_without_consuming_the_dune() {
 }
 
 #[test]
+fn a_walker_can_step_onto_a_ledge_but_wont_put_its_head_in_a_wall() {
+    let creatures = assets::creatures();
+    let def = creatures.get_by_name("ice_bear").unwrap();
+    for up in Direction::all() {
+        let mut env = Habitat::new("frozen");
+        let (x, y, z) = up.offset();
+        let p = env.planet.center;
+        let radius = env.planet.radius + 48;
+        let origin = WorldPos {
+            x: p.x + radius * i64::from(x),
+            y: p.y + radius * i64::from(y),
+            z: p.z + radius * i64::from(z),
+        };
+        let step = up.surface_offset(origin, 1, 0, 0);
+        let riser = up.surface_offset(origin, 2, 0, 0);
+        let top = up.surface_offset(riser, 0, 1, 0);
+        env.solid(up.surface_offset(step, 0, -1, 0), "ice");
+        env.solid(riser, "ice");
+        assert_eq!(env.terrain().next_step(def, origin, step), Some(step));
+        assert_eq!(env.terrain().next_step(def, step, top), Some(top));
+        env.solid(top, "ice");
+        assert_eq!(env.terrain().next_step(def, origin, step), None);
+    }
+}
+
+#[test]
 fn natural_groups_need_local_climate_clearance_and_room_for_the_whole_minimum_group() {
     let creatures = assets::creatures();
     for (planet, species) in [
@@ -366,6 +392,17 @@ fn natural_groups_need_local_climate_clearance_and_room_for_the_whole_minimum_gr
                 cosmos_planet::generator::surface_habitat(&env.planet, env.world.biomes(), pos);
             assert!(site.biome.creature_species.contains(&def.name));
             assert!((cold..=hot).contains(&site.temperature_k));
+            for (east, north) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let neighbour = env.planet.habitat_offset(pos, east, 0, north);
+                assert_eq!(env.world.voxels().get_voxel(neighbour).material, 0);
+                assert!(!group.contains(&neighbour));
+                if species == "ice_bear" {
+                    let head = env.planet.habitat_offset(pos, east, 1, north);
+                    let foot = env.planet.habitat_offset(pos, east, -1, north);
+                    assert_eq!(env.world.voxels().get_voxel(head).material, 0);
+                    assert_ne!(env.world.voxels().get_voxel(foot).material, 0);
+                }
+            }
             let same_chunk = group
                 .iter()
                 .filter(|p| p.to_chunk_and_local().0 == pos.to_chunk_and_local().0)

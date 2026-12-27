@@ -4,9 +4,10 @@ use cosmos_core::direction::Direction;
 use cosmos_core::material::Phase;
 use cosmos_core::voxel::MaterialId;
 use cosmos_engine::RenderSnapshot;
+use cosmos_render::material_gpu::LiquidLayers;
 use cosmos_render::{
-    ArenaFlushStats, ChunkRebuildInput, ComputePresenter, InteractionProbe, PartialRebuildStats,
-    S64, S64Lod, SceneArena, rebuild_chunks_parallel,
+    ArenaFlushStats, ChunkRebuildInput, ComputePresenter, InteractionProbe, MaterialGpu,
+    PartialRebuildStats, S64, S64Lod, SceneArena, rebuild_chunks_parallel,
 };
 use cosmos_voxel::{ChunkData, VoxelWorld};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -45,7 +46,8 @@ pub struct RenderBridge {
 // solid or liquid optical material only when building the render snapshot.
 #[derive(Debug)]
 struct RenderPhases {
-    liquids: Vec<MaterialId>,
+    palette: Vec<MaterialGpu>,
+    liquids: Vec<Option<LiquidLayers>>,
     water: MaterialId,
     ice: MaterialId,
 }
@@ -55,22 +57,25 @@ impl RenderPhases {
         let materials = compiled_assets::materials();
         let water = materials.id_of("water").expect("registered water");
         let ice = materials.id_of("ice").expect("registered ice");
-        let mut liquids = vec![0; materials.len()];
-        for (id, name, def) in materials.iter() {
+        let mut palette = crate::creature_render::client_palette(&materials);
+        let mut liquids = vec![None; materials.len()];
+        for (id, _, def) in materials.iter() {
             if def.phase_at_293k == Phase::Liquid {
-                liquids[usize::from(id)] = id;
-            } else if matches!(name, "ice" | "snow") {
-                liquids[usize::from(id)] = water;
+                liquids[usize::from(id)] = Some(LiquidLayers::append(&mut palette, id));
             }
         }
+        for species in [ice, materials.id_of("snow").expect("registered snow")] {
+            liquids[usize::from(species)] = liquids[usize::from(water)];
+        }
         Self {
+            palette,
             liquids,
             water,
             ice,
         }
     }
 
-    fn liquid(&self, material: MaterialId) -> MaterialId {
+    fn liquid(&self, material: MaterialId) -> Option<LiquidLayers> {
         self.liquids[usize::from(material)]
     }
 }
@@ -103,7 +108,7 @@ fn effective_render_materials<'a>(
         (0..CHUNK_VOLUME).find(|&i| {
             ext.fluid_level[i] > 0
                 && chunk.material[i] == 0
-                && phases.liquid(ext.fluid_type[i]) != 0
+                && phases.liquid(ext.fluid_type[i]).is_some()
         })
     });
     let frozen = chunk.material.contains(&phases.water);
@@ -120,8 +125,11 @@ fn effective_render_materials<'a>(
     }
     if let (Some(start_idx), Some(ext)) = (first_visible_fluid, chunk.ext.as_deref()) {
         for i in start_idx..CHUNK_VOLUME {
-            if ext.fluid_level[i] > 0 && merged[i] == 0 && phases.liquid(ext.fluid_type[i]) != 0 {
-                merged[i] = phases.liquid(ext.fluid_type[i]);
+            if merged[i] == 0
+                && ext.fluid_level[i] > 0
+                && let Some(liquid) = phases.liquid(ext.fluid_type[i])
+            {
+                merged[i] = liquid.material(ext.fluid_level[i]);
             }
         }
     }
@@ -170,6 +178,11 @@ impl RenderBridge {
             creatures: CreatureDynamicRenderer::new(),
             falling_blocks: FallingBlockRenderer::new(),
         }
+    }
+
+    #[must_use]
+    pub fn material_palette(&self) -> &[MaterialGpu] {
+        &self.phases.palette
     }
 
     /// Mask actor occupancy before rebuilding terrain, so a step never uploads a marker
@@ -631,6 +644,36 @@ mod tests {
         assert_eq!(bridge.uploaded_chunk_count(), 0);
 
         handle.shutdown().expect("shutdown engine");
+    }
+
+    #[test]
+    fn liquid_level_changes_rebuild_one_leaf_and_keep_the_species() {
+        let pos = WorldPos { x: 12, y: 16, z: 4 };
+        let mut world = VoxelWorld::new();
+        let mut bridge = RenderBridge::new();
+        let water = bridge.phases.water;
+        for level in [190, 41, u8::MAX, 0] {
+            world.set_voxel(pos, Voxel::VACUUM.with_fluid(water, level));
+            assert!(bridge.sync_world(&mut world));
+            if level != 190 {
+                assert_eq!(bridge.last_rebuild_stats.rebuilt_leaves, 1);
+            }
+            let id = SceneView::new(bridge.payload_words())
+                .sample([12, 16, 4])
+                .material;
+            match level {
+                0 => assert_eq!(id, 0),
+                u8::MAX => assert_eq!(id, water),
+                _ => {
+                    let data = bridge.material_palette()[usize::from(id)].subsurface_color_pad;
+                    assert_eq!(data[0], f32::from(water));
+                    let fill = cosmos_core::voxel::decode_liquid_fraction(level);
+                    assert!((fill + f64::from(data[3])).abs() < f64::from(f32::EPSILON));
+                }
+            }
+        }
+        world.set_voxel_non_visual(pos, Voxel::VACUUM.with_fluid(1, 97));
+        assert!(!bridge.sync_world(&mut world));
     }
 
     #[test]

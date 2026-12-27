@@ -198,6 +198,8 @@ fn lod_for_distance(distance: f32) -> u32 {
 struct SceneSample {
     material: u32,
     skip: i32,
+    // Occupied height in the local vertical. Only partial liquids truncate a cell.
+    fill: f32,
 }
 
 /// Compact 4-register chunk lookup cache for a marching ray.
@@ -239,7 +241,7 @@ fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample 
     let lz = u32(local.z);
     let root_index = (lx >> 4u) | ((ly >> 4u) << 1u) | ((lz >> 4u) << 2u);
     if ((root_mask & (1u << root_index)) == 0u) {
-        return SceneSample(0u, SCENE_ROOT_CHILD_AXIS);
+        return SceneSample(0u, SCENE_ROOT_CHILD_AXIS, 1.0);
     }
 
     if (effective_lod >= SCENE_LOD_L0) {
@@ -253,9 +255,9 @@ fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample 
             mat = scene_words[pbase + (offset + 1u + (branch_rank << 1u) + 1u) * 2u + 1u] & 0xFFFFu;
         }
         if (mat == 0u) {
-            return SceneSample(0u, SCENE_ROOT_CHILD_AXIS);
+            return SceneSample(0u, SCENE_ROOT_CHILD_AXIS, 1.0);
         }
-        return SceneSample(mat, 1);
+        return SceneSample(mat, 1, 1.0);
     }
 
     let root_prefix = (1u << root_index) - 1u;
@@ -267,7 +269,7 @@ fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample 
 
     let leaf_index = i32(((lx & 15u) >> 2u) | (((ly & 15u) >> 2u) << 2u) | (((lz & 15u) >> 2u) << 4u));
     if (!test_bit64(branch_mask, leaf_index)) {
-        return SceneSample(0u, SCENE_LEAF_AXIS);
+        return SceneSample(0u, SCENE_LEAF_AXIS, 1.0);
     }
     let leaf_base = scene_words[branch_addr + 2u];
     let leaf_rank = rank64(branch_mask, leaf_index);
@@ -283,9 +285,9 @@ fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample 
             mat = scene_words[pbase + (leaves_start + leaf_base + leaf_rank) * 2u + 1u] & 0xFFFFu;
         }
         if (mat == 0u) {
-            return SceneSample(0u, SCENE_LEAF_AXIS);
+            return SceneSample(0u, SCENE_LEAF_AXIS, 1.0);
         }
-        return SceneSample(mat, 1);
+        return SceneSample(mat, 1, 1.0);
     }
 
     let desc_addr = pbase + (leaves_start + leaf_base + leaf_rank) * 2u;
@@ -294,14 +296,14 @@ fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample 
     if ((desc_hi & SCENE_UNIFORM_LEAF_FLAG_HI) != 0u) {
         let mat = desc_lo & 0xFFFFu;
         // A whole uniform water leaf is one continuous optical medium.
-        return SceneSample(mat, select(1, SCENE_LEAF_AXIS, mat == params.water_material_id));
+        return SceneSample(mat, select(1, SCENE_LEAF_AXIS, mat == params.water_material_id), 1.0);
     }
 
     let payload_start = leaves_start + leaf_count;
     let voxel_index = (lx & 3u) | ((ly & 3u) << 2u) | ((lz & 3u) << 4u);
     let u32_word = scene_words[pbase + (payload_start + desc_lo + (voxel_index >> 2u)) * 2u + ((voxel_index >> 1u) & 1u)];
     let material = (u32_word >> ((voxel_index & 1u) * 16u)) & 0xFFFFu;
-    return SceneSample(material, 1);
+    return SceneSample(material, 1, 1.0);
 }
 
 /// Decode one voxel of a resident chunk at its finest stored detail.
@@ -316,14 +318,23 @@ fn sample_scene_cached_lod(
     min_lod: u32,
 ) -> SceneSample {
     if (scene_is_empty()) {
-        return SceneSample(0u, SCENE_CHUNK_AXIS);
+        return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0);
     }
     let offset = cached_payload_offset(world, cache);
     if (offset == SCENE_NO_CHUNK) {
-        return SceneSample(0u, SCENE_CHUNK_AXIS);
+        return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0);
     }
     let local = world & vec3<i32>(SCENE_CHUNK_AXIS - 1);
-    return sample_chunk_lod(offset, local, min_lod);
+    let sample = sample_chunk_lod(offset, local, min_lod);
+    if (sample.material >= params.first_liquid_layer) {
+        // Render-only liquid entries store the optical material and negative
+        // occupied height. Game probes always return the original species.
+        let layer = material_of(sample.material).subsurface_color_pad;
+        if (layer.w < 0.0) {
+            return SceneSample(u32(layer.x), 1, -layer.w);
+        }
+    }
+    return sample;
 }
 
 /// Sample the scene at a world voxel, reusing `cache`. Mirrors `SceneView::sample`.
@@ -416,7 +427,7 @@ fn sample_dyn_s64_chunk(offset: u32, local: vec3<i32>) -> SceneSample {
         + (local.y / SCENE_ROOT_CHILD_AXIS) * 2
         + (local.z / SCENE_ROOT_CHILD_AXIS) * 4;
     if ((root_mask & (1u << u32(root_index))) == 0u) {
-        return SceneSample(0u, SCENE_ROOT_CHILD_AXIS);
+        return SceneSample(0u, SCENE_ROOT_CHILD_AXIS, 1.0);
     }
 
     var root_prefix = 0u;
@@ -433,13 +444,13 @@ fn sample_dyn_s64_chunk(offset: u32, local: vec3<i32>) -> SceneSample {
         + ((local.y % SCENE_ROOT_CHILD_AXIS) / SCENE_LEAF_AXIS) * 4
         + ((local.z % SCENE_ROOT_CHILD_AXIS) / SCENE_LEAF_AXIS) * 16;
     if (!test_bit64(branch_mask, leaf_index)) {
-        return SceneSample(0u, SCENE_LEAF_AXIS);
+        return SceneSample(0u, SCENE_LEAF_AXIS, 1.0);
     }
     let leaf_rank = rank64(branch_mask, leaf_index);
     let leaves_start = offset + 1u + branch_count * 2u;
     let descriptor = dyn_s64_word(leaves_start + leaf_base + leaf_rank);
     if ((descriptor.y & SCENE_UNIFORM_LEAF_FLAG_HI) != 0u) {
-        return SceneSample(descriptor.x & 0xFFFFu, 1);
+        return SceneSample(descriptor.x & 0xFFFFu, 1, 1.0);
     }
 
     let payload_start = leaves_start + leaf_count;
@@ -449,9 +460,9 @@ fn sample_dyn_s64_chunk(offset: u32, local: vec3<i32>) -> SceneSample {
     let word = dyn_s64_word(payload_start + descriptor.x + u32(voxel_index / 4));
     let material = extract_u16_lane(word, u32(voxel_index % 4));
     if (material == 0u) {
-        return SceneSample(0u, 1);
+        return SceneSample(0u, 1, 1.0);
     }
-    return SceneSample(material, 1);
+    return SceneSample(material, 1, 1.0);
 }
 
 /// Sample a voxel inside a dynamic body's local grid (single-chunk fast path or
@@ -461,7 +472,7 @@ fn sample_dynamic_body_voxel(body: DynamicBodyGpu, local_voxel: vec3<i32>) -> Sc
     let rel_chunk = chunk_coord - body.chunk_min_id.xyz;
     let dims = vec3<i32>(body.grid_dims_flags.xyz);
     if (any(rel_chunk < vec3<i32>(0, 0, 0)) || any(rel_chunk >= dims)) {
-        return SceneSample(0u, SCENE_CHUNK_AXIS);
+        return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0);
     }
 
     var chunk_offset = body.payload_meta.x;
@@ -469,7 +480,7 @@ fn sample_dynamic_body_voxel(body: DynamicBodyGpu, local_voxel: vec3<i32>) -> Sc
         let slot = u32(rel_chunk.x + rel_chunk.y * dims.x + rel_chunk.z * dims.x * dims.y);
         let biased = dynamic_s64_words[body.payload_meta.x * 2u + slot];
         if (biased == 0u) {
-            return SceneSample(0u, SCENE_CHUNK_AXIS);
+            return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0);
         }
         chunk_offset = biased - 1u;
     }
@@ -1212,6 +1223,60 @@ fn adjacent_voxel(cell: vec3<i32>, size: i32, rel: vec3<f32>, base: vec3<i32>,
     return select(on_face, across, normal != vec3<i32>(0));
 }
 
+// Clip a ray segment in a one-metre cell against its free surface. Local
+// vertical uses the same radial cardinal face as the fluid solver.
+fn liquid_interval(fill: f32, up: vec3<f32>, from_corner: vec3<f32>, dir: vec3<f32>,
+                   enter: f32, leave: f32) -> vec2<f32> {
+    let height = 0.5 + dot(from_corner - 0.5, up);
+    let rate = dot(dir, up);
+    if (abs(rate) < 1e-7) {
+        return vec2<f32>(enter, select(enter, leave, height < fill));
+    }
+    let boundary = (fill - height) / rate;
+    if (rate < 0.0) {
+        return vec2<f32>(max(enter, boundary), leave);
+    }
+    return vec2<f32>(enter, min(leave, boundary));
+}
+
+fn material_at_point(pos: vec3<f32>) -> u32 {
+    let voxel = vec3<i32>(floor(pos));
+    let sample = sample_scene(voxel);
+    if (sample.fill < 1.0) {
+        let up = growth_frame(voxel_radial(voxel))[1];
+        if (0.5 + dot(fract(pos) - 0.5, up) >= sample.fill) {
+            return 0u;
+        }
+    }
+    return sample.material;
+}
+
+fn trace_liquid_layer(sample: SceneSample, voxel: vec3<i32>, origin_cell: vec3<i32>,
+                      frac: vec3<f32>, dir: vec3<f32>, inv: vec3<f32>, enter: f32,
+                      limit: f32, face: vec3<i32>) -> RayHit {
+    let leave = min(limit, cell_exit(voxel, 1, origin_cell, frac, dir, inv).distance);
+    let up = growth_frame(voxel_radial(voxel))[1];
+    let segment = liquid_interval(sample.fill, up, vec3<f32>(origin_cell - voxel) + frac, dir, enter, leave);
+    if (segment.x >= segment.y) {
+        return scene_ray_miss();
+    }
+    var n = select(face, vec3<i32>(up), segment.x > enter);
+    if (all(n == vec3<i32>(0))) {
+        n = default_face_normal(dir, vec3<i32>(sign(dir)));
+    }
+    return RayHit(true, voxel, n, vec3<f32>(n), segment.x, sample.material, SCENE_NO_BODY);
+}
+
+fn occupied_distance(fill: f32, voxel: vec3<i32>, from_corner: vec3<f32>, dir: vec3<f32>,
+                     enter: f32, leave: f32) -> f32 {
+    if (fill >= 1.0) {
+        return max(leave - enter, 0.0);
+    }
+    let up = growth_frame(voxel_radial(voxel))[1];
+    let segment = liquid_interval(fill, up, from_corner, dir, enter, leave);
+    return max(segment.y - segment.x, 0.0);
+}
+
 /// Hierarchical visual march. Secondary diffuse rays use trace_static_scene_gi.
 fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
     if (scene_is_empty()) {
@@ -1250,7 +1315,12 @@ fn trace_static_scene(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> R
     for (var i = 0u; i < SCENE_MAX_STEPS; i += 1u) {
         let min_lod = lod_for_distance(t);
         let sample = sample_scene_cached_lod(voxel, &cache, min_lod);
-        if (sample.material != 0u) {
+        if (sample.fill < 1.0) {
+            let hit = trace_liquid_layer(sample, voxel, origin_cell, origin_frac, dir, inv_dir, t, t_limit, normal);
+            if (hit.hit) {
+                return hit;
+            }
+        } else if (sample.material != 0u) {
             if (
                 t < FOLIAGE_DETAIL_MAX_DIST
                     && min_lod == SCENE_LOD_L2
@@ -1340,7 +1410,10 @@ fn trace_static_scene_gi_opaque(origin: vec3<f32>, dir: vec3<f32>, max_distance:
         let min_lod = select(SCENE_LOD_L2, SCENE_LOD_L1, t > 8.0);
         let sample = sample_scene_cached_lod(voxel, &cache, min_lod);
         if (sample.material != 0u && material_opacity_of(sample.material) >= 0.99) {
-            return true;
+            if (sample.fill >= 1.0 || trace_liquid_layer(sample, voxel, origin_cell, origin_frac,
+                                                       dir, inv_dir, t, t_limit, vec3<i32>(0)).hit) {
+                return true;
+            }
         }
 
         let cell = voxel & vec3<i32>(~(sample.skip - 1));
@@ -1396,7 +1469,12 @@ fn trace_static_scene_gi(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -
     for (var i = 0u; i < 32u; i += 1u) {
         let min_lod = select(SCENE_LOD_L2, SCENE_LOD_L1, t > 16.0);
         let sample = sample_scene_cached_lod(voxel, &cache, min_lod);
-        if (sample.material != 0u) {
+        if (sample.fill < 1.0) {
+            let hit = trace_liquid_layer(sample, voxel, origin_cell, origin_frac, dir, inv_dir, t, t_limit, normal);
+            if (hit.hit) {
+                return hit;
+            }
+        } else if (sample.material != 0u) {
             if (t < FOLIAGE_DETAIL_MAX_DIST && material_is_porous_foliage(sample.material)) {
                 if (i > 0u) {
                     let v_wrap = vec3<f32>(surface_voxel(voxel) & vec3<i32>(511));
@@ -1473,7 +1551,12 @@ fn trace_static_scene_vis(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) 
 
     for (var i = 0u; i < 128u; i += 1u) {
         let sample = sample_scene_cached_lod(voxel, &cache, lod_for_distance(t));
-        if (sample.material != 0u) {
+        if (sample.fill < 1.0) {
+            let hit = trace_liquid_layer(sample, voxel, origin_cell, origin_frac, dir, inv_dir, t, t_limit, normal);
+            if (hit.hit) {
+                return hit;
+            }
+        } else if (sample.material != 0u) {
             var hit_n = normal;
             if (hit_n.x == 0 && hit_n.y == 0 && hit_n.z == 0) {
                 hit_n = default_face_normal(dir, step_sign);
@@ -1495,7 +1578,7 @@ fn trace_static_scene_vis(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) 
     return scene_ray_miss();
 }
 
-/// Whole-voxel ray march across static chunks (used for player block targeting).
+/// Block targeting uses solid foliage silhouettes and the actual liquid level.
 fn trace_static_scene_solid(origin: vec3<f32>, dir: vec3<f32>, max_distance: f32) -> RayHit {
     return trace_static_scene_vis(origin, dir, max_distance);
 }
@@ -1616,17 +1699,22 @@ fn trace_shadow_transmittance_impl(
         var opacity = 0.0;
         if (sample.material != 0u) {
             opacity = material_opacity_of(sample.material);
-            if (opacity >= 0.99) {
+            if (opacity >= 0.99 && sample.fill >= 1.0) {
                 return vec3<f32>(0.0);
             }
         }
 
         // L1 resolves to a single medium throughout a 4 m cell.
-        let span = max(sample.skip, select(1, SCENE_LEAF_AXIS, min_lod == SCENE_LOD_L1));
+        let span = max(sample.skip, select(1, SCENE_LEAF_AXIS, min_lod == SCENE_LOD_L1 && sample.fill == 1.0));
         let cell = voxel & vec3<i32>(~(span - 1));
         let crossing = cell_exit(cell, span, origin_cell, origin_frac, dir, inv_dir);
 
         if (sample.material != 0u) {
+            let step_m = occupied_distance(sample.fill, voxel, vec3<f32>(origin_cell - voxel) + origin_frac,
+                                           dir, t, min(crossing.distance, t_limit));
+            if (opacity >= 0.99 && step_m > 0.0) {
+                return vec3<f32>(0.0);
+            }
             let is_foliage = material_is_porous_foliage(sample.material);
             if (
                 detailed_foliage
@@ -1647,8 +1735,6 @@ fn trace_shadow_transmittance_impl(
                     sample.material,
                 );
             } else {
-                let t_exit = crossing.distance;
-                let step_m = max(min(t_exit, t_limit) - t, 0.0);
                 let abs_coeff = material_absorption_of(sample.material);
                 let has_abs = any(abs_coeff > vec3<f32>(1e-5));
                 let base_sigma = select(vec3<f32>(opacity * 0.85), abs_coeff, has_abs);
@@ -1738,20 +1824,23 @@ fn trace_static_optics(
         var opacity = 0.0;
         if (sample.material != 0u) {
             opacity = material_opacity_of(sample.material);
-            if (opacity >= 0.99) {
+            if (opacity >= 0.99 && sample.fill >= 1.0) {
                 return vec3<f32>(0.0);
             }
         }
 
         // L1 resolves to a single medium throughout a 4 m cell.
-        let span = max(sample.skip, select(1, SCENE_LEAF_AXIS, min_lod == SCENE_LOD_L1));
+        let span = max(sample.skip, select(1, SCENE_LEAF_AXIS, min_lod == SCENE_LOD_L1 && sample.fill == 1.0));
         let cell = voxel & vec3<i32>(~(span - 1));
         let crossing = cell_exit(cell, span, origin_cell, origin_frac, dir, inv_dir);
 
         if (sample.material != 0u) {
+            let step_m = occupied_distance(sample.fill, voxel, vec3<f32>(origin_cell - voxel) + origin_frac,
+                                           dir, t, min(crossing.distance, t_limit));
+            if (opacity >= 0.99 && step_m > 0.0) {
+                return vec3<f32>(0.0);
+            }
             let is_foliage = material_is_porous_foliage(sample.material);
-            let t_exit = crossing.distance;
-            let step_m = max(min(t_exit, t_limit) - t, 0.0);
             let abs_coeff = material_absorption_of(sample.material);
             let has_abs = any(abs_coeff > vec3<f32>(1e-5));
             let base_sigma = select(vec3<f32>(opacity * 0.85), abs_coeff, has_abs);

@@ -63,7 +63,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let origin = camera_origin();
-    let cam_mat = sample_scene(vec3<i32>(floor(origin))).material;
+    let cam_mat = material_at_point(origin);
     if (is_liquid_water(cam_mat)) {
         textureStore(vol_out, coord, vec4<f32>(0.0));
         return;

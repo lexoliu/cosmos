@@ -16,7 +16,8 @@ struct MaterialGpu {
     metallic_emission_opacity_ior: vec4<f32>,
     // rgb = volumetric absorption (m^-1), w = subsurface scattering factor [0, 1]
     absorption_subsurface: vec4<f32>,
-    // rgb = subsurface scattering color, w = optical flags (1.0 = porous foliage)
+    // rgb = subsurface scattering color, w = optical flags (1.0 = porous foliage).
+    // Negative w denotes a render-only liquid layer (x = optical id, w = -fill).
     subsurface_color_pad: vec4<f32>,
 }
 

@@ -1,3 +1,9 @@
+// Offset by half a millimetre near the origin, or the next representable
+// coordinate at large radii. A centimetre bias would cross a thin film.
+fn offset_interface(p: vec3<f32>, side: vec3<f32>) -> vec3<f32> {
+    return p + side * max(vec3<f32>(0.0005), abs(p) * 6e-8);
+}
+
 const IOR_AIR: f32 = 1.0;
 const IOR_WATER: f32 = 1.333;
 /// Physical refractive indices of liquid water across R (656 nm), G (532 nm),
@@ -192,6 +198,18 @@ fn trace_water_static(origin: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> RayHi
     var cache = empty_chunk_cache();
     for (var i = 0u; i < MAX_WATER_STEPS; i += 1u) {
         let sample = sample_scene_cached_lod(voxel, &cache, SCENE_LOD_L2);
+        if (sample.fill < 1.0) {
+            let up = growth_frame(voxel_radial(voxel))[1];
+            let exit = cell_exit(voxel, 1, base, frac, dir, inv).distance;
+            let segment = liquid_interval(sample.fill, up, vec3<f32>(base - voxel) + frac, dir, t, exit);
+            if (segment.x > t || segment.y <= t) {
+                // A neighbouring column ends below the ray.
+                return RayHit(true, voxel, normal, vec3<f32>(normal), t, 0u, SCENE_NO_BODY);
+            }
+            if (is_liquid_water(sample.material) && segment.y < exit && segment.y <= max_dist) {
+                return RayHit(true, voxel, vec3<i32>(-up), -up, segment.y, 0u, SCENE_NO_BODY);
+            }
+        }
         if (!is_liquid_water(sample.material)) {
             return RayHit(true, voxel, normal, vec3<f32>(normal), t, sample.material, SCENE_NO_BODY);
         }
@@ -292,7 +310,7 @@ fn bed_sun_visibility(pos: vec3<f32>, beam: vec3<f32>, sun: vec3<f32>) -> vec3<f
     if (!exit.hit || exit.material != 0u) {
         return vec3<f32>(0.0);
     }
-    let air = pos + beam * exit.distance - exit.normal * 0.02;
+    let air = offset_interface(pos + beam * exit.distance, -exit.normal);
     return exp(-water_extinction() * exit.distance)
         * trace_shadow_transmittance(air, sun, MAX_WATER_TRACE_DIST) * cloud_visibility(air, sun);
 }

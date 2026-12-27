@@ -675,6 +675,134 @@ fn windy_water_keeps_its_phase_when_the_planet_moves_to_the_origin() {
     );
 }
 
+fn layered_water(gpu: &TestGpu) -> (ComputePresenter, cosmos_render::material_gpu::LiquidLayers) {
+    let mut palette = water_and_scene_palette();
+    let layers = cosmos_render::material_gpu::LiquidLayers::append(&mut palette, 5);
+    let mut presenter =
+        ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 64, 64);
+    presenter.upload_material_palette(&gpu.device, &gpu.queue, &palette);
+    presenter.set_temporal_upscaling_enabled(false);
+    (presenter, layers)
+}
+
+#[test]
+fn partial_water_preserves_radial_surface_and_probe_material_on_all_faces() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (mut presenter, layers) = layered_water(&gpu);
+    let target = d.create_texture(&wgpu::TextureDescriptor {
+        label: Some("partial liquid probe"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut tank = [0u16; CHUNK_VOLUME];
+    tank[LocalPos::new(16, 16, 14).to_index()] = 3;
+    tank[LocalPos::new(14, 16, 16).to_index()] = 3;
+    for level in [1, 128, 254] {
+        tank[LocalPos::new(16, 16, 16).to_index()] = layers.material(level);
+        let chunk = S64Builder::new().build_for_chunk_material(&tank);
+        presenter
+            .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &chunk)
+            .unwrap();
+        presenter.flush_scene_arena(d, q);
+        let height = cosmos_core::voxel::decode_liquid_fraction(level) as f32;
+        for axis in 0..3 {
+            let mut origin = [16; 3];
+            origin[if axis == 2 { 0 } else { 2 }] = 18;
+            presenter.set_camera_origin(origin[0], origin[1], origin[2]);
+            presenter.set_camera_angles(
+                if axis == 2 {
+                    -std::f32::consts::FRAC_PI_2
+                } else {
+                    0.0
+                },
+                0.0,
+            );
+            for direction in [-1_i64, 1] {
+                let mut centre = [16; 3];
+                centre[axis] -= direction * 5000;
+                presenter.set_atmosphere(PlanetAtmosphereConfig {
+                    planet_center_m: centre,
+                    ..PlanetAtmosphereConfig::earth_like()
+                });
+                // One millimetre above or below covers even the thinnest films.
+                for (h, expected) in [(height - 0.001, 5), (height + 0.001, 3)] {
+                    let mut offset = [0.5; 3];
+                    offset[axis] = if direction > 0 { h } else { 1.0 - h };
+                    presenter.set_camera_offset(offset[0], offset[1], offset[2]);
+                    presenter.encode_and_present(d, q, &target, 1);
+                    d.poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: Some(std::time::Duration::from_secs(20)),
+                    })
+                    .unwrap();
+                    let probe = presenter.collect_interaction_probe(d);
+                    assert_eq!(
+                        probe.material, expected,
+                        "axis={axis}, direction={direction}, fill={level}, h={h}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_water_refracts_only_below_the_free_surface() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let (mut presenter, layers) = layered_water(&gpu);
+    let mut tank = [0u16; CHUNK_VOLUME];
+    for (index, material) in tank.iter_mut().enumerate() {
+        let pos = LocalPos::from_index(index);
+        *material = match (pos.y, pos.z) {
+            (0..=15, _) => 2,
+            (_, 11) => 3,
+            (16, _) => layers.material(128),
+            _ => 0,
+        };
+    }
+    let chunk = S64Builder::new().build_for_chunk_material(&tank);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &chunk)
+        .unwrap();
+    presenter.flush_scene_arena(d, q);
+    presenter.set_atmosphere(PlanetAtmosphereConfig::earth_like());
+    // The camera voxel denotes the feet. Move the actual eye across the
+    // partial surface without crossing a voxel boundary. At this grazing
+    // angle the submerged eye sees a dark reflected bed instead of the lamp.
+    presenter.set_camera_origin(16, 15, 16);
+    presenter.set_camera_angles(0.0, 0.25);
+    let reference_renderer = ReferenceRenderer::new(d);
+    let config = cosmos_render::ReferenceConfig::default()
+        .with_resolution(64, 64)
+        .with_spp(8)
+        .with_max_bounces(4);
+    let views = [1.75, 1.15].map(|height| {
+        presenter.set_camera_offset(0.5, height, 0.5);
+        presenter.reset_temporal_history();
+        let (w, h, live) = presenter.render_and_readback_hdr_buffer(d, q);
+        let traced = reference_renderer.render_presenter_scene(d, q, &presenter, &config);
+        assert!(traced.all_finite());
+        [
+            central_luminance(&live, w, h),
+            central_luminance(&traced.pixels, w, h),
+        ]
+    });
+    for (air, water) in views[0].into_iter().zip(views[1]) {
+        assert!(air > 1.0 && air > water * 2.0, "air and water: {views:?}");
+    }
+}
+
 fn stepped_water_tank(gpu: &TestGpu) -> ComputePresenter {
     let mut presenter =
         ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 96, 64);

@@ -1317,7 +1317,7 @@ impl ClientRuntime {
         presenter.upload_material_palette(
             &gpu.device,
             &gpu.queue,
-            &crate::creature_render::client_palette(session.materials()),
+            self.render_bridge.material_palette(),
         );
         presenter.set_camera_origin(
             i32::try_from(camera.position.x).expect("camera x overflowed i32"),
@@ -2549,15 +2549,11 @@ impl ApplicationHandler for ClientRuntime {
             .block_on(GpuContext::new(window))
             .expect("failed to initialize gpu context");
 
-        // The material palette is fixed for the session, so it is uploaded once
-        // here. Nothing uploaded it at all before, which left every shading
-        // pass reading an all-zero entry for every material: the world rendered
-        // pure black and the only thing visible in frame was atmospheric haze
-        // over the top of it.
+        // Geometry and its per-session palette share the same liquid layer indices.
         gpu.presenter.upload_material_palette(
             &gpu.device,
             &gpu.queue,
-            &crate::creature_render::client_palette(&self.app.materials),
+            self.render_bridge.material_palette(),
         );
 
         let egui_ctx = egui::Context::default();

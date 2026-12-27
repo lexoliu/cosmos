@@ -10,7 +10,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use cosmos_core::material::{MaterialRegistry, OpticalProps, Phase};
-use cosmos_core::voxel::MaterialId;
+use cosmos_core::voxel::{MaterialId, decode_liquid_fraction};
 
 /// Optical flag marking rough, translucent foliage materials (such as leaves).
 ///
@@ -87,6 +87,54 @@ pub struct MaterialGpu {
     /// `rgb` = subsurface scattering tint, `w` = optical material flags (`0.0` =
     /// solid/continuous medium, `1.0` = porous foliage cluster).
     pub subsurface_color_pad: [f32; 4],
+}
+
+/// Palette indices for one liquid species. Full cells keep their registry
+/// material. Intermediate levels are private to the render snapshot.
+#[derive(Debug, Clone, Copy)]
+pub struct LiquidLayers {
+    full: MaterialId,
+    first: MaterialId,
+}
+
+impl LiquidLayers {
+    /// Append the partial levels after the session's optical materials.
+    ///
+    /// # Panics
+    /// The base material must be in the palette, with room for 254 new
+    /// entries in the 16-bit S64 material index space.
+    #[must_use]
+    pub fn append(palette: &mut Vec<MaterialGpu>, full: MaterialId) -> Self {
+        let optical = palette[usize::from(full)];
+        let first = MaterialId::try_from(palette.len()).expect("liquid palette is full");
+        let count = u16::from(u8::MAX) - 1;
+        first
+            .checked_add(count - 1)
+            .expect("liquid levels exceed S64 material capacity");
+        palette.extend((1..u8::MAX).map(|level| {
+            let mut layer = optical;
+            // A negative class marks a partial volume. The shader restores
+            // the original optical record before evaluating any surface.
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "an 8-bit fill is resolved to f32 for the GPU"
+            )]
+            let height = decode_liquid_fraction(level) as f32;
+            layer.subsurface_color_pad = [f32::from(full), 0.0, 0.0, -height];
+            layer
+        }));
+        Self { full, first }
+    }
+
+    /// Return the S64 entry for an authoritative fill level.
+    #[must_use]
+    pub fn material(self, level: u8) -> MaterialId {
+        match level {
+            0 => 0,
+            u8::MAX => self.full,
+            _ => self.first + (u16::from(level) - 1),
+        }
+    }
 }
 
 impl MaterialGpu {

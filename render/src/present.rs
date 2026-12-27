@@ -123,7 +123,7 @@ pub(crate) struct Params {
     camera_voxel_from_center: [f32; 3],
     radial_frame: u32,
     solar: [f32; 3],
-    _solar_padding: f32,
+    first_liquid_layer: u32,
     sky_filter: [f32; 3],
     _sky_padding: f32,
 }
@@ -191,7 +191,9 @@ impl Params {
             radial_frame: 0,
             solar: crate::restir::SUN_RADIANCE
                 .map(|v| v * crate::restir::sun_strength_for_dir(camera.sun_direction)),
-            _solar_padding: 0.0,
+            // Standalone reference scenes accept an external palette.
+            // Only index zero is known to be empty without reading it.
+            first_liquid_layer: 1,
             sky_filter: [1.0; 3],
             _sky_padding: 0.0,
         }
@@ -1670,6 +1672,7 @@ pub struct ComputePresenter {
     cached_legacy_scene_words: Option<Vec<u32>>,
     light_table: GpuLightTable,
     cached_palette: Vec<MaterialGpu>,
+    first_liquid_layer: u32,
     planet_impostors: wgpu::Buffer,
     body_motions: wgpu::Buffer,
     material_palette: wgpu::Buffer,
@@ -2108,6 +2111,7 @@ impl ComputePresenter {
             exposure: 1.0,
             delta_time_s: DEFAULT_DELTA_TIME_S,
             time_s: 0.0,
+            first_liquid_layer: u32::MAX,
             water_material_id: DEFAULT_WATER_MATERIAL_ID,
             target_voxel: None,
             atmosphere_configured_explicitly: false,
@@ -2203,6 +2207,7 @@ impl ComputePresenter {
             sky_filter: air.sky_filter(),
             time_s: self.time_s,
             water_material_id: self.water_material_id,
+            first_liquid_layer: self.first_liquid_layer,
             wind_x,
             wind_y,
             wind_z,
@@ -2976,6 +2981,12 @@ impl ComputePresenter {
             });
         }
         queue.write_buffer(&self.material_palette, 0, cast_slice(palette));
+        self.first_liquid_layer = palette
+            .iter()
+            .position(|entry| entry.subsurface_color_pad[3] < 0.0)
+            .map_or(u32::MAX, |index| {
+                u32::try_from(index).expect("material palette exceeds GPU address space")
+            });
         self.cached_palette = palette.to_vec();
         if let Some(words) = &self.cached_legacy_scene_words {
             self.light_table

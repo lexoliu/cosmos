@@ -228,7 +228,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
     var radiance = vec3<f32>(0.0);
     var primary_distance = -1.0;
     var prev_bsdf_pdf = 0.0;
-    let submerged_camera = is_liquid_water(sample_scene(scene_camera_voxel()).material);
+    let submerged_camera = is_liquid_water(material_at_point(ray_origin));
     var submerged = submerged_camera;
     var water_access: WaterLightAccess;
     if (submerged_camera) {
@@ -303,7 +303,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             let interface_sample = water_interface(hit_pos - camera_origin(), geometric, up, ray_dir);
             let face = interface_sample.normal;
             if (!submerged) {
-                water_access = water_light_access(hit_pos + geometric * 0.02, up, sun);
+                water_access = water_light_access(offset_interface(hit_pos, geometric), up, sun);
                 let disc = sample_sun_cone(sun, cos_sun_max, rand_vec2(&rng));
                 radiance += throughput * water_glint(interface_sample, ray_dir, disc, water_access.sun);
             }
@@ -318,7 +318,7 @@ fn trace_path(pixel: vec2<u32>, sample_idx: u32) -> vec3<f32> {
             }
             // The geometric face locates the boundary even when the wave slope
             // differs from the grid normal. Never start in the previous cell.
-            ray_origin = hit_pos + geometric * select(0.02, -0.02, transmit);
+            ray_origin = offset_interface(hit_pos, select(geometric, -geometric, transmit));
             ray_dir = normalize(outgoing);
             prev_bsdf_pdf = 0.0;
             continue;

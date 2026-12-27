@@ -113,7 +113,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Remain on the incident side of the face after the impact.
             final_pos = pos + direction * hit.distance + hit.normal * 0.001;
         }
-    } else if (p.vel_life.w == p.phys.x && sample_scene(vec3<i32>(floor(pos))).material != 0u) {
+    } else if (p.vel_life.w == p.phys.x && material_at_point(pos) != 0u) {
         kill_particle(slot);
         return;
     }

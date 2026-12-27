@@ -78,6 +78,7 @@ struct Params {
     radial_frame: u32,
     // The direct beam and diffuse scattering scale at the camera's altitude.
     solar: vec3<f32>,
+    first_liquid_layer: u32,
     sky_filter: vec3<f32>,
 }
 

@@ -72,7 +72,7 @@ fn shade_water_bed(
     let depth = max(0.0, -dot(ray_dir, r_hat) * d);
     var direct = vec3<f32>(0.0);
     if (n_dot_l > 0.0 && any(beam.irradiance > vec3<f32>(0.0))) {
-        let sun_vis = bed_sun_visibility(hit_pos + n * 0.02, beam.direction, sun);
+        let sun_vis = bed_sun_visibility(offset_interface(hit_pos, n), beam.direction, sun);
         if (any(sun_vis > vec3<f32>(0.0))) {
             let gain = caustic_gain(hit_pos, r_hat, sun, depth);
             direct = (diffuse / SKY_PI) * beam.irradiance * sun_vis * (n_dot_l * gain);
@@ -102,7 +102,7 @@ fn trace_water_above_surface(
     r_hat: vec3<f32>,
     transmit_sun: bool,
 ) -> vec3<f32> {
-    let start = entry_pos + out_normal * 0.04;
+    let start = offset_interface(entry_pos, out_normal);
     let hit = trace_scene(start, ray_dir, 96.0);
     if (!hit.hit) {
         return water_sky_sample(ray_dir, r_hat, transmit_sun);
@@ -151,7 +151,7 @@ fn shade_submerged(hit: RayHit, origin: vec3<f32>, view: vec3<f32>,
         }
         weight *= f;
         dir = reflect(dir, inward);
-        point = boundary + current.normal * 0.02;
+        point = offset_interface(boundary, current.normal);
         current = trace_water_medium(point, dir, MAX_WATER_TRACE_DIST);
     }
     if (current.hit && current.material == 0u) {
@@ -183,8 +183,7 @@ fn main(
 ) {
     let origin = camera_origin();
     if (local_idx == 0u) {
-        let cam_voxel = vec3<i32>(floor(origin));
-        let cam_mat = sample_scene(cam_voxel).material;
+        let cam_mat = material_at_point(origin);
         if (is_liquid_water(cam_mat)) {
             wg_cam_light = water_light_access(origin, radial_up_at(origin), sun_dir());
         }
@@ -225,8 +224,9 @@ fn main(
 
             // Internal reflection ray bouncing back down into the underwater volume.
             let r_tir = reflect(view, n_down);
-            let tir_hit = trace_water_medium(exit_pos + r_tir * 0.08, r_tir, MAX_WATER_TRACE_DIST);
-            let internal_col = shade_submerged(tir_hit, exit_pos + r_tir * 0.08, r_tir, surf_up, cam_light);
+            let tir_origin = offset_interface(exit_pos, hit.normal);
+            let tir_hit = trace_water_medium(tir_origin, r_tir, MAX_WATER_TRACE_DIST);
+            let internal_col = shade_submerged(tir_hit, tir_origin, r_tir, surf_up, cam_light);
 
             // Exact unpolarized Fresnel reflectance per RGB wavelength (returns 1.0 in TIR).
             let fr = fresnel_dielectric_exact(cos_i, IOR_WATER_RGB.r, IOR_AIR);
@@ -316,10 +316,10 @@ fn main(
         }
         if (!reuse_light) {
             light.reflected = trace_water_above_surface(entry_pos, reflect(view, n), face, r_hat, false);
-            let access = water_light_access(entry_pos + face * 0.02, r_hat, sun);
+            let access = water_light_access(offset_interface(entry_pos, face), r_hat, sun);
             light.visibility = access.sun;
             let refr_dir = normalize(refract(view, n, IOR_AIR / IOR_WATER));
-            let refr_origin = entry_pos - face * 0.02;
+            let refr_origin = offset_interface(entry_pos, -face);
             let hit = trace_water_medium(refr_origin, refr_dir, MAX_WATER_TRACE_DIST);
             light.refracted = shade_submerged(hit, refr_origin, refr_dir, r_hat, access);
             light.bed_distance = select(MAX_WATER_TRACE_DIST, hit.distance, hit.hit && hit.material != 0u);

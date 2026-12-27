@@ -217,7 +217,7 @@ impl VoxelWorld {
 
         if prev.material != voxel.material
             || prev.fluid_type != voxel.fluid_type
-            || (prev.fluid_level > 0) != (voxel.fluid_level > 0)
+            || prev.fluid_level != voxel.fluid_level
         {
             let mask = self
                 .render_dirty

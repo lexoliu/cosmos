@@ -510,6 +510,50 @@ fn an_occupied_target_stops_the_approach_without_pacing_or_loading_more_terrain(
 }
 
 #[test]
+fn repeated_risers_require_a_landing_in_every_gravity_frame() {
+    let creatures = assets::creatures();
+    let def = creatures.get_by_name("ice_bear").unwrap();
+    for up in Direction::all() {
+        let mut env = Habitat::new("frozen");
+        let start = up.surface_offset(env.planet.center, 0, env.planet.radius + 40, 0);
+        let step = up.surface_offset(start, 1, 1, 0);
+        let top = up.surface_offset(start, 2, 2, 0);
+        for pos in [start, step, top] {
+            env.solid(up.surface_offset(pos, 0, -1, 0), "ice");
+        }
+        for hz in [20, 60] {
+            let mut terrain = env.terrain();
+            terrain.rate = NonZeroU32::new(hz).unwrap();
+            let mut state = HabitatState::default();
+            assert_eq!(
+                state.stride_target(&mut terrain, 1, def, start, top),
+                Some(step)
+            );
+            let landing = state.landing_tick;
+            let seconds = f64::from(u32::try_from(landing - 1).unwrap()) / f64::from(hz);
+            // g = 8.4 m/s² here. A 1.2 m apex and 0.2 m descent take 0.75 s.
+            assert!((0.74..=0.81).contains(&seconds), "{seconds}");
+            for tick in 2..landing {
+                assert_eq!(
+                    state.stride_target(&mut terrain, tick, def, step, top),
+                    None
+                );
+            }
+            assert_eq!(
+                state.stride_target(&mut terrain, landing, def, step, top),
+                Some(top)
+            );
+            let descent = state.landing_tick;
+            assert_eq!(
+                state.stride_target(&mut terrain, descent, def, top, start),
+                Some(step)
+            );
+            assert!(state.landing_tick > descent + u64::from(hz / 2));
+        }
+    }
+}
+
+#[test]
 fn a_walker_can_step_onto_a_ledge_but_wont_put_its_head_in_a_wall() {
     let creatures = assets::creatures();
     let def = creatures.get_by_name("ice_bear").unwrap();

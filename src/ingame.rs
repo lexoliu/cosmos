@@ -6692,30 +6692,25 @@ impl InGameSession {
             return false;
         };
         let def = self.find_creature_def(&creature.species_name);
-        let origin = creature.actor.pose().position;
-        let material = creature.actor.material;
-        let next = self.habitat_terrain().next_step(&def, origin, target);
-        let moved = if let Some(next) = next {
-            let from = terrain::vacate(&mut self.world, origin, material);
-            let to = terrain::occupy(&mut self.world, next, material, &def, &self.materials);
-            for (pos, material) in [(origin, from), (next, to)] {
+        let mut pose = creature.actor.pose();
+        let tick = self.world_tick;
+        let changes = creature.activity.stride(
+            &mut self.habitat_terrain(),
+            tick,
+            &def,
+            &mut pose,
+            creature.actor.material,
+            target,
+        );
+        let moved = if let Some(changes) = changes {
+            creature.actor.set_pose(pose);
+            for (pos, material) in changes {
                 self.pending_packets
                     .push(ServerPacket::VoxelChange(cosmos_net::VoxelChange {
                         pos,
                         material,
                     }));
             }
-            let facing = cosmos_engine::fauna::step_facing(
-                &self.active_planet,
-                origin,
-                next,
-                creature.actor.pose().facing,
-            );
-            creature.actor.set_pose(ActorPose {
-                position: next,
-                facing,
-                ..creature.actor.pose()
-            });
             self.pending_packets
                 .push(Self::creature_update(id, &creature));
             true

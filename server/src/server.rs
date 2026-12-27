@@ -3847,6 +3847,30 @@ impl Server {
                         .into_routed(),
                 );
             }
+            if let Some(target) = step.destination {
+                let creature = &self.creatures[index];
+                let mut pose = creature.pose;
+                let material = creature.material;
+                let def = self.creature_def(&creature.species_name);
+                let tick = self.tick.0;
+                let changes = step.state.stride(
+                    &mut self.habitat_terrain(Some(step.id)),
+                    tick,
+                    &def,
+                    &mut pose,
+                    material,
+                    target,
+                );
+                if let Some(changes) = changes {
+                    self.creatures[index].pose = pose;
+                    for (pos, material) in changes {
+                        outgoing.push(
+                            ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material })
+                                .into_routed(),
+                        );
+                    }
+                }
+            }
             let creature = &mut self.creatures[index];
             creature.activity = step.state;
             if !step.due {
@@ -3863,44 +3887,8 @@ impl Server {
                     creature.pose.facing,
                 );
             }
-            if let Some(target) = step.destination {
-                let def = self
-                    .world
-                    .creatures()
-                    .get_by_name(&creature.species_name)
-                    .expect("registered creature")
-                    .clone();
-                let next = self
-                    .habitat_terrain(Some(step.id))
-                    .next_step(&def, origin, target);
-                if let Some(next) = next {
-                    let creature = &mut self.creatures[index];
-                    creature.pose.position = next;
-                    creature.pose.facing = cosmos_engine::fauna::step_facing(
-                        &self.active_planet,
-                        origin,
-                        next,
-                        creature.pose.facing,
-                    );
-                    let from = terrain::vacate(&mut self.world, origin, creature.material);
-                    let to = terrain::occupy(
-                        &mut self.world,
-                        next,
-                        creature.material,
-                        &def,
-                        &self.materials,
-                    );
-                    for (pos, material) in [(origin, from), (next, to)] {
-                        outgoing.push(
-                            ServerPacket::VoxelChange(cosmos_net::VoxelChange { pos, material })
-                                .into_routed(),
-                        );
-                    }
-                }
-            }
             outgoing.push(
-                ServerPacket::CreatureUpdate(Self::creature_update_packet(&self.creatures[index]))
-                    .into_routed(),
+                ServerPacket::CreatureUpdate(Self::creature_update_packet(creature)).into_routed(),
             );
         }
         outgoing

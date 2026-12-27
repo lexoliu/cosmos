@@ -130,7 +130,7 @@ impl VisualCreatureState {
             // Launch once. A higher step during takeoff requires more energy,
             // but receiving the same pose again must never add an impulse.
             if speed <= 0.0 || speed * speed < 2.0 * g * rise {
-                let clearance = f64::from(hip_m) * 0.25;
+                let clearance = model.leap_clearance_m;
                 speed = (2.0 * g * (rise + clearance)).sqrt();
             }
             // The approaching paws cannot pass the riser until they clear

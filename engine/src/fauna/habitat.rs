@@ -276,6 +276,14 @@ impl From<&PlanetDef> for PlanetaryFrame {
     }
 }
 
+/// Peak paw clearance above a riser, shared with the articulated gait.
+/// A folded paw clears about a quarter of the hip height, or a sixth of
+/// the eye height in the walking species.
+#[must_use]
+pub fn leap_clearance_m(def: &CreatureDef) -> f64 {
+    f64::from(def.senses.eye_height_m) / 6.0
+}
+
 /// Persistent drives plus short-lived reactions between perception updates.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct HabitatState {
@@ -287,6 +295,7 @@ pub struct HabitatState {
     rally: Option<WorldPos>,
     resting: bool,
     next_strike: u64,
+    landing_tick: u64,
 }
 
 impl HabitatState {
@@ -298,6 +307,72 @@ impl HabitatState {
             patrol_index,
             ..Self::default()
         }
+    }
+
+    /// Advance the actor and its occupancy together, returning the two
+    /// material changes to publish in departure and arrival order.
+    pub fn stride(
+        &mut self,
+        terrain: &mut super::terrain::HabitatTerrain<'_, impl Fn(WorldPos) -> bool>,
+        tick: u64,
+        def: &CreatureDef,
+        pose: &mut ActorPose,
+        material: cosmos_core::voxel::MaterialId,
+        target: WorldPos,
+    ) -> Option<[(WorldPos, cosmos_core::voxel::MaterialId); 2]> {
+        let origin = pose.position;
+        let next = self.stride_target(terrain, tick, def, origin, target)?;
+        let from = super::terrain::vacate(terrain.world, origin, material);
+        let to = super::terrain::occupy(terrain.world, next, material, def, terrain.materials);
+        pose.facing = super::step_facing(terrain.planet, origin, next, pose.facing);
+        pose.position = next;
+        Some([(origin, from), (next, to)])
+    }
+
+    // A walker can sense its surroundings while airborne but cannot
+    // launch another stride until it has landed.
+    fn stride_target(
+        &mut self,
+        terrain: &mut super::terrain::HabitatTerrain<'_, impl Fn(WorldPos) -> bool>,
+        tick: u64,
+        def: &CreatureDef,
+        origin: WorldPos,
+        target: WorldPos,
+    ) -> Option<WorldPos> {
+        if tick < self.landing_tick {
+            return None;
+        }
+        let next = terrain.next_step(def, origin, target)?;
+        if matches!(
+            def.locomotion,
+            cosmos_core::creature::LocomotionType::Walking { .. }
+        ) {
+            let up = terrain.planet.surface_up(origin);
+            let (east, north) = up.surface_delta(origin, next);
+            if next != up.surface_offset(origin, east, 0, north) {
+                // The planner only admits one-metre risers and drops. The
+                // dominant component is the projection normal to this step.
+                let radial = crate::power_net::local_radial_up(next, terrain.planet.center);
+                let gravity =
+                    terrain.planet.surface_gravity_m_s2() * f64::from(radial.abs().max_element());
+                let fall_time = |height: f64| (2.0 * height / gravity).sqrt();
+                let duration = if next == up.surface_offset(origin, east, 1, north) {
+                    let clearance = leap_clearance_m(def);
+                    fall_time(1.0 + clearance) + fall_time(clearance)
+                } else {
+                    // The hind feet cross the departing rim before free fall.
+                    f64::from(def.stats.speed).recip() + fall_time(1.0)
+                };
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "positive one-metre flight rounded up to the first grounded tick"
+                )]
+                let ticks = (duration * f64::from(terrain.rate.get())).ceil() as u64;
+                self.landing_tick = tick + ticks;
+            }
+        }
+        Some(next)
     }
 
     fn advance(&mut self, dt: f32) {

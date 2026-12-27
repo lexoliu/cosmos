@@ -39,6 +39,7 @@ struct SpeciesVoxelModel {
     legs: Vec<Leg>,
     voxel_scale: f32,
     speed_m_s: f32,
+    leap_clearance_m: f64,
     centre: Vec3,
     stride: f32,
     breath_hz: f32,

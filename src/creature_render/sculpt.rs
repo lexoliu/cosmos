@@ -194,6 +194,7 @@ pub(super) fn build_species_model(
         legs: model.legs,
         voxel_scale: def.senses.eye_height_m / eye_y,
         speed_m_s: def.stats.speed,
+        leap_clearance_m: cosmos_engine::fauna::habitat::leap_clearance_m(def),
         centre: Vec3::new(16.0, 0.0, 15.5),
         stride,
         breath_hz,

@@ -264,7 +264,20 @@ fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
         );
         let allocs_before = presenter.total_texture_allocations();
 
-        // Warm up and verify a positive, finite GPU timestamp readout.
+        // Cold submission can include deferred shader compilation. Its
+        // timestamp must still fit within the measured submission and readback
+        // interval. Apply the steady-state limit to the next complete frame.
+        let started = std::time::Instant::now();
+        let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
+        let cold_ms = presenter
+            .wait_gpu_frame_ms(&gpu.device, &gpu.queue)
+            .expect("first frame must produce a timestamp");
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            cold_ms > 0.0 && f64::from(cold_ms) <= elapsed_ms,
+            "first GPU frame took {cold_ms} ms inside a {elapsed_ms} ms interval"
+        );
+        presenter.set_frame_index(1);
         let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
         let gpu_ms = presenter
             .wait_gpu_frame_ms(&gpu.device, &gpu.queue)
@@ -279,7 +292,7 @@ fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
         // smoothly lower internal resolution without allocating any textures.
         let mut controller = DynamicResolutionController::new(0.001, RenderScale::full());
         let mut saw_gpu_timing = false;
-        for f in 1..=25u32 {
+        for f in 2..=26u32 {
             presenter.set_frame_index(f);
             let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
             let _ = presenter.wait_gpu_frame_ms(&gpu.device, &gpu.queue);

@@ -2477,9 +2477,16 @@ impl ComputePresenter {
         } else {
             RenderScale::MIN
         });
-        let gpu_ms = self.gpu_timer.poll_gpu_frame_ms(device, queue);
-        let control =
-            controller.update_from_gpu_or_cpu_ms(gpu_ms, cpu_fallback_ms, self.frame_index);
+        let control = if self.gpu_timer.is_supported() {
+            if let Some(ms) = self.gpu_timer.take_drs_sample(device, queue) {
+                controller.update_from_gpu_or_cpu_ms(Some(ms), cpu_fallback_ms, self.frame_index)
+            } else {
+                // No new measurement. Advance the jitter only.
+                controller.frame_control(self.frame_index, false)
+            }
+        } else {
+            controller.update_from_gpu_or_cpu_ms(None, cpu_fallback_ms, self.frame_index)
+        };
         self.set_render_scale(device, control.render_scale);
         self.sharpen_strength = control.sharpen_strength;
         self.sampling_budget_scale = control.sampling_budget_scale.clamp(0.5, 1.0);
@@ -3692,7 +3699,7 @@ impl ComputePresenter {
             "water",
             &self.graph_pipelines.water,
             &bindings.water,
-            // Each 16x8 water workgroup covers two adjacent 8x8 tiles.
+            // Each lane visits one 2x2 quad of the 16x8 water tile.
             (extents.full.0.div_ceil(2), extents.full.1),
         );
         dispatch_step(

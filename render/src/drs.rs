@@ -207,6 +207,9 @@ pub struct GpuFrameTimer {
     next_sequence: u64,
     latest_gpu_ms: Option<f32>,
     latest_sequence: u64,
+    // Diagnostic polls can precede DRS. Leave the newest completed sample
+    // available until the controller consumes it, even after a blocking read.
+    pending_drs_ms: Option<f32>,
 }
 
 impl std::fmt::Debug for GpuFrameTimer {
@@ -234,6 +237,7 @@ impl GpuFrameTimer {
                 next_sequence: 1,
                 latest_gpu_ms: None,
                 latest_sequence: 0,
+                pending_drs_ms: None,
             };
         }
 
@@ -259,6 +263,7 @@ impl GpuFrameTimer {
             next_sequence: 1,
             latest_gpu_ms: None,
             latest_sequence: 0,
+            pending_drs_ms: None,
         }
     }
 
@@ -430,6 +435,15 @@ impl GpuFrameTimer {
         self.collect(device, queue, true)
     }
 
+    pub(crate) fn take_drs_sample(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<f32> {
+        self.poll_gpu_frame_ms(device, queue);
+        self.pending_drs_ms.take()
+    }
+
     fn collect(
         &mut self,
         device: &wgpu::Device,
@@ -485,6 +499,7 @@ impl GpuFrameTimer {
                     if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
                         self.latest_gpu_ms = Some(elapsed_ms);
                         self.latest_sequence = slot.sequence;
+                        self.pending_drs_ms = Some(elapsed_ms);
                     }
                 }
             }

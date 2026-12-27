@@ -922,6 +922,49 @@ fn central_luminance<const N: usize>(hdr: &[[f32; N]], w: u32, h: u32) -> f32 {
 }
 
 #[test]
+fn temporal_water_resolves_partial_tiles_without_crossing_the_bed_step() {
+    use cosmos_render::{QualityTier, RenderScale};
+
+    let gpu = shared_test_gpu();
+    let mut presenter = stepped_water_tank(&gpu);
+    presenter.set_camera_angles(0.0, -1.35);
+    // Both dimensions odd, leaving a single pixel at the last quad's corner.
+    presenter.set_render_scale(&gpu.device, RenderScale::new(0.76));
+    let read = |p: &mut ComputePresenter| {
+        let (w, h, pixels) = p.render_and_readback_hdr_buffer(&gpu.device, &gpu.queue);
+        assert_eq!((w, h), (73, 49));
+        assert!(
+            pixels
+                .iter()
+                .all(|p| p[..3].iter().all(|v| v.is_finite() && *v > 0.0))
+        );
+        let patch = |left, right| {
+            cosmos_render::reference::luminance(mean_rgb(&pixels, w, left, 8, right, h))
+        };
+        [patch(0, 32), patch(41, w)]
+    };
+    let fully_traced = read(&mut presenter);
+    presenter.set_temporal_upscaling_enabled(true);
+    for quality in [QualityTier::STANDARD, QualityTier::HIGH] {
+        presenter.set_quality(quality);
+        presenter.reset_temporal_history();
+        presenter.set_frame_index(0);
+        read(&mut presenter);
+        for frame in 1..=4 {
+            presenter.set_frame_index(frame);
+            let sampled = read(&mut presenter);
+            for (actual, full) in sampled.into_iter().zip(fully_traced) {
+                // Average integration error away from the step stays below a tenth of a stop.
+                assert!(
+                    (actual / full).log2().abs() < 0.1,
+                    "{quality:?} phase {frame}: {actual} vs {full}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn water_flat_waves_fresnel_depth_refraction_and_tir() {
     let gpu = shared_test_gpu();
     let mut presenter = stepped_water_tank(&gpu);

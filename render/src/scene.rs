@@ -409,6 +409,9 @@ impl<'a> SceneView<'a> {
 
         let header = self.s64_word(offset);
         let root_mask = (header & 0xFF) as u32;
+        if root_mask == 0 {
+            return SceneSample::empty(CHUNK_AXIS);
+        }
         let branch_count = ((header >> 8) & 0xF) as u32;
         let leaf_count = ((header >> 12) & 0xFFF) as u32;
         let stored_lod = S64Lod::from_bits(((header >> 24) & 0x3) as u8);
@@ -675,6 +678,10 @@ mod tests {
         assert_eq!(view.sample([5, 1, 1]).skip, 4);
         // A different root child of the same chunk is root-child-sized.
         assert_eq!(view.sample([20, 1, 1]).skip, 16);
+        let empty = scene_from(&[(coord, boxed_chunk(0))]);
+        let loaded = SceneView::new(&empty);
+        assert_eq!(loaded.chunk_count(), 1);
+        assert_eq!(loaded.sample([20, 1, 1]).skip, 32);
         // A neighbouring chunk is absent entirely.
         assert_eq!(view.sample([40, 1, 1]).skip, 32);
     }

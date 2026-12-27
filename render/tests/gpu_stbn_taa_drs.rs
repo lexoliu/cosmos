@@ -264,6 +264,10 @@ fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
         );
         let allocs_before = presenter.total_texture_allocations();
 
+        let mut controller = DynamicResolutionController::new(0.001, RenderScale::full());
+        let pending = presenter.update_drs(&gpu.device, &gpu.queue, &mut controller, 60.0);
+        assert_eq!(pending.render_scale, RenderScale::full());
+
         // Warm up and verify a positive, finite GPU timestamp readout.
         let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
         let gpu_ms = presenter
@@ -277,21 +281,25 @@ fn gpu_timestamp_queries_drive_drs_with_clean_cpu_fallback() {
         // Drive DynamicResolutionController with a deliberately ultra-tight target
         // budget (0.001 ms) so real GPU timestamps consistently exceed target and
         // smoothly lower internal resolution without allocating any textures.
-        let mut controller = DynamicResolutionController::new(0.001, RenderScale::full());
-        let mut saw_gpu_timing = false;
+        let first = presenter.update_drs(&gpu.device, &gpu.queue, &mut controller, 60.0);
+        assert_eq!(first.timing_source, TimingSource::GpuTimestamp);
+        let timing = controller.smoothed_frame_ms();
+        presenter.set_frame_index(1);
+        let idle = presenter.update_drs(&gpu.device, &gpu.queue, &mut controller, 60.0);
+        assert_eq!(idle.render_scale, first.render_scale);
+        assert_eq!(controller.smoothed_frame_ms().to_bits(), timing.to_bits());
+        assert_ne!(
+            idle.jitter_offset.map(f32::to_bits),
+            first.jitter_offset.map(f32::to_bits)
+        );
+        assert!(!idle.reset_history);
         for f in 1..=25u32 {
             presenter.set_frame_index(f);
             let _ = presenter.render_to_rgb(&gpu.device, &gpu.queue, 1);
             let _ = presenter.wait_gpu_frame_ms(&gpu.device, &gpu.queue);
             let control = presenter.update_drs(&gpu.device, &gpu.queue, &mut controller, 16.6);
-            if control.timing_source == TimingSource::GpuTimestamp {
-                saw_gpu_timing = true;
-            }
+            assert_eq!(control.timing_source, TimingSource::GpuTimestamp);
         }
-        assert!(
-            saw_gpu_timing,
-            "DRS must consume TimingSource::GpuTimestamp"
-        );
         assert!(
             controller.render_scale().get() < RenderScale::full().get(),
             "real GPU timestamps above tight budget must lower DRS render scale (got {})",

@@ -333,14 +333,17 @@ impl DynamicResolutionController {
                 0.0
             };
         self.update_from_frame_time(measured_ms + reserve);
-        let reset_history = (self.current.get() - prev_scale).abs() > 0.25;
+        self.frame_control(frame_index, (self.current.get() - prev_scale).abs() > 0.25)
+    }
+
+    pub(crate) fn frame_control(&self, frame_index: u32, reset_history: bool) -> DrsFrameControl {
         DrsFrameControl {
             render_scale: self.current,
             jitter_offset: halton_jitter(frame_index, self.current),
             sharpen_strength: sharpen_for_scale(self.current),
             reset_history,
             sampling_budget_scale: self.sampling_budget_scale,
-            timing_source,
+            timing_source: self.last_timing_source,
         }
     }
 }

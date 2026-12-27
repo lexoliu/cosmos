@@ -231,6 +231,9 @@ fn sample_chunk_lod(offset: u32, local: vec3<i32>, min_lod: u32) -> SceneSample 
     let pbase = scene_payload_base();
     let hx = scene_words[pbase + offset * 2u];
     let root_mask = hx & 0xFFu;
+    if (root_mask == 0u) {
+        return SceneSample(0u, SCENE_CHUNK_AXIS, 1.0);
+    }
     let branch_count = (hx >> 8u) & 0xFu;
     let leaf_count = (hx >> 12u) & 0xFFFu;
     let stored_lod = (hx >> 24u) & 0x3u;

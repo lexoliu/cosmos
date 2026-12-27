@@ -189,7 +189,7 @@ fn reflected_daylight(origin: vec3<f32>, dir: vec3<f32>, up: vec3<f32>) -> vec3<
         if (dot(up, dir) <= 0.0) {
             return vec3<f32>(0.0);
         }
-        return cloud_reflection(dir, sky_at(dir, up, false));
+        return cloud_reflection(dir, sky_at(dir, up));
     }
     let sun = light_table.sun_dir_radius.xyz;
     if (light_table.directional_count == 0u || dot(hit.normal, sun) <= 0.0 || is_liquid_water(hit.material)) {

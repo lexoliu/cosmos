@@ -41,6 +41,7 @@ pub mod sources {
         pub const CAMERA_WGSL: &str = shader_source!("common/camera.wgsl");
         /// Analytical Rayleigh/Mie sky and aerial perspective functions.
         pub const SKY_WGSL: &str = shader_source!("common/sky.wgsl");
+        pub(in crate::shader) const RADIANCE_WGSL: &str = shader_source!("common/radiance.wgsl");
         /// Homogeneous air integration shared by primary and reference views.
         pub const AIR_WGSL: &str = shader_source!("common/air.wgsl");
         /// Shared planetary horizon, celestial bodies and sky integration.
@@ -148,6 +149,7 @@ const INCLUDES: &[(&str, &str)] = &[
     ("common/material.wgsl", sources::common::MATERIAL_WGSL),
     ("common/camera.wgsl", sources::common::CAMERA_WGSL),
     ("common/sky.wgsl", sources::common::SKY_WGSL),
+    ("common/radiance.wgsl", sources::common::RADIANCE_WGSL),
     ("common/air.wgsl", sources::common::AIR_WGSL),
     ("common/celestial.wgsl", sources::common::CELESTIAL_WGSL),
     ("common/cloud.wgsl", sources::common::CLOUD_WGSL),

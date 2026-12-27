@@ -16,6 +16,7 @@
 //   Trilinearly samples the 160x90x64 temporal froxel volume to apply exact
 //   transmittance and inscattered aerial perspective across the 4 km horizon.
 
+//!include "common/radiance.wgsl"
 //!include "common/types.wgsl"
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -60,7 +61,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let sun_disc = solar_disc(view, sun_dir(), atmo.solar_irradiance_alt.rgb);
         let celestials = composite_planet_impostors(view, sun_disc);
         let color = evaluate_atmosphere_sky(view, stars, celestials);
-        textureStore(hdr_out, coord, vec4<f32>(color, 1.0));
+        textureStore(hdr_out, coord, vec4<f32>(half_radiance(color), 1.0));
         return;
     }
 

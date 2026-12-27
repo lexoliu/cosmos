@@ -298,6 +298,66 @@ fn atmosphere_noon_sunset_and_distinct_planet_luts() {
 }
 
 #[test]
+fn solar_disc_keeps_its_spectrum_through_air_and_hdr_storage() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    // At 60 degrees vertically, the four central pixels together resolve
+    // the disc. Its radiance exceeds binary16 in a clear sky.
+    let mut scene = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 64, 256);
+    scene.upload_material_palette(d, q, &water_and_scene_palette());
+    scene.set_temporal_upscaling_enabled(false);
+    scene.set_camera_origin(0, 20, 0);
+    scene.set_camera_offset(0.0, 0.0, 0.0);
+    scene.set_camera_angles(0.0, 0.0);
+    scene.set_camera_fov_degrees(60.0);
+    scene.set_sun_direction(0.0, 0.0, -1.0);
+    let renderer = ReferenceRenderer::new(d);
+    let mut measure = |mut atmosphere: PlanetAtmosphereConfig| {
+        atmosphere.cloud_density_scale = 0.0;
+        scene.set_atmosphere(atmosphere);
+        scene.reset_temporal_history();
+        let (w, h, hdr) = scene.render_and_readback_hdr_buffer(d, q);
+        let config = ReferenceConfig::default()
+            .with_resolution(w, h)
+            .with_spp(1)
+            .with_max_bounces(1);
+        let reference = renderer
+            .render_presenter_scene(d, q, &scene, &config)
+            .expect("complete solar disc");
+        let live = mean_rgb(&hdr, w, w / 2 - 1, h / 2 - 1, w / 2 + 1, h / 2 + 1);
+        let expected = mean_rgb(
+            &reference.pixels,
+            w,
+            w / 2 - 1,
+            h / 2 - 1,
+            w / 2 + 1,
+            h / 2 + 1,
+        );
+        assert!(
+            expected[0] > 65504.0 && live[0] > 65000.0,
+            "live={live:?} reference={expected:?}"
+        );
+        for channel in 1..3 {
+            assert!(
+                (live[channel] / live[0] - expected[channel] / expected[0]).abs() < 0.01,
+                "solar spectrum live={live:?} reference={expected:?}"
+            );
+        }
+        let (_, _, bloom) = scene.render_and_readback_bloom(d, q);
+        assert!(bloom.iter().flatten().all(|v| v.is_finite()));
+        live[2] / live[0]
+    };
+    let vacuum = PlanetAtmosphereConfig::airless();
+    let clear = measure(vacuum);
+    assert!((clear - vacuum.solar_irradiance[2] / vacuum.solar_irradiance[0]).abs() < 0.01);
+    let grazing = measure(PlanetAtmosphereConfig::earth_like());
+    assert!(
+        grazing < clear * 0.65,
+        "blue fraction in space={clear} vs horizon={grazing}"
+    );
+}
+
+#[test]
 fn daylight_masks_the_star_catalogue_but_night_keeps_it_visible() {
     let gpu = shared_test_gpu();
     let mut presenter =

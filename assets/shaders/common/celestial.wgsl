@@ -262,7 +262,7 @@ fn ground_light(hit_p: vec3<f32>, sun: vec3<f32>, direct: vec3<f32>) -> vec3<f32
         - textureSampleLevel(planet_surface, linear_sampler, up - step*y, 0.0).a;
     let normal = normalize(up - (dh_x*x + dh_y*y) * (relief / (step * length(hit_p))));
     let visible = smoothstep(-SUN_DISC_ANGULAR_RADIUS, SUN_DISC_ANGULAR_RADIUS, dot(up, sun));
-    let sky = sky_at(up, up, false) * (0.5 + 0.5 * dot(up, normal));
+    let sky = sky_at(up, up) * (0.5 + 0.5 * dot(up, normal));
     return land.rgb * (sky + direct * (max(dot(normal, sun), 0.0) * visible / SKY_PI));
 }
 

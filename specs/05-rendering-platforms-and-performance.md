@@ -238,7 +238,7 @@ For ice, wax, leaves, thin stone, and other translucent materials:
 
 Sky rays use quadratically spaced samples along the atmospheric segment. Aerial perspective integrates scattering and RGB transmission to the hit distance, reprojecting the view volume with the camera ray length. Both paths and the reference integrator share Rayleigh and Mie densities, solar transmission and multiple scattering. Within the first 96 m, transfer the near direct component to the shadowed light-shaft pass in proportion to its angular contribution. Count it once even for a sample spanning the split.
 
-Use a solar angular radius of 0.00465 radians for disc coverage and penumbrae. Integrate coverage over the pixel footprint and attenuate the disc by the solar transmission at the camera.
+Use a solar angular radius of 0.00465 radians for disc coverage and penumbrae. Integrate coverage over the pixel footprint. Transport the stellar spectrum in full precision through air and water, applying each medium once. At half-precision storage boundaries, scale all channels together if the peak exceeds the finite range.
 
 ### Water rendering — `water.wgsl`
 

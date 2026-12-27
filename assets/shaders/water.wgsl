@@ -9,6 +9,7 @@
 //   - Underwater camera mode with Snell's window and Total Internal Reflection (TIR)
 //     at steep angles when viewing the water surface from below.
 
+//!include "common/radiance.wgsl"
 //!include "common/types.wgsl"
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -34,7 +35,11 @@
 // Water shares the sky dome with other reflection rays. Filter the long
 // path near the horizon with the planetary transmittance LUT.
 fn water_sky_sample(dir: vec3<f32>, r_hat: vec3<f32>, transmit_sun: bool) -> vec3<f32> {
-    let sky = sky_at(dir, r_hat, transmit_sun);
+    var sky = sky_at(dir, r_hat);
+    if (transmit_sun) {
+        // The LUT below already accounts for the full path through air.
+        sky += solar_disc(dir, sun_dir(), atmo.solar_irradiance_alt.rgb);
+    }
     if (atmo.wind_and_flags.w < 0.5) {
         return sky;
     }
@@ -94,7 +99,7 @@ fn shade_water_bed(
     // adjacent sediment by the local footprint, including its albedo twice.
     let sky_weight = 0.5 + 0.5 * dot(n, r_hat);
     let downwelling = exp(-depth * water_extinction()) * access.sky;
-    let sky = sky_at(r_hat, r_hat, false);
+    let sky = sky_at(r_hat, r_hat);
     let floor_light = beam.irradiance * (max(dot(beam.direction, r_hat), 0.0) / SKY_PI);
     let bed = diffuse * (sky + floor_light * access.sun);
     let ambient = diffuse * downwelling * mix(bed, sky, sky_weight);
@@ -476,10 +481,10 @@ fn main(
         if (camera_underwater) {
             // Alpha 2 bypasses the atmospheric and cloud passes.
             let rgb = submerged_radiance(q, origin);
-            textureStore(hdr_out, coord, vec4<f32>(max(rgb, vec3<f32>(0.0)), 2.0));
+            textureStore(hdr_out, coord, vec4<f32>(half_radiance(rgb), 2.0));
         } else if (is_liquid_water(unpack_gbuffer_material(textureLoad(normal_material_in, coord, 0).w))) {
             let color = surface_radiance(q);
-            textureStore(hdr_out, coord, vec4<f32>(max(color, vec3<f32>(0.0)), 1.0));
+            textureStore(hdr_out, coord, vec4<f32>(half_radiance(color), 1.0));
         } else {
             textureStore(hdr_out, coord, textureLoad(hdr_in, coord, 0));
         }

@@ -343,7 +343,7 @@ fn water_segment(d: f32, view: vec3<f32>, up: vec3<f32>, beam: WaterBeam,
     let path = 1.0 + max(-dot(view, up), 0.0) / max(dot(beam.direction, up), 1e-4);
     let integral = (1.0 - exp(-d * path * sigma)) / (sigma * path);
     let phase = henyey_greenstein(clamp(dot(view, beam.direction), -1.0, 1.0), 0.72);
-    let sky = sky_at(up, up, false);
+    let sky = sky_at(up, up);
     let source = (beam.irradiance * phase * visibility.sun + sky * visibility.sky) * WATER_SCATTERING;
     return WaterSegment(exp(-d * sigma), source * integral);
 }

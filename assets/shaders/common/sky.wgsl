@@ -200,11 +200,10 @@ fn solar_disc(view: vec3<f32>, sun: vec3<f32>, irradiance: vec3<f32>) -> vec3<f3
         flux += max(high - low, 0.0) * (0.4 + 0.1 * (4.0 * mu + edge));
     }
     let mean = flux * dx / (4.0 * half_width * half_width);
-    // Limit direct radiance to the largest representable half-float.
-    return min(irradiance * (mean / (0.8 * SKY_PI * r*r)), vec3<f32>(65504.0));
+    return irradiance * (mean / (0.8 * SKY_PI * r*r));
 }
 
-fn sky_at(view_dir: vec3<f32>, up: vec3<f32>, include_sun_disc: bool) -> vec3<f32> {
+fn sky_at(view_dir: vec3<f32>, up: vec3<f32>) -> vec3<f32> {
     let sun = sun_dir();
     let elevation = dot(view_dir, up);
     let height = clamp(elevation * 0.5 + 0.5, 0.0, 1.0);
@@ -223,24 +222,11 @@ fn sky_at(view_dir: vec3<f32>, up: vec3<f32>, include_sun_disc: bool) -> vec3<f3
 
     let day_factor = clamp(dot(sun, up) * 1.5 + 0.15, 0.0, 1.0);
     color = mix(NIGHT_TINT, color, day_factor) * params.sky_filter;
-    if (include_sun_disc) {
-        color += solar_disc(view_dir, sun, params.solar);
-    }
-
     return max(color, vec3<f32>(0.0));
 }
 
-fn sky_radiance_ex(view_dir: vec3<f32>, include_sun_disc: bool) -> vec3<f32> {
-    return sky_at(view_dir, params.local_up, include_sun_disc);
-}
-
-fn sky_radiance(view_dir: vec3<f32>) -> vec3<f32> {
-    return sky_radiance_ex(view_dir, true);
-}
-
-/// Sky for indirect rays: same sky, no sun disc.
 fn sky_radiance_indirect(view_dir: vec3<f32>) -> vec3<f32> {
-    return sky_radiance_ex(view_dir, false);
+    return sky_at(view_dir, params.local_up);
 }
 
 // The near volume resolves voxel shadows along the first 96 m of

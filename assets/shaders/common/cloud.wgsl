@@ -216,7 +216,7 @@ fn cloud_transport(view: vec3<f32>, hit_depth: f32, steps: u32, jitter: f32) -> 
             let tau = cloud_sun_tau(p, sun);
             // Sky and diffuse bounce illuminate the lower cloud independently
             // of the direct lobe. The open-sky fraction increases toward the top.
-            let zenith = sky_at(p / r, p / r, false);
+            let zenith = sky_at(p / r, p / r);
             incident += zenith * mix(0.28, 0.85, height)
                 + solar * beam * visible * cloud_multi_scatter(tau, cosine);
         }

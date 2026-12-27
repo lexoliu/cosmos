@@ -354,6 +354,23 @@ impl PlanetDef {
         radius - self.sea_level.unwrap_or(self.radius)
     }
 
+    /// Local terrain or sea surface beneath an observer. The axis-aligned
+    /// column follows voxel gravity, including on an oblique hillside.
+    #[must_use]
+    pub fn exterior_position(&self, observer: WorldPos) -> WorldPos {
+        let (distance, radial) = radial_distance_and_unit(self, observer);
+        let terrain = surface_radius_for_unit(self, radial);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "planet radii fit exactly in f64"
+        )]
+        let exterior = self
+            .sea_level
+            .map_or(terrain, |sea| terrain.max(sea as f64));
+        let height = column_height(distance, radial, exterior);
+        self.habitat_offset(observer, 0, height, 0)
+    }
+
     /// Probe a habitat near a group anchor, returning candidates in surface-first order.
     #[must_use]
     pub fn habitat_column(
@@ -385,14 +402,18 @@ impl PlanetDef {
             return None;
         }
         let (distance, radial) = radial_distance_and_unit(self, probe);
-        let projection = radial.into_iter().map(f64::abs).fold(0., f64::max);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "planet-relative terrain displacement fits i64"
-        )]
-        let surface = ((habitat.radius_m - distance) / projection).round() as i64;
+        let surface = column_height(distance, radial, habitat.radius_m);
         Some([1, 0, 2, -1, 3, -2].map(|height| self.habitat_offset(probe, 0, surface + height, 0)))
     }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "planet-relative terrain displacement fits i64"
+)]
+fn column_height(distance: f64, radial: [f64; 3], target: f64) -> i64 {
+    let projection = radial.into_iter().map(f64::abs).fold(0., f64::max);
+    ((target - distance) / projection).round() as i64
 }
 
 /// Climate and surface geometry along the radial direction of a world position.
@@ -404,6 +425,8 @@ pub struct SurfaceHabitat<'a> {
     pub biome: &'a BiomeDef,
     /// Ambient temperature at the surface in kelvin.
     pub temperature_k: f32,
+    /// Local moisture used by the Whittaker biome classifier, in [0, 1].
+    pub moisture: f32,
 }
 
 /// Query the generated habitat without loading a chunk or changing simulation state.
@@ -414,18 +437,27 @@ pub fn surface_habitat<'a>(
     position: WorldPos,
 ) -> SurfaceHabitat<'a> {
     let (_, direction) = radial_distance_and_unit(planet, position);
-    let radius_m = surface_radius_for_unit(planet, direction);
-    let sample = BiomeSampler::new(planet).sample_3d(
-        planet,
-        &PlanetBiomes::new(planet, biomes),
-        direction,
-        radius_m,
-        radius_m,
-    );
-    SurfaceHabitat {
-        radius_m,
-        biome: sample.biome,
-        temperature_k: sample.temperature_k,
+    surface_sampler(planet, biomes)(direction)
+}
+
+/// Resolve noise fields and biome references once for a batch of unit radial
+/// directions, such as the cells of the atmospheric circulation grid.
+pub fn surface_sampler<'a>(
+    planet: &PlanetDef,
+    biomes: &'a BiomeRegistry,
+) -> impl Fn([f64; 3]) -> SurfaceHabitat<'a> {
+    let terrain = TerrainNoise::new(planet.seed, planet.noise_params);
+    let climate = BiomeSampler::new(planet);
+    let table = PlanetBiomes::new(planet, biomes);
+    move |direction| {
+        let radius_m = surface_radius_from_unit(planet, &terrain, direction);
+        let sample = climate.sample_3d(planet, &table, direction, radius_m, radius_m);
+        SurfaceHabitat {
+            radius_m,
+            biome: sample.biome,
+            temperature_k: sample.temperature_k,
+            moisture: sample.moisture,
+        }
     }
 }
 

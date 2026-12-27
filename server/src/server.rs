@@ -1031,8 +1031,8 @@ impl Server {
             .clone();
         let mut world = GameWorld::new(planets, biomes, vegetation, pois, creatures, behaviors);
         world.prewarm_spawn_area(&active_planet, SpawnArea::new(1, 1));
-        let simulation =
-            AuthoritativeSimulation::new(&materials).expect("init authoritative simulation");
+        let simulation = AuthoritativeSimulation::new(&materials, &active_planet, world.biomes())
+            .expect("init authoritative simulation");
         let script_validator = ScriptValidator::new().expect("create script validator");
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
         let storage = StorageDatabase::open(storage_path).expect("open server storage");
@@ -1116,8 +1116,12 @@ impl Server {
         server
             .world
             .prewarm_spawn_area(&server.active_planet, server.config.spawn_area());
-        server.simulation = AuthoritativeSimulation::new(&server.materials)
-            .expect("reinit authoritative simulation");
+        server.simulation = AuthoritativeSimulation::new(
+            &server.materials,
+            &server.active_planet,
+            server.world.biomes(),
+        )
+        .expect("reinit authoritative simulation");
         server.restore_chunks();
         server.restore_placed_voxels();
         server.machine_blocks.clear();
@@ -3716,6 +3720,7 @@ impl Server {
             &self.active_planet,
             &self.sim_config,
         );
+        self.sim_config.weather.dt_seconds = self.config.tick_interval().as_secs_f32();
         let _ = self.simulation.step_voxel_simulation(
             self.world.voxels_mut(),
             &self.materials,
@@ -3723,6 +3728,10 @@ impl Server {
             &self.sim_config,
             self.active_planet.seed,
             self.tick.0,
+            self.players
+                .iter()
+                .filter(|p| p.connected)
+                .map(|p| p.position),
             None,
         );
         let mut outgoing = self.maintain_creature_population();

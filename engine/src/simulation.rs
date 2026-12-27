@@ -4,6 +4,7 @@
 //! `cosmos-server` (dedicated headless server), and singleplayer/host sessions so all modes
 //! execute the exact same `cosmos-physics` + `cosmos-simulate` + `cosmos-industry` tick.
 
+use cosmos_core::biome::BiomeRegistry;
 use cosmos_core::coord::{ChunkCoord, WorldPos};
 use cosmos_core::crop::CropRegistry;
 use cosmos_core::material::MaterialRegistry;
@@ -16,11 +17,12 @@ use cosmos_physics::{
     BodyRegistry, CollisionMaterial, GravityField as PhysicsGravityField, GravitySource,
     VoxelWorldMedium,
 };
-use cosmos_planet::PlanetDef;
+use cosmos_planet::{PlanetDef, generator::surface_sampler};
 use cosmos_simulate::{
     ActiveChunks, BurningState, BurningStepConfig, ClausiusClapeyronTable, FluidStepConfig,
-    GRAVITATIONAL_CONSTANT, GranularStepConfig, GravityField as SimGravityField, SimKind,
-    ThermalState, WeatherPlanetParams, WeatherState, WeatherStepConfig, step_burning_with_state,
+    GRAVITATIONAL_CONSTANT, GranularStepConfig, GravityField as SimGravityField,
+    PrecipitationEvent, PrecipitationKind, SimKind, ThermalState, WeatherPlanetParams,
+    WeatherState, WeatherStepConfig, planetary_circulation_wind, step_burning_with_state,
     step_chemistry_with_materials, step_fluid_with_wakes, step_granular_with_config,
     step_phase_change_with_state, step_thermal_with_state, step_weather_world,
 };
@@ -65,6 +67,8 @@ pub struct AuthoritativeSimulation {
     pub burning_state: BurningState,
     /// CPU-authoritative 3D planetary wind and 2D spherical cloud water-column field.
     pub weather: WeatherState,
+    /// Deposits made by the last weather step. Consumers use the weather tick to deduplicate them.
+    pub precipitation: Vec<PrecipitationEvent>,
     /// Compiled pairwise chemical reactions (`assets/reactions.toml`).
     pub reactions: ReactionRegistry,
     /// Authoritative Union-Find electrical power grid state (`cosmos-industry`).
@@ -77,7 +81,11 @@ impl AuthoritativeSimulation {
     /// # Errors
     ///
     /// Returns [`EngineError::InvalidConfig`] if `assets/reactions.toml` fails validation.
-    pub fn new(materials: &MaterialRegistry) -> Result<Self, EngineError> {
+    pub fn new(
+        materials: &MaterialRegistry,
+        planet: &PlanetDef,
+        biomes: &BiomeRegistry,
+    ) -> Result<Self, EngineError> {
         let reactions = cosmos_compiled_assets::reactions();
         reactions
             .validate_against_materials(materials)
@@ -89,10 +97,59 @@ impl AuthoritativeSimulation {
             thermal_state: ThermalState::new(),
             clausius_clapeyron,
             burning_state: BurningState::new(),
-            weather: WeatherState::new(),
+            weather: Self::initial_weather(planet, biomes, materials),
+            precipitation: Vec::new(),
             reactions,
             power_grid: PowerGridState::default(),
         })
+    }
+
+    fn initial_weather(
+        planet: &PlanetDef,
+        biomes: &BiomeRegistry,
+        materials: &MaterialRegistry,
+    ) -> WeatherState {
+        if !planet.has_atmosphere || materials.id_of("water") != Some(planet.sea_material) {
+            return WeatherState::new();
+        }
+        let params = Self::weather_planet_params(planet);
+        let sample = surface_sampler(planet, biomes);
+        WeatherState::from_climate(params.spin_axis(), |dir| {
+            let habitat = sample(dir.as_dvec3().to_array());
+            // Equal weighting of the regional precipitation climatology and
+            // local humidity retains both rain belts and dry pockets within them.
+            f32::midpoint(habitat.biome.precipitation, habitat.moisture)
+                * params.saturation_threshold_kg_m2
+        })
+    }
+
+    /// Rebuild the circulation grid when crossing into a new planet's gravity well.
+    pub fn enter_atmosphere(
+        &mut self,
+        planet: &PlanetDef,
+        biomes: &BiomeRegistry,
+        materials: &MaterialRegistry,
+    ) {
+        self.weather = Self::initial_weather(planet, biomes, materials);
+        self.precipitation.clear();
+        for coord in self.active_chunks.sorted_morton(SimKind::Weather) {
+            self.active_chunks.deactivate(SimKind::Weather, coord);
+        }
+    }
+
+    /// Local horizontal wind in m/s, including large-scale circulation before the first update.
+    #[must_use]
+    pub fn surface_wind(&self, planet: &PlanetDef, position: WorldPos) -> glam::Vec3 {
+        if !planet.has_atmosphere || planet.altitude_m(position) >= planet.atmosphere_height {
+            return glam::Vec3::ZERO;
+        }
+        let up = crate::power_net::local_radial_up(position, planet.center);
+        let coord = position.to_chunk_and_local().0;
+        let wind = self.weather.wind.get(&coord).copied().unwrap_or_else(|| {
+            let params = Self::weather_planet_params(planet);
+            planetary_circulation_wind(up, params.spin_axis(), params)
+        });
+        wind - up * wind.dot(up)
     }
 
     /// Wakes all local voxel simulation subsystems affected by a mutation inside `coord`.
@@ -196,7 +253,16 @@ impl AuthoritativeSimulation {
         WeatherPlanetParams {
             center: planet.center,
             radius_m: i64_to_f64(planet.radius.max(1)),
-            atmosphere_height_m: i64_to_f64(planet.atmosphere_height.max(1)),
+            atmosphere_height_m: if planet.has_atmosphere {
+                i64_to_f64(planet.atmosphere_height)
+            } else {
+                0.0
+            },
+            evaporation_rate_kg_m2_s: if planet.has_atmosphere && planet.sea_level.is_some() {
+                defaults.evaporation_rate_kg_m2_s
+            } else {
+                0.0
+            },
             axial_tilt_rad: planet.axial_tilt_rad,
             rotation_period_seconds: planet.rotation_period_seconds,
             ..defaults
@@ -239,6 +305,7 @@ impl AuthoritativeSimulation {
         sim_cfg: &SimulationConfig,
         world_seed: u64,
         tick: u64,
+        observers: impl Iterator<Item = WorldPos>,
         mut dirty_masks: Option<&mut FxHashMap<ChunkCoord, L1DirtyMask>>,
     ) -> usize {
         let sim_gravity = Self::planetary_gravity_field(planet, sim_cfg);
@@ -251,6 +318,17 @@ impl AuthoritativeSimulation {
             tick,
             &mut dirty_masks,
         );
+        let weather_due = tick.is_multiple_of(sim_cfg.weather_interval_ticks.max(1));
+        if weather_due && planet.has_atmosphere {
+            for position in observers {
+                if planet.altitude_m(position) < planet.atmosphere_height {
+                    let coord = planet.exterior_position(position).to_chunk_and_local().0;
+                    if voxels.get_chunk(coord).is_some() {
+                        self.active_chunks.activate(SimKind::Weather, coord);
+                    }
+                }
+            }
+        }
         total_updates += self.step_burning_chemistry_weather(
             voxels,
             materials,
@@ -405,30 +483,40 @@ impl AuthoritativeSimulation {
 
         let weather_interval = sim_cfg.weather_interval_ticks.max(1);
         if tick.is_multiple_of(weather_interval) {
-            let weather_coords = sorted_active(&self.active_chunks, SimKind::Weather);
-            if !weather_coords.is_empty() {
-                let weather_cfg = WeatherStepConfig {
-                    update_interval_ticks: weather_interval,
-                    planet: Some(Self::weather_planet_params(planet)),
-                    world_seed,
-                    ..sim_cfg.weather
-                };
-                let weather_stats = step_weather_world(
-                    voxels,
-                    &weather_coords,
-                    materials,
-                    &mut self.weather,
-                    weather_cfg,
-                    tick,
-                );
-                let injected = weather_stats.rain_injected
-                    + weather_stats.snow_injected
-                    + weather_stats.hail_injected;
-                updates += injected;
-                if injected > 0 {
-                    mark_dirty_all(dirty_masks, &weather_coords);
-                }
+            let weather_coords: Vec<_> = self.active_chunks.iter(SimKind::Weather).collect();
+            self.weather.wind.clear();
+            self.weather.updraft.clear();
+            let cfg = WeatherStepConfig {
+                update_interval_ticks: weather_interval,
+                planet: Some(Self::weather_planet_params(planet)),
+                world_seed,
+                ..sim_cfg.weather
+            };
+            let stats = step_weather_world(
+                voxels,
+                &weather_coords,
+                materials,
+                &mut self.weather,
+                cfg,
+                tick,
+            );
+            for coord in weather_coords {
+                self.active_chunks.deactivate(SimKind::Weather, coord);
             }
+            updates += stats.events.len();
+            for event in &stats.events {
+                let (coord, local) = event.pos.to_chunk_and_local();
+                let kind = match event.kind {
+                    PrecipitationKind::Rain => SimKind::Fluid,
+                    PrecipitationKind::Snow | PrecipitationKind::Hail => SimKind::Granular,
+                };
+                self.active_chunks
+                    .activate_with_boundary_neighbors(kind, coord, local);
+                self.active_chunks
+                    .activate_with_boundary_neighbors(SimKind::Thermal, coord, local);
+                mark_dirty_all(dirty_masks, &[coord]);
+            }
+            self.precipitation = stats.events;
         }
 
         updates

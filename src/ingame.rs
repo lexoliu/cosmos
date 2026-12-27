@@ -823,8 +823,8 @@ impl InGameSession {
         let crops = cosmos_compiled_assets::crops();
         let script_validator = ScriptValidator::new().expect("create local script validator");
         let script_runtime = ScriptRuntime::new(script_validator.engine().clone());
-        let simulation =
-            AuthoritativeSimulation::new(&materials).expect("init authoritative simulation");
+        let simulation = AuthoritativeSimulation::new(&materials, &active_planet, world.biomes())
+            .expect("init authoritative simulation");
         let power_bindings = Self::default_power_bindings(&materials);
         let equipment = Self::starter_equipment_loadout(&items);
         let world_tick = crate::world_time::new_world_tick(&active_planet);
@@ -984,6 +984,26 @@ impl InGameSession {
     #[must_use]
     pub const fn active_planet(&self) -> &PlanetDef {
         &self.active_planet
+    }
+
+    /// Current surface circulation and cloud columns without copying the simulation grid.
+    #[must_use]
+    pub const fn weather(&self) -> &cosmos_simulate::WeatherState {
+        &self.simulation.weather
+    }
+
+    /// Surface wind in world axes, tangent to the local gravity field.
+    #[must_use]
+    pub fn local_wind(&self) -> [f32; 3] {
+        self.simulation
+            .surface_wind(&self.active_planet, self.player_position())
+            .to_array()
+    }
+
+    /// Exact deposits produced by the most recent weather update.
+    #[must_use]
+    pub fn precipitation(&self) -> &[cosmos_simulate::PrecipitationEvent] {
+        &self.simulation.precipitation
     }
 
     /// Returns the active game mode.
@@ -1895,6 +1915,8 @@ impl InGameSession {
         };
         if self.active_planet.name != dominant.name {
             self.active_planet = dominant.clone();
+            self.simulation
+                .enter_atmosphere(&dominant, self.world.biomes(), &self.materials);
         }
         let center = world_pos_to_dvec3(dominant.center);
         let altitude = (world_pos - center).length() - dominant.radius as f64;
@@ -3463,6 +3485,7 @@ impl InGameSession {
             &self.active_planet,
             &self.sim_config,
         );
+        let observer = self.player_position();
         let sim_updates = self.simulation.step_voxel_simulation(
             self.world.voxels_mut(),
             &self.materials,
@@ -3470,6 +3493,7 @@ impl InGameSession {
             &self.sim_config,
             self.active_planet.seed,
             self.world_tick,
+            std::iter::once(observer),
             None,
         );
         let _power_stats = self.simulation.step_power_grid(
@@ -7084,6 +7108,83 @@ mod tests {
             achievements(),
         );
         (active_planet, session)
+    }
+
+    #[test]
+    fn weather_tracks_loaded_surface_and_wakes_only_real_deposits() {
+        let (planet, mut session) = survival_session();
+        let start = session.weather().snapshot();
+        let low = start
+            .cloud_water_column
+            .iter()
+            .copied()
+            .reduce(f32::min)
+            .unwrap();
+        let high = start
+            .cloud_water_column
+            .iter()
+            .copied()
+            .reduce(f32::max)
+            .unwrap();
+        assert!(high > low && low >= 0.0);
+        let up =
+            cosmos_engine::power_net::local_radial_up(session.player_position(), planet.center);
+        let initial_wind = glam::Vec3::from_array(session.local_wind());
+        assert!(initial_wind.length() > 0.0 && initial_wind.dot(up).abs() < 0.001);
+        session.simulation.weather.set_all_cloud_water(2.0);
+        let cadence = session.sim_config.weather_interval_ticks;
+        session.world_tick = cadence - 2;
+        session.tick_world();
+        assert_eq!(session.precipitation(), []);
+        session.tick_world();
+        assert_eq!(session.weather().last_updated_tick(), cadence);
+        assert_ne!(session.precipitation(), []);
+        for deposit in session.precipitation() {
+            let coord = deposit.pos.to_chunk_and_local().0;
+            let voxel = session.world().voxels().get_voxel(deposit.pos);
+            assert!(
+                session
+                    .simulation
+                    .active_chunks
+                    .is_active(cosmos_simulate::SimKind::Thermal, coord)
+            );
+            match deposit.kind {
+                cosmos_simulate::PrecipitationKind::Rain => {
+                    assert_eq!(
+                        voxel.fluid_level,
+                        session.sim_config.weather.rain_drop_fluid_level
+                    );
+                    assert!(
+                        session
+                            .simulation
+                            .active_chunks
+                            .is_active(cosmos_simulate::SimKind::Fluid, coord)
+                    );
+                }
+                _ => assert_ne!(voxel.material, 0),
+            }
+        }
+        for name in ["desert", "asteroid_belt"] {
+            let other = session.planets().get_by_name(name).unwrap().clone();
+            session
+                .simulation
+                .enter_atmosphere(&other, session.world.biomes(), &session.materials);
+            assert_eq!(session.precipitation(), []);
+            assert!(
+                session
+                    .weather()
+                    .snapshot()
+                    .cloud_water_column
+                    .iter()
+                    .all(|&m| m == 0.0)
+            );
+            if !other.has_atmosphere {
+                assert_eq!(
+                    session.simulation.surface_wind(&other, other.center),
+                    glam::Vec3::ZERO
+                );
+            }
+        }
     }
 
     fn survival_session_with_processor() -> (InGameSession, WorldPos) {

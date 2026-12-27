@@ -184,7 +184,7 @@ impl EngineWorld {
         let creatures = compiled_assets::creatures();
         let behaviors = compiled_assets::behaviors();
         let materials = compiled_assets::materials();
-        let sim = AuthoritativeSimulation::new(&materials)?;
+        let sim = AuthoritativeSimulation::new(&materials, &active_planet, &biomes)?;
         let machines = compiled_assets::machines();
         let recipes = compiled_assets::recipes();
         let crops = compiled_assets::crops();
@@ -1516,6 +1516,7 @@ impl EngineWorld {
             &self.config.simulation,
             self.config.world_seed,
             self.tick,
+            self.players.values().map(|p| p.position),
             Some(dirty_masks),
         )
     }

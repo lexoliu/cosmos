@@ -407,6 +407,31 @@ fn rg16float_camera_and_body_motion_vectors_match_projection() {
         center_body[0] < -0.05 && center_body[1].abs() < 0.01,
         "dynamic body +X displacement must emit negative horizontal motion vector, got {center_body:?}"
     );
+
+    // Jump and strafe across two voxel seams at once. The signed offsets
+    // must cancel the whole-voxel change in both directions, even with an
+    // eye offset greater than one metre and a different jitter each frame.
+    presenter.upload_body_motions(&gpu.device, &gpu.queue, &[]);
+    presenter.set_camera_fov_degrees(90.0);
+    presenter.set_camera_origin(16, 15, 4);
+    presenter.set_camera_offset(0.98, 2.60, 0.5);
+    presenter.set_frame_index(4);
+    let _ = presenter.render_and_readback_motion(&gpu.device, &gpu.queue);
+    for (frame, x, y, fx, fy, sign) in [(5, 17, 16, 0.02, 1.64, 1.0), (6, 16, 15, 0.98, 2.60, -1.0)]
+    {
+        presenter.set_camera_origin(x, y, 4);
+        presenter.set_camera_offset(fx, fy, 0.5);
+        presenter.set_frame_index(frame);
+        let (_, _, motion) = presenter.render_and_readback_motion(&gpu.device, &gpu.queue);
+        let centre = motion[(32 * w + 32) as usize];
+        // At a 90-degree field of view, the wall at z=0 spans 2 * 4.5 m.
+        let shift = sign * 0.04 / 9.0;
+        assert!(
+            (centre[0] - shift).abs() < 1e-4 && (centre[1] + shift).abs() < 1e-4,
+            "frame {frame} motion {centre:?}, expected [{shift}, {}]",
+            -shift
+        );
+    }
 }
 
 #[test]

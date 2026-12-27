@@ -119,7 +119,7 @@ Ray March (primary world S64 + dynamic VoxelBody instances, sub-pixel jitter)
     → G-buffer (position_depth rgba32float, normal_material rgba32uint, motion rg16float)
         → Water Surface & Refraction Trace (radial Gerstner waves, Fresnel + secondary Snell ray to seabed)
             → ReSTIR DI & Shadow Visibility (sun + emissive voxel reservoirs, S64 visibility ray)
-                → ReSTIR GI (half-res 1-ray bounce evaluating direct light + shadow + emission, reservoir reuse)
+                → ReSTIR GI (half-resolution diffuse paths, light visibility and reservoir reuse)
                     → Temporal-Spatial Denoise (motion-vector reprojection + disocclusion clamp + à-trous)
                         → Reflections (half-res STBN GGX importance sampling + Kulla-Conty LUT)
                             → Subsurface Scattering (inward -N S64 thickness + wrap diffuse)
@@ -139,7 +139,7 @@ All 3D passes are compute shaders composed at compile time.
 ### Primary ray march — `raymarch.wgsl`
 
 - `@compute @workgroup_size(8, 8, 1)` — 64 pixels per workgroup.
-- Uniform buffer: camera position (`vec3f`), rotation (`mat3x3f`), FOV, resolution.
+- Parallel-transport the walking frame as the radial vertical changes. Compose yaw and pitch in that frame. Camera rays, interaction rays, the HUD and reference images share the resulting axes. Motion vectors project against the previous eye position and axes.
 - Storage buffer: chunk S64 tree data (bindless index table).
 - Storage buffer: material optical properties table.
 - **S64-accelerated traversal**: ray enters chunk → check L0 bitmask → empty chunk skipped entirely → L1 4×4×4 blocks skip large empty regions → leaf level does per-voxel DDA.
@@ -193,15 +193,9 @@ Per G-buffer pixel: cast ray toward the ReSTIR-chosen light direction using S64-
 
 ### Global illumination — `gi.wgsl` (ReSTIR GI)
 
-Replaces brute-force multi-ray sampling:
+Trace one cosine-weighted diffuse path per sampled half-resolution pixel. At the first surface evaluate direct sunlight, emissive lights and a second cosine-weighted direction. A continuation can reach the sky above the local horizon through clouds or strike another sunlit surface. This lets skylight reach vertical walls even when the sun is hidden and lets bright ground illuminate overhangs. The sky term excludes the solar disc.
 
-- Each pixel fires **1 GI ray** (STBN-driven direction sampling).
-- **Default half resolution**: GI and reservoir operate at half-res, upsampled via motion vectors + denoise.
-- Per-pixel reservoir maintains candidate sample + weight + M count.
-- **Temporal reuse**: motion vectors fetch history samples from previous frame's reservoir.
-- **Spatial reuse**: resample 3-5 candidates from neighbouring pixel reservoirs.
-- Output: indirect light colour + confidence texture.
-- Result: ≈ 4× performance over traditional 4-ray approaches at equivalent quality.
+Reproject each reservoir with the motion vector and validate the previous surface before reusing the weight and sample count. Reject secondary hits on moving parts across frames. Resample neighbouring reservoirs with a change of solid angle and verify visibility against the scene. Resolve indirect irradiance against the full-resolution geometry.
 
 ### Temporal-spatial denoise — `denoise.wgsl`
 
@@ -253,6 +247,8 @@ The rendering snapshot resolves liquid fill levels into per-session palette entr
 Sediment faces touching water darken through the reduced escape cone of saturated grains. Estimate wetting in the adjoining metre with Jurin’s law using the local gravitational acceleration and the material’s effective pore radius. Filter wind ripples on exposed sand by their projected wavelength and reveal sediment beds on the bank.
 
 Real-time and reference rendering share the wave field, dielectric interface, absorption coefficients and submerged light path. Six wave bands anchored to the planet propagate with deep-water angular frequency `sqrt(g * k)` for local gravity `g` and wavenumber `k`. Wind controls energy while phase stays continuous. Four short bands centred between 24 cm and 2.4 cm each spread their energy over four directions and include surface tension with `ω² = g k + σ k³ / ρ`. Filter projected wavelengths between four and two pixels. Transfer unresolved mean-square ripple slope into the GGX width for the solar reflection. The reference renderer samples the solar disc separately from the reflected sky. Long waves focus sunlight onto the bed. Trace direct solar visibility separately from diffuse sky access so an object shadow does not extinguish skylight. Refraction follows the water volume until a solid, a dynamic body or another interface. Integrate wavelength-dependent extinction and in-scattering over the actual distance in water. The reference renderer samples reflection and transmission over multiple bounces. Compare shallow and deep pools in linear light before display mapping.
+
+Share rays only across matching interface orientations, heights and optical paths. Reconstruct reflected and transmitted light with slope weights from the local GGX width. Keep internal reflection separate from transmission. Reuse bed visibility on matching materials and resolve sediment colour, caustics and water extinction for each eye ray. Trace independent paths at discontinuities and on history reset.
 
 **Underwater rendering**: when the camera is submerged, the pipeline switches to an underwater mode:
 
@@ -417,7 +413,9 @@ A second compute entry point reuses the exact same scene buffer, dynamic `VoxelB
 This mode serves two roles:
 
 - **CI physical transport ground truth** (spec 10): real-time passes (after temporal warmup) compare their pre-post-process linear HDR radiance against the reference linear HDR radiance within tolerance; screen-space post-processing passes (Bloom, Eye Adaptation, DRS/`ComputeTAAU`) have dedicated unit/integration assertions rather than being conflated with path-traced transport.
-- **In-game Screenshot Mode**: pause-menu action that pauses simulation and renders a clean high-spp reference frame to PNG.
+- **In-game Screenshot Mode** uses the displayed scene, resident terrain, weather, camera and moving bodies at the pause point. It leaves the real-time scene intact.
+
+Bound each dispatch to 65,536 primary paths, partitioning in screen space and then sample space. Count completed samples in each pixel. An incomplete image returns a typed error before normalisation or PNG export.
 
 The reference mode shares WGSL modules with the real-time pipeline through compile-time shader specialization (`REFERENCE_MODE`).
 
@@ -443,7 +441,7 @@ This is a deliberate departure from traditional PC quality presets that toggle f
 | Denoise | Temporal + spatial 3-pass à-trous | Temporal + spatial 5-pass à-trous |
 | Bloom | Half-res 4-mip 13-tap chain | Full-res 6-mip 13-tap chain |
 
-Features that are **always on at full quality** regardless of tier: ReSTIR DI, ReSTIR GI (1 ray at ½ res), atmosphere (LUT sky + aerial perspective + froxels), SSS (thickness model), multi-scattered clouds.
+Features that are **always on at full quality** regardless of tier: ReSTIR DI, ReSTIR GI (half-resolution paths), atmosphere (LUT sky + aerial perspective + froxels), SSS (thickness model), multi-scattered clouds.
 
 **Default**: High. DRS automatically adapts internal resolution to maintain frame budget.
 

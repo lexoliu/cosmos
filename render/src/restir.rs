@@ -580,7 +580,11 @@ pub fn build_alias_table(lights: &mut [EmissiveLightGpu]) -> f32 {
         }
     }
 
-    while let (Some(s), Some(l)) = (small.pop(), large.pop()) {
+    // Check both stacks before consuming either. A lone survivor still
+    // needs its alias reset when the caller reuses a previous table.
+    while let (Some(&s), Some(&l)) = (small.last(), large.last()) {
+        small.pop();
+        large.pop();
         lights[s].alias_prob = scaled[s].clamp(0.0, 1.0) as f32;
         lights[s].alias_index = l as u32;
         scaled[l] = (scaled[l] + scaled[s]) - 1.0;
@@ -621,6 +625,26 @@ pub fn sample_alias_table(lights: &[EmissiveLightGpu], u: f32) -> Option<usize> 
     } else {
         Some((lights[idx].alias_index as usize).min(count - 1))
     }
+}
+
+// Preserve the index order of the full power ranking, including the
+// position tie-break for equally bright sources. Only the GPU prefix
+// needs to be sorted when new chunks stream in.
+fn retain_brightest(lights: &mut Vec<EmissiveLightGpu>) -> bool {
+    if lights.len() <= MAX_GPU_EMISSIVE_LIGHTS {
+        return false;
+    }
+    let rank = |a: &EmissiveLightGpu, b: &EmissiveLightGpu| {
+        b.pos_power[3]
+            .total_cmp(&a.pos_power[3])
+            .then_with(|| a.pos_power[0].total_cmp(&b.pos_power[0]))
+            .then_with(|| a.pos_power[1].total_cmp(&b.pos_power[1]))
+            .then_with(|| a.pos_power[2].total_cmp(&b.pos_power[2]))
+    };
+    lights.select_nth_unstable_by(MAX_GPU_EMISSIVE_LIGHTS, rank);
+    lights.truncate(MAX_GPU_EMISSIVE_LIGHTS);
+    lights.sort_unstable_by(rank);
+    true
 }
 
 /// Persistent GPU light table managing active emissive voxel lights alongside
@@ -809,7 +833,6 @@ impl GpuLightTable {
     )]
     fn rebuild_packed_table(&mut self, palette: &[MaterialGpu]) {
         self.packed_lights.clear();
-        self.truncated = false;
 
         // Deterministic chunk ordering keeps alias indices reproducible across runs.
         let mut coords: Vec<ChunkCoord> = self.per_chunk.keys().copied().collect();
@@ -854,18 +877,7 @@ impl GpuLightTable {
             }
         }
 
-        if self.packed_lights.len() > MAX_GPU_EMISSIVE_LIGHTS {
-            self.truncated = true;
-            self.packed_lights.sort_by(|a, b| {
-                b.pos_power[3]
-                    .total_cmp(&a.pos_power[3])
-                    .then_with(|| a.pos_power[0].total_cmp(&b.pos_power[0]))
-                    .then_with(|| a.pos_power[1].total_cmp(&b.pos_power[1]))
-                    .then_with(|| a.pos_power[2].total_cmp(&b.pos_power[2]))
-            });
-            self.packed_lights.truncate(MAX_GPU_EMISSIVE_LIGHTS);
-        }
-
+        self.truncated = retain_brightest(&mut self.packed_lights);
         self.total_emissive_power = build_alias_table(&mut self.packed_lights);
         if self.packed_lights.is_empty() {
             self.emissive_aabb_min_max_flux = [0.0; 4];
@@ -1070,6 +1082,49 @@ mod tests {
             .find(|l| (l.world_center[0] - 5.5).abs() < 1e-4)
             .expect("ceiling lamp extracted");
         assert_eq!(ceiling.face_mask, FACE_NEG_Y);
+    }
+
+    #[test]
+    fn overflow_keeps_the_brightest_lights_in_deterministic_order() {
+        use super::{MAX_GPU_EMISSIVE_LIGHTS, retain_brightest};
+        // Equal-power layers in reverse spatial order. The cutoff
+        // intersects a layer, so all three position components matter.
+        let mut lights: Vec<_> = (0..=u16::try_from(MAX_GPU_EMISSIVE_LIGHTS * 2).unwrap())
+            .rev()
+            .map(|i| EmissiveLightGpu {
+                pos_power: [
+                    f32::from(i / 1024),
+                    f32::from((i / 32) % 32),
+                    f32::from(i % 32),
+                    f32::from(1 + i % 5),
+                ],
+                ..EmissiveLightGpu::empty()
+            })
+            .collect();
+        let mut expected = lights.clone();
+        expected.sort_by(|a, b| {
+            b.pos_power[3]
+                .total_cmp(&a.pos_power[3])
+                .then_with(|| a.pos_power[..3].partial_cmp(&b.pos_power[..3]).unwrap())
+        });
+        assert!(retain_brightest(&mut lights));
+        assert_eq!(lights.len(), MAX_GPU_EMISSIVE_LIGHTS);
+        assert!(lights.iter().eq(&expected[..MAX_GPU_EMISSIVE_LIGHTS]));
+        lights.reverse();
+        assert!(!retain_brightest(&mut lights));
+        assert!(lights.iter().rev().eq(&expected[..MAX_GPU_EMISSIVE_LIGHTS]));
+    }
+
+    #[test]
+    fn rebuilding_the_alias_table_resets_the_last_unpaired_entry() {
+        let mut lights = [EmissiveLightGpu::empty(); 2];
+        lights[0].pos_power[3] = 3.0;
+        lights[1].pos_power[3] = 1.0;
+        build_alias_table(&mut lights);
+        lights[0].pos_power[3] = 1.0;
+        build_alias_table(&mut lights);
+        assert_eq!(sample_alias_table(&lights, 0.125), Some(0));
+        assert_eq!(sample_alias_table(&lights, 0.875), Some(1));
     }
 
     #[test]

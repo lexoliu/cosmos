@@ -179,6 +179,24 @@ impl<Occupied: Fn(WorldPos) -> bool> HabitatTerrain<'_, Occupied> {
             return true;
         }
         let up = self.planet.surface_up(pos);
+        // The plates sweep either side of the entrance during a turn. A
+        // one-cell dune crest has no cover along its flanks or corners.
+        if matches!(def.locomotion, LocomotionType::Burrowing { .. }) {
+            for east in -1..=1 {
+                for north in -1..=1 {
+                    let soil = up.surface_offset(pos, east, -1, north);
+                    if (self.occupied)(soil)
+                        || !diggable(
+                            def.locomotion,
+                            self.materials,
+                            self.world.get_voxel_lazy(soil).material,
+                        )
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
         let tall = def.senses.eye_height_m * def.body_plan.variation.size_scale[1] > 1.0;
         for (east, north) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             let side = up.surface_offset(pos, east, 0, north);

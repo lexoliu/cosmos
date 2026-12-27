@@ -414,6 +414,18 @@ fn natural_groups_need_local_climate_clearance_and_room_for_the_whole_minimum_gr
             let site =
                 cosmos_planet::generator::surface_habitat(&env.planet, env.world.biomes(), pos);
             assert!(site.biome.creature_species.contains(&def.name));
+            if species == "sand_worm" {
+                for x in -1..=1 {
+                    for z in -1..=1 {
+                        let floor = env.planet.habitat_offset(pos, x, -1, z);
+                        assert!(terrain::diggable(
+                            def.locomotion,
+                            &env.materials,
+                            env.world.voxels().get_voxel(floor).material
+                        ));
+                    }
+                }
+            }
             assert!((cold..=hot).contains(&site.temperature_k));
             for (east, north) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 let neighbour = env.planet.habitat_offset(pos, east, 0, north);

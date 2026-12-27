@@ -15,8 +15,8 @@ struct Params {
     exposure: f32,
     /// Rays cast toward the sun's disc per pixel: spec 05's quality tier.
     shadow_taps: u32,
-    /// A-trous iterations run over the GI buffer, likewise tier-driven.
-    denoise_passes: u32,
+    /// Fraction of water tiles tracing a second pair of paths per quad.
+    water_pair_fraction: f32,
     /// Stride in `u32` words per row of the packed `rg16float` motion buffer.
     motion_stride_words: u32,
     camera_x: i32,

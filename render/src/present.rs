@@ -74,7 +74,7 @@ pub(crate) struct Params {
     frame_index: u32,
     exposure: f32,
     shadow_taps: u32,
-    denoise_passes: u32,
+    water_pair_fraction: f32,
     motion_stride_words: u32,
     camera_x: i32,
     camera_y: i32,
@@ -144,7 +144,7 @@ impl Params {
             frame_index: 0,
             exposure,
             shadow_taps: 1,
-            denoise_passes: 0,
+            water_pair_fraction: 0.0,
             motion_stride_words: 0,
             camera_x: camera.origin[0],
             camera_y: camera.origin[1],
@@ -2230,7 +2230,14 @@ impl ComputePresenter {
             preset: self.preset,
             frame_index: self.frame_index,
             shadow_taps: self.effective_shadow_taps(),
-            denoise_passes: self.effective_denoise_passes(),
+            // One ray pair per quad is always retained. Spread the remainder
+            // across tiles so recovering a little headroom cannot double the
+            // cost of all surface and submerged transport at once.
+            water_pair_fraction: if self.quality.reflection_bounces > 1 {
+                self.sampling_budget_scale.mul_add(2.0, -1.0)
+            } else {
+                0.0
+            },
             motion_stride_words: self.graph_textures.motion_bytes_per_row / 4,
             history_valid: u32::from(self.history_valid && !self.pending_history_reset),
             reflection_bounces: self.quality.reflection_bounces.max(1),

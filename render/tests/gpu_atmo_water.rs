@@ -1039,7 +1039,6 @@ fn temporal_water_resolves_partial_tiles_without_crossing_the_bed_step() {
 
     let gpu = shared_test_gpu();
     let mut presenter = stepped_water_tank(&gpu);
-    presenter.set_camera_angles(0.0, -1.35);
     // Both dimensions odd, leaving a single pixel at the last quad's corner.
     presenter.set_render_scale(&gpu.device, RenderScale::new(0.76));
     let read = |p: &mut ComputePresenter| {
@@ -1055,22 +1054,30 @@ fn temporal_water_resolves_partial_tiles_without_crossing_the_bed_step() {
         };
         [patch(0, 32), patch(41, w)]
     };
-    let fully_traced = read(&mut presenter);
-    presenter.set_temporal_upscaling_enabled(true);
-    for quality in [QualityTier::STANDARD, QualityTier::HIGH] {
-        presenter.set_quality(quality);
-        presenter.reset_temporal_history();
-        presenter.set_frame_index(0);
-        read(&mut presenter);
-        for frame in 1..=4 {
-            presenter.set_frame_index(frame);
-            let sampled = read(&mut presenter);
-            for (actual, full) in sampled.into_iter().zip(fully_traced) {
-                // Average integration error away from the step stays below a tenth of a stop.
-                assert!(
-                    (actual / full).log2().abs() < 0.1,
-                    "{quality:?} phase {frame}: {actual} vs {full}"
-                );
+    // Above the step, submerged looking at both beds, and across the
+    // critical angle of Snell's window. Keep the solar disk out of frame.
+    presenter.set_sun_direction(-0.54, 0.72, 0.44);
+    for (height, pitch) in [(22, -1.35), (14, -1.35), (14, 0.82)] {
+        presenter.set_camera_origin(16, height, -10);
+        presenter.set_camera_angles(0.0, pitch);
+        presenter.set_temporal_upscaling_enabled(false);
+        let fully_traced = read(&mut presenter);
+        presenter.set_temporal_upscaling_enabled(true);
+        for quality in [QualityTier::STANDARD, QualityTier::HIGH] {
+            presenter.set_quality(quality);
+            presenter.reset_temporal_history();
+            presenter.set_frame_index(0);
+            read(&mut presenter);
+            for frame in 1..=4 {
+                presenter.set_frame_index(frame);
+                let sampled = read(&mut presenter);
+                for (actual, full) in sampled.into_iter().zip(fully_traced) {
+                    // Average integration error away from the step stays below a tenth of a stop.
+                    assert!(
+                        (actual / full).log2().abs() < 0.1,
+                        "height={height} pitch={pitch} {quality:?} phase {frame}: {actual} vs {full}"
+                    );
+                }
             }
         }
     }

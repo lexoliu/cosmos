@@ -46,6 +46,15 @@ fn water_sky_sample(dir: vec3<f32>, r_hat: vec3<f32>, transmit_sun: bool) -> vec
     return cloud_reflection(dir, sky * transmission);
 }
 
+fn bed_visibility(hit: RayHit, origin: vec3<f32>, view: vec3<f32>, beam: WaterBeam) -> vec3<f32> {
+    if (!hit.hit || dot(hit.normal, beam.direction) <= 0.0 ||
+        !any(beam.irradiance > vec3<f32>(0.0))) {
+        return vec3<f32>(0.0);
+    }
+    let start = offset_interface(origin + view * hit.distance, hit.normal);
+    return bed_sun_visibility(start, beam.direction, sun_dir());
+}
+
 /// Shade a submerged solid voxel hit with Beer-Lambert depth absorption,
 /// shadow-gated underwater caustics, and Henyey-Greenstein forward-scattering fog.
 fn shade_water_bed(
@@ -54,9 +63,10 @@ fn shade_water_bed(
     ray_dir: vec3<f32>,
     r_hat: vec3<f32>,
     access: WaterLightAccess,
+    beam: WaterBeam,
+    sun_vis: vec3<f32>,
 ) -> vec3<f32> {
     let sun = sun_dir();
-    let beam = refracted_sun(r_hat, sun);
     let d = max(hit.distance, 0.0);
     let volume = water_segment(d, ray_dir, r_hat, beam, access);
     if (!hit.hit) {
@@ -74,12 +84,9 @@ fn shade_water_bed(
     let n_dot_l = max(dot(n, beam.direction), 0.0);
     let depth = max(0.0, -dot(ray_dir, r_hat) * d);
     var direct = vec3<f32>(0.0);
-    if (n_dot_l > 0.0 && any(beam.irradiance > vec3<f32>(0.0))) {
-        let sun_vis = bed_sun_visibility(offset_interface(hit_pos, n), beam.direction, sun);
-        if (any(sun_vis > vec3<f32>(0.0))) {
-            let gain = caustic_gain(hit_pos, r_hat, sun, depth);
-            direct = (diffuse / SKY_PI) * beam.irradiance * sun_vis * (n_dot_l * gain);
-        }
+    if (any(sun_vis > vec3<f32>(0.0))) {
+        let gain = caustic_gain(hit_pos, r_hat, sun, depth);
+        direct = (diffuse / SKY_PI) * beam.irradiance * sun_vis * (n_dot_l * gain);
     }
 
     // Projected solid angle of the sky hemisphere for this face. A vertical
@@ -160,15 +167,18 @@ fn shade_submerged(hit: RayHit, origin: vec3<f32>, view: vec3<f32>,
     if (current.hit && current.material == 0u) {
         return radiance + weight * water_segment(current.distance, dir, up, refracted_sun(up, sun_dir()), visibility).scatter;
     }
-    return radiance + weight * shade_water_bed(current, point, dir, up, visibility);
+    let beam = refracted_sun(up, sun_dir());
+    let transmission = bed_visibility(current, point, dir, beam);
+    return radiance + weight * shade_water_bed(current, point, dir, up, visibility, beam, transmission);
 }
 
 var<workgroup> wg_cam_underwater: u32;
 var<workgroup> wg_cam_light: WaterLightAccess;
 
 // Each lane group covers one position in all 32 quads of a 16x8 tile.
-// Rotate a diagonal pair (High) or one sample (Standard) through each
-// quad. Camera cuts, unmatched water levels and unjittered frames trace fully.
+// Rotate one or two path pairs through each quad. Camera cuts, unmatched
+// water levels and unjittered frames trace fully. Every pixel retains its
+// own wave slope, wavelength-dependent critical angle and volume integral.
 struct WaterLight {
     reflected: vec3<f32>,
     refracted: vec3<f32>,
@@ -176,7 +186,7 @@ struct WaterLight {
     bed_distance: f32,
     surface: vec3<f32>,
     face: vec3<u32>,
-    valid: bool,
+    kind: u32,
     wave: vec3<f32>,
 }
 var<workgroup> quad_light: array<WaterLight, 64>;
@@ -187,32 +197,64 @@ fn same_water_plane(delta: vec3<f32>, face: vec3<f32>) -> bool {
     return abs(dot(delta, face)) < 0.5 / 255.0 && dot(delta, delta) < 0.0625;
 }
 
-fn submerged_radiance(gid: vec2<u32>, origin: vec3<f32>) -> vec3<f32> {
-    let uv = jittered_screen_uv(gid.xy);
-    let view = view_ray(uv);
+struct Quad {
+    pixel: vec2<u32>,
+    leader: vec2<u32>,
+    thread: u32,
+    phase: u32,
+    cohort: u32,
+    paired: bool,
+}
+
+const SURFACE_PATH = 1u;
+const TRANSMITTED_PATH = 2u;
+const INTERNAL_PATH = 3u;
+const BED_PATH = 4u;
+
+fn primary_path(q: Quad) -> bool {
+    return q.cohort == 0u || (q.paired && q.cohort == 1u);
+}
+
+fn compatible(other: WaterLight, pos: vec3<f32>, face: vec3<f32>, kind: u32) -> bool {
+    return other.kind == kind && all(other.face == encode_normal(face)) &&
+        same_water_plane(other.surface - pos, face);
+}
+
+fn reuse_path(q: Quad, pos: vec3<f32>, face: vec3<f32>, kind: u32) -> bool {
+    if (primary_path(q) || params.history_valid == 0u ||
+        (params.jitter_x == 0.0 && params.jitter_y == 0.0) ||
+        q.leader.x >= params.width || q.leader.y >= params.height) {
+        return false;
+    }
+    return compatible(quad_light[q.thread], pos, face, kind);
+}
+
+fn publish_path(q: Quad, pos: vec3<f32>, face: vec3<f32>, kind: u32,
+                wave: vec3<f32>, value: WaterLight) {
+    if (primary_path(q)) {
+        var light = value;
+        light.kind = kind;
+        light.surface = pos;
+        light.face = encode_normal(face);
+        light.wave = wave;
+        quad_light[q.thread + 32u * q.cohort] = light;
+    }
+}
+
+fn submerged_radiance(q: Quad, origin: vec3<f32>) -> vec3<f32> {
+    let view = view_ray(jittered_screen_uv(q.pixel));
     let r_hat = radial_up_at(origin);
     let hit = trace_water_medium(origin, view, MAX_WATER_TRACE_DIST);
     let sun = sun_dir();
     let cam_light = wg_cam_light;
+    let pos = view * hit.distance;
     if (hit.hit && hit.material == 0u) {
-        // Ray exited water into air — evaluate water surface seen from below:
-        // Snell's window (compressing the 180° above-water hemisphere into the
-        // 48.6° critical cone with Cauchy R/G/B chromatic dispersion, tracing
-        // overhead trees/cliffs + radial sky) and 100% Total Internal Reflection
-        // (TIR) outside the critical angle.
-        let exit_pos = origin + view * hit.distance;
+        let exit_pos = origin + pos;
         let surf_up = radial_up_at(exit_pos);
-        let n_down = water_interface(view * hit.distance, hit.normal, surf_up, view).normal;
-        let n_out = -n_down;
-
+        let surface = water_interface(pos, hit.normal, surf_up, view);
+        let n_down = surface.normal;
         let cos_i = max(dot(-view, n_down), 0.0);
         let sin_i2 = max(1.0 - cos_i * cos_i, 0.0);
-
-        // Internal reflection ray bouncing back down into the underwater volume.
-        let r_tir = reflect(view, n_down);
-        let tir_origin = offset_interface(exit_pos, hit.normal);
-        let tir_hit = trace_water_medium(tir_origin, r_tir, MAX_WATER_TRACE_DIST);
-        let internal_col = shade_submerged(tir_hit, tir_origin, r_tir, surf_up, cam_light);
 
         // Exact unpolarized Fresnel reflectance per RGB wavelength (returns 1.0 in TIR).
         let fr = fresnel_dielectric_exact(cos_i, IOR_WATER_RGB.r, IOR_AIR);
@@ -227,14 +269,31 @@ fn submerged_radiance(gid: vec2<u32>, origin: vec3<f32>) -> vec3<f32> {
         let sin2_t_g = eta_g * eta_g * sin_i2;
         let sin2_t_b = eta_b * eta_b * sin_i2;
 
+        // Never filter across total internal reflection. Trace the narrow
+        // prismatic rim independently where the three channels disagree.
+        let kind = select(TRANSMITTED_PATH, INTERNAL_PATH, sin2_t_r >= 1.0);
+        let rim = sin2_t_r < 1.0 && sin2_t_b >= 1.0;
+        let primary_eta = select(eta_r, eta_g, sin2_t_g < 1.0);
+        let refr_primary = refract(view, n_down, primary_eta);
+        var light: WaterLight;
+        if (!rim && reuse_path(q, pos, hit.normal, kind)) {
+            light = filtered_light(q, pos, hit.normal, kind, surface);
+        } else {
+            let r_tir = reflect(view, n_down);
+            let tir_origin = offset_interface(exit_pos, hit.normal);
+            let tir_hit = trace_water_medium(tir_origin, r_tir, MAX_WATER_TRACE_DIST);
+            light.reflected = shade_submerged(tir_hit, tir_origin, r_tir, surf_up, cam_light);
+            if (kind == TRANSMITTED_PATH) {
+                light.refracted = trace_water_above_surface(exit_pos, refr_primary, -n_down, surf_up, true);
+            }
+            if (!rim) {
+                publish_path(q, pos, hit.normal, kind, n_down, light);
+            }
+        }
+        let internal_col = light.reflected;
         var refr_rgb = internal_col;
-        if (sin2_t_r < 1.0) {
-            // Primary refracted ray (green/mean channel when inside its cone, else red rim)
-            // traces overhead terrain/trees/cliffs as well as the physical radial sky.
-            let primary_eta = select(eta_r, eta_g, sin2_t_g < 1.0);
-            let refr_primary = normalize(refract(view, n_down, primary_eta));
-            let above_col = trace_water_above_surface(exit_pos, refr_primary, n_out, surf_up, true);
-
+        if (kind == TRANSMITTED_PATH) {
+            let above_col = light.refracted;
             // Near the critical boundary (`sin^2(theta_t) > 0.72`), evaluate distinct
             // red and blue Snell directions for physical prismatic rim dispersion.
             if (sin2_t_r > 0.72) {
@@ -261,8 +320,21 @@ fn submerged_radiance(gid: vec2<u32>, origin: vec3<f32>) -> vec3<f32> {
         return final_col;
     }
 
-    // Submerged view of seabed or deep underwater fog.
-    return shade_submerged(hit, origin, view, r_hat, cam_light);
+    // Filter only the solar transmission. Shading keeps the exact bed
+    // material, ray distance, surface texture and caustics of each pixel.
+    let bed = hit.hit && hit.body_index == SCENE_NO_BODY;
+    let kind = BED_PATH + hit.material;
+    let beam = refracted_sun(r_hat, sun);
+    var light: WaterLight;
+    if (bed && reuse_path(q, pos, hit.normal, kind)) {
+        light = filtered_light(q, pos, hit.normal, kind, WaterInterface(hit.normal, 1.0));
+    } else {
+        light.visibility = bed_visibility(hit, origin, view, beam);
+        if (bed) {
+            publish_path(q, pos, hit.normal, kind, hit.normal, light);
+        }
+    }
+    return shade_water_bed(hit, origin, view, r_hat, cam_light, beam, light.visibility);
 }
 
 fn trace_surface(pos: vec3<f32>, face: vec3<f32>, view: vec3<f32>, r_hat: vec3<f32>,
@@ -281,13 +353,11 @@ fn trace_surface(pos: vec3<f32>, face: vec3<f32>, view: vec3<f32>, r_hat: vec3<f
     return light;
 }
 
-fn filtered_light(gid: vec2<u32>, leader: vec2<u32>, phase: u32, paired: bool,
-                  pos: vec3<f32>, face: vec3<f32>, packed_face: vec3<u32>,
+fn filtered_light(q: Quad, pos: vec3<f32>, face: vec3<f32>, kind: u32,
                   surface: WaterInterface) -> WaterLight {
-    // The leader is on this plane. High quality reconstructs from its four
-    // axial neighbours. Standard uses the four nearest quad leaders.
-    let direction = vec2<i32>(gid) - vec2<i32>(leader);
-    let pixel = vec2<i32>(gid % vec2<u32>(16u, 8u));
+    // The compatible leader always contributes, even at a partial tile.
+    let direction = vec2<i32>(q.pixel) - vec2<i32>(q.leader);
+    let pixel = vec2<i32>(q.pixel % vec2<u32>(16u, 8u));
     let axial = array<vec2<i32>, 4>(vec2<i32>(1, 0), vec2<i32>(-1, 0),
                                    vec2<i32>(0, 1), vec2<i32>(0, -1));
     var light: WaterLight;
@@ -295,7 +365,7 @@ fn filtered_light(gid: vec2<u32>, leader: vec2<u32>, phase: u32, paired: bool,
     let alpha = surface.roughness * surface.roughness;
     for (var i = 0; i < 4; i++) {
         var tap: vec2<i32>;
-        if (paired) {
+        if (q.paired) {
             tap = pixel + axial[i];
         } else {
             let axes = vec2<i32>(i & 1, i >> 1);
@@ -307,11 +377,10 @@ fn filtered_light(gid: vec2<u32>, leader: vec2<u32>, phase: u32, paired: bool,
         if (any(tap < vec2<i32>(0)) || any(tap >= vec2<i32>(16, 8))) {
             continue;
         }
-        let group = u32(tap.x & 1) ^ (phase & 1u);
+        let group = u32(tap.x & 1) ^ (q.phase & 1u);
         let index = u32((tap.y >> 1) * 8 + (tap.x >> 1)) + 32u * group;
         let other = quad_light[index];
-        let delta = other.surface - pos;
-        if (other.valid && all(other.face == packed_face) && same_water_plane(delta, face)) {
+        if (compatible(other, pos, face, kind)) {
             // Suppress rays that cross a wave crest. Use the resolved GGX
             // width to measure the normal difference in slope space.
             let slope = other.wave - surface.normal;
@@ -330,9 +399,8 @@ fn filtered_light(gid: vec2<u32>, leader: vec2<u32>, phase: u32, paired: bool,
     return light;
 }
 
-fn surface_radiance(gid: vec2<u32>, root: vec2<u32>, cohort: u32, thread: u32,
-                    phase: u32, paired: bool) -> vec3<f32> {
-    let coord = vec2<i32>(gid);
+fn surface_radiance(q: Quad) -> vec3<f32> {
+    let coord = vec2<i32>(q.pixel);
     let normal_material = textureLoad(normal_material_in, coord, 0);
     let pos_depth = textureLoad(pos_depth_in, coord, 0);
     let view = pos_depth.xyz / pos_depth.w;
@@ -340,27 +408,12 @@ fn surface_radiance(gid: vec2<u32>, root: vec2<u32>, cohort: u32, thread: u32,
     let face = decode_normal(normal_material.xyz);
     let surface = water_interface(pos_depth.xyz, face, r_hat, view);
     let sun = sun_dir();
-    let primary = cohort == 0u || (paired && cohort == 1u);
-    let leader = root + vec2<u32>(phase & 1u, phase >> 1u);
-    var reuse = false;
-    if (!primary && params.history_valid != 0u
-        && (params.jitter_x != 0.0 || params.jitter_y != 0.0)
-        && leader.x < params.width && leader.y < params.height) {
-        let other = quad_light[thread];
-        reuse = other.valid && all(other.face == normal_material.xyz) && same_water_plane(other.surface - pos_depth.xyz, face);
-    }
     var light: WaterLight;
-    if (reuse) {
-        light = filtered_light(gid, leader, phase, paired, pos_depth.xyz, face, normal_material.xyz, surface);
+    if (reuse_path(q, pos_depth.xyz, face, SURFACE_PATH)) {
+        light = filtered_light(q, pos_depth.xyz, face, SURFACE_PATH, surface);
     } else {
         light = trace_surface(pos_depth.xyz, face, view, r_hat, surface.normal);
-        if (primary) {
-            light.valid = true;
-            light.surface = pos_depth.xyz;
-            light.face = normal_material.xyz;
-            light.wave = surface.normal;
-            quad_light[thread + 32u * cohort] = light;
-        }
+        publish_path(q, pos_depth.xyz, face, SURFACE_PATH, surface.normal, light);
     }
     let fresnel = fresnel_dielectric_exact(max(dot(-view, surface.normal), 0.001), IOR_AIR, IOR_WATER);
     let surf_sun_vis = light.visibility;
@@ -402,7 +455,11 @@ fn main(
     let camera_underwater = workgroupUniformLoad(&wg_cam_underwater) != 0u;
     let root = tile.xy * vec2<u32>(16, 8) + vec2<u32>(thread % 8u, thread / 8u) * 2u;
     let phase = params.frame_index % 4u;
-    let paired = params.reflection_bounces > 1u;
+    // R2 tile sequence with a golden-ratio shift per frame, in fixed point.
+    // Compare the high 24 bits so a full budget covers every tile exactly.
+    let rank = tile.x * 0xc13fa9a9u + tile.y * 0x91e10da5u + params.frame_index * 0x9e3779b9u;
+    let paired = f32(rank >> 8u) < params.water_pair_fraction * 16777216.0;
+    let leader = root + vec2<u32>(phase & 1u, phase >> 1u);
     for (var cohort = 0u; cohort < 4u; cohort++) {
         // Finish the traced diagonal before filtering its neighbours.
         if (cohort == select(1u, 2u, paired)) {
@@ -415,12 +472,13 @@ fn main(
             continue;
         }
         let coord = vec2<i32>(gid);
+        let q = Quad(gid, leader, thread, phase, cohort, paired);
         if (camera_underwater) {
             // Alpha 2 bypasses the atmospheric and cloud passes.
-            let rgb = submerged_radiance(gid, origin);
+            let rgb = submerged_radiance(q, origin);
             textureStore(hdr_out, coord, vec4<f32>(max(rgb, vec3<f32>(0.0)), 2.0));
         } else if (is_liquid_water(unpack_gbuffer_material(textureLoad(normal_material_in, coord, 0).w))) {
-            let color = surface_radiance(gid, root, cohort, thread, phase, paired);
+            let color = surface_radiance(q);
             textureStore(hdr_out, coord, vec4<f32>(max(color, vec3<f32>(0.0)), 1.0));
         } else {
             textureStore(hdr_out, coord, textureLoad(hdr_in, coord, 0));

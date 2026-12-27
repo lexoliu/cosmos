@@ -628,6 +628,60 @@ fn read_probe(presenter: &mut ComputePresenter, gpu: &TestGpu) -> cosmos_render:
 }
 
 #[test]
+fn rotated_camera_agrees_on_pick_primary_rays_history_and_reference() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut p = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 64, 64);
+    p.upload_material_palette(d, q, &water_and_scene_palette());
+    p.set_temporal_upscaling_enabled(false);
+    p.set_camera_origin(16, 15, 16);
+    p.set_camera_offset(0.5, 0.5, 0.5);
+    p.set_camera_fov_degrees(90.0);
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    // Rotate local forward (-Z) to +Y and local up to +Z.
+    p.set_camera_frame([half, 0.0, 0.0, half]);
+    let mut cells = [0; CHUNK_VOLUME];
+    cells[LocalPos::new(16, 20, 16).to_index()] = 3;
+    let cube = S64Builder::new().build_for_chunk_material(&cells);
+    p.upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &cube)
+        .unwrap();
+    p.flush_scene_arena(d, q);
+    let hit = read_probe(&mut p, &gpu);
+    assert_eq!(
+        (hit.hit_x, hit.hit_y, hit.hit_z, hit.place_y),
+        (16, 20, 16, 19)
+    );
+    let (_, _, primary) = p.render_and_readback_hdr_shaded(d, q);
+    let reference = ReferenceRenderer::new(d).render_presenter_scene(
+        d,
+        q,
+        &p,
+        &ReferenceConfig::default()
+            .with_resolution(64, 64)
+            .with_spp(2)
+            .with_max_bounces(1),
+    );
+    for rgb in [
+        mean_rgb(&primary, 64, 31, 31, 33, 33),
+        mean_rgb(&reference.pixels, 64, 31, 31, 33, 33),
+    ] {
+        assert!(
+            rgb[0] > 12.0 && rgb[0] > 3.0 * rgb[2],
+            "expected orange emitter, got {rgb:?}"
+        );
+    }
+    p.set_frame_index(1);
+    p.set_camera_offset(0.5, 0.5, 0.59);
+    let (_, _, motion) = p.render_and_readback_motion(d, q);
+    let centre = motion[32 * 64 + 32];
+    // Up by 9 cm over a 9 m visible span, so the previous UV is 0.01 higher.
+    assert!(
+        centre[0].abs() < 1e-4 && (centre[1] + 0.01).abs() < 1e-4,
+        "{centre:?}"
+    );
+}
+
+#[test]
 fn interaction_probe_picks_solid_through_water_and_stops_at_a_wall() {
     let gpu = shared_test_gpu();
     let (device, queue) = (&gpu.device, &gpu.queue);

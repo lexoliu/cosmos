@@ -90,6 +90,19 @@ impl ReferenceConfig {
     }
 }
 
+/// World-space right and forward vectors for a local yaw and pitch.
+/// The frame is a unit quaternion in XYZW order.
+#[must_use]
+pub fn camera_axes(frame: [f32; 4], yaw: f32, pitch: f32) -> ([f32; 3], [f32; 3]) {
+    use crate::dynamic_bodies::quat_rotate;
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    (
+        quat_rotate(frame, [cy, 0.0, sy]),
+        quat_rotate(frame, [sy * cp, sp, -cy * cp]),
+    )
+}
+
 /// Camera and lighting parameters consumed by [`ReferenceRenderer`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReferenceCamera {
@@ -97,6 +110,8 @@ pub struct ReferenceCamera {
     pub origin: [i32; 3],
     /// Sub-voxel eye offset from `origin`, in metres.
     pub offset: [f32; 3],
+    /// Local camera frame in world coordinates, as an XYZW unit quaternion.
+    pub frame: [f32; 4],
     /// Horizontal look yaw, in radians.
     pub yaw_radians: f32,
     /// Vertical look pitch, in radians.
@@ -112,6 +127,7 @@ impl Default for ReferenceCamera {
         Self {
             origin: [0, 0, 0],
             offset: [0.5, 1.62, 0.5],
+            frame: [0.0, 0.0, 0.0, 1.0],
             yaw_radians: 0.0,
             pitch_radians: 0.0,
             fov_degrees: DEFAULT_CAMERA_FOV_DEGREES,

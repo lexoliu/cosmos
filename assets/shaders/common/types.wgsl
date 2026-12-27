@@ -28,9 +28,9 @@ struct Params {
     camera_frac_z: f32,
     /// Specular reflection bounce depth: 1 on Standard, 2 on High (spec 05).
     reflection_bounces: u32,
-    camera_yaw: f32,
-    camera_pitch: f32,
+    camera_right: vec3<f32>,
     camera_fov_degrees: f32,
+    camera_forward: vec3<f32>,
     /// Frame delta time in seconds for dt-scaled pupil adaptation and particles.
     delta_time_s: f32,
     sun_dir_x: f32,
@@ -53,9 +53,9 @@ struct Params {
     prev_camera_frac_y: f32,
     prev_camera_frac_z: f32,
     prev_height: u32,
-    prev_camera_yaw: f32,
-    prev_camera_pitch: f32,
+    prev_camera_right: vec3<f32>,
     prev_camera_fov_degrees: f32,
+    prev_camera_forward: vec3<f32>,
     /// Tier-driven cloud ray-march step count (32 Standard, 64 High).
     cloud_steps: u32,
     /// Material id treated as liquid water when opacity < 0.95 (default 5).

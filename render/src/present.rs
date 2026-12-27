@@ -86,9 +86,9 @@ pub(crate) struct Params {
     camera_frac_y: f32,
     camera_frac_z: f32,
     reflection_bounces: u32,
-    camera_yaw: f32,
-    camera_pitch: f32,
+    camera_right: [f32; 3],
     camera_fov_degrees: f32,
+    camera_forward: [f32; 3],
     delta_time_s: f32,
     sun_dir_x: f32,
     sun_dir_y: f32,
@@ -106,9 +106,9 @@ pub(crate) struct Params {
     prev_camera_frac_y: f32,
     prev_camera_frac_z: f32,
     prev_height: u32,
-    prev_camera_yaw: f32,
-    prev_camera_pitch: f32,
+    prev_camera_right: [f32; 3],
     prev_camera_fov_degrees: f32,
+    prev_camera_forward: [f32; 3],
     cloud_steps: u32,
     water_material_id: u32,
     wind_x: f32,
@@ -135,6 +135,8 @@ impl Params {
         camera: &ReferenceCamera,
         exposure: f32,
     ) -> Self {
+        let (right, forward) =
+            crate::reference::camera_axes(camera.frame, camera.yaw_radians, camera.pitch_radians);
         Self {
             width,
             height,
@@ -152,8 +154,8 @@ impl Params {
             camera_frac_y: camera.offset[1],
             camera_frac_z: camera.offset[2],
             reflection_bounces: QualityTier::HIGH.reflection_bounces,
-            camera_yaw: camera.yaw_radians,
-            camera_pitch: camera.pitch_radians,
+            camera_right: right,
+            camera_forward: forward,
             camera_fov_degrees: camera.fov_degrees,
             delta_time_s: DEFAULT_DELTA_TIME_S,
             sun_dir_x: camera.sun_direction[0],
@@ -172,8 +174,8 @@ impl Params {
             prev_camera_frac_y: camera.offset[1],
             prev_camera_frac_z: camera.offset[2],
             prev_height: height,
-            prev_camera_yaw: camera.yaw_radians,
-            prev_camera_pitch: camera.pitch_radians,
+            prev_camera_right: right,
+            prev_camera_forward: forward,
             prev_camera_fov_degrees: camera.fov_degrees,
             cloud_steps: QualityTier::HIGH.cloud_steps,
             water_material_id: DEFAULT_WATER_MATERIAL_ID,
@@ -1697,11 +1699,12 @@ pub struct ComputePresenter {
     frame_index: u32,
     camera_origin: [i32; 3],
     camera_offset: [f32; 3],
+    camera_frame: [f32; 4],
     camera_angles: [f32; 2],
     camera_fov_degrees: f32,
     prev_camera_origin: [i32; 3],
     prev_camera_offset: [f32; 3],
-    prev_camera_angles: [f32; 2],
+    prev_camera_axes: ([f32; 3], [f32; 3]),
     prev_camera_fov_degrees: f32,
     prev_jitter: [f32; 2],
     history_index: usize,
@@ -2093,11 +2096,12 @@ impl ComputePresenter {
             frame_index: 0,
             camera_origin: default_origin,
             camera_offset: default_offset,
+            camera_frame: [0.0, 0.0, 0.0, 1.0],
             camera_angles: default_angles,
             camera_fov_degrees: DEFAULT_CAMERA_FOV_DEGREES,
             prev_camera_origin: default_origin,
             prev_camera_offset: default_offset,
-            prev_camera_angles: default_angles,
+            prev_camera_axes: ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
             prev_camera_fov_degrees: DEFAULT_CAMERA_FOV_DEGREES,
             prev_jitter: [0.0, 0.0],
             history_index: 0,
@@ -2243,8 +2247,8 @@ impl ComputePresenter {
             prev_camera_frac_y: self.prev_camera_offset[1],
             prev_camera_frac_z: self.prev_camera_offset[2],
             prev_height: self.prev_render_height,
-            prev_camera_yaw: self.prev_camera_angles[0],
-            prev_camera_pitch: self.prev_camera_angles[1],
+            prev_camera_right: self.prev_camera_axes.0,
+            prev_camera_forward: self.prev_camera_axes.1,
             prev_camera_fov_degrees: self.prev_camera_fov_degrees,
             cloud_steps: self.effective_cloud_steps(),
             target_voxel_x: self.target_voxel.map_or(0, |v| v[0]),
@@ -2256,10 +2260,10 @@ impl ComputePresenter {
         }
     }
 
-    fn write_overlay_params(&self, queue: &wgpu::Queue) -> [f32; 3] {
+    fn write_overlay_params(&self, queue: &wgpu::Queue) -> Params {
         let params = self.build_params();
         queue.write_buffer(&self.overlay_params, 0, bytemuck::bytes_of(&params));
-        params.solar
+        params
     }
 
     fn write_bloom_mip_params(&mut self, queue: &wgpu::Queue, extents: ActiveSubExtents) {
@@ -2513,6 +2517,14 @@ impl ComputePresenter {
             "camera offset must be finite, got ({x}, {y}, {z})"
         );
         self.camera_offset = [x, y, z];
+    }
+
+    /// Set the local frame in which yaw and pitch are measured.
+    ///
+    /// The identity rotation is a level world-space camera. Surface cameras
+    /// pass the XYZW rotation transported along the player's radial motion.
+    pub fn set_camera_frame(&mut self, frame: [f32; 4]) {
+        self.camera_frame = crate::dynamic_bodies::quat_normalize(frame);
     }
 
     /// Set the integer voxel origin of the camera.
@@ -3215,11 +3227,11 @@ impl ComputePresenter {
         }
         let taau_active = self.should_use_taau(preset);
         let curr_jitter = self.current_jitter(preset);
-        let solar = self.write_overlay_params(queue);
+        let view_params = self.write_overlay_params(queue);
         self.write_upscale_params(queue, taau_active);
 
         if is_scene_preset(preset) {
-            self.sync_restir_uniforms(device, queue, solar);
+            self.sync_restir_uniforms(device, queue, view_params.solar);
         }
 
         let ts_span: Option<FrameTimestampSpan> = self.gpu_timer.begin_frame();
@@ -3284,7 +3296,7 @@ impl ComputePresenter {
         if is_scene_preset(preset) {
             self.prev_camera_origin = self.camera_origin;
             self.prev_camera_offset = self.camera_offset;
-            self.prev_camera_angles = self.camera_angles;
+            self.prev_camera_axes = (view_params.camera_right, view_params.camera_forward);
             self.prev_camera_fov_degrees = self.camera_fov_degrees;
             self.prev_jitter = curr_jitter;
             self.prev_render_width = self.render_width;
@@ -3379,10 +3391,10 @@ impl ComputePresenter {
         }
         let taau_active = self.should_use_taau(preset);
         let curr_jitter = self.current_jitter(preset);
-        let solar = self.write_overlay_params(queue);
+        let view_params = self.write_overlay_params(queue);
         self.write_upscale_params(queue, taau_active);
         if is_scene_preset(preset) {
-            self.sync_restir_uniforms(device, queue, solar);
+            self.sync_restir_uniforms(device, queue, view_params.solar);
             let extents = ActiveSubExtents::from_render(self.render_width, self.render_height);
             self.write_bloom_mip_params(queue, extents);
             self.atmosphere.write_frame_params(
@@ -3460,7 +3472,7 @@ impl ComputePresenter {
             self.encode_upscale(device, &mut encoder, source_view, None);
             self.prev_camera_origin = self.camera_origin;
             self.prev_camera_offset = self.camera_offset;
-            self.prev_camera_angles = self.camera_angles;
+            self.prev_camera_axes = (view_params.camera_right, view_params.camera_forward);
             self.prev_camera_fov_degrees = self.camera_fov_degrees;
             self.prev_jitter = curr_jitter;
             self.prev_render_width = self.render_width;
@@ -4354,6 +4366,7 @@ impl ComputePresenter {
         ReferenceCamera {
             origin: self.camera_origin,
             offset: self.camera_offset,
+            frame: self.camera_frame,
             yaw_radians: self.camera_angles[0],
             pitch_radians: self.camera_angles[1],
             fov_degrees: self.camera_fov_degrees,

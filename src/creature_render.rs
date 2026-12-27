@@ -1,8 +1,10 @@
 mod burrow;
+mod footing;
 mod gait;
 mod sculpt;
 
 use burrow::{Burrow, ring};
+use footing::{Flight, Frame, Goal};
 use gait::{Gait, Leg};
 
 use cosmos::actors::ActorId;
@@ -63,6 +65,8 @@ impl SpeciesVoxelModel {
 struct Posture {
     burrow: Burrow,
     gait: Gait,
+    tuck: f32,
+    compression: f32,
     stride: f32,
     phase: f32,
     motion: f32,
@@ -78,7 +82,7 @@ impl Posture {
         Vec3::Y
             * 0.24f32.mul_add(
                 -self.needs.fatigue,
-                0.12f32.mul_add(self.breath.sin(), bounce),
+                0.12f32.mul_add(self.breath.sin(), bounce - self.compression),
             )
     }
 }
@@ -171,6 +175,7 @@ struct VisualCreatureState {
     species_name: String,
     pos_m: DVec3,
     lead_m: DVec3,
+    flight: Flight,
     burrow: Burrow,
     speed_m_s: f32,
     rotation: Quat,
@@ -196,6 +201,7 @@ impl VisualCreatureState {
             species_name: snap.species_name.clone(),
             pos_m: target,
             lead_m: target,
+            flight: Flight::default(),
             burrow: Burrow::new(snap.cover_albedo),
             speed_m_s: 0.0,
             rotation,
@@ -210,12 +216,16 @@ impl VisualCreatureState {
     fn advance(
         &mut self,
         snap: &CreatureRenderSnapshot,
-        target: DVec3,
-        rotation: Quat,
+        goal: Goal,
         model: &SpeciesVoxelModel,
-        dt: f32,
-        gravity_m_s2: f32,
+        frame: &Frame<impl Fn([i64; 3]) -> bool>,
     ) -> (DynamicBodyTransform, Posture) {
+        let Goal {
+            position: target,
+            rotation,
+            ..
+        } = goal;
+        let dt = frame.dt;
         let scale = model.voxel_scale * self.variation.size_scale;
         let delta = target - self.pos_m;
         let up = rotation * Vec3::Y;
@@ -223,20 +233,14 @@ impl VisualCreatureState {
         if delta.length_squared() > 64.0 {
             self.pos_m = target;
             self.lead_m = target;
+            self.flight = Flight::default();
             self.speed_m_s = 0.0;
             self.rotation = rotation;
             self.motion = 0.0;
         } else if dt > 0.0 {
-            // Exact critically damped response to the metre steps. Two
-            // cascaded poles give a mean lag of 2/17 s without a velocity
-            // discontinuity on each new simulation snapshot.
-            let elapsed = f64::from(dt) * 17.0;
-            let decay = (-elapsed).exp();
-            let lag = self.lead_m - target;
-            let step = (delta * (1.0 - decay) + lag * (elapsed * decay)).as_vec3();
-            self.lead_m = target + lag * decay;
-            self.pos_m += step.as_dvec3();
-            let tangent = step.reject_from_normalized(up);
+            let step = self.travel(model, goal, frame);
+            self.pos_m += step;
+            let tangent = step.reject_from_normalized(goal.normal).as_vec3();
             let heading = if tangent.length_squared() > 1e-7 {
                 surface_rotation(up, tangent.normalize())
             } else {
@@ -266,11 +270,13 @@ impl VisualCreatureState {
             Posture {
                 burrow: self.burrow,
                 gait: model.legs.first().map_or_else(Gait::default, |leg| {
-                    Gait::at_speed(self.speed_m_s, gravity_m_s2, leg.hip.y * scale)
+                    Gait::at_speed(self.speed_m_s, frame.gravity_m_s2, leg.hip.y * scale)
                 }),
                 stride: model.stride,
                 phase: self.walk_phase,
-                motion: self.motion,
+                motion: self.motion * (1.0 - self.flight.tuck),
+                tuck: self.flight.tuck,
+                compression: self.flight.compression_m / scale,
                 breath: self.breath,
                 needs: self.needs,
                 tail_swing: model.tail_swing,
@@ -293,7 +299,7 @@ impl VisualCreatureState {
     }
 }
 
-fn surface_frame(snap: &CreatureRenderSnapshot, center: [i64; 3]) -> (DVec3, Quat) {
+fn surface_frame(snap: &CreatureRenderSnapshot, center: [i64; 3]) -> Goal {
     let pos = snap.position;
     #[expect(
         clippy::cast_precision_loss,
@@ -319,11 +325,14 @@ fn surface_frame(snap: &CreatureRenderSnapshot, center: [i64; 3]) -> (DVec3, Qua
     );
     // Enter through the intact face above the sediment. Burrow
     // articulation handles depth, independently of horizontal travel.
-    let mut target = base + 0.5 - up.as_dvec3() * 0.5;
-    if snap.cover_albedo.is_some() {
-        let (x, y, z) = vertical.offset();
-        target += glam::IVec3::new(x, y, z).as_dvec3();
-    }
+    let (x, y, z) = vertical.offset();
+    let normal = glam::IVec3::new(x, y, z).as_dvec3();
+    let side = if snap.cover_albedo.is_some() {
+        0.5
+    } else {
+        -0.5
+    };
+    let position = base + 0.5 + side * normal;
     let facing = if snap.facing == vertical || snap.facing == vertical.opposite() {
         vertical.surface_direction(cosmos_core::direction::Direction::PosZ)
     } else {
@@ -331,7 +340,11 @@ fn surface_frame(snap: &CreatureRenderSnapshot, center: [i64; 3]) -> (DVec3, Qua
     };
     let (x, y, z) = facing.offset();
     let rotation = surface_rotation(up, glam::IVec3::new(x, y, z).as_vec3());
-    (target, rotation)
+    Goal {
+        position,
+        normal,
+        rotation,
+    }
 }
 
 fn surface_rotation(up: Vec3, forward: Vec3) -> Quat {
@@ -347,6 +360,7 @@ pub struct CreatureDynamicRenderer {
     active: FxHashMap<ActorId, VisualCreatureState>,
     creatures_registry: CreatureRegistry,
     palette: CreaturePalette,
+    supports: Vec<bool>,
 }
 
 impl Default for CreatureDynamicRenderer {
@@ -358,14 +372,18 @@ impl Default for CreatureDynamicRenderer {
 impl CreatureDynamicRenderer {
     #[must_use]
     pub fn new() -> Self {
+        let materials = compiled_assets::materials();
+        let mut supports = vec![false; materials.len()];
+        for (id, _, material) in materials.iter() {
+            supports[usize::from(id)] =
+                material.phase_at_293k == cosmos_core::material::Phase::Solid;
+        }
         Self {
             models: FxHashMap::default(),
             active: FxHashMap::default(),
             creatures_registry: compiled_assets::creatures(),
-            palette: {
-                let materials = compiled_assets::materials();
-                CreaturePalette::build(&materials, |_| {})
-            },
+            palette: CreaturePalette::build(&materials, |_| {}),
+            supports,
         }
     }
 
@@ -378,6 +396,7 @@ impl CreatureDynamicRenderer {
         presenter: &mut ComputePresenter,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        terrain: cosmos_render::SceneView<'_>,
     ) {
         let mut seen: FxHashSet<ActorId> = FxHashSet::default();
         let dt = dt_seconds.clamp(0.0, 0.1);
@@ -385,7 +404,12 @@ impl CreatureDynamicRenderer {
         for snap in snapshots {
             seen.insert(snap.id);
             let model = Arc::clone(self.model_for_species(&snap.species_name));
-            let (target, rotation) = surface_frame(snap, atmosphere.planet_center_m);
+            let goal = surface_frame(snap, atmosphere.planet_center_m);
+            let Goal {
+                position: target,
+                rotation,
+                ..
+            } = goal;
             if self
                 .active
                 .get(&snap.id)
@@ -417,14 +441,19 @@ impl CreatureDynamicRenderer {
                     ));
                 }
             }
-            let (root, posture) = state.advance(
-                snap,
-                target,
-                rotation,
-                &model,
+            let frame = Frame {
                 dt,
-                atmosphere.surface_gravity_m_s2,
-            );
+                gravity_m_s2: atmosphere.surface_gravity_m_s2,
+                // Private palette entries beyond the registry are liquid
+                // fill levels or dynamic tissue, never solid terrain.
+                solid: |p| {
+                    self.supports
+                        .get(usize::from(terrain.sample(p).material))
+                        .copied()
+                        .unwrap_or(false)
+                },
+            };
+            let (root, posture) = state.advance(snap, goal, &model, &frame);
             if state.burrow.concealed() {
                 if !was_concealed {
                     remove_parts(presenter, snap.id);
@@ -576,6 +605,8 @@ mod tests {
             stride: model.stride,
             phase,
             motion: 1.0,
+            tuck: 0.0,
+            compression: 0.0,
             breath: 1.0,
             needs: CreatureNeeds::default(),
             tail_swing: model.tail_swing,
@@ -747,17 +778,20 @@ mod tests {
         let mut other = snap.clone();
         other.id += 1;
         assert_ne!(initial(&snap).variation, initial(&other).variation);
+        let goal = |position| Goal {
+            position,
+            rotation: Quat::IDENTITY,
+            normal: DVec3::Y,
+        };
+        let frame = |dt| Frame {
+            dt,
+            gravity_m_s2: 9.806_65,
+            solid: |_: [i64; 3]| false,
+        };
         let walk = |hz: u16| {
             let mut state = initial(&snap);
             for _ in 0..hz {
-                let _ = state.advance(
-                    &snap,
-                    DVec3::Z,
-                    Quat::IDENTITY,
-                    model,
-                    1.0 / f32::from(hz),
-                    9.806_65,
-                );
+                let _ = state.advance(&snap, goal(DVec3::Z), model, &frame(1.0 / f32::from(hz)));
             }
             state
         };
@@ -768,28 +802,14 @@ mod tests {
         assert!(slow.pos_m.distance(fast.pos_m) < 1e-6);
         assert!(slow.motion < 0.02 && fast.motion < 0.02);
         let breath = fast.breath;
-        let _ = fast.advance(&snap, DVec3::Z, Quat::IDENTITY, model, 0.0, 9.806_65);
+        let _ = fast.advance(&snap, goal(DVec3::Z), model, &frame(0.0));
         assert_eq!(fast.breath.to_bits(), breath.to_bits());
         let destination = DVec3::X * 50.0;
-        let (_, stopped) = fast.advance(
-            &snap,
-            destination,
-            Quat::IDENTITY,
-            model,
-            1.0 / 60.0,
-            9.806_65,
-        );
+        let (_, stopped) = fast.advance(&snap, goal(destination), model, &frame(1.0 / 60.0));
         assert_eq!(fast.pos_m, destination);
         assert_eq!(fast.lead_m, destination);
         assert_eq!(stopped.motion.to_bits(), 0_f32.to_bits());
-        let _ = fast.advance(
-            &snap,
-            destination,
-            Quat::IDENTITY,
-            model,
-            1.0 / 60.0,
-            9.806_65,
-        );
+        let _ = fast.advance(&snap, goal(destination), model, &frame(1.0 / 60.0));
         assert_eq!(fast.pos_m, destination);
         for dir in Direction::all() {
             let vector = |d: Direction| {

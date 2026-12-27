@@ -83,7 +83,10 @@ impl Leg {
     }
 
     pub fn pose(&self, root: DynamicBodyTransform, p: &Posture) -> [DynamicBodyTransform; 2] {
-        let (reach, lift) = self.sweep(p);
+        let (reach, swing) = self.sweep(p);
+        // During a leap the hind limbs fold under the pelvis and the
+        // forefeet stay extended to take the first contact.
+        let lift = p.tuck.mul_add(if self.rear { 1.0 } else { 0.35 }, swing);
         // Stifles fold forward, elbows backward. Aim the articulated
         // hip-to-pad vector at the requested longitudinal paw position.
         let fold = if self.rear { 0.84 } else { -0.72 } * lift;

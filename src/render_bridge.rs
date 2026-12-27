@@ -381,8 +381,14 @@ impl RenderBridge {
         queue: &wgpu::Queue,
         dt_seconds: f32,
     ) {
-        self.creatures
-            .sync_to_presenter(&self.snapshots, dt_seconds, presenter, device, queue);
+        self.creatures.sync_to_presenter(
+            &self.snapshots,
+            dt_seconds,
+            presenter,
+            device,
+            queue,
+            self.arena.view(),
+        );
     }
 
     /// Removes all creature dynamic bodies and clears marker masks when exiting a session.

@@ -10,7 +10,7 @@
 // Buffer layout (u32 words):
 //   0            chunk_count
 //   1            hash_capacity (power of two, 0 when the scene is empty)
-//   2            hash_base
+//   2            hash_base (independent of the payload position)
 //   3            payload_base
 //   hash table   hash_capacity * 4: [coord.x, coord.y, coord.z, offset + 1]
 //   payload      S64 words, low half then high half

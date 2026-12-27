@@ -378,7 +378,7 @@ fn partial_s64_rebuild_and_incremental_arena_upload_updates_rendered_pixel() {
             &gpu.device,
             SceneArena::new(32, 1024, GPU_VOXEL_BUDGET_BYTES),
             BufferUploadPath::StagingWriteBuffer,
-            8 * 1024, // intentionally small 8 KiB ring to exercise wrap-around
+            8 * 1024, // Exercise small staging allocations.
         );
         ring_arena
             .upsert_chunk(target_coord, &initial_s64)
@@ -417,6 +417,57 @@ fn partial_s64_rebuild_and_incremental_arena_upload_updates_rendered_pixel() {
     assert_eq!(ring_stats.upload_path, BufferUploadPath::StagingWriteBuffer);
     assert!(!ring_stats.full_resync);
     assert_eq!(ring_stats.dirty_bytes_uploaded, updated_s64.byte_len());
+}
+
+#[test]
+fn growing_an_active_scene_keeps_old_edited_and_new_chunks_visible() {
+    let mut builder = S64Builder::new();
+    let [red, green, blue] =
+        [1, 2, 3].map(|m| builder.build_for_chunk_material(&solid_wall_chunk(m)));
+    let block = red.data.len().next_power_of_two();
+    let coord = |x| ChunkCoord { x, y: 0, z: -1 };
+
+    let gpu = shared_gpu_optional();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba8UnormSrgb, 64, 64);
+    presenter.upload_material_palette(d, q, &test_palette());
+    presenter.set_camera_offset(0.5, 0.5, 0.5);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_sun_direction(0.0, 0.5, 0.85);
+
+    for path in [
+        BufferUploadPath::SharedMappablePrimary,
+        BufferUploadPath::StagingWriteBuffer,
+    ] {
+        // Exactly two size-class blocks fit. The third grows both index
+        // and payload, after queuing an edit to an existing chunk.
+        let mut arena = SceneArena::new(4, 2 * block, GPU_VOXEL_BUDGET_BYTES);
+        arena.upsert_chunk(coord(0), &red).unwrap();
+        arena.upsert_chunk(coord(1), &red).unwrap();
+        *presenter.scene_arena_mut() = GpuSceneArena::with_config(d, arena, path, red.byte_len());
+        let first = presenter.flush_scene_arena(d, q);
+        assert_eq!(first.dirty_bytes_uploaded, 0);
+        presenter.upsert_chunk_s64(coord(1), &green).unwrap();
+        presenter.upsert_chunk_s64(coord(2), &blue).unwrap();
+        let grown = presenter.flush_scene_arena(d, q);
+        assert!(grown.arena_bytes > first.arena_bytes);
+        assert!(!grown.full_resync);
+        assert!(grown.dirty_bytes_uploaded < red.byte_len() + green.byte_len() + blue.byte_len());
+        for (x, channel) in [(0, 0), (1, 1), (2, 2)] {
+            presenter.set_camera_origin(16 + x * 32, 16, 1);
+            let frame = presenter.render_to_rgb(d, q, 1);
+            let center = &frame.rgb[(32 * 64 + 32) * 3..(32 * 64 + 32) * 3 + 3];
+            for other in 0..3 {
+                if channel != other {
+                    assert!(
+                        center[channel] > center[other].saturating_add(50),
+                        "{path:?} x={x} {center:?}"
+                    );
+                }
+            }
+        }
+    }
+    drop(gpu);
 }
 
 #[test]

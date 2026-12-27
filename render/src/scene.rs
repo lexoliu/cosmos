@@ -16,6 +16,8 @@
 //! payload           S64 words, split low half then high half per word
 //! ```
 //!
+//! Both regions are addressed through the header. In a persistent arena
+//! the payload grows from the front and the index grows from the end.
 //! A hash slot with a zero fourth word is empty, which is why chunk payload
 //! offsets are stored biased by one. Lookup is open-addressed with linear
 //! probing, so a chunk query costs a couple of probes instead of the linear

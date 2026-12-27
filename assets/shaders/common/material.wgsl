@@ -148,6 +148,9 @@ fn unpack_surface(bits: vec2<u32>) -> Surface {
     return Surface(ar.rgb * ar.rgb * 4.0, ar.a, normalize(vec3<f32>(xy + correction, z)));
 }
 
+// Fresh water at 20 °C, 0.0728 N/m divided by 998.2 kg/m³.
+const CAPILLARY_DISPERSION = 0.0728 / 998.2;
+
 fn is_liquid_water(material: u32) -> bool {
     return material != 0u
         && material == params.water_material_id

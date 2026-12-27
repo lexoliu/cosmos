@@ -65,7 +65,10 @@ fn shade_water_bed(
 
     let hit_pos = ray_origin + ray_dir * d;
     let n = normalize(vec3<f32>(hit.normal));
-    let albedo = bounce_color(hit.material, hit_pos, n);
+    var albedo = bounce_color(hit.material, hit_pos, n);
+    if (granular_surface(material_surface_class(hit.material))) {
+        albedo = saturated_albedo(albedo);
+    }
     let diffuse = albedo * (1.0 - material_metallic_of(hit.material)) * (1.0 - fresnel_avg(surface_f0(hit.material, albedo)));
     let emission = albedo * material_emission_of(hit.material);
     let n_dot_l = max(dot(n, beam.direction), 0.0);

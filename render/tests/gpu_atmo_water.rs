@@ -803,6 +803,72 @@ fn partial_water_refracts_only_below_the_free_surface() {
     }
 }
 
+#[test]
+fn water_wets_a_sand_bank_higher_than_gravel_and_rises_further_in_low_gravity() {
+    let gpu = shared_test_gpu();
+    let (d, q) = (&gpu.device, &gpu.queue);
+    let mut palette = water_and_scene_palette();
+    let layers = cosmos_render::material_gpu::LiquidLayers::append(&mut palette, 5);
+    let mut tank = [0u16; CHUNK_VOLUME];
+    for x in 0..32 {
+        for y in 0..32 {
+            tank[LocalPos::new(x, y, 12).to_index()] = 1;
+        }
+        tank[LocalPos::new(x, 16, 13).to_index()] = layers.material(128);
+    }
+    let mut presenter = ComputePresenter::new(d, wgpu::TextureFormat::Rgba16Float, 64, 64);
+    presenter.set_temporal_upscaling_enabled(false);
+    presenter.set_camera_origin(16, 16, 14);
+    presenter.set_camera_offset(0.5, 0.62, 0.5);
+    presenter.set_camera_angles(0.0, 0.0);
+    presenter.set_camera_fov_degrees(cosmos_render::MIN_CAMERA_FOV_DEGREES);
+    presenter.set_sun_direction(0.7, 0.55, 0.45);
+    let chunk = S64Builder::new().build_for_chunk_material(&tank);
+    presenter
+        .upsert_chunk_s64(ChunkCoord { x: 0, y: 0, z: 0 }, &chunk)
+        .unwrap();
+    presenter.flush_scene_arena(d, q);
+    let reference = ReferenceRenderer::new(d);
+    let config = ReferenceConfig::default()
+        .with_resolution(64, 64)
+        .with_spp(8)
+        .with_max_bounces(2);
+    let mut bank = |kind, gravity| {
+        palette[1].albedo_roughness = [0.60, 0.47, 0.31, 0.93];
+        palette[1].subsurface_color_pad[3] = kind;
+        presenter.upload_material_palette(d, q, &palette);
+        presenter.set_atmosphere(PlanetAtmosphereConfig {
+            surface_gravity_m_s2: gravity,
+            ..PlanetAtmosphereConfig::earth_like()
+        });
+        presenter.reset_temporal_history();
+        let (w, h, live) = presenter.render_and_readback_hdr_shaded(d, q);
+        let traced = reference.render_presenter_scene(d, q, &presenter, &config);
+        [
+            central_luminance(&live, w, h),
+            central_luminance(&traced.pixels, w, h),
+        ]
+    };
+    // The centre is 12 cm above the water. At Earth gravity the fringe
+    // reaches roughly 30 cm in sand but only 5 cm in coarse gravel.
+    let sand = cosmos_render::MATERIAL_FLAG_SAND_RIPPLE;
+    let gravel = cosmos_render::MATERIAL_FLAG_GRAVEL_COBBLE;
+    let wet = bank(sand, 9.81);
+    let dry = bank(sand, 50.0);
+    let stones = bank(gravel, 9.81);
+    let lunar = bank(gravel, 1.62);
+    for path in 0..2 {
+        assert!(
+            wet[path] < dry[path] * 0.93,
+            "wet sand {wet:?}, dry sand {dry:?}"
+        );
+        assert!(
+            lunar[path] < stones[path] * 0.93,
+            "gravel at low {lunar:?} and normal gravity {stones:?}"
+        );
+    }
+}
+
 fn stepped_water_tank(gpu: &TestGpu) -> ComputePresenter {
     let mut presenter =
         ComputePresenter::new(&gpu.device, wgpu::TextureFormat::Rgba16Float, 96, 64);

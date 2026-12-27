@@ -77,8 +77,6 @@ const RIPPLE_AXES = mat4x3<f32>(
     vec3<f32>(-3.0, -2.0,  1.0)
 );
 const RIPPLE_WAVELENGTH_M = vec4<f32>(0.24, 0.11, 0.052, 0.024);
-// Fresh water at 20 °C, 0.0728 N/m divided by 998.2 kg/m³.
-const CAPILLARY_DISPERSION = 0.0728 / 998.2;
 
 struct WaterInterface {
     normal: vec3<f32>,

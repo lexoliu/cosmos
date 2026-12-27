@@ -40,6 +40,19 @@ fn bounce_color(material: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     return filtered_albedo(material, (surface_origin() + (pos - scene_camera_origin())) * basis, n * basis);
 }
 
+fn granular_surface(kind: u32) -> bool {
+    return kind == 5u || kind == 7u || kind == 8u || kind == TILLED_SOIL || kind == CLAY;
+}
+
+// Light scattered inside a water-filled pore can escape only inside the
+// critical cone. Sum successive diffuse returns to the grains as a geometric
+// series. Dark soil absorbs more on each return than light silica.
+fn saturated_albedo(dry: vec3<f32>) -> vec3<f32> {
+    let index = material_ior_of(params.water_material_id);
+    let escape = (1.0 - fresnel_avg(material_f0(params.water_material_id)).r) / (index * index);
+    return dry * escape / (vec3<f32>(1.0) - dry * (1.0 - escape));
+}
+
 /// GGX / Trowbridge-Reitz normal distribution in terms of `alpha = roughness^2`.
 fn D_GGX_alpha(n_dot_h: f32, alpha: f32) -> f32 {
     let a2 = alpha * alpha;

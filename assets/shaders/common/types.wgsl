@@ -80,6 +80,7 @@ struct Params {
     solar: vec3<f32>,
     first_liquid_layer: u32,
     sky_filter: vec3<f32>,
+    surface_gravity_m_s2: f32,
 }
 
 /// Dynamic `VoxelBody` motion region for body-relative motion vector emission.

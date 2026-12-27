@@ -125,7 +125,7 @@ pub(crate) struct Params {
     solar: [f32; 3],
     first_liquid_layer: u32,
     sky_filter: [f32; 3],
-    _sky_padding: f32,
+    surface_gravity_m_s2: f32,
 }
 
 impl Params {
@@ -195,7 +195,7 @@ impl Params {
             // Only index zero is known to be empty without reading it.
             first_liquid_layer: 1,
             sky_filter: [1.0; 3],
-            _sky_padding: 0.0,
+            surface_gravity_m_s2: PlanetAtmosphereConfig::earth_like().surface_gravity_m_s2,
         }
     }
 }
@@ -2205,6 +2205,7 @@ impl ComputePresenter {
         Params {
             solar: air.sunlight(elevation),
             sky_filter: air.sky_filter(),
+            surface_gravity_m_s2: atmosphere.surface_gravity_m_s2,
             time_s: self.time_s,
             water_material_id: self.water_material_id,
             first_liquid_layer: self.first_liquid_layer,

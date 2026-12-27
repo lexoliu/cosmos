@@ -927,6 +927,7 @@ fn evaluate_sand_ripple_surface(
     world_pos: vec3<f32>,
     geom_n: vec3<f32>,
     view_dir: vec3<f32>,
+    footprint: f32,
     micro_fade: f32,
     fine_fade: f32,
     detail_fade: f32,
@@ -935,11 +936,29 @@ fn evaluate_sand_ripple_surface(
     let ff = face_frame(world_pos, geom_n);
     let macro_3d = value_noise_3d(world_pos * 0.18 + vec3<f32>(8.3, 2.1, 14.7));
     let warp = fbm_2d_grad(ff.uv * 1.5 + vec2<f32>(3.1, 7.9), fine_fade, 0.0);
-    // Asymmetric aeolian wind ripples (~5.5 crests/m).
-    let phase = (ff.uv.x * 1.15 + ff.uv.y * 0.35) * 17.0 + (warp.x - 0.5) * 4.2;
-    let ripple_sin = sin(phase);
-    let ripple = 0.5 + 0.5 * (ripple_sin + 0.24 * sin(phase * 2.0 - 0.6));
-    let ripple_slope = cos(phase) + 0.48 * cos(phase * 2.0 - 0.6);
+    var relief = 0.5;
+    var slope = vec2<f32>(0.0);
+    if (geom_n.y > 0.5) {
+        // Asymmetric wind ripples on exposed sand. Filter the shorter
+        // harmonic first as the projected wavelength approaches two pixels.
+        let wave = vec2<f32>(19.55, 5.95);
+        let phase = dot(ff.uv, wave) + (warp.x - 0.5) * 4.2;
+        let span = footprint * length(wave);
+        let fundamental = 1.0 - smoothstep(0.5 * BRDF_PI, BRDF_PI, span);
+        let harmonic = 0.24 * (1.0 - smoothstep(0.25 * BRDF_PI, 0.5 * BRDF_PI, span));
+        relief += 0.5 * (fundamental * sin(phase) + harmonic * sin(phase * 2.0 - 0.6));
+        // Four millimetres of relief around the mean surface.
+        slope = (wave + 6.3 * warp.yz) * (0.004 * (fundamental * cos(phase)
+            + 2.0 * harmonic * cos(phase * 2.0 - 0.6)));
+    } else if (abs(geom_n.y) < 0.5) {
+        // Exposed banks cut across sediment beds. The deposits continue in
+        // height around corners instead of wrapping the dune down the wall.
+        let strata = value_noise_2d_grad(vec2<f32>(world_pos.x + world_pos.z, world_pos.y * 9.0)
+                                        + (macro_3d - 0.5) * 1.6);
+        let visible = 1.0 - smoothstep(0.03, 0.09, footprint);
+        relief += (strata.x - 0.5) * 0.55 * visible;
+        slope = strata.yz * vec2<f32>(0.005, 0.045) * visible;
+    }
 
     // Fine individual silica grains (26x..88x) + quartz micro-glints.
     let grains = fbm_2d_grad(ff.uv * 26.0 + vec2<f32>(ff.slice * 4.3, 1.9), fine_fade, micro_fade);
@@ -949,17 +968,16 @@ fn evaluate_sand_ripple_surface(
         sparkle = smoothstep(0.84, 0.96, glint_n) * micro_fade;
     }
 
-    let shade = mix(0.82, 1.16, ripple) * mix(0.88, 1.12, macro_3d) * (1.0 + (grains.x - 0.5) * 0.28 * fine_fade);
+    let shade = mix(0.82, 1.16, relief) * mix(0.88, 1.12, macro_3d) * (1.0 + (grains.x - 0.5) * 0.28 * fine_fade);
     let sand_albedo = min(base_albedo * shade + vec3<f32>(sparkle * 0.20), vec3<f32>(1.0));
-    let sand_rough = clamp(base_roughness - sparkle * 0.58 + (0.5 - ripple) * 0.06, 0.18, 0.99);
+    let sand_rough = clamp(base_roughness - sparkle * 0.58 + (0.5 - relief) * 0.06, 0.18, 0.99);
 
     var sand_n = geom_n;
     if (compute_normal && detail_fade > 1e-3) {
-        let grad_uv = vec2<f32>(ripple_slope * 0.90, ripple_slope * 0.28) * detail_fade
-            + grains.yz * (1.10 * fine_fade);
-        sand_n = apply_tangent_grad_normal(geom_n, ff.t, ff.b, grad_uv, 0.085 * detail_fade, 0.38);
+        let grad_uv = slope + grains.yz * (0.0935 * fine_fade);
+        sand_n = apply_tangent_grad_normal(geom_n, ff.t, ff.b, grad_uv, detail_fade, 0.38);
     }
-    return ProceduralSurface(sand_albedo, sand_rough, sand_n, clamp(ripple * 0.7 + grains.x * 0.3, 0.0, 1.0));
+    return ProceduralSurface(sand_albedo, sand_rough, sand_n, clamp(relief * 0.7 + grains.x * 0.3, 0.0, 1.0));
 }
 
 /// Evaluate densely packed rounded river cobbles & gravel aggregate (`surface_class == 8`).
@@ -1449,6 +1467,7 @@ fn evaluate_procedural_surface_ex(
             world_pos,
             geom_n,
             view_dir,
+            footprint,
             micro_fade,
             fine_fade,
             detail_fade,
@@ -1594,6 +1613,47 @@ fn wood_frame(voxel: vec3<i32>, material: u32, radial: mat3x3<f32>) -> mat3x3<f3
     return frame;
 }
 
+// Estimate the capillary fringe in the top metre of porous sediment. The
+// effective pore radii represent fine soil, sand and coarse gravel. Jurin's
+// law gives h = 2 sigma / (rho g r) for water-wet grains.
+fn sediment_saturation(voxel: vec3<i32>, face: vec3<i32>, frame: mat3x3<f32>,
+                       local: vec3<f32>, kind: u32) -> f32 {
+    let pore = select(select(20e-6, 50e-6, kind == 7u), 300e-6, kind == 8u);
+    let reach = 2.0 * CAPILLARY_DISPERSION / max(params.surface_gravity_m_s2 * pore, 2.0 * CAPILLARY_DISPERSION);
+    let up = vec3<i32>(frame[1]);
+    let alignment = dot(vec3<f32>(face), frame[1]);
+    var cache = empty_chunk_cache();
+    let adjacent = sample_scene_cached(voxel + face, &cache);
+    let h = local.y + 0.5;
+    if (is_liquid_water(adjacent.material)) {
+        let rise = h - alignment - adjacent.fill;
+        return 1.0 - smoothstep(0.0, reach, rise);
+    }
+    if (all(face == up)) {
+        var wet = 0.0;
+        // Across the rim of a bank the wet front bends over the top face.
+        for (var i = 0u; i < 3u; i += 2u) {
+            let gap = 0.5 - abs(local[i]);
+            if (gap < reach) {
+                let side = vec3<i32>(frame[i] * sign(local[i]));
+                let water = sample_scene_cached(voxel + side, &cache);
+                if (is_liquid_water(water.material)) {
+                    let distance = length(vec2<f32>(gap, 1.0 - water.fill));
+                    wet = max(wet, 1.0 - smoothstep(0.0, reach, distance));
+                }
+            }
+        }
+        return wet;
+    }
+    if (h < reach && alignment == 0.0) {
+        let below = sample_scene_cached(voxel + face - up, &cache);
+        if (is_liquid_water(below.material)) {
+            return 1.0 - smoothstep(0.0, reach, h + 1.0 - below.fill);
+        }
+    }
+    return 0.0;
+}
+
 // All transport paths use body-local coordinates for moving surfaces.
 fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3<f32>,
                 distance: f32, body_index: u32, need_normal: bool) -> ProceduralSurface {
@@ -1623,6 +1683,18 @@ fn evaluate_hit(material: u32, pos_rel: vec3<f32>, geometric: vec3<f32>, v: vec3
         }
         surface = evaluate_procedural_surface_ex(material, bend, sample_pos * basis,
             geometric * basis, v * basis, distance, need_normal);
+        if (granular_surface(kind) && distance < 64.0) {
+            let local = (relative - cell - 0.5) * basis;
+            let wet = sediment_saturation(voxel, vec3<i32>(geometric), basis, local, kind)
+                * (1.0 - smoothstep(48.0, 64.0, distance));
+            if (wet > 0.0) {
+                surface.albedo = mix(surface.albedo, saturated_albedo(surface.albedo), wet);
+                // A thin water film bridges fine pore relief while larger
+                // grooves and sediment layers still break up its reflection.
+                surface.roughness = mix(surface.roughness, 0.32, wet);
+                surface.normal = normalize(mix(surface.normal, geometric * basis, 0.55 * wet));
+            }
+        }
         surface.normal = basis * surface.normal;
     } else {
         let body = dynamic_bodies[body_index];

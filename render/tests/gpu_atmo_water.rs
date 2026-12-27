@@ -1262,7 +1262,7 @@ fn covered_glacier_receives_side_light_only_through_an_opening() {
     let baffle = registry.id_of("coal").unwrap();
     palette[usize::from(baffle)].albedo_roughness = [0.0, 0.0, 0.0, 1.0];
     let mut presenter = crystal_presenter(&gpu, &palette, 32, 32);
-    // The sunlight and zenith rays run into the cap in both scenes.
+    // The sunlight and zenith rays run into the cap in each scene.
     // A black screen behind the eye excludes a reflected sky image.
     presenter.set_sun_direction(0.0, 0.8, -0.6);
     let renderer = ReferenceRenderer::new(d);
@@ -1271,15 +1271,16 @@ fn covered_glacier_receives_side_light_only_through_an_opening() {
         .with_spp(8)
         .with_max_bounces(4);
     let mut builder = S64Builder::new();
-    let mut sample = |open: bool| {
+    let mut sample = |aperture: std::ops::Range<u8>| {
         let cells = std::array::from_fn::<_, CHUNK_VOLUME, _>(|i| {
             let p = LocalPos::from_index(i);
-            if p.z == 22
-                || p.z == 8
-                || p.y == 12
-                || p.x == 8
-                || p.x == 24
-                || (p.y == 18 && (p.z < 15 || !open))
+            if p.y <= 18
+                && (p.z == 22
+                    || p.z == 8
+                    || p.y == 12
+                    || p.x == 8
+                    || p.x == 24
+                    || (p.y == 18 && (p.z < 15 || !aperture.contains(&p.x))))
             {
                 baffle
             } else if (9..15).contains(&p.z) {
@@ -1306,9 +1307,27 @@ fn covered_glacier_receives_side_light_only_through_an_opening() {
             mean_rgb(&reference.pixels, w, 10, 10, 22, 22),
         ]
     };
-    let sealed = sample(false);
-    let open = sample(true);
-    for (dark, lit) in sealed.into_iter().zip(open) {
+    let sealed = sample(0..0);
+    // The central strip at x = 16 covers the bisector above the eye.
+    // Mirrored openings admit the same solid angle of lateral skylight.
+    let left = sample(8..16);
+    let right = sample(17..25);
+    let open = sample(8..25);
+    for ((dark, lit), (l, r)) in sealed
+        .into_iter()
+        .zip(open)
+        .zip(left.into_iter().zip(right))
+    {
+        for slit in [l, r] {
+            assert!(
+                slit[2] > dark[2] + 0.01 && slit[2] < lit[2],
+                "sealed {dark:?}, side {slit:?}, open {lit:?}"
+            );
+        }
+        assert!(
+            (l[2] - r[2]).abs() < 0.1 * lit[2],
+            "left {l:?}, right {r:?}, open {lit:?}"
+        );
         assert!(lit[2] > 0.02 && lit[2] > lit[0], "glacier tint {lit:?}");
         assert!(dark[2] < 0.1 * lit[2], "sealed {dark:?}, exposed {lit:?}");
     }

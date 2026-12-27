@@ -338,10 +338,46 @@ fn crystal_normal(view: vec3<f32>, geometric: vec3<f32>, finish: vec3<f32>) -> v
         && dot(reflect(view, finish), geometric) > 0.0);
 }
 
-// A side face admits light from the sky in front of it even when a
-// snow cap blocks the zenith. At a vertical wall the exposed half-sky
-// and the half behind it each subtend pi sr. Use the bisector of the
-// two hemispheres for the outward sample. Flat sheets need no side ray.
+// A snow cap can mask the zenith above a steep face while the
+// opposite bank obscures the horizon. Integrate the outward half-sky
+// in solid angle (azimuth and sine of elevation) by 2x2 Gauss quadrature.
+fn lateral_sky_sample(pos: vec3<f32>, up: vec3<f32>, outward: vec3<f32>) -> vec3<f32> {
+    let across = normalize(cross(up, outward));
+    let facing = cross(across, up);
+    const node = 1.0 / sqrt(3.0);
+    const azimuth = 0.5 * SKY_PI * node;
+    let front = facing * cos(azimuth);
+    let side = across * sin(azimuth);
+    var tr = vec3<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        let height = 0.5 + select(-0.5, 0.5, i >= 2u) * node;
+        let horizon = front + select(-side, side, (i & 1u) != 0u);
+        let dir = up * height + horizon * sqrt(1.0 - height * height);
+        tr += trace_segment_transmittance(pos, dir, MAX_WATER_TRACE_DIST);
+    }
+    return tr * 0.25;
+}
+
+// The scattering field varies over metres. Interpolate the diffuse
+// visibility of the face from its corners, keeping each quadrature ray
+// just inside the same metre cell. This keeps a distant ridge crossing
+// one sky sample from drawing a hard diagonal across a nearby ice wall.
+fn lateral_skylight(pos: vec3<f32>, up: vec3<f32>, outward: vec3<f32>) -> vec3<f32> {
+    let u = abs(outward.yzx);
+    let v = abs(outward.zxy);
+    let f = fract(vec2<f32>(dot(pos,u), dot(pos,v)));
+    let base = pos - f.x * u - f.y * v;
+    var sum = vec3<f32>(0.0);
+    for (var c = 0u; c < 4u; c++) {
+        let edge = vec2<f32>(f32(c & 1u), f32(c >> 1u));
+        let uv = offset_interface(base + edge.x*u + edge.y*v,
+                                  (1.0 - 2.0*edge.x)*u + (1.0 - 2.0*edge.y)*v);
+        let weight = 1.0 - abs(edge - f);
+        sum += (weight.x * weight.y) * lateral_sky_sample(uv, up, outward);
+    }
+    return sum;
+}
+
 fn medium_light_access(material: u32, pos: vec3<f32>, up: vec3<f32>,
                        outward: vec3<f32>) -> WaterLightAccess {
     if (is_liquid_water(material)) {
@@ -355,8 +391,7 @@ fn medium_light_access(material: u32, pos: vec3<f32>, up: vec3<f32>,
     // Fade the lateral sample to zero as the face becomes more
     // horizontal than vertical (cos 45 degrees).
     if (tilt < 0.70710678) {
-        let side = normalize(up + outward);
-        let transmittance = trace_segment_transmittance(pos, side, MAX_WATER_TRACE_DIST);
+        let transmittance = lateral_skylight(pos, up, outward);
         let fraction = 0.5 * (1.0 - smoothstep(0.0, 0.70710678, tilt));
         access.sky = mix(access.sky, transmittance, fraction);
     }

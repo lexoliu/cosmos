@@ -106,6 +106,24 @@ pub struct Immersion {
 }
 
 impl Immersion {
+    /// Height of mobile liquid in a voxel in metres. A frozen species
+    /// occupies the structural slot. Melted ice retains its species in the
+    /// fluid slot, while the levels of gases and plasmas measure density.
+    #[must_use]
+    pub fn liquid_height(
+        voxel: &cosmos_core::voxel::Voxel,
+        materials: &MaterialRegistry,
+    ) -> Option<f64> {
+        (voxel.material == 0
+            && voxel.fluid_level > 0
+            && voxel.fluid_type != 0
+            && !matches!(
+                materials[voxel.fluid_type].phase_at_293k,
+                Phase::Gas | Phase::Plasma
+            ))
+        .then(|| cosmos_core::voxel::decode_liquid_fraction(voxel.fluid_level))
+    }
+
     /// Intersect the feet-to-crown segment with liquid cells. Offsets are
     /// relative to the feet voxel, so distant planets retain sub-voxel precision.
     /// `up` is the unit vector opposite local gravity.
@@ -130,12 +148,7 @@ impl Immersion {
         let delta = up * PLAYER_HEIGHT_M;
         for (cell, span) in feet.ray_intervals(start.to_array(), delta.to_array()) {
             let voxel = world.get_voxel(cell);
-            let liquid = |id| id != 0 && materials[id].phase_at_293k == Phase::Liquid;
-            let fill = if liquid(voxel.material) {
-                1.0
-            } else if voxel.material == 0 && voxel.fluid_level > 0 && liquid(voxel.fluid_type) {
-                cosmos_core::voxel::decode_liquid_fraction(voxel.fluid_level)
-            } else {
+            let Some(fill) = Self::liquid_height(&voxel, materials) else {
                 continue;
             };
             let relative = relative_position_m(feet, offset, cell)[vertical];
@@ -1150,6 +1163,22 @@ pub fn intersects_solid_capsule(
     offset: Vec3,
     up: DVec3,
 ) -> bool {
+    solid_capsule_contact(world, materials, voxel, offset, up).is_some()
+}
+
+/// Separation from the first intersected voxel to the closest point on the
+/// capsule centreline.
+///
+/// Its unit direction is the contact normal. A zero
+/// vector means that the centreline itself passes through solid material.
+#[must_use]
+pub fn solid_capsule_contact(
+    world: &VoxelWorld,
+    materials: &MaterialRegistry,
+    voxel: WorldPos,
+    offset: Vec3,
+    up: DVec3,
+) -> Option<DVec3> {
     let base = offset.as_dvec3();
     let p0 = base + up * PLAYER_CAPSULE_RADIUS_M;
     let p1 = base + up * (PLAYER_HEIGHT_M - PLAYER_CAPSULE_RADIUS_M);
@@ -1179,16 +1208,17 @@ pub fn intersects_solid_capsule(
                 }
                 let bmin = DVec3::new(vx as f64, vy as f64, vz as f64);
                 let bmax = bmin + DVec3::ONE;
-                if segment_aabb_distance_sq(p0, p1, bmin, bmax) < r_eff_sq {
-                    return true;
+                let separation = segment_aabb_separation(p0, p1, bmin, bmax);
+                if separation.length_squared() < r_eff_sq {
+                    return Some(separation);
                 }
             }
         }
     }
-    false
+    None
 }
 
-/// Returns `true` when the voxel at `pos` is a solid collider (non-vacuum and solid phase).
+/// A frozen species in the structural slot still supports the player.
 #[must_use]
 pub fn is_solid_voxel(world: &VoxelWorld, materials: &MaterialRegistry, pos: WorldPos) -> bool {
     let voxel = world.get_voxel(pos);
@@ -1197,12 +1227,20 @@ pub fn is_solid_voxel(world: &VoxelWorld, materials: &MaterialRegistry, pos: Wor
     }
     materials
         .get(voxel.material)
-        .is_none_or(|def| def.phase_at_293k == Phase::Solid)
+        .is_none_or(|def| match def.phase_at_293k {
+            Phase::Solid => true,
+            Phase::Liquid => voxel.fluid_level == 0,
+            Phase::Gas | Phase::Plasma => false,
+        })
 }
 
 /// Exact squared Euclidean distance from line segment `[p0, p1]` to axis-aligned box `[bmin, bmax]`.
 #[must_use]
 pub fn segment_aabb_distance_sq(p0: DVec3, p1: DVec3, bmin: DVec3, bmax: DVec3) -> f64 {
+    segment_aabb_separation(p0, p1, bmin, bmax).length_squared()
+}
+
+fn segment_aabb_separation(p0: DVec3, p1: DVec3, bmin: DVec3, bmax: DVec3) -> DVec3 {
     let d = p1 - p0;
     let mut ts = [0.0_f64; 8];
     let mut count = 2usize;
@@ -1233,8 +1271,15 @@ pub fn segment_aabb_distance_sq(p0: DVec3, p1: DVec3, bmin: DVec3, bmax: DVec3) 
     let slice = &mut ts[..count];
     slice.sort_by(f64::total_cmp);
 
-    let mut best =
-        point_aabb_distance_sq(p0, bmin, bmax).min(point_aabb_distance_sq(p1, bmin, bmax));
+    let separation = |p: DVec3| p - p.clamp(bmin, bmax);
+    let mut best = separation(p0);
+    let mut consider = |p| {
+        let candidate = separation(p);
+        if candidate.length_squared() < best.length_squared() {
+            best = candidate;
+        }
+    };
+    consider(p1);
     for window in slice.windows(2) {
         let t_lo = window[0];
         let t_hi = window[1];
@@ -1263,16 +1308,11 @@ pub fn segment_aabb_distance_sq(p0: DVec3, p1: DVec3, bmin: DVec3, bmax: DVec3) 
 
         if quad_a > 1e-18 {
             let t_star = (-quad_b / quad_a).clamp(t_lo, t_hi);
-            best = best.min(point_aabb_distance_sq(p0 + d * t_star, bmin, bmax));
+            consider(p0 + d * t_star);
+        } else {
+            // The distance is constant over this interval.
+            consider(mid);
         }
-        best = best.min(point_aabb_distance_sq(mid, bmin, bmax));
     }
     best
-}
-
-/// Squared Euclidean distance from point `p` to axis-aligned box `[bmin, bmax]`.
-#[must_use]
-fn point_aabb_distance_sq(p: DVec3, bmin: DVec3, bmax: DVec3) -> f64 {
-    let clamped = p.clamp(bmin, bmax);
-    (p - clamped).length_squared()
 }

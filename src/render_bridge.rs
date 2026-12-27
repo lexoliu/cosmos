@@ -213,7 +213,7 @@ impl RenderBridge {
     }
 
     /// Incrementally rebuild only the dirty `4x4x4` L1 subtrees reported by
-    /// `VoxelWorld::take_render_dirty` across `rayon` workers and update the
+    /// `VoxelWorld::take_render_dirty` and update the
     /// persistent scene arena in place.
     ///
     /// Returns whether any resident chunk was added, updated, or removed.

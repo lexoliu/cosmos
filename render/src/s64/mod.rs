@@ -154,44 +154,51 @@ pub struct ChunkRebuildResult {
     pub stats: PartialRebuildStats,
 }
 
-/// Rebuild a batch of dirty chunks in parallel across `rayon` threads.
+/// Rebuild small batches inline and bulk uploads in parallel.
 #[must_use]
 pub fn rebuild_chunks_parallel(inputs: &[ChunkRebuildInput<'_>]) -> Vec<ChunkRebuildResult> {
+    if inputs.len() <= rayon::current_num_threads() {
+        let mut builder = S64Builder::new();
+        return inputs
+            .iter()
+            .map(|input| rebuild_chunk(&mut builder, input))
+            .collect();
+    }
     inputs
         .par_iter()
-        .map_init(S64Builder::new, |builder, input| {
-            let (s64, stats) = match input.target_lod {
-                S64Lod::L2 => builder.rebuild_partial_with_stats(
-                    input.existing,
+        .map_init(S64Builder::new, rebuild_chunk)
+        .collect()
+}
+
+fn rebuild_chunk(builder: &mut S64Builder, input: &ChunkRebuildInput<'_>) -> ChunkRebuildResult {
+    let (s64, stats) = match input.target_lod {
+        S64Lod::L2 => {
+            builder.rebuild_partial_with_stats(input.existing, input.material, &input.dirty_mask)
+        }
+        S64Lod::L1 | S64Lod::L0 => {
+            if let Some(prev) = input.existing.filter(|s| s.lod_level() == S64Lod::L2) {
+                let (l2, stats) = builder.rebuild_partial_with_stats(
+                    Some(prev),
                     input.material,
                     &input.dirty_mask,
-                ),
-                S64Lod::L1 | S64Lod::L0 => {
-                    if let Some(prev) = input.existing.filter(|s| s.lod_level() == S64Lod::L2) {
-                        let (l2, stats) = builder.rebuild_partial_with_stats(
-                            Some(prev),
-                            input.material,
-                            &input.dirty_mask,
-                        );
-                        (l2.to_lod(input.target_lod), stats)
-                    } else {
-                        let built = builder.build_for_chunk_lod(input.material, input.target_lod);
-                        let stats = PartialRebuildStats {
-                            rebuilt_leaves: ROOT_CHILDREN * LEAF_VOLUME,
-                            reused_leaves: 0,
-                            reused_octants: 0,
-                        };
-                        (built, stats)
-                    }
-                }
-            };
-            ChunkRebuildResult {
-                coord: input.coord,
-                s64,
-                stats,
+                );
+                (l2.to_lod(input.target_lod), stats)
+            } else {
+                let built = builder.build_for_chunk_lod(input.material, input.target_lod);
+                let stats = PartialRebuildStats {
+                    rebuilt_leaves: ROOT_CHILDREN * LEAF_VOLUME,
+                    reused_leaves: 0,
+                    reused_octants: 0,
+                };
+                (built, stats)
             }
-        })
-        .collect()
+        }
+    };
+    ChunkRebuildResult {
+        coord: input.coord,
+        s64,
+        stats,
+    }
 }
 
 /// Compressed 3-level hybrid Sparse 64-Tree (`2^3 -> 4^3 -> 4^3`) for one `32^3` chunk.
@@ -1358,6 +1365,12 @@ mod tests {
 
         let results = rebuild_chunks_parallel(&inputs);
         assert_eq!(results.len(), chunks.len());
+        for (input, result) in inputs.iter().zip(&results) {
+            assert_eq!(
+                rebuild_chunks_parallel(std::slice::from_ref(input)),
+                std::slice::from_ref(result)
+            );
+        }
         for (result, (coord, mats, _)) in results.iter().zip(&chunks) {
             assert_eq!(result.coord, *coord);
             assert_eq!(result.stats.rebuilt_leaves, 1);

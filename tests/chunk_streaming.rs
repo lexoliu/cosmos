@@ -137,6 +137,43 @@ fn walking_away_generates_new_ground_and_drops_the_old() {
     );
 }
 
+#[test]
+fn returning_to_an_edited_region_restores_nearby_ground_first() {
+    let mut harness = harness();
+    let start = ChunkCoord { x: 0, y: 8, z: 0 };
+    assert!(pump(&mut harness, start, |world| area_around(world, start)));
+    let mut markers = Vec::new();
+    for x in -1..=1 {
+        for y in -1..=1 {
+            for z in -1..=1 {
+                let coord = ChunkCoord {
+                    x,
+                    y: start.y + y,
+                    z,
+                };
+                let marker = coord.to_world_pos(LocalPos::new(1, 1, 1));
+                harness
+                    .world
+                    .voxels_mut()
+                    .set_voxel(marker, Voxel::solid(7));
+                markers.push(marker);
+            }
+        }
+    }
+
+    let away = ChunkCoord { x: 10, ..start };
+    assert!(pump(&mut harness, away, |world| area_around(world, away)));
+    assert_eq!(harness.streamer.persisted_chunk_count(), markers.len());
+
+    assert!(harness.streamer.update(&mut harness.world, start));
+    assert!(resident(&harness.world, start));
+    assert!(harness.world.voxels().len() < markers.len());
+    assert!(pump(&mut harness, start, |world| area_around(world, start)));
+    for marker in markers {
+        assert_eq!(harness.world.voxels().get_voxel(marker).material, 7);
+    }
+}
+
 /// Edited chunks flush to persistence before eviction so RAM stays bounded,
 /// backing buffers return to `ChunkPool`, and returning to the chunk restores
 /// voxel edits, latent heat, and sparse block entities intact.

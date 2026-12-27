@@ -37,9 +37,6 @@ use cosmos_voxel::{
 use glam::{DVec3, Vec3};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// Chunks generating at once. Enough to keep every core busy without letting
-/// the ready queue outrun what a frame can insert.
-const MAX_IN_FLIGHT: usize = 32;
 /// Chunks inserted per frame. Each insertion dirties a chunk, and the scene
 /// buffer is re-packed once per frame for however many landed, so this bounds
 /// how much of a frame streaming can take.
@@ -313,9 +310,9 @@ impl ChunkStreamer {
             !planets.is_empty(),
             "ChunkStreamer requires at least one planet"
         );
-        // Unbounded: a worker must never block on the frame thread draining the
-        // queue, and `MAX_IN_FLIGHT` already caps how much can be outstanding.
-        let (ready_tx, ready_rx) = flume::unbounded();
+        // Each request owns one slot until its result is drained. Limit
+        // outstanding work to a frame of arrivals, including completed jobs.
+        let (ready_tx, ready_rx) = flume::bounded(MAX_INSERTS_PER_FRAME);
         Self {
             context: Arc::new(GeneratorContext {
                 planets,
@@ -433,15 +430,15 @@ impl ChunkStreamer {
         } else {
             false
         };
-        let restored = self.dispatch_pending(world);
-        inserted || evicted || restored
+        let restored = self.dispatch_pending(world, MAX_INSERTS_PER_FRAME - inserted);
+        inserted > 0 || evicted || restored
     }
 
-    fn collect_ready(&mut self, world: &mut GameWorld, centre: ChunkCoord) -> bool {
+    fn collect_ready(&mut self, world: &mut GameWorld, centre: ChunkCoord) -> usize {
         let horizontal = self.area.horizontal_radius();
         let vertical = self.area.vertical_radius();
         let surface_anchor = self.surface_anchor_chunk(centre);
-        let mut inserted = false;
+        let mut inserted = 0;
         for _ in 0..MAX_INSERTS_PER_FRAME {
             let Ok(chunk) = self.ready_rx.try_recv() else {
                 break;
@@ -461,7 +458,7 @@ impl ChunkStreamer {
                 continue;
             }
             world.insert_generated_chunk(chunk);
-            inserted = true;
+            inserted += 1;
         }
         inserted
     }
@@ -479,22 +476,27 @@ impl ChunkStreamer {
         wanted.into()
     }
 
-    /// Restore persisted chunks immediately and start as many queued terrain
-    /// generation tasks as there are free slots.
-    fn dispatch_pending(&mut self, world: &mut GameWorld) -> bool {
+    /// Share the insertion budget with new terrain, preserving distance
+    /// order when returning to a region with a large number of edits.
+    fn dispatch_pending(&mut self, world: &mut GameWorld, mut remaining: usize) -> bool {
         let mut restored_any = false;
-        while self.in_flight.len() < MAX_IN_FLIGHT {
+        while self.in_flight.len() < MAX_INSERTS_PER_FRAME {
             let Some(coord) = self.pending.pop_front() else {
                 return restored_any;
             };
             if world.voxels().get_chunk(coord).is_some() || self.in_flight.contains(&coord) {
                 continue;
             }
+            if remaining == 0 && self.persistence.chunks.contains_key(&coord) {
+                self.pending.push_front(coord);
+                break;
+            }
             if let Some(restored) = self
                 .persistence
                 .load_chunk(coord, world.voxels_mut().pool_mut())
             {
                 world.insert_generated_chunk(restored);
+                remaining -= 1;
                 restored_any = true;
                 continue;
             }
@@ -504,7 +506,10 @@ impl ChunkStreamer {
             rayon::spawn(move || {
                 // The receiver is dropped when the session ends; a chunk
                 // finishing after that is simply discarded.
-                let _ = ready.send(context.generate(coord));
+                if let Err(flume::TrySendError::Full(_)) = ready.try_send(context.generate(coord)) {
+                    debug_assert!(false, "every pending chunk has a reserved slot");
+                    tracing::error!(?coord, "generated chunk lost its reserved slot");
+                }
             });
         }
         restored_any

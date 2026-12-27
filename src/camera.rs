@@ -19,8 +19,8 @@ pub enum CameraMove {
 pub struct CameraState {
     /// Integer voxel position of the camera anchor.
     pub position: WorldPos,
-    /// Eye offset within `position`, in voxels. x/z sit inside `[0, 1)`; y is
-    /// the eye height above the feet, so it is larger than one voxel.
+    /// Offset in metres from the anchor to the eye, including radial eye
+    /// height. Any component can cross a voxel boundary.
     pub eye_offset: [f32; 3],
     /// Horizontal yaw angle in radians (`0` faces `-Z`).
     pub yaw_radians: f32,

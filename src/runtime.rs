@@ -1432,24 +1432,24 @@ impl ClientRuntime {
         }
     }
 
-    fn capture_reference_screenshot_png(&mut self) -> Result<std::path::PathBuf, String> {
-        let Some(gpu) = &mut self.gpu else {
+    fn capture_reference_screenshot_png(&self) -> Result<std::path::PathBuf, String> {
+        let Some(gpu) = &self.gpu else {
             return Err("GPU context unavailable".to_owned());
         };
-        let Some(camera) = self.camera else {
+        if self.camera.is_none() {
             return Err("camera unavailable".to_owned());
-        };
-        let presenter = &mut gpu.presenter;
-        apply_camera(presenter, camera).map_err(|e| e.to_string())?;
-        presenter.set_camera_fov_degrees(self.app.settings.gameplay.camera_fov_degrees);
-        presenter.upload_scene_words(&gpu.device, &gpu.queue, self.render_bridge.payload_words());
+        }
+        // The displayed frame already owns the camera, dynamic bodies and
+        // resident terrain. A screenshot must not replace its scene buffer.
         let (width, height) = self.window.as_ref().map_or((640, 360), |window| {
             let size = window.inner_size();
             (size.width.max(1), size.height.max(1))
         });
         let config = cosmos_render::reference::ReferenceConfig::default()
             .with_resolution(width.min(1280), height.min(720));
-        let linear_hdr = gpu.capture_reference_screenshot(&config);
+        let linear_hdr = gpu
+            .capture_reference_screenshot(&config)
+            .map_err(|e| e.to_string())?;
         let dir = dirs::data_dir()
             .ok_or_else(|| "data directory unavailable".to_owned())?
             .join("cosmos")
